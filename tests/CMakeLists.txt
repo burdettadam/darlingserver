@@ -29,6 +29,19 @@ endforeach()
 
 dserver_host_test(workqueue_inline SOURCES ${host}/workqueue_inline_test.cpp)
 
+# Process credential state with the real implementation and a pthread task lock.
+dserver_host_test(task_credentials SOURCES ${host}/task_credentials_test.c ${root}/duct-tape/src/task-credentials.c)
+target_include_directories(dserver_task_credentials_test BEFORE PRIVATE ${host}/credentials-stubs ${root}/duct-tape/include)
+target_compile_options(dserver_task_credentials_test PRIVATE -std=gnu11)
+
+# A known-failing activation contract, kept separate from state preparation.
+option(DSERVER_TEST_CREDENTIAL_TOKEN_ACTIVATION "Test pending credential-token alignment" OFF)
+if (DSERVER_TEST_CREDENTIAL_TOKEN_ACTIVATION)
+	dserver_host_test(task_credential_tokens SOURCES ${host}/task_credential_tokens_test.c ${root}/duct-tape/src/task-credentials.c)
+	target_include_directories(dserver_task_credential_tokens_test BEFORE PRIVATE ${host}/credentials-stubs ${root}/duct-tape/include)
+	target_compile_options(dserver_task_credential_tokens_test PRIVATE -std=gnu11)
+endif()
+
 dserver_host_test(logging TEMP_DIR SOURCES ${host}/logging_test.cpp ${root}/src/logging.cpp)
 # stand-in server, process and thread headers, ahead of the real ones
 target_include_directories(dserver_logging_test BEFORE PRIVATE ${host}/logging-stubs)

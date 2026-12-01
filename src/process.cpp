@@ -386,6 +386,7 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		// replace the old task with a new task that inherits from it
 		auto oldTask = _dtapeTask;
 		auto newTask = dtape_task_create(oldTask, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
+		dtape_task_credentials_on_exec(newTask);
 		_dtapeTask = newTask;
 
 		// now replace the main thread's duct-taped thread with a new one

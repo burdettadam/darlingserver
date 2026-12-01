@@ -6,6 +6,7 @@
 #include <darlingserver/rpc.h>
 #include <darlingserver/duct-tape/condvar.h>
 #include <darlingserver/duct-tape/types.h>
+#include <darlingserver/duct-tape/credentials.h>
 
 typedef struct dtape_task dtape_task_t;
 
@@ -28,6 +29,8 @@ struct dtape_task {
 	_Atomic int category_role;
 	// the task's shared message queue region (see mach_sq.h); NULL until it asks for one
 	struct dtape_sq_region* sq_region;
+	// protected, together with the Mach tokens, by xnu_task.lock
+	dtape_credentials_t credentials;
 	struct task xnu_task;
 };
 
@@ -40,5 +43,6 @@ static dtape_task_t* dtape_task_for_xnu_task(task_t xnu_task) {
 };
 
 void dtape_task_init(void);
+void dtape_task_initialize_credentials(dtape_task_t* task, dtape_task_t* parent);
 
 #endif // _DARLINGSERVER_DUCT_TAPE_TASK_H_

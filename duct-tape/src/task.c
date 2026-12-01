@@ -113,15 +113,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 		ipc_importance_task_release(imp);
 	}
 
-	if (parent_task != NULL) {
-		task->xnu_task.sec_token = parent_task->xnu_task.sec_token;
-		task->xnu_task.audit_token = parent_task->xnu_task.audit_token;
-	} else {
-		task->xnu_task.sec_token = KERNEL_SECURITY_TOKEN;
-		task->xnu_task.audit_token = KERNEL_AUDIT_TOKEN;
-	}
-
-	task->xnu_task.audit_token.val[5] = task->saved_pid;
+	dtape_task_initialize_credentials(task, parent_task);
 
 	if (architecture == dserver_rpc_architecture_x86_64 || architecture == dserver_rpc_architecture_arm64) {
 		task_set_64Bit_addr(&task->xnu_task);
@@ -176,29 +168,6 @@ void dtape_task_destroy(dtape_task_t* task) {
 	dtape_hooks->task_context_dispose(task->context, task);
 
 	free(task);
-};
-
-void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_uid, int* old_gid) {
-	task_lock(&task->xnu_task);
-	if (old_uid) {
-		*old_uid = task->xnu_task.audit_token.val[1];
-	}
-	if (old_gid) {
-		*old_gid = task->xnu_task.audit_token.val[2];
-	}
-	// -1 leaves an id unchanged. other negative values are real ids (e.g. -2 is `nobody`), since uid_t and gid_t are unsigned.
-	if (new_uid != -1) {
-		task->xnu_task.audit_token.val[1] = new_uid;
-	}
-	if (new_gid != -1) {
-		task->xnu_task.audit_token.val[2] = new_gid;
-	}
-	task_unlock(&task->xnu_task);
-
-	if (new_uid != -1 || new_gid != -1) {
-		// messages the task queues itself from now on carry the new token
-		dtape_sq_task_tokens_changed(task);
-	}
 };
 
 void dtape_task_retain(dtape_task_t* task) {

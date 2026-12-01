@@ -276,6 +276,7 @@ add_library(darlingserver_duct_tape STATIC
 	src/locks.c
 	src/memory.c
 	src/task.c
+	src/task-credentials.c
 	src/thread.c
 	src/timer.c
 	src/traps.c
