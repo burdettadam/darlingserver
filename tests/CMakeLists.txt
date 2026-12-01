@@ -85,6 +85,19 @@ dserver_host_test(run_mode SOURCES ${host}/run_mode_test.cpp ${root}/src/run-mod
 # tests that compile real functions cut out of a source file
 
 add_custom_command(
+	OUTPUT ${gen}/process_memory.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_memory.inc
+		${host}/extract-static.sh ${root}/src/process.cpp
+		DarlingServer::Process::_readOrWriteMemory DarlingServer::Process::readMemory DarlingServer::Process::writeMemory
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp
+	VERBATIM
+)
+dserver_host_test(process_memory SOURCES ${host}/process_memory_test.cpp ${host}/log_stub.cpp ${gen}/process_memory.inc)
+target_compile_definitions(dserver_process_memory_test PRIVATE PROCESS_MEMORY_INC="${gen}/process_memory.inc")
+set_tests_properties(darlingserver_process_memory PROPERTIES TIMEOUT 15)
+
+add_custom_command(
 	OUTPUT ${gen}/call.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND python3 ${host}/extract-function.py ${root}/src/call.cpp ${gen}/call.inc

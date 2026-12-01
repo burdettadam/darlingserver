@@ -247,6 +247,8 @@ namespace DarlingServer {
 		bool stoppedAtStart() const;
 		void setStoppedAtStart(bool stoppedAtStart);
 
+		// True only after transferring all requested bytes. Failure may follow a
+		// partial transfer; neither the local nor remote buffer is rolled back.
 		bool readMemory(uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode = nullptr) const;
 		bool writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode = nullptr) const;
 

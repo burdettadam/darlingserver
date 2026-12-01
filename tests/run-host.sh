@@ -16,6 +16,8 @@
 #   process_credentials links that implementation to the real Process::credentials method,
 #              with a forced task replacement while the credential operation waits.
 #   credential_taint_query uses the same fixture with the real taint RPC and generated declarations.
+#   process_memory compiles the real Process memory helpers and uses Linux process_vm_*v
+#              against private host mappings, including a positive short page-boundary transfer.
 #   process_fork_architecture  includes the Process constructor cut out of <source-root>/src/process.cpp
 #              (tests/host/process-ctor-inc.sh) and checks which architecture a new process's task gets.
 #   process_state  includes closeInheritedFds() and sanitizeProcessState() cut out of
@@ -87,6 +89,13 @@ case $test in
 	process_fork_architecture)
 		sh "$here/host/process-ctor-inc.sh" "$root" "$work/process_ctor.inc"
 		$cxx $flags -DPROCESS_CTOR_INC="\"$work/process_ctor.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	process_memory)
+		"$here/host/extract-static.sh" "$root/src/process.cpp" \
+			DarlingServer::Process::_readOrWriteMemory DarlingServer::Process::readMemory DarlingServer::Process::writeMemory \
+			> "$work/process_memory.inc"
+		$cxx $flags -DPROCESS_MEMORY_INC="\"$work/process_memory.inc\"" -o "$work/t" \
+			"$here/host/process_memory_test.cpp" "$here/host/log_stub.cpp"
 		;;
 	process_credentials|credential_taint_query)
 		if [ "$test" = credential_taint_query ]; then arg=taint; fi

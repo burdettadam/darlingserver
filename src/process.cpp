@@ -307,8 +307,11 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 	remote.iov_base = (void*)remoteAddress;
 	remote.iov_len = length;
 
-	if (func(id(), &local, 1, &remote, 1, 0) < 0) {
-		int code = errno;
+	ssize_t transferred = func(id(), &local, 1, &remote, 1, 0);
+	if (transferred < 0 || static_cast<size_t>(transferred) != length) {
+		// Linux may stop at an inaccessible page after copying a prefix. These
+		// boolean helpers promise a complete transfer, not a byte count.
+		int code = transferred < 0 ? errno : EFAULT;
 		processMemoryAccessLog.error()
 			<< "Failed to "
 			<< (isWrite ? "write " : "read ")
