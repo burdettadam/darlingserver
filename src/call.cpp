@@ -649,20 +649,25 @@ void DarlingServer::Call::GetTracer::processCall() {
 };
 
 void DarlingServer::Call::Uidgid::processCall() {
-	int code = 0;
+	int code = -ESRCH;
 	int uid = -1;
 	int gid = -1;
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
-			// HACK
-			// we shouldn't need to access _dtapeTask; Process should provide a method for this (but it doesn't yet because i'm not sure how to make that API feel at-home in C++)
-			dtape_task_uidgid(process->_dtapeTask, _body.new_uid, _body.new_gid, &uid, &gid);
-		} else {
-			code = -ESRCH;
+			// Legacy writes cannot express a thread credential override and must
+			// not bypass the checked process operations. See tests/legacy-uidgid.md.
+			if (_body.new_uid != -1 || _body.new_gid != -1) {
+				code = -EOPNOTSUPP;
+			} else {
+				dtape_credentials_t credentials = {};
+				code = process->credentials(dserver_credential_get, 0, 0, credentials);
+				if (code == 0) {
+					uid = static_cast<int32_t>(credentials.effective_uid);
+					gid = static_cast<int32_t>(credentials.effective_gid);
+				}
+			}
 		}
-	} else {
-		code = -ESRCH;
 	}
 
 	_sendReply(code, uid, gid);

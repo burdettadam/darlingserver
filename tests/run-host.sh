@@ -15,6 +15,7 @@
 #              link the real task credential state with a pthread task lock.
 #   process_credentials links that implementation to the real Process::credentials method,
 #              with a forced task replacement while the credential operation waits.
+#   legacy_uidgid uses that same fixture with the real legacy RPC query/rejection handler.
 #   process_fork_architecture  includes the Process constructor cut out of <source-root>/src/process.cpp
 #              (tests/host/process-ctor-inc.sh) and checks which architecture a new process's task gets.
 #   process_state  includes closeInheritedFds() and sanitizeProcessState() cut out of
@@ -85,13 +86,15 @@ case $test in
 		sh "$here/host/process-ctor-inc.sh" "$root" "$work/process_ctor.inc"
 		$cxx $flags -DPROCESS_CTOR_INC="\"$work/process_ctor.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
-	process_credentials)
+	process_credentials|legacy_uidgid)
+		if [ "$test" = legacy_uidgid ]; then arg=legacy; fi
 		"$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::credentials > "$work/process_credentials.inc"
+		"$here/host/extract-static.sh" "$root/src/call.cpp" DarlingServer::Call::Uidgid::processCall > "$work/uidgid_call.inc"
 		$cc -std=gnu11 -g -O0 -pthread -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
 			-I"$here/host/credentials-stubs" -I"$root/duct-tape/include" -I"$root/include" \
 			-c -o "$work/task-credentials.o" "$root/duct-tape/src/task-credentials.c"
 		$cxx $flags -pthread -I"$here/host/credentials-stubs" -I"$root/duct-tape/include" -I"$root/include" \
-			-DPROCESS_CREDENTIALS_INC="\"$work/process_credentials.inc\"" -o "$work/t" \
+			-DPROCESS_CREDENTIALS_INC="\"$work/process_credentials.inc\"" -DUIDGID_CALL_INC="\"$work/uidgid_call.inc\"" -o "$work/t" \
 			"$here/host/process_credentials_test.cpp" "$work/task-credentials.o"
 		;;
 	process_state)

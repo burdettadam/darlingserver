@@ -141,11 +141,21 @@ add_custom_command(
 	VERBATIM
 )
 dserver_host_test(process_credentials SOURCES ${host}/process_credentials_test.cpp
-	${root}/duct-tape/src/task-credentials.c ${gen}/process_credentials.inc)
+	${root}/duct-tape/src/task-credentials.c ${gen}/process_credentials.inc ${gen}/uidgid_call.inc)
 target_include_directories(dserver_process_credentials_test BEFORE PRIVATE
 	${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
-target_compile_definitions(dserver_process_credentials_test PRIVATE PROCESS_CREDENTIALS_INC="${gen}/process_credentials.inc")
-set_tests_properties(darlingserver_process_credentials PROPERTIES TIMEOUT 25)
+target_compile_definitions(dserver_process_credentials_test PRIVATE
+	PROCESS_CREDENTIALS_INC="${gen}/process_credentials.inc" UIDGID_CALL_INC="${gen}/uidgid_call.inc")
+add_custom_command(
+	OUTPUT ${gen}/uidgid_call.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/uidgid_call.inc
+		${host}/extract-static.sh ${root}/src/call.cpp DarlingServer::Call::Uidgid::processCall
+	DEPENDS ${host}/extract-static.sh ${root}/src/call.cpp
+	VERBATIM
+)
+add_test(NAME darlingserver_legacy_uidgid COMMAND dserver_process_credentials_test legacy)
+set_tests_properties(darlingserver_process_credentials darlingserver_legacy_uidgid PROPERTIES TIMEOUT 25)
 add_custom_command(
 	OUTPUT ${gen}/microthread.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}

@@ -1,4 +1,4 @@
-// The real Process::credentials method and task-credentials.c, with the existing
+// The real Process::credentials, Call::Uidgid and task-credentials.c, with the existing
 // pthread task fixture. Task replacement stands in for notifyCheckin's exclusive
 // Process-lock boundary; no host credentials or guest process are changed.
 #include <darlingserver/duct-tape/task.h>
@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -21,6 +22,22 @@ struct Process {
 	dtape_task_t* _dtapeTask;
 	bool _dead = false;
 	int credentials(uint32_t, uint32_t, uint32_t, dtape_credentials_t&);
+};
+struct Thread {
+	std::shared_ptr<Process> owner;
+	std::shared_ptr<Process> process() { return owner; }
+};
+struct Call {
+	struct Uidgid {
+		std::weak_ptr<Thread> _thread;
+		struct { int new_uid = -1, new_gid = -1; } _body;
+		int code = 1, uid = 1, gid = 1;
+		unsigned replies = 0;
+		void _sendReply(int result, int user, int group) {
+			code = result; uid = user; gid = group; ++replies;
+		}
+		void processCall();
+	};
 };
 }
 
@@ -67,6 +84,7 @@ extern "C" void dtape_sq_task_tokens_changed(dtape_task_t* task) {
 }
 
 #include PROCESS_CREDENTIALS_INC
+#include UIDGID_CALL_INC
 
 static int failures;
 #define CHECK(condition, message) do { \
@@ -172,16 +190,89 @@ static void testCompletedBeforeExec() {
 	pthread_mutex_destroy(&replacement.xnu_task.lock);
 }
 
-int main() {
+static void testLegacyUidgid() {
+	dtape_task_t task;
+	newTask(task);
+	auto process = std::make_shared<DarlingServer::Process>();
+	process->_dtapeTask = &task;
+	auto thread = std::make_shared<DarlingServer::Thread>();
+	thread->owner = process;
+	DarlingServer::Call::Uidgid call{thread};
+
+	// Distinct real/effective/saved IDs expose collapsing a tuple even when the
+	// requested effective ID is unchanged. Repeat for an already privileged caller.
+	for (const dtape_credentials_t initial : {
+		dtape_credentials_t{501, 502, 503, 20, 21, 22},
+		dtape_credentials_t{501, 0, 0, 20, 0, 0},
+	}) {
+		task.credentials = initial;
+		call._body = {-1, -1};
+		call.processCall();
+		CHECK(call.code == 0 && call.uid == static_cast<int32_t>(initial.effective_uid) &&
+			call.gid == static_cast<int32_t>(initial.effective_gid),
+			"a legacy query returns the effective pair from the current task");
+		CHECK(std::memcmp(&task.credentials, &initial, sizeof(initial)) == 0 && task.references == 1,
+			"a legacy query preserves all six IDs and releases its task reference");
+
+		const security_token_t security = task.xnu_task.sec_token;
+		const audit_token_t audit = task.xnu_task.audit_token;
+		for (const auto request : {
+			decltype(call._body){0, -1}, decltype(call._body){-1, 0},
+			decltype(call._body){0, 0}, decltype(call._body){-2, INT32_MIN},
+			decltype(call._body){static_cast<int32_t>(initial.effective_uid), static_cast<int32_t>(initial.effective_gid)},
+		}) {
+			task.credentials = initial;
+			task.xnu_task.sec_token = security;
+			task.xnu_task.audit_token = audit;
+			task.notifications = 0;
+			unsigned replies = call.replies;
+			call._body = request;
+			call.processCall();
+			CHECK(call.replies == replies + 1 && call.code == -EOPNOTSUPP && call.uid == -1 && call.gid == -1,
+				"every legacy mutation is rejected, including root and unchanged effective IDs");
+			CHECK(std::memcmp(&task.credentials, &initial, sizeof(initial)) == 0 &&
+				std::memcmp(&task.xnu_task.sec_token, &security, sizeof(security)) == 0 &&
+				std::memcmp(&task.xnu_task.audit_token, &audit, sizeof(audit)) == 0 && task.notifications == 0,
+				"a rejected legacy write preserves IDs, both tokens and notification state");
+		}
+	}
+
+	task.credentials.effective_uid = UINT32_MAX - 1;
+	task.credentials.effective_gid = UINT32_C(0x80000000);
+	call._body = {-1, -1};
+	call.processCall();
+	CHECK(call.code == 0 && static_cast<uint32_t>(call.uid) == UINT32_MAX - 1 &&
+		static_cast<uint32_t>(call.gid) == UINT32_C(0x80000000),
+		"legacy query replies preserve high unsigned ID bit patterns");
+
+	process->_dead = true;
+	call.processCall();
+	CHECK(call.code == -ESRCH && call.uid == -1 && call.gid == -1,
+		"a legacy query uses the Process liveness check instead of a raw task pointer");
+	thread->owner.reset();
+	call.processCall();
+	CHECK(call.code == -ESRCH, "a missing process is rejected");
+	thread.reset();
+	call.processCall();
+	CHECK(call.code == -ESRCH, "an expired thread is rejected");
+	CHECK(task.references == 1, "legacy requests leave no retained task reference");
+	pthread_mutex_destroy(&task.xnu_task.lock);
+}
+
+int main(int argc, char** argv) {
 	// A regression holding the native Process lock while waiting must fail,
 	// rather than hang the host test runner indefinitely.
 	alarm(20);
-	testRetry(Race::Replacement);
-	testRetry(Race::Death);
-	testRetry(Race::MissingTask);
-	testCompletedBeforeExec();
-	CHECK(notificationsUnlocked, "token notification runs after releasing task and Process locks");
-	CHECK(finalReleaseUnlocked, "final task release runs after releasing the Process lock");
+	if (argc == 2 && std::strcmp(argv[1], "legacy") == 0) {
+		testLegacyUidgid();
+	} else {
+		testRetry(Race::Replacement);
+		testRetry(Race::Death);
+		testRetry(Race::MissingTask);
+		testCompletedBeforeExec();
+		CHECK(notificationsUnlocked, "token notification runs after releasing task and Process locks");
+		CHECK(finalReleaseUnlocked, "final task release runs after releasing the Process lock");
+	}
 	std::printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
 	return failures != 0;
 }
