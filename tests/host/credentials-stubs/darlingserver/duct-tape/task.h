@@ -1,6 +1,7 @@
 // Host stand-in for the task container. The credentials type and implementation are real.
 #pragma once
 #include <pthread.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <darlingserver/duct-tape/credentials.h>
 
@@ -20,7 +21,14 @@ struct dtape_task {
 	dtape_credentials_t credentials;
 	struct task xnu_task;
 	unsigned int notifications;
+	unsigned int references;
 };
+
+static inline bool lck_mtx_try_lock(pthread_mutex_t* lock) {
+	int result = pthread_mutex_trylock(lock);
+	if (result != 0 && result != EBUSY) abort();
+	return result == 0;
+}
 
 static inline void task_lock(struct task* task) {
 	if (pthread_mutex_lock(&task->lock) != 0) abort();
@@ -30,4 +38,10 @@ static inline void task_unlock(struct task* task) {
 	if (pthread_mutex_unlock(&task->lock) != 0) abort();
 }
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 void dtape_task_initialize_credentials(dtape_task_t* task, dtape_task_t* parent);
+#ifdef __cplusplus
+}
+#endif

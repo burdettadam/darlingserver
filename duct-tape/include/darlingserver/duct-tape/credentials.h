@@ -38,6 +38,20 @@ typedef enum dtape_credential_status {
 dtape_credential_status_t dtape_task_credentials(dtape_task_t* task, uint32_t operation,
 	uint32_t first, uint32_t second, dtape_credentials_t* credentials);
 
+// Coordinate a current-task operation with the server's Process lock. Try never
+// suspends; on success it holds the same task lock used by all credential writers.
+// Wait may suspend and must be called with no native server lock held. The caller
+// retains task throughout and retries current-task selection after waiting.
+bool dtape_task_try_lock_credentials(dtape_task_t* task);
+void dtape_task_unlock_credentials(dtape_task_t* task);
+void dtape_task_wait_for_credentials(dtape_task_t* task);
+
+// Apply the same validated operation while the caller holds the credential lock.
+// Publish a changed token view only after releasing both task and Process locks.
+dtape_credential_status_t dtape_task_credentials_locked(dtape_task_t* task, uint32_t operation,
+	uint32_t first, uint32_t second, dtape_credentials_t* credentials, bool* publish);
+void dtape_task_publish_credentials(dtape_task_t* task);
+
 // Call only after a guest exec has succeeded and any set-ID transition is complete.
 // Failed exec attempts leave the saved IDs unchanged.
 void dtape_task_credentials_on_exec(dtape_task_t* task);

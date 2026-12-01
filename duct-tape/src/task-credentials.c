@@ -3,11 +3,10 @@
 #include <darlingserver/duct-tape/mach_sq.h>
 #include <darlingserver/rpc-supplement.h>
 
-dtape_credential_status_t dtape_task_credentials(dtape_task_t* task, uint32_t operation,
-	uint32_t first, uint32_t second, dtape_credentials_t* credentials) {
+dtape_credential_status_t dtape_task_credentials_locked(dtape_task_t* task, uint32_t operation,
+	uint32_t first, uint32_t second, dtape_credentials_t* credentials, bool* publish) {
 	dtape_credential_status_t status = dtape_credential_success;
-	bool publish = false;
-	task_lock(&task->xnu_task);
+	*publish = false;
 	dtape_credentials_t next = task->credentials;
 
 	if (operation == dserver_credential_get) {
@@ -39,7 +38,7 @@ dtape_credential_status_t dtape_task_credentials(dtape_task_t* task, uint32_t op
 		}
 
 		if (status == dtape_credential_success) {
-			publish = task->xnu_task.sec_token.val[0] != next.effective_uid ||
+			*publish = task->xnu_task.sec_token.val[0] != next.effective_uid ||
 				task->xnu_task.sec_token.val[1] != next.effective_gid ||
 				task->xnu_task.audit_token.val[1] != next.effective_uid ||
 				task->xnu_task.audit_token.val[2] != next.effective_gid ||
@@ -56,8 +55,33 @@ dtape_credential_status_t dtape_task_credentials(dtape_task_t* task, uint32_t op
 	}
 
 	*credentials = task->credentials;
+	return status;
+}
+
+bool dtape_task_try_lock_credentials(dtape_task_t* task) {
+	return lck_mtx_try_lock(&task->xnu_task.lock);
+}
+
+void dtape_task_unlock_credentials(dtape_task_t* task) {
 	task_unlock(&task->xnu_task);
-	if (publish) dtape_sq_task_tokens_changed(task);
+}
+
+void dtape_task_wait_for_credentials(dtape_task_t* task) {
+	task_lock(&task->xnu_task);
+	task_unlock(&task->xnu_task);
+}
+
+void dtape_task_publish_credentials(dtape_task_t* task) {
+	dtape_sq_task_tokens_changed(task);
+}
+
+dtape_credential_status_t dtape_task_credentials(dtape_task_t* task, uint32_t operation,
+	uint32_t first, uint32_t second, dtape_credentials_t* credentials) {
+	bool publish;
+	task_lock(&task->xnu_task);
+	dtape_credential_status_t status = dtape_task_credentials_locked(task, operation, first, second, credentials, &publish);
+	task_unlock(&task->xnu_task);
+	if (publish) dtape_task_publish_credentials(task);
 	return status;
 }
 

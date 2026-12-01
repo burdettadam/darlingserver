@@ -13,6 +13,8 @@
 #              <sys/csr.h> comes from the imported XNU headers.
 #   task_credentials / task_credential_tokens / credential_operations
 #              link the real task credential state with a pthread task lock.
+#   process_credentials links that implementation to the real Process::credentials method,
+#              with a forced task replacement while the credential operation waits.
 #   process_fork_architecture  includes the Process constructor cut out of <source-root>/src/process.cpp
 #              (tests/host/process-ctor-inc.sh) and checks which architecture a new process's task gets.
 #   process_state  includes closeInheritedFds() and sanitizeProcessState() cut out of
@@ -82,6 +84,15 @@ case $test in
 	process_fork_architecture)
 		sh "$here/host/process-ctor-inc.sh" "$root" "$work/process_ctor.inc"
 		$cxx $flags -DPROCESS_CTOR_INC="\"$work/process_ctor.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	process_credentials)
+		"$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::credentials > "$work/process_credentials.inc"
+		$cc -std=gnu11 -g -O0 -pthread -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
+			-I"$here/host/credentials-stubs" -I"$root/duct-tape/include" -I"$root/include" \
+			-c -o "$work/task-credentials.o" "$root/duct-tape/src/task-credentials.c"
+		$cxx $flags -pthread -I"$here/host/credentials-stubs" -I"$root/duct-tape/include" -I"$root/include" \
+			-DPROCESS_CREDENTIALS_INC="\"$work/process_credentials.inc\"" -o "$work/t" \
+			"$here/host/process_credentials_test.cpp" "$work/task-credentials.o"
 		;;
 	process_state)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" closeInheritedFds sanitizeProcessState > "$work/process_state.inc"

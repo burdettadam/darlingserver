@@ -63,10 +63,21 @@ to shared queues after dropping the task lock, matching that notification's
 locking contract. A query alone does not alter the preparation branch's legacy
 token behavior; an accepted typed setter aligns its process's token fields.
 
-`Process::credentials` retains the selected task under the Process lock and
-releases that lock before invoking the task operation. Its managed RPC runs in
-a kernel microthread, where task-reference cleanup can perform IPC teardown.
-The caller holds the Process alive for the operation.
+`Process::credentials` retains and selects the task under a shared Process
+lock. It tries the task credential lock without suspending and, on success,
+holds both locks through validation, mutation and the result snapshot. Exec
+replacement takes the exclusive Process lock, so it either inherits that
+completed transition or precedes selection of the replacement task. A busy
+task lock makes the operation release the Process lock, wait on the retained
+task and retry current-task selection without applying a transition twice.
+This avoids both a successful update lost on a retired task and holding a
+native `std::shared_mutex` across a microthread suspension.
+
+Both locks are released before shared-queue token notification; that callback
+only takes the task lock and then its region lock. Final reference release also
+runs outside the Process lock because task disposal can reenter the Process.
+Its managed RPC runs in a kernel microthread, where reference cleanup can
+perform IPC teardown. The caller holds the Process alive for the operation.
 
 ## Deliberately incomplete pair operations
 
@@ -94,6 +105,18 @@ remaining `darlingserver_task_credentials`. Cases cover each implemented
 transition, both privilege conditions, saved-ID restoration and permanent
 drop, high unsigned IDs, invalid requests, exact error categories, unchanged
 state on failure, token coherence, notification locking and concurrent updates.
+
+`tests/run-host.sh process_credentials` and CTest
+`darlingserver_process_credentials` additionally compile the actual Process
+method with that same task implementation and pthread fixture. They force an
+exec-style replacement while a setter waits, verify that only the replacement
+receives the transition, and cover exit, task removal, both orderings of exec,
+reference cleanup and notification outside the Process lock. A timeout turns a
+native-lock/suspension deadlock into a test failure.
+
+The replacement, publication, exit and removed-task checks all fail against
+the preceding operations implementation, which retained the old task but
+released the Process lock before applying its transition.
 
 These tests use a real pthread lock and the actual task operation implementation;
 they do not run a server or guest. The pending token-activation diagnostic for

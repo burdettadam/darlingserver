@@ -133,6 +133,20 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/process_credentials.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_credentials.inc
+		${host}/extract-static.sh ${root}/src/process.cpp DarlingServer::Process::credentials
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp
+	VERBATIM
+)
+dserver_host_test(process_credentials SOURCES ${host}/process_credentials_test.cpp
+	${root}/duct-tape/src/task-credentials.c ${gen}/process_credentials.inc)
+target_include_directories(dserver_process_credentials_test BEFORE PRIVATE
+	${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
+target_compile_definitions(dserver_process_credentials_test PRIVATE PROCESS_CREDENTIALS_INC="${gen}/process_credentials.inc")
+set_tests_properties(darlingserver_process_credentials PROPERTIES TIMEOUT 25)
+add_custom_command(
 	OUTPUT ${gen}/microthread.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh ${host}/microthread-inc.sh ${root} ${gen}/microthread.inc

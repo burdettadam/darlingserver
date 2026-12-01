@@ -1212,24 +1212,41 @@ uint32_t DarlingServer::Process::guestUID() const {
 };
 
 int DarlingServer::Process::credentials(uint32_t operation, uint32_t first, uint32_t second, dtape_credentials_t& result) {
-	// Retain the selected task across exec replacement without holding the
-	// Process lock while taking a task lock. This runs in a kernel microthread,
-	// where the final reference may perform IPC teardown.
-	std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)> task(nullptr, dtape_task_release);
-	{
-		std::shared_lock lock(_rwlock);
-		if (_dead || !_dtapeTask) return -ESRCH;
-		dtape_task_retain(_dtapeTask);
-		task.reset(_dtapeTask);
-	}
+	for (;;) {
+		// Exec replaces the task under _rwlock. Keep it stable through the
+		// transition, but never suspend a microthread while holding this native
+		// lock. A contended attempt waits outside it, then selects the task again.
+		std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)> task(nullptr, dtape_task_release);
+		dtape_credential_status_t status;
+		bool publish = false;
+		bool applied = false;
+		{
+			std::shared_lock lock(_rwlock);
+			if (_dead || !_dtapeTask) return -ESRCH;
+			dtape_task_retain(_dtapeTask);
+			task.reset(_dtapeTask);
+			if (dtape_task_try_lock_credentials(task.get())) {
+				status = dtape_task_credentials_locked(task.get(), operation, first, second, &result, &publish);
+				dtape_task_unlock_credentials(task.get());
+				applied = true;
+			}
+		}
+		if (!applied) {
+			dtape_task_wait_for_credentials(task.get());
+			continue;
+		}
 
-	switch (dtape_task_credentials(task.get(), operation, first, second, &result)) {
-		case dtape_credential_success: return 0;
-		case dtape_credential_invalid: return -EINVAL;
-		case dtape_credential_denied: return -EPERM;
-		case dtape_credential_unsupported: return -EOPNOTSUPP;
+		// Notification takes the task lock again; final release may retire the
+		// Process context. Both therefore run after releasing _rwlock.
+		if (publish) dtape_task_publish_credentials(task.get());
+		switch (status) {
+			case dtape_credential_success: return 0;
+			case dtape_credential_invalid: return -EINVAL;
+			case dtape_credential_denied: return -EPERM;
+			case dtape_credential_unsupported: return -EOPNOTSUPP;
+		}
+		return -EINVAL;
 	}
-	return -EINVAL;
 };
 
 dserver_cs_state_t DarlingServer::Process::codeSigningState() const {
