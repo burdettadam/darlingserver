@@ -24,6 +24,12 @@ void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_ui
 // Copies all six IDs under the task lock. The caller holds a reference to task.
 void dtape_task_get_credentials(dtape_task_t* task, dtape_credentials_t* credentials);
 
+// Known credential-change taint, read under the task lock. The caller retains
+// task. The current exec path preserves this bit until trusted exec provenance
+// can establish a clean reset; this is not a complete guest issetugid interface.
+// Acquiring the task lock may suspend; do not hold native server locks here.
+bool dtape_task_is_tainted(dtape_task_t* task);
+
 // Internal status values are independent of the host and guest errno namespaces.
 typedef enum dtape_credential_status {
 	dtape_credential_success,

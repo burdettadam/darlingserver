@@ -15,7 +15,7 @@ namespace DarlingServer {
 	struct ForkCredentials {
 		const dtape_fork_credentials_t values;
 		const std::vector<uint32_t> groups;
-		// There is no server-owned taint state yet. Unavailable is not untainted.
+		// The capture path does not yet include stored taint. Unavailable is not untainted.
 		const std::optional<bool> tainted;
 		// The task deleter must schedule its release in a kernel microthread and
 		// keep this Process context alive until that release has completed.

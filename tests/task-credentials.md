@@ -24,6 +24,10 @@ until the RPC, client, lifecycle and privilege changes are tested together.
 existing successful-exec branch in `Process::notifyCheckin()` calls it after
 creating the replacement task. The checkout and failure paths do not call it.
 
+Known ID-change taint is stored and inherited under the same task lock. The
+scope, tests and deliberately incomplete clean-exec reset are documented in
+[credential-taint.md](credential-taint.md).
+
 The process constructor retains its selected parent task while holding the
 parent Process lock. It uses that same retained task for credential/task and
 dyld inheritance. After dropping the Process lock, a scope guard schedules its
@@ -125,7 +129,8 @@ The storage and lifecycle work follows Apple's public
 [setuid manual](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/setuid.2.html),
 [execve manual](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/execve.2.html),
 and [fork manual](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/fork.2).
-The remaining taint requirement is described by the public
+The complete taint contract, including the remaining exec work, is described by
+the public
 [issetugid manual](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/issetugid.2.html).
 The Mach token layouts and kernel-token constants are existing public headers
 already present in this repository. The legacy compatibility assertions come

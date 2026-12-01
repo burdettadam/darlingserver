@@ -62,7 +62,7 @@ references count toward that lifetime. No guessed PID or expiry timer is used.
 
 ## Conditions required before client activation
 
-1. **Finish the state.** Add server-owned taint with the public
+1. **Finish the state.** Capture the stored server-owned taint with the public
    [issetugid(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/issetugid.2.html)
    inheritance contract. Unavailable state must remain distinct from false.
    Define capture/restoration of the other Process state needed by fork, including
