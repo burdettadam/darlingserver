@@ -11,7 +11,8 @@
 #              (tests/host/extract-function.py) against stand-in types (tests/host/call_stubs.hpp).
 #   system_config  links <source-root>/src/system-config.cpp and duct-tape/src/csr.c, compiled unchanged;
 #              <sys/csr.h> comes from the imported XNU headers.
-#   task_credentials / task_credential_tokens  link the real task credential state with a pthread task lock.
+#   task_credentials / task_credential_tokens / credential_operations
+#              link the real task credential state with a pthread task lock.
 #   process_fork_architecture  includes the Process constructor cut out of <source-root>/src/process.cpp
 #              (tests/host/process-ctor-inc.sh) and checks which architecture a new process's task gets.
 #   process_state  includes closeInheritedFds() and sanitizeProcessState() cut out of
@@ -51,10 +52,12 @@ trap 'rm -rf "$work"' EXIT
 
 flags="-std=c++17 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined -I$root/internal-include"
 case $test in
-	task_credentials|task_credential_tokens)
+	task_credentials|task_credential_tokens|credential_operations)
+		credential_test_source=$test
+		if [ "$test" = credential_operations ]; then credential_test_source=task_credentials; arg=operations; fi
 		$cc -std=gnu11 -g -O0 -pthread -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
-			-I"$here/host/credentials-stubs" -I"$root/duct-tape/include" -o "$work/t" \
-			"$here/host/${test}_test.c" "$root/duct-tape/src/task-credentials.c"
+			-I"$here/host/credentials-stubs" -I"$root/duct-tape/include" -I"$root/include" -o "$work/t" \
+			"$here/host/${credential_test_source}_test.c" "$root/duct-tape/src/task-credentials.c"
 		;;
 	message_*)
 		$cxx $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/message.cpp" "$here/host/log_stub.cpp"

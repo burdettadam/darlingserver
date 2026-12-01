@@ -978,6 +978,21 @@ calls = [
 		('rcv_name', 'uint32_t'),
 		('timeout', 'uint32_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
+
+	# Append-only: older RPC numbers must not change. IDs are unsigned wire values,
+	# and the server returns one coherent snapshot after applying the operation.
+	('credentials', [
+		('operation', 'uint32_t'),
+		('first', 'uint32_t'),
+		('second', 'uint32_t'),
+	], [
+		('real_uid', 'uint32_t'),
+		('effective_uid', 'uint32_t'),
+		('saved_uid', 'uint32_t'),
+		('real_gid', 'uint32_t'),
+		('effective_gid', 'uint32_t'),
+		('saved_gid', 'uint32_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

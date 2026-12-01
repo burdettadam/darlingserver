@@ -1211,6 +1211,27 @@ uint32_t DarlingServer::Process::guestUID() const {
 	return static_cast<uint32_t>(uid);
 };
 
+int DarlingServer::Process::credentials(uint32_t operation, uint32_t first, uint32_t second, dtape_credentials_t& result) {
+	// Retain the selected task across exec replacement without holding the
+	// Process lock while taking a task lock. This runs in a kernel microthread,
+	// where the final reference may perform IPC teardown.
+	std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)> task(nullptr, dtape_task_release);
+	{
+		std::shared_lock lock(_rwlock);
+		if (_dead || !_dtapeTask) return -ESRCH;
+		dtape_task_retain(_dtapeTask);
+		task.reset(_dtapeTask);
+	}
+
+	switch (dtape_task_credentials(task.get(), operation, first, second, &result)) {
+		case dtape_credential_success: return 0;
+		case dtape_credential_invalid: return -EINVAL;
+		case dtape_credential_denied: return -EPERM;
+		case dtape_credential_unsupported: return -EOPNOTSUPP;
+	}
+	return -EINVAL;
+};
+
 dserver_cs_state_t DarlingServer::Process::codeSigningState() const {
 	std::shared_lock lock(_rwlock);
 	return _csState;

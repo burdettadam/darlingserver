@@ -1,6 +1,65 @@
 #include <darlingserver/duct-tape/credentials.h>
 #include <darlingserver/duct-tape/task.h>
 #include <darlingserver/duct-tape/mach_sq.h>
+#include <darlingserver/rpc-supplement.h>
+
+dtape_credential_status_t dtape_task_credentials(dtape_task_t* task, uint32_t operation,
+	uint32_t first, uint32_t second, dtape_credentials_t* credentials) {
+	dtape_credential_status_t status = dtape_credential_success;
+	bool publish = false;
+	task_lock(&task->xnu_task);
+	dtape_credentials_t next = task->credentials;
+
+	if (operation == dserver_credential_get) {
+		if (first != 0 || second != 0) status = dtape_credential_invalid;
+	} else if (operation == dserver_credential_setreuid || operation == dserver_credential_setregid) {
+		// Reserved until the Darwin saved-ID contract is established; see the
+		// public-documentation gap in tests/credential-operations.md.
+		status = dtape_credential_unsupported;
+	} else if (operation < dserver_credential_setuid || operation > dserver_credential_setegid ||
+		first == UINT32_MAX || second != 0) {
+		status = dtape_credential_invalid;
+	} else {
+		bool group = operation == dserver_credential_setgid || operation == dserver_credential_setegid;
+		bool effective_only = operation == dserver_credential_seteuid || operation == dserver_credential_setegid;
+		bool privileged = next.effective_uid == 0;
+		uint32_t* real = group ? &next.real_gid : &next.real_uid;
+		uint32_t* effective = group ? &next.effective_gid : &next.effective_uid;
+		uint32_t* saved = group ? &next.saved_gid : &next.saved_uid;
+
+		// Apple's public setuid(2) contract permits committing the current
+		// effective ID as well as a privileged transition. Effective-only calls
+		// preserve real and saved IDs, allowing a temporary drop and restoration.
+		if (!effective_only && (privileged || first == *effective)) {
+			*real = *effective = *saved = first;
+		} else if (privileged || first == *real || first == *effective || first == *saved) {
+			*effective = first;
+		} else {
+			status = dtape_credential_denied;
+		}
+
+		if (status == dtape_credential_success) {
+			publish = task->xnu_task.sec_token.val[0] != next.effective_uid ||
+				task->xnu_task.sec_token.val[1] != next.effective_gid ||
+				task->xnu_task.audit_token.val[1] != next.effective_uid ||
+				task->xnu_task.audit_token.val[2] != next.effective_gid ||
+				task->xnu_task.audit_token.val[3] != next.real_uid ||
+				task->xnu_task.audit_token.val[4] != next.real_gid;
+			task->credentials = next;
+			task->xnu_task.sec_token.val[0] = next.effective_uid;
+			task->xnu_task.sec_token.val[1] = next.effective_gid;
+			task->xnu_task.audit_token.val[1] = next.effective_uid;
+			task->xnu_task.audit_token.val[2] = next.effective_gid;
+			task->xnu_task.audit_token.val[3] = next.real_uid;
+			task->xnu_task.audit_token.val[4] = next.real_gid;
+		}
+	}
+
+	*credentials = task->credentials;
+	task_unlock(&task->xnu_task);
+	if (publish) dtape_sq_task_tokens_changed(task);
+	return status;
+}
 
 void dtape_task_initialize_credentials(dtape_task_t* task, dtape_task_t* parent) {
 	// The new task is not published yet. Inherit one coherent parent snapshot,

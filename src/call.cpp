@@ -668,6 +668,18 @@ void DarlingServer::Call::Uidgid::processCall() {
 	_sendReply(code, uid, gid);
 };
 
+void DarlingServer::Call::Credentials::processCall() {
+	int code = -ESRCH;
+	dtape_credentials_t credentials = {};
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			code = process->credentials(_body.operation, _body.first, _body.second, credentials);
+		}
+	}
+	_sendReply(code, credentials.real_uid, credentials.effective_uid, credentials.saved_uid,
+		credentials.real_gid, credentials.effective_gid, credentials.saved_gid);
+};
+
 void DarlingServer::Call::SetThreadHandles::processCall() {
 	int code = 0;
 

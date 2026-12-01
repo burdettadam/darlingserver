@@ -1,6 +1,7 @@
 // Tests the real task-credentials.c with a pthread task lock. Public contracts and
 // the boundary of this preparation step are recorded in tests/task-credentials.md.
 #include <darlingserver/duct-tape/task.h>
+#include <darlingserver/rpc-supplement.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -159,10 +160,179 @@ static void test_concurrent_snapshot(void) {
 	pthread_mutex_destroy(&parent.xnu_task.lock);
 }
 
-int main(void) {
-	test_initial_and_legacy_state();
-	test_task_copy_and_exec_state();
-	test_concurrent_snapshot();
+static void test_typed_operations(void) {
+	// These independent fixture states represent ordinary, temporarily dropped,
+	// and set-ID execution states. No fixture uses host credential syscalls.
+	const dtape_credentials_t elevated = {501, 0, 0, 20, 80, 80};
+	const dtape_credentials_t dropped = {501, 501, 0, 20, 20, 80};
+	const dtape_credentials_t ordinary = {501, 501, 501, 20, 20, 20};
+	struct transition {
+		const char* description;
+		dtape_credentials_t before;
+		uint32_t operation, first, second;
+		dtape_credential_status_t status;
+		dtape_credentials_t after;
+	} cases[] = {
+		{"GET returns all six distinct IDs", elevated, dserver_credential_get, 0, 0,
+			dtape_credential_success, elevated},
+		{"GET rejects a nonzero first operand", elevated, dserver_credential_get, 1, 0,
+			dtape_credential_invalid, elevated},
+		{"GET rejects a nonzero second operand", elevated, dserver_credential_get, 0, 1,
+			dtape_credential_invalid, elevated},
+		{"unknown operations leave all state unchanged", elevated, UINT32_MAX, 0, 0,
+			dtape_credential_invalid, elevated},
+		{"setuid commits all three user IDs for guest root", elevated, dserver_credential_setuid, 502, 0,
+			dtape_credential_success, {502, 502, 502, 20, 80, 80}},
+		{"seteuid preserves real and saved user IDs", elevated, dserver_credential_seteuid, 501, 0,
+			dtape_credential_success, {501, 501, 0, 20, 80, 80}},
+		{"guest root may set an unrelated effective user ID", elevated, dserver_credential_seteuid, 502, 0,
+			dtape_credential_success, {501, 502, 0, 20, 80, 80}},
+		{"unprivileged setuid to the real ID preserves the saved ID", {501, 502, 503, 20, 20, 20}, dserver_credential_setuid, 501, 0,
+			dtape_credential_success, {501, 501, 503, 20, 20, 20}},
+		{"saved user ID permits restoring effective guest root", dropped, dserver_credential_seteuid, 0, 0,
+			dtape_credential_success, {501, 0, 0, 20, 20, 80}},
+		{"setuid can restore a saved user ID without replacing real or saved IDs", dropped, dserver_credential_setuid, 0, 0,
+			dtape_credential_success, {501, 0, 0, 20, 20, 80}},
+		{"setuid to the current effective user ID permanently commits it", dropped, dserver_credential_setuid, 501, 0,
+			dtape_credential_success, {501, 501, 501, 20, 20, 80}},
+		{"ordinary setuid cannot acquire unrelated identity", ordinary, dserver_credential_setuid, 0, 0,
+			dtape_credential_denied, ordinary},
+		{"ordinary seteuid cannot acquire unrelated identity", ordinary, dserver_credential_seteuid, 502, 0,
+			dtape_credential_denied, ordinary},
+		{"setgid commits all three group IDs for guest root", elevated, dserver_credential_setgid, 81, 0,
+			dtape_credential_success, {501, 0, 0, 81, 81, 81}},
+		{"setegid preserves real and saved group IDs", elevated, dserver_credential_setegid, 20, 0,
+			dtape_credential_success, {501, 0, 0, 20, 20, 80}},
+		{"guest root may set an unrelated effective group ID", elevated, dserver_credential_setegid, 81, 0,
+			dtape_credential_success, {501, 0, 0, 20, 81, 80}},
+		{"unprivileged setgid to the real ID preserves the saved ID", {501, 501, 501, 20, 80, 90}, dserver_credential_setgid, 20, 0,
+			dtape_credential_success, {501, 501, 501, 20, 20, 90}},
+		{"saved group ID permits effective group restoration", dropped, dserver_credential_setegid, 80, 0,
+			dtape_credential_success, {501, 501, 0, 20, 80, 80}},
+		{"setgid can restore a saved group ID without replacing real or saved IDs", dropped, dserver_credential_setgid, 80, 0,
+			dtape_credential_success, {501, 501, 0, 20, 80, 80}},
+		{"setgid to the current effective group ID permanently commits it", dropped, dserver_credential_setgid, 20, 0,
+			dtape_credential_success, {501, 501, 0, 20, 20, 20}},
+		{"group zero alone does not authorize an unrelated group", {501, 501, 501, 20, 0, 0}, dserver_credential_setegid, 81, 0,
+			dtape_credential_denied, {501, 501, 501, 20, 0, 0}},
+		{"ordinary setgid cannot acquire unrelated group", ordinary, dserver_credential_setgid, 80, 0,
+			dtape_credential_denied, ordinary},
+		{"ordinary setegid cannot acquire unrelated group", ordinary, dserver_credential_setegid, 80, 0,
+			dtape_credential_denied, ordinary},
+		{"high unsigned user IDs are not signed-range errors", elevated, dserver_credential_setuid, UINT32_MAX - 1, 0,
+			dtape_credential_success, {UINT32_MAX - 1, UINT32_MAX - 1, UINT32_MAX - 1, 20, 80, 80}},
+		{"high unsigned group IDs are not signed-range errors", elevated, dserver_credential_setgid, UINT32_MAX - 1, 0,
+			dtape_credential_success, {501, 0, 0, UINT32_MAX - 1, UINT32_MAX - 1, UINT32_MAX - 1}},
+		{"setuid rejects the all-ones invalid ID", elevated, dserver_credential_setuid, UINT32_MAX, 0,
+			dtape_credential_invalid, elevated},
+		{"seteuid rejects the all-ones invalid ID", elevated, dserver_credential_seteuid, UINT32_MAX, 0,
+			dtape_credential_invalid, elevated},
+		{"setgid rejects the all-ones invalid ID", elevated, dserver_credential_setgid, UINT32_MAX, 0,
+			dtape_credential_invalid, elevated},
+		{"setegid rejects the all-ones invalid ID", elevated, dserver_credential_setegid, UINT32_MAX, 0,
+			dtape_credential_invalid, elevated},
+		{"single-ID operations reject their reserved operand", elevated, dserver_credential_setuid, 502, 1,
+			dtape_credential_invalid, elevated},
+		{"setreuid remains explicitly unsupported pending its full contract", elevated, dserver_credential_setreuid, UINT32_MAX, 501,
+			dtape_credential_unsupported, elevated},
+		{"setregid remains explicitly unsupported pending its full contract", elevated, dserver_credential_setregid, 20, UINT32_MAX,
+			dtape_credential_unsupported, elevated},
+	};
+	for (size_t index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+		const struct transition* c = &cases[index];
+		dtape_task_t task;
+		new_task(&task, 123, NULL);
+		task.credentials = c->before;
+		task.xnu_task.sec_token = (security_token_t){{c->before.effective_uid, c->before.effective_gid}};
+		task.xnu_task.audit_token = (audit_token_t){{91, c->before.effective_uid, c->before.effective_gid,
+			c->before.real_uid, c->before.real_gid, 123, 92, 93}};
+		security_token_t old_security = task.xnu_task.sec_token;
+		audit_token_t old_audit = task.xnu_task.audit_token;
+		dtape_credentials_t result;
+		dtape_credential_status_t status = dtape_task_credentials(&task, c->operation, c->first, c->second, &result);
+		CHECK(status == c->status && equal_credentials(&result, &c->after) &&
+			equal_credentials(&task.credentials, &c->after), c->description);
+		CHECK(task.xnu_task.sec_token.val[0] == result.effective_uid &&
+			task.xnu_task.sec_token.val[1] == result.effective_gid &&
+			task.xnu_task.audit_token.val[1] == result.effective_uid &&
+			task.xnu_task.audit_token.val[2] == result.effective_gid &&
+			task.xnu_task.audit_token.val[3] == result.real_uid &&
+			task.xnu_task.audit_token.val[4] == result.real_gid &&
+			task.xnu_task.audit_token.val[0] == 91 && task.xnu_task.audit_token.val[5] == 123 &&
+			task.xnu_task.audit_token.val[6] == 92 && task.xnu_task.audit_token.val[7] == 93,
+			"credential tokens agree and unrelated audit fields are preserved");
+		bool tokens_changed = memcmp(&old_security, &task.xnu_task.sec_token, sizeof(old_security)) != 0 ||
+			memcmp(&old_audit, &task.xnu_task.audit_token, sizeof(old_audit)) != 0;
+		CHECK(task.notifications == (unsigned int)tokens_changed,
+			"only a token change publishes a shared-queue notification after unlocking");
+		pthread_mutex_destroy(&task.xnu_task.lock);
+	}
+}
+
+static void* change_effective_uid(void* context) {
+	dtape_task_t* task = context;
+	for (int index = 0; index < 20000; ++index) {
+		dtape_credentials_t result;
+		if (dtape_task_credentials(task, dserver_credential_seteuid, (index & 1) ? 501 : 502, 0, &result) !=
+			dtape_credential_success || result.real_uid != 501 || result.saved_uid != 502) abort();
+	}
+	return NULL;
+}
+
+static void test_typed_lifecycle_and_publication(void) {
+	dtape_task_t task;
+	new_task(&task, 71, NULL);
+	dtape_credentials_t result;
+	// A read alone must not activate new token semantics for legacy clients.
+	dtape_task_uidgid(&task, 501, 20, NULL, NULL);
+	security_token_t legacy_token = task.xnu_task.sec_token;
+	CHECK(dtape_task_credentials(&task, dserver_credential_get, 0, 0, &result) == dtape_credential_success &&
+		memcmp(&legacy_token, &task.xnu_task.sec_token, sizeof(legacy_token)) == 0,
+		"typed reads preserve the legacy token state during preparation");
+	CHECK(dtape_task_credentials(&task, dserver_credential_seteuid, 501, 0, &result) == dtape_credential_success &&
+		task.xnu_task.sec_token.val[0] == 501 && task.xnu_task.sec_token.val[1] == 20 &&
+		task.xnu_task.audit_token.val[3] == 501 && task.xnu_task.audit_token.val[4] == 20,
+		"an accepted typed setter publishes aligned tokens even when IDs do not change");
+	// An explicit fixture represents entry from a future validated set-ID exec.
+	task.credentials = (dtape_credentials_t){501, 0, 0, 20, 20, 20};
+	CHECK(dtape_task_credentials(&task, dserver_credential_seteuid, 501, 0, &result) == dtape_credential_success &&
+		dtape_task_credentials(&task, dserver_credential_seteuid, 0, 0, &result) == dtape_credential_success,
+		"a temporary drop can restore its saved guest root identity");
+	CHECK(dtape_task_credentials(&task, dserver_credential_setuid, 501, 0, &result) == dtape_credential_success &&
+		dtape_task_credentials(&task, dserver_credential_seteuid, 0, 0, &result) == dtape_credential_denied &&
+		result.real_uid == 501 && result.effective_uid == 501 && result.saved_uid == 501,
+		"a permanent drop cannot restore its former saved guest root identity");
+
+	task.credentials = (dtape_credentials_t){501, 501, 502, 20, 20, 20};
+	pthread_t writer;
+	if (pthread_create(&writer, NULL, change_effective_uid, &task) != 0) abort();
+	bool coherent = true;
+	for (int index = 0; index < 20000; ++index) {
+		// Observe both views under their actual shared lock, while the real
+		// operation implementation updates them on another native thread.
+		task_lock(&task.xnu_task);
+		const dtape_credentials_t* c = &task.credentials;
+		if (c->real_uid != 501 || c->saved_uid != 502 ||
+			(c->effective_uid != 501 && c->effective_uid != 502) ||
+			task.xnu_task.sec_token.val[0] != c->effective_uid ||
+			task.xnu_task.audit_token.val[1] != c->effective_uid ||
+			task.xnu_task.audit_token.val[3] != c->real_uid) coherent = false;
+		task_unlock(&task.xnu_task);
+	}
+	if (pthread_join(writer, NULL) != 0) abort();
+	CHECK(coherent, "concurrent typed transitions publish coherent state and credential tokens");
+	pthread_mutex_destroy(&task.xnu_task.lock);
+}
+
+int main(int argc, char** argv) {
+	if (argc > 1 && strcmp(argv[1], "operations") == 0) {
+		test_typed_operations();
+		test_typed_lifecycle_and_publication();
+	} else {
+		test_initial_and_legacy_state();
+		test_task_copy_and_exec_state();
+		test_concurrent_snapshot();
+	}
 	printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
 	return failures != 0;
 }

@@ -19,6 +19,20 @@ extern "C" {
 // Like Linux's ERESTARTSYS (the same value), it never reaches the application: the RPC wrapper retries.
 #define DSERVER_RPC_RESTART 512
 
+// The credentials RPC applies an operation to the caller's server-owned state.
+// GET uses two zero operands. Single-ID operations use first and require second
+// to be zero. Pair operations currently return EOPNOTSUPP; their intended
+// unchanged-ID operand is UINT32_MAX. See tests/credential-operations.md.
+enum dserver_credential_operation {
+	dserver_credential_get = 0,
+	dserver_credential_setuid = 1,
+	dserver_credential_seteuid = 2,
+	dserver_credential_setgid = 3,
+	dserver_credential_setegid = 4,
+	dserver_credential_setreuid = 5,
+	dserver_credential_setregid = 6,
+};
+
 //
 // kqueue channels
 //

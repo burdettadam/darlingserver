@@ -318,6 +318,10 @@ namespace DarlingServer {
 		 */
 		uint32_t guestUID() const;
 
+		// Called in a managed RPC's microthread. Returns zero or a negative host
+		// errno, with the complete resulting state supplied by the task operation.
+		int credentials(uint32_t operation, uint32_t first, uint32_t second, dtape_credentials_t& result);
+
 		/**
 		 * The process's code signing state.
 		 */
