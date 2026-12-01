@@ -2,8 +2,11 @@
 
 This branch supplies a server-owned snapshot and a descriptor lifetime primitive.
 It does **not** add or activate a fork RPC, register a child, replace the existing
-fork wait, or establish that a complete guest fork works. Real snapshots have no
-taint value yet, and `consume` rejects them as `IncompleteCredentials`.
+fork wait, or establish that a complete guest fork works. Real snapshots include
+the stored sticky credential-change taint. That state is conservative: trusted
+set-ID exec and clean-exec reset remain incomplete, as described in
+[credential-taint.md](credential-taint.md). A snapshot with unavailable taint
+still fails consumption as `IncompleteCredentials`.
 
 ## Authority boundary
 
@@ -32,14 +35,17 @@ The native test demonstrates deliberate transfer and concurrent inheritance.
 
 `Process::tryCaptureForkCredentials` holds the Process shared lock while trying
 the current task's credential lock without suspension. The Process lock freezes
-task selection and supplementary groups; the task lock freezes all six IDs and
-both Mach tokens. A busy task returns `-EAGAIN`; callers must release native
-locks before waiting and retry the current selection. An exited parent returns
+task selection and supplementary groups; the task lock freezes all six IDs,
+both Mach tokens and the stored sticky taint. The same locked copy supplies the
+taint value; a separate `dtape_task_is_tainted` call could observe another epoch
+and can suspend, so it is not used under the Process lock. A busy task returns
+`-EAGAIN`; callers must release native locks before waiting and retry the current
+selection. An exited parent returns
 `-ESRCH`. The successful copy is the credential linearization point.
 
-The snapshot retains the selected task and Process context. Later credential or
-group changes, task replacement, or removal of the parent from the registry do
-not change that snapshot. Its task deleter schedules `dtape_task_release` through
+The snapshot retains the selected task and Process context. Later credential,
+taint or group changes, task replacement, or removal of the parent from the
+registry do not change that snapshot. Its task deleter schedules `dtape_task_release` through
 `Thread::kernelAsync`, keeping the Process context through that release.
 
 `ForkReservation` creates both pipe endpoints with `O_CLOEXEC`. It keeps the read
@@ -62,9 +68,11 @@ references count toward that lifetime. No guessed PID or expiry timer is used.
 
 ## Conditions required before client activation
 
-1. **Finish the state.** Capture the stored server-owned taint with the public
+1. **Finish the state.** Stored ID-change taint is captured. Complete the trusted
+   set-ID/clean-exec behavior described by the public
    [issetugid(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/issetugid.2.html)
-   inheritance contract. Unavailable state must remain distinct from false.
+   contract, and install the captured state in the child. Unavailable state must
+   remain distinct from false.
    Define capture/restoration of the other Process state needed by fork, including
    architecture, vchroot, code-signing state, executable identity and special ports.
    Retaining a parent Process does not make its mutable post-exec fields a snapshot.
@@ -159,7 +167,10 @@ concurrent consumption, queued and inherited FD lifetime, dropped replies,
 explicit delegation, and absent-taint rejection. The second compiles the real
 Process capture and credential-copy code with a native task-lock container and
 instrumented task references/kernel scheduling. It checks contention, immutable
-capture across replacement, parent death, and final release context.
+capture across replacement, parent death, and final release context. A real
+credential setter runs at a forced task-unlock boundary, checking that a snapshot
+gets the old IDs and old taint together while the next gets the new IDs and taint.
+Omitting taint or reading it in a separate epoch fails that regression.
 
 These host results are not guest activation results. Before activation, add and
 run guest contracts for normal/failed/concurrent fork, parent death before and

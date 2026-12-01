@@ -14,7 +14,8 @@ int DarlingServer::Process::tryCaptureForkCredentials(std::shared_ptr<const Fork
 	auto task = _dtapeTask;
 	if (!dtape_task_try_lock_credentials(task)) return -EAGAIN;
 	dtape_fork_credentials_t values;
-	dtape_task_copy_fork_credentials_locked(task, &values);
+	bool tainted;
+	dtape_task_copy_fork_credentials_locked(task, &values, &tainted);
 	dtape_task_unlock_credentials(task);
 	dtape_task_retain(task);
 	lock.unlock();
@@ -25,7 +26,7 @@ int DarlingServer::Process::tryCaptureForkCredentials(std::shared_ptr<const Fork
 		Thread::kernelAsync([retainedTask, parent] { dtape_task_release(retainedTask); });
 	});
 	output = std::make_shared<const ForkCredentials>(ForkCredentials{
-		values, std::move(groups), std::nullopt, std::move(retained), std::move(parent)
+		values, std::move(groups), tainted, std::move(retained), std::move(parent)
 	});
 	return 0;
 }
