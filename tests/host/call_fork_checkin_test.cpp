@@ -31,7 +31,6 @@ static Message dummy(pid_t pid) {
 	return m;
 }
 
-// the stand-in call table has no Checkin call, so building it throws after the process is registered
 static void send(Message m) {
 	try { Call::callFromMessage(std::move(m)); } catch (const std::exception&) {}
 }
