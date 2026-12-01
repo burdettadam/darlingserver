@@ -11,7 +11,7 @@
 #              (tests/host/extract-function.py) against stand-in types (tests/host/call_stubs.hpp).
 #   system_config  links <source-root>/src/system-config.cpp and duct-tape/src/csr.c, compiled unchanged;
 #              <sys/csr.h> comes from the imported XNU headers.
-#   task_credentials / task_credential_tokens / credential_operations
+#   task_credentials / task_credential_tokens / credential_operations / credential_taint
 #              link the real task credential state with a pthread task lock.
 #   process_credentials links that implementation to the real Process::credentials method,
 #              with a forced task replacement while the credential operation waits.
@@ -54,9 +54,10 @@ trap 'rm -rf "$work"' EXIT
 
 flags="-std=c++17 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined -I$root/internal-include"
 case $test in
-	task_credentials|task_credential_tokens|credential_operations)
+	task_credentials|task_credential_tokens|credential_operations|credential_taint)
 		credential_test_source=$test
 		if [ "$test" = credential_operations ]; then credential_test_source=task_credentials; arg=operations; fi
+		if [ "$test" = credential_taint ]; then credential_test_source=task_credentials; arg=taint; fi
 		$cc -std=gnu11 -g -O0 -pthread -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
 			-I"$here/host/credentials-stubs" -I"$root/duct-tape/include" -I"$root/include" -o "$work/t" \
 			"$here/host/${credential_test_source}_test.c" "$root/duct-tape/src/task-credentials.c"

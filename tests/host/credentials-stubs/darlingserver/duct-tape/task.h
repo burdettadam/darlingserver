@@ -19,6 +19,7 @@ struct task {
 struct dtape_task {
 	uint32_t saved_pid;
 	dtape_credentials_t credentials;
+	bool credentials_tainted;
 	struct task xnu_task;
 	unsigned int notifications;
 	unsigned int references;

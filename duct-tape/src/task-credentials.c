@@ -3,6 +3,12 @@
 #include <darlingserver/duct-tape/mach_sq.h>
 #include <darlingserver/rpc-supplement.h>
 
+static bool credentials_differ(const dtape_credentials_t* before, const dtape_credentials_t* after) {
+	return before->real_uid != after->real_uid || before->effective_uid != after->effective_uid ||
+		before->saved_uid != after->saved_uid || before->real_gid != after->real_gid ||
+		before->effective_gid != after->effective_gid || before->saved_gid != after->saved_gid;
+}
+
 dtape_credential_status_t dtape_task_credentials_locked(dtape_task_t* task, uint32_t operation,
 	uint32_t first, uint32_t second, dtape_credentials_t* credentials, bool* publish) {
 	dtape_credential_status_t status = dtape_credential_success;
@@ -38,6 +44,10 @@ dtape_credential_status_t dtape_task_credentials_locked(dtape_task_t* task, uint
 		}
 
 		if (status == dtape_credential_success) {
+			// Apple's public issetugid(2) contract makes any real/effective/saved
+			// ID change sticky until a qualifying exec. A no-op is not a change.
+			// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/issetugid.2.html
+			task->credentials_tainted |= credentials_differ(&task->credentials, &next);
 			*publish = task->xnu_task.sec_token.val[0] != next.effective_uid ||
 				task->xnu_task.sec_token.val[1] != next.effective_gid ||
 				task->xnu_task.audit_token.val[1] != next.effective_uid ||
@@ -91,11 +101,13 @@ void dtape_task_initialize_credentials(dtape_task_t* task, dtape_task_t* parent)
 	if (parent) {
 		task_lock(&parent->xnu_task);
 		task->credentials = parent->credentials;
+		task->credentials_tainted = parent->credentials_tainted;
 		task->xnu_task.sec_token = parent->xnu_task.sec_token;
 		task->xnu_task.audit_token = parent->xnu_task.audit_token;
 		task_unlock(&parent->xnu_task);
 	} else {
 		task->credentials = (dtape_credentials_t){0};
+		task->credentials_tainted = false;
 		task->xnu_task.sec_token = KERNEL_SECURITY_TOKEN;
 		task->xnu_task.audit_token = KERNEL_AUDIT_TOKEN;
 	}
@@ -108,17 +120,28 @@ void dtape_task_get_credentials(dtape_task_t* task, dtape_credentials_t* credent
 	task_unlock(&task->xnu_task);
 }
 
+bool dtape_task_is_tainted(dtape_task_t* task) {
+	task_lock(&task->xnu_task);
+	bool tainted = task->credentials_tainted;
+	task_unlock(&task->xnu_task);
+	return tainted;
+}
+
 void dtape_task_credentials_on_exec(dtape_task_t* task) {
 	// execve preserves real IDs and records the resulting effective IDs as saved
 	// IDs: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/execve.2.html
 	task_lock(&task->xnu_task);
 	task->credentials.saved_uid = task->credentials.effective_uid;
 	task->credentials.saved_gid = task->credentials.effective_gid;
+	// Preserve known taint. This caller has no trusted set-ID/clean-exec
+	// provenance, so equal IDs alone cannot establish the documented reset.
+	// TODO: apply the clean-exec reset with authoritative exec policy.
 	task_unlock(&task->xnu_task);
 }
 
 void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_uid, int* old_gid) {
 	task_lock(&task->xnu_task);
+	dtape_credentials_t previous = task->credentials;
 	if (old_uid) {
 		*old_uid = task->credentials.effective_uid;
 	}
@@ -140,6 +163,7 @@ void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_ui
 		task->credentials.saved_gid = (uint32_t)new_gid;
 		task->xnu_task.audit_token.val[2] = (uint32_t)new_gid;
 	}
+	task->credentials_tainted |= credentials_differ(&previous, &task->credentials);
 	// Keep the legacy security token and real-ID audit fields unchanged here.
 	// Aligning those views also changes Mach authorization and belongs with
 	// the coordinated activation of separate credential operations.

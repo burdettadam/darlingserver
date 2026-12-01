@@ -151,11 +151,11 @@ static void test_concurrent_snapshot(void) {
 		dtape_task_get_credentials(&parent, &snapshot);
 		if (!coherent_pair(&snapshot)) snapshots_ok = 0;
 		dtape_task_initialize_credentials(&child, &parent);
-		if (!coherent_pair(&child.credentials) || !legacy_effective_ids_match(&child)) child_copies_ok = 0;
+		if (!coherent_pair(&child.credentials) || !legacy_effective_ids_match(&child) || !child.credentials_tainted) child_copies_ok = 0;
 	}
 	if (pthread_join(writer, NULL) != 0) abort();
 	CHECK(snapshots_ok, "concurrent readers never see a partially updated UID/GID tuple");
-	CHECK(child_copies_ok, "task initialization copies credentials and tokens as one coherent snapshot");
+	CHECK(child_copies_ok, "task initialization copies credentials, tokens and taint as one coherent snapshot");
 	pthread_mutex_destroy(&child.xnu_task.lock);
 	pthread_mutex_destroy(&parent.xnu_task.lock);
 }
@@ -252,6 +252,8 @@ static void test_typed_operations(void) {
 		dtape_credential_status_t status = dtape_task_credentials(&task, c->operation, c->first, c->second, &result);
 		CHECK(status == c->status && equal_credentials(&result, &c->after) &&
 			equal_credentials(&task.credentials, &c->after), c->description);
+		CHECK(dtape_task_is_tainted(&task) == !equal_credentials(&c->before, &c->after),
+			"only an actual successful ID change taints the initially clean fixture");
 		CHECK(task.xnu_task.sec_token.val[0] == result.effective_uid &&
 			task.xnu_task.sec_token.val[1] == result.effective_gid &&
 			task.xnu_task.audit_token.val[1] == result.effective_uid &&
@@ -324,10 +326,102 @@ static void test_typed_lifecycle_and_publication(void) {
 	pthread_mutex_destroy(&task.xnu_task.lock);
 }
 
+static void fixture_credentials(dtape_task_t* task, dtape_credentials_t values) {
+	// Independent unit states isolate which single field changes. This does not
+	// claim that an elevated fixture was reached by a trusted set-ID exec.
+	task->credentials = values;
+	task->xnu_task.sec_token = (security_token_t){{values.effective_uid, values.effective_gid}};
+	task->xnu_task.audit_token.val[1] = values.effective_uid;
+	task->xnu_task.audit_token.val[2] = values.effective_gid;
+	task->xnu_task.audit_token.val[3] = values.real_uid;
+	task->xnu_task.audit_token.val[4] = values.real_gid;
+}
+
+static void test_taint_changes(void) {
+	struct change {
+		const char* description;
+		dtape_credentials_t before;
+		uint32_t operation, value;
+		bool saved_only;
+	} cases[] = {
+		{"changing only the real UID taints", {501, 502, 502, 20, 20, 20}, dserver_credential_setuid, 502, false},
+		{"changing only the effective UID taints", {501, 0, 0, 20, 20, 20}, dserver_credential_seteuid, 501, false},
+		{"changing only the saved UID taints", {501, 501, 0, 20, 20, 20}, dserver_credential_setuid, 501, true},
+		{"changing only the real GID taints", {0, 0, 0, 20, 80, 80}, dserver_credential_setgid, 80, false},
+		{"changing only the effective GID taints", {0, 0, 0, 20, 80, 80}, dserver_credential_setegid, 20, false},
+		{"changing only the saved GID taints", {0, 0, 0, 20, 20, 80}, dserver_credential_setgid, 20, true},
+	};
+	for (size_t index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+		const struct change* c = &cases[index];
+		dtape_task_t task;
+		new_task(&task, 81, NULL);
+		fixture_credentials(&task, c->before);
+		dtape_credentials_t result;
+		CHECK(dtape_task_credentials(&task, c->operation, c->value, 0, &result) == dtape_credential_success &&
+			dtape_task_is_tainted(&task), c->description);
+		if (c->saved_only) CHECK(task.notifications == 0, "saved-ID-only taint does not depend on a token publication");
+		pthread_mutex_destroy(&task.xnu_task.lock);
+
+		new_task(&task, 82, NULL);
+		fixture_credentials(&task, c->before);
+		bool group = c->operation == dserver_credential_setgid || c->operation == dserver_credential_setegid;
+		dtape_task_uidgid(&task, group ? -1 : (int)c->value, group ? (int)c->value : -1, NULL, NULL);
+		CHECK(dtape_task_is_tainted(&task), "legacy collapsed writes also taint a changed real/effective/saved ID");
+		pthread_mutex_destroy(&task.xnu_task.lock);
+	}
+
+	dtape_task_t clean;
+	new_task(&clean, 83, NULL);
+	CHECK(!dtape_task_is_tainted(&clean), "initial task state is untainted");
+	dtape_task_uidgid(&clean, -1, -1, NULL, NULL);
+	dtape_task_uidgid(&clean, 0, 0, NULL, NULL);
+	CHECK(!dtape_task_is_tainted(&clean), "legacy queries and unchanged collapsed IDs do not taint");
+	const uint32_t no_ops[] = {dserver_credential_setuid, dserver_credential_seteuid, dserver_credential_setgid, dserver_credential_setegid};
+	for (size_t index = 0; index < sizeof(no_ops) / sizeof(no_ops[0]); ++index) {
+		dtape_credentials_t result;
+		CHECK(dtape_task_credentials(&clean, no_ops[index], 0, 0, &result) == dtape_credential_success &&
+			!dtape_task_is_tainted(&clean), "a typed no-op, including token alignment, does not taint");
+	}
+	// Production allocation is not zero-filled. Initialization must explicitly
+	// assign this field rather than relying on the host fixture's memset.
+	clean.credentials_tainted = true;
+	dtape_task_initialize_credentials(&clean, NULL);
+	CHECK(!dtape_task_is_tainted(&clean), "initialization explicitly initializes taint even when prior storage was dirty");
+	pthread_mutex_destroy(&clean.xnu_task.lock);
+}
+
+static void test_taint_lifecycle(void) {
+	dtape_task_t parent, child;
+	new_task(&parent, 90, NULL);
+	new_task(&child, 91, &parent);
+	CHECK(!dtape_task_is_tainted(&child), "fork copies an untainted parent as untainted");
+	dtape_credentials_t result;
+	CHECK(dtape_task_credentials(&child, dserver_credential_seteuid, 501, 0, &result) == dtape_credential_success &&
+		dtape_task_is_tainted(&child) && !dtape_task_is_tainted(&parent), "child ID changes taint the child independently of its parent");
+	CHECK(dtape_task_credentials(&child, dserver_credential_seteuid, 0, 0, &result) == dtape_credential_success &&
+		dtape_task_is_tainted(&child), "restoring all original IDs does not clear taint");
+	dtape_task_credentials_on_exec(&child);
+	CHECK(dtape_task_is_tainted(&child), "current exec handling conservatively preserves taint even when all IDs match");
+	dtape_task_credentials_on_exec(&parent);
+	CHECK(!dtape_task_is_tainted(&parent), "an unchanged untainted task remains untainted through current exec handling");
+	pthread_mutex_destroy(&child.xnu_task.lock);
+
+	dtape_task_uidgid(&parent, 501, 20, NULL, NULL);
+	new_task(&child, 92, &parent);
+	CHECK(dtape_task_is_tainted(&parent) && dtape_task_is_tainted(&child), "fork inherits legacy credential-change taint");
+	CHECK(dtape_task_credentials(&child, dserver_credential_seteuid, 0, 0, &result) == dtape_credential_denied &&
+		dtape_task_is_tainted(&child), "a rejected call cannot clear existing taint");
+	pthread_mutex_destroy(&child.xnu_task.lock);
+	pthread_mutex_destroy(&parent.xnu_task.lock);
+}
+
 int main(int argc, char** argv) {
 	if (argc > 1 && strcmp(argv[1], "operations") == 0) {
 		test_typed_operations();
 		test_typed_lifecycle_and_publication();
+	} else if (argc > 1 && strcmp(argv[1], "taint") == 0) {
+		test_taint_changes();
+		test_taint_lifecycle();
 	} else {
 		test_initial_and_legacy_state();
 		test_task_copy_and_exec_state();

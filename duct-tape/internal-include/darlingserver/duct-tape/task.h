@@ -31,6 +31,7 @@ struct dtape_task {
 	struct dtape_sq_region* sq_region;
 	// protected, together with the Mach tokens, by xnu_task.lock
 	dtape_credentials_t credentials;
+	bool credentials_tainted;
 	struct task xnu_task;
 };
 
