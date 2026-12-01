@@ -15,6 +15,7 @@
 #              link the real task credential state with a pthread task lock.
 #   process_credentials links that implementation to the real Process::credentials method,
 #              with a forced task replacement while the credential operation waits.
+#   mach_sq_attach includes the real attachment handler and checks global refusal before allocation.
 #   process_fork_architecture  includes the Process constructor cut out of <source-root>/src/process.cpp
 #              (tests/host/process-ctor-inc.sh) and checks which architecture a new process's task gets.
 #   process_state  includes closeInheritedFds() and sanitizeProcessState() cut out of
@@ -94,6 +95,11 @@ case $test in
 		$cxx $flags -pthread -I"$here/host/credentials-stubs" -I"$root/duct-tape/include" -I"$root/include" \
 			-DPROCESS_CREDENTIALS_INC="\"$work/process_credentials.inc\"" -o "$work/t" \
 			"$here/host/process_credentials_test.cpp" "$work/task-credentials.o"
+		;;
+	mach_sq_attach)
+		"$here/host/extract-static.sh" "$root/src/call.cpp" DarlingServer::Call::MachSqAttach::processCall > "$work/mach_sq_attach.inc"
+		$cxx $flags -I"$root/include" -DMACH_SQ_ATTACH_INC="\"$work/mach_sq_attach.inc\"" \
+			-o "$work/t" "$here/host/mach_sq_attach_test.cpp"
 		;;
 	process_state)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" closeInheritedFds sanitizeProcessState > "$work/process_state.inc"

@@ -149,6 +149,17 @@ target_include_directories(dserver_process_credentials_test BEFORE PRIVATE
 target_compile_definitions(dserver_process_credentials_test PRIVATE PROCESS_CREDENTIALS_INC="${gen}/process_credentials.inc")
 set_tests_properties(darlingserver_process_credentials PROPERTIES TIMEOUT 25)
 add_custom_command(
+	OUTPUT ${gen}/mach_sq_attach.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/mach_sq_attach.inc
+		${host}/extract-static.sh ${root}/src/call.cpp DarlingServer::Call::MachSqAttach::processCall
+	DEPENDS ${host}/extract-static.sh ${root}/src/call.cpp
+	VERBATIM
+)
+dserver_host_test(mach_sq_attach SOURCES ${host}/mach_sq_attach_test.cpp ${gen}/mach_sq_attach.inc)
+target_include_directories(dserver_mach_sq_attach_test PRIVATE ${root}/include)
+target_compile_definitions(dserver_mach_sq_attach_test PRIVATE MACH_SQ_ATTACH_INC="${gen}/mach_sq_attach.inc")
+add_custom_command(
 	OUTPUT ${gen}/microthread.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh ${host}/microthread-inc.sh ${root} ${gen}/microthread.inc
