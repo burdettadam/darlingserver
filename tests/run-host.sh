@@ -22,6 +22,7 @@
 #              against private host mappings, including a positive short page-boundary transfer.
 #   guest_uid uses the same fixture with the current-task effective UID reader.
 #   identity_readers compiles the actual authorization consumers and existing policy rules.
+#   supplementary_groups exercises the real group RPC and current-task permission boundary.
 #   process_fork_architecture  includes the Process constructor cut out of <source-root>/src/process.cpp
 #              (tests/host/process-ctor-inc.sh) and checks which architecture a new process's task gets.
 #   process_state  includes closeInheritedFds() and sanitizeProcessState() cut out of
@@ -101,14 +102,17 @@ case $test in
 		$cxx $flags -DPROCESS_MEMORY_INC="\"$work/process_memory.inc\"" -o "$work/t" \
 			"$here/host/process_memory_test.cpp" "$here/host/log_stub.cpp"
 		;;
-	process_credentials|legacy_uidgid|credential_taint_query|guest_uid)
+	process_credentials|legacy_uidgid|credential_taint_query|guest_uid|supplementary_groups)
 		if [ "$test" = credential_taint_query ]; then arg=taint; fi
 		if [ "$test" = legacy_uidgid ]; then arg=legacy; fi
 		if [ "$test" = guest_uid ]; then arg=uid; fi
+		if [ "$test" = supplementary_groups ]; then arg=groups; fi
 		"$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::credentials > "$work/process_credentials.inc"
 		"$here/host/extract-static.sh" "$root/src/call.cpp" DarlingServer::Call::Uidgid::processCall > "$work/uidgid_call.inc"
 		"$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::guestUID > "$work/guest_uid.inc"
 		"$here/host/extract-static.sh" "$root/src/call.cpp" DarlingServer::Call::CredentialTaint::processCall > "$work/credential_taint_call.inc"
+		"$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::groups DarlingServer::Process::setGroups > "$work/process_groups.inc"
+		"$here/host/extract-static.sh" "$root/src/call.cpp" DarlingServer::Call::Groups::processCall > "$work/groups_call.inc"
 		python3 -I "$root/scripts/generate-rpc-wrappers.py" "$work/include/darlingserver/rpc.h" \
 			"$work/internal-include/darlingserver/rpc.internal.h" "$work/src/rpc.c" '"rpc_hooks.h"'
 		$cc -std=gnu11 -g -O0 -pthread -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
@@ -118,7 +122,7 @@ case $test in
 			-DPROCESS_CREDENTIALS_INC="\"$work/process_credentials.inc\"" \
 			-DUIDGID_CALL_INC="\"$work/uidgid_call.inc\"" \
 			-DGUEST_UID_INC="\"$work/guest_uid.inc\"" \
-			-DCREDENTIAL_TAINT_CALL_INC="\"$work/credential_taint_call.inc\"" -o "$work/t" \
+			-DCREDENTIAL_TAINT_CALL_INC="\"$work/credential_taint_call.inc\"" -DPROCESS_GROUPS_INC="\"$work/process_groups.inc\"" -DGROUPS_CALL_INC="\"$work/groups_call.inc\"" -o "$work/t" \
 			"$here/host/process_credentials_test.cpp" "$work/task-credentials.o"
 		;;
 	identity_readers)

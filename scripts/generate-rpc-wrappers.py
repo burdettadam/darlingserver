@@ -277,6 +277,7 @@ calls = [
 		('length', 'uint64_t'),
 	]),
 
+	# The pointer selects SET even for a zero count; see rpc-supplement.h.
 	('groups', [
 		('new_groups', 'const uint32_t*', 'uint64_t'),
 		('new_group_count', 'uint64_t'),

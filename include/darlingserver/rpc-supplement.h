@@ -19,6 +19,12 @@ extern "C" {
 // Like Linux's ERESTARTSYS (the same value), it never reaches the application: the RPC wrapper retries.
 #define DSERVER_RPC_RESTART 512
 
+// The existing groups RPC uses a non-null new_groups pointer to select SET,
+// including an empty list. GET requires new_groups == NULL and count == 0.
+// SET must not request an old-group buffer; combined operations are invalid.
+// The bound matches the public Darwin SDK's NGROUPS_MAX, not Linux's limit.
+#define DSERVER_GROUPS_MAX 16
+
 // The credentials RPC applies an operation to the caller's server-owned state.
 // GET uses two zero operands. Single-ID operations use first and require second
 // to be zero. Pair operations currently return EOPNOTSUPP; their intended

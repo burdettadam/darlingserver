@@ -395,7 +395,7 @@ namespace DarlingServer {
 		void logToStream(Log::Stream& stream) const;
 
 		std::vector<uint32_t> groups() const;
-		void setGroups(const std::vector<uint32_t>& groups);
+		int setGroups(std::vector<uint32_t> groups);
 	};
 };
 
