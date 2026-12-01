@@ -1211,7 +1211,7 @@ uint32_t DarlingServer::Process::guestUID() const {
 	return static_cast<uint32_t>(uid);
 };
 
-int DarlingServer::Process::credentials(uint32_t operation, uint32_t first, uint32_t second, dtape_credentials_t& result) {
+int DarlingServer::Process::credentials(uint32_t operation, uint32_t first, uint32_t second, dtape_credentials_t& result, bool* tainted) {
 	for (;;) {
 		// Exec replaces the task under _rwlock. Keep it stable through the
 		// transition, but never suspend a microthread while holding this native
@@ -1227,6 +1227,9 @@ int DarlingServer::Process::credentials(uint32_t operation, uint32_t first, uint
 			task.reset(_dtapeTask);
 			if (dtape_task_try_lock_credentials(task.get())) {
 				status = dtape_task_credentials_locked(task.get(), operation, first, second, &result, &publish);
+				if (status == dtape_credential_success && tainted) {
+					*tainted = dtape_task_is_tainted_locked(task.get());
+				}
 				dtape_task_unlock_credentials(task.get());
 				applied = true;
 			}

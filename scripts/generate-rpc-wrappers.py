@@ -993,6 +993,10 @@ calls = [
 		('effective_gid', 'uint32_t'),
 		('saved_gid', 'uint32_t'),
 	]),
+	# Stored sticky credential taint. Success is 0/1; an error reply uses UINT32_MAX.
+	('credential_taint', [], [
+		('tainted', 'uint32_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

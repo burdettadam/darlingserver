@@ -15,8 +15,9 @@ typedef struct dtape_fork_credentials {
 } dtape_fork_credentials_t;
 
 // The caller holds the task credential lock. This copy does not acquire a lock
-// or suspend; Process can freeze groups while copying the same task's IDs/tokens.
-void dtape_task_copy_fork_credentials_locked(dtape_task_t* task, dtape_fork_credentials_t* output);
+// or suspend; Process can freeze groups while copying the same task's IDs,
+// tokens and stored sticky taint. Both output pointers are required.
+void dtape_task_copy_fork_credentials_locked(dtape_task_t* task, dtape_fork_credentials_t* output, bool* tainted);
 
 #ifdef __cplusplus
 }

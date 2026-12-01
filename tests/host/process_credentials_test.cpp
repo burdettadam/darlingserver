@@ -1,7 +1,8 @@
-// The real Process::credentials, Call::Uidgid and task-credentials.c, with the existing
+// The real Process::credentials, legacy/taint RPCs and task-credentials.c, with the existing
 // pthread task fixture. Task replacement stands in for notifyCheckin's exclusive
 // Process-lock boundary; no host credentials or guest process are changed.
 #include <darlingserver/duct-tape/task.h>
+#include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
 #include <condition_variable>
 #include <cstdio>
@@ -21,7 +22,7 @@ struct Process {
 	std::shared_mutex _rwlock;
 	dtape_task_t* _dtapeTask;
 	bool _dead = false;
-	int credentials(uint32_t, uint32_t, uint32_t, dtape_credentials_t&);
+	int credentials(uint32_t, uint32_t, uint32_t, dtape_credentials_t&, bool* = nullptr);
 };
 struct Thread {
 	std::shared_ptr<Process> owner;
@@ -38,8 +39,23 @@ struct Call {
 		}
 		void processCall();
 	};
+	struct CredentialTaint {
+		std::weak_ptr<Thread> _thread;
+		dserver_rpc_reply_credential_taint_t reply{};
+		unsigned replies = 0;
+		void _sendReply(int code, uint32_t tainted) {
+			reply.header.number = dserver_callnum_credential_taint;
+			reply.header.code = code;
+			reply.body.tainted = tainted;
+			++replies;
+		}
+		void processCall();
+	};
 };
 }
+
+static_assert(dserver_callnum_credentials == 118U && dserver_callnum_credential_taint == 119U,
+	"the taint query must be appended without renumbering the credential operation");
 
 static std::mutex selectionMutex;
 static std::condition_variable selectionChanged;
@@ -85,6 +101,7 @@ extern "C" void dtape_sq_task_tokens_changed(dtape_task_t* task) {
 
 #include PROCESS_CREDENTIALS_INC
 #include UIDGID_CALL_INC
+#include CREDENTIAL_TAINT_CALL_INC
 
 static int failures;
 #define CHECK(condition, message) do { \
@@ -110,10 +127,15 @@ static bool userIdsAre(const dtape_task_t& task, uint32_t id) {
 
 enum class Race { Replacement, Death, MissingTask };
 
-static void testRetry(Race race) {
+static void testRetry(Race race, bool query = false) {
 	dtape_task_t oldTask, replacement;
 	newTask(oldTask);
 	newTask(replacement, &oldTask);
+	if (query) {
+		dtape_credentials_t values;
+		if (dtape_task_credentials(&replacement, dserver_credential_setuid, 502, 0, &values) != dtape_credential_success) abort();
+		replacement.notifications = 0;
+	}
 	DarlingServer::Process process{{}, &oldTask};
 	observedProcess = &process;
 	{
@@ -126,7 +148,11 @@ static void testRetry(Race race) {
 	task_lock(&oldTask.xnu_task);
 	int status = 1;
 	dtape_credentials_t result{};
-	std::thread setter([&] { status = process.credentials(dserver_credential_setuid, 501, 0, result); });
+	bool tainted = race != Race::Replacement;
+	std::thread setter([&] {
+		status = process.credentials(query ? dserver_credential_get : dserver_credential_setuid,
+			query ? 0 : 501, 0, result, &tainted);
+	});
 	{
 		std::unique_lock lock(selectionMutex);
 		selectionChanged.wait(lock, [&] { return selectedTask == &oldTask; });
@@ -145,16 +171,17 @@ static void testRetry(Race race) {
 	setter.join();
 
 	if (race == Race::Replacement) {
-		CHECK(status == 0 && result.real_uid == 501 && result.effective_uid == 501 && result.saved_uid == 501,
-			"a setter overlapping replacement returns its completed transition");
-		CHECK(userIdsAre(replacement, 501) && userIdsAre(oldTask, 0),
-			"retry changes the replacement without mutating the retired task");
-		CHECK(replacement.notifications == 1 && oldTask.notifications == 0,
-			"a retried transition publishes once, for the task that received it");
+		uint32_t expected = query ? 502 : 501;
+		CHECK(status == 0 && result.real_uid == expected && result.effective_uid == expected && result.saved_uid == expected && tainted,
+			"a retried operation returns IDs and taint from the same selected replacement task");
+		CHECK(userIdsAre(replacement, expected) && userIdsAre(oldTask, 0) && !oldTask.credentials_tainted,
+			"retry leaves the retired task's IDs and taint unchanged");
+		CHECK(replacement.notifications == (query ? 0U : 1U) && oldTask.notifications == 0,
+			"a retried query never publishes and a retried setter publishes only for its selected task");
 		CHECK(oldTask.references == 0 && replacement.references == 1,
 			"retry releases the retained predecessor and the selected task reference");
 	} else {
-		CHECK(status == -ESRCH && userIdsAre(oldTask, 0) && oldTask.notifications == 0,
+		CHECK(status == -ESRCH && tainted && userIdsAre(oldTask, 0) && oldTask.notifications == 0,
 			race == Race::Death ? "exit while waiting rejects the operation without mutation" :
 			"a removed task is rejected after waiting without mutation");
 		CHECK(oldTask.references == (race == Race::Death ? 1U : 0U),
@@ -259,20 +286,88 @@ static void testLegacyUidgid() {
 	pthread_mutex_destroy(&task.xnu_task.lock);
 }
 
+static void testTaintQuery() {
+	dtape_task_t task, child, clean;
+	newTask(task);
+	auto process = std::make_shared<DarlingServer::Process>();
+	process->_dtapeTask = &task;
+	auto thread = std::make_shared<DarlingServer::Thread>();
+	thread->owner = process;
+	DarlingServer::Call::CredentialTaint call;
+	call._thread = thread;
+	call.processCall();
+	CHECK(call.replies == 1 && call.reply.header.code == 0 && call.reply.body.tainted == 0,
+		"the actual RPC handler returns known clean state from the task");
+	dtape_credentials_t values;
+	bool tainted = true;
+	CHECK(process->credentials(dserver_credential_setuid, 0, 0, values, &tainted) == 0 && !tainted,
+		"an unchanged successful operation supplies the same clean snapshot");
+	CHECK(process->credentials(dserver_credential_seteuid, 501, 0, values) == 0 &&
+		process->credentials(dserver_credential_seteuid, 0, 0, values) == 0 && userIdsAre(task, 0),
+		"real operations restore equal IDs after a temporary change");
+	call.processCall();
+	CHECK(call.reply.header.code == 0 && call.reply.body.tainted == 1,
+		"restored equal IDs still return stored sticky taint");
+	newTask(child, &task);
+	process->_dtapeTask = &child;
+	call.processCall();
+	CHECK(call.reply.header.code == 0 && call.reply.body.tainted == 1,
+		"the query reads taint inherited by the selected child task");
+	dtape_task_credentials_on_exec(&child);
+	call.processCall();
+	CHECK(call.reply.header.code == 0 && call.reply.body.tainted == 1,
+		"current conservative exec handling does not fabricate a clean reset");
+
+	newTask(clean);
+	clean.credentials = {501, 501, 501, 20, 20, 20};
+	process->_dtapeTask = &clean;
+	tainted = true;
+	CHECK(process->credentials(dserver_credential_setuid, 0, 0, values, &tainted) == -EPERM && tainted &&
+		!clean.credentials_tainted, "a denied operation leaves optional taint output and stored state untouched");
+	CHECK(process->credentials(dserver_credential_get, 1, 0, values, &tainted) == -EINVAL && tainted &&
+		process->credentials(dserver_credential_setreuid, 0, 0, values, &tainted) == -EOPNOTSUPP && tainted,
+		"invalid and unsupported operations do not publish a taint output");
+	call.processCall();
+	CHECK(call.reply.header.code == 0 && call.reply.body.tainted == 0 && clean.notifications == 0,
+		"repeated queries read the current task and never mutate its state");
+	process->_dead = true;
+	call.processCall();
+	CHECK(call.reply.header.code == -ESRCH && call.reply.body.tainted == UINT32_MAX,
+		"a dead process returns an error with an invalid value, never a clean result");
+	thread->owner.reset();
+	call.processCall();
+	CHECK(call.reply.header.code == -ESRCH && call.reply.body.tainted == UINT32_MAX,
+		"a missing process cannot manufacture taint state");
+	thread.reset();
+	call.processCall();
+	CHECK(call.reply.header.code == -ESRCH && call.reply.body.tainted == UINT32_MAX,
+		"an expired thread cannot manufacture taint state");
+	CHECK(task.references == 1 && child.references == 1 && clean.references == 1,
+		"query handlers release their selected task references");
+	pthread_mutex_destroy(&task.xnu_task.lock);
+	pthread_mutex_destroy(&child.xnu_task.lock);
+	pthread_mutex_destroy(&clean.xnu_task.lock);
+}
+
 int main(int argc, char** argv) {
 	// A regression holding the native Process lock while waiting must fail,
 	// rather than hang the host test runner indefinitely.
 	alarm(20);
 	if (argc == 2 && std::strcmp(argv[1], "legacy") == 0) {
 		testLegacyUidgid();
+	} else if (argc == 2 && std::strcmp(argv[1], "taint") == 0) {
+		testTaintQuery();
+		testRetry(Race::Replacement, true);
+		testRetry(Race::Death, true);
+		testRetry(Race::MissingTask, true);
 	} else {
 		testRetry(Race::Replacement);
 		testRetry(Race::Death);
 		testRetry(Race::MissingTask);
 		testCompletedBeforeExec();
-		CHECK(notificationsUnlocked, "token notification runs after releasing task and Process locks");
-		CHECK(finalReleaseUnlocked, "final task release runs after releasing the Process lock");
 	}
+	CHECK(notificationsUnlocked, "token notification runs after releasing task and Process locks");
+	CHECK(finalReleaseUnlocked, "final task release runs after releasing the Process lock");
 	std::printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
 	return failures != 0;
 }

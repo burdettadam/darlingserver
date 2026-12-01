@@ -609,6 +609,15 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 			return KERN_SUCCESS;
 		};
 
+		case TASK_SECURITY_TOKEN: {
+			if (*task_info_count < TASK_SECURITY_TOKEN_COUNT) {
+				return KERN_INVALID_ARGUMENT;
+			}
+			dtape_task_copy_tokens(xtask, (security_token_t*)task_info_out, NULL);
+			*task_info_count = TASK_SECURITY_TOKEN_COUNT;
+			return KERN_SUCCESS;
+		};
+
 		case TASK_AUDIT_TOKEN: {
 			audit_token_t   *audit_token_p;
 

@@ -15,7 +15,8 @@ namespace DarlingServer {
 	struct ForkCredentials {
 		const dtape_fork_credentials_t values;
 		const std::vector<uint32_t> groups;
-		// The capture path does not yet include stored taint. Unavailable is not untainted.
+		// Captured under the same task lock as IDs/tokens. Missing remains distinct
+		// from false; this is stored sticky state, not complete exec provenance.
 		const std::optional<bool> tainted;
 		// The task deleter must schedule its release in a kernel microthread and
 		// keep this Process context alive until that release has completed.
@@ -26,7 +27,7 @@ namespace DarlingServer {
 	// A private, deliberately delegable authority to instantiate captured guest
 	// state once. FD possession does NOT prove native parentage. No RPC exposes
 	// this foundation until the complete protocol in tests/fork-reservation.md
-	// is implemented, including taint and per-reservation completion.
+	// is implemented, including child-state installation and per-reservation completion.
 	class ForkReservation {
 	public:
 		enum class ConsumeResult {

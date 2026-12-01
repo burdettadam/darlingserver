@@ -134,9 +134,13 @@ uint32_t dtape_task_effective_uid(task_t task) {
 	return uid;
 }
 
+bool dtape_task_is_tainted_locked(dtape_task_t* task) {
+	return task->credentials_tainted;
+}
+
 bool dtape_task_is_tainted(dtape_task_t* task) {
 	task_lock(&task->xnu_task);
-	bool tainted = task->credentials_tainted;
+	bool tainted = dtape_task_is_tainted_locked(task);
 	task_unlock(&task->xnu_task);
 	return tainted;
 }

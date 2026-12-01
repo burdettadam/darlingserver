@@ -30,6 +30,10 @@ void dtape_task_get_credentials(dtape_task_t* task, dtape_credentials_t* credent
 // Acquiring the task lock may suspend; do not hold native server locks here.
 bool dtape_task_is_tainted(dtape_task_t* task);
 
+// Same stored state with no locking or suspension. The caller retains task and
+// holds its credential lock; Process also holds its lock to freeze task selection.
+bool dtape_task_is_tainted_locked(dtape_task_t* task);
+
 // Internal status values are independent of the host and guest errno namespaces.
 typedef enum dtape_credential_status {
 	dtape_credential_success,

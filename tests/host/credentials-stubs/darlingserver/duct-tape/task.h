@@ -17,6 +17,8 @@ struct task {
 	audit_token_t audit_token;
 	void (*before_lock)(void*);
 	void* before_lock_context;
+	void (*after_unlock)(void*);
+	void* after_unlock_context;
 };
 typedef struct task* task_t;
 
@@ -42,6 +44,7 @@ static inline void task_lock(struct task* task) {
 
 static inline void task_unlock(struct task* task) {
 	if (pthread_mutex_unlock(&task->lock) != 0) abort();
+	if (task->after_unlock) task->after_unlock(task->after_unlock_context);
 }
 
 static inline dtape_task_t* dtape_task_for_xnu_task(task_t task) {

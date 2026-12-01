@@ -155,11 +155,21 @@ add_custom_command(
 	VERBATIM
 )
 dserver_host_test(process_credentials SOURCES ${host}/process_credentials_test.cpp
-	${root}/duct-tape/src/task-credentials.c ${gen}/process_credentials.inc ${gen}/uidgid_call.inc)
+	${root}/duct-tape/src/task-credentials.c ${gen}/process_credentials.inc ${gen}/uidgid_call.inc ${gen}/credential_taint_call.inc)
 target_include_directories(dserver_process_credentials_test BEFORE PRIVATE
-	${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
+	${gen}/rpc/include ${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
 target_compile_definitions(dserver_process_credentials_test PRIVATE
-	PROCESS_CREDENTIALS_INC="${gen}/process_credentials.inc" UIDGID_CALL_INC="${gen}/uidgid_call.inc")
+	PROCESS_CREDENTIALS_INC="${gen}/process_credentials.inc" UIDGID_CALL_INC="${gen}/uidgid_call.inc" CREDENTIAL_TAINT_CALL_INC="${gen}/credential_taint_call.inc")
+add_custom_command(
+	OUTPUT ${gen}/credential_taint_call.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/credential_taint_call.inc
+		${host}/extract-static.sh ${root}/src/call.cpp DarlingServer::Call::CredentialTaint::processCall
+	DEPENDS ${host}/extract-static.sh ${root}/src/call.cpp
+	VERBATIM
+)
+add_test(NAME darlingserver_credential_taint_query COMMAND dserver_process_credentials_test taint)
+set_tests_properties(darlingserver_process_credentials darlingserver_credential_taint_query PROPERTIES TIMEOUT 25)
 add_custom_command(
 	OUTPUT ${gen}/uidgid_call.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
@@ -227,6 +237,9 @@ add_custom_command(
 )
 # one target per generated file, so that the tests sharing it do not generate it concurrently
 add_custom_target(dserver_test_call_inc DEPENDS ${gen}/call.inc)
+add_custom_target(dserver_test_rpc DEPENDS ${gen}/rpc/include/darlingserver/rpc.h
+	${gen}/rpc/internal-include/darlingserver/rpc.internal.h ${gen}/rpc/src/rpc.c)
+add_dependencies(dserver_process_credentials_test dserver_test_rpc)
 
 foreach(topic call_peer_uid call_pid_order call_push_reply_pipe call_thread_owner call_fork_checkin call_sigprocess_legacy call_refused_pending)
 	dserver_host_test(${topic} SOURCES ${host}/${topic}_test.cpp)
@@ -274,9 +287,9 @@ dserver_host_test(exception_codes SOURCES ${host}/exception_codes_test.c ${gen}/
 target_compile_options(dserver_exception_codes_test PRIVATE -std=gnu11)
 target_compile_definitions(dserver_exception_codes_test PRIVATE EXCEPTION_CODES_INC="${gen}/exception_codes.inc")
 
-dserver_host_test(rpc_reply_fd SOURCES ${host}/rpc_reply_fd_test.c ${gen}/rpc/src/rpc.c)
+dserver_host_test(rpc_reply_fd SOURCES ${host}/rpc_reply_fd_test.c)
 # rpc.c is included by the test rather than compiled on its own
-set_source_files_properties(${gen}/rpc/src/rpc.c PROPERTIES HEADER_FILE_ONLY TRUE)
+add_dependencies(dserver_rpc_reply_fd_test dserver_test_rpc)
 target_include_directories(dserver_rpc_reply_fd_test BEFORE PRIVATE ${gen}/rpc/include ${gen}/rpc/internal-include ${host})
 target_compile_options(dserver_rpc_reply_fd_test PRIVATE -std=gnu11 -w)
 target_compile_definitions(dserver_rpc_reply_fd_test PRIVATE RPC_GENERATED_SOURCE="${gen}/rpc/src/rpc.c")

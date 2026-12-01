@@ -683,6 +683,20 @@ void DarlingServer::Call::Credentials::processCall() {
 		credentials.real_gid, credentials.effective_gid, credentials.saved_gid);
 };
 
+void DarlingServer::Call::CredentialTaint::processCall() {
+	int code = -ESRCH;
+	uint32_t value = UINT32_MAX;
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			dtape_credentials_t credentials = {};
+			bool tainted;
+			code = process->credentials(dserver_credential_get, 0, 0, credentials, &tainted);
+			if (code == 0) value = tainted ? 1 : 0;
+		}
+	}
+	_sendReply(code, value);
+};
+
 void DarlingServer::Call::SetThreadHandles::processCall() {
 	int code = 0;
 

@@ -3,6 +3,7 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/thread.hpp>
 #include <darlingserver/fork-reservation.hpp>
+#include <darlingserver/rpc-supplement.h>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -34,6 +35,18 @@ static void drainKernelWork() {
 	inKernel = false;
 }
 
+// Force a real ID/taint transition at the first unlock, before Process finishes
+// assembling its snapshot. Reading taint in a separate lock epoch would combine
+// the old IDs with this new taint. No shared-queue checkpoint is involved.
+static unsigned epochChanges;
+static void changeCredentialsAtUnlock(void* context) {
+	auto task = static_cast<dtape_task_t*>(context);
+	task->xnu_task.after_unlock = nullptr;
+	dtape_credentials_t result;
+	if (dtape_task_credentials(task, dserver_credential_seteuid, 502, 0, &result) != dtape_credential_success) std::abort();
+	++epochChanges;
+}
+
 int main() {
 	setvbuf(stdout, nullptr, _IOLBF, 0);
 	alarm(10);
@@ -55,17 +68,23 @@ int main() {
 	bool unlocked = parent->_rwlock.try_lock();
 	CHECK(unlocked, "contention does not retain the Process lock");
 	if (unlocked) parent->_rwlock.unlock();
+	task.xnu_task.after_unlock = changeCredentialsAtUnlock;
+	task.xnu_task.after_unlock_context = &task;
 	CHECK(parent->tryCaptureForkCredentials(captured) == 0 && captured && references[&task] == 2, "capture retains the exact selected task");
 	CHECK(captured && captured->values.ids.real_uid == 501 && captured->values.ids.effective_uid == 0 && captured->values.ids.saved_uid == 0 &&
 		captured->values.ids.real_gid == 20 && captured->values.ids.effective_gid == 80 && captured->values.ids.saved_gid == 80 &&
 		captured->values.security_token[1] == 80 && captured->values.audit_token[6] == 77 && captured->values.audit_token[7] == 88 &&
 		captured->groups == std::vector<uint32_t>({20, 80}), "capture preserves six IDs, both tokens and supplementary groups together");
-	CHECK(captured && !captured->tainted.has_value(), "capture records absent taint state explicitly");
-	task_lock(&task.xnu_task);
-	task.credentials.effective_uid = 502;
-	task.xnu_task.sec_token.val[0] = 502;
-	task.xnu_task.audit_token.val[1] = 502;
-	task_unlock(&task.xnu_task);
+	CHECK(epochChanges == 1 && task.credentials.effective_uid == 502 && task.credentials_tainted,
+		"a real setter changes IDs and sticky taint immediately after capture unlocks");
+	CHECK(captured && captured->values.ids.effective_uid == 0 && captured->tainted == false,
+		"capture keeps the old ID and known untainted state from the same lock epoch");
+	std::shared_ptr<const ForkCredentials> advanced;
+	CHECK(parent->tryCaptureForkCredentials(advanced) == 0 && advanced && advanced->values.ids.effective_uid == 502 &&
+		advanced->values.security_token[0] == 502 && advanced->values.audit_token[1] == 502 && advanced->tainted == true,
+		"a later capture gets the new ID, both updated tokens and known tainted state");
+	advanced.reset();
+	drainKernelWork();
 	{
 		std::unique_lock lock(parent->_rwlock);
 		parent->_groups = {21};
@@ -73,8 +92,8 @@ int main() {
 		parent->_dead = true;
 	}
 	CHECK(captured && captured->parentTask.get() == &task && captured->values.ids.effective_uid == 0 &&
-		captured->values.security_token[0] == 0 && captured->values.audit_token[1] == 0 && captured->groups == std::vector<uint32_t>({20, 80}),
-		"later credential, group and task replacement cannot alter the captured state");
+		captured->values.security_token[0] == 0 && captured->values.audit_token[1] == 0 && captured->groups == std::vector<uint32_t>({20, 80}) &&
+		captured->tainted == false, "later credential, taint, group and task replacement cannot alter the captured state");
 	std::shared_ptr<const ForkCredentials> denied;
 	CHECK(parent->tryCaptureForkCredentials(denied) == -ESRCH && !denied, "an already-dead parent cannot issue another snapshot");
 	// Model the Process releasing its old task after death or replacement.
