@@ -155,11 +155,20 @@ add_custom_command(
 	VERBATIM
 )
 dserver_host_test(process_credentials SOURCES ${host}/process_credentials_test.cpp
-	${root}/duct-tape/src/task-credentials.c ${gen}/process_credentials.inc ${gen}/credential_taint_call.inc)
+	${root}/duct-tape/src/task-credentials.c ${gen}/process_credentials.inc ${gen}/credential_taint_call.inc ${gen}/guest_uid.inc)
 target_include_directories(dserver_process_credentials_test BEFORE PRIVATE
 	${gen}/rpc/include ${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
 target_compile_definitions(dserver_process_credentials_test PRIVATE
-	PROCESS_CREDENTIALS_INC="${gen}/process_credentials.inc" CREDENTIAL_TAINT_CALL_INC="${gen}/credential_taint_call.inc")
+	PROCESS_CREDENTIALS_INC="${gen}/process_credentials.inc" CREDENTIAL_TAINT_CALL_INC="${gen}/credential_taint_call.inc"
+	GUEST_UID_INC="${gen}/guest_uid.inc")
+add_custom_command(
+	OUTPUT ${gen}/guest_uid.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/guest_uid.inc
+		${host}/extract-static.sh ${root}/src/process.cpp DarlingServer::Process::guestUID
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp
+	VERBATIM
+)
 add_custom_command(
 	OUTPUT ${gen}/credential_taint_call.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
@@ -169,7 +178,23 @@ add_custom_command(
 	VERBATIM
 )
 add_test(NAME darlingserver_credential_taint_query COMMAND dserver_process_credentials_test taint)
-set_tests_properties(darlingserver_process_credentials darlingserver_credential_taint_query PROPERTIES TIMEOUT 25)
+add_test(NAME darlingserver_guest_uid COMMAND dserver_process_credentials_test uid)
+set_tests_properties(darlingserver_process_credentials darlingserver_credential_taint_query darlingserver_guest_uid PROPERTIES TIMEOUT 25)
+add_custom_command(
+	OUTPUT ${gen}/identity_readers.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh ${host}/identity-readers-inc.sh ${root} ${gen}/identity_readers.inc
+	DEPENDS ${host}/identity-readers-inc.sh ${host}/extract-static.sh
+		${root}/src/call.cpp ${root}/src/server.cpp ${root}/src/code-signing.cpp
+	VERBATIM
+)
+dserver_host_test(identity_readers SOURCES ${host}/identity_readers_test.cpp
+	${root}/duct-tape/src/csr.c ${gen}/identity_readers.inc)
+target_include_directories(dserver_identity_readers_test PRIVATE
+	${root}/internal-include ${root}/include ${root}/duct-tape/include)
+target_compile_options(dserver_identity_readers_test PRIVATE
+	-idirafter${root}/duct-tape/xnu/osfmk -idirafter${root}/duct-tape/xnu/bsd)
+target_compile_definitions(dserver_identity_readers_test PRIVATE IDENTITY_READERS_INC="${gen}/identity_readers.inc")
 add_custom_command(
 	OUTPUT ${gen}/microthread.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}

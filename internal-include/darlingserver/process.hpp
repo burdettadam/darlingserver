@@ -314,10 +314,10 @@ namespace DarlingServer {
 		 */
 		bool clearTracerProcess(std::shared_ptr<Process> tracerProcess);
 
-		/**
-		 * The process's (guest) user ID, as the process itself set it.
-		 */
-		uint32_t guestUID() const;
+		// Read the current effective guest UID through the credential boundary.
+		// Returns zero or negative host errno; uid is written only on success.
+		// May suspend on contention; callers must hold no native server locks.
+		int guestUID(uint32_t& uid);
 
 		// Called in a managed RPC's microthread. Returns zero or a negative host
 		// errno, with the complete resulting state supplied by the task operation.

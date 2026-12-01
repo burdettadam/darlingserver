@@ -1204,11 +1204,11 @@ void DarlingServer::Process::_resetCodeSigningState() {
 	_csMayRegister = false;
 };
 
-uint32_t DarlingServer::Process::guestUID() const {
-	int uid = -1;
-	std::shared_lock lock(_rwlock);
-	dtape_task_uidgid(_dtapeTask, -1, -1, &uid, nullptr);
-	return static_cast<uint32_t>(uid);
+int DarlingServer::Process::guestUID(uint32_t& uid) {
+	dtape_credentials_t result;
+	int code = credentials(dserver_credential_get, 0, 0, result);
+	if (code == 0) uid = result.effective_uid;
+	return code;
 };
 
 int DarlingServer::Process::credentials(uint32_t operation, uint32_t first, uint32_t second, dtape_credentials_t& result, bool* tainted) {

@@ -1042,8 +1042,11 @@ void DarlingServer::Call::SetSystemConfig::processCall() {
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
-			int uid = -1;
-			dtape_task_uidgid(process->_dtapeTask, -1, -1, &uid, nullptr);
+			uint32_t uid;
+			if ((code = process->guestUID(uid)) != 0) {
+				_sendReply(code);
+				return;
+			}
 
 			// the configuration comes from the root-owned `/Library/Preferences`, so only root may push it.
 			// this is checked before the caller's memory is looked at.
@@ -1137,8 +1140,11 @@ void DarlingServer::Call::SetPlatformIdentity::processCall() {
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
-			int uid = -1;
-			dtape_task_uidgid(process->_dtapeTask, -1, -1, &uid, nullptr);
+			uint32_t uid;
+			if ((code = process->guestUID(uid)) != 0) {
+				_sendReply(code);
+				return;
+			}
 
 			// the identity comes from the root-owned `/Library/Preferences`, so only root may push it.
 			// this is checked before the caller's memory is looked at.
@@ -1987,7 +1993,11 @@ static int lookUpCodeSigningTarget(const std::shared_ptr<DarlingServer::Process>
 	}
 	target = *maybeTarget;
 
-	return (!modify || caller->guestUID() == 0) ? 0 : -EPERM;
+	if (!modify) return 0;
+	uint32_t uid;
+	int code = caller->guestUID(uid);
+	if (code != 0) return code;
+	return uid == 0 ? 0 : -EPERM;
 };
 
 int DarlingServer::Call::_mediateAttach(std::shared_ptr<Process> target, std::shared_ptr<Process> tracer) {
@@ -2008,7 +2018,15 @@ int DarlingServer::Call::_mediateAttach(std::shared_ptr<Process> target, std::sh
 	bool fromParty = caller && (caller == tracer || caller == target);
 
 	auto csr = SystemConfig::sharedInstance().current().csr_active_config;
-	bool allowed = fromParty && attachRule(isSelf, tracer->guestUID(), target->guestUID(), state, csr);
+	bool allowed = false;
+	if (fromParty) {
+		uint32_t tracerUid, targetUid;
+		int code = tracer->guestUID(tracerUid);
+		if (code == 0) code = target->guestUID(targetUid);
+		// This mediation interface uses positive errno values, as SetTracer does.
+		if (code != 0) return -code;
+		allowed = attachRule(isSelf, tracerUid, targetUid, state, csr);
+	}
 	auto verdict = applyPolicy(state.code_signing_policy, allowed);
 
 	if (verdict == Verdict::Denied) {

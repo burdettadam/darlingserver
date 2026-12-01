@@ -22,6 +22,7 @@ struct Process {
 	dtape_task_t* _dtapeTask;
 	bool _dead = false;
 	int credentials(uint32_t, uint32_t, uint32_t, dtape_credentials_t&, bool* = nullptr);
+	int guestUID(uint32_t&);
 };
 struct Thread {
 	std::shared_ptr<Process> owner;
@@ -89,6 +90,7 @@ extern "C" void dtape_sq_task_tokens_changed(dtape_task_t* task) {
 }
 
 #include PROCESS_CREDENTIALS_INC
+#include GUEST_UID_INC
 #include CREDENTIAL_TAINT_CALL_INC
 
 static int failures;
@@ -114,8 +116,10 @@ static bool userIdsAre(const dtape_task_t& task, uint32_t id) {
 }
 
 enum class Race { Replacement, Death, MissingTask };
+enum class Operation { SetUid, QueryTaint, QueryUid };
 
-static void testRetry(Race race, bool query = false) {
+static void testRetry(Race race, Operation operation = Operation::SetUid) {
+	bool query = operation != Operation::SetUid;
 	dtape_task_t oldTask, replacement;
 	newTask(oldTask);
 	newTask(replacement, &oldTask);
@@ -137,9 +141,14 @@ static void testRetry(Race race, bool query = false) {
 	int status = 1;
 	dtape_credentials_t result{};
 	bool tainted = race != Race::Replacement;
+	uint32_t uid = UINT32_MAX;
 	std::thread setter([&] {
-		status = process.credentials(query ? dserver_credential_get : dserver_credential_setuid,
-			query ? 0 : 501, 0, result, &tainted);
+		if (operation == Operation::QueryUid) {
+			status = process.guestUID(uid);
+		} else {
+			status = process.credentials(query ? dserver_credential_get : dserver_credential_setuid,
+				query ? 0 : 501, 0, result, &tainted);
+		}
 	});
 	{
 		std::unique_lock lock(selectionMutex);
@@ -160,8 +169,9 @@ static void testRetry(Race race, bool query = false) {
 
 	if (race == Race::Replacement) {
 		uint32_t expected = query ? 502 : 501;
-		CHECK(status == 0 && result.real_uid == expected && result.effective_uid == expected && result.saved_uid == expected && tainted,
-			"a retried operation returns IDs and taint from the same selected replacement task");
+		bool snapshot = operation == Operation::QueryUid ? uid == expected :
+			result.real_uid == expected && result.effective_uid == expected && result.saved_uid == expected && tainted;
+		CHECK(status == 0 && snapshot, "a retried identity query or update returns the selected replacement's state");
 		CHECK(userIdsAre(replacement, expected) && userIdsAre(oldTask, 0) && !oldTask.credentials_tainted,
 			"retry leaves the retired task's IDs and taint unchanged");
 		CHECK(replacement.notifications == (query ? 0U : 1U) && oldTask.notifications == 0,
@@ -169,7 +179,7 @@ static void testRetry(Race race, bool query = false) {
 		CHECK(oldTask.references == 0 && replacement.references == 1,
 			"retry releases the retained predecessor and the selected task reference");
 	} else {
-		CHECK(status == -ESRCH && tainted && userIdsAre(oldTask, 0) && oldTask.notifications == 0,
+		CHECK(status == -ESRCH && tainted && uid == UINT32_MAX && userIdsAre(oldTask, 0) && oldTask.notifications == 0,
 			race == Race::Death ? "exit while waiting rejects the operation without mutation" :
 			"a removed task is rejected after waiting without mutation");
 		CHECK(oldTask.references == (race == Race::Death ? 1U : 0U),
@@ -268,15 +278,42 @@ static void testTaintQuery() {
 	pthread_mutex_destroy(&clean.xnu_task.lock);
 }
 
+static void testGuestUid() {
+	dtape_task_t task;
+	newTask(task);
+	DarlingServer::Process process{{}, &task};
+	uint32_t uid = UINT32_MAX;
+	CHECK(process.guestUID(uid) == 0 && uid == 0, "a successful root query returns UID zero explicitly");
+	dtape_credentials_t values;
+	CHECK(process.credentials(dserver_credential_seteuid, UINT32_MAX - 1, 0, values) == 0 &&
+		process.guestUID(uid) == 0 && uid == UINT32_MAX - 1 && values.real_uid == 0,
+		"the reader returns a high unsigned effective UID, not the real UID or an errno");
+	uid = 12345;
+	process._dead = true;
+	CHECK(process.guestUID(uid) == -ESRCH && uid == 12345,
+		"a dead process returns an error without supplying a valid-looking identity");
+	process._dead = false;
+	process._dtapeTask = nullptr;
+	CHECK(process.guestUID(uid) == -ESRCH && uid == 12345,
+		"a removed task leaves the UID output untouched");
+	CHECK(task.references == 1, "UID reads release their selected task references");
+	pthread_mutex_destroy(&task.xnu_task.lock);
+}
+
 int main(int argc, char** argv) {
 	// A regression holding the native Process lock while waiting must fail,
 	// rather than hang the host test runner indefinitely.
 	alarm(20);
 	if (argc == 2 && std::strcmp(argv[1], "taint") == 0) {
 		testTaintQuery();
-		testRetry(Race::Replacement, true);
-		testRetry(Race::Death, true);
-		testRetry(Race::MissingTask, true);
+		testRetry(Race::Replacement, Operation::QueryTaint);
+		testRetry(Race::Death, Operation::QueryTaint);
+		testRetry(Race::MissingTask, Operation::QueryTaint);
+	} else if (argc == 2 && std::strcmp(argv[1], "uid") == 0) {
+		testGuestUid();
+		testRetry(Race::Replacement, Operation::QueryUid);
+		testRetry(Race::Death, Operation::QueryUid);
+		testRetry(Race::MissingTask, Operation::QueryUid);
 	} else {
 		testRetry(Race::Replacement);
 		testRetry(Race::Death);
