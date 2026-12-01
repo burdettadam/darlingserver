@@ -2,11 +2,14 @@
 // The Process constructor is the real one, cut out of src/process.cpp by tests/host/process-ctor-inc.sh
 // into the file named by PROCESS_CTOR_INC; Process's other members, the registry and duct-tape are stand-ins.
 // The parent is found the way the server finds it: through the PPid line of /proc/<pid>/status.
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ostream>
 #include <shared_mutex>
@@ -18,16 +21,42 @@
 
 typedef int dserver_rpc_architecture_t;
 typedef struct { uint32_t darling_flags; } dserver_cs_state_t;
-struct dtape_task_t { dserver_rpc_architecture_t architecture; };
+struct dtape_task_t {
+	dserver_rpc_architecture_t architecture;
+	unsigned int references = 1;
+	dtape_task_t* parent = nullptr;
+	dtape_task_t* dyld_parent = nullptr;
+};
 struct dtape_semaphore_t {};
 
 static std::vector<std::unique_ptr<dtape_task_t>> tasks;
-static dtape_task_t* dtape_task_create(dtape_task_t*, int, void*, dserver_rpc_architecture_t architecture) {
+static std::function<void()> beforeTaskCreate;
+static std::vector<std::function<void()>> kernelWork;
+static void runKernelWork() {
+	while (!kernelWork.empty()) {
+		auto work = std::move(kernelWork.back());
+		kernelWork.pop_back();
+		work();
+	}
+}
+static void dtape_task_retain(dtape_task_t* task) { ++task->references; }
+static void dtape_task_release(dtape_task_t* task) { --task->references; }
+static dtape_task_t* dtape_task_create(dtape_task_t* parent, int, void*, dserver_rpc_architecture_t architecture) {
+	if (beforeTaskCreate) {
+		auto callback = std::move(beforeTaskCreate);
+		beforeTaskCreate = nullptr;
+		callback();
+	}
+	if (parent && !parent->references) throw std::runtime_error("inheriting from a retired task");
 	tasks.push_back(std::make_unique<dtape_task_t>(dtape_task_t{architecture}));
+	tasks.back()->parent = parent;
 	return tasks.back().get();
 }
 static dtape_semaphore_t* dtape_semaphore_create(dtape_task_t*, int) { return nullptr; }
-static void dtape_task_inherit_dyld_info(dtape_task_t*, dtape_task_t*) {}
+static void dtape_task_inherit_dyld_info(dtape_task_t* task, dtape_task_t* parent) {
+	if (!parent->references) throw std::runtime_error("inheriting dyld info from a retired task");
+	task->dyld_parent = parent;
+}
 
 struct NullBuf : std::streambuf { int overflow(int c) override { return c; } };
 static NullBuf nullBuf;
@@ -35,6 +64,10 @@ static std::ostream nullStream(&nullBuf);
 static struct { std::ostream& info() const { return nullStream; } } processLog;
 
 namespace DarlingServer {
+	struct Thread {
+		static void kernelAsync(std::function<void()> work) { kernelWork.push_back(std::move(work)); }
+	};
+
 	class FD {
 		int _fd;
 	public:
@@ -60,6 +93,7 @@ namespace DarlingServer {
 		std::string _cachedVchrootPath;
 		std::shared_ptr<FD> _vchrootDescriptor;
 		dtape_task_t* _dtapeTask = nullptr;
+		bool _dead = false;
 		std::weak_ptr<Process> _parentProcess;
 		bool _forkParentGone = false;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore = nullptr;
@@ -128,6 +162,54 @@ int main(int, char**) {
 
 		Process unnamed(getpid(), 2, Arch::x86_64, -1, true);
 		CHECK(!unnamed._forkParentGone && unnamed._parentProcess.lock() == reaper, "a fork child that names no parent keeps the PPid lookup");
+	}
+
+	runKernelWork();
+	{
+		auto parent = registry.m[getppid()];
+		auto oldTask = parent->_dtapeTask;
+		beforeTaskCreate = [parent, oldTask] {
+			// Model an exec after the constructor's parent snapshot. Replacing the
+			// Process's reference must not retire the task while inheritance uses it.
+			std::unique_lock parentLock(parent->_rwlock);
+			parent->_dtapeTask = dtape_task_create(nullptr, 1, nullptr, static_cast<int>(Arch::x86_64));
+			dtape_task_release(oldTask);
+		};
+		Process overlappingExec(getpid(), 2, Arch::x86_64, -1, true);
+		CHECK(overlappingExec._dtapeTask->parent == oldTask && overlappingExec._dtapeTask->dyld_parent == oldTask,
+			"task and dyld inheritance use the same retained parent across a parent exec");
+		CHECK(oldTask->references == 1, "the inherited task stays live until kernel work releases it");
+		runKernelWork();
+		CHECK(oldTask->references == 0, "the inherited parent task is released in the queued kernel work");
+
+		auto currentTask = parent->_dtapeTask;
+		auto rejectsRetiredParent = [] {
+			try { Process retired(getpid(), 2, Arch::x86_64, -1, true); }
+			catch (const std::system_error& error) { return error.code().value() == ESRCH; }
+			return false;
+		};
+		// notifyDead marks the Process before releasing its task; _dispose clears
+		// the pointer after teardown. Neither state is safe to retain from.
+		parent->_dead = true;
+		CHECK(rejectsRetiredParent() && currentTask->references == 1 && kernelWork.empty(),
+			"an exited parent is rejected through the existing registration failure path");
+		parent->_dead = false;
+		parent->_dtapeTask = nullptr;
+		CHECK(rejectsRetiredParent() && kernelWork.empty(), "a parent without a task is rejected before inheritance");
+		parent->_dtapeTask = currentTask;
+
+		beforeTaskCreate = [] { throw std::runtime_error("task creation fixture failure"); };
+		bool failed = false;
+		try { Process failing(getpid(), 2, Arch::x86_64, -1, true); }
+		catch (const std::runtime_error&) { failed = true; }
+		CHECK(failed && currentTask->references == 2, "failed construction schedules its parent task release");
+		std::weak_ptr<Process> context = parent;
+		registry.m.erase(getppid());
+		parent.reset();
+		CHECK(!context.expired(), "queued task release keeps the parent Process context alive");
+		runKernelWork();
+		CHECK(currentTask->references == 1 && context.expired(),
+			"queued cleanup releases both the retained task and Process after a construction failure");
 	}
 
 	std::printf("%s (%d failures)\n", fails ? "FAILED" : "OK", fails);

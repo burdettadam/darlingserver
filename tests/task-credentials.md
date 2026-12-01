@@ -24,6 +24,18 @@ until the RPC, client, lifecycle and privilege changes are tested together.
 existing successful-exec branch in `Process::notifyCheckin()` calls it after
 creating the replacement task. The checkout and failure paths do not call it.
 
+The process constructor retains its selected parent task while holding the
+parent Process lock. It uses that same retained task for credential/task and
+dyld inheritance. After dropping the Process lock, a scope guard schedules its
+release in a kernel microthread, including when construction throws, and keeps
+the parent Process context alive until cleanup completes. This protects the
+snapshot's storage if a parent exec replaces its current task or the parent
+exits after retention. A selected parent already marked dead or lacking a task
+is rejected with `ESRCH` through the existing registration failure path, before
+attempting to retain it. That path currently drops the check-in; it does not
+send the child a new error reply. This does not choose the credential state at
+the instant of the guest's fork; a fork-time reservation is still needed.
+
 ## Tests
 
 The CTest name is `darlingserver_task_credentials`:
@@ -46,6 +58,13 @@ snapshot inheritance, successful-exec saved IDs and independent parent state.
 Concurrent reader/writer loops exercise complete UID/GID updates and parent
 snapshot copying. The notification stub reacquires the task lock to catch a
 notification sent while its caller still holds that lock.
+
+The existing `darlingserver_process_fork_architecture` test also runs the real
+process constructor with an injected parent-task replacement at the inheritance
+boundary. It checks that both inheritance operations use a live, retained task,
+that dead or taskless parents are rejected, and that normal completion and
+exceptions queue cleanup that retains the Process context and releases the
+extra reference.
 
 The pending token contract is retained separately in
 `task_credential_tokens_test.c`. It is an opt-in diagnostic at this stage:

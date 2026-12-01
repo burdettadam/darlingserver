@@ -97,8 +97,26 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int
 		}
 	}
 
+	// Construction runs on the native server loop. The final task reference can
+	// require IPC teardown, so release it in a kernel microthread and keep its
+	// Process context alive until that release has completed.
+	auto releaseParentTask = [parentProcess](dtape_task_t* task) {
+		Thread::kernelAsync([task, parentProcess] { dtape_task_release(task); });
+	};
+	std::unique_ptr<dtape_task_t, decltype(releaseParentTask)> parentTask(nullptr, releaseParentTask);
+
 	if (parentProcess) {
 		std::shared_lock parentLock(parentProcess->_rwlock);
+		// notifyDead marks the process before scheduling its task's final release.
+		// A selected parent that has already died cannot supply a safe snapshot.
+		if (parentProcess->_dead || !parentProcess->_dtapeTask) {
+			throw std::system_error(ESRCH, std::generic_category(), "Parent exited before process registration");
+		}
+		// Exec replaces _dtapeTask under this lock. Retain one task for both
+		// inheritance calls below, without holding the Process lock while they
+		// acquire task locks. The guard also releases it if construction throws.
+		dtape_task_retain(parentProcess->_dtapeTask);
+		parentTask.reset(parentProcess->_dtapeTask);
 
 		// inherit vchroot from parent process
 		_vchrootDescriptor = parentProcess->_vchrootDescriptor;
@@ -127,11 +145,12 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int
 	}
 
 	// NOTE: see thread.cpp for why it's okay to use `this` here
-	_dtapeTask = dtape_task_create(parentProcess ? parentProcess->_dtapeTask : nullptr, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
-	if (parentProcess && forkChild) {
+	_dtapeTask = dtape_task_create(parentTask.get(), _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
+	if (parentTask && forkChild) {
 		// a fork child's dyld does not run again to report its image information (an exec reports it anew)
-		dtape_task_inherit_dyld_info(_dtapeTask, parentProcess->_dtapeTask);
+		dtape_task_inherit_dyld_info(_dtapeTask, parentTask.get());
 	}
+	parentTask.reset();
 	_dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
 
 	processLog.info() << "New process created with ID " << _pid << " and NSID " << _nspid;
