@@ -49,6 +49,7 @@ namespace DarlingServer {
 	};
 	class Server;
 	class Call;
+	struct ForkCredentials;
 
 	class Process: public Loggable, public std::enable_shared_from_this<Process> {
 		friend class Thread;
@@ -321,6 +322,10 @@ namespace DarlingServer {
 		// Called in a managed RPC's microthread. Returns zero or a negative host
 		// errno, with the complete resulting state supplied by the task operation.
 		int credentials(uint32_t operation, uint32_t first, uint32_t second, dtape_credentials_t& result);
+		// Capture the available fork credential state without suspending while
+		// holding a native Process lock. -EAGAIN means retry after dropping locks.
+		// Taint remains unavailable; this snapshot cannot yet authorize check-in.
+		int tryCaptureForkCredentials(std::shared_ptr<const ForkCredentials>& output);
 
 		/**
 		 * The process's code signing state.

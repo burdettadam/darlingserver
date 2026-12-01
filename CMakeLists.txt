@@ -128,6 +128,8 @@ add_executable(darlingserver
 	src/registry.cpp
 	src/logging.cpp
 	src/process.cpp
+	src/process-fork.cpp
+	src/fork-reservation.cpp
 	src/thread.cpp
 	src/utility.cpp
 	src/kqchan.cpp

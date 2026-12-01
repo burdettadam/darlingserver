@@ -95,6 +95,21 @@ case $test in
 			-DPROCESS_CREDENTIALS_INC="\"$work/process_credentials.inc\"" -o "$work/t" \
 			"$here/host/process_credentials_test.cpp" "$work/task-credentials.o"
 		;;
+	fork_reservation)
+		$cxx $flags -pthread -I"$root/duct-tape/include" -o "$work/t" \
+			"$here/host/${test}_test.cpp" "$root/src/fork-reservation.cpp" "$root/src/utility.cpp" \
+			"$root/src/message.cpp" "$here/host/log_stub.cpp"
+		;;
+	fork_snapshot)
+		for source in task-credentials task-fork-credentials; do
+			$cc -std=gnu11 -g -O0 -pthread -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
+				-I"$here/host/credentials-stubs" -I"$root/duct-tape/include" -I"$root/include" \
+				-c -o "$work/$source.o" "$root/duct-tape/src/$source.c"
+		done
+		$cxx -I"$here/host/fork-stubs" -I"$here/host/credentials-stubs" $flags -pthread \
+			-I"$root/duct-tape/include" -I"$root/include" -o "$work/t" \
+			"$here/host/${test}_test.cpp" "$root/src/process-fork.cpp" "$work/task-credentials.o" "$work/task-fork-credentials.o"
+		;;
 	process_state)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" closeInheritedFds sanitizeProcessState > "$work/process_state.inc"
 		$cxx $flags -DPROCESS_STATE_INC="\"$work/process_state.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"

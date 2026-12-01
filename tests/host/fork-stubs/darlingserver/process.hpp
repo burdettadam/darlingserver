@@ -1,0 +1,21 @@
+#pragma once
+#include <darlingserver/duct-tape/task.h>
+#include <memory>
+#include <shared_mutex>
+#include <vector>
+
+extern "C" {
+void dtape_task_retain(dtape_task_t* task);
+void dtape_task_release(dtape_task_t* task);
+}
+
+namespace DarlingServer {
+	struct ForkCredentials;
+	struct Process: std::enable_shared_from_this<Process> {
+		mutable std::shared_mutex _rwlock;
+		bool _dead = false;
+		dtape_task_t* _dtapeTask = nullptr;
+		std::vector<uint32_t> _groups;
+		int tryCaptureForkCredentials(std::shared_ptr<const ForkCredentials>& output);
+	};
+}
