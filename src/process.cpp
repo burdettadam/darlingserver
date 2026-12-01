@@ -307,8 +307,11 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 	remote.iov_base = (void*)remoteAddress;
 	remote.iov_len = length;
 
-	if (func(id(), &local, 1, &remote, 1, 0) < 0) {
-		int code = errno;
+	ssize_t transferred = func(id(), &local, 1, &remote, 1, 0);
+	if (transferred < 0 || static_cast<size_t>(transferred) != length) {
+		// Linux may stop at an inaccessible page after copying a prefix. These
+		// boolean helpers promise a complete transfer, not a byte count.
+		int code = transferred < 0 ? errno : EFAULT;
 		processMemoryAccessLog.error()
 			<< "Failed to "
 			<< (isWrite ? "write " : "read ")
@@ -1204,11 +1207,11 @@ void DarlingServer::Process::_resetCodeSigningState() {
 	_csMayRegister = false;
 };
 
-uint32_t DarlingServer::Process::guestUID() const {
-	int uid = -1;
-	std::shared_lock lock(_rwlock);
-	dtape_task_uidgid(_dtapeTask, -1, -1, &uid, nullptr);
-	return static_cast<uint32_t>(uid);
+int DarlingServer::Process::guestUID(uint32_t& uid) {
+	dtape_credentials_t result;
+	int code = credentials(dserver_credential_get, 0, 0, result);
+	if (code == 0) uid = result.effective_uid;
+	return code;
 };
 
 int DarlingServer::Process::credentials(uint32_t operation, uint32_t first, uint32_t second, dtape_credentials_t& result, bool* tainted) {

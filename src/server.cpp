@@ -525,7 +525,13 @@ struct DTapeHooks {
 
 		bool isSelf = (caller == target);
 		auto csr = DarlingServer::SystemConfig::sharedInstance().current().csr_active_config;
-		auto verdict = applyPolicy(state.code_signing_policy, taskPortRule(isSelf, isSelf ? 0 : caller->guestUID(), isSelf ? 0 : target->guestUID(), state, portFlavor, csr));
+		// The existing self rule ignores UIDs. Other requests need two known
+		// identities; a failed query cannot become an allowance in warning mode.
+		uint32_t callerUid = 0, targetUid = 0;
+		if (!isSelf && (caller->guestUID(callerUid) != 0 || target->guestUID(targetUid) != 0)) {
+			return false;
+		}
+		auto verdict = applyPolicy(state.code_signing_policy, taskPortRule(isSelf, callerUid, targetUid, state, portFlavor, csr));
 
 		if (verdict == Verdict::Denied) {
 			codeSigningLog.warning() << "task_for_pid (flavor " << static_cast<int>(flavor) << ") by " << *caller << " for " << *target << " denied" << codeSigningLog.endLog;

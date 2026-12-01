@@ -247,6 +247,8 @@ namespace DarlingServer {
 		bool stoppedAtStart() const;
 		void setStoppedAtStart(bool stoppedAtStart);
 
+		// True only after transferring all requested bytes. Failure may follow a
+		// partial transfer; neither the local nor remote buffer is rolled back.
 		bool readMemory(uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode = nullptr) const;
 		bool writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode = nullptr) const;
 
@@ -314,10 +316,10 @@ namespace DarlingServer {
 		 */
 		bool clearTracerProcess(std::shared_ptr<Process> tracerProcess);
 
-		/**
-		 * The process's (guest) user ID, as the process itself set it.
-		 */
-		uint32_t guestUID() const;
+		// Read the current effective guest UID through the credential boundary.
+		// Returns zero or negative host errno; uid is written only on success.
+		// May suspend on contention; callers must hold no native server locks.
+		int guestUID(uint32_t& uid);
 
 		// Called in a managed RPC's microthread. Returns zero or a negative host
 		// errno, with the complete resulting state supplied by the task operation.

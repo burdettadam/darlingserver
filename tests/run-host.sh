@@ -18,6 +18,10 @@
 #   legacy_uidgid uses the same fixture with the real legacy query/rejection handler.
 #   mach_sq_attach checks global refusal before allocation through the real handler.
 #   credential_taint_query uses the same fixture with the real taint RPC and generated declarations.
+#   process_memory compiles the real Process memory helpers and uses Linux process_vm_*v
+#              against private host mappings, including a positive short page-boundary transfer.
+#   guest_uid uses the same fixture with the current-task effective UID reader.
+#   identity_readers compiles the actual authorization consumers and existing policy rules.
 #   process_fork_architecture  includes the Process constructor cut out of <source-root>/src/process.cpp
 #              (tests/host/process-ctor-inc.sh) and checks which architecture a new process's task gets.
 #   process_state  includes closeInheritedFds() and sanitizeProcessState() cut out of
@@ -90,11 +94,20 @@ case $test in
 		sh "$here/host/process-ctor-inc.sh" "$root" "$work/process_ctor.inc"
 		$cxx $flags -DPROCESS_CTOR_INC="\"$work/process_ctor.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
-	process_credentials|legacy_uidgid|credential_taint_query)
+	process_memory)
+		"$here/host/extract-static.sh" "$root/src/process.cpp" \
+			DarlingServer::Process::_readOrWriteMemory DarlingServer::Process::readMemory DarlingServer::Process::writeMemory \
+			> "$work/process_memory.inc"
+		$cxx $flags -DPROCESS_MEMORY_INC="\"$work/process_memory.inc\"" -o "$work/t" \
+			"$here/host/process_memory_test.cpp" "$here/host/log_stub.cpp"
+		;;
+	process_credentials|legacy_uidgid|credential_taint_query|guest_uid)
 		if [ "$test" = credential_taint_query ]; then arg=taint; fi
 		if [ "$test" = legacy_uidgid ]; then arg=legacy; fi
+		if [ "$test" = guest_uid ]; then arg=uid; fi
 		"$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::credentials > "$work/process_credentials.inc"
 		"$here/host/extract-static.sh" "$root/src/call.cpp" DarlingServer::Call::Uidgid::processCall > "$work/uidgid_call.inc"
+		"$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::guestUID > "$work/guest_uid.inc"
 		"$here/host/extract-static.sh" "$root/src/call.cpp" DarlingServer::Call::CredentialTaint::processCall > "$work/credential_taint_call.inc"
 		python3 -I "$root/scripts/generate-rpc-wrappers.py" "$work/include/darlingserver/rpc.h" \
 			"$work/internal-include/darlingserver/rpc.internal.h" "$work/src/rpc.c" '"rpc_hooks.h"'
@@ -103,8 +116,20 @@ case $test in
 			-c -o "$work/task-credentials.o" "$root/duct-tape/src/task-credentials.c"
 		$cxx $flags -pthread -I"$work/include" -I"$here/host/credentials-stubs" -I"$root/duct-tape/include" -I"$root/include" \
 			-DPROCESS_CREDENTIALS_INC="\"$work/process_credentials.inc\"" \
-			-DUIDGID_CALL_INC="\"$work/uidgid_call.inc\"" -DCREDENTIAL_TAINT_CALL_INC="\"$work/credential_taint_call.inc\"" -o "$work/t" \
+			-DUIDGID_CALL_INC="\"$work/uidgid_call.inc\"" \
+			-DGUEST_UID_INC="\"$work/guest_uid.inc\"" \
+			-DCREDENTIAL_TAINT_CALL_INC="\"$work/credential_taint_call.inc\"" -o "$work/t" \
 			"$here/host/process_credentials_test.cpp" "$work/task-credentials.o"
+		;;
+	identity_readers)
+		sh "$here/host/identity-readers-inc.sh" "$root" "$work/identity_readers.inc"
+		$cc -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
+			-I"$root/duct-tape/include" -idirafter "$root/duct-tape/xnu/bsd" \
+			-c -o "$work/csr.o" "$root/duct-tape/src/csr.c"
+		$cxx $flags -I"$root/include" -I"$root/duct-tape/include" \
+			-idirafter "$root/duct-tape/xnu/osfmk" -idirafter "$root/duct-tape/xnu/bsd" \
+			-DIDENTITY_READERS_INC="\"$work/identity_readers.inc\"" -o "$work/t" \
+			"$here/host/identity_readers_test.cpp" "$work/csr.o"
 		;;
 	fork_reservation)
 		$cxx $flags -pthread -I"$root/duct-tape/include" -o "$work/t" \
