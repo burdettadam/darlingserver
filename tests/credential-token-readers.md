@@ -76,17 +76,40 @@ cases. That control deliberately changes the helper bodies; it is not a full
 runtime test of an older server revision. The host fixture does not compile the
 whole imported IPC implementation or prove a running guest's authorization.
 
+The stale-root case currently constructs its state by calling the internal
+legacy helper, then explicitly asserts that the security token stayed at root
+while the authoritative effective UID changed. That setup preserves the
+preparation policy. It conflicts with the pending activation fixture's
+expectation that the same helper align the security token. The authorization
+regression remains necessary, but the two phase-specific token policies cannot
+both become current production requirements. See the
+[activation contract audit](task-credentials.md#current-token-activation-contract)
+for the retained failures and required explicit reconciliation.
+
 ## Activation boundary
 
-This branch remains separate from integration activation. It does not close the
-legacy unrestricted setter, finish immutable fork reservations, supply trusted
-set-ID exec/taint, or resolve group and pair-operation semantics.
+The original token-reader component did not itself close the legacy unrestricted
+setter or complete the other activation dependencies. In composed server
+`f49bb60910dc7661624235d4ab63b33e69efdc7d`, the separate legacy RPC closure and
+identity-reader repair leave no production caller of `dtape_task_uidgid`.
+Legacy `uidgid` RPC mutations remain rejected. Its failing activation fixture
+calls the internal helper directly; it is not evidence that that RPC route
+reopened.
+
+Locked copying returns stored tokens and does not repair initial guest tokens
+or the internal legacy writer. Trusted kernel-versus-guest initialization and
+the conflicting preparation/activation expectations remain separate work.
+Fork-time reservations, trusted set-ID exec and complete pair semantics also
+remain unqualified by these reader tests.
 
 Shared-queue generation publication still happens after a credential writer
 releases the task lock. A single-threaded setter receives its reply after that
 publication. Concurrent observation of the new UID followed by an inline queue
 send before the generation mark needs an explicit runtime ordering test; locked
-copies alone do not establish that property.
+copies alone do not establish that property. The composed server currently
+rejects every `MachSqAttach` request and uses the existing ordinary IPC fallback.
+The shared-queue ordering problem is a prerequisite to safely re-enabling that
+capability, not a reason to relax the current refusal.
 
 A matched server/client build and fresh-prefix guest tests must cover audit
 queries, Mach trailer identities, all four exception-port entry points, temporary

@@ -119,9 +119,12 @@ the preceding operations implementation, which retained the old task but
 released the Process lock before applying its transition.
 
 These tests use a real pthread lock and the actual task operation implementation;
-they do not run a server or guest. The pending token-activation diagnostic for
-the legacy RPC is still expected to fail. No tests are inverted or disabled to
-turn that failure into success.
+they do not run a server or guest. The pending token-activation diagnostic calls
+the internal legacy helper directly and is still expected to fail; it does not
+use the closed legacy RPC mutation route. Its target token values conflict with
+the retained preparation expectations, as explained in the
+[activation contract audit](task-credentials.md#current-token-activation-contract).
+No tests are inverted or disabled to turn that failure into success.
 
 The [legacy `uidgid` RPC](legacy-uidgid.md) now rejects writes and keeps its
 read-only query on the checked Process path; the paired client must also reject

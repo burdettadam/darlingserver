@@ -20,7 +20,7 @@ writer. The wire layout and RPC number are unchanged.
 
 ## Caller audit and client pairing
 
-The audit used the fork's typed-client XNU revision
+The original component audit used the fork's typed-client XNU revision
 `ac9f35ea22914a3584202dc331134c55651d81a8`, Libc revision
 `9f761b94f48513692bb0dd7c30b948ceb7bd6843`, main Darling revision
 `41436185eced37b0de1ddc1adf2fc392db05d9c2`, and that main revision's libpthread
@@ -35,10 +35,26 @@ pin `f0ec3a35342741bfb32d308ebc3e943ba9af0c52`.
   Libc declares the public API but provides no alternate implementation.
 - The loader uses `checkin`/`explicit_checkin`; launcher identity changes use
   native Linux ID calls. Neither needs a legacy mutation exemption.
-- The server's other production calls of `dtape_task_uidgid` are read-only:
-  `SetSystemConfig`, `SetPlatformIdentity` and `Process::guestUID` pass two
-  `-1` operands. This change leaves that internal helper and its preparation
-  tests intact; it closes the guest-callable mutation route.
+- At that component checkpoint, the server's other production calls of
+  `dtape_task_uidgid` were read-only: `SetSystemConfig`, `SetPlatformIdentity`
+  and `Process::guestUID` passed two `-1` operands. The RPC closure left that
+  internal helper and its preparation tests intact.
+
+That internal-reader list is superseded in composed server
+`f49bb60910dc7661624235d4ab63b33e69efdc7d`. The separate
+[identity-reader repair](credential-identity-readers.md) routes those consumers
+through the checked Process credential path. A source audit of `src/` and
+`duct-tape/src/` finds no remaining production call to `dtape_task_uidgid`; only
+its definition remains there. Host fixtures still call the helper directly.
+`Call::Uidgid::processCall` continues to reject every mutation tuple and does
+not select that helper, even for a privileged caller.
+
+The pending token-activation fixture therefore exercises an internal legacy
+writer, not an open guest RPC write route. Its expectations and the preserved
+preparation fixtures encode opposing token policies, as detailed in
+[the activation contract audit](task-credentials.md#current-token-activation-contract).
+This source finding does not turn the failed activation assertions into passes
+or qualify transport, registration authority, or the complete runtime.
 
 The companion XNU branch must explicitly reject **all** `sys_settid` arguments
 and remove `__setuidgid`. Otherwise `sys_settid(-1, -1)` would still treat a

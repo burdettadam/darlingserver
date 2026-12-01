@@ -1,11 +1,17 @@
 # Guest credential state preparation
 
-This branch introduces server storage for real, effective and saved user and
-group IDs. It does not activate separate guest setters or enforce a new
-privilege policy. The existing `uidgid` RPC keeps its wire format, previous-value
+This document records the original credential-state preparation component and
+its compatibility tests. The current-source sections below audit composed server
+`f49bb60910dc7661624235d4ab63b33e69efdc7d`; they are not new runtime results.
+
+The preparation component introduced storage for real, effective and saved user
+and group IDs without activating separate guest setters or a new privilege
+policy. At that stage, the `uidgid` RPC retained its wire format, previous-value
 return convention, unsigned-ID handling and permissive identity changes. A
-legacy change updates all three IDs in the selected user or group tuple, matching
-the collapsed identity that current clients expose.
+legacy change updated all three IDs in the selected tuple, matching the collapsed
+identity exposed by those clients. The later [typed operations](credential-operations.md)
+and [legacy RPC closure](legacy-uidgid.md) supersede that guest-callable policy;
+the internal legacy helper and its preparation expectations remain in this tree.
 
 `dtape_task_initialize_credentials()` initializes the kernel/initial guest state
 or copies a parent snapshot while holding the parent's task lock. It preserves
@@ -13,11 +19,11 @@ the existing security and audit tokens and assigns the child's PID. The legacy
 setter still updates only the effective-ID audit fields and notifies the
 message queue as before. Security tokens and real-ID audit fields are preserved.
 
-Aligning every token with the six-ID state is deferred to the matched activation
-change. Some Mach task-port authorization paths read the security token's
-effective UID, so replacing its current kernel value changes permissions.
-Keeping that correction separate lets this preparation retain current behavior
-until the RPC, client, lifecycle and privilege changes are tested together.
+The preparation component deferred alignment of every token with the six-ID
+state to a matched activation change: changing a security token can change Mach
+authorization. Later components add checked writers and readers, but initial
+guest tokens and the internal legacy helper still preserve the preparation
+behavior. The current contract audit below identifies that remaining gap.
 
 `dtape_task_get_credentials()` copies the six IDs under that same lock.
 `dtape_task_credentials_on_exec()` records the effective IDs as saved IDs. The
@@ -71,7 +77,9 @@ exceptions queue cleanup that retains the Process context and releases the
 extra reference.
 
 The pending token contract is retained separately in
-`task_credential_tokens_test.c`. It is an opt-in diagnostic at this stage:
+`task_credential_tokens_test.c`. It is opt-in in the standalone server CMake
+configuration; the integration qualification configuration explicitly enables
+it as a required, failure-preserving gate:
 
 ```sh
 cmake -S . -B build -DDSERVER_TEST_CREDENTIAL_TOKEN_ACTIVATION=ON
@@ -80,27 +88,94 @@ cmake --build build --target dserver_task_credential_tokens_test
 # Or: tests/run-host.sh task_credential_tokens
 ```
 
-It must currently fail: guest security tokens do not reflect the effective
-UID/GID, and real-ID audit fields do not follow legacy transitions. Its expected
-values describe the required future behavior; the test is not inverted or marked
-`WILL_FAIL`. Enable it as a required gate when the coordinated change activates
-the new token contract.
+This fixture must currently fail: its initial guest task keeps the kernel
+security token, and its direct legacy-helper transition leaves the security-token
+effective IDs and audit real-ID fields stale. Accepted typed setters already
+align those fields. The fixture's expected values describe the intended
+activation behavior; the test is not inverted or marked `WILL_FAIL`. Enabling
+it does not itself activate a new token policy.
 
 These host tests do not validate a running server, guest syscall dispatch,
 message-queue token publication, loader execution or complete fork semantics.
 A matched full core build, host CTest suite, fresh-prefix startup and guest
 credential/lifecycle tests remain required before integration is accepted.
 
+## Current token-activation contract
+
+The fixture creates a task with PID 42 and no parent, then calls the internal
+`dtape_task_uidgid(task, 501, 20, ...)` helper directly. The source at `f49bb609`
+has the following behavior:
+
+| Check | Activation expectation | Preserved preparation behavior |
+|---|---|---|
+| Initial guest security UID/GID | `0:0` | Six IDs start at zero, but the security token is the distinguished kernel value `0:1`. |
+| Security effective IDs after the legacy update | `501:20` | The security token remains `0:1`. |
+| Audit real IDs after the legacy update | `501:20` in words 3/4 | Those words remain zero. |
+| Audit effective IDs after the legacy update | `501:20` in words 1/2 | The legacy helper updates those words. |
+
+The [published qualification report][activation-evidence] preserves an earlier
+observed execution with three failed assertions and the effective-ID audit
+assertion passing. The table above explains that result from source. No tests
+were rerun for this documentation audit, and this is not an outcome for any
+active or later integration run. The helper has no current production caller;
+the [closed legacy RPC](legacy-uidgid.md) never invokes it.
+
+The existing preparation fixture in `host/task_credentials_test.c` explicitly
+expects a legacy update to leave the security token and audit real IDs stale.
+Its token-reader mode also uses that helper to construct a stale root security
+token while the authoritative effective UID is 501. Those expectations conflict
+with activation's requirement that the same helper align those fields. They
+are obsolete as activation targets but remain evidence of the earlier
+preparation policy and reader regression.
+
+An unconditional production synchronization change cannot satisfy both policies
+with every assertion unchanged. A coordinated activation must review and
+reconcile this phase-specific test contract while preserving the historical
+evidence and the stale-token authorization regression. Test-specific token
+behavior keyed to a PID or test executable solely to satisfy the opposing
+fixtures is not a valid resolution. Neither is disabling, inverting or silently
+weakening an assertion. These failed activation expectations remain failed;
+this documentation change does not waive them.
+
+### Trusted kernel and guest construction
+
+`dtape_task_initialize_credentials` has one direct production caller, inside
+`dtape_task_create` in `duct-tape/src/task.c`. Its construction routes differ:
+
+| Construction route | Required role distinction |
+|---|---|
+| `dtape_task_init` calls `dtape_task_create(NULL, 0, NULL, arch)` | Creates the actual kernel task, whose distinguished kernel token must remain intact. |
+| `Process::kernelProcess` uses `KernelProcessConstructorTag` | Attaches the server kernel Process context to the already-created kernel task through the special existing-task return. |
+| Normal Process construction passes its retained parent task, or NULL | Creates a guest task. The first guest may have no parent, so NULL does not imply kernel role. |
+| Successful exec creates a replacement from the old task | Creates another guest task and then records effective IDs as saved IDs. |
+
+Activation must select the role at the trusted internal construction boundary,
+not from effective UID zero, a missing parent, or a guest-selectable request
+field. Those distinct construction sites provide a place to carry a trusted
+role; the initializer currently receives only the task and its parent. An
+NSID-based implementation would also have to establish its registration
+authority. Do not alter `KERNEL_SECURITY_TOKEN_VALUE` to make an ordinary guest's
+root IDs appear correct.
+
+Guest security effective IDs and audit effective/real IDs must consistently
+reflect the authoritative credential snapshot. Unrelated audit identity/session
+fields and the new task's PID must retain their intended meanings. Inheritance
+from the kernel must not copy its distinguished sender identity into a guest;
+ordinary guest fork and exec must preserve coherent guest tokens. An accepted
+typed setter already aligns the relevant fields under the credential lock, but
+that does not repair every initial task or establish fork-time inheritance.
+
 ## Coordinated activation still required
 
-The next component change should append a typed credential RPC, preserving the
-existing call numbers. Each operation must validate and atomically apply the
-documented transition under the task lock, then publish the resulting Mach
-tokens. Token readers, including `TASK_AUDIT_TOKEN`, must copy coherent state
-under the same lock. The new client must use that server state for all real/effective getters
-and setters, including libc's current `setreuid`/`setregid` wrappers. Do not add a
-client-only real-ID or saved-ID variable. Any cache requires invalidation across
-threads, fork and exec.
+The originally required typed RPC, atomic single-ID transitions and locked
+token readers now exist as separate composed components. They preserve existing
+RPC numbers, validate setters and publish changed tokens after unlocking.
+Current-token copying does not reconstruct or repair stale stored token fields.
+The remaining initializer/internal-helper contract must be resolved without
+reopening the legacy write route. Paired operations and libc wrapper migration
+remain unresolved; no undocumented saved-ID rule is inferred here. All clients
+must share server-authoritative state rather than adding unsynchronized real-ID
+or saved-ID caches.
 
 The current process constructor chooses its parent at child check-in. Locking
 that parent's snapshot avoids torn state, but does not select the state at the
@@ -117,11 +192,12 @@ supplementary groups, ordinary exec, failed exec, script handling and host-image
 exec. None of this preparation changes Linux credentials or grants access to
 host-root-owned files.
 
-The guest privilege policy remains an explicit integration decision. Enforcing
-Darwin restrictions immediately would break the existing fake-sudo entry path;
-retaining its unrestricted setter does not constitute secure authorization for
-the replacement. The implementation and its tests must use the selected policy
-consistently before the replacement is considered complete.
+During preparation, enforcing credential restrictions was identified as
+incompatible with the old fake-sudo entry path. The composed source now enforces
+the checked setter policy and closes legacy RPC writes. Do not restore the
+permissive route to recover shim bootstrap. The implementation, activation
+expectations and lifecycle tests must use a reviewed, consistent policy before
+the replacement is considered complete.
 
 ## Provenance
 
@@ -136,6 +212,19 @@ The Mach token layouts and kernel-token constants are existing public headers
 already present in this repository. The legacy compatibility assertions come
 from the existing `uidgid` implementation and its RPC contract.
 
-Implementation and test fixtures were written for this change; no external
-implementation was copied. No Apple binary inspection, restricted source or
-corecrypto material was used.
+For the original preparation component, implementation and test fixtures were
+written without copying an external implementation. No Apple binary inspection,
+restricted source or corecrypto material was used.
+
+The current-source documentation audit uses this public fork's
+[credential implementation](../duct-tape/src/task-credentials.c),
+[task construction](../duct-tape/src/task.c),
+[Process construction and exec](../src/process.cpp),
+[server startup](../src/server.cpp),
+[RPC handlers](../src/call.cpp), and unchanged host fixtures
+([preparation/readers](host/task_credentials_test.c) and
+[activation](host/task_credential_tokens_test.c)). It preserves the earlier
+published execution evidence separately from source findings. This audit adds
+no implementation, test result, public API interpretation or saved-ID inference.
+
+[activation-evidence]: https://github.com/burdettadam/darling/blob/3437980009123b99932f01dc2b3509cecc3f6ddf/tools/upstream-sudo/CREDENTIAL-COHORT-2026-12-01.md#pending-token-activation
