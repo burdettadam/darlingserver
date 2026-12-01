@@ -18,6 +18,7 @@
 #   legacy_uidgid uses the same fixture with the real legacy query/rejection handler.
 #   mach_sq_attach checks global refusal before allocation through the real handler.
 #   credential_taint_query uses the same fixture with the real taint RPC and generated declarations.
+#   supplementary_groups exercises the real group RPC and current-task permission boundary.
 #   process_fork_architecture  includes the Process constructor cut out of <source-root>/src/process.cpp
 #              (tests/host/process-ctor-inc.sh) and checks which architecture a new process's task gets.
 #   process_state  includes closeInheritedFds() and sanitizeProcessState() cut out of

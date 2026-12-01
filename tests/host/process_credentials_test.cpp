@@ -1,9 +1,11 @@
-// The real Process::credentials, legacy/taint RPCs and task-credentials.c, with the existing
+// The real Process credential/group methods, RPCs and task-credentials.c, with the existing
 // pthread task fixture. Task replacement stands in for notifyCheckin's exclusive
 // Process-lock boundary; no host credentials or guest process are changed.
 #include <darlingserver/duct-tape/task.h>
 #include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
+#include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <climits>
 #include <cstdio>
@@ -140,8 +142,10 @@ extern "C" void dtape_sq_task_tokens_changed(dtape_task_t* task) {
 #include GROUPS_CALL_INC
 
 static int failures;
+static unsigned checks;
 #define CHECK(condition, message) do { \
 	bool passed = !!(condition); \
+	++checks; \
 	std::printf("%s %s\n", passed ? "PASS" : "FAIL", message); \
 	if (!passed) ++failures; \
 } while (0)
@@ -434,6 +438,36 @@ static void testGroupsRpc() {
 	call.processCall();
 	CHECK(call.reply.header.code == 0 && process->groups().empty() && process->reads == reads,
 		"non-null zero-count SET clears the list without reading its marker");
+	call._body = {0, 0, reinterpret_cast<uintptr_t>(output), 4};
+	call.processCall();
+	CHECK(call.reply.header.code == 0 && call.reply.body.old_group_count == 0 &&
+		process->writes == writes && output[0] == 99,
+		"reading the cleared list reports zero without writing the output buffer");
+	std::vector<uint32_t> maximum(DSERVER_GROUPS_MAX);
+	for (unsigned i = 0; i < maximum.size(); ++i) maximum[i] = 100 + i;
+	maximum.back() = UINT32_C(0x80000001);
+	call._body = {reinterpret_cast<uintptr_t>(maximum.data()), maximum.size(), 0, 0};
+	call.processCall();
+	CHECK(call.reply.header.code == 0 && process->groups() == maximum,
+		"the exact public maximum is accepted with unsigned group IDs intact");
+	std::vector<uint32_t> maximumOutput(DSERVER_GROUPS_MAX + 1, 99);
+	call._body = {0, 0, reinterpret_cast<uintptr_t>(maximumOutput.data()), INT_MAX};
+	call.processCall();
+	CHECK(call.reply.header.code == 0 && call.reply.body.old_group_count == maximum.size() &&
+		std::equal(maximum.begin(), maximum.end(), maximumOutput.begin()) && maximumOutput.back() == 99,
+		"a large valid capacity copies only the actual bounded group list");
+	for (const auto request : {
+		decltype(call._body){reinterpret_cast<uintptr_t>(incoming), 2, 1, 0},
+		decltype(call._body){reinterpret_cast<uintptr_t>(incoming), 2, 0, 1},
+	}) {
+		reads = process->reads;
+		writes = process->writes;
+		call._body = request;
+		call.processCall();
+		CHECK(call.reply.header.code == -EINVAL && process->groups() == maximum &&
+			process->reads == reads && process->writes == writes,
+			"either old-list field makes a raw SET invalid before memory access");
+	}
 	call._body = {reinterpret_cast<uintptr_t>(incoming), 2, 0, 0};
 	call.processCall();
 	CHECK(call.reply.header.code == 0 && process->groups() == std::vector<uint32_t>({7, 8}),
@@ -446,7 +480,18 @@ static void testGroupsRpc() {
 	call._body = {0, 0, 1, 2};
 	call.processCall();
 	CHECK(call.reply.header.code == -EFAULT, "failed copy-out reaches the raw caller as EFAULT");
+	process->memoryError = EPERM;
+	call.processCall();
+	CHECK(call.reply.header.code == -EPERM, "a native memory-transfer denial retains its error code");
 	process->memoryError = 0;
+	task.credentials.real_uid = 501;
+	task.credentials.saved_uid = 502;
+	CHECK(process->setGroups({7, 8}) == 0,
+		"effective UID zero grants group mutation without requiring real or saved UID zero");
+	task.credentials = {0, 501, 0, 0, 0, 0};
+	CHECK(process->setGroups({0}) == -EPERM && process->groups() == std::vector<uint32_t>({7, 8}),
+		"real or saved UID zero cannot authorize group mutation while effective UID is ordinary");
+	task.credentials = {0, 0, 0, 0, 0, 0};
 	dtape_credentials_t ids;
 	CHECK(process->credentials(dserver_credential_setuid, 501, 0, ids) == 0,
 		"fixture drops only the guest credential model through the real operation");
@@ -474,14 +519,15 @@ static void testGroupsRpc() {
 	pthread_mutex_destroy(&task.xnu_task.lock);
 }
 
-enum class GroupRace { Drop, Replacement, Death };
+enum class GroupRace { Drop, Replacement, RootReplacement, Death, MissingTask };
 
 static void testGroupRetry(GroupRace race) {
 	dtape_task_t original, replacement;
 	newTask(original);
 	newTask(replacement);
 	dtape_credentials_t ids;
-	if (dtape_task_credentials(&replacement, dserver_credential_setuid, 501, 0, &ids) != dtape_credential_success) abort();
+	if (race != GroupRace::RootReplacement &&
+		dtape_task_credentials(&replacement, dserver_credential_setuid, 501, 0, &ids) != dtape_credential_success) abort();
 	DarlingServer::Process process{{}, &original};
 	process._groups = {7, 8};
 	observedProcess = &process;
@@ -500,8 +546,8 @@ static void testGroupRetry(GroupRace race) {
 		// A waiter must release its native Process lock before blocking on the
 		// task lock, so exec, death and the concurrent drop can proceed here.
 		std::unique_lock lock(process._rwlock);
-		if (race == GroupRace::Replacement) {
-			process._dtapeTask = &replacement;
+		if (race == GroupRace::Replacement || race == GroupRace::RootReplacement || race == GroupRace::MissingTask) {
+			process._dtapeTask = race == GroupRace::MissingTask ? nullptr : &replacement;
 			dtape_task_release(&original);
 		} else if (race == GroupRace::Death) {
 			process._dead = true;
@@ -513,13 +559,47 @@ static void testGroupRetry(GroupRace race) {
 	}
 	task_unlock(&original.xnu_task);
 	setter.join();
-	CHECK(result == (race == GroupRace::Death ? -ESRCH : -EPERM) && process.groups() == std::vector<uint32_t>({7, 8}),
-		"a retried group mutation uses the current live task's privilege and leaves denied state unchanged");
-	CHECK(original.references == (race == GroupRace::Replacement ? 0U : 1U) && replacement.references == 1,
+	if (race == GroupRace::RootReplacement) {
+		CHECK(result == 0 && process.groups() == std::vector<uint32_t>({0}),
+			"a retried group mutation succeeds when the current replacement is privileged");
+	} else {
+		int expected = (race == GroupRace::Death || race == GroupRace::MissingTask) ? -ESRCH : -EPERM;
+		CHECK(result == expected && process.groups() == std::vector<uint32_t>({7, 8}),
+			"a retried group mutation uses the current live task's privilege and leaves denied state unchanged");
+	}
+	bool replaced = race == GroupRace::Replacement || race == GroupRace::RootReplacement || race == GroupRace::MissingTask;
+	CHECK(original.references == (replaced ? 0U : 1U) && replacement.references == 1,
 		"group retry releases every retained task reference");
 	observedProcess = nullptr;
 	pthread_mutex_destroy(&original.xnu_task.lock);
 	pthread_mutex_destroy(&replacement.xnu_task.lock);
+}
+
+static void testConcurrentGroups() {
+	dtape_task_t task;
+	newTask(task);
+	DarlingServer::Process process{{}, &task};
+	const std::vector<uint32_t> first(DSERVER_GROUPS_MAX, 7), second(DSERVER_GROUPS_MAX, 8);
+	process._groups = first;
+	std::atomic<bool> start{false};
+	bool writesSucceeded = true, readsCoherent = true;
+	std::thread writer([&] {
+		while (!start.load()) std::this_thread::yield();
+		for (unsigned i = 0; i < 1000; ++i)
+			writesSucceeded &= process.setGroups((i & 1) ? first : second) == 0;
+	});
+	std::thread reader([&] {
+		start.store(true);
+		for (unsigned i = 0; i < 1000; ++i) {
+			auto snapshot = process.groups();
+			readsCoherent &= snapshot == first || snapshot == second;
+		}
+	});
+	writer.join();
+	reader.join();
+	CHECK(writesSucceeded && readsCoherent && task.references == 1,
+		"concurrent replacements and queries observe complete lists without losing task references");
+	pthread_mutex_destroy(&task.xnu_task.lock);
 }
 
 static void testGroupCommitBoundary() {
@@ -554,8 +634,11 @@ int main(int argc, char** argv) {
 		testGroupsRpc();
 		testGroupRetry(GroupRace::Drop);
 		testGroupRetry(GroupRace::Replacement);
+		testGroupRetry(GroupRace::RootReplacement);
 		testGroupRetry(GroupRace::Death);
+		testGroupRetry(GroupRace::MissingTask);
 		testGroupCommitBoundary();
+		testConcurrentGroups();
 	} else {
 		testRetry(Race::Replacement);
 		testRetry(Race::Death);
@@ -565,7 +648,7 @@ int main(int argc, char** argv) {
 	CHECK(notificationsUnlocked, "token notification runs after releasing task and Process locks");
 	CHECK(finalReleaseUnlocked, "final task release runs after releasing the Process lock");
 	if (argc == 2 && std::strcmp(argv[1], "groups") == 0)
-		std::printf("GROUPS_SERVER_RESULT failures=%d\n", failures);
+		std::printf("GROUPS_SERVER_RESULT checks=%u failures=%d\n", checks, failures);
 	std::printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
 	return failures != 0;
 }

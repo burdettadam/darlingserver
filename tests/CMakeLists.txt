@@ -180,7 +180,7 @@ add_custom_command(
 )
 add_test(NAME darlingserver_supplementary_groups COMMAND dserver_process_credentials_test groups)
 set_tests_properties(darlingserver_supplementary_groups PROPERTIES
-	TIMEOUT 25 PASS_REGULAR_EXPRESSION "GROUPS_SERVER_RESULT failures=0" FAIL_REGULAR_EXPRESSION "FAIL")
+	TIMEOUT 25 FAIL_REGULAR_EXPRESSION "FAIL")
 add_custom_command(
 	OUTPUT ${gen}/credential_taint_call.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
