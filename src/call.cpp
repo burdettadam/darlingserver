@@ -28,8 +28,6 @@
 #include <darlingserver/config.hpp>
 #include <sys/fcntl.h>
 #include <sys/syscall.h>
-#include <sys/mman.h>
-#include <darlingserver/mach-sq.h>
 #include <darlingserver/kqchan.hpp>
 #include <darlingserver/system-config.hpp>
 #include <darlingserver/platform-identity.hpp>
@@ -649,20 +647,25 @@ void DarlingServer::Call::GetTracer::processCall() {
 };
 
 void DarlingServer::Call::Uidgid::processCall() {
-	int code = 0;
+	int code = -ESRCH;
 	int uid = -1;
 	int gid = -1;
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
-			// HACK
-			// we shouldn't need to access _dtapeTask; Process should provide a method for this (but it doesn't yet because i'm not sure how to make that API feel at-home in C++)
-			dtape_task_uidgid(process->_dtapeTask, _body.new_uid, _body.new_gid, &uid, &gid);
-		} else {
-			code = -ESRCH;
+			// Legacy writes cannot express a thread credential override and must
+			// not bypass the checked process operations. See tests/legacy-uidgid.md.
+			if (_body.new_uid != -1 || _body.new_gid != -1) {
+				code = -EOPNOTSUPP;
+			} else {
+				dtape_credentials_t credentials = {};
+				code = process->credentials(dserver_credential_get, 0, 0, credentials);
+				if (code == 0) {
+					uid = static_cast<int32_t>(credentials.effective_uid);
+					gid = static_cast<int32_t>(credentials.effective_gid);
+				}
+			}
 		}
-	} else {
-		code = -ESRCH;
 	}
 
 	_sendReply(code, uid, gid);
@@ -927,87 +930,11 @@ void DarlingServer::Call::FileportMakefd::processCall() {
 	_sendReply(code, fd);
 };
 
-// one object of a shared message queue region: a sealed memfd the server keeps mapped read-write
-static int makeSharedQueueObject(const char* name, size_t size, unsigned int seals, void** mapping) {
-	int fd = memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
-	if (fd < 0) {
-		return -errno;
-	}
-	if (ftruncate(fd, size) < 0) {
-		int code = -errno;
-		close(fd);
-		return code;
-	}
-	void* map = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	if (map == MAP_FAILED) {
-		int code = -errno;
-		close(fd);
-		return code;
-	}
-	// the server's mapping exists before F_SEAL_FUTURE_WRITE, so it stays writable while the task's can't be
-	if (fcntl(fd, F_ADD_SEALS, seals) < 0) {
-		int code = -errno;
-		munmap(map, size);
-		close(fd);
-		return code;
-	}
-	*mapping = map;
-	return fd;
-};
-
 void DarlingServer::Call::MachSqAttach::processCall() {
-	int code = 0;
-	int sFD = -1;
-	int qFD = -1;
-	void* sMap = nullptr;
-	void* qMap = nullptr;
-
-	if (auto thread = _thread.lock()) {
-		if (auto process = thread->process()) {
-			// S is the server's (the task maps it read-only); Q is shared. neither can change size
-			sFD = makeSharedQueueObject("darling-mach-sq-s", DSQ_S_SIZE,
-				F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL, &sMap);
-			if (sFD < 0) {
-				code = sFD;
-				sFD = -1;
-			} else {
-				qFD = makeSharedQueueObject("darling-mach-sq-q", DSQ_Q_SIZE,
-					F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL, &qMap);
-				if (qFD < 0) {
-					code = qFD;
-					qFD = -1;
-				}
-			}
-
-			if (code == 0 && !dtape_sq_attach(process->_dtapeTask, sMap, qMap)) {
-				code = -EEXIST;
-			}
-
-			if (code != 0) {
-				if (sMap) {
-					munmap(sMap, DSQ_S_SIZE);
-				}
-				if (qMap) {
-					munmap(qMap, DSQ_Q_SIZE);
-				}
-				if (sFD >= 0) {
-					close(sFD);
-					sFD = -1;
-				}
-				if (qFD >= 0) {
-					close(qFD);
-					qFD = -1;
-				}
-			}
-		} else {
-			code = -ESRCH;
-		}
-	} else {
-		code = -ESRCH;
-	}
-
-	// the reply takes ownership of the descriptors; the task maps them and closes them
-	_sendReply(code, sFD, qFD);
+	// Inline queue payloads remain guest-writable after a credential change.
+	// Decline for every task from startup so messages use ordinary IPC copy-in.
+	// Re-enabling this capability requires immutable payload/token association.
+	_sendReply(-EOPNOTSUPP, -1, -1);
 };
 
 static DarlingServer::Log systemConfigLog("sysconfig");

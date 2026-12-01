@@ -123,14 +123,16 @@ they do not run a server or guest. The pending token-activation diagnostic for
 the legacy RPC is still expected to fail. No tests are inverted or disabled to
 turn that failure into success.
 
-Before selecting this branch in a qualified runtime, the coordinated work must
-close the unrestricted legacy `uidgid` setter route, audit token readers and
+The [legacy `uidgid` RPC](legacy-uidgid.md) now rejects writes and keeps its
+read-only query on the checked Process path; the paired client must also reject
+the unsupported thread-identity entry point. Before selecting this branch in a
+qualified runtime, the coordinated work must audit token readers and
 Mach authorization paths, reserve fork-time state, finish the child check-in
 failure protocol, and implement trusted set-ID exec, taint and group behavior.
 The current retained task protects storage across parent replacement, not the
 credential state at the instant of a guest fork. Mixing new operations with the
-old setter can also restore the old inconsistent token view. These are required
-activation dependencies, not accepted compatibility exceptions.
+internal legacy writer can also restore the old inconsistent token view. These
+are required activation dependencies, not accepted compatibility exceptions.
 
 The separate [token-reader fix](credential-token-readers.md) supplies coherent
 Mach token snapshots and effective-UID authorization reads for the compiled

@@ -1,9 +1,12 @@
 // Drives the generated dserver_rpc_console_open() (a reply with one descriptor) against a fake
 // server on a socketpair. The reply body carries an index into the descriptors that came with it;
 // an index the message does not back must be rejected, not used to index the local array.
+// A declined shared-queue attachment has two absent descriptors and must leave
+// the transport usable for ordinary Mach messages, without a client env toggle.
 #include <stdio.h>
 #include <stdlib.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -99,6 +102,47 @@ static Result run(int32_t index, int attached) {
 	return r;
 }
 
+static void drainNumber(int serverEnd, dserver_callnum_t number) {
+	char buffer[512];
+	ssize_t size = recv(serverEnd, buffer, sizeof(buffer), MSG_DONTWAIT);
+	dserver_rpc_callhdr_t header;
+	if (size < (ssize_t)sizeof(header)) abort();
+	memcpy(&header, buffer, sizeof(header));
+	check(header.number == number, "the transport sends the expected RPC request");
+}
+
+static void queueRefusal() {
+	int sv[2];
+	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0) abort();
+	hook_socket = sv[0];
+	int before = openFDCount();
+	const int errors[] = {-EOPNOTSUPP, -ENOMEM, -EEXIST};
+	for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+		dserver_rpc_reply_mach_sq_attach_t reply = {0};
+		reply.header.number = dserver_callnum_mach_sq_attach;
+		reply.header.code = errors[i];
+		reply.body.s_object = -1;
+		reply.body.q_object = -1;
+		if (send(sv[1], &reply, sizeof(reply), 0) != (ssize_t)sizeof(reply)) abort();
+		int serverFD = 77, sharedFD = 88;
+		check(dserver_rpc_mach_sq_attach(&serverFD, &sharedFD) == errors[i],
+			"a refused attachment preserves the server error code");
+		check(serverFD == -1 && sharedFD == -1 && openFDCount() == before,
+			"two absent descriptor indices require no ancillary message and leak no fd");
+		drainNumber(sv[1], dserver_callnum_mach_sq_attach);
+	}
+
+	dserver_rpc_reply_mach_msg_overwrite_t reply = {0};
+	reply.header.number = dserver_callnum_mach_msg_overwrite;
+	if (send(sv[1], &reply, sizeof(reply), 0) != (ssize_t)sizeof(reply)) abort();
+	check(dserver_rpc_mach_msg_overwrite(NULL, 0, 0, 0, 0, 0, 0, NULL) == 0,
+		"ordinary Mach RPC transport remains usable after an attachment refusal");
+	drainNumber(sv[1], dserver_callnum_mach_msg_overwrite);
+	check(openFDCount() == before, "the ordinary Mach RPC leaves no descriptor leak");
+	close(sv[0]);
+	close(sv[1]);
+}
+
 int main() {
 	Result r;
 
@@ -122,6 +166,7 @@ int main() {
 		check(r.fdDelta == 0, msg);
 	}
 
+	queueRefusal();
 	printf("%d of %d checks passed\n", checks - failures, checks);
 	return failures ? 1 : 0;
 }
