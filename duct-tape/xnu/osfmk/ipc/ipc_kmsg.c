@@ -142,6 +142,7 @@
 #include <libkern/crypto/sha2.h>
 
 #ifdef __DARLING__
+#include <darlingserver/duct-tape/task.h>
 #include <darlingserver/duct-tape/thread.h>
 #include <darlingserver/duct-tape/memory.h>
 #include <darlingserver/duct-tape/mach_sq.h>
@@ -2049,8 +2050,12 @@ ipc_kmsg_get(
 	 */
 	trailer = (mach_msg_max_trailer_t *) ((vm_offset_t)kmsg->ikm_header + size);
 	bzero(trailer, sizeof(*trailer));
+#ifdef __DARLING__
+	dtape_task_copy_tokens(current_thread()->task, &trailer->msgh_sender, &trailer->msgh_audit);
+#else
 	trailer->msgh_sender = current_thread()->task->sec_token;
 	trailer->msgh_audit = current_thread()->task->audit_token;
+#endif
 	trailer->msgh_trailer_type = MACH_MSG_TRAILER_FORMAT_0;
 	trailer->msgh_trailer_size = MACH_MSG_TRAILER_MINIMUM_SIZE;
 

@@ -132,6 +132,11 @@ credential state at the instant of a guest fork. Mixing new operations with the
 old setter can also restore the old inconsistent token view. These are required
 activation dependencies, not accepted compatibility exceptions.
 
+The separate [token-reader fix](credential-token-readers.md) supplies coherent
+Mach token snapshots and effective-UID authorization reads for the compiled
+entry points. Its lock proof and remaining runtime qualification are recorded
+there; it does not complete the other activation dependencies.
+
 The matching client must use these server results without an unsynchronized
 credential cache. A full matched build, host CTests, fresh-prefix startup and
 guest credential/IPC/fork/exec regressions remain necessary. No native host

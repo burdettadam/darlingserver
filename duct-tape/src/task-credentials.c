@@ -108,6 +108,20 @@ void dtape_task_get_credentials(dtape_task_t* task, dtape_credentials_t* credent
 	task_unlock(&task->xnu_task);
 }
 
+void dtape_task_copy_tokens(task_t task, security_token_t* security, audit_token_t* audit) {
+	task_lock(task);
+	if (security) *security = task->sec_token;
+	if (audit) *audit = task->audit_token;
+	task_unlock(task);
+}
+
+uint32_t dtape_task_effective_uid(task_t task) {
+	task_lock(task);
+	uint32_t uid = dtape_task_for_xnu_task(task)->credentials.effective_uid;
+	task_unlock(task);
+	return uid;
+}
+
 void dtape_task_credentials_on_exec(dtape_task_t* task) {
 	// execve preserves real IDs and records the resulting effective IDs as saved
 	// IDs: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/execve.2.html

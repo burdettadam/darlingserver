@@ -35,6 +35,8 @@ target_include_directories(dserver_task_credentials_test BEFORE PRIVATE ${host}/
 target_compile_options(dserver_task_credentials_test PRIVATE -std=gnu11)
 
 add_test(NAME darlingserver_credential_operations COMMAND dserver_task_credentials_test operations)
+add_test(NAME darlingserver_credential_token_readers COMMAND dserver_task_credentials_test readers)
+set_tests_properties(darlingserver_credential_token_readers PROPERTIES TIMEOUT 25)
 
 # A known-failing activation contract, kept separate from state preparation.
 option(DSERVER_TEST_CREDENTIAL_TOKEN_ACTIVATION "Test pending credential-token alignment" OFF)

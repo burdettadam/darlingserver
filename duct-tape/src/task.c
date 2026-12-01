@@ -617,7 +617,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 			}
 
 			audit_token_p = (audit_token_t *) task_info_out;
-			*audit_token_p = task->xnu_task.audit_token;
+			dtape_task_copy_tokens(xtask, NULL, audit_token_p);
 			*task_info_count = TASK_AUDIT_TOKEN_COUNT;
 
 			return KERN_SUCCESS;

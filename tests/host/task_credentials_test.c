@@ -4,6 +4,7 @@
 #include <darlingserver/rpc-supplement.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 const security_token_t KERNEL_SECURITY_TOKEN = {{0, 1}};
 const audit_token_t KERNEL_AUDIT_TOKEN = {{0}};
@@ -324,10 +325,133 @@ static void test_typed_lifecycle_and_publication(void) {
 	pthread_mutex_destroy(&task.xnu_task.lock);
 }
 
+static void test_token_and_effective_uid_readers(void) {
+	dtape_task_t task;
+	new_task(&task, 70, NULL);
+	dtape_task_uidgid(&task, 501, 20, NULL, NULL);
+	CHECK(task.xnu_task.sec_token.val[0] == 0 && dtape_task_effective_uid(&task.xnu_task) == 501,
+		"a stale legacy kernel token does not grant effective root privilege");
+	task.credentials.real_uid = task.credentials.saved_uid = 0;
+	CHECK(dtape_task_effective_uid(&task.xnu_task) == 501,
+		"real and saved root IDs do not grant effective root privilege");
+	dtape_credentials_t result;
+	CHECK(dtape_task_credentials(&task, dserver_credential_seteuid, 0, 0, &result) == dtape_credential_success &&
+		dtape_task_effective_uid(&task.xnu_task) == 0,
+		"restoring the saved effective root ID restores the authorization view");
+	CHECK(dtape_task_credentials(&task, dserver_credential_setuid, UINT32_MAX - 1, 0, &result) == dtape_credential_success &&
+		dtape_task_effective_uid(&task.xnu_task) == UINT32_MAX - 1,
+		"high unsigned effective IDs are preserved and remain unprivileged");
+
+	task.xnu_task.audit_token.val[0] = 123;
+	task.xnu_task.audit_token.val[6] = 456;
+	task.xnu_task.audit_token.val[7] = 789;
+	security_token_t security;
+	audit_token_t audit;
+	dtape_task_copy_tokens(&task.xnu_task, &security, &audit);
+	CHECK(memcmp(&security, &task.xnu_task.sec_token, sizeof(security)) == 0 &&
+		memcmp(&audit, &task.xnu_task.audit_token, sizeof(audit)) == 0,
+		"a token snapshot preserves every security and audit word");
+	memset(&audit, 0, sizeof(audit));
+	dtape_task_copy_tokens(&task.xnu_task, NULL, &audit);
+	CHECK(memcmp(&audit, &task.xnu_task.audit_token, sizeof(audit)) == 0,
+		"an audit-only query copies the complete token");
+	memset(&security, 0, sizeof(security));
+	dtape_task_copy_tokens(&task.xnu_task, &security, NULL);
+	CHECK(memcmp(&security, &task.xnu_task.sec_token, sizeof(security)) == 0,
+		"a security-only query copies the complete token");
+	pthread_mutex_destroy(&task.xnu_task.lock);
+}
+
+struct token_read_gate {
+	dtape_task_t* task;
+	pthread_mutex_t lock;
+	pthread_cond_t changed;
+	bool attempted, finished;
+	security_token_t security;
+	audit_token_t audit;
+};
+
+static void mark_token_lock_attempt(void* context) {
+	struct token_read_gate* gate = context;
+	pthread_mutex_lock(&gate->lock);
+	gate->attempted = true;
+	pthread_cond_signal(&gate->changed);
+	pthread_mutex_unlock(&gate->lock);
+}
+
+static void* read_tokens_during_update(void* context) {
+	struct token_read_gate* gate = context;
+	dtape_task_copy_tokens(&gate->task->xnu_task, &gate->security, &gate->audit);
+	pthread_mutex_lock(&gate->lock);
+	gate->finished = true;
+	pthread_cond_signal(&gate->changed);
+	pthread_mutex_unlock(&gate->lock);
+	return NULL;
+}
+
+static void test_token_snapshot_waits_for_complete_update(void) {
+	dtape_task_t task;
+	new_task(&task, 71, NULL);
+	struct token_read_gate gate = {.task = &task, .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
+	const security_token_t security_after = {{501, 20}};
+	const audit_token_t audit_after = {{123, 501, 20, 501, 20, 71, 456, 789}};
+
+	// Pause a legal writer midway through its locked transaction. The fixture's
+	// lock hook signals a reader attempt without needing a scheduling delay.
+	task_lock(&task.xnu_task);
+	task.xnu_task.sec_token = security_after;
+	task.xnu_task.before_lock = mark_token_lock_attempt;
+	task.xnu_task.before_lock_context = &gate;
+	pthread_t reader;
+	if (pthread_create(&reader, NULL, read_tokens_during_update, &gate) != 0) abort();
+	pthread_mutex_lock(&gate.lock);
+	while (!gate.attempted && !gate.finished) pthread_cond_wait(&gate.changed, &gate.lock);
+	bool waited = gate.attempted && !gate.finished;
+	pthread_mutex_unlock(&gate.lock);
+	task.xnu_task.audit_token = audit_after;
+	task_unlock(&task.xnu_task);
+	if (pthread_join(reader, NULL) != 0) abort();
+	task.xnu_task.before_lock = NULL;
+	CHECK(waited, "a reader waits for an in-progress credential token transaction");
+	CHECK(memcmp(&gate.security, &security_after, sizeof(security_after)) == 0 &&
+		memcmp(&gate.audit, &audit_after, sizeof(audit_after)) == 0,
+		"both returned tokens belong to the completed transaction");
+	pthread_cond_destroy(&gate.changed);
+	pthread_mutex_destroy(&gate.lock);
+	pthread_mutex_destroy(&task.xnu_task.lock);
+}
+
+static void test_concurrent_token_readers(void) {
+	dtape_task_t task;
+	new_task(&task, 72, NULL);
+	task.credentials = (dtape_credentials_t){501, 501, 502, 20, 20, 20};
+	dtape_credentials_t result;
+	dtape_task_credentials(&task, dserver_credential_seteuid, 501, 0, &result);
+	pthread_t writer;
+	if (pthread_create(&writer, NULL, change_effective_uid, &task) != 0) abort();
+	bool coherent = true;
+	for (int index = 0; index < 20000; ++index) {
+		security_token_t security;
+		audit_token_t audit;
+		dtape_task_copy_tokens(&task.xnu_task, &security, &audit);
+		if ((security.val[0] != 501 && security.val[0] != 502) || security.val[0] != audit.val[1] ||
+			security.val[1] != 20 || audit.val[2] != 20 || audit.val[3] != 501 || audit.val[4] != 20 ||
+			audit.val[5] != 72) coherent = false;
+	}
+	if (pthread_join(writer, NULL) != 0) abort();
+	CHECK(coherent, "real typed setters and token readers never expose a mixed effective identity");
+	pthread_mutex_destroy(&task.xnu_task.lock);
+}
+
 int main(int argc, char** argv) {
 	if (argc > 1 && strcmp(argv[1], "operations") == 0) {
 		test_typed_operations();
 		test_typed_lifecycle_and_publication();
+	} else if (argc > 1 && strcmp(argv[1], "readers") == 0) {
+		alarm(20);
+		test_token_and_effective_uid_readers();
+		test_token_snapshot_waits_for_complete_update();
+		test_concurrent_token_readers();
 	} else {
 		test_initial_and_legacy_state();
 		test_task_copy_and_exec_state();

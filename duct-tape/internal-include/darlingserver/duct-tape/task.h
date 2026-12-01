@@ -45,4 +45,11 @@ static dtape_task_t* dtape_task_for_xnu_task(task_t xnu_task) {
 void dtape_task_init(void);
 void dtape_task_initialize_credentials(dtape_task_t* task, dtape_task_t* parent);
 
+// The caller keeps task alive and holds no task/IPC lock. Copy both Mach tokens
+// from one credential-lock snapshot; either output may be NULL.
+void dtape_task_copy_tokens(task_t task, security_token_t* security, audit_token_t* audit);
+// Authorization uses the authoritative effective UID, including before legacy
+// token activation. Real/saved UID zero does not confer effective privilege.
+uint32_t dtape_task_effective_uid(task_t task);
+
 #endif // _DARLINGSERVER_DUCT_TAPE_TASK_H_

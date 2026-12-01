@@ -84,6 +84,10 @@
 
 #include <libkern/OSAtomic.h>
 
+#ifdef __DARLING__
+#include <darlingserver/duct-tape/task.h>
+#endif
+
 void
 mach_msg_receive_results_complete(ipc_object_t object);
 
@@ -703,8 +707,12 @@ mach_msg_overwrite(
 		 */
 		max_trailer = (mach_msg_max_trailer_t *) ((vm_offset_t)kmsg->ikm_header + send_size);
 		bzero(max_trailer, sizeof(*max_trailer));
+#ifdef __DARLING__
+		dtape_task_copy_tokens(current_thread()->task, &max_trailer->msgh_sender, &max_trailer->msgh_audit);
+#else
 		max_trailer->msgh_sender = current_thread()->task->sec_token;
 		max_trailer->msgh_audit = current_thread()->task->audit_token;
+#endif
 		max_trailer->msgh_trailer_type = MACH_MSG_TRAILER_FORMAT_0;
 		max_trailer->msgh_trailer_size = MACH_MSG_TRAILER_MINIMUM_SIZE;
 

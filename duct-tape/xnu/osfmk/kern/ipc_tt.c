@@ -99,6 +99,10 @@
 
 #include <security/mac_mach_internal.h>
 
+#ifdef __DARLING__
+#include <darlingserver/duct-tape/task.h>
+#endif
+
 #if CONFIG_CSR
 #include <sys/csr.h>
 #endif
@@ -3720,7 +3724,11 @@ thread_set_exception_ports(
 	thread_state_flavor_t   new_flavor)
 {
 	ipc_port_t              old_port[EXC_TYPES_COUNT];
+#ifdef __DARLING__
+	boolean_t privileged = dtape_task_effective_uid(current_task()) == 0;
+#else
 	boolean_t privileged = current_task()->sec_token.val[0] == 0;
+#endif
 	register int    i;
 
 #if CONFIG_MACF
@@ -3820,7 +3828,11 @@ task_set_exception_ports(
 	thread_state_flavor_t   new_flavor)
 {
 	ipc_port_t              old_port[EXC_TYPES_COUNT];
+#ifdef __DARLING__
+	boolean_t privileged = dtape_task_effective_uid(current_task()) == 0;
+#else
 	boolean_t privileged = current_task()->sec_token.val[0] == 0;
+#endif
 	register int    i;
 
 #if CONFIG_MACF
@@ -3949,7 +3961,11 @@ thread_swap_exception_ports(
 	thread_state_flavor_array_t     flavors)
 {
 	ipc_port_t              old_port[EXC_TYPES_COUNT];
+#ifdef __DARLING__
+	boolean_t privileged = dtape_task_effective_uid(current_task()) == 0;
+#else
 	boolean_t privileged = current_task()->sec_token.val[0] == 0;
+#endif
 	unsigned int    i, j, count;
 
 #if CONFIG_MACF
@@ -4077,7 +4093,11 @@ task_swap_exception_ports(
 	thread_state_flavor_array_t     flavors)
 {
 	ipc_port_t              old_port[EXC_TYPES_COUNT];
+#ifdef __DARLING__
+	boolean_t privileged = dtape_task_effective_uid(current_task()) == 0;
+#else
 	boolean_t privileged = current_task()->sec_token.val[0] == 0;
+#endif
 	unsigned int    i, j, count;
 
 #if CONFIG_MACF
