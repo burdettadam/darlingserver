@@ -5,6 +5,7 @@
 #include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
 #include <condition_variable>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
@@ -12,6 +13,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
+#include <vector>
 #include <unistd.h>
 
 const security_token_t KERNEL_SECURITY_TOKEN = {{0, 1}};
@@ -19,16 +21,48 @@ const audit_token_t KERNEL_AUDIT_TOKEN = {{0}};
 
 namespace DarlingServer {
 struct Process {
-	std::shared_mutex _rwlock;
+	mutable std::shared_mutex _rwlock;
 	dtape_task_t* _dtapeTask;
 	bool _dead = false;
+	std::vector<uint32_t> _groups;
+	int memoryError = 0;
+	unsigned reads = 0, writes = 0;
 	int credentials(uint32_t, uint32_t, uint32_t, dtape_credentials_t&, bool* = nullptr);
+	std::vector<uint32_t> groups() const;
+	int setGroups(std::vector<uint32_t>);
+	bool readMemory(uintptr_t address, void* buffer, size_t length, int* error) {
+		++reads;
+		*error = memoryError;
+		if (memoryError) return false;
+		std::memcpy(buffer, reinterpret_cast<const void*>(address), length);
+		return true;
+	}
+	bool writeMemory(uintptr_t address, const void* buffer, size_t length, int* error) {
+		++writes;
+		*error = memoryError;
+		if (memoryError) return false;
+		std::memcpy(reinterpret_cast<void*>(address), buffer, length);
+		return true;
+	}
 };
 struct Thread {
 	std::shared_ptr<Process> owner;
 	std::shared_ptr<Process> process() { return owner; }
 };
 struct Call {
+	struct Groups {
+		std::weak_ptr<Thread> _thread;
+		decltype(dserver_rpc_call_groups_t{}.body) _body{};
+		dserver_rpc_reply_groups_t reply{};
+		unsigned replies = 0;
+		void _sendReply(int code, uint64_t count) {
+			reply.header.number = dserver_callnum_groups;
+			reply.header.code = code;
+			reply.body.old_group_count = count;
+			++replies;
+		}
+		void processCall();
+	};
 	struct Uidgid {
 		std::weak_ptr<Thread> _thread;
 		struct { int new_uid = -1, new_gid = -1; } _body;
@@ -102,6 +136,8 @@ extern "C" void dtape_sq_task_tokens_changed(dtape_task_t* task) {
 #include PROCESS_CREDENTIALS_INC
 #include UIDGID_CALL_INC
 #include CREDENTIAL_TAINT_CALL_INC
+#include PROCESS_GROUPS_INC
+#include GROUPS_CALL_INC
 
 static int failures;
 #define CHECK(condition, message) do { \
@@ -349,6 +385,160 @@ static void testTaintQuery() {
 	pthread_mutex_destroy(&clean.xnu_task.lock);
 }
 
+static void testGroupsRpc() {
+	dtape_task_t task;
+	newTask(task);
+	auto process = std::make_shared<DarlingServer::Process>();
+	process->_dtapeTask = &task;
+	process->_groups = {20, 30, 40};
+	auto thread = std::make_shared<DarlingServer::Thread>();
+	thread->owner = process;
+	DarlingServer::Call::Groups call;
+	call._thread = thread;
+	call._body = {0, 0, 1, 0};
+	call.processCall();
+	CHECK(call.reply.header.code == 0 && call.reply.body.old_group_count == 3 && process->writes == 0,
+		"a raw zero-capacity query reports count without accessing the supplied address");
+	uint32_t output[4] = {99, 99, 99, 99};
+	call._body = {0, 0, reinterpret_cast<uintptr_t>(output), 4};
+	call.processCall();
+	CHECK(call.reply.header.code == 0 && call.reply.body.old_group_count == 3 &&
+		output[0] == 20 && output[2] == 40 && output[3] == 99,
+		"a raw getter copies the whole list and leaves spare capacity untouched");
+	unsigned reads = process->reads, writes = process->writes;
+	call._body.old_group_space = 2;
+	output[0] = 99;
+	call.processCall();
+	CHECK(call.reply.header.code == -EINVAL && process->writes == writes && output[0] == 99,
+		"a small raw getter fails instead of truncating the list");
+	call._body = {0, 0, 0, 4};
+	call.processCall();
+	CHECK(call.reply.header.code == -EFAULT, "a nonzero raw getter rejects a null output address");
+	call._body = {0, 0, 1, UINT64_MAX};
+	call.processCall();
+	CHECK(call.reply.header.code == -EINVAL && process->writes == writes,
+		"raw getter capacity cannot bypass the signed public count range");
+	call._body = {0, 1, 0, 0};
+	call.processCall();
+	CHECK(call.reply.header.code == -EINVAL, "null setter pointer with nonzero count is invalid protocol");
+	call._body = {1, DSERVER_GROUPS_MAX + 1, 0, 0};
+	call.processCall();
+	CHECK(call.reply.header.code == -EINVAL && process->reads == reads,
+		"oversized raw setter is rejected before allocation or copy-in");
+	uint32_t incoming[] = {7, 8};
+	call._body = {reinterpret_cast<uintptr_t>(incoming), 2, reinterpret_cast<uintptr_t>(output), 4};
+	call.processCall();
+	CHECK(call.reply.header.code == -EINVAL && process->reads == reads && process->writes == writes,
+		"combined get/set is rejected without side effects");
+	call._body = {1, 0, 0, 0};
+	call.processCall();
+	CHECK(call.reply.header.code == 0 && process->groups().empty() && process->reads == reads,
+		"non-null zero-count SET clears the list without reading its marker");
+	call._body = {reinterpret_cast<uintptr_t>(incoming), 2, 0, 0};
+	call.processCall();
+	CHECK(call.reply.header.code == 0 && process->groups() == std::vector<uint32_t>({7, 8}),
+		"a privileged raw setter commits the exact complete list");
+	process->memoryError = EFAULT;
+	call._body = {1, 2, 0, 0};
+	call.processCall();
+	CHECK(call.reply.header.code == -EFAULT && process->groups() == std::vector<uint32_t>({7, 8}),
+		"failed copy-in cannot commit a partial group list");
+	call._body = {0, 0, 1, 2};
+	call.processCall();
+	CHECK(call.reply.header.code == -EFAULT, "failed copy-out reaches the raw caller as EFAULT");
+	process->memoryError = 0;
+	dtape_credentials_t ids;
+	CHECK(process->credentials(dserver_credential_setuid, 501, 0, ids) == 0,
+		"fixture drops only the guest credential model through the real operation");
+	incoming[0] = 0;
+	call._body = {reinterpret_cast<uintptr_t>(incoming), 1, 0, 0};
+	call.processCall();
+	CHECK(call.reply.header.code == -EPERM && process->groups() == std::vector<uint32_t>({7, 8}),
+		"bypassing the client and sending raw group zero cannot bypass server permission");
+	call._body = {1, 0, 0, 0};
+	call.processCall();
+	CHECK(call.reply.header.code == -EPERM && process->groups() == std::vector<uint32_t>({7, 8}),
+		"an unprivileged zero-count setter is still denied");
+	CHECK(process->setGroups(std::vector<uint32_t>(DSERVER_GROUPS_MAX + 1)) == -EINVAL,
+		"the internal Process setter independently retains the count bound");
+	process->_dead = true;
+	call.processCall();
+	CHECK(call.reply.header.code == -ESRCH, "dead-process group mutation is rejected");
+	thread->owner.reset();
+	call.processCall();
+	CHECK(call.reply.header.code == -ESRCH, "missing-process group request is rejected");
+	thread.reset();
+	call.processCall();
+	CHECK(call.reply.header.code == -ESRCH && task.references == 1,
+		"expired-thread group request is rejected without a task-reference leak");
+	pthread_mutex_destroy(&task.xnu_task.lock);
+}
+
+enum class GroupRace { Drop, Replacement, Death };
+
+static void testGroupRetry(GroupRace race) {
+	dtape_task_t original, replacement;
+	newTask(original);
+	newTask(replacement);
+	dtape_credentials_t ids;
+	if (dtape_task_credentials(&replacement, dserver_credential_setuid, 501, 0, &ids) != dtape_credential_success) abort();
+	DarlingServer::Process process{{}, &original};
+	process._groups = {7, 8};
+	observedProcess = &process;
+	{
+		std::lock_guard lock(selectionMutex);
+		selectedTask = nullptr;
+	}
+	task_lock(&original.xnu_task);
+	int result = 1;
+	std::thread setter([&] { result = process.setGroups({0}); });
+	{
+		std::unique_lock lock(selectionMutex);
+		selectionChanged.wait(lock, [&] { return selectedTask == &original; });
+	}
+	{
+		// A waiter must release its native Process lock before blocking on the
+		// task lock, so exec, death and the concurrent drop can proceed here.
+		std::unique_lock lock(process._rwlock);
+		if (race == GroupRace::Replacement) {
+			process._dtapeTask = &replacement;
+			dtape_task_release(&original);
+		} else if (race == GroupRace::Death) {
+			process._dead = true;
+		} else {
+			bool publish = false;
+			if (dtape_task_credentials_locked(&original, dserver_credential_setuid,
+				501, 0, &ids, &publish) != dtape_credential_success) abort();
+		}
+	}
+	task_unlock(&original.xnu_task);
+	setter.join();
+	CHECK(result == (race == GroupRace::Death ? -ESRCH : -EPERM) && process.groups() == std::vector<uint32_t>({7, 8}),
+		"a retried group mutation uses the current live task's privilege and leaves denied state unchanged");
+	CHECK(original.references == (race == GroupRace::Replacement ? 0U : 1U) && replacement.references == 1,
+		"group retry releases every retained task reference");
+	observedProcess = nullptr;
+	pthread_mutex_destroy(&original.xnu_task.lock);
+	pthread_mutex_destroy(&replacement.xnu_task.lock);
+}
+
+static void testGroupCommitBoundary() {
+	dtape_task_t task;
+	newTask(task);
+	DarlingServer::Process process{{}, &task};
+	struct Probe { DarlingServer::Process* process; bool called = false, committed = false; } probe{&process};
+	task.xnu_task.after_unlock_context = &probe;
+	task.xnu_task.after_unlock = [](void* context) {
+		auto& probe = *static_cast<Probe*>(context);
+		probe.called = true;
+		probe.committed = probe.process->_groups == std::vector<uint32_t>({42});
+	};
+	CHECK(process.setGroups({42}) == 0 && probe.called && probe.committed,
+		"the group list is already committed when the permission-protecting task lock is released");
+	task.xnu_task.after_unlock = nullptr;
+	pthread_mutex_destroy(&task.xnu_task.lock);
+}
+
 int main(int argc, char** argv) {
 	// A regression holding the native Process lock while waiting must fail,
 	// rather than hang the host test runner indefinitely.
@@ -360,6 +550,12 @@ int main(int argc, char** argv) {
 		testRetry(Race::Replacement, true);
 		testRetry(Race::Death, true);
 		testRetry(Race::MissingTask, true);
+	} else if (argc == 2 && std::strcmp(argv[1], "groups") == 0) {
+		testGroupsRpc();
+		testGroupRetry(GroupRace::Drop);
+		testGroupRetry(GroupRace::Replacement);
+		testGroupRetry(GroupRace::Death);
+		testGroupCommitBoundary();
 	} else {
 		testRetry(Race::Replacement);
 		testRetry(Race::Death);
@@ -368,6 +564,8 @@ int main(int argc, char** argv) {
 	}
 	CHECK(notificationsUnlocked, "token notification runs after releasing task and Process locks");
 	CHECK(finalReleaseUnlocked, "final task release runs after releasing the Process lock");
+	if (argc == 2 && std::strcmp(argv[1], "groups") == 0)
+		std::printf("GROUPS_SERVER_RESULT failures=%d\n", failures);
 	std::printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
 	return failures != 0;
 }

@@ -90,12 +90,15 @@ case $test in
 		sh "$here/host/process-ctor-inc.sh" "$root" "$work/process_ctor.inc"
 		$cxx $flags -DPROCESS_CTOR_INC="\"$work/process_ctor.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
-	process_credentials|legacy_uidgid|credential_taint_query)
+	process_credentials|legacy_uidgid|credential_taint_query|supplementary_groups)
 		if [ "$test" = credential_taint_query ]; then arg=taint; fi
 		if [ "$test" = legacy_uidgid ]; then arg=legacy; fi
+		if [ "$test" = supplementary_groups ]; then arg=groups; fi
 		"$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::credentials > "$work/process_credentials.inc"
 		"$here/host/extract-static.sh" "$root/src/call.cpp" DarlingServer::Call::Uidgid::processCall > "$work/uidgid_call.inc"
 		"$here/host/extract-static.sh" "$root/src/call.cpp" DarlingServer::Call::CredentialTaint::processCall > "$work/credential_taint_call.inc"
+		"$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::groups DarlingServer::Process::setGroups > "$work/process_groups.inc"
+		"$here/host/extract-static.sh" "$root/src/call.cpp" DarlingServer::Call::Groups::processCall > "$work/groups_call.inc"
 		python3 -I "$root/scripts/generate-rpc-wrappers.py" "$work/include/darlingserver/rpc.h" \
 			"$work/internal-include/darlingserver/rpc.internal.h" "$work/src/rpc.c" '"rpc_hooks.h"'
 		$cc -std=gnu11 -g -O0 -pthread -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
@@ -103,7 +106,8 @@ case $test in
 			-c -o "$work/task-credentials.o" "$root/duct-tape/src/task-credentials.c"
 		$cxx $flags -pthread -I"$work/include" -I"$here/host/credentials-stubs" -I"$root/duct-tape/include" -I"$root/include" \
 			-DPROCESS_CREDENTIALS_INC="\"$work/process_credentials.inc\"" \
-			-DUIDGID_CALL_INC="\"$work/uidgid_call.inc\"" -DCREDENTIAL_TAINT_CALL_INC="\"$work/credential_taint_call.inc\"" -o "$work/t" \
+			-DUIDGID_CALL_INC="\"$work/uidgid_call.inc\"" -DCREDENTIAL_TAINT_CALL_INC="\"$work/credential_taint_call.inc\"" \
+			-DPROCESS_GROUPS_INC="\"$work/process_groups.inc\"" -DGROUPS_CALL_INC="\"$work/groups_call.inc\"" -o "$work/t" \
 			"$here/host/process_credentials_test.cpp" "$work/task-credentials.o"
 		;;
 	fork_reservation)

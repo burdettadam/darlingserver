@@ -1530,7 +1530,37 @@ std::vector<uint32_t> DarlingServer::Process::groups() const {
 	return _groups;
 };
 
-void DarlingServer::Process::setGroups(const std::vector<uint32_t>& groups) {
-	std::unique_lock lock(_rwlock);
-	_groups = groups;
+int DarlingServer::Process::setGroups(std::vector<uint32_t> groups) {
+	if (groups.size() > DSERVER_GROUPS_MAX) return -EINVAL;
+	for (;;) {
+		std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)> task(nullptr, dtape_task_release);
+		int result = -EINVAL;
+		bool completed = false;
+		{
+			// Keep task selection, permission and group publication together.
+			// A failed task-lock attempt waits only after releasing this lock.
+			std::unique_lock lock(_rwlock);
+			if (_dead || !_dtapeTask) return -ESRCH;
+			dtape_task_retain(_dtapeTask);
+			task.reset(_dtapeTask);
+			if (dtape_task_try_lock_credentials(task.get())) {
+				dtape_credentials_t credentials;
+				bool publish = false;
+				auto status = dtape_task_credentials_locked(task.get(), dserver_credential_get,
+					0, 0, &credentials, &publish);
+				if (status == dtape_credential_success) {
+					result = credentials.effective_uid == 0 ? 0 : -EPERM;
+					if (result == 0) {
+						// The incoming vector was allocated before either lock. Swap
+						// cannot throw, and old storage is freed after unlocking.
+						_groups.swap(groups);
+					}
+				}
+				dtape_task_unlock_credentials(task.get());
+				completed = true;
+			}
+		}
+		if (completed) return result;
+		dtape_task_wait_for_credentials(task.get());
+	}
 };

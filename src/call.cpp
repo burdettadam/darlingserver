@@ -1689,38 +1689,44 @@ void DarlingServer::Call::GetExecutablePath::processCall() {
 }
 
 void DarlingServer::Call::Groups::processCall() {
-	int code = 0;
-	std::vector<uint32_t> oldGroups;
+	int code = -ESRCH;
+	uint64_t count = 0;
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
-			oldGroups = process->groups();
-
-			if (_body.new_groups != 0 && _body.new_group_count > 0) {
-				std::vector<uint32_t> newGroups;
-				newGroups.resize(_body.new_group_count);
-
-				if (!process->readMemory((uintptr_t)_body.new_groups, newGroups.data(), newGroups.size() * sizeof(uint32_t), &code)) {
-					code = -code;
+			code = 0;
+			if (_body.new_groups != 0) {
+				if (_body.new_group_count > DSERVER_GROUPS_MAX || _body.old_groups != 0 || _body.old_group_space != 0) {
+					code = -EINVAL;
 				} else {
-					process->setGroups(newGroups);
+					std::vector<uint32_t> newGroups(_body.new_group_count);
+					if (!newGroups.empty() && !process->readMemory((uintptr_t)_body.new_groups,
+						newGroups.data(), newGroups.size() * sizeof(uint32_t), &code)) {
+						code = -code;
+					} else {
+						code = process->setGroups(std::move(newGroups));
+					}
+				}
+			} else if (_body.new_group_count != 0 || _body.old_group_space > INT_MAX) {
+				code = -EINVAL;
+			} else {
+				auto oldGroups = process->groups();
+				count = oldGroups.size();
+				if (_body.old_group_space != 0) {
+					if (_body.old_group_space < count) {
+						code = -EINVAL;
+					} else if (_body.old_groups == 0) {
+						code = -EFAULT;
+					} else if (!oldGroups.empty() && !process->writeMemory((uintptr_t)_body.old_groups,
+						oldGroups.data(), oldGroups.size() * sizeof(uint32_t), &code)) {
+						code = -code;
+					}
 				}
 			}
-
-			if (code == 0 && _body.old_groups != 0 && _body.old_group_space > 0) {
-				auto len = std::min(oldGroups.size(), _body.old_group_space) * sizeof(uint32_t);
-				if (!process->writeMemory((uintptr_t)_body.old_groups, oldGroups.data(), len, &code)) {
-					code = -code;
-				}
-			}
-		} else {
-			code = -ESRCH;
 		}
-	} else {
-		code = -ESRCH;
 	}
 
-	_sendReply(code, oldGroups.size());
+	_sendReply(code, count);
 };
 
 void DarlingServer::Call::DebugListProcesses::processCall() {

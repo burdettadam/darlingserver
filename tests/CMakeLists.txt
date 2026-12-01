@@ -155,11 +155,32 @@ add_custom_command(
 	VERBATIM
 )
 dserver_host_test(process_credentials SOURCES ${host}/process_credentials_test.cpp
-	${root}/duct-tape/src/task-credentials.c ${gen}/process_credentials.inc ${gen}/uidgid_call.inc ${gen}/credential_taint_call.inc)
+	${root}/duct-tape/src/task-credentials.c ${gen}/process_credentials.inc ${gen}/uidgid_call.inc ${gen}/credential_taint_call.inc
+	${gen}/process_groups.inc ${gen}/groups_call.inc)
 target_include_directories(dserver_process_credentials_test BEFORE PRIVATE
 	${gen}/rpc/include ${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
 target_compile_definitions(dserver_process_credentials_test PRIVATE
-	PROCESS_CREDENTIALS_INC="${gen}/process_credentials.inc" UIDGID_CALL_INC="${gen}/uidgid_call.inc" CREDENTIAL_TAINT_CALL_INC="${gen}/credential_taint_call.inc")
+	PROCESS_CREDENTIALS_INC="${gen}/process_credentials.inc" UIDGID_CALL_INC="${gen}/uidgid_call.inc" CREDENTIAL_TAINT_CALL_INC="${gen}/credential_taint_call.inc"
+	PROCESS_GROUPS_INC="${gen}/process_groups.inc" GROUPS_CALL_INC="${gen}/groups_call.inc")
+add_custom_command(
+	OUTPUT ${gen}/process_groups.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_groups.inc
+		${host}/extract-static.sh ${root}/src/process.cpp DarlingServer::Process::groups DarlingServer::Process::setGroups
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/groups_call.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/groups_call.inc
+		${host}/extract-static.sh ${root}/src/call.cpp DarlingServer::Call::Groups::processCall
+	DEPENDS ${host}/extract-static.sh ${root}/src/call.cpp
+	VERBATIM
+)
+add_test(NAME darlingserver_supplementary_groups COMMAND dserver_process_credentials_test groups)
+set_tests_properties(darlingserver_supplementary_groups PROPERTIES
+	TIMEOUT 25 PASS_REGULAR_EXPRESSION "GROUPS_SERVER_RESULT failures=0" FAIL_REGULAR_EXPRESSION "FAIL")
 add_custom_command(
 	OUTPUT ${gen}/credential_taint_call.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
