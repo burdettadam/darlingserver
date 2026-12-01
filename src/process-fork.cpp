@@ -1,0 +1,31 @@
+#include <darlingserver/process.hpp>
+#include <darlingserver/thread.hpp>
+#include <darlingserver/fork-reservation.hpp>
+#include <cerrno>
+
+int DarlingServer::Process::tryCaptureForkCredentials(std::shared_ptr<const ForkCredentials>& output) {
+	output.reset();
+	std::shared_lock lock(_rwlock);
+	if (_dead || !_dtapeTask) return -ESRCH;
+	// The native lock freezes both the selected task and the supplementary
+	// groups. Only a non-suspending task-lock attempt is allowed inside it.
+	auto groups = _groups;
+	auto parent = shared_from_this();
+	auto task = _dtapeTask;
+	if (!dtape_task_try_lock_credentials(task)) return -EAGAIN;
+	dtape_fork_credentials_t values;
+	dtape_task_copy_fork_credentials_locked(task, &values);
+	dtape_task_unlock_credentials(task);
+	dtape_task_retain(task);
+	lock.unlock();
+
+	// shared_ptr invokes this deleter even if allocating its control block
+	// fails. All later releases retain the Process context through kernel work.
+	std::shared_ptr<dtape_task_t> retained(task, [parent](dtape_task_t* retainedTask) {
+		Thread::kernelAsync([retainedTask, parent] { dtape_task_release(retainedTask); });
+	});
+	output = std::make_shared<const ForkCredentials>(ForkCredentials{
+		values, std::move(groups), std::nullopt, std::move(retained), std::move(parent)
+	});
+	return 0;
+}

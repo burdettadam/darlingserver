@@ -1,0 +1,82 @@
+#include <darlingserver/fork-reservation.hpp>
+#include <cerrno>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <system_error>
+#include <unistd.h>
+
+using namespace DarlingServer;
+
+ForkReservation::ForkReservation(std::shared_ptr<const ForkCredentials> credentials, std::shared_ptr<FD> reader):
+	_reader(std::move(reader)), _credentials(std::move(credentials)) {
+	struct stat status;
+	if (fstat(_reader->fd(), &status) != 0) {
+		throw std::system_error(errno, std::generic_category(), "Inspecting fork authority pipe");
+	}
+	_device = status.st_dev;
+	_inode = status.st_ino;
+}
+
+std::shared_ptr<ForkReservation> ForkReservation::create(std::shared_ptr<const ForkCredentials> credentials, FD& client) {
+	if (!credentials) throw std::invalid_argument("Missing fork credential snapshot");
+	int descriptors[2];
+	if (pipe2(descriptors, O_CLOEXEC | O_NONBLOCK) != 0) {
+		throw std::system_error(errno, std::generic_category(), "Creating fork authority pipe");
+	}
+	FD reader(descriptors[0]);
+	FD writer(descriptors[1]);
+	auto pinnedReader = std::make_shared<FD>(std::move(reader));
+	auto reservation = std::shared_ptr<ForkReservation>(new ForkReservation(std::move(credentials), std::move(pinnedReader)));
+	client = std::move(writer);
+	return reservation;
+}
+
+bool ForkReservation::matches(int descriptor) const {
+	struct stat status;
+	int flags = fcntl(descriptor, F_GETFL);
+	return flags >= 0 && (flags & O_ACCMODE) == O_WRONLY &&
+		fstat(descriptor, &status) == 0 && S_ISFIFO(status.st_mode) &&
+		status.st_dev == _device && status.st_ino == _inode;
+}
+
+ForkReservation::Consumption ForkReservation::consume(int descriptor, pid_t pid, bool alreadyRegistered) {
+	if (!matches(descriptor)) return {ConsumeResult::InvalidDescriptor, {}};
+	if (pid <= 0) return {ConsumeResult::InvalidProcess, {}};
+	if (alreadyRegistered) return {ConsumeResult::AlreadyRegistered, {}};
+	std::lock_guard lock(_lock);
+	if (_state == State::Consumed) return {ConsumeResult::AlreadyConsumed, {}};
+	if (_state == State::Abandoned) return {ConsumeResult::Abandoned, {}};
+	if (!_credentials->tainted.has_value()) return {ConsumeResult::IncompleteCredentials, {}};
+	_state = State::Consumed;
+	_consumedBy = pid;
+	return {ConsumeResult::Success, std::move(_credentials)};
+}
+
+bool ForkReservation::abandonIfUnreferenced() {
+	std::shared_ptr<const ForkCredentials> released;
+	{
+		std::lock_guard lock(_lock);
+		if (_state != State::Pending) return false;
+		struct pollfd event = {_reader->fd(), POLLHUP, 0};
+		int result;
+		do { result = poll(&event, 1, 0); } while (result < 0 && errno == EINTR);
+		if (result < 0) throw std::system_error(errno, std::generic_category(), "Polling fork authority lifetime");
+		if (result == 0 || (event.revents & POLLHUP) == 0) return false;
+		_state = State::Abandoned;
+		released = std::move(_credentials);
+	}
+	// Drop the snapshot after releasing the native mutex. Its retained task can
+	// schedule kernel work; no server lock spans that scheduling operation.
+	return true;
+}
+
+std::shared_ptr<FD> ForkReservation::monitorDescriptor() const {
+	return _reader;
+}
+
+pid_t ForkReservation::consumedBy() const {
+	std::lock_guard lock(_lock);
+	return _consumedBy;
+}

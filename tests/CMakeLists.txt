@@ -36,6 +36,17 @@ target_compile_options(dserver_task_credentials_test PRIVATE -std=gnu11)
 
 add_test(NAME darlingserver_credential_operations COMMAND dserver_task_credentials_test operations)
 
+# Fork reservation foundation: real pipe/SCM_RIGHTS lifetime and coherent capture.
+dserver_host_test(fork_reservation SOURCES ${host}/fork_reservation_test.cpp ${root}/src/fork-reservation.cpp
+	${root}/src/utility.cpp ${root}/src/message.cpp ${host}/log_stub.cpp)
+target_include_directories(dserver_fork_reservation_test PRIVATE ${root}/duct-tape/include)
+dserver_host_test(fork_snapshot SOURCES ${host}/fork_snapshot_test.cpp ${root}/src/process-fork.cpp
+	${root}/duct-tape/src/task-fork-credentials.c ${root}/duct-tape/src/task-credentials.c)
+target_include_directories(dserver_fork_snapshot_test BEFORE PRIVATE ${host}/fork-stubs ${host}/credentials-stubs
+	${root}/duct-tape/include ${root}/include)
+target_compile_options(dserver_fork_snapshot_test PRIVATE $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
+set_tests_properties(darlingserver_fork_reservation darlingserver_fork_snapshot PROPERTIES TIMEOUT 20)
+
 # A known-failing activation contract, kept separate from state preparation.
 option(DSERVER_TEST_CREDENTIAL_TOKEN_ACTIVATION "Test pending credential-token alignment" OFF)
 if (DSERVER_TEST_CREDENTIAL_TOKEN_ACTIVATION)
