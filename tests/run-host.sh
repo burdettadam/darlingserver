@@ -15,6 +15,7 @@
 #              link the real task credential state with a pthread task lock.
 #   process_credentials links that implementation to the real Process::credentials method,
 #              with a forced task replacement while the credential operation waits.
+#   credential_taint_query uses the same fixture with the real taint RPC and generated declarations.
 #   process_fork_architecture  includes the Process constructor cut out of <source-root>/src/process.cpp
 #              (tests/host/process-ctor-inc.sh) and checks which architecture a new process's task gets.
 #   process_state  includes closeInheritedFds() and sanitizeProcessState() cut out of
@@ -87,13 +88,18 @@ case $test in
 		sh "$here/host/process-ctor-inc.sh" "$root" "$work/process_ctor.inc"
 		$cxx $flags -DPROCESS_CTOR_INC="\"$work/process_ctor.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
-	process_credentials)
+	process_credentials|credential_taint_query)
+		if [ "$test" = credential_taint_query ]; then arg=taint; fi
 		"$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::credentials > "$work/process_credentials.inc"
+		"$here/host/extract-static.sh" "$root/src/call.cpp" DarlingServer::Call::CredentialTaint::processCall > "$work/credential_taint_call.inc"
+		python3 -I "$root/scripts/generate-rpc-wrappers.py" "$work/include/darlingserver/rpc.h" \
+			"$work/internal-include/darlingserver/rpc.internal.h" "$work/src/rpc.c" '"rpc_hooks.h"'
 		$cc -std=gnu11 -g -O0 -pthread -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
 			-I"$here/host/credentials-stubs" -I"$root/duct-tape/include" -I"$root/include" \
 			-c -o "$work/task-credentials.o" "$root/duct-tape/src/task-credentials.c"
-		$cxx $flags -pthread -I"$here/host/credentials-stubs" -I"$root/duct-tape/include" -I"$root/include" \
-			-DPROCESS_CREDENTIALS_INC="\"$work/process_credentials.inc\"" -o "$work/t" \
+		$cxx $flags -pthread -I"$work/include" -I"$here/host/credentials-stubs" -I"$root/duct-tape/include" -I"$root/include" \
+			-DPROCESS_CREDENTIALS_INC="\"$work/process_credentials.inc\"" \
+			-DCREDENTIAL_TAINT_CALL_INC="\"$work/credential_taint_call.inc\"" -o "$work/t" \
 			"$here/host/process_credentials_test.cpp" "$work/task-credentials.o"
 		;;
 	fork_reservation)

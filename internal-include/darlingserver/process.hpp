@@ -321,7 +321,8 @@ namespace DarlingServer {
 
 		// Called in a managed RPC's microthread. Returns zero or a negative host
 		// errno, with the complete resulting state supplied by the task operation.
-		int credentials(uint32_t operation, uint32_t first, uint32_t second, dtape_credentials_t& result);
+		// Optional taint is written only on success, from that same locked snapshot.
+		int credentials(uint32_t operation, uint32_t first, uint32_t second, dtape_credentials_t& result, bool* tainted = nullptr);
 		// Capture the available fork credential state without suspending while
 		// holding a native Process lock. -EAGAIN means retry after dropping locks.
 		// Taint remains unavailable; this snapshot cannot yet authorize check-in.
