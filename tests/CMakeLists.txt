@@ -281,7 +281,7 @@ add_custom_target(dserver_test_rpc DEPENDS ${gen}/rpc/include/darlingserver/rpc.
 	${gen}/rpc/internal-include/darlingserver/rpc.internal.h ${gen}/rpc/src/rpc.c)
 add_dependencies(dserver_process_credentials_test dserver_test_rpc)
 
-foreach(topic call_peer_uid call_pid_order call_push_reply_pipe call_thread_owner call_fork_checkin call_sigprocess_legacy call_refused_pending)
+foreach(topic call_peer_uid call_pid_order call_push_reply_pipe call_thread_owner call_fork_checkin call_sigprocess_legacy call_refused_pending call_body_validation)
 	dserver_host_test(${topic} SOURCES ${host}/${topic}_test.cpp)
 	target_include_directories(dserver_${topic}_test PRIVATE ${host})
 	target_compile_definitions(dserver_${topic}_test PRIVATE CALL_FROM_MESSAGE_INC="${gen}/call.inc")

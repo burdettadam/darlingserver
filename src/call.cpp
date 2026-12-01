@@ -72,6 +72,34 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		throw std::runtime_error("System-reported message UID != darlingserver UID");
 	}
 
+	// Preserve the supported legacy sigprocess envelope before checking the
+	// fixed body sizes. Resizing can invalidate the header pointer.
+	if (header->number == dserver_callnum_sigprocess && requestMessage.data().size() == offsetof(dserver_rpc_call_sigprocess_t, body.exception_fault_address)) {
+		requestMessage.data().resize(sizeof(dserver_rpc_call_sigprocess_t), 0);
+		header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
+	}
+
+	// Registration reads checkin fields and may consume descriptors. Validate
+	// every fixed request body before that or any existing thread is changed.
+	// Reuse the generated call list so new calls receive the same check.
+	#define CALL_CASE(_callName, _className) \
+		case dserver_callnum_ ## _callName: { \
+			if (requestMessage.data().size() < sizeof(dserver_rpc_call_ ## _callName ## _t)) { \
+				throw std::invalid_argument("Message buffer was too small for dserver_call_" #_callName "_t"); \
+			} \
+		} break;
+
+	switch (header->number) {
+		case dserver_callnum_s2c:
+			break;
+		CALL_CASE(push_reply, unused)
+		DSERVER_CONSTRUCT_CASES
+		default:
+			throw std::invalid_argument("Invalid call number");
+	}
+
+	#undef CALL_CASE
+
 	if ((header->number & DSERVER_CALL_UNMANAGED_FLAG) == 0) {
 		// now let's lookup (and possibly create) the process and thread making this call
 		process = processRegistry().registerIfAbsent(header->pid, [&]() {
@@ -262,20 +290,10 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		return nullptr;
 	}
 
-	// a sigprocess call from a libsystem_kernel that predates the exception state ends before it. take it as one without
-	// exception state: dropping it as too short would leave the thread waiting for the reply forever
-	if (header->number == dserver_callnum_sigprocess && requestMessage.data().size() == offsetof(dserver_rpc_call_sigprocess_t, body.exception_fault_address)) {
-		requestMessage.data().resize(sizeof(dserver_rpc_call_sigprocess_t), 0);
-		header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
-	}
-
 	// finally, let's construct the call class
 
 	#define CALL_CASE(_callName, _className) \
 		case dserver_callnum_ ## _callName: { \
-			if (requestMessage.data().size() < sizeof(dserver_rpc_call_ ## _callName ## _t)) { \
-				throw std::invalid_argument("Message buffer was too small for dserver_call_" #_callName "_t"); \
-			} \
 			result = std::make_shared<_className>(thread, reinterpret_cast<dserver_rpc_call_ ## _callName ## _t*>(header), std::move(requestMessage)); \
 		} break;
 
