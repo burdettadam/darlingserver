@@ -141,6 +141,7 @@ add_executable(darlingserver
 	src/code-signing.cpp
 	src/trust-store.cpp
 	src/prefix-setup.cpp
+	src/filesystem-object.cpp
 	src/run-mode.cpp
 )
 

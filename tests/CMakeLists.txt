@@ -370,3 +370,12 @@ target_include_directories(dserver_rpc_reply_fd_test BEFORE PRIVATE ${gen}/rpc/i
 target_compile_options(dserver_rpc_reply_fd_test PRIVATE -std=gnu11 -w)
 target_compile_definitions(dserver_rpc_reply_fd_test PRIVATE RPC_GENERATED_SOURCE="${gen}/rpc/src/rpc.c")
 set_tests_properties(darlingserver_rpc_reply_fd PROPERTIES TIMEOUT 20)
+
+# Pinned native objects and kernel-observed mount domains; no guest ownership activation.
+dserver_host_test(filesystem_object TEMP_DIR SOURCES ${host}/filesystem_object_test.cpp
+	${root}/src/filesystem-object.cpp ${root}/src/utility.cpp)
+set_tests_properties(darlingserver_filesystem_object PROPERTIES TIMEOUT 20)
+add_test(NAME darlingserver_filesystem_capabilities
+	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-filesystem-capabilities.sh" "${CMAKE_CXX_COMPILER}")
+set_tests_properties(darlingserver_filesystem_capabilities PROPERTIES TIMEOUT 30)
+
