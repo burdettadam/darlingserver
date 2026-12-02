@@ -399,3 +399,8 @@ target_compile_definitions(dserver_process_info_test PRIVATE
 	PROCESS_INFO_CALL_INC="${gen}/process_info_call.inc")
 add_dependencies(dserver_process_info_test dserver_test_rpc)
 set_tests_properties(darlingserver_process_info PROPERTIES TIMEOUT 25 FAIL_REGULAR_EXPRESSION "FAIL")
+
+# Managed exec attempt accounting; native pipes with controlled monitor dispatch.
+add_test(NAME darlingserver_exec_attempts
+	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-exec-attempts.sh" "${CMAKE_CXX_COMPILER}")
+set_tests_properties(darlingserver_exec_attempts PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL")

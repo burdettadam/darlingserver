@@ -439,48 +439,58 @@ void DarlingServer::Call::Checkout::processCall() {
 						_body.exec_listener_pipe = -1; // the FD instance now owns the descriptor
 
 						auto replacingWithDarlingProcess = _body.executing_macho;
+						Process::ExecAttemptID execAttempt = 0;
 
 						// record it before the reply lets the client exec: the new image's main-thread check-in
 						// then always finds it, however late the pipe's hangup is handled (Process::notifyCheckin)
 						if (replacingWithDarlingProcess) {
-							process->noteExecCheckout();
+							code = process->noteExecCheckout(execAttempt);
 						}
 
-						std::weak_ptr<Process> weakProcess = process;
-						Server::sharedInstance().addMonitor(std::make_shared<Monitor>(fd, Monitor::Event::HangUp, false, true, [fd, weakProcess, replacingWithDarlingProcess](std::shared_ptr<Monitor> monitor, Monitor::Event events) {
-							Server::sharedInstance().removeMonitor(monitor);
+						if (code == 0) {
+							try {
+								std::weak_ptr<Process> weakProcess = process;
+								Server::sharedInstance().addMonitor(std::make_shared<Monitor>(fd, Monitor::Event::HangUp, false, true, [fd, weakProcess, replacingWithDarlingProcess, execAttempt](std::shared_ptr<Monitor> monitor, Monitor::Event events) {
+									Server::sharedInstance().removeMonitor(monitor);
 
-							auto process = weakProcess.lock();
+									auto process = weakProcess.lock();
 
-							if (!process) {
-								// the process died...
-								return;
+									if (!process) {
+										// the process died...
+										return;
+									}
+
+									char tmp;
+									int result = read(fd->fd(), &tmp, sizeof(tmp));
+
+									if (result < 0) {
+										// we shouldn't even get EAGAIN
+										throw std::system_error(errno, std::generic_category(), "Failed to read from exec listener pipe");
+									}
+
+									if (result == 0) {
+										// the execve succeeded
+										if (!replacingWithDarlingProcess) {
+											// the Darling process was replaced with a non-Darling process
+											// treat it like death
+											process->notifyDead();
+										}
+										// a Darling image's exec was recorded at the checkout; its main-thread check-in
+										// completes it (it may have done so already)
+									} else {
+										// the execve failed (the old image goes on)
+										if (replacingWithDarlingProcess) {
+											process->noteExecFailed(execAttempt);
+										}
+									}
+								}));
+							} catch (...) {
+								// Monitor construction or registration did not complete.
+								// Its checkout must not survive as a phantom replacement.
+								if (replacingWithDarlingProcess) process->noteExecFailed(execAttempt);
+								throw;
 							}
-
-							char tmp;
-							int result = read(fd->fd(), &tmp, sizeof(tmp));
-
-							if (result < 0) {
-								// we shouldn't even get EAGAIN
-								throw std::system_error(errno, std::generic_category(), "Failed to read from exec listener pipe");
-							}
-
-							if (result == 0) {
-								// the execve succeeded
-								if (!replacingWithDarlingProcess) {
-									// the Darling process was replaced with a non-Darling process
-									// treat it like death
-									process->notifyDead();
-								}
-								// a Darling image's exec was recorded at the checkout; its main-thread check-in
-								// completes it (it may have done so already)
-							} else {
-								// the execve failed (the old image goes on)
-								if (replacingWithDarlingProcess) {
-									process->noteExecFailed();
-								}
-							}
-						}));
+						}
 					}
 				}
 			} else {

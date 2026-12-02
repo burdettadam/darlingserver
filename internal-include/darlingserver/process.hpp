@@ -59,6 +59,8 @@ namespace DarlingServer {
 		friend class Registry<Process>;
 
 	public:
+		using ExecAttemptID = uint64_t;
+
 		enum class Architecture {
 			Invalid = dserver_rpc_architecture_invalid,
 			i386 = dserver_rpc_architecture_i386,
@@ -157,9 +159,11 @@ namespace DarlingServer {
 		bool _forkParentGone = false;
 		bool _startSuspended = false;
 		bool _stoppedAtStart = false;
-		// execs announced at checkout and not yet completed by the new image's main-thread check-in
-		// or by a failure report (see noteExecCheckout)
-		unsigned int _execsInFlight = 0;
+		// Managed checkouts belonging to the current image. IDs are never reused
+		// within this Process, including after replacement; late pipe callbacks
+		// must not cancel a later image's attempt. Protected by _rwlock.
+		ExecAttemptID _lastExecAttempt = 0;
+		std::unordered_set<ExecAttemptID> _pendingExecAttempts;
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore;
@@ -258,10 +262,11 @@ namespace DarlingServer {
 		 * main thread; only such a check-in can be the one an exec'd image makes.
 		 */
 		void notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread);
-		// an execve of a Darling image is about to happen (its checkout, before the reply that lets it go ahead)
-		void noteExecCheckout();
-		// an execve announced by noteExecCheckout() failed (its exec pipe got the failure byte)
-		void noteExecFailed();
+		// Record a managed checkout before replying. On failure return a negative
+		// Linux errno and leave attempt unchanged. A successful ID is Process-local.
+		int noteExecCheckout(ExecAttemptID& attempt);
+		// Retire only this checkout; an unknown, completed or duplicate ID is harmless.
+		void noteExecFailed(ExecAttemptID attempt);
 
 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);
 		void unregisterKqchan(std::shared_ptr<Kqchan> kqchan);

@@ -42,6 +42,8 @@
 #include <atomic>
 #include <algorithm>
 #include <string>
+#include <limits>
+#include <new>
 
 #include "procmap-query.h"
 
@@ -370,10 +372,14 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 	// next check-in consumed; when the new image's main-thread check-in was handled first, the flag outlived it and
 	// a later thread's check-in ran this exec branch. That declared the other threads, including the caller, dead,
 	// leaving the later thread waiting for a reply that could never be delivered.
-	bool didExec = !isFork && fromMainThread && _execsInFlight > 0;
+	bool didExec = !isFork && fromMainThread && !_pendingExecAttempts.empty();
 
 	if (didExec) {
 		// exec case
+		// Every pending checkout belongs to the replaced image. Retire that
+		// cohort before dropping _rwlock below: a late failure from it must not
+		// consume a new image's checkout, including during replacement cleanup.
+		_pendingExecAttempts.clear();
 
 		processLog.info() << *this << ": replacing process with a new task (with architecture \"" << architectureToString(architecture) << "\")" << processLog.endLog;
 
@@ -481,10 +487,6 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		}
 	}
 
-	if (didExec) {
-		_execsInFlight = 0;
-	}
-
 	lock.unlock();
 
 	if (didExec) {
@@ -521,21 +523,28 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 	}
 };
 
-void DarlingServer::Process::noteExecCheckout() {
+int DarlingServer::Process::noteExecCheckout(ExecAttemptID& attempt) {
 	std::unique_lock lock(_rwlock);
 
-	processLog.info() << "Process " << id() << " (" << nsid() << ") is now pending replacement" << processLog.endLog;
+	if (_dead) return -ESRCH;
+	// Saturate instead of wrapping and reusing a live or retired callback ID.
+	if (_lastExecAttempt == std::numeric_limits<ExecAttemptID>::max()) return -EOVERFLOW;
+	const auto next = _lastExecAttempt + 1;
+	try {
+		_pendingExecAttempts.insert(next);
+	} catch (const std::bad_alloc&) {
+		return -ENOMEM;
+	}
 
-	++_execsInFlight;
+	_lastExecAttempt = next;
+	attempt = next;
+	return 0;
 };
 
-void DarlingServer::Process::noteExecFailed() {
+void DarlingServer::Process::noteExecFailed(ExecAttemptID attempt) {
 	std::unique_lock lock(_rwlock);
 
-	// the new image may have checked in already (then it was a later exec that succeeded, and the count is 0)
-	if (_execsInFlight > 0) {
-		--_execsInFlight;
-	}
+	_pendingExecAttempts.erase(attempt);
 };
 
 void DarlingServer::Process::registerKqchan(std::shared_ptr<Kqchan> kqchan) {
@@ -1527,6 +1536,7 @@ void DarlingServer::Process::notifyDead() {
 
 		processLog.info() << *this << ": process dying" << processLog.endLog;
 		_dead = true;
+		_pendingExecAttempts.clear();
 		threads = _threads;
 
 		// clear out all kqchannels we own
