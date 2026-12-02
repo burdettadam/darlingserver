@@ -143,6 +143,390 @@ static void queueRefusal() {
 	close(sv[1]);
 }
 
+
+// Ownership observations are made at the native receive boundary. This keeps
+// cleanup assertions independent of the generated parser's expected FD count.
+struct ReceivedFD { int fd; unsigned int closes; };
+static struct ReceivedFD received[64];
+static size_t received_count;
+static int unexpected_closes, closes_outside_atomic, receive_calls, push_calls, push_socket;
+static void (*mutate_control)(struct msghdr*, size_t);
+static int control_fault;
+static int injected_receive_status, stale_fd;
+static bool fail_after_push;
+static int reused_fd;
+
+static void observeClose(int fd) {
+	if (rpc_test_atomic_depth != 1) ++closes_outside_atomic;
+	for (size_t i = received_count; i > 0; --i) {
+		if (received[i - 1].fd == fd && received[i - 1].closes == 0) {
+			++received[i - 1].closes;
+			return;
+		}
+	}
+	++unexpected_closes;
+}
+
+static long observeReceive(int socket, struct msghdr* message) {
+	++receive_calls;
+	if (fail_after_push && receive_calls == 2) {
+		// A forwarded descriptor was closed by the wrapper. Reuse its number
+		// before a later hook error leaves the old control bytes untouched.
+		reused_fd = open("/dev/null", O_RDONLY);
+		if (reused_fd < 0) abort();
+		if (received_count && received[0].closes == 1 && reused_fd != received[0].fd) {
+			if (dup2(reused_fd, received[0].fd) < 0) abort();
+			close(reused_fd);
+			reused_fd = received[0].fd;
+		}
+		return -EIO;
+	}
+	if (injected_receive_status) {
+		int status = injected_receive_status;
+		injected_receive_status = 0;
+		if (stale_fd >= 0) {
+			// Model a receive hook which consumed an S2C descriptor, closed it,
+			// and then failed. Its stale bytes can name a newly reused live FD.
+			struct cmsghdr header = { .cmsg_len = CMSG_LEN(sizeof(int)),
+				.cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS };
+			memcpy(message->msg_control, &header, sizeof(header));
+			memcpy((char*)message->msg_control + CMSG_LEN(0), &stale_fd, sizeof(stale_fd));
+			message->msg_controllen = CMSG_LEN(sizeof(int));
+		}
+		return status;
+	}
+	size_t capacity = message->msg_controllen;
+	long result = recvmsg(socket, message, 0);
+	if (result < 0) return -errno;
+	for (struct cmsghdr* c = CMSG_FIRSTHDR(message); c; c = CMSG_NXTHDR(message, c)) {
+		if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+		for (size_t i = 0; i < (c->cmsg_len - CMSG_LEN(0)) / sizeof(int); ++i) {
+			if (received_count == sizeof(received) / sizeof(received[0])) abort();
+			memcpy(&received[received_count].fd, (char*)CMSG_DATA(c) + i * sizeof(int), sizeof(int));
+			received[received_count++].closes = 0;
+		}
+	}
+	if (mutate_control) mutate_control(message, capacity);
+	return result;
+}
+
+static void forwardBorrowedReply(int socket, const struct msghdr* message, size_t size) {
+	(void)socket;
+	++push_calls;
+	bool all_open = true;
+	for (size_t i = 0; i < received_count; ++i) {
+		if (received[i].closes == 0 && fcntl(received[i].fd, F_GETFD) < 0) all_open = false;
+	}
+	check(all_open, "push-back borrows live received descriptors until the hook returns");
+	struct iovec data = {message->msg_iov[0].iov_base, size};
+	struct msghdr forwarded = *message;
+	forwarded.msg_name = NULL;
+	forwarded.msg_namelen = 0;
+	forwarded.msg_iov = &data;
+	forwarded.msg_iovlen = 1;
+	if (sendmsg(push_socket, &forwarded, 0) != (ssize_t)size) abort();
+}
+
+static void beginOwnershipCase(int sockets[2]) {
+	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sockets) != 0) abort();
+	hook_socket = sockets[0];
+	received_count = 0;
+	unexpected_closes = closes_outside_atomic = receive_calls = push_calls = 0;
+	mutate_control = NULL;
+	injected_receive_status = 0;
+	stale_fd = reused_fd = push_socket = -1;
+	fail_after_push = false;
+	rpc_test_receive = observeReceive;
+	rpc_test_close = observeClose;
+}
+
+static void endOwnershipCase(int sockets[2]) {
+	check(rpc_test_atomic_depth == 0, "every wrapper outcome restores its existing atomic scope");
+	// Retain failures, then recover leaked originals so later assertions are
+	// independent even when this fixture runs against the older generator.
+	for (size_t i = 0; i < received_count; ++i) {
+		if (received[i].closes == 0 && fcntl(received[i].fd, F_GETFD) >= 0) close(received[i].fd);
+	}
+	rpc_test_send = NULL;
+	rpc_test_receive = NULL;
+	rpc_test_close = NULL;
+	rpc_test_push = NULL;
+	drain(sockets[1]);
+	close(sockets[0]);
+	close(sockets[1]);
+}
+
+static void queueBytes(int socket, const void* bytes, size_t size, int attached) {
+	if (attached < 0 || attached > 8) abort();
+	int ends[2];
+	if (pipe(ends) != 0) abort();
+	char control[CMSG_SPACE(8 * sizeof(int))] = {0};
+	struct iovec data = {(void*)bytes, size};
+	struct msghdr message = {.msg_iov = &data, .msg_iovlen = 1};
+	if (attached) {
+		message.msg_control = control;
+		message.msg_controllen = CMSG_SPACE(attached * sizeof(int));
+		struct cmsghdr* c = CMSG_FIRSTHDR(&message);
+		c->cmsg_level = SOL_SOCKET;
+		c->cmsg_type = SCM_RIGHTS;
+		c->cmsg_len = CMSG_LEN(attached * sizeof(int));
+		for (int i = 0; i < attached; ++i) memcpy((char*)CMSG_DATA(c) + i * sizeof(int), &ends[0], sizeof(int));
+	}
+	if (sendmsg(socket, &message, 0) != (ssize_t)size) abort();
+	close(ends[0]);
+	close(ends[1]);
+}
+
+static void checkClosedOnce(const char* name) {
+	bool closed = unexpected_closes == 0 && closes_outside_atomic == 0;
+	for (size_t i = 0; i < received_count; ++i) {
+		if (received[i].closes != 1 || fcntl(received[i].fd, F_GETFD) >= 0) closed = false;
+	}
+	check(closed, name);
+}
+
+static void rejectedConsole(const char* name, size_t size, dserver_callnum_t number,
+	int index, int attached, int expected_status) {
+	int sockets[2];
+	beginOwnershipCase(sockets);
+	unsigned char bytes[1024] = {0};
+	dserver_rpc_reply_console_open_t reply = {.header = {.number = number}, .body = {.console = index}};
+	memcpy(bytes, &reply, sizeof(reply));
+	queueBytes(sockets[1], bytes, size, attached);
+	int output = -77;
+	int status = dserver_rpc_console_open(&output);
+	char description[160];
+	snprintf(description, sizeof(description), "%s: rejects before changing outputs", name);
+	check(status == expected_status && output == -77, description);
+	snprintf(description, sizeof(description), "%s: closes every actually received descriptor once", name);
+	checkClosedOnce(description);
+	endOwnershipCase(sockets);
+}
+
+static void testRejectedOwnership(void) {
+	rejectedConsole("empty reply", 0, dserver_callnum_console_open, 0, 1, HOOK_COMM_ERROR);
+	rejectedConsole("short reply header", sizeof(dserver_rpc_replyhdr_t) - 1, dserver_callnum_console_open, 0, 1, HOOK_COMM_ERROR);
+	rejectedConsole("short reply body", sizeof(dserver_rpc_replyhdr_t), dserver_callnum_console_open, 0, 1, HOOK_COMM_ERROR);
+	rejectedConsole("wrong reply number", sizeof(dserver_rpc_reply_console_open_t), dserver_callnum_get_tracer, 0, 1, HOOK_COMM_ERROR);
+	rejectedConsole("extra reply byte", sizeof(dserver_rpc_reply_console_open_t) + 1, dserver_callnum_console_open, 0, 1, HOOK_COMM_ERROR);
+	rejectedConsole("truncated reply data", 1024, dserver_callnum_console_open, 0, 1, HOOK_BAD_MESSAGE);
+	rejectedConsole("extra rights inside ancillary padding", sizeof(dserver_rpc_reply_console_open_t), dserver_callnum_console_open, 0, 2, HOOK_BAD_MESSAGE);
+	rejectedConsole("truncated rights", sizeof(dserver_rpc_reply_console_open_t), dserver_callnum_console_open, 0, 8, HOOK_BAD_MESSAGE);
+	rejectedConsole("rights with absent output", sizeof(dserver_rpc_reply_console_open_t), dserver_callnum_console_open, -1, 1, HOOK_BAD_MESSAGE);
+	rejectedConsole("rights with negative absent index", sizeof(dserver_rpc_reply_console_open_t), dserver_callnum_console_open, -2, 1, HOOK_BAD_MESSAGE);
+	rejectedConsole("missing rights", sizeof(dserver_rpc_reply_console_open_t), dserver_callnum_console_open, 0, 0, HOOK_BAD_MESSAGE);
+
+	int sockets[2];
+	beginOwnershipCase(sockets);
+	dserver_rpc_reply_get_tracer_t reply = {.header = {.number = dserver_callnum_get_tracer}};
+	queueBytes(sockets[1], &reply, sizeof(reply), 1);
+	int tracer = -77;
+	check(dserver_rpc_get_tracer(&tracer) == HOOK_BAD_MESSAGE && tracer == -77,
+		"a reply without FD parameters rejects unexpected rights before outputs");
+	checkClosedOnce("a reply without FD parameters closes unexpected rights once");
+	endOwnershipCase(sockets);
+}
+
+static void corruptControl(struct msghdr* message, size_t capacity) {
+	if (control_fault == 4) {
+		message->msg_controllen = capacity + 1;
+		return;
+	}
+	// No rights were installed in these cases. Impossible provider metadata
+	// must not make the walker scan an unrelated live descriptor as an FD.
+	memset(message->msg_control, 0xa5, capacity);
+	struct cmsghdr header = {.cmsg_len = CMSG_LEN(sizeof(int)), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS};
+	if (control_fault == 0) header.cmsg_len = (size_t)-1;
+	if (control_fault == 1) header.cmsg_len = CMSG_LEN(0) - 1;
+	if (control_fault == 2) header.cmsg_type = SCM_RIGHTS + 1;
+	memcpy(message->msg_control, &header, sizeof(header));
+	memcpy((char*)message->msg_control + CMSG_LEN(0), &stale_fd, sizeof(stale_fd));
+	message->msg_controllen = control_fault == 3 ? sizeof(header) - 1 : CMSG_LEN(sizeof(int));
+}
+
+static void testControlBounds(void) {
+	for (control_fault = 0; control_fault < 5; ++control_fault) {
+		int sockets[2];
+		beginOwnershipCase(sockets);
+		stale_fd = open("/dev/null", O_RDONLY);
+		if (stale_fd < 0) abort();
+		mutate_control = corruptControl;
+		queueReply(sockets[1], control_fault == 4 ? 0 : -1, control_fault == 4 ? 1 : 0);
+		int output = -77;
+		check(dserver_rpc_console_open(&output) == HOOK_BAD_MESSAGE && output == -77,
+			"malformed or overreported control is rejected before output transfer");
+		check(fcntl(stale_fd, F_GETFD) >= 0 && unexpected_closes == 0,
+			"bounded control parsing never interprets unreachable or non-rights bytes as owned FDs");
+		checkClosedOnce("bounded control parsing closes only actually delivered reachable rights before unmasking");
+		close(stale_fd);
+		endOwnershipCase(sockets);
+	}
+}
+
+static void testValidAndDuplicateOwnership(void) {
+	int sockets[2];
+	beginOwnershipCase(sockets);
+	queueReply(sockets[1], 0, 1);
+	check(dserver_rpc_console_open(NULL) == 0, "a NULL descriptor output still accepts a valid reply");
+	checkClosedOnce("a NULL descriptor output closes its descriptor once");
+	endOwnershipCase(sockets);
+
+	beginOwnershipCase(sockets);
+	queueReply(sockets[1], -2, 0);
+	int negative_absent = 77;
+	check(dserver_rpc_console_open(&negative_absent) == 0 && negative_absent == -1,
+		"historical negative-as-absent indices remain accepted when no descriptor is received");
+	checkClosedOnce("an absent negative descriptor needs no cleanup");
+	endOwnershipCase(sockets);
+
+	beginOwnershipCase(sockets);
+	dserver_rpc_reply_console_open_t error = {.header = {.number = dserver_callnum_console_open, .code = -EPERM}, .body = {.console = 0}};
+	queueBytes(sockets[1], &error, sizeof(error), 1);
+	int output = -77;
+	check(dserver_rpc_console_open(&output) == -EPERM && output >= 0 && fcntl(output, F_GETFD) >= 0,
+		"a valid error reply preserves its status and transfers its descriptor to the caller");
+	check(received_count == 1 && received[0].closes == 0 && unexpected_closes == 0,
+		"the wrapper does not close a descriptor transferred with a valid error reply");
+	check((fcntl(output, F_GETFD) & FD_CLOEXEC) == 0,
+		"ordinary public descriptor receipt retains flags-zero behavior");
+	if (output >= 0) close(output);
+	endOwnershipCase(sockets);
+
+	for (int first_is_null = 0; first_is_null < 2; ++first_is_null) {
+		beginOwnershipCase(sockets);
+		dserver_rpc_reply_mach_sq_attach_t reply = {.header = {.number = dserver_callnum_mach_sq_attach}, .body = {.s_object = 0, .q_object = 0}};
+		queueBytes(sockets[1], &reply, sizeof(reply), 2);
+		int first = -77, second = -88;
+		check(dserver_rpc_mach_sq_attach(first_is_null ? NULL : &first, &second) == HOOK_BAD_MESSAGE && first == -77 && second == -88,
+			"duplicate FD mappings are rejected before any transfer or NULL-output close");
+		checkClosedOnce("duplicate mappings close both actual received descriptors exactly once");
+		endOwnershipCase(sockets);
+	}
+
+	beginOwnershipCase(sockets);
+	dserver_rpc_reply_mach_sq_attach_t reversed = {.header = {.number = dserver_callnum_mach_sq_attach}, .body = {.s_object = 1, .q_object = 0}};
+	queueBytes(sockets[1], &reversed, sizeof(reversed), 2);
+	int kept = -77;
+	check(dserver_rpc_mach_sq_attach(NULL, &kept) == 0 && received_count == 2 && kept == received[0].fd && fcntl(kept, F_GETFD) >= 0,
+		"a unique reversed mapping transfers the requested descriptor");
+	check(received_count == 2 && received[0].closes == 0 && received[1].closes == 1 && unexpected_closes == 0,
+		"a unique reversed mapping closes only the NULL output's descriptor");
+	if (kept >= 0) close(kept);
+	endOwnershipCase(sockets);
+
+	beginOwnershipCase(sockets);
+	dserver_rpc_reply_mach_sq_attach_t optional = {.header = {.number = dserver_callnum_mach_sq_attach}, .body = {.s_object = -1, .q_object = 0}};
+	queueBytes(sockets[1], &optional, sizeof(optional), 1);
+	int absent = 77; kept = -77;
+	check(dserver_rpc_mach_sq_attach(&absent, &kept) == 0 && absent == -1 && kept >= 0 && fcntl(kept, F_GETFD) >= 0,
+		"packed optional mapping minus-one/zero preserves absence and transfers its one descriptor");
+	check(received_count == 1 && received[0].closes == 0 && unexpected_closes == 0,
+		"a valid optional mapping leaves the transferred descriptor with its caller");
+	if (kept >= 0) close(kept);
+	endOwnershipCase(sockets);
+
+	beginOwnershipCase(sockets);
+	optional.body.s_object = 0; optional.body.q_object = 1;
+	queueBytes(sockets[1], &optional, sizeof(optional), 1);
+	absent = 77; kept = -77;
+	check(dserver_rpc_mach_sq_attach(&absent, &kept) == HOOK_BAD_MESSAGE && absent == 77 && kept == -77,
+		"two present reply fields require two actual descriptors before any output changes");
+	checkClosedOnce("a short ancillary descriptor array is closed once before unmasking");
+	endOwnershipCase(sockets);
+}
+
+static long failSend(int socket, const struct msghdr* message) { (void)socket; (void)message; return -EIO; }
+
+static void testUnownedControl(void) {
+	for (int phase = 0; phase < 3; ++phase) {
+		int sockets[2], ends[2];
+		beginOwnershipCase(sockets);
+		if (pipe(ends) != 0) abort();
+		if (phase == 0) rpc_test_send = failSend;
+		else injected_receive_status = phase == 1 ? -EIO : -EINTR;
+		if (phase == 2) {
+			dserver_rpc_reply_fileport_makeport_t reply = {.header = {.number = dserver_callnum_fileport_makeport}};
+			queueBytes(sockets[1], &reply, sizeof(reply), 0);
+		}
+		uint32_t port = 77;
+		int status = dserver_rpc_fileport_makeport(ends[0], &port);
+		check(status == (phase == 2 ? 0 : -EIO) && (phase == 2 || port == 77),
+			"send failure, receive failure and EINTR preserve their status/output behavior");
+		check(fcntl(ends[0], F_GETFD) >= 0 && unexpected_closes == 0 && received_count == 0,
+			"failure and EINTR never close caller-owned outgoing descriptors");
+		close(ends[0]); close(ends[1]);
+		endOwnershipCase(sockets);
+	}
+	for (int interruption = 0; interruption < 2; ++interruption) {
+		int sockets[2];
+		beginOwnershipCase(sockets);
+		stale_fd = open("/dev/null", O_RDONLY);
+		if (stale_fd < 0) abort();
+		injected_receive_status = interruption ? -EINTR : -EIO;
+		if (interruption) queueReply(sockets[1], -1, 0);
+		int output = -77;
+		check(dserver_rpc_console_open(&output) == (interruption ? 0 : -EIO),
+			"a hook error with stale S2C control preserves error or retry behavior");
+		check(fcntl(stale_fd, F_GETFD) >= 0 && unexpected_closes == 0,
+			"negative receive and EINTR never close a reused descriptor named by stale control");
+		close(stale_fd);
+		endOwnershipCase(sockets);
+	}
+}
+
+static void testPushOwnership(void) {
+	for (int mode = 0; mode < 5; ++mode) {
+		int sockets[2], forwarded[2];
+		beginOwnershipCase(sockets);
+		if (socketpair(AF_UNIX, SOCK_DGRAM, 0, forwarded) != 0) abort();
+		push_socket = forwarded[0];
+		rpc_test_push = forwardBorrowedReply;
+		if (mode == 0) {
+			dserver_rpc_reply_get_tracer_t no_fd = {.header = {.number = dserver_callnum_get_tracer}};
+			queueBytes(sockets[1], &no_fd, sizeof(no_fd), 0);
+		}
+		dserver_rpc_reply_console_open_t reply = {.header = {.number = dserver_callnum_console_open}, .body = {.console = 0}};
+		queueBytes(sockets[1], &reply, mode == 1 ? sizeof(reply.header) : sizeof(reply), mode == 2 ? 8 : 1);
+		if (mode == 3) fail_after_push = true;
+		if (mode == 4) {
+			// A second valid reply with duplicate mapping must also stay out of
+			// the borrowing hook; the first valid reply has already been forwarded.
+			dserver_rpc_reply_mach_sq_attach_t duplicate = {.header = {.number = dserver_callnum_mach_sq_attach}, .body = {.s_object = 0, .q_object = 0}};
+			queueBytes(sockets[1], &duplicate, sizeof(duplicate), 2);
+		}
+		dserver_rpc_reply_interrupt_enter_t complete = {.header = {.number = dserver_callnum_interrupt_enter}};
+		queueBytes(sockets[1], &complete, sizeof(complete), 0);
+		int result = dserver_rpc_interrupt_enter(true);
+		int expected = mode == 0 ? 0 : (mode == 3 ? -EIO : HOOK_BAD_MESSAGE);
+		check(result == expected, "push-back validates complete replies and preserves later receive errors");
+		check(push_calls == (mode == 0 ? 2 : (mode == 3 || mode == 4 ? 1 : 0)),
+			"invalid, truncated and duplicate-mapped replies never reach the borrowing push hook");
+		if (mode == 3) {
+			check(received_count == 1 && received[0].closes == 1 && reused_fd >= 0 && fcntl(reused_fd, F_GETFD) >= 0 && unexpected_closes == 0,
+				"a later receive error never recloses a forwarded FD number reused by another owner");
+			if (reused_fd >= 0) close(reused_fd);
+		} else checkClosedOnce("push-back releases every original received descriptor exactly once");
+		if (mode == 0) {
+			// No userspace duplicate exists: the queued SCM_RIGHTS reference must
+			// keep the forwarded pipe alive after the original has been closed.
+			char data[128], control[CMSG_SPACE(sizeof(int))];
+			struct iovec vector = {data, sizeof(data)};
+			struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1};
+			if (recvmsg(forwarded[1], &message, 0) < 0) abort();
+			message.msg_control = control;
+			message.msg_controllen = sizeof(control);
+			if (recvmsg(forwarded[1], &message, 0) < 0) abort();
+			struct cmsghdr* c = CMSG_FIRSTHDR(&message);
+			int fd = -1;
+			if (c && c->cmsg_type == SCM_RIGHTS) memcpy(&fd, CMSG_DATA(c), sizeof(fd));
+			check(fd >= 0 && fcntl(fd, F_GETFD) >= 0, "kernel-held forwarded rights survive closure of the borrowed originals");
+			if (fd >= 0) close(fd);
+		}
+		close(forwarded[0]); close(forwarded[1]);
+		endOwnershipCase(sockets);
+	}
+}
+
 int main() {
 	Result r;
 
@@ -167,6 +551,11 @@ int main() {
 	}
 
 	queueRefusal();
+	testRejectedOwnership();
+	testControlBounds();
+	testValidAndDuplicateOwnership();
+	testUnownedControl();
+	testPushOwnership();
 	printf("%d of %d checks passed\n", checks - failures, checks);
 	return failures ? 1 : 0;
 }

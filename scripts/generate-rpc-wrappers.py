@@ -1189,7 +1189,7 @@ library_source.write("""\
 #include {}
 #include <darlingserver/rpc-supplement.h>
 
-#if !defined(dserver_rpc_hooks_msghdr_t) || !defined(dserver_rpc_hooks_iovec_t) || !defined(dserver_rpc_hooks_cmsghdr_t) || !defined(DSERVER_RPC_HOOKS_CMSG_SPACE) || !defined(DSERVER_RPC_HOOKS_CMSG_FIRSTHDR) || !defined(DSERVER_RPC_HOOKS_SOL_SOCKET) || !defined(DSERVER_RPC_HOOKS_SCM_RIGHTS) || !defined(DSERVER_RPC_HOOKS_CMSG_LEN) || !defined(DSERVER_RPC_HOOKS_CMSG_DATA) || !defined(DSERVER_RPC_HOOKS_ATTRIBUTE) || !defined(dserver_rpc_hooks_atomic_save_t)
+#if !defined(dserver_rpc_hooks_msghdr_t) || !defined(dserver_rpc_hooks_iovec_t) || !defined(dserver_rpc_hooks_cmsghdr_t) || !defined(DSERVER_RPC_HOOKS_CMSG_SPACE) || !defined(DSERVER_RPC_HOOKS_CMSG_FIRSTHDR) || !defined(DSERVER_RPC_HOOKS_SOL_SOCKET) || !defined(DSERVER_RPC_HOOKS_SCM_RIGHTS) || !defined(DSERVER_RPC_HOOKS_CMSG_LEN) || !defined(DSERVER_RPC_HOOKS_CMSG_DATA) || !defined(DSERVER_RPC_HOOKS_ATTRIBUTE) || !defined(dserver_rpc_hooks_atomic_save_t) || !defined(DSERVER_RPC_HOOKS_MSG_TRUNC) || !defined(DSERVER_RPC_HOOKS_MSG_CTRUNC)
 	#error Missing definitions
 #endif
 
@@ -1266,6 +1266,115 @@ DSERVER_RPC_HOOKS_ATTRIBUTE void dserver_rpc_hooks_push_reply(int socket, const 
 #endif
 
 """.format(library_import))
+
+# The receive hook may consume and close S2C descriptors before returning an
+# error. Only a nonnegative result hands one received message to these helpers.
+library_source.write("""\
+// received must have capacity / sizeof(int) slots. The native receive buffer
+// bounds the total number of complete descriptor words, independently of the
+// expected reply fields (CMSG_SPACE padding can hold additional descriptors).
+static bool dserver_rpc_collect_received_fds(const dserver_rpc_hooks_msghdr_t* message,
+        size_t capacity, int* received, size_t* count) {
+    size_t length = message->msg_controllen;
+    bool valid = length <= capacity;
+    *count = 0;
+    if (length > capacity) length = capacity;
+    if (length == 0) return valid;
+    if (!message->msg_control) return false;
+    const unsigned char* bytes = message->msg_control;
+    const size_t header_length = DSERVER_RPC_HOOKS_CMSG_LEN(0);
+    size_t offset = 0, headers = 0;
+    while (offset < length) {
+        size_t remaining = length - offset;
+        dserver_rpc_hooks_cmsghdr_t header;
+        if (remaining < sizeof(header)) return false;
+        // A char control buffer need not have cmsghdr or int alignment.
+        dserver_rpc_hooks_memcpy(&header, bytes + offset, sizeof(header));
+        if (header.cmsg_len < header_length || header.cmsg_len > remaining) return false;
+        size_t payload = header.cmsg_len - header_length;
+        ++headers;
+        if (header.cmsg_level != DSERVER_RPC_HOOKS_SOL_SOCKET ||
+                header.cmsg_type != DSERVER_RPC_HOOKS_SCM_RIGHTS ||
+                payload == 0 || payload % sizeof(int) != 0) {
+            valid = false;
+        } else {
+            for (size_t position = 0; position < payload; position += sizeof(int)) {
+                int descriptor;
+                dserver_rpc_hooks_memcpy(&descriptor, bytes + offset + header_length + position, sizeof(descriptor));
+                if (descriptor < 0) {
+                    valid = false;
+                    continue;
+                }
+                size_t index = 0;
+                while (index < *count && received[index] != descriptor) ++index;
+                if (index != *count) {
+                    valid = false;
+                    continue;
+                }
+                received[(*count)++] = descriptor;
+            }
+        }
+        // payload is bounded by the supplied stack buffer before alignment.
+        size_t advance = DSERVER_RPC_HOOKS_CMSG_SPACE(payload);
+        if (advance < header.cmsg_len) return false;
+        if (advance >= remaining) break; // final ancillary padding may be absent
+        offset += advance;
+    }
+    // Existing providers send one rights block or none. In particular, the
+    // borrowing push-reply hook expects the first, single rights header.
+    return valid && headers == 1;
+}
+
+static void dserver_rpc_close_received_fds(int* received, size_t count) {
+    for (size_t index = 0; index < count; ++index) {
+        if (received[index] >= 0) {
+            dserver_rpc_hooks_close_fd(received[index]);
+            received[index] = -1;
+        }
+    }
+}
+
+static bool dserver_rpc_reply_indices_match(const int32_t* indices, size_t count, size_t received_count) {
+    size_t present = 0;
+    for (size_t index = 0; index < count; ++index) {
+        if (indices[index] < 0) continue; // preserve historical negative-as-absent behavior
+        if ((size_t)indices[index] >= received_count) return false;
+        for (size_t previous = 0; previous < index; ++previous) {
+            if (indices[previous] == indices[index]) return false;
+        }
+        ++present;
+    }
+    return present == received_count;
+}
+
+// Validate a complete known reply before transferring any FD or forwarding an
+// interrupted call's reply. Unknown numbers cannot establish descriptor shape.
+static bool dserver_rpc_received_reply_matches(const void* data, size_t size, size_t received_count) {
+    dserver_rpc_replyhdr_t header;
+    if (size < sizeof(header)) return false;
+    dserver_rpc_hooks_memcpy(&header, data, sizeof(header));
+    switch (header.number) {
+""")
+for call in calls:
+	call_name = call[0]
+	fd_parameters = [param for param in call[2] if is_fd(param)]
+	library_source.write("    case dserver_callnum_" + call_name + ": {\n")
+	library_source.write("        if (size != sizeof(dserver_rpc_reply_" + call_name + "_t)) return false;\n")
+	if fd_parameters:
+		library_source.write("        dserver_rpc_reply_" + call_name + "_t reply;\n")
+		library_source.write("        dserver_rpc_hooks_memcpy(&reply, data, sizeof(reply));\n")
+		library_source.write("        const int32_t indices[] = {" + ", ".join("reply.body." + param[0] for param in fd_parameters) + "};\n")
+		library_source.write("        return dserver_rpc_reply_indices_match(indices, sizeof(indices) / sizeof(indices[0]), received_count);\n")
+	else:
+		library_source.write("        return received_count == 0;\n")
+	library_source.write("    }\n")
+library_source.write("""\
+    default:
+        return false;
+    }
+}
+
+""")
 
 internal_header.write("#define DSERVER_VALID_CALLNUM_CASES \\\n")
 for call in calls:
@@ -1719,6 +1828,8 @@ for call in calls:
 	library_source.write("\tint fds[" + str(max(1, fd_count_in_call, fd_count_in_reply, max_reply_fd_count if (flags & PUSH_UNKNOWN_REPLIES) != 0 else 0)) + "];\n")
 	library_source.write("\tint valid_fd_count;\n")
 	library_source.write("\tchar controlbuf[DSERVER_RPC_HOOKS_CMSG_SPACE(sizeof(fds))];\n")
+	library_source.write("\tint received_fds[sizeof(controlbuf) / sizeof(int)];\n")
+	library_source.write("\tsize_t received_fd_count;\n")
 
 	if fd_count_in_call > 0:
 		library_source.write("\tvalid_fd_count = 0;\n")
@@ -1813,6 +1924,7 @@ for call in calls:
 	library_source.write("retry_receive:\n")
 	# Darling: a pushed unknown reply's recvmsg shrank msg_controllen; restore it before receiving again
 	library_source.write("\treplymsg.msg_controllen = sizeof(controlbuf);\n")
+	library_source.write("\treplymsg.msg_flags = 0;\n")
 	library_source.write("\tlong_status = dserver_rpc_hooks_receive_message(server_socket, &replymsg);\n\n")
 
 	library_source.write("\tif (long_status == dserver_rpc_hooks_get_interrupt_status()) {\n")
@@ -1826,7 +1938,18 @@ for call in calls:
 	library_source.write("\t\treturn (int)long_status;\n")
 	library_source.write("\t}\n\n")
 
+	# Only a nonnegative hook result hands ownership of a received message back.
+	# Errors may leave caller-owned send FDs or already-consumed S2C bytes here.
+	library_source.write("\tbool control_valid = dserver_rpc_collect_received_fds(&replymsg, sizeof(controlbuf), received_fds, &received_fd_count);\n")
+	library_source.write("\tif (!control_valid || (replymsg.msg_flags & (DSERVER_RPC_HOOKS_MSG_TRUNC | DSERVER_RPC_HOOKS_MSG_CTRUNC))) {\n")
+	library_source.write("\t\tdserver_rpc_close_received_fds(received_fds, received_fd_count);\n")
+	if (flags & ALLOW_INTERRUPTIONS) == 0:
+		library_source.write("\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
+	library_source.write("\t\treturn dserver_rpc_hooks_get_bad_message_status();\n")
+	library_source.write("\t}\n\n")
+
 	library_source.write("\tif (long_status < sizeof(dserver_rpc_replyhdr_t)) {\n")
+	library_source.write("\t\tdserver_rpc_close_received_fds(received_fds, received_fd_count);\n")
 	if (flags & ALLOW_INTERRUPTIONS) == 0:
 		library_source.write("\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
 	library_source.write("\t\tdserver_rpc_hooks_printf(\"*** %d:%d: %s: BAD RECEIVE MESSAGE: length=%ld (expected %zu) ***\\n\", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, long_status, sizeof(reply_msg.reply));\n")
@@ -1835,9 +1958,18 @@ for call in calls:
 
 	library_source.write("\tif (reply_msg.reply.header.number != dserver_callnum_" + call_name + ") {\n")
 	if (flags & PUSH_UNKNOWN_REPLIES) != 0:
+		library_source.write("\t\tif (!dserver_rpc_received_reply_matches(&reply_msg, long_status, received_fd_count)) {\n")
+		library_source.write("\t\t\tdserver_rpc_close_received_fds(received_fds, received_fd_count);\n")
+		if (flags & ALLOW_INTERRUPTIONS) == 0:
+			library_source.write("\t\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
+		library_source.write("\t\t\treturn dserver_rpc_hooks_get_bad_message_status();\n")
+		library_source.write("\t\t}\n")
+		library_source.write("\t\t// The hook borrows this message; sendmsg retains the forwarded references.\n")
 		library_source.write("\t\tdserver_rpc_hooks_push_reply(server_socket, &replymsg, long_status);\n")
+		library_source.write("\t\tdserver_rpc_close_received_fds(received_fds, received_fd_count);\n")
 		library_source.write("\t\tgoto retry_receive;\n")
 	else:
+		library_source.write("\t\tdserver_rpc_close_received_fds(received_fds, received_fd_count);\n")
 		if (flags & ALLOW_INTERRUPTIONS) == 0:
 			library_source.write("\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
 		library_source.write("\t\tdserver_rpc_hooks_printf(\"*** %d:%d: %s: BAD RECEIVE MESSAGE: number=%d (expected %d), code=%d, length=%ld (expected %zu) ***\\n\", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, reply_msg.reply.header.number, dserver_callnum_" + call_name + ", reply_msg.reply.header.code, long_status, sizeof(reply_msg.reply));\n")
@@ -1845,59 +1977,36 @@ for call in calls:
 	library_source.write("\t}\n\n")
 
 	library_source.write("\tif (long_status != sizeof(reply_msg.reply)) {\n")
+	library_source.write("\t\tdserver_rpc_close_received_fds(received_fds, received_fd_count);\n")
 	if (flags & ALLOW_INTERRUPTIONS) == 0:
 		library_source.write("\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
 	library_source.write("\t\tdserver_rpc_hooks_printf(\"*** %d:%d: %s: BAD RECEIVE MESSAGE: number=%d (expected %d), code=%d, length=%ld (expected %zu) ***\\n\", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, reply_msg.reply.header.number, dserver_callnum_" + call_name + ", reply_msg.reply.header.code, long_status, sizeof(reply_msg.reply));\n")
 	library_source.write("\t\treturn dserver_rpc_hooks_get_communication_error_status();\n")
 	library_source.write("\t}\n\n")
 
+	library_source.write("\tif (!dserver_rpc_received_reply_matches(&reply_msg, long_status, received_fd_count)) {\n")
+	library_source.write("\t\tdserver_rpc_close_received_fds(received_fds, received_fd_count);\n")
 	if (flags & ALLOW_INTERRUPTIONS) == 0:
-		library_source.write("\tdserver_rpc_hooks_atomic_end(&atomic_save);\n\n")
-
-	if fd_count_in_reply != 0:
-		library_source.write("\tvalid_fd_count = 0;\n")
-		for param in reply_parameters:
-			param_name = param[0]
-
-			if not is_fd(param):
-				continue
-
-			library_source.write("\tif (reply_msg.reply.body." + param_name + " >= 0) {\n")
-			library_source.write("\t\t++valid_fd_count;\n")
-			library_source.write("\t}\n")
-
-		# the indices come from the reply body, so they must be checked against the descriptors that were received
-		bad_index_condition = " || ".join("reply_msg.reply.body." + param[0] + " >= valid_fd_count" for param in reply_parameters if is_fd(param))
-		library_source.write(textwrap.indent(textwrap.dedent("""\
-			if (valid_fd_count > 0) {
-				dserver_rpc_hooks_cmsghdr_t* reply_cmsg = DSERVER_RPC_HOOKS_CMSG_FIRSTHDR(&replymsg);
-				if (!reply_cmsg || reply_cmsg->cmsg_level != DSERVER_RPC_HOOKS_SOL_SOCKET || reply_cmsg->cmsg_type != DSERVER_RPC_HOOKS_SCM_RIGHTS || reply_cmsg->cmsg_len != DSERVER_RPC_HOOKS_CMSG_LEN(sizeof(int) * valid_fd_count)) {
-					return dserver_rpc_hooks_get_bad_message_status();
-				}
-				dserver_rpc_hooks_memcpy(fds, DSERVER_RPC_HOOKS_CMSG_DATA(reply_cmsg), sizeof(int) * valid_fd_count);
-				if (""" + bad_index_condition + """) {
-					for (int fd_index = 0; fd_index < valid_fd_count; ++fd_index) {
-						dserver_rpc_hooks_close_fd(fds[fd_index]);
-					}
-					return dserver_rpc_hooks_get_bad_message_status();
-				}
-			}
-			"""), '\t'))
+		library_source.write("\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
+	library_source.write("\t\treturn dserver_rpc_hooks_get_bad_message_status();\n")
+	library_source.write("\t}\n\n")
 
 	for param in reply_parameters:
 		param_name = param[0]
 
 		if is_fd(param):
 			library_source.write("\tif (out_" + param_name + ") {\n")
-			library_source.write("\t\t*out_" + param_name + " = (reply_msg.reply.body." + param_name + " >= 0) ? fds[reply_msg.reply.body." + param_name + "] : -1;\n")
-			library_source.write("\t} else if (reply_msg.reply.body." + param_name + " >= 0) {\n")
-			library_source.write("\t\tdserver_rpc_hooks_close_fd(fds[reply_msg.reply.body." + param_name + "]);\n")
+			library_source.write("\t\t*out_" + param_name + " = (reply_msg.reply.body." + param_name + " >= 0) ? received_fds[reply_msg.reply.body." + param_name + "] : -1;\n")
+			library_source.write("\t\tif (reply_msg.reply.body." + param_name + " >= 0) received_fds[reply_msg.reply.body." + param_name + "] = -1;\n")
 			library_source.write("\t}\n")
 		else:
 			library_source.write("\tif (out_" + param_name + ") {\n")
 			library_source.write("\t\t*out_" + param_name + " = reply_msg.reply.body." + param_name + ";\n")
 			library_source.write("\t}\n")
 
+	library_source.write("\tdserver_rpc_close_received_fds(received_fds, received_fd_count);\n")
+	if (flags & ALLOW_INTERRUPTIONS) == 0:
+		library_source.write("\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
 	library_source.write("\treturn reply_msg.reply.header.code;\n")
 
 	library_source.write("};\n\n")
