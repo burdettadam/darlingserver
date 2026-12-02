@@ -46,6 +46,7 @@
 #include <sysexits.h>
 #include <grp.h>
 #include <vector>
+#include <utility>
 
 #include <darling-config.h>
 
@@ -826,7 +827,8 @@ static FsMode resolveFsMode(const char* prefix, int prefixFd, uid_t uid, gid_t g
 
 // Mounts the kernel's overlayfs with the prefix as its upper directory. The upper and work
 // directories are named through their descriptors, so the option string holds no path the user chose.
-static int mountOverlayfs(int prefixFd, int workFd) {
+static int mountOverlayfs(int prefixFd, int workFd, DarlingServer::FD* installedLower = nullptr,
+	int* lowerBindingError = nullptr) {
 	std::string merged = std::string(setupDir) + "/merged";
 	std::string upper = procFdPath(prefixFd);
 	std::string work = procFdPath(workFd);
@@ -834,7 +836,22 @@ static int mountOverlayfs(int prefixFd, int workFd) {
 		return -1;
 	}
 
-	std::string opts = "lowerdir=" + DarlingServer::Config::libexecPath() + ",upperdir=" + upper + ",workdir=" + work;
+	DarlingServer::FD lower;
+	int bindingError = 0;
+	std::string lowerPath = DarlingServer::Config::libexecPath();
+	if (installedLower) {
+		// Root's optional registration must retain the source actually used by
+		// this kernel mount, not a separately reopened directory afterward.
+		lower = DarlingServer::FD(open(lowerPath.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+		if (lower.fd() >= 0) {
+			lowerPath = procFdPath(lower.fd());
+		} else {
+			// An unavailable optional binding does not disable ordinary startup.
+			// Keep the existing pathname setup and publish no lower reference.
+			bindingError = -errno;
+		}
+	}
+	std::string opts = "lowerdir=" + lowerPath + ",upperdir=" + upper + ",workdir=" + work;
 	if (mount("overlay", merged.c_str(), "overlay", 0, (opts + ",index=off").c_str()) != 0 &&
 		(errno != EINVAL || mount("overlay", merged.c_str(), "overlay", 0, opts.c_str()) != 0))
 	{
@@ -844,6 +861,8 @@ static int mountOverlayfs(int prefixFd, int workFd) {
 
 	int mergedFd = moveOntoPrefix(merged, prefixFd);
 	if (mergedFd >= 0) {
+		if (installedLower) *installedLower = std::move(lower);
+		if (lowerBindingError) *lowerBindingError = bindingError;
 		rmdir(merged.c_str());
 		rmdir(setupDir);
 	}
@@ -1174,6 +1193,9 @@ int main(int argc, char** argv) {
 
 	// Without a mount namespace there is nothing to overlay the prefix with.
 	FsMode fsMode = (runMode == DarlingServer::RunMode::Mode::NonRoot) ? FsMode::Copy : resolveFsMode(prefix, prefixFd, userUID, userGID);
+	auto startupDirectories = DarlingServer::Filesystem::StartupDirectories::unregistered(runMode);
+	DarlingServer::FD installedLower;
+	int lowerBindingError = 0;
 
 	// This is executed once at prefix creation. The directories are created in the prefix itself, which
 	// is the upper layer of the overlay modes, before anything is mounted on it.
@@ -1192,7 +1214,9 @@ int main(int argc, char** argv) {
 		if (workFd < 0) {
 			exit(EX_UNAVAILABLE);
 		}
-		mergedFd = (fsMode == FsMode::Overlayfs) ? mountOverlayfs(prefixFd, workFd) : mountFuseOverlayfs(prefixFd, workFd);
+		mergedFd = (fsMode == FsMode::Overlayfs) ?
+			mountOverlayfs(prefixFd, workFd, runningAsRoot() ? &installedLower : nullptr,
+				runningAsRoot() ? &lowerBindingError : nullptr) : mountFuseOverlayfs(prefixFd, workFd);
 		close(workFd);
 		if (mergedFd < 0) {
 			fprintf(stderr, "Cannot mount %s onto %s\n", (fsMode == FsMode::Overlayfs) ? "an overlay" : "fuse-overlayfs", prefix);
@@ -1207,6 +1231,13 @@ int main(int argc, char** argv) {
 			exit(1);
 		}
 	}
+
+	if (runningAsRoot() && fsMode == FsMode::Overlayfs) {
+		startupDirectories = installedLower.fd() >= 0 ?
+			DarlingServer::Filesystem::StartupDirectories::captureRootKernelOverlay(installedLower.fd(), mergedFd) :
+			DarlingServer::Filesystem::StartupDirectories::bindingUnavailable(lowerBindingError);
+	}
+	installedLower = DarlingServer::FD();
 
 	// temporarily drop privileges and do some prefix work
 	temp_drop_privileges(originalUID, originalGID);
@@ -1267,6 +1298,9 @@ int main(int argc, char** argv) {
 		}
 		close(mergedFd);
 		close(prefixFd);
+		// clone above does not share the descriptor table (no CLONE_FILES).
+		// These references belong only to the server, never to launchd or guests.
+		startupDirectories.reset();
 
 		// drop our privileges now
 		perma_drop_privileges(originalUID, originalGID);
@@ -1355,7 +1389,7 @@ int main(int argc, char** argv) {
 	DarlingServer::Message::initializeServerCredentials();
 
 	// create the server
-	auto server = new DarlingServer::Server(prefix);
+	auto server = new DarlingServer::Server(prefix, std::move(startupDirectories));
 
 	detachStdio();
 

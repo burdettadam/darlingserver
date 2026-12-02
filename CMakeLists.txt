@@ -142,6 +142,7 @@ add_executable(darlingserver
 	src/trust-store.cpp
 	src/prefix-setup.cpp
 	src/filesystem-object.cpp
+	src/startup-directories.cpp
 	src/readable-object.cpp
 	src/run-mode.cpp
 )

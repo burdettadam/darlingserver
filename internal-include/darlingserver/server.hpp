@@ -30,6 +30,7 @@
 #include <darlingserver/registry.hpp>
 #include <darlingserver/utility.hpp>
 #include <darlingserver/monitor.hpp>
+#include <darlingserver/startup-directories.hpp>
 
 namespace DarlingServer {
 	// NOTE: server instances MUST be created with `new` rather than as a normal local/stack variable
@@ -39,6 +40,7 @@ namespace DarlingServer {
 	private:
 		int _listenerSocket;
 		std::string _prefix;
+		Filesystem::StartupDirectories _startupDirectories;
 		std::string _socketPath;
 		int _epollFD;
 		MessageQueue _inbox;
@@ -60,7 +62,7 @@ namespace DarlingServer {
 		friend struct ::DTapeHooks;
 
 	public:
-		Server(std::string prefix);
+		Server(std::string prefix, Filesystem::StartupDirectories startupDirectories);
 		~Server();
 
 		Server(const Server&) = delete;
@@ -73,6 +75,7 @@ namespace DarlingServer {
 		void monitorProcess(std::shared_ptr<Process> process);
 
 		std::string prefix() const;
+		const Filesystem::StartupDirectories& startupDirectories() const;
 
 		static Server& sharedInstance();
 

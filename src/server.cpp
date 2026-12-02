@@ -633,8 +633,9 @@ struct DTapeHooks {
 // set while the main loop runs a call inline; the loop flushes the outbox itself right afterwards, so no eventfd wakeup is needed
 static thread_local bool runningInline = false;
 
-DarlingServer::Server::Server(std::string prefix):
+DarlingServer::Server::Server(std::string prefix, Filesystem::StartupDirectories startupDirectories):
 	_prefix(prefix),
+	_startupDirectories(std::move(startupDirectories)),
 	_socketPath(_prefix + "/.darlingserver.sock"),
 	_workQueue(std::bind(&Server::_worker, this, std::placeholders::_1))
 {
@@ -723,6 +724,10 @@ DarlingServer::Server::~Server() {
 	close(_listenerSocket);
 	unlink(_socketPath.c_str());
 };
+
+const DarlingServer::Filesystem::StartupDirectories& DarlingServer::Server::startupDirectories() const {
+	return _startupDirectories;
+}
 
 void DarlingServer::Server::start() {
 	Thread::interruptDisable();

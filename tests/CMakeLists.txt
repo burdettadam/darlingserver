@@ -428,3 +428,8 @@ add_test(NAME darlingserver_exec_protocol_transport
 	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-exec-protocol-transport.sh" "${CMAKE_C_COMPILER}"
 		"${CMAKE_CURRENT_SOURCE_DIR}/.." "${CMAKE_CXX_COMPILER}")
 set_tests_properties(darlingserver_exec_protocol_transport PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL")
+
+# Startup-owned directory references; native descriptor tests with controlled mount endpoints.
+add_test(NAME darlingserver_startup_directories
+	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-startup-directories.sh" "${CMAKE_CXX_COMPILER}")
+set_tests_properties(darlingserver_startup_directories PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
