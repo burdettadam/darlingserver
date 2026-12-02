@@ -404,3 +404,8 @@ set_tests_properties(darlingserver_process_info PROPERTIES TIMEOUT 25 FAIL_REGUL
 add_test(NAME darlingserver_exec_attempts
 	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-exec-attempts.sh" "${CMAKE_CXX_COMPILER}")
 set_tests_properties(darlingserver_exec_attempts PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL")
+
+# Actual monitor registration/retirement with native epoll and allocation failures.
+add_test(NAME darlingserver_monitor_registration
+	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-monitor-registration.sh" "${CMAKE_CXX_COMPILER}")
+set_tests_properties(darlingserver_monitor_registration PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
