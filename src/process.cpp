@@ -367,138 +367,16 @@ bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* lo
 	return _readOrWriteMemory(true, remoteAddress, const_cast<void*>(localBuffer), length, errorCode);
 };
 
-void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread) {
-	std::unique_lock lock(_rwlock);
-
-	// An exec'd image checks in on its main thread before creating any other thread, so that check-in, and only
-	// that one, completes an exec recorded at its checkout. Previously the exec pipe's hangup set a flag that the
-	// next check-in consumed; when the new image's main-thread check-in was handled first, the flag outlived it and
-	// a later thread's check-in ran this exec branch. That declared the other threads, including the caller, dead,
-	// leaving the later thread waiting for a reply that could never be delivered.
-	bool didExec = !isFork && fromMainThread && !_pendingExecAttempts.empty();
-
-	if (didExec) {
-		// exec case
-		// Every pending checkout belongs to the replaced image. Retire that
-		// cohort before dropping _rwlock below: a late failure from it must not
-		// consume a new image's checkout, including during replacement cleanup.
-		_pendingExecAttempts.clear();
-
-		processLog.info() << *this << ": replacing process with a new task (with architecture \"" << architectureToString(architecture) << "\")" << processLog.endLog;
-
-		// clear all threads except the main thread
-		std::shared_ptr<Thread> mainThread = nullptr;
-		while (!_threads.empty()) {
-			auto it = _threads.begin();
-			auto thread = it->second.lock();
-			lock.unlock();
-			if (thread) {
-				if (thread->_nstid == _nspid) {
-					mainThread = thread;
-				} else {
-					thread->_process = nullptr;
-					thread->notifyDead();
-				}
-			}
-			lock.lock();
-			_threads.erase(it);
-		}
-		if (!mainThread) {
-			throw std::runtime_error("Main thread for process died?");
-		}
-		_threads[mainThread->nsid()] = mainThread;
-
-		// update the process architecture
-		_architecture = architecture;
-
-		// the old `/proc/<pid>/maps` and smaps descriptors refer to the address space that the exec replaced
-		_closeMapsDescriptor();
-		_closeSmapsDescriptor();
-
-		// replace the old task with a new task that inherits from it
-		auto oldTask = _dtapeTask;
-		auto newTask = dtape_task_create(oldTask, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
-		dtape_task_credentials_on_exec(newTask);
-		_dtapeTask = newTask;
-
-		// now replace the main thread's duct-taped thread with a new one
-		auto oldThread = mainThread->_dtapeThread;
-		auto newThread = dtape_thread_create(_dtapeTask, mainThread->_nstid, mainThread.get());
-		mainThread->_dtapeThread = newThread;
-
-		// the cancel flag's TSD slot belonged to the old image;
-		// the new image registers its own when its libpthread initializes
-		mainThread->_cancelMarkedAddress = 0;
-
-		// the loader reports the new image's UUID once it has parsed the image
-		_executableUuid = {};
-
-		// destroy the main thread's old S2C semaphores
-		dtape_semaphore_destroy(mainThread->_s2cPerformSempahore);
-		mainThread->_s2cPerformSempahore = nullptr;
-		dtape_semaphore_destroy(mainThread->_s2cReplySempahore);
-		mainThread->_s2cReplySempahore = nullptr;
-		dtape_semaphore_destroy(mainThread->_s2cInterruptEnterSemaphore);
-		mainThread->_s2cInterruptEnterSemaphore = nullptr;
-		dtape_semaphore_destroy(mainThread->_s2cInterruptExitSemaphore);
-		mainThread->_s2cInterruptExitSemaphore = nullptr;
-
-		// destroy the fork-wait semaphore
-		dtape_semaphore_destroy(_dtapeForkWaitSemaphore);
-		_dtapeForkWaitSemaphore = nullptr;
-
-		// release the main thread's old duct-taped thread
-		dtape_thread_release(oldThread);
-
-		// release the old task; destroying it retires its context (Process::_dispose), which takes the lock this
-		// function holds
-		lock.unlock();
-		dtape_task_release(oldTask);
-		lock.lock();
-
-		// create a new fork-wait semaphore for the new task
-		_dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
-
-		// create new S2C semaphores for the main thread
-		mainThread->_s2cPerformSempahore = dtape_semaphore_create(_dtapeTask, 1);
-		mainThread->_s2cReplySempahore = dtape_semaphore_create(_dtapeTask, 0);
-		mainThread->_s2cInterruptEnterSemaphore = dtape_semaphore_create(_dtapeTask, 0);
-		mainThread->_s2cInterruptExitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
-
-		// calls in flight or abandoned belonged to the old image; the new image starts with no S2C history
-		{
-			std::unique_lock threadLock(mainThread->_rwlock);
-			mainThread->_s2cReply = std::nullopt;
-			mainThread->_s2cCallInFlight = false;
-			mainThread->_s2cStaleReplyPending = false;
-			mainThread->_s2cStaleReplyUsedInterrupt = false;
-			mainThread->_s2cInterruptAbandoned = 0;
-			mainThread->_s2cInterruptEntered = false;
-			mainThread->_s2cStaleMappingLength = 0;
-			mainThread->_s2cStaleMappingReusable = false;
-			mainThread->_s2cStaleMappings.clear();
-			mainThread->_s2cReusableStaleMappings.clear();
-		}
-
-		// the new image has not been verified yet, and it starts under the policy in effect now;
-		// a denial of attachment and a sandbox survive the exec
-		{
-			auto kept = CodeSigning::darlingFlagsKeptAcrossExec(_csState.darling_flags);
-			_resetCodeSigningState();
-			_csState.darling_flags |= kept;
-			_csMayRegister = true;
-		}
+int DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread) {
+	{
+		std::shared_lock lock(_rwlock);
+		if (_dead) return -ESRCH;
+		// Initial/fork/thread registration cannot select a pending managed
+		// exec. A matched replacement must carry its exact attempt identity.
+		if ((isFork || fromMainThread) &&
+			(!_pendingExecAttempts.empty() || _activeExecAttempt != 0)) return -EPROTO;
 	}
-
-	lock.unlock();
-
-	if (didExec) {
-		// the image the process held IOSurfaces from is gone
-		IOSurfaceRegistry::sharedInstance().forgetProcess(id());
-
-		// notify listeners that we have exec'd (i.e. been replaced)
-		_notifyListeningKqchannels(NOTE_EXEC, 0);
-	} else if (isFork) {
+	if (isFork) {
 		// only a fork child's check-in: its parent waits in fork() for exactly this one. a check-in
 		// from an exec'd image whose exec has not been reported yet must not wake the parent, or the
 		// parent's next fork() returns before that child has checked in and inherited its ports.
@@ -524,12 +402,211 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 			}
 		}
 	}
+	return 0;
+};
+
+int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool fromMainThread,
+	uint64_t processIdentity, ExecAttemptID attempt) {
+	using TaskOwner = std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)>;
+	using ThreadOwner = std::unique_ptr<dtape_thread_t, decltype(&dtape_thread_release)>;
+	using SemaphoreOwner = std::unique_ptr<dtape_semaphore_t, decltype(&dtape_semaphore_destroy)>;
+
+	// These owners outlive both native locks. Construction and final release
+	// may wait in duct-tape, so neither runs while a Process/Thread lock is held.
+	std::shared_ptr<Thread> mainThread;
+	TaskOwner retainedTask(nullptr, dtape_task_release);
+	TaskOwner replacementTask(nullptr, dtape_task_release);
+	ThreadOwner replacementThread(nullptr, dtape_thread_release);
+	SemaphoreOwner forkWait(nullptr, dtape_semaphore_destroy);
+	SemaphoreOwner perform(nullptr, dtape_semaphore_destroy);
+	SemaphoreOwner reply(nullptr, dtape_semaphore_destroy);
+	SemaphoreOwner interruptEnter(nullptr, dtape_semaphore_destroy);
+	SemaphoreOwner interruptExit(nullptr, dtape_semaphore_destroy);
+	std::unique_lock lock(_rwlock);
+	if (_dead || !_dtapeTask) return -ESRCH;
+	if (!processIdentity || !attempt) return -EINVAL;
+	switch (architecture) {
+		case Architecture::i386:
+		case Architecture::x86_64:
+		case Architecture::ARM32:
+		case Architecture::ARM64: break;
+		default: return -EINVAL;
+	}
+	if (processIdentity != eternalID()) return -ESRCH;
+	if (!fromMainThread) return -EPERM;
+	if (_activeExecAttempt != 0) return -EBUSY;
+	if (_pendingExecAttempts.find(attempt) == _pendingExecAttempts.end()) return -ESTALE;
+	auto mainEntry = _threads.find(_nspid);
+	if (mainEntry == _threads.end() || !(mainThread = mainEntry->second.lock())) return -ESRCH;
+
+	// Acquire the two locks together; other thread operations can consult
+	// Process state while holding their Thread lock.
+	lock.unlock();
+	std::unique_lock threadLock(mainThread->_rwlock, std::defer_lock);
+	std::lock(lock, threadLock);
+	if (_dead || !_dtapeTask || mainThread->_dead || !mainThread->_dtapeThread) return -ESRCH;
+	if (_activeExecAttempt != 0) return -EBUSY;
+	if (_pendingExecAttempts.find(attempt) == _pendingExecAttempts.end()) return -ESTALE;
+	mainEntry = _threads.find(_nspid);
+	if (mainEntry == _threads.end() || mainEntry->second.lock() != mainThread) return -ESRCH;
+
+	// Every pending checkout belongs to the replaced image. Select exactly
+	// this attempt before any suspending work, retiring the entire old cohort.
+	_activeExecAttempt = attempt;
+	_execReplacementReady = false;
+	_pendingExecAttempts.clear();
+	dtape_task_retain(_dtapeTask);
+	retainedTask.reset(_dtapeTask);
+	auto expectedThread = mainThread->_dtapeThread;
+	threadLock.unlock();
+	lock.unlock();
+
+	// The native image has already changed. On preparation failure the loader
+	// must exit; the prior committed credentials remain observable, but the
+	// old native image cannot be resumed. Never publish a partial replacement.
+	replacementTask.reset(dtape_task_create(retainedTask.get(), _nspid, this,
+		static_cast<dserver_rpc_architecture_t>(architecture)));
+	if (!replacementTask) return -ENOMEM;
+	replacementThread.reset(dtape_thread_create(replacementTask.get(), mainThread->_nstid, mainThread.get()));
+	if (!replacementThread) return -ENOMEM;
+	forkWait.reset(dtape_semaphore_create(replacementTask.get(), 0));
+	if (!forkWait) return -ENOMEM;
+	perform.reset(dtape_semaphore_create(replacementTask.get(), 1));
+	if (!perform) return -ENOMEM;
+	reply.reset(dtape_semaphore_create(replacementTask.get(), 0));
+	if (!reply) return -ENOMEM;
+	interruptEnter.reset(dtape_semaphore_create(replacementTask.get(), 0));
+	if (!interruptEnter) return -ENOMEM;
+	interruptExit.reset(dtape_semaphore_create(replacementTask.get(), 0));
+	if (!interruptExit) return -ENOMEM;
+
+	lock.lock();
+	for (;;) {
+		if (_dead || _activeExecAttempt != attempt || _dtapeTask != retainedTask.get()) return -ESRCH;
+		std::shared_ptr<Thread> worker;
+		for (auto it = _threads.begin(); it != _threads.end(); ++it) {
+			if (it->first == static_cast<uint64_t>(_nspid) || !(worker = it->second.lock())) continue;
+			// A pinned live entry can be detached before dropping the lock.
+			// Expired weak entries are left for their in-progress destructor.
+			worker->_process = nullptr;
+			_threads.erase(it);
+			break;
+		}
+		if (!worker) break;
+		lock.unlock();
+		worker->notifyDead();
+		worker.reset();
+		lock.lock();
+	}
+	lock.unlock();
+	std::lock(lock, threadLock);
+	if (_dead || _activeExecAttempt != attempt || _dtapeTask != retainedTask.get() ||
+		mainThread->_dead || mainThread->_dtapeThread != expectedThread) return -ESRCH;
+	mainEntry = _threads.find(_nspid);
+	if (mainEntry == _threads.end() || mainEntry->second.lock() != mainThread) return -ESRCH;
+
+	processLog.info() << *this << ": replacing process with a new task (with architecture \"" << architectureToString(architecture) << "\")" << processLog.endLog;
+
+	// All required objects exist. Swap their owning references as one locked
+	// publication; the local owners now hold only the retired objects.
+	auto retiredTask = _dtapeTask;
+	_dtapeTask = replacementTask.release();
+	replacementTask.reset(retiredTask);
+	auto retiredThread = mainThread->_dtapeThread;
+	mainThread->_dtapeThread = replacementThread.release();
+	replacementThread.reset(retiredThread);
+	auto publishSemaphore = [](dtape_semaphore_t*& destination, SemaphoreOwner& prepared) {
+		auto retired = destination;
+		destination = prepared.release();
+		prepared.reset(retired);
+	};
+	publishSemaphore(_dtapeForkWaitSemaphore, forkWait);
+	publishSemaphore(mainThread->_s2cPerformSempahore, perform);
+	publishSemaphore(mainThread->_s2cReplySempahore, reply);
+	publishSemaphore(mainThread->_s2cInterruptEnterSemaphore, interruptEnter);
+	publishSemaphore(mainThread->_s2cInterruptExitSemaphore, interruptExit);
+
+	_architecture = architecture;
+	_closeMapsDescriptor();
+	_closeSmapsDescriptor();
+	mainThread->_cancelMarkedAddress = 0;
+	_executableUuid = {};
+
+	// Calls in flight and abandoned mappings belonged to the prior image.
+	mainThread->_s2cReply = std::nullopt;
+	mainThread->_s2cCallInFlight = false;
+	mainThread->_s2cStaleReplyPending = false;
+	mainThread->_s2cStaleReplyUsedInterrupt = false;
+	mainThread->_s2cInterruptAbandoned = 0;
+	mainThread->_s2cInterruptEntered = false;
+	mainThread->_s2cStaleMappingLength = 0;
+	mainThread->_s2cStaleMappingReusable = false;
+	mainThread->_s2cStaleMappings.clear();
+	mainThread->_s2cReusableStaleMappings.clear();
+
+	// The loader has not verified the new image. Retain the existing policy
+	// restrictions and allow its code-signing registration to run next.
+	auto kept = CodeSigning::darlingFlagsKeptAcrossExec(_csState.darling_flags);
+	_resetCodeSigningState();
+	_csState.darling_flags |= kept;
+	_csMayRegister = true;
+	threadLock.unlock();
+	lock.unlock();
+
+	interruptExit.reset();
+	interruptEnter.reset();
+	reply.reset();
+	perform.reset();
+	forkWait.reset();
+	replacementThread.reset();
+	replacementTask.reset();
+	retainedTask.reset();
+
+	lock.lock();
+	if (_dead || _activeExecAttempt != attempt) return -ESRCH;
+	_execReplacementReady = true;
+	lock.unlock();
+	IOSurfaceRegistry::sharedInstance().forgetProcess(id());
+	return 0;
+};
+
+int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt) {
+	for (;;) {
+		std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)> task(nullptr, dtape_task_release);
+		bool completed = false;
+		{
+			std::unique_lock lock(_rwlock);
+			if (_dead || !_dtapeTask) return -ESRCH;
+			if (!processIdentity || !attempt) return -EINVAL;
+			if (processIdentity != eternalID()) return -ESRCH;
+			if (_activeExecAttempt != attempt) return -ESTALE;
+			if (!_execReplacementReady) return -EBUSY;
+			dtape_task_retain(_dtapeTask);
+			task.reset(_dtapeTask);
+			if (dtape_task_try_lock_credentials(task.get())) {
+				// Only the existing documented ordinary exec saved-ID effect.
+				// Trusted executable ownership and set-ID activation are separate.
+				dtape_task_credentials_on_exec_locked(task.get());
+				_activeExecAttempt = 0;
+				_execReplacementReady = false;
+				dtape_task_unlock_credentials(task.get());
+				completed = true;
+			}
+		}
+		if (!completed) {
+			dtape_task_wait_for_credentials(task.get());
+			continue;
+		}
+		_notifyListeningKqchannels(NOTE_EXEC, 0);
+		return 0;
+	}
 };
 
 int DarlingServer::Process::noteExecCheckout(ExecAttemptID& attempt) {
 	std::unique_lock lock(_rwlock);
 
 	if (_dead) return -ESRCH;
+	if (_activeExecAttempt != 0) return -EBUSY;
 	// Saturate instead of wrapping and reusing a live or retired callback ID.
 	if (_lastExecAttempt == std::numeric_limits<ExecAttemptID>::max()) return -EOVERFLOW;
 	const auto next = _lastExecAttempt + 1;
@@ -1239,6 +1316,7 @@ int DarlingServer::Process::credentials(uint32_t operation, uint32_t first, uint
 		{
 			std::shared_lock lock(_rwlock);
 			if (_dead || !_dtapeTask) return -ESRCH;
+			if (_activeExecAttempt != 0 && operation != dserver_credential_get) return -EBUSY;
 			dtape_task_retain(_dtapeTask);
 			task.reset(_dtapeTask);
 			if (dtape_task_try_lock_credentials(task.get())) {
@@ -1540,6 +1618,8 @@ void DarlingServer::Process::notifyDead() {
 		processLog.info() << *this << ": process dying" << processLog.endLog;
 		_dead = true;
 		_pendingExecAttempts.clear();
+		_activeExecAttempt = 0;
+		_execReplacementReady = false;
 		threads = _threads;
 
 		// clear out all kqchannels we own
@@ -1619,6 +1699,7 @@ int DarlingServer::Process::setGroups(std::vector<uint32_t> groups) {
 			// A failed task-lock attempt waits only after releasing this lock.
 			std::unique_lock lock(_rwlock);
 			if (_dead || !_dtapeTask) return -ESRCH;
+			if (_activeExecAttempt != 0) return -EBUSY;
 			dtape_task_retain(_dtapeTask);
 			task.reset(_dtapeTask);
 			if (dtape_task_try_lock_credentials(task.get())) {

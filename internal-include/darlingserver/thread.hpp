@@ -187,7 +187,7 @@ namespace DarlingServer {
 		[[noreturn]]
 		void jumpToResume(void* stack, size_t stackSize);
 
-		void _dispose();
+		void _dispose(dtape_thread_t* thread);
 		void _scheduleRelease();
 
 		static void _handleInterruptEnterForCurrentThread(bool transparent);

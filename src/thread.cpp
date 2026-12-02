@@ -1941,9 +1941,16 @@ bool DarlingServer::Thread::isDead() const {
 	return _dead;
 };
 
-void DarlingServer::Thread::_dispose() {
+void DarlingServer::Thread::_dispose(dtape_thread_t* thread) {
+	std::shared_ptr<Thread> retiredReference;
+	{
+		std::unique_lock lock(_rwlock);
+		// Exec can retire an old thread or discard an unpublished candidate
+		// with this same context. Neither may dispose the current thread.
+		if (_dtapeThread != thread) return;
+		retiredReference = std::move(_selfReference);
+	}
 	threadLog.debug() << *this << ": dispose thread context" << threadLog.endLog;
-	_selfReference = nullptr;
 };
 
 void DarlingServer::Thread::_scheduleRelease() {

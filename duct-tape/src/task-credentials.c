@@ -165,15 +165,19 @@ bool dtape_task_is_tainted(dtape_task_t* task) {
 	return tainted;
 }
 
-void dtape_task_credentials_on_exec(dtape_task_t* task) {
+void dtape_task_credentials_on_exec_locked(dtape_task_t* task) {
 	// execve preserves real IDs and records the resulting effective IDs as saved
 	// IDs: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/execve.2.html
-	task_lock(&task->xnu_task);
 	task->credentials.saved_uid = task->credentials.effective_uid;
 	task->credentials.saved_gid = task->credentials.effective_gid;
 	// Preserve known taint. This caller has no trusted set-ID/clean-exec
 	// provenance, so equal IDs alone cannot establish the documented reset.
 	// TODO: apply the clean-exec reset with authoritative exec policy.
+}
+
+void dtape_task_credentials_on_exec(dtape_task_t* task) {
+	task_lock(&task->xnu_task);
+	dtape_task_credentials_on_exec_locked(task);
 	task_unlock(&task->xnu_task);
 }
 

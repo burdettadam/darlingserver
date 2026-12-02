@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -35,32 +36,111 @@ __attribute__((noinline)) void* operator new(std::size_t size) {
 __attribute__((noinline)) void operator delete(void* pointer) noexcept { std::free(pointer); }
 __attribute__((noinline)) void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
 
-struct dtape_task_t { unsigned generation; };
-struct dtape_thread_t {};
-struct dtape_semaphore_t { unsigned wakes = 0; };
+struct dtape_credentials_t {
+    uint32_t real_uid = 1001, effective_uid = 1001, saved_uid = 1001;
+    uint32_t real_gid = 1001, effective_gid = 1001, saved_gid = 1001;
+};
+enum dtape_credential_status_t {
+    dtape_credential_success, dtape_credential_invalid,
+    dtape_credential_denied, dtape_credential_unsupported
+};
+static constexpr uint32_t dserver_credential_get = 0, dserver_credential_seteuid = 2;
+static constexpr unsigned DSERVER_GROUPS_MAX = 16;
+struct dtape_task_t {
+    unsigned generation = 0;
+    dtape_credentials_t ids;
+    bool tainted = true, blocked = false, locked = false;
+    unsigned ordinaryExecCommits = 0, waits = 0, retains = 0, releases = 0;
+};
+struct dtape_thread_t { unsigned retains = 0, releases = 0; void* context = nullptr; };
+struct dtape_semaphore_t { unsigned wakes = 0, destroys = 0; };
 using dserver_rpc_architecture_t = int;
 static std::vector<std::unique_ptr<dtape_task_t>> tasks;
 static std::vector<std::unique_ptr<dtape_thread_t>> threads;
 static std::vector<std::unique_ptr<dtape_semaphore_t>> semaphores;
 static std::function<void()> duringTaskRelease;
+static std::function<void()> duringCredentialWait;
+static std::function<void(const char*)> duringNativeCreate;
+static std::function<void(const char*)> duringNativeDispose;
+static unsigned nativeCreateCalls = 0, failNativeCreateAt = 0;
+#if EXEC_PROTOCOL
+static void disposeThreadContext(void*, dtape_thread_t*);
+#endif
+static bool nativeCreationFails(const char* kind) {
+    ++nativeCreateCalls;
+    if (duringNativeCreate) duringNativeCreate(kind);
+    return failNativeCreateAt != 0 && nativeCreateCalls == failNativeCreateAt;
+}
 static dtape_task_t* dtape_task_create(dtape_task_t* parent, int, void*, int) {
-    tasks.push_back(std::make_unique<dtape_task_t>(dtape_task_t{parent ? parent->generation + 1 : 0}));
+    if (nativeCreationFails("task")) return nullptr;
+    tasks.push_back(std::make_unique<dtape_task_t>());
+    tasks.back()->generation = parent ? parent->generation + 1 : 0;
+    if (parent) { tasks.back()->ids = parent->ids; tasks.back()->tainted = parent->tainted; }
     return tasks.back().get();
 }
-static void dtape_task_credentials_on_exec(dtape_task_t*) {}
-static dtape_thread_t* dtape_thread_create(dtape_task_t*, int, void*) {
+// Observe calls into the ordinary credential effect. This adapter deliberately
+// does not reimplement saved-ID or taint rules; task-credentials has its own tests.
+static void dtape_task_credentials_on_exec_locked(dtape_task_t* task) {
+    if (!task->locked) std::abort();
+    ++task->ordinaryExecCommits;
+}
+static void dtape_task_credentials_on_exec(dtape_task_t* task) { ++task->ordinaryExecCommits; }
+static void dtape_task_retain(dtape_task_t* task) { ++task->retains; }
+static bool dtape_task_try_lock_credentials(dtape_task_t* task) {
+    if (task->blocked || task->locked) return false;
+    task->locked = true;
+    return true;
+}
+static void dtape_task_unlock_credentials(dtape_task_t* task) { task->locked = false; }
+static void dtape_task_wait_for_credentials(dtape_task_t* task) {
+    ++task->waits;
+    if (!duringCredentialWait) std::abort();
+    auto callback = std::move(duringCredentialWait);
+    duringCredentialWait = {};
+    callback();
+}
+static dtape_credential_status_t dtape_task_credentials_locked(dtape_task_t* task,
+        uint32_t operation, uint32_t first, uint32_t, dtape_credentials_t* output, bool* publish) {
+    if (!task->locked) std::abort();
+    *publish = false;
+    if (operation == dserver_credential_seteuid) task->ids.effective_uid = first;
+    else if (operation != dserver_credential_get) return dtape_credential_unsupported;
+    *output = task->ids;
+    return dtape_credential_success;
+}
+static bool dtape_task_is_tainted_locked(dtape_task_t* task) { return task->tainted; }
+static void dtape_task_publish_credentials(dtape_task_t*) {}
+static dtape_thread_t* dtape_thread_create(dtape_task_t*, int, void* context) {
+    if (nativeCreationFails("thread")) return nullptr;
     threads.push_back(std::make_unique<dtape_thread_t>());
+    threads.back()->context = context;
     return threads.back().get();
 }
 static dtape_semaphore_t* dtape_semaphore_create(dtape_task_t*, int) {
+    if (nativeCreationFails("semaphore")) return nullptr;
     semaphores.push_back(std::make_unique<dtape_semaphore_t>());
     return semaphores.back().get();
 }
-static void dtape_semaphore_destroy(dtape_semaphore_t*) {}
+static void dtape_semaphore_destroy(dtape_semaphore_t* semaphore) {
+    if (!semaphore) return;
+    if (duringNativeDispose) duringNativeDispose("semaphore");
+    ++semaphore->destroys;
+}
 static void dtape_semaphore_up(dtape_semaphore_t* semaphore) { ++semaphore->wakes; }
-static void dtape_thread_release(dtape_thread_t*) {}
+static void dtape_thread_retain(dtape_thread_t* thread) { ++thread->retains; }
+static void dtape_thread_release(dtape_thread_t* thread) {
+    if (!thread) return;
+    if (duringNativeDispose) duringNativeDispose("thread");
+    ++thread->releases;
+#if EXEC_PROTOCOL
+    if (thread->context && thread->releases == thread->retains + 1)
+        disposeThreadContext(thread->context, thread);
+#endif
+}
 static void dtape_task_dying(dtape_task_t*) {}
-static void dtape_task_release(dtape_task_t*) {
+static void dtape_task_release(dtape_task_t* task) {
+    if (duringNativeDispose) duringNativeDispose("task");
+    ++task->releases;
     if (duringTaskRelease) {
         auto callback = std::move(duringTaskRelease);
         duringTaskRelease = {};
@@ -71,11 +151,17 @@ static constexpr unsigned NOTE_EXEC = 1, NOTE_EXIT = 2, NOTE_FORK = 3;
 struct Log {
     int endLog = 0;
     Log& info() { return *this; }
+    Log& debug() { return *this; }
     template<class T> Log& operator<<(const T&) { return *this; }
 };
 static Log processLog;
+#if EXEC_PROTOCOL
+static Log threadLog;
+#endif
 
 namespace DarlingServer {
+using EternalID = uint64_t;
+static EternalID nextIdentity = 100;
 struct Process;
 struct FD {
     int value;
@@ -85,7 +171,9 @@ struct FD {
 };
 struct Thread {
     int _nstid = 7;
+    bool _dead = false;
     std::shared_ptr<Process> _process;
+    std::shared_ptr<Thread> _selfReference;
     dtape_thread_t* _dtapeThread = nullptr;
     uintptr_t _cancelMarkedAddress = 1;
     dtape_semaphore_t *_s2cPerformSempahore = nullptr, *_s2cReplySempahore = nullptr;
@@ -100,7 +188,8 @@ struct Thread {
     std::function<void()> onDeath;
     std::shared_ptr<Process> process() { return _process; }
     int nsid() const { return _nstid; }
-    void notifyDead() { ++deaths; if (onDeath) onDeath(); }
+    void notifyDead() { _dead = true; ++deaths; if (onDeath) onDeath(); }
+    void _dispose(dtape_thread_t*);
     template<class T> void deactivateCall(T) { ++deactivations; }
     static void kernelAsync(std::function<void()> function) { function(); }
 };
@@ -113,7 +202,7 @@ struct IOSurfaceRegistry {
 };
 struct Process: std::enable_shared_from_this<Process> {
     using ExecAttemptID = uint64_t;
-    enum class Architecture { Native };
+    enum class Architecture { Invalid, i386, x86_64, ARM32, ARM64, Native = x86_64 };
     std::shared_mutex _rwlock;
     int _nspid = 7;
     std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
@@ -123,14 +212,26 @@ struct Process: std::enable_shared_from_this<Process> {
     std::array<uint8_t, 16> _executableUuid{};
     struct { unsigned darling_flags = 0; } _csState;
     bool _csMayRegister = false, _forkParentGone = false, _dead = false;
+    const EternalID _eid = nextIdentity++;
     std::weak_ptr<Process> _parentProcess;
     std::shared_ptr<Process> _selfReference;
     std::vector<int> _kqchannels;
     ExecAttemptID _lastExecAttempt = 0;
+    ExecAttemptID _activeExecAttempt = 0;
+    bool _execReplacementReady = false;
     std::unordered_set<ExecAttemptID> _pendingExecAttempts;
+    std::vector<uint32_t> _groups = {1001, 20};
     unsigned int _execsInFlight = 0; // Historical body adapter only.
     unsigned execNotifications = 0, exitNotifications = 0, forkNotifications = 0;
+#if EXEC_PROTOCOL
+    int notifyCheckin(Architecture, bool, bool);
+    int beginExecReplacement(Architecture, bool, uint64_t, ExecAttemptID);
+    int completeExecReplacement(uint64_t, ExecAttemptID);
+#else
     void notifyCheckin(Architecture, bool, bool);
+#endif
+    int credentials(uint32_t, uint32_t, uint32_t, dtape_credentials_t&, bool* = nullptr);
+    int setGroups(std::vector<uint32_t>);
 #if EXEC_ATTEMPTS_LEGACY
     void noteExecCheckout();
     void noteExecFailed();
@@ -142,6 +243,7 @@ struct Process: std::enable_shared_from_this<Process> {
     static const char* architectureToString(Architecture) { return "native"; }
     int id() const { return _nspid; }
     int nsid() const { return _nspid; }
+    EternalID eternalID() const { return _eid; }
     void _closeMapsDescriptor() {}
     void _closeSmapsDescriptor() {}
     void _resetCodeSigningState() { _csState.darling_flags = 0; }
@@ -185,12 +287,47 @@ struct Call {
         std::weak_ptr<Thread> _thread;
         struct { int exec_listener_pipe = -1; bool executing_macho = false; } _body;
         int reply = 1;
+        uint64_t replyAttempt = 0, replyIdentity = 0;
         unsigned replies = 0;
         void processCall();
         void _sendReply(int code) { reply = code; ++replies; }
+        void _sendReply(int code, uint64_t attempt, uint64_t identity) {
+            reply = code; replyAttempt = attempt; replyIdentity = identity; ++replies;
+        }
     };
+#if EXEC_PROTOCOL
+    struct Checkin {
+        std::weak_ptr<Thread> _thread;
+        struct { int architecture = static_cast<int>(Process::Architecture::Native); } _header;
+        struct { bool is_fork = false; } _body;
+        int reply = 1;
+        void processCall();
+        void _sendReply(int code) { reply = code; }
+    };
+    struct ExecCheckin {
+        std::weak_ptr<Thread> _thread;
+        struct { int architecture = static_cast<int>(Process::Architecture::Native); } _header;
+        struct { uint64_t process_identity = 0, exec_attempt = 0, stack_hint = 0; } _body;
+        int reply = 1;
+        void processCall();
+        void _sendReply(int code) { reply = code; }
+    };
+    struct ExecComplete {
+        std::weak_ptr<Thread> _thread;
+        struct { uint64_t process_identity = 0, exec_attempt = 0; } _body;
+        int reply = 1;
+        void processCall();
+        void _sendReply(int code) { reply = code; }
+    };
+#endif
 };
 }
+
+#if EXEC_PROTOCOL
+static void disposeThreadContext(void* context, dtape_thread_t* thread) {
+    static_cast<DarlingServer::Thread*>(context)->_dispose(thread);
+}
+#endif
 
 #include EXEC_PROCESS_INC
 #include EXEC_CHECKOUT_INC
@@ -205,18 +342,55 @@ struct Fixture {
     std::shared_ptr<Thread> main = std::make_shared<Thread>();
     Fixture() {
         main->_process = process;
+        main->_selfReference = main;
         main->_dtapeThread = dtape_thread_create(process->_dtapeTask, 7, main.get());
         process->_threads[main->nsid()] = main;
     }
     ~Fixture() {
+        duringTaskRelease = {};
+        duringCredentialWait = {};
+        duringNativeCreate = {};
+        duringNativeDispose = {};
+        failNativeCreateAt = 0;
+        main->_selfReference.reset();
         process->_selfReference.reset();
         Server::sharedInstance().monitors.clear();
     }
     unsigned generation() const { return process->_dtapeTask->generation; }
-    void checkin(bool fork = false, bool mainThread = true) {
+    int checkin(bool fork = false, bool mainThread = true) {
+#if EXEC_PROTOCOL
+        return process->notifyCheckin(Process::Architecture::Native, fork, mainThread);
+#else
         process->notifyCheckin(Process::Architecture::Native, fork, mainThread);
+        return 0;
+#endif
     }
 };
+static int activate(Process& process, uint64_t identity, Process::ExecAttemptID attempt,
+        bool mainThread = true, Process::Architecture architecture = Process::Architecture::Native) {
+#if EXEC_PROTOCOL
+    return process.beginExecReplacement(architecture, mainThread, identity, attempt);
+#else
+    // Historical API adapter only. The actual old check-in chooses its own
+    // pending cohort, so the new identity and phase checks fail against it.
+    (void)identity; (void)attempt;
+    process.notifyCheckin(architecture, false, mainThread);
+    return 0;
+#endif
+}
+static int complete(Process& process, uint64_t identity, Process::ExecAttemptID attempt) {
+#if EXEC_PROTOCOL
+    return process.completeExecReplacement(identity, attempt);
+#else
+    // The old production body already committed during check-in.
+    (void)process; (void)identity; (void)attempt;
+    return 0;
+#endif
+}
+static int replace(Fixture& fixture, Process::ExecAttemptID attempt) {
+    int status = activate(*fixture.process, fixture.process->eternalID(), attempt);
+    return status ? status : complete(*fixture.process, fixture.process->eternalID(), attempt);
+}
 static size_t pending(Process& process) {
 #if EXEC_ATTEMPTS_LEGACY
     return process._execsInFlight;
@@ -244,6 +418,8 @@ struct Attempt {
     std::shared_ptr<Call::Checkout> call;
     std::shared_ptr<Monitor> monitor;
     int writer = -1;
+    uint64_t identity = 0;
+    Process::ExecAttemptID id = 0;
     Attempt(Fixture& fixture, bool managed = true): call(std::make_shared<Call::Checkout>()) {
         int descriptors[2];
         if (pipe2(descriptors, O_CLOEXEC)) std::abort();
@@ -255,7 +431,16 @@ struct Attempt {
             close(writer); writer = -1;
             throw;
         }
-        if (call->reply == 0) monitor = Server::sharedInstance().monitors.back();
+        if (call->reply == 0) {
+            monitor = Server::sharedInstance().monitors.back();
+#if EXEC_PROTOCOL
+            id = call->replyAttempt;
+            identity = call->replyIdentity;
+#else
+            id = fixture.process->_lastExecAttempt;
+            identity = fixture.process->eternalID();
+#endif
+        }
         else if (call->_body.exec_listener_pipe >= 0) close(call->_body.exec_listener_pipe);
     }
     ~Attempt() { if (writer >= 0) close(writer); }
@@ -277,7 +462,7 @@ static void delayedFailureAcrossReplacement() {
     a.returnedFailure(); // Native failure is complete; its monitor is delayed.
     Attempt b(fixture);
     b.replaced();
-    fixture.checkin(); // New image can check in before either monitor runs.
+    replace(fixture, b.id); // New image can complete before either monitor runs.
     CHECK(fixture.generation() == 1 && pending(*fixture.process) == 0,
         "B check-in replaces once and retires the old image's cohort");
     Attempt c(fixture);
@@ -285,7 +470,7 @@ static void delayedFailureAcrossReplacement() {
     CHECK(pending(*fixture.process) == 1,
         "A's delayed failure cannot consume C's checkout");
     c.replaced();
-    fixture.checkin();
+    replace(fixture, c.id);
     CHECK(fixture.generation() == 2 && fixture.process->execNotifications == 2,
         "C still completes its own replacement and emits its normal exec notification");
     b.dispatch(); c.dispatch();
@@ -304,7 +489,7 @@ static void currentAndRetiredTokens() {
     cancel(*fixture.process, a); cancel(*fixture.process, 0);
     CHECK(pending(*fixture.process) == 1, "duplicate and unknown cancellation preserve the other attempt");
     begin(*fixture.process, c);
-    fixture.checkin();
+    replace(fixture, b);
     CHECK(pending(*fixture.process) == 0, "successful replacement retires every old-image attempt");
     Process::ExecAttemptID d = 0;
     begin(*fixture.process, d);
@@ -321,17 +506,27 @@ static void replacementUnlockWindow() {
     Process::ExecAttemptID old = 0, next = 0;
     begin(*fixture.process, old);
     bool oldRetired = false;
+    int preparedDuringCleanup = 0;
     duringTaskRelease = [&] {
         oldRetired = pending(*fixture.process) == 0;
         // The production task-release hook runs outside the Process lock.
-        begin(*fixture.process, next);
+        preparedDuringCleanup = begin(*fixture.process, next);
         cancel(*fixture.process, old);
     };
-    fixture.checkin();
+    replace(fixture, old);
     CHECK(oldRetired, "replacement retires its cohort before unlocked old-task cleanup");
+#if EXEC_PROTOCOL
+    CHECK(preparedDuringCleanup == -EBUSY && next == 0,
+        "active replacement explicitly refuses a new checkout during unlocked cleanup");
+    begin(*fixture.process, next);
+#else
+    CHECK(preparedDuringCleanup == 0,
+        "the historical unlocked cleanup creates its next checkout through the actual body");
+#endif
+    cancel(*fixture.process, old);
     CHECK(next != old && pending(*fixture.process) == 1,
-        "checkouts during unlocked cleanup survive the completing check-in");
-    fixture.checkin();
+        "a subsequent checkout survives old-image cleanup and delayed cancellation");
+    replace(fixture, next);
     CHECK(fixture.generation() == 2, "the preserved checkout can complete afterward");
 }
 
@@ -344,16 +539,26 @@ static void threadRetirementUnlockWindow() {
     Process::ExecAttemptID old = 0, next = 0;
     begin(*fixture.process, old);
     bool oldRetired = false;
+    int preparedDuringCleanup = 0;
     worker->onDeath = [&] {
         oldRetired = pending(*fixture.process) == 0;
-        begin(*fixture.process, next);
+        preparedDuringCleanup = begin(*fixture.process, next);
         cancel(*fixture.process, old);
     };
-    fixture.checkin();
+    replace(fixture, old);
     CHECK(oldRetired && worker->deaths == 1,
         "old attempts are retired before unlocked worker-thread retirement");
+#if EXEC_PROTOCOL
+    CHECK(preparedDuringCleanup == -EBUSY && next == 0,
+        "active replacement refuses a new checkout during worker retirement");
+    begin(*fixture.process, next);
+#else
+    CHECK(preparedDuringCleanup == 0,
+        "the historical worker-retirement window runs the actual next-checkout body");
+#endif
+    cancel(*fixture.process, old);
     CHECK(pending(*fixture.process) == 1 && next != old,
-        "new accounting survives every replacement cleanup unlock");
+        "later accounting survives callbacks from every replacement cleanup unlock");
 }
 
 static void registrationAndForkClassification() {
@@ -424,6 +629,309 @@ static void allocationAndOverflow() {
 #endif
 }
 
+static bool sameIDs(const dtape_credentials_t& left, const dtape_credentials_t& right) {
+    return left.real_uid == right.real_uid && left.effective_uid == right.effective_uid &&
+        left.saved_uid == right.saved_uid && left.real_gid == right.real_gid &&
+        left.effective_gid == right.effective_gid && left.saved_gid == right.saved_gid;
+}
+
+static void exactReplacementSelection() {
+    const char* descriptions[] = {
+        "zero Process identity cannot select a pending replacement",
+        "zero attempt cannot select a pending replacement",
+        "another Process incarnation cannot select this pending replacement",
+        "unknown attempt cannot select an unrelated pending replacement",
+        "a worker check-in cannot select even the correct replacement tuple",
+        "invalid architecture is rejected before task or registration mutation",
+        "an unknown architecture value is rejected before task or registration mutation"
+    };
+    const int errors[] = {-EINVAL, -EINVAL, -ESRCH, -ESTALE, -EPERM, -EINVAL, -EINVAL};
+    for (unsigned test = 0; test < 7; ++test) {
+        Fixture fixture;
+        Process::ExecAttemptID attempt = 0;
+        begin(*fixture.process, attempt);
+        auto task = fixture.process->_dtapeTask;
+        auto identity = fixture.process->eternalID();
+        auto presented = attempt;
+        if (test == 0) identity = 0;
+        if (test == 1) presented = 0;
+        if (test == 2) ++identity;
+        if (test == 3) ++presented;
+        auto architecture = Process::Architecture::Native;
+        if (test == 5) architecture = Process::Architecture::Invalid;
+        if (test == 6) architecture = static_cast<Process::Architecture>(99);
+        int status = activate(*fixture.process, identity, presented, test != 4, architecture);
+        CHECK(status == errors[test] && fixture.process->_dtapeTask == task &&
+            pending(*fixture.process) == 1 && !fixture.process->_csMayRegister &&
+            fixture.process->execNotifications == 0 && fixture.process->_activeExecAttempt == 0,
+            descriptions[test]);
+    }
+}
+
+static void validationThenCompletion() {
+    Fixture fixture;
+    fixture.process->_dtapeTask->ids.effective_uid = 0;
+    fixture.process->_dtapeTask->ids.saved_uid = 42;
+    const auto original = fixture.process->_dtapeTask->ids;
+    const auto groups = fixture.process->_groups;
+    Process::ExecAttemptID attempt = 0;
+    begin(*fixture.process, attempt);
+    const auto identity = fixture.process->eternalID();
+    CHECK(fixture.checkin() == -EPROTO && fixture.generation() == 0 && pending(*fixture.process) == 1,
+        "an unversioned main check-in cannot consume a pending exact attempt");
+    int premature = 0;
+    duringTaskRelease = [&] { premature = complete(*fixture.process, identity, attempt); };
+    int status = activate(*fixture.process, identity, attempt);
+    CHECK(status == 0 && fixture.generation() == 1 &&
+        fixture.process->_activeExecAttempt == attempt && fixture.process->_execReplacementReady &&
+        fixture.process->_dtapeTask->ordinaryExecCommits == 0 && fixture.process->execNotifications == 0,
+        "matching begin establishes the new task without committing credentials or NOTE_EXEC");
+    CHECK(premature == -EBUSY,
+        "completion during unlocked task preparation is explicitly refused");
+    dtape_credentials_t observed;
+    bool tainted = false;
+    CHECK(fixture.process->credentials(dserver_credential_get, 0, 0, observed, &tainted) == 0 &&
+        sameIDs(observed, original) && tainted && fixture.process->_groups == groups,
+        "reads during active replacement preserve all copied IDs, taint and groups");
+    CHECK(fixture.process->setGroups({0, 22}) == -EBUSY && fixture.process->_groups == groups,
+        "group publication cannot cross an active replacement even for an authorized adapter");
+    const auto untouched = observed;
+    CHECK(fixture.process->credentials(dserver_credential_seteuid, 2002, 0, observed) == -EBUSY &&
+        sameIDs(observed, untouched) && sameIDs(fixture.process->_dtapeTask->ids, original),
+        "credential writers fail unchanged while replacement is active");
+    Process::ExecAttemptID output = 999;
+    CHECK(begin(*fixture.process, output) == -EBUSY && output == 999,
+        "active replacement refuses a second checkout without publishing an identity");
+    CHECK(activate(*fixture.process, identity, attempt) == -EBUSY && fixture.generation() == 1,
+        "duplicate begin cannot replace the prepared task again");
+    CHECK(fixture.checkin() == -EPROTO && fixture.checkin(true) == -EPROTO &&
+        fixture.process->_activeExecAttempt == attempt,
+        "legacy main and fork check-ins cannot disturb an active replacement");
+    cancel(*fixture.process, attempt);
+    CHECK(fixture.process->_activeExecAttempt == attempt,
+        "a late cancellation cannot erase an attempt already selected by the new image");
+    CHECK(complete(*fixture.process, 0, attempt) == -EINVAL &&
+        complete(*fixture.process, identity + 1, attempt) == -ESRCH &&
+        complete(*fixture.process, identity, attempt + 1) == -ESTALE &&
+        fixture.process->_dtapeTask->ordinaryExecCommits == 0 && fixture.process->execNotifications == 0,
+        "invalid completion tuples cannot commit credentials or emit NOTE_EXEC");
+    CHECK(complete(*fixture.process, identity, attempt) == 0 &&
+        fixture.process->_dtapeTask->ordinaryExecCommits == 1 &&
+        fixture.process->_activeExecAttempt == 0 && !fixture.process->_execReplacementReady &&
+        fixture.process->execNotifications == 1,
+        "the matching completion commits exactly one ordinary exec effect and notification");
+    CHECK(complete(*fixture.process, identity, attempt) == -ESTALE &&
+        fixture.process->_dtapeTask->ordinaryExecCommits == 1 && fixture.process->execNotifications == 1,
+        "replayed completion cannot repeat the credential effect or notification");
+    CHECK(fixture.process->setGroups({0, 22}) == 0 &&
+        fixture.process->credentials(dserver_credential_seteuid, 2002, 0, observed) == 0,
+        "ordinary group and credential paths resume after matching completion");
+}
+
+static void checkoutAndCheckinRPCs() {
+#if EXEC_PROTOCOL
+    Fixture fixture;
+    Attempt attempt(fixture);
+    CHECK(attempt.call->reply == 0 && attempt.id != 0 &&
+        attempt.identity == fixture.process->eternalID(),
+        "the actual Checkout handler replies with its Process and attempt identities");
+    Call::Checkin legacy;
+    legacy._thread = fixture.main;
+    legacy.processCall();
+    CHECK(legacy.reply == -EPROTO && pending(*fixture.process) == 1,
+        "the actual legacy Checkin handler propagates unmatched replacement refusal");
+    Call::ExecCheckin enter;
+    enter._thread = fixture.main;
+    enter._body = {attempt.identity + 1, attempt.id, 0};
+    enter.processCall();
+    CHECK(enter.reply == -ESRCH && fixture.generation() == 0,
+        "the actual ExecCheckin handler preserves Process-incarnation rejection");
+    enter._body.process_identity = attempt.identity;
+    enter.processCall();
+    CHECK(enter.reply == 0 && fixture.generation() == 1 &&
+        fixture.process->_dtapeTask->ordinaryExecCommits == 0,
+        "the actual ExecCheckin handler establishes only the selected ordinary task");
+    auto worker = std::make_shared<Thread>();
+    worker->_nstid = 8; worker->_process = fixture.process;
+    Call::ExecComplete finish;
+    finish._thread = worker;
+    finish._body = {attempt.identity, attempt.id};
+    finish.processCall();
+    CHECK(finish.reply == -EPERM && fixture.process->_activeExecAttempt == attempt.id,
+        "the actual ExecComplete handler refuses a worker's completion");
+    finish._thread = fixture.main;
+    finish.processCall();
+    CHECK(finish.reply == 0 && fixture.process->execNotifications == 1,
+        "the actual main-thread completion handler commits the selected attempt");
+    finish.processCall();
+    CHECK(finish.reply == -ESTALE && fixture.process->execNotifications == 1,
+        "the actual completion handler propagates replay refusal");
+    attempt.replaced(); attempt.dispatch();
+#else
+    CHECK(false, "the historical RPC has no exact managed-exec check-in/completion protocol");
+#endif
+}
+
+static void completionContentionAndDeath() {
+#if EXEC_PROTOCOL
+    Fixture fixture;
+    Process::ExecAttemptID attempt = 0;
+    begin(*fixture.process, attempt);
+    activate(*fixture.process, fixture.process->eternalID(), attempt);
+    auto old = fixture.process->_dtapeTask;
+    old->blocked = true;
+    bool outsideLock = false;
+    Process::ExecAttemptID next = 0;
+    duringCredentialWait = [&] {
+        std::thread observer([&] {
+            outsideLock = fixture.process->_rwlock.try_lock();
+            if (outsideLock) fixture.process->_rwlock.unlock();
+        });
+        observer.join();
+        old->blocked = false;
+        if (complete(*fixture.process, fixture.process->eternalID(), attempt) != 0) std::abort();
+        if (begin(*fixture.process, next) != 0 ||
+            activate(*fixture.process, fixture.process->eternalID(), next) != 0) std::abort();
+    };
+    int result = complete(*fixture.process, fixture.process->eternalID(), attempt);
+    CHECK(outsideLock && old->waits == 1 && old->retains == old->releases - 1,
+        "completion waits on a retained task outside the native Process lock");
+    CHECK(result == -ESTALE && fixture.process->_activeExecAttempt == next &&
+        fixture.process->_dtapeTask->ordinaryExecCommits == 0 && old->ordinaryExecCommits == 1,
+        "a resumed completion reselects the active tuple instead of committing a retired task");
+
+    Fixture dying;
+    Process::ExecAttemptID doomed = 0;
+    begin(*dying.process, doomed);
+    activate(*dying.process, dying.process->eternalID(), doomed);
+    auto task = dying.process->_dtapeTask;
+    task->blocked = true;
+    duringCredentialWait = [&] { dying.process->notifyDead(); task->blocked = false; };
+    result = complete(*dying.process, dying.process->eternalID(), doomed);
+    CHECK(result == -ESRCH && dying.process->_activeExecAttempt == 0 &&
+        task->ordinaryExecCommits == 0 && dying.process->execNotifications == 0,
+        "death during credential-lock contention prevents any delayed completion");
+#endif
+}
+
+static void deathDuringReplacementCleanup() {
+#if EXEC_PROTOCOL
+    Fixture fixture;
+    Process::ExecAttemptID attempt = 0;
+    begin(*fixture.process, attempt);
+    duringTaskRelease = [&] { fixture.process->notifyDead(); };
+    int result = activate(*fixture.process, fixture.process->eternalID(), attempt);
+    CHECK(result == -ESRCH && fixture.process->_dead && fixture.process->_activeExecAttempt == 0 &&
+        !fixture.process->_execReplacementReady && fixture.process->execNotifications == 0,
+        "death during unlocked old-task cleanup cannot publish a ready replacement");
+
+    Fixture retiring;
+    auto worker = std::make_shared<Thread>();
+    worker->_nstid = 8; worker->_process = retiring.process;
+    retiring.process->_threads[8] = worker;
+    bool notified = false;
+    worker->onDeath = [&] {
+        if (!notified) { notified = true; retiring.process->notifyDead(); }
+    };
+    begin(*retiring.process, attempt);
+    result = activate(*retiring.process, retiring.process->eternalID(), attempt);
+    CHECK(result == -ESRCH && retiring.process->_dead && retiring.generation() == 0 &&
+        retiring.process->_activeExecAttempt == 0 && !retiring.process->_execReplacementReady,
+        "death during unlocked worker retirement cannot create a replacement task");
+#endif
+}
+
+static void stagedResourceFailures() {
+#if EXEC_PROTOCOL
+    // The production body allocates one task, one thread and five semaphores.
+    // Fail each actual call site with a null result, not a C++ allocation throw.
+    for (unsigned failedCall = 1; failedCall <= 7; ++failedCall) {
+        Fixture fixture;
+        Process::ExecAttemptID attempt = 0;
+        begin(*fixture.process, attempt);
+        auto oldTask = fixture.process->_dtapeTask;
+        auto oldThread = fixture.main->_dtapeThread;
+        auto oldSemaphore = fixture.process->_dtapeForkWaitSemaphore;
+        auto oldGroups = fixture.process->_groups;
+        const auto firstTask = tasks.size(), firstThread = threads.size();
+        const auto firstSemaphore = semaphores.size();
+        bool outsideLocks = true;
+        auto checkLocks = [&](const char*) {
+            // A separate native thread tests the locks, avoiding recursive
+            // try-lock behavior when the implementation accidentally holds one.
+            bool processAvailable = false, threadAvailable = false;
+            std::thread observer([&] {
+                processAvailable = fixture.process->_rwlock.try_lock();
+                if (processAvailable) fixture.process->_rwlock.unlock();
+                threadAvailable = fixture.main->_rwlock.try_lock();
+                if (threadAvailable) fixture.main->_rwlock.unlock();
+            });
+            observer.join();
+            outsideLocks &= processAvailable && threadAvailable;
+        };
+        duringNativeCreate = checkLocks;
+        duringNativeDispose = checkLocks;
+        nativeCreateCalls = 0;
+        failNativeCreateAt = failedCall;
+        int result = activate(*fixture.process, fixture.process->eternalID(), attempt);
+        failNativeCreateAt = 0;
+        duringNativeCreate = {};
+        duringNativeDispose = {};
+        CHECK(result == -ENOMEM && outsideLocks &&
+            fixture.process->_dtapeTask == oldTask && fixture.main->_dtapeThread == oldThread &&
+            fixture.process->_dtapeForkWaitSemaphore == oldSemaphore &&
+            fixture.main->_selfReference == fixture.main &&
+            fixture.process->_groups == oldGroups && oldTask->ordinaryExecCommits == 0 &&
+            fixture.process->_activeExecAttempt == attempt && !fixture.process->_execReplacementReady &&
+            fixture.process->execNotifications == 0,
+            "a null native staging allocation leaves committed state and completion unchanged");
+        bool disposed = oldTask->retains == oldTask->releases && oldThread->releases == 0 &&
+            oldSemaphore->destroys == 0;
+        for (auto index = firstTask; index < tasks.size(); ++index)
+            disposed &= tasks[index]->releases == tasks[index]->retains + 1;
+        for (auto index = firstThread; index < threads.size(); ++index)
+            disposed &= threads[index]->releases == threads[index]->retains + 1;
+        for (auto index = firstSemaphore; index < semaphores.size(); ++index)
+            disposed &= semaphores[index]->destroys == 1;
+        CHECK(disposed, "each unpublished staged resource is disposed exactly once outside native locks");
+    }
+#endif
+}
+
+static void threadDisposalIdentity() {
+#if EXEC_PROTOCOL
+    Fixture fixture;
+    auto current = fixture.main->_dtapeThread;
+    auto unpublished = dtape_thread_create(fixture.process->_dtapeTask, 7, fixture.main.get());
+    dtape_thread_release(unpublished);
+    CHECK(fixture.main->_selfReference == fixture.main && fixture.main->_dtapeThread == current,
+        "disposing an unpublished native thread preserves the current Thread context");
+    Process::ExecAttemptID attempt = 0;
+    begin(*fixture.process, attempt);
+    int result = activate(*fixture.process, fixture.process->eternalID(), attempt);
+    CHECK(result == 0 && current->releases == 1 && fixture.main->_selfReference == fixture.main,
+        "disposing the retired native thread preserves the replacement context");
+
+    bool destroyed = false, outsideLock = false;
+    auto observed = std::shared_ptr<Thread>(new Thread, [&](Thread* thread) {
+        std::thread observer([&] {
+            outsideLock = thread->_rwlock.try_lock();
+            if (outsideLock) thread->_rwlock.unlock();
+        });
+        observer.join();
+        destroyed = true;
+        delete thread;
+    });
+    observed->_dtapeThread = dtape_thread_create(nullptr, 7, observed.get());
+    observed->_selfReference = observed;
+    auto native = observed->_dtapeThread;
+    observed.reset();
+    dtape_thread_release(native);
+    CHECK(destroyed && outsideLock,
+        "disposing the exact current native thread releases its final reference outside the Thread lock");
+#endif
+}
+
 int main() {
     alarm(15);
     delayedFailureAcrossReplacement();
@@ -433,6 +941,13 @@ int main() {
     registrationAndForkClassification();
     monitorSetupAndExit();
     allocationAndOverflow();
+    exactReplacementSelection();
+    validationThenCompletion();
+    checkoutAndCheckinRPCs();
+    completionContentionAndDeath();
+    deathDuringReplacementCleanup();
+    stagedResourceFailures();
+    threadDisposalIdentity();
     std::printf("exec attempt controls: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

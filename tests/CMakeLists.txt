@@ -423,3 +423,7 @@ dserver_host_test(readable_object TEMP_DIR SOURCES ${host}/readable_object_test.
 target_link_options(dserver_readable_object_test PRIVATE -Wl,--wrap=pread)
 set_tests_properties(darlingserver_readable_object PROPERTIES TIMEOUT 20 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
+# Actual generated exec handoff replies and the shared private carrier parser.
+add_test(NAME darlingserver_exec_protocol_transport
+	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-exec-protocol-transport.sh" "${CMAKE_C_COMPILER}")
+set_tests_properties(darlingserver_exec_protocol_transport PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL")

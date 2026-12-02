@@ -66,6 +66,9 @@ void dtape_task_publish_credentials(dtape_task_t* task);
 // Call only after a guest exec has succeeded and any set-ID transition is complete.
 // Failed exec attempts leave the saved IDs unchanged.
 void dtape_task_credentials_on_exec(dtape_task_t* task);
+// The caller already holds the credential lock. Used when completing the
+// current published task with Process selection held stable.
+void dtape_task_credentials_on_exec_locked(dtape_task_t* task);
 
 #ifdef __cplusplus
 }

@@ -195,7 +195,7 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 
 	task_deallocate(thread->xnu_thread.task);
 
-	dtape_hooks->thread_context_dispose(thread->context);
+	dtape_hooks->thread_context_dispose(thread->context, thread);
 
 	free(thread);
 };

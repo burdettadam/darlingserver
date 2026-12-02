@@ -115,7 +115,10 @@ calls = [
 	('checkout', [
 		('exec_listener_pipe', '@fd'),
 		('executing_macho', 'bool'),
-	], []),
+	], [
+		('exec_attempt', 'uint64_t'),
+		('process_identity', 'uint64_t'),
+	]),
 
 	('vchroot_path', [
 		('buffer', 'char*', 'uint64_t'),
@@ -168,6 +171,7 @@ calls = [
 		('buffer_size', 'uint64_t'),
 	], [
 		('length', 'uint64_t'),
+		('exec_protocol_version', 'uint32_t'),
 	]),
 
 	('fork_wait_for_child', [], [], ALLOW_INTERRUPTIONS),
@@ -1005,6 +1009,18 @@ calls = [
 		('expected_eternal_id', 'uint64_t'),
 		('info', 'void*', 'uint64_t'),
 		('size', 'uint64_t'),
+	], []),
+	# Matched-runtime managed exec. The known mldr_path reply negotiates the
+	# version before these appended calls are sent. Initial/fork registration
+	# retains the existing checkin envelope and lifetime-descriptor handling.
+	('exec_checkin', [
+		('process_identity', 'uint64_t'),
+		('exec_attempt', 'uint64_t'),
+		('stack_hint', 'void*', 'uint64_t'),
+	], []),
+	('exec_complete', [
+		('process_identity', 'uint64_t'),
+		('exec_attempt', 'uint64_t'),
 	], []),
 ]
 

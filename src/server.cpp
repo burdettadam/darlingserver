@@ -240,8 +240,8 @@ struct DTapeHooks {
 		}
 	};
 
-	static void dtape_hook_thread_context_dispose(void* thread_context) {
-		static_cast<DarlingServer::Thread*>(thread_context)->_dispose();
+	static void dtape_hook_thread_context_dispose(void* thread_context, dtape_thread_t* thread) {
+		static_cast<DarlingServer::Thread*>(thread_context)->_dispose(thread);
 	};
 
 	static dtape_eternal_id_t dtape_hook_thread_eternal_id(void* thread_context) {

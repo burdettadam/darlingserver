@@ -43,7 +43,7 @@ typedef dtape_thread_t* (*dtape_hook_thread_lookup_eternal_f)(dtape_eternal_id_t
 typedef dtape_thread_state_t (*dtape_hook_thread_get_state_f)(void* thread_context);
 typedef bool (*dtape_hook_thread_get_stats_f)(void* thread_context, char* name, size_t name_size, uint64_t* user_time_ns, uint64_t* system_time_ns);
 typedef int (*dtape_hook_thread_send_signal_f)(void* thread_context, int signal);
-typedef void (*dtape_hook_thread_context_dispose_f)(void* thread_context);
+typedef void (*dtape_hook_thread_context_dispose_f)(void* thread_context, dtape_thread_t* thread);
 typedef dtape_eternal_id_t (*dtape_hook_thread_eternal_id_f)(void* thread_context);
 
 typedef void (*dtape_hook_current_thread_interrupt_disable_f)(void);

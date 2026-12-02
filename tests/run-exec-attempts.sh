@@ -1,19 +1,35 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-compiler=${1:-${CXX:-c++}}
+compiler=${1:-${CXX_FOR_BUILD:-${CXX:-c++}}}
 source_root=${2:-$root}
 work=$(mktemp -d "${TMPDIR:-/tmp}/darling-exec-attempts.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
-for method in notifyCheckin noteExecCheckout noteExecFailed notifyDead; do
+for method in notifyCheckin noteExecCheckout noteExecFailed notifyDead credentials setGroups; do
     sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
         "DarlingServer::Process::$method" >> "$work/process.inc"
 done
+protocol=0
+if grep -q 'int DarlingServer::Process::beginExecReplacement(' "$source_root/src/process.cpp"; then
+    protocol=1
+    for method in beginExecReplacement completeExecReplacement; do
+        sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
+            "DarlingServer::Process::$method" >> "$work/process.inc"
+    done
+    sh "$root/tests/host/extract-static.sh" "$source_root/src/thread.cpp" \
+        DarlingServer::Thread::_dispose >> "$work/process.inc"
+fi
 sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
     DarlingServer::Call::Checkout::processCall > "$work/checkout.inc"
+if [ "$protocol" = 1 ]; then
+    for name in Checkin ExecCheckin ExecComplete; do
+        sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
+            "DarlingServer::Call::$name::processCall" >> "$work/checkout.inc"
+    done
+fi
 set -- -std=c++17 -g -O1 -Wall -Wextra -Werror -Wno-unused-parameter \
     -Wno-unused-function -pthread -DEXEC_PROCESS_INC=\""$work/process.inc"\" \
-    -DEXEC_CHECKOUT_INC=\""$work/checkout.inc"\"
+    -DEXEC_CHECKOUT_INC=\""$work/checkout.inc"\" -DEXEC_PROTOCOL="$protocol"
 if ! grep -q 'int DarlingServer::Process::noteExecCheckout(' "$source_root/src/process.cpp"; then
     # The historical API cannot carry the cancellation identity. Adapt only
     # its signature; the actual Process and Checkout bodies remain unchanged.

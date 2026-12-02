@@ -19,6 +19,7 @@
 
 #define _GNU_SOURCE 1
 #include <darlingserver/call.hpp>
+#include <darlingserver/exec-transition.h>
 #include <darlingserver/server.hpp>
 #include <sys/uio.h>
 #include <cstddef>
@@ -149,6 +150,9 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 
 			if (header->number == dserver_callnum_checkin) {
 				auto checkinCall = reinterpret_cast<dserver_rpc_call_checkin_t*>(header);
+				stackHint = reinterpret_cast<void*>(checkinCall->body.stack_hint);
+			} else if (header->number == dserver_callnum_exec_checkin) {
+				auto checkinCall = reinterpret_cast<dserver_rpc_call_exec_checkin_t*>(header);
 				stackHint = reinterpret_cast<void*>(checkinCall->body.stack_hint);
 			}
 
@@ -404,7 +408,7 @@ void DarlingServer::Call::Checkin::processCall() {
 		if (auto process = thread->process()) {
 			// the process needs to know when the checkin occurs, in case it has a pending replacement
 			// and also to notify its parent about when the fork is complete
-			process->notifyCheckin(static_cast<Process::Architecture>(_header.architecture), _body.is_fork, thread->nsid() == process->nsid());
+			code = process->notifyCheckin(static_cast<Process::Architecture>(_header.architecture), _body.is_fork, thread->nsid() == process->nsid());
 		} else {
 			code = -ESRCH;
 		}
@@ -417,6 +421,8 @@ void DarlingServer::Call::Checkin::processCall() {
 
 void DarlingServer::Call::Checkout::processCall() {
 	int code = 0;
+	Process::ExecAttemptID execAttempt = 0;
+	uint64_t processIdentity = 0;
 	bool threadDied = false;
 
 	if (auto thread = _thread.lock()) {
@@ -439,12 +445,12 @@ void DarlingServer::Call::Checkout::processCall() {
 						_body.exec_listener_pipe = -1; // the FD instance now owns the descriptor
 
 						auto replacingWithDarlingProcess = _body.executing_macho;
-						Process::ExecAttemptID execAttempt = 0;
 
 						// record it before the reply lets the client exec: the new image's main-thread check-in
 						// then always finds it, however late the pipe's hangup is handled (Process::notifyCheckin)
 						if (replacingWithDarlingProcess) {
 							code = process->noteExecCheckout(execAttempt);
+							if (code == 0) processIdentity = process->eternalID();
 						}
 
 						if (code == 0) {
@@ -514,10 +520,49 @@ void DarlingServer::Call::Checkout::processCall() {
 			thread->deactivateCall(self);
 		}
 		_thread.reset();
-		_sendReply(code);
+		_sendReply(code, code == 0 ? execAttempt : 0, code == 0 ? processIdentity : 0);
 		return;
 	}
 
+	_sendReply(code, code == 0 ? execAttempt : 0, code == 0 ? processIdentity : 0);
+};
+
+void DarlingServer::Call::ExecCheckin::processCall() {
+	int code = -ESRCH;
+	try {
+		if (auto thread = _thread.lock()) {
+			if (auto process = thread->process()) {
+				code = process->beginExecReplacement(static_cast<Process::Architecture>(_header.architecture),
+					thread->nsid() == process->nsid(), _body.process_identity, _body.exec_attempt);
+			}
+		}
+	} catch (const std::bad_alloc&) {
+		code = -ENOMEM;
+	} catch (const std::system_error& error) {
+		code = error.code().value() > 0 ? -error.code().value() : -EIO;
+	} catch (...) {
+		code = -EIO;
+	}
+	_sendReply(code);
+};
+
+void DarlingServer::Call::ExecComplete::processCall() {
+	int code = -ESRCH;
+	try {
+		if (auto thread = _thread.lock()) {
+			if (auto process = thread->process()) {
+				code = thread->nsid() == process->nsid()
+					? process->completeExecReplacement(_body.process_identity, _body.exec_attempt)
+					: -EPERM;
+			}
+		}
+	} catch (const std::bad_alloc&) {
+		code = -ENOMEM;
+	} catch (const std::system_error& error) {
+		code = error.code().value() > 0 ? -error.code().value() : -EIO;
+	} catch (...) {
+		code = -EIO;
+	}
 	_sendReply(code);
 };
 
@@ -797,18 +842,14 @@ void DarlingServer::Call::Vchroot::processCall() {
 void DarlingServer::Call::MldrPath::processCall() {
 	int code = 0;
 	uint64_t fullLength = 0;
-
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
 			auto mldrPath = Config::defaultMldrPath();
-			auto tmpstr = mldrPath.substr(0, _body.buffer_size - 1);
-			auto len = std::min(tmpstr.length() + 1, _body.buffer_size);
-
 			fullLength = mldrPath.length();
-
-			if (!process->writeMemory(_body.buffer, tmpstr.c_str(), len, &code)) {
-				// writeMemory returns a positive error code, but we want a negative one
-				code = -code;
+			if (_body.buffer_size > 0) {
+				auto tmpstr = mldrPath.substr(0, _body.buffer_size - 1);
+				auto len = std::min(tmpstr.length() + 1, _body.buffer_size);
+				if (!process->writeMemory(_body.buffer, tmpstr.c_str(), len, &code)) code = -code;
 			}
 		} else {
 			code = -ESRCH;
@@ -816,8 +857,7 @@ void DarlingServer::Call::MldrPath::processCall() {
 	} else {
 		code = -ESRCH;
 	}
-
-	_sendReply(code, fullLength);
+	_sendReply(code, fullLength, DSERVER_EXEC_PROTOCOL_VERSION);
 };
 
 void DarlingServer::Call::ThreadGetSpecialReplyPort::processCall() {

@@ -26,6 +26,7 @@ struct Process {
 	mutable std::shared_mutex _rwlock;
 	dtape_task_t* _dtapeTask;
 	bool _dead = false;
+	uint64_t _activeExecAttempt = 0;
 	std::vector<uint32_t> _groups;
 	int memoryError = 0;
 	unsigned reads = 0, writes = 0;

@@ -1,4 +1,19 @@
-# Process-owned managed exec attempt accounting
+# Process-owned managed exec attempts
+
+The current continuation connects the existing attempt identities to an exact
+managed-loader check-in and a separate ordinary completion. See
+[exec-protocol.md](exec-protocol.md) for the current protocol, source-bound
+controls, matched-version behavior and remaining qualification boundaries.
+`darlingserver_exec_attempts` now covers both the historical accounting defect
+and that connected protocol.
+
+The following sections preserve the scope and results of the earlier,
+server-only accounting correction. Its final combined server revision was
+`9d3d3f866eef9b84ac7983d59a15b4f8c25f1ce1`; the following vchroot revision
+`4c6c93b349caae7735fd8b05c3daeb99193137f8` retains that accounting behavior and
+is the baseline for the new protocol controls. Statements below about unchanged
+RPC fields and the missing winning-attempt handoff describe that historical
+increment, not the connected protocol now under development.
 
 This is a bounded lifecycle correction. It prevents an old checkout's delayed
 failure from cancelling a newer image's checkout. It does not implement a
@@ -112,16 +127,20 @@ detection was disabled only for that recorded sanitizer invocation because the
 development executor does not support it. The existing Process-info control
 continues to pass its 39 checks; the full source build and guest execution of
 this increment remain separate requirements.
+These counts were recorded with the earlier accounting fixture. The current
+expanded driver adds protocol assertions, so running it against either
+historical source produces additional expected failures; current counts and
+the exact protocol baseline are recorded in `exec-protocol.md`.
 
-## Remaining transaction boundary
+## Historical transaction boundary
 
-The current check-in RPC carries no checkout identity. Therefore the new
+That increment's check-in RPC carries no checkout identity. Therefore its
 bookkeeping retires an old-image cohort but cannot identify which member won
 when concurrent native exec attempts were pending. Pipe EOF cannot resolve
 that ambiguity: a successful exec closes every close-on-exec writer in the
 process, including writers belonging to other pending attempts.
 
-Exact winning-attempt matching requires a separate reviewed production
+Exact winning-attempt matching required a separate reviewed production
 checkout/check-in and loader handoff. That handoff must preserve caller/Process
 identity and carry the particular managed attempt across image replacement;
 an environment string by itself is neither executable provenance nor a

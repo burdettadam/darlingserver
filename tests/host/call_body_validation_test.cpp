@@ -92,6 +92,8 @@ int main() {
 		{dserver_callnum_sigprocess, sizeof(dserver_rpc_call_sigprocess_t) - 1},
 		{dserver_callnum_checkin, sizeof(dserver_rpc_callhdr_t)},
 		{dserver_callnum_checkin, sizeof(dserver_rpc_call_checkin_t) - 1},
+		{dserver_callnum_exec_checkin, sizeof(dserver_rpc_callhdr_t)},
+		{dserver_callnum_exec_checkin, sizeof(dserver_rpc_call_exec_checkin_t) - 1},
 		{dserver_callnum_push_reply, sizeof(dserver_rpc_callhdr_t)},
 		{dserver_callnum_push_reply, sizeof(dserver_rpc_call_push_reply_t) - 1},
 		{dserver_callnum_dummy, sizeof(dserver_rpc_callhdr_t) - 1},
