@@ -2,9 +2,11 @@
 // This tests a delegable authority, not a claim that an FD proves parentage.
 #include <darlingserver/fork-reservation.hpp>
 #include <darlingserver/message.hpp>
+#include <darlingserver/process.hpp>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdexcept>
@@ -20,7 +22,19 @@ static int failures;
 
 static std::shared_ptr<const ForkCredentials> snapshot(std::optional<bool> taint = true) {
 	dtape_fork_credentials_t values = {{501, 0, 0, 20, 80, 80}, {0, 80}, {501, 0, 80, 501, 20, 15, 77, 88}};
-	return std::make_shared<const ForkCredentials>(ForkCredentials{values, {20, 80}, taint, {}, {}});
+	return std::make_shared<const ForkCredentials>(ForkCredentials{values, {20, 80}, taint, {}, std::make_shared<Process>()});
+}
+
+// This existing create() interface also runs against the pre-completion source.
+// Its explicit standalone mode is a baseline control, not a replacement for the
+// full socket/SCM_RIGHTS suite or the new completion tests.
+static void requiredIssuer() {
+	FD writer;
+	bool rejected = false;
+	auto missing = std::make_shared<const ForkCredentials>(ForkCredentials{{}, {}, false, {}, {}});
+	try { (void)ForkReservation::create(std::move(missing), writer); }
+	catch (const std::invalid_argument&) { rejected = true; }
+	CHECK(rejected && writer.fd() == -1, "a reservation cannot be created without its originating Process");
 }
 
 static int duplicate(int fd) {
@@ -200,10 +214,12 @@ static void delegationAndConcurrentInheritance() {
 	CHECK(successful(pid), "the explicit delegation recipient exits cleanly");
 }
 
-int main() {
+int main(int argc, char** argv) {
 	setvbuf(stdout, nullptr, _IOLBF, 0);
 	alarm(15);
 	try {
+		requiredIssuer();
+		if (argc == 2 && std::strcmp(argv[1], "issuer") == 0) return failures != 0;
 		identityAndConsumption();
 		competingConsumers();
 		queuedDescriptorLifetime();

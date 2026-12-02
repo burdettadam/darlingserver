@@ -143,10 +143,15 @@ case $test in
 			-DIDENTITY_READERS_INC="\"$work/identity_readers.inc\"" -o "$work/t" \
 			"$here/host/identity_readers_test.cpp" "$work/csr.o"
 		;;
-	fork_reservation)
-		$cxx $flags -pthread -I"$root/duct-tape/include" -o "$work/t" \
-			"$here/host/${test}_test.cpp" "$root/src/fork-reservation.cpp" "$root/src/utility.cpp" \
+	fork_reservation|fork_issuer)
+		if [ "$test" = fork_issuer ]; then arg=issuer; fi
+		$cxx -I"$here/host/fork-stubs" -I"$here/host/credentials-stubs" $flags -pthread -I"$root/duct-tape/include" -o "$work/t" \
+			"$here/host/fork_reservation_test.cpp" "$root/src/fork-reservation.cpp" "$root/src/utility.cpp" \
 			"$root/src/message.cpp" "$here/host/log_stub.cpp"
+		;;
+	fork_completion)
+		$cxx -I"$here/host/fork-stubs" -I"$here/host/credentials-stubs" $flags -pthread -I"$root/duct-tape/include" -o "$work/t" \
+			"$here/host/${test}_test.cpp" "$root/src/fork-reservation.cpp" "$root/src/utility.cpp"
 		;;
 	fork_snapshot)
 		for source in task-credentials task-fork-credentials; do

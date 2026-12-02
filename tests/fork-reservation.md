@@ -1,12 +1,17 @@
 # Fork credential reservation foundation
 
-This branch supplies a server-owned snapshot and a descriptor lifetime primitive.
+This branch supplies a server-owned snapshot, a descriptor lifetime primitive,
+and issuer-bound per-operation installation completion.
 It does **not** add or activate a fork RPC, register a child, replace the existing
 fork wait, or establish that a complete guest fork works. Real snapshots include
 the stored sticky credential-change taint. That state is conservative: trusted
 set-ID exec and clean-exec reset remain incomplete, as described in
 [credential-taint.md](credential-taint.md). A snapshot with unavailable taint
 still fails consumption as `IncompleteCredentials`.
+
+The completion foundation is compiled production code, but the native client
+does not create or consume it. It does not activate an admission barrier, prove
+native parentage, install a guest child or replace the existing fork-wait RPC.
 
 ## Authority boundary
 
@@ -31,6 +36,49 @@ reports a reaper after the original parent dies. Therefore neither FD possession
 nor a late parent-PID lookup proves which native fork created a recipient.
 The native test demonstrates deliberate transfer and concurrent inheritance.
 
+## Native-boundary activation prerequisites
+
+The reviewed [mldr native-fork bridge][native-fork] locks its socket bitmap,
+calls native libc `fork`, and performs parent/child cleanup after that call
+returns. The [XNU fork wrapper][guest-fork] performs child bookkeeping and
+check-in afterward. The exposed bridge has no hook immediately around kernel
+creation inside native libc. Linux's [fork documentation][fork-manual] and
+[pthread_atfork documentation][atfork-manual] describe prepare callbacks before
+creation and parent/child callbacks afterward, with defined registration order.
+Registering another callback does not establish that its position brackets every
+mutation-capable handler. A barrier around the whole libc call therefore still
+needs a callback/reentrancy and lock-order proof. Replacing libc fork with a raw
+system call would discard existing library obligations and is not this change.
+
+The desired admission interval is Process-owned logical state, not a native
+C++ lock held across RPC. It must include the coherent snapshot and actual native
+creation, and release conflicting parent mutations before waiting for child
+check-in. State changed after preparation but before native creation cannot be
+silently omitted. Architecture, vchroot, image/code-signing state and inherited
+special ports need their corresponding capture/install policy as well.
+
+An authenticated live-parent relationship and pinned native lifetimes can
+support that observed relationship. After the parent exits, a later `PPid`
+lookup identifies a reaper; a pidfd pins a process lifetime but does not restore
+historical lineage. A transferable pipe is likewise not a birth record. Before
+activation, the protocol must establish a creation-to-parent binding that
+survives the required orphan case and rejects unrelated registration. No new
+check-in RPC or guessed historical-parent fallback is introduced here.
+
+The intended internal/RPC responsibilities, without a selected wire ABI, are:
+
+| Stage | Required authority and outcome |
+|---|---|
+| Prepare | Authenticate the current Process, admit the operation, capture its coherent state, and issue only its own reservation. |
+| Native creation | Establish the actual fork boundary and bound child lifetime; preserve libc callbacks and release parent mutation admission before the child wait. |
+| Child installation | Independently validate that child binding, consume once under registration exclusion, install all inherited state, then finish the server-private completion handle. |
+| Parent completion | Query/wait against the exact issuer and operation; retry interruption for that operation, and report installation failure separately from transport failure. |
+| Termination | Close ordinary client authority, cancel uncreated work, preserve an established child's inherited state after parent death, and terminate the correct waiter on rejected construction or child death. |
+
+Only the reservation/installation-completion foundation below is implemented.
+The actual fork-boundary and full credential-transition runtime gates remain
+unchanged and unqualified by these host controls.
+
 ## Implemented properties
 
 `Process::tryCaptureForkCredentials` holds the Process shared lock while trying
@@ -41,7 +89,8 @@ taint value; a separate `dtape_task_is_tainted` call could observe another epoch
 and can suspend, so it is not used under the Process lock. A busy task returns
 `-EAGAIN`; callers must release native locks before waiting and retry the current
 selection. An exited parent returns
-`-ESRCH`. The successful copy is the credential linearization point.
+`-ESRCH`. The successful copy is the snapshot's linearization point; it is not
+yet connected to the actual native fork boundary.
 
 The snapshot retains the selected task and Process context. Later credential,
 taint or group changes, task replacement, or removal of the parent from the
@@ -65,6 +114,56 @@ endpoint reports HUP. Linux [pipe(7)](https://man7.org/linux/man-pages/man7/pipe
 ties EOF to closure of every writer. Duplicated, inherited, and queued SCM_RIGHTS
 references count toward that lifetime. No guessed PID or expiry timer is used.
 `abandonIfUnreferenced` drops its snapshot outside its native mutex.
+
+## Per-operation installation completion
+
+Creation now requires the originating `Process` in the captured state. The
+record retains a weak reference to that exact shared ownership identity,
+independently of the snapshot that consumption transfers. `completionStatus`
+and `completionDescriptor` require that issuer; matching a PID or reusing the
+same Process address under a new shared ownership block does not match it.
+The weak reference avoids a Process-to-operation ownership cycle. The caller
+must obtain its Process from authenticated server dispatch, not client fields.
+
+Successful `consume` returns both the snapshot and a move-only, server-private
+`Completion`. The handle owns the right to finish that particular record; no
+numeric child PID or client token can complete another operation. It retains
+the record if the reservation wrapper is released. It does not authenticate the
+native child's lineage and must not be exposed as such.
+
+| Phase | Meaning |
+|---|---|
+| `Pending` | Authority exists; no child has consumed it. |
+| `Installing` | Consumption spent the authority and transferred the snapshot; installation has not been reported complete. |
+| `Installed` | The handle's owner explicitly reported complete installation. |
+| `Failed` | Explicit failure or loss of an unfinished installation handle. |
+| `Abandoned` | The pending authority lost all writers before consumption. |
+
+`installed()` must be called only after complete child installation and
+publication. `fail(positive_errno)` records its negative errno. Destroying an
+unfinished handle, including construction unwinding, records `-ECANCELED`.
+Move assignment cancels its displaced unfinished operation before taking the
+replacement. Completion is terminal; repeated completion and late callbacks
+cannot rewrite an outcome, restore spent authority or affect another operation.
+Parent disappearance does not itself cancel a handle already held for child
+installation. Native death monitoring and historical lineage are still part of
+the unconnected protocol.
+
+Each record owns a separate [eventfd][eventfd-manual], created nonblocking and
+close-on-exec. Terminal state and notification result become visible together
+under the short record mutex. The fixed-size nonblocking write performs no RPC,
+task release or microthread wait. Snapshot destruction occurs outside this
+mutex. Observers retain the server-only descriptor and observe readiness without
+reading or writing its counter; readiness remains until the record is released.
+
+Readiness alone is insufficient. `installedAndNotified()` requires `Installed`,
+zero installation error and zero notification error. A failed notification is
+returned by explicit completion and retained in `notificationError`; it neither
+undoes an installation already reported by the caller nor becomes success on a
+later retry. An eventual wait/monitor integration must handle that transport
+failure explicitly, including a failure recorded during unwinding, rather than
+waiting indefinitely for an event that was not delivered. No such integration
+is claimed here.
 
 ## Conditions required before client activation
 
@@ -94,9 +193,9 @@ references count toward that lifetime. No guessed PID or expiry timer is used.
    guard-table postfork cleanup alone needs an explicit exception for that one FD.
    No normal fork, failed fork, interrupted wait, successful exec or permanent
    credential-drop path may leak a reservation.
-5. **Track completion per reservation.** The existing process-wide semaphore can
-   wake the wrong parent thread during concurrent forks. Store issuer identity and
-   completion independently of the moved snapshot. Parent completion waits must
+5. **Connect completion per reservation.** The existing process-wide semaphore can
+   wake the wrong parent thread during concurrent forks. The foundation now stores
+   issuer identity and completion independently of the moved snapshot. Parent waits must
    identify this reservation and its bound child; closing the parent copy after
    native fork failure must permit immediate last-writer reclamation. Parent death
    must not invalidate an authority still held by its child.
@@ -114,6 +213,10 @@ The current libsystem_kernel `dserver-rpc-defs.h` receives messages with
 Introduce an opt-in generated receive mode for the prepare reply that uses
 `MSG_CMSG_CLOEXEC` atomically on both native recvmsg and socketcall paths.
 Do not silently change the descriptor flags of unrelated, user-visible RPCs.
+
+This is a descriptor-management sequence, not a resolved native-boundary
+ordering mechanism. The callback/admission and historical-child prerequisites
+above must be satisfied before using it to activate fork.
 
 Use one internal gate for normal fork preparation and the native fork boundary.
 It serializes those short boundaries; release it before waiting for the child's
@@ -147,18 +250,21 @@ The sequence to implement and test is:
 The server retains per-reservation issuer/completion state until these writers
 are gone; it cannot remove that record merely because the child consumed the
 snapshot. A failed or completed ordinary fork leaves no authority behind.
-An in-flight fork can legitimately linearize before another thread's credential
-drop; its private snapshot remains scoped to that unfinished call. This is why
-the parent must not hold a blanket credential/RPC freeze until child registration.
+An actual fork can precede another thread's credential drop; its private snapshot
+must then survive that later mutation. Preparation alone does not establish that
+ordering. The parent must not hold a blanket credential/RPC freeze until child
+registration.
 
 ## Validation
 
-The normal CTest suite discovers `darlingserver_fork_reservation` and
-`darlingserver_fork_snapshot`. The same real sources run through:
+The normal CTest suite discovers `darlingserver_fork_reservation`,
+`darlingserver_fork_snapshot` and `darlingserver_fork_completion`. The same real
+sources run through:
 
 ```sh
 tests/run-host.sh fork_reservation
 tests/run-host.sh fork_snapshot
+tests/run-host.sh fork_completion
 ```
 
 The first test uses real pipes, native fork, kernel credentials, and the existing
@@ -172,9 +278,40 @@ credential setter runs at a forced task-unlock boundary, checking that a snapsho
 gets the old IDs and old taint together while the next gets the new IDs and taint.
 Omitting taint or reading it in a separate epoch fails that regression.
 
+The completion control uses the real reservation and FD sources, native
+pipe/eventfd/poll and threads. Only Process storage/identity is a fixture; it
+does not execute native child registration. Its 37 checks cover issuer ownership
+and exact address reuse, snapshot transfer, explicit failure and construction
+unwinding, move ownership, out-of-order independent operations, competing
+consumption, last-writer abandonment, reentrant snapshot destruction, retained
+record lifetime, notification saturation and every factory allocation failure.
+The saturation control deliberately faults the otherwise server-private counter
+and requires the actual `EAGAIN` to remain a notification failure.
+
+`tests/run-host.sh fork_issuer [source-root]` runs only the existing factory's
+missing-issuer rejection control, so it can compare the old source without
+assuming the newly added completion API exists. It is not a registered substitute
+for the full reservation or completion cases. The original socket/SCM_RIGHTS
+suite remains intact; an executor denying native UNIX sockets cannot qualify it.
+
 These host results are not guest activation results. Before activation, add and
 run guest contracts for normal/failed/concurrent fork, parent death before and
 after native fork, child death during check-in, interrupted waits, failed replies,
 exec and permanent-drop descriptor closure, privilege/taint inheritance, replay,
 and registration collision. They must also verify that native host IDs never
 change. Use the source-tree SDK and existing bounded guest runner.
+
+## Provenance
+
+The completion implementation and fixtures are independently written from this
+repository's existing Process/reservation/FD contracts and the public Linux
+interface documentation linked above. No external code or function body was
+copied or translated, and no restricted source or binary inspection was used.
+The source inspection establishes the current exposed bridge placement; it does
+not prove a future admission mechanism or the runner's callback population.
+
+[native-fork]: https://github.com/burdettadam/darling/blob/a7d32c74d7b7aa046b1eb95e134cb9395af7edb9/src/startup/mldr/elfcalls/native_fork.c
+[guest-fork]: https://github.com/burdettadam/darling-xnu/blob/c22807a0d9caf8eec275560cb77bb77f6a4f61f7/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c
+[fork-manual]: https://man7.org/linux/man-pages/man2/fork.2.html
+[atfork-manual]: https://man7.org/linux/man-pages/man3/pthread_atfork.3.html
+[eventfd-manual]: https://man7.org/linux/man-pages/man2/eventfd.2.html

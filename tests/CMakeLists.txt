@@ -42,13 +42,15 @@ set_tests_properties(darlingserver_credential_token_readers PROPERTIES TIMEOUT 2
 # Fork reservation foundation: real pipe/SCM_RIGHTS lifetime and coherent capture.
 dserver_host_test(fork_reservation SOURCES ${host}/fork_reservation_test.cpp ${root}/src/fork-reservation.cpp
 	${root}/src/utility.cpp ${root}/src/message.cpp ${host}/log_stub.cpp)
-target_include_directories(dserver_fork_reservation_test PRIVATE ${root}/duct-tape/include)
+target_include_directories(dserver_fork_reservation_test BEFORE PRIVATE ${host}/fork-stubs ${host}/credentials-stubs ${root}/duct-tape/include)
+dserver_host_test(fork_completion SOURCES ${host}/fork_completion_test.cpp ${root}/src/fork-reservation.cpp ${root}/src/utility.cpp)
+target_include_directories(dserver_fork_completion_test BEFORE PRIVATE ${host}/fork-stubs ${host}/credentials-stubs ${root}/duct-tape/include)
 dserver_host_test(fork_snapshot SOURCES ${host}/fork_snapshot_test.cpp ${root}/src/process-fork.cpp
 	${root}/duct-tape/src/task-fork-credentials.c ${root}/duct-tape/src/task-credentials.c)
 target_include_directories(dserver_fork_snapshot_test BEFORE PRIVATE ${host}/fork-stubs ${host}/credentials-stubs
 	${root}/duct-tape/include ${root}/include)
 target_compile_options(dserver_fork_snapshot_test PRIVATE $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
-set_tests_properties(darlingserver_fork_reservation darlingserver_fork_snapshot PROPERTIES TIMEOUT 20)
+set_tests_properties(darlingserver_fork_reservation darlingserver_fork_completion darlingserver_fork_snapshot PROPERTIES TIMEOUT 20)
 
 # Standalone opt-in; integration enables this token-coherence contract as a required gate.
 option(DSERVER_TEST_CREDENTIAL_TOKEN_ACTIVATION "Test required credential-token coherence contract" OFF)
@@ -414,3 +416,10 @@ set_tests_properties(darlingserver_monitor_registration PROPERTIES TIMEOUT 30 FA
 add_test(NAME darlingserver_vchroot_publication
 	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-vchroot-publication.sh" "${CMAKE_CXX_COMPILER}")
 set_tests_properties(darlingserver_vchroot_publication PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
+# Read-only regular-object references; no guest ownership or exec authority.
+dserver_host_test(readable_object TEMP_DIR SOURCES ${host}/readable_object_test.cpp
+	${root}/src/readable-object.cpp ${root}/src/filesystem-object.cpp ${root}/src/utility.cpp)
+target_link_options(dserver_readable_object_test PRIVATE -Wl,--wrap=pread)
+set_tests_properties(darlingserver_readable_object PROPERTIES TIMEOUT 20 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+

@@ -27,8 +27,11 @@ namespace DarlingServer {
 	// A private, deliberately delegable authority to instantiate captured guest
 	// state once. FD possession does NOT prove native parentage. No RPC exposes
 	// this foundation until the complete protocol in tests/fork-reservation.md
-	// is implemented, including child-state installation and per-reservation completion.
+	// is implemented, including native-boundary ordering, authenticated child
+	// binding and installation of all inherited state.
 	class ForkReservation {
+		struct State;
+
 	public:
 		enum class ConsumeResult {
 			Success,
@@ -39,9 +42,50 @@ namespace DarlingServer {
 			Abandoned,
 			IncompleteCredentials,
 		};
+		enum class Phase { Pending, Installing, Installed, Failed, Abandoned };
+		struct CompletionStatus {
+			Phase phase;
+			pid_t child;
+			// Zero for Installed; negative errno for Failed or Abandoned.
+			// Pending/Installing are not successful completion.
+			int error;
+			// A terminal result remains recorded if notification fails. A waiter
+			// must treat this transport error separately from child installation.
+			int notificationError;
+			bool installedAndNotified() const noexcept {
+				return phase == Phase::Installed && error == 0 && notificationError == 0;
+			}
+		};
+
+		// Server-private ownership of this operation's installation outcome.
+		// Never serialized as a PID/FD/client token. Losing an unfinished handle
+		// records cancellation, including construction/allocation unwinding.
+		class Completion {
+		public:
+			Completion() noexcept = default;
+			~Completion() noexcept;
+			Completion(const Completion&) = delete;
+			Completion& operator=(const Completion&) = delete;
+			Completion(Completion&& other) noexcept;
+			Completion& operator=(Completion&& other) noexcept;
+
+			// Call installed only after complete child installation/publication.
+			// fail takes a positive errno. These return zero when the terminal
+			// result was recorded and notified, or a negative errno. A notification
+			// error does not undo installation; status preserves both outcomes.
+			int installed() noexcept;
+			int fail(int error) noexcept;
+
+		private:
+			friend class ForkReservation;
+			explicit Completion(std::shared_ptr<State> state) noexcept;
+			int finish(Phase phase, int error) noexcept;
+			std::shared_ptr<State> _state;
+		};
 		struct Consumption {
 			ConsumeResult result;
 			std::shared_ptr<const ForkCredentials> credentials;
+			Completion completion;
 		};
 
 		static std::shared_ptr<ForkReservation> create(std::shared_ptr<const ForkCredentials> credentials, FD& client);
@@ -53,9 +97,18 @@ namespace DarlingServer {
 		// Caller must hold the process registry's registration lock, derive pid
 		// from kernel message credentials, and determine alreadyRegistered from
 		// that registry. No client may supply either authority decision.
-		// Consumption is terminal even if subsequent child construction fails.
+		// Consumption spends the authority even if child construction fails.
+		// Keep/move the completion handle through all construction paths; no
+		// second operation may complete it using only the child's numeric PID.
 		// Release a returned snapshot only after releasing native registry locks.
 		Consumption consume(int descriptor, pid_t pid, bool alreadyRegistered);
+
+		// Exact originating Process ownership, independent of snapshot transfer.
+		// The server must derive issuer from its authenticated current Process.
+		// The completion FD is server-only, nonblocking and CLOEXEC. Observe its
+		// readiness without reading/writing it; it stays ready after completion.
+		std::optional<CompletionStatus> completionStatus(const std::shared_ptr<Process>& issuer) const;
+		std::shared_ptr<FD> completionDescriptor(const std::shared_ptr<Process>& issuer) const;
 
 		// Invoke on the monitor's HUP event. The kernel counts duplicated,
 		// inherited, and queued SCM_RIGHTS writers; no deadline or PID guess.
@@ -64,15 +117,11 @@ namespace DarlingServer {
 		pid_t consumedBy() const;
 
 	private:
-		enum class State { Pending, Consumed, Abandoned };
-		ForkReservation(std::shared_ptr<const ForkCredentials> credentials, std::shared_ptr<FD> reader);
+		ForkReservation(std::shared_ptr<State> state, std::shared_ptr<FD> reader);
 		std::shared_ptr<FD> _reader;
 		dev_t _device;
 		ino_t _inode;
-		mutable std::mutex _lock;
-		State _state = State::Pending;
-		pid_t _consumedBy = 0;
-		std::shared_ptr<const ForkCredentials> _credentials;
+		std::shared_ptr<State> _state;
 	};
 }
 
