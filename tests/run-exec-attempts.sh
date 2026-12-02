@@ -10,6 +10,8 @@ for method in notifyCheckin noteExecCheckout noteExecFailed notifyDead credentia
         "DarlingServer::Process::$method" >> "$work/process.inc"
 done
 protocol=0
+image_protocol=0
+readable_object=0
 if grep -q 'int DarlingServer::Process::beginExecReplacement(' "$source_root/src/process.cpp"; then
     protocol=1
     for method in beginExecReplacement completeExecReplacement; do
@@ -18,6 +20,12 @@ if grep -q 'int DarlingServer::Process::beginExecReplacement(' "$source_root/src
     done
     sh "$root/tests/host/extract-static.sh" "$source_root/src/thread.cpp" \
         DarlingServer::Thread::_dispose >> "$work/process.inc"
+fi
+if grep -q '_activeExecImage' "$source_root/src/process.cpp"; then
+    image_protocol=1
+fi
+if [ -f "$source_root/internal-include/darlingserver/readable-object.hpp" ]; then
+    readable_object=1
 fi
 sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
     DarlingServer::Call::Checkout::processCall > "$work/checkout.inc"
@@ -29,7 +37,13 @@ if [ "$protocol" = 1 ]; then
 fi
 set -- -std=c++17 -g -O1 -Wall -Wextra -Werror -Wno-unused-parameter \
     -Wno-unused-function -pthread -DEXEC_PROCESS_INC=\""$work/process.inc"\" \
-    -DEXEC_CHECKOUT_INC=\""$work/checkout.inc"\" -DEXEC_PROTOCOL="$protocol"
+    -DEXEC_CHECKOUT_INC=\""$work/checkout.inc"\" -DEXEC_PROTOCOL="$protocol" \
+    -DEXEC_IMAGE_PROTOCOL="$image_protocol" -DEXEC_READABLE_OBJECT="$readable_object"
+if [ "$readable_object" = 1 ]; then
+    set -- "$@" -I"$source_root/internal-include" \
+        "$source_root/src/readable-object.cpp" "$source_root/src/filesystem-object.cpp" \
+        "$source_root/src/utility.cpp" -Wl,--wrap=close
+fi
 if ! grep -q 'int DarlingServer::Process::noteExecCheckout(' "$source_root/src/process.cpp"; then
     # The historical API cannot carry the cancellation identity. Adapt only
     # its signature; the actual Process and Checkout bodies remain unchanged.

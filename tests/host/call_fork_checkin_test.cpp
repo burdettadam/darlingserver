@@ -53,7 +53,7 @@ int main(int, char**) {
 	Message managed(sizeof(dserver_rpc_call_exec_checkin_t), 0);
 	auto exec = reinterpret_cast<dserver_rpc_call_exec_checkin_t*>(managed.bytes.data());
 	exec->header = {dserver_callnum_exec_checkin, 500, 500, 0};
-	exec->body = {99, 101, 0x12000};
+	exec->body = {99, 101, 0x12000, -1};
 	managed.kernelPid = 900; managed.addr = "loader";
 	send(std::move(managed));
 	CHECK(procs.m.count(500) && !procs.m[500]->_forkChild && procs.m[500]->_forkParentNSID == 0,

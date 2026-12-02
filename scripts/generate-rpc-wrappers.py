@@ -115,6 +115,7 @@ calls = [
 	('checkout', [
 		('exec_listener_pipe', '@fd'),
 		('executing_macho', 'bool'),
+		('image_fd', '@fd'),
 	], [
 		('exec_attempt', 'uint64_t'),
 		('process_identity', 'uint64_t'),
@@ -1017,6 +1018,7 @@ calls = [
 		('process_identity', 'uint64_t'),
 		('exec_attempt', 'uint64_t'),
 		('stack_hint', 'void*', 'uint64_t'),
+		('image_fd', '@fd'),
 	], []),
 	('exec_complete', [
 		('process_identity', 'uint64_t'),
@@ -1467,13 +1469,22 @@ for call in calls:
 		)
 	)
 
+	# Wire FD indices refer to the original ancillary vector. Message's index
+	# extraction compacts its remaining descriptors, so snapshot before taking
+	# any ownership and extract each native descriptor by value.
+	multiple_input_fds = sum(is_fd(param) for param in call_parameters) > 1
+	if multiple_input_fds:
+		internal_header.write("\t\t\tconst auto descriptors = requestMessage.descriptors(); \\\n")
 	for param in call_parameters:
 		param_name = param[0]
 
 		if not is_fd(param):
 			continue
 
-		internal_header.write("\t\t\t_body." + param_name + " = requestMessage.extractDescriptorAtIndex(_body." + param_name + "); \\\n")
+		if multiple_input_fds:
+			internal_header.write("\t\t\t_body." + param_name + " = (_body." + param_name + " < 0 || static_cast<size_t>(_body." + param_name + ") >= descriptors.size()) ? -1 : requestMessage.extractDescriptor(descriptors[_body." + param_name + "]); \\\n")
+		else:
+			internal_header.write("\t\t\t_body." + param_name + " = requestMessage.extractDescriptorAtIndex(_body." + param_name + "); \\\n")
 	internal_header.write("\t\t}; \\\n")
 
 	internal_header.write("\t\t~" + camel_name + "() { \\\n")

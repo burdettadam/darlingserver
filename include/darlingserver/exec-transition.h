@@ -23,13 +23,17 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <limits.h>
 
 /* Internal matched-runtime protocol. This identifies an operation; it does
  * not attest an executable or authorize a change of guest/native privilege. */
-#define DSERVER_EXEC_PROTOCOL_VERSION UINT32_C(1)
+#define DSERVER_EXEC_PROTOCOL_VERSION UINT32_C(2)
 #define DSERVER_EXEC_ENV_NAME "__mldr_exec"
 #define DSERVER_EXEC_ENV_PREFIX DSERVER_EXEC_ENV_NAME "="
 #define DSERVER_EXEC_TRANSITION_TEXT_SIZE 64
+#define DSERVER_EXEC_IMAGE_ENV_NAME "__mldr_exec_fd"
+#define DSERVER_EXEC_IMAGE_ENV_PREFIX DSERVER_EXEC_IMAGE_ENV_NAME "="
+#define DSERVER_EXEC_IMAGE_TEXT_SIZE 12
 
 typedef struct dserver_exec_transition {
 	uint64_t process_identity;
@@ -118,6 +122,57 @@ static inline bool dserver_exec_transition_from_env(const char* const* environme
 		}
 	}
 	*transition = parsed;
+	*present = found;
+	return true;
+}
+
+/* The descriptor number selects an inherited read-only source. Only actual
+ * descriptor transfer/comparison can bind its object to the server's attempt. */
+static inline bool dserver_exec_image_parse(const char* text, int* descriptor) {
+	if (!text || !descriptor) return false;
+	if (text[0] == '0' && text[1] == '\0') {
+		*descriptor = 0;
+		return true;
+	}
+	uint64_t parsed;
+	if (!dserver_exec_transition_number(&text, &parsed) || *text != '\0' || parsed > INT_MAX) return false;
+	*descriptor = (int)parsed;
+	return true;
+}
+
+static inline bool dserver_exec_image_format(char* output, size_t capacity, int descriptor) {
+	if (!output || descriptor < 0) return false;
+	char text[DSERVER_EXEC_IMAGE_TEXT_SIZE];
+	size_t length = dserver_exec_transition_decimal(text, (uint64_t)descriptor);
+	if (capacity <= length) return false;
+	text[length] = '\0';
+	for (size_t i = 0; i <= length; ++i) output[i] = text[i];
+	return true;
+}
+
+static inline bool dserver_exec_image_is_env(const char* entry) {
+	const char* prefix = DSERVER_EXEC_IMAGE_ENV_PREFIX;
+	if (!entry) return false;
+	while (*prefix) {
+		if (*entry++ != *prefix++) return false;
+	}
+	return true;
+}
+
+static inline bool dserver_exec_image_from_env(const char* const* environment,
+	int* descriptor, bool* present) {
+	if (!descriptor || !present) return false;
+	int parsed = -1;
+	bool found = false;
+	if (environment) {
+		for (size_t i = 0; environment[i]; ++i) {
+			if (!dserver_exec_image_is_env(environment[i])) continue;
+			if (found || !dserver_exec_image_parse(
+				environment[i] + sizeof(DSERVER_EXEC_IMAGE_ENV_PREFIX) - 1, &parsed)) return false;
+			found = true;
+		}
+	}
+	*descriptor = parsed;
 	*present = found;
 	return true;
 }

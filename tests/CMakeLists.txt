@@ -425,5 +425,6 @@ set_tests_properties(darlingserver_readable_object PROPERTIES TIMEOUT 20 FAIL_RE
 
 # Actual generated exec handoff replies and the shared private carrier parser.
 add_test(NAME darlingserver_exec_protocol_transport
-	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-exec-protocol-transport.sh" "${CMAKE_C_COMPILER}")
+	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-exec-protocol-transport.sh" "${CMAKE_C_COMPILER}"
+		"${CMAKE_CURRENT_SOURCE_DIR}/.." "${CMAKE_CXX_COMPILER}")
 set_tests_properties(darlingserver_exec_protocol_transport PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL")

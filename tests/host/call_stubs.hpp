@@ -29,7 +29,7 @@ enum : uint32_t { dserver_callnum_checkin = 1, dserver_callnum_dummy = 2, dserve
 
 typedef struct { uint32_t number; pid_t pid; pid_t tid; uint32_t architecture; } dserver_rpc_callhdr_t;
 typedef struct { dserver_rpc_callhdr_t header; struct { int lifetime_listener_pipe; uint64_t stack_hint; bool is_fork; int parent_pid; } body; } dserver_rpc_call_checkin_t;
-typedef struct { dserver_rpc_callhdr_t header; struct { uint64_t process_identity, exec_attempt, stack_hint; } body; } dserver_rpc_call_exec_checkin_t;
+typedef struct { dserver_rpc_callhdr_t header; struct { uint64_t process_identity, exec_attempt, stack_hint; int image_fd; } body; } dserver_rpc_call_exec_checkin_t;
 typedef struct { dserver_rpc_callhdr_t header; } dserver_rpc_call_dummy_t;
 typedef struct { dserver_rpc_callhdr_t header; } dserver_rpc_call_dbg_t;
 // the sigprocess call as scripts/generate-rpc-wrappers.py lays it out

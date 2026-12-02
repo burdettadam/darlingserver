@@ -424,6 +424,11 @@ void DarlingServer::Call::Checkout::processCall() {
 	Process::ExecAttemptID execAttempt = 0;
 	uint64_t processIdentity = 0;
 	bool threadDied = false;
+	if (_body.image_fd < -1 || (_body.image_fd >= 0 &&
+		(!_body.executing_macho || _body.exec_listener_pipe < 0))) {
+		_sendReply(-EINVAL, 0, 0);
+		return;
+	}
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
@@ -449,7 +454,7 @@ void DarlingServer::Call::Checkout::processCall() {
 						// record it before the reply lets the client exec: the new image's main-thread check-in
 						// then always finds it, however late the pipe's hangup is handled (Process::notifyCheckin)
 						if (replacingWithDarlingProcess) {
-							code = process->noteExecCheckout(execAttempt);
+							code = process->noteExecCheckout(execAttempt, _body.image_fd);
 							if (code == 0) processIdentity = process->eternalID();
 						}
 
@@ -533,7 +538,7 @@ void DarlingServer::Call::ExecCheckin::processCall() {
 		if (auto thread = _thread.lock()) {
 			if (auto process = thread->process()) {
 				code = process->beginExecReplacement(static_cast<Process::Architecture>(_header.architecture),
-					thread->nsid() == process->nsid(), _body.process_identity, _body.exec_attempt);
+					thread->nsid() == process->nsid(), _body.process_identity, _body.exec_attempt, _body.image_fd);
 			}
 		}
 	} catch (const std::bad_alloc&) {

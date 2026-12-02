@@ -26,6 +26,7 @@
 #include <darlingserver/code-signing.hpp>
 #include <darlingserver/system-config.hpp>
 #include <darlingserver/iosurface.hpp>
+#include <darlingserver/readable-object.hpp>
 #include <kern/cs_blobs.h>
 
 #include <fstream>
@@ -406,7 +407,7 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFork
 };
 
 int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool fromMainThread,
-	uint64_t processIdentity, ExecAttemptID attempt) {
+	uint64_t processIdentity, ExecAttemptID attempt, int imageFD) {
 	using TaskOwner = std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)>;
 	using ThreadOwner = std::unique_ptr<dtape_thread_t, decltype(&dtape_thread_release)>;
 	using SemaphoreOwner = std::unique_ptr<dtape_semaphore_t, decltype(&dtape_semaphore_destroy)>;
@@ -414,6 +415,9 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	// These owners outlive both native locks. Construction and final release
 	// may wait in duct-tape, so neither runs while a Process/Thread lock is held.
 	std::shared_ptr<Thread> mainThread;
+	std::shared_ptr<Filesystem::ReadableObject> sourceImage;
+	Filesystem::ReadableObject presentedImage;
+	decltype(_pendingExecAttempts) retiredAttempts;
 	TaskOwner retainedTask(nullptr, dtape_task_release);
 	TaskOwner replacementTask(nullptr, dtape_task_release);
 	ThreadOwner replacementThread(nullptr, dtape_thread_release);
@@ -424,7 +428,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	SemaphoreOwner interruptExit(nullptr, dtape_semaphore_destroy);
 	std::unique_lock lock(_rwlock);
 	if (_dead || !_dtapeTask) return -ESRCH;
-	if (!processIdentity || !attempt) return -EINVAL;
+	if (!processIdentity || !attempt || imageFD < -1) return -EINVAL;
 	switch (architecture) {
 		case Architecture::i386:
 		case Architecture::x86_64:
@@ -435,13 +439,26 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	if (processIdentity != eternalID()) return -ESRCH;
 	if (!fromMainThread) return -EPERM;
 	if (_activeExecAttempt != 0) return -EBUSY;
-	if (_pendingExecAttempts.find(attempt) == _pendingExecAttempts.end()) return -ESTALE;
+	auto pending = _pendingExecAttempts.find(attempt);
+	if (pending == _pendingExecAttempts.end()) return -ESTALE;
+	sourceImage = pending->second;
 	auto mainEntry = _threads.find(_nspid);
 	if (mainEntry == _threads.end() || !(mainThread = mainEntry->second.lock())) return -ESRCH;
+	lock.unlock();
+	if (sourceImage) {
+		if (imageFD < 0) return -EINVAL;
+		int code = Filesystem::ReadableObject::pin(imageFD, presentedImage);
+		if (code < 0) return code;
+		bool matches = false;
+		code = sourceImage->matches(presentedImage.descriptor(), matches);
+		if (code < 0) return code;
+		if (!matches) return -ESTALE;
+	} else if (imageFD >= 0) {
+		return -EINVAL;
+	}
 
 	// Acquire the two locks together; other thread operations can consult
 	// Process state while holding their Thread lock.
-	lock.unlock();
 	std::unique_lock threadLock(mainThread->_rwlock, std::defer_lock);
 	std::lock(lock, threadLock);
 	if (_dead || !_dtapeTask || mainThread->_dead || !mainThread->_dtapeThread) return -ESRCH;
@@ -453,13 +470,15 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	// Every pending checkout belongs to the replaced image. Select exactly
 	// this attempt before any suspending work, retiring the entire old cohort.
 	_activeExecAttempt = attempt;
+	_activeExecImage = std::move(sourceImage);
 	_execReplacementReady = false;
-	_pendingExecAttempts.clear();
+	_pendingExecAttempts.swap(retiredAttempts);
 	dtape_task_retain(_dtapeTask);
 	retainedTask.reset(_dtapeTask);
 	auto expectedThread = mainThread->_dtapeThread;
 	threadLock.unlock();
 	lock.unlock();
+	retiredAttempts.clear();
 
 	// The native image has already changed. On preparation failure the loader
 	// must exit; the prior committed credentials remain observable, but the
@@ -573,6 +592,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt) {
 	for (;;) {
 		std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)> task(nullptr, dtape_task_release);
+		std::shared_ptr<Filesystem::ReadableObject> retiredImage;
 		bool completed = false;
 		{
 			std::unique_lock lock(_rwlock);
@@ -588,6 +608,7 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 				// Trusted executable ownership and set-ID activation are separate.
 				dtape_task_credentials_on_exec_locked(task.get());
 				_activeExecAttempt = 0;
+				retiredImage = std::move(_activeExecImage);
 				_execReplacementReady = false;
 				dtape_task_unlock_credentials(task.get());
 				completed = true;
@@ -602,7 +623,19 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 	}
 };
 
-int DarlingServer::Process::noteExecCheckout(ExecAttemptID& attempt) {
+int DarlingServer::Process::noteExecCheckout(ExecAttemptID& attempt, int imageFD) {
+	if (imageFD < -1) return -EINVAL;
+	std::shared_ptr<Filesystem::ReadableObject> image;
+	if (imageFD >= 0) {
+		Filesystem::ReadableObject prepared;
+		int code = Filesystem::ReadableObject::pin(imageFD, prepared);
+		if (code < 0) return code;
+		try {
+			image = std::make_shared<Filesystem::ReadableObject>(std::move(prepared));
+		} catch (const std::bad_alloc&) {
+			return -ENOMEM;
+		}
+	}
 	std::unique_lock lock(_rwlock);
 
 	if (_dead) return -ESRCH;
@@ -611,7 +644,7 @@ int DarlingServer::Process::noteExecCheckout(ExecAttemptID& attempt) {
 	if (_lastExecAttempt == std::numeric_limits<ExecAttemptID>::max()) return -EOVERFLOW;
 	const auto next = _lastExecAttempt + 1;
 	try {
-		_pendingExecAttempts.insert(next);
+		_pendingExecAttempts.emplace(next, image);
 	} catch (const std::bad_alloc&) {
 		return -ENOMEM;
 	}
@@ -622,9 +655,11 @@ int DarlingServer::Process::noteExecCheckout(ExecAttemptID& attempt) {
 };
 
 void DarlingServer::Process::noteExecFailed(ExecAttemptID attempt) {
-	std::unique_lock lock(_rwlock);
-
-	_pendingExecAttempts.erase(attempt);
+	decltype(_pendingExecAttempts)::node_type retired;
+	{
+		std::unique_lock lock(_rwlock);
+		retired = _pendingExecAttempts.extract(attempt);
+	}
 };
 
 void DarlingServer::Process::registerKqchan(std::shared_ptr<Kqchan> kqchan) {
@@ -1609,6 +1644,8 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 
 void DarlingServer::Process::notifyDead() {
 	decltype(_threads) threads;
+	decltype(_pendingExecAttempts) retiredAttempts;
+	std::shared_ptr<Filesystem::ReadableObject> retiredImage;
 	{
 		std::unique_lock lock(_rwlock);
 		if (_dead) {
@@ -1617,8 +1654,9 @@ void DarlingServer::Process::notifyDead() {
 
 		processLog.info() << *this << ": process dying" << processLog.endLog;
 		_dead = true;
-		_pendingExecAttempts.clear();
+		_pendingExecAttempts.swap(retiredAttempts);
 		_activeExecAttempt = 0;
+		retiredImage = std::move(_activeExecImage);
 		_execReplacementReady = false;
 		threads = _threads;
 

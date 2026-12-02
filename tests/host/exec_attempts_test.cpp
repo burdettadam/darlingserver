@@ -18,23 +18,46 @@
 #include <optional>
 #include <shared_mutex>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <fcntl.h>
+#include <dirent.h>
 #include <poll.h>
 #include <unistd.h>
+#if EXEC_READABLE_OBJECT
+#include <darlingserver/readable-object.hpp>
+#endif
 
 static std::atomic<bool> failAllocation{false};
+static std::atomic<unsigned> allocationFailureCountdown{0};
 __attribute__((noinline)) void* operator new(std::size_t size) {
     if (failAllocation.exchange(false)) throw std::bad_alloc();
+    if (allocationFailureCountdown != 0 && allocationFailureCountdown.fetch_sub(1) == 1)
+        throw std::bad_alloc();
     if (void* memory = std::malloc(size ? size : 1)) return memory;
     throw std::bad_alloc();
 }
 __attribute__((noinline)) void operator delete(void* pointer) noexcept { std::free(pointer); }
 __attribute__((noinline)) void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
+
+#if EXEC_READABLE_OBJECT
+static int observedCloseFD = -1;
+static std::function<void()> duringObservedClose;
+extern "C" int __real_close(int);
+extern "C" int __wrap_close(int descriptor) {
+    if (descriptor == observedCloseFD && duringObservedClose) {
+        observedCloseFD = -1;
+        auto observe = std::move(duringObservedClose);
+        duringObservedClose = {};
+        observe();
+    }
+    return __real_close(descriptor);
+}
+#endif
 
 struct dtape_credentials_t {
     uint32_t real_uid = 1001, effective_uid = 1001, saved_uid = 1001;
@@ -163,12 +186,14 @@ namespace DarlingServer {
 using EternalID = uint64_t;
 static EternalID nextIdentity = 100;
 struct Process;
+#if !EXEC_READABLE_OBJECT
 struct FD {
     int value;
     explicit FD(int fd): value(fd) {}
     ~FD() { close(value); }
     int fd() const { return value; }
 };
+#endif
 struct Thread {
     int _nstid = 7;
     bool _dead = false;
@@ -219,13 +244,22 @@ struct Process: std::enable_shared_from_this<Process> {
     ExecAttemptID _lastExecAttempt = 0;
     ExecAttemptID _activeExecAttempt = 0;
     bool _execReplacementReady = false;
+#if EXEC_IMAGE_PROTOCOL
+    std::unordered_map<ExecAttemptID, std::shared_ptr<Filesystem::ReadableObject>> _pendingExecAttempts;
+    std::shared_ptr<Filesystem::ReadableObject> _activeExecImage;
+#else
     std::unordered_set<ExecAttemptID> _pendingExecAttempts;
+#endif
     std::vector<uint32_t> _groups = {1001, 20};
     unsigned int _execsInFlight = 0; // Historical body adapter only.
     unsigned execNotifications = 0, exitNotifications = 0, forkNotifications = 0;
 #if EXEC_PROTOCOL
     int notifyCheckin(Architecture, bool, bool);
+#if EXEC_IMAGE_PROTOCOL
+    int beginExecReplacement(Architecture, bool, uint64_t, ExecAttemptID, int = -1);
+#else
     int beginExecReplacement(Architecture, bool, uint64_t, ExecAttemptID);
+#endif
     int completeExecReplacement(uint64_t, ExecAttemptID);
 #else
     void notifyCheckin(Architecture, bool, bool);
@@ -236,7 +270,11 @@ struct Process: std::enable_shared_from_this<Process> {
     void noteExecCheckout();
     void noteExecFailed();
 #else
+#if EXEC_IMAGE_PROTOCOL
+    int noteExecCheckout(ExecAttemptID&, int = -1);
+#else
     int noteExecCheckout(ExecAttemptID&);
+#endif
     void noteExecFailed(ExecAttemptID);
 #endif
     void notifyDead();
@@ -285,7 +323,7 @@ struct Server {
 struct Call {
     struct Checkout: std::enable_shared_from_this<Checkout> {
         std::weak_ptr<Thread> _thread;
-        struct { int exec_listener_pipe = -1; bool executing_macho = false; } _body;
+        struct { int exec_listener_pipe = -1; bool executing_macho = false; int image_fd = -1; } _body;
         int reply = 1;
         uint64_t replyAttempt = 0, replyIdentity = 0;
         unsigned replies = 0;
@@ -307,7 +345,7 @@ struct Call {
     struct ExecCheckin {
         std::weak_ptr<Thread> _thread;
         struct { int architecture = static_cast<int>(Process::Architecture::Native); } _header;
-        struct { uint64_t process_identity = 0, exec_attempt = 0, stack_hint = 0; } _body;
+        struct { uint64_t process_identity = 0, exec_attempt = 0, stack_hint = 0; int image_fd = -1; } _body;
         int reply = 1;
         void processCall();
         void _sendReply(int code) { reply = code; }
@@ -352,6 +390,11 @@ struct Fixture {
         duringNativeCreate = {};
         duringNativeDispose = {};
         failNativeCreateAt = 0;
+        allocationFailureCountdown = 0;
+#if EXEC_READABLE_OBJECT
+        observedCloseFD = -1;
+        duringObservedClose = {};
+#endif
         main->_selfReference.reset();
         process->_selfReference.reset();
         Server::sharedInstance().monitors.clear();
@@ -367,8 +410,11 @@ struct Fixture {
     }
 };
 static int activate(Process& process, uint64_t identity, Process::ExecAttemptID attempt,
-        bool mainThread = true, Process::Architecture architecture = Process::Architecture::Native) {
-#if EXEC_PROTOCOL
+        bool mainThread = true, Process::Architecture architecture = Process::Architecture::Native,
+        int imageFD = -1) {
+#if EXEC_IMAGE_PROTOCOL
+    return process.beginExecReplacement(architecture, mainThread, identity, attempt, imageFD);
+#elif EXEC_PROTOCOL
     return process.beginExecReplacement(architecture, mainThread, identity, attempt);
 #else
     // Historical API adapter only. The actual old check-in chooses its own
@@ -398,11 +444,13 @@ static size_t pending(Process& process) {
     return process._pendingExecAttempts.size();
 #endif
 }
-static int begin(Process& process, Process::ExecAttemptID& attempt) {
+static int begin(Process& process, Process::ExecAttemptID& attempt, int imageFD = -1) {
 #if EXEC_ATTEMPTS_LEGACY
     process.noteExecCheckout();
     attempt = ++process._lastExecAttempt;
     return 0;
+#elif EXEC_IMAGE_PROTOCOL
+    return process.noteExecCheckout(attempt, imageFD);
 #else
     return process.noteExecCheckout(attempt);
 #endif
@@ -420,12 +468,12 @@ struct Attempt {
     int writer = -1;
     uint64_t identity = 0;
     Process::ExecAttemptID id = 0;
-    Attempt(Fixture& fixture, bool managed = true): call(std::make_shared<Call::Checkout>()) {
+    Attempt(Fixture& fixture, bool managed = true, int imageFD = -1): call(std::make_shared<Call::Checkout>()) {
         int descriptors[2];
         if (pipe2(descriptors, O_CLOEXEC)) std::abort();
         writer = descriptors[1];
         call->_thread = fixture.main;
-        call->_body = {descriptors[0], managed};
+        call->_body = {descriptors[0], managed, imageFD};
         try { call->processCall(); }
         catch (...) {
             close(writer); writer = -1;
@@ -932,6 +980,273 @@ static void threadDisposalIdentity() {
 #endif
 }
 
+#if EXEC_READABLE_OBJECT
+static void requireNative(bool condition, const char* operation) {
+    if (!condition) {
+        std::fprintf(stderr, "BLOCKED: %s: %s\n", operation, std::strerror(errno));
+        std::exit(2);
+    }
+}
+
+static unsigned nativeFDCount() {
+    DIR* directory = opendir("/proc/self/fd");
+    requireNative(directory != nullptr, "count native descriptors");
+    unsigned count = 0;
+    while (readdir(directory)) ++count;
+    closedir(directory);
+    return count;
+}
+
+struct ImageFiles {
+    std::string path;
+    FD directory, writer, first, second;
+    ImageFiles() {
+        char pattern[] = "/tmp/darling-exec-images.XXXXXX";
+        char* result = mkdtemp(pattern);
+        requireNative(result != nullptr, "create private image directory");
+        path = result;
+        directory = FD(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        requireNative(directory.fd() >= 0, "open private image directory");
+        writer = FD(openat(directory.fd(), "image", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600));
+        requireNative(writer.fd() >= 0 && write(writer.fd(), "original", 8) == 8, "write source fixture");
+        FD other(openat(directory.fd(), "other", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600));
+        requireNative(other.fd() >= 0 && write(other.fd(), "different", 9) == 9, "write different fixture");
+        first = FD(openat(directory.fd(), "image", O_RDONLY | O_CLOEXEC));
+        second = FD(openat(directory.fd(), "other", O_RDONLY | O_CLOEXEC));
+        requireNative(first.fd() >= 0 && second.fd() >= 0, "open read-only fixtures");
+        requireNative(linkat(directory.fd(), "image", directory.fd(), "alias", 0) == 0, "link source alias");
+        Filesystem::ReadableObject support;
+        int error = Filesystem::ReadableObject::pin(first.fd(), support);
+        if (error < 0) errno = -error;
+        requireNative(error == 0, "required readable-object metadata support");
+    }
+    ~ImageFiles() {
+        for (const char* name : {"image", "other", "alias", "moved"}) unlinkat(directory.fd(), name, 0);
+        rmdir(path.c_str());
+    }
+};
+
+static std::shared_ptr<Filesystem::ReadableObject> pendingImage(Process& process, Process::ExecAttemptID attempt) {
+#if EXEC_IMAGE_PROTOCOL
+    auto found = process._pendingExecAttempts.find(attempt);
+    return found == process._pendingExecAttempts.end() ? nullptr : found->second;
+#else
+    (void)process; (void)attempt;
+    return nullptr;
+#endif
+}
+
+static std::shared_ptr<Filesystem::ReadableObject> activeImage(Process& process) {
+#if EXEC_IMAGE_PROTOCOL
+    return process._activeExecImage;
+#else
+    (void)process;
+    return nullptr;
+#endif
+}
+
+static bool originalBytes(const std::shared_ptr<Filesystem::ReadableObject>& image) {
+    if (!image) return false;
+    char bytes[16]{};
+    size_t count = 0;
+    return image->readAt(bytes, sizeof(bytes), 0, count) == 0 && count == 8 &&
+        !std::memcmp(bytes, "original", 8);
+}
+
+static int activateImage(Fixture& fixture, Process::ExecAttemptID attempt, int descriptor) {
+    return activate(*fixture.process, fixture.process->eternalID(), attempt, true,
+        Process::Architecture::Native, descriptor);
+}
+
+static void watchImageClose(Fixture& fixture, int descriptor, bool& observed, bool& outsideLocks) {
+    observedCloseFD = descriptor;
+    duringObservedClose = [&fixture, &observed, &outsideLocks] {
+        observed = true;
+        bool processAvailable = false, threadAvailable = false;
+        std::thread observer([&] {
+            processAvailable = fixture.process->_rwlock.try_lock();
+            if (processAvailable) fixture.process->_rwlock.unlock();
+            threadAvailable = fixture.main->_rwlock.try_lock();
+            if (threadAvailable) fixture.main->_rwlock.unlock();
+        });
+        observer.join();
+        outsideLocks = processAvailable && threadAvailable;
+    };
+}
+
+static void imageIdentityAndCompletion() {
+    ImageFiles files;
+    Fixture fixture;
+    Process::ExecAttemptID attempt = 0;
+    const int caller = files.first.fd();
+    const int flags = fcntl(caller, F_GETFL);
+    int result = begin(*fixture.process, attempt, caller);
+    auto held = pendingImage(*fixture.process, attempt);
+    CHECK(result == 0 && held && held->descriptor() != caller && originalBytes(held) &&
+        (fcntl(held->descriptor(), F_GETFD) & FD_CLOEXEC) && fcntl(caller, F_GETFL) == flags,
+        "checkout pins the actual readable source independently of its borrowed descriptor");
+    const int heldFD = held ? held->descriptor() : -1;
+    std::weak_ptr<Filesystem::ReadableObject> lifetime = held;
+    held.reset();
+    int reused = files.first.extract();
+    close(reused);
+    requireNative(dup2(files.second.fd(), reused) == reused, "reuse caller descriptor number");
+    FD reusedSlot(reused);
+    auto oldTask = fixture.process->_dtapeTask;
+    result = activateImage(fixture, attempt, reusedSlot.fd());
+    CHECK(result == -ESTALE && fixture.process->_dtapeTask == oldTask &&
+        pending(*fixture.process) == 1 && fixture.process->_activeExecAttempt == 0 &&
+        originalBytes(pendingImage(*fixture.process, attempt)),
+        "reusing the caller FD for a different object cannot select or retarget the held source");
+
+    requireNative(renameat(files.directory.fd(), "image", files.directory.fd(), "moved") == 0,
+        "rename held source");
+    FD replacement(openat(files.directory.fd(), "image", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600));
+    requireNative(replacement.fd() >= 0, "replace source pathname");
+    FD alias(openat(files.directory.fd(), "alias", O_RDONLY | O_CLOEXEC));
+    requireNative(alias.fd() >= 0, "open independent hard-link description");
+    requireNative(unlinkat(files.directory.fd(), "moved", 0) == 0 &&
+        unlinkat(files.directory.fd(), "alias", 0) == 0, "unlink original names");
+    result = activateImage(fixture, attempt, alias.fd());
+    CHECK(result == 0 && fixture.generation() == 1 && pending(*fixture.process) == 0 &&
+        activeImage(*fixture.process) == lifetime.lock() && originalBytes(activeImage(*fixture.process)) &&
+        fixture.process->_dtapeTask->ordinaryExecCommits == 0,
+        "an independent hard-link FD selects the same held object after rename and unlink");
+    bool observed = false, outsideLocks = false;
+    watchImageClose(fixture, heldFD, observed, outsideLocks);
+    result = complete(*fixture.process, fixture.process->eternalID(), attempt);
+    CHECK(result == 0 && !activeImage(*fixture.process) && lifetime.expired() && observed && outsideLocks &&
+        fcntl(heldFD, F_GETFD) < 0 && errno == EBADF && fixture.process->execNotifications == 1,
+        "matching completion retires the actual source FD outside Process and Thread locks");
+}
+
+static void imageRefusalAndAllocation() {
+    ImageFiles files;
+    FD pathOnly(openat(files.directory.fd(), "image", O_PATH | O_CLOEXEC));
+    requireNative(pathOnly.fd() >= 0, "open path-only source");
+    int pipefds[2];
+    requireNative(pipe2(pipefds, O_CLOEXEC) == 0, "open nonregular source control");
+    FD pipeRead(pipefds[0]), pipeWrite(pipefds[1]);
+    int closed = dup(files.first.fd());
+    requireNative(closed >= 0, "create closed-descriptor control");
+    close(closed);
+    const int inputs[] = {-2, closed, files.writer.fd(), pathOnly.fd(), files.directory.fd(), pipeRead.fd()};
+    const int errors[] = {-EINVAL, -EBADF, -EINVAL, -EINVAL, -EINVAL, -EINVAL};
+    for (unsigned index = 0; index < 6; ++index) {
+        Fixture fixture;
+        Process::ExecAttemptID output = 999;
+        const auto descriptors = nativeFDCount();
+        int result = begin(*fixture.process, output, inputs[index]);
+        CHECK(result == errors[index] && output == 999 && fixture.process->_lastExecAttempt == 0 &&
+            pending(*fixture.process) == 0 && nativeFDCount() == descriptors,
+            "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks");
+    }
+    const int presented[] = {-2, -1, closed, files.writer.fd(), pathOnly.fd(), files.directory.fd(), files.second.fd()};
+    const int refused[] = {-EINVAL, -EINVAL, -EBADF, -EINVAL, -EINVAL, -EINVAL, -ESTALE};
+    for (unsigned index = 0; index < 7; ++index) {
+        Fixture fixture;
+        Process::ExecAttemptID attempt = 0;
+        begin(*fixture.process, attempt, files.first.fd());
+        int input = presented[index];
+        if (index == 2) {
+            // The held pin may legitimately reuse the earlier closed number.
+            // Create this invalid descriptor after checkout has pinned its FD.
+            input = dup(files.first.fd());
+            requireNative(input >= 0, "create post-checkout invalid descriptor");
+            close(input);
+        }
+        auto task = fixture.process->_dtapeTask;
+        const auto descriptors = nativeFDCount();
+        int result = activateImage(fixture, attempt, input);
+        CHECK(result == refused[index] && fixture.process->_dtapeTask == task &&
+            fixture.process->_activeExecAttempt == 0 && pending(*fixture.process) == 1 &&
+            nativeFDCount() == descriptors && fixture.process->execNotifications == 0,
+            "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement");
+    }
+    Fixture script;
+    Process::ExecAttemptID scriptAttempt = 0;
+    begin(*script.process, scriptAttempt);
+    CHECK(activateImage(script, scriptAttempt, files.first.fd()) == -EINVAL &&
+        pending(*script.process) == 1 && script.generation() == 0,
+        "an unbound script attempt cannot acquire a source object at check-in");
+    for (unsigned failedAllocation : {1U, 2U}) {
+        Fixture fixture;
+        Process::ExecAttemptID output = 999;
+        const auto descriptors = nativeFDCount();
+        allocationFailureCountdown = failedAllocation;
+        int result = begin(*fixture.process, output, files.first.fd());
+        allocationFailureCountdown = 0;
+        CHECK(result == -ENOMEM && output == 999 && pending(*fixture.process) == 0 &&
+            fixture.process->_lastExecAttempt == 0 && nativeFDCount() == descriptors,
+            "image-owner or pending-map allocation failure closes the unpublished pin and preserves the output");
+    }
+}
+
+static void imageRetirementAndRPC() {
+    ImageFiles files;
+    Fixture fixture;
+    Process::ExecAttemptID first = 0, second = 0;
+    begin(*fixture.process, first, files.first.fd());
+    begin(*fixture.process, second, files.second.fd());
+    std::weak_ptr<Filesystem::ReadableObject> firstLife = pendingImage(*fixture.process, first);
+    std::weak_ptr<Filesystem::ReadableObject> secondLife = pendingImage(*fixture.process, second);
+    auto firstObject = firstLife.lock();
+    const int firstFD = firstObject ? firstObject->descriptor() : -1;
+    firstObject.reset();
+    bool observed = false, outsideLocks = false;
+    watchImageClose(fixture, firstFD, observed, outsideLocks);
+    cancel(*fixture.process, first);
+    CHECK(firstLife.expired() && !secondLife.expired() && pending(*fixture.process) == 1 && observed && outsideLocks,
+        "cancellation retires only its own real source reference outside native locks");
+    cancel(*fixture.process, first);
+    CHECK(!secondLife.expired() && pending(*fixture.process) == 1,
+        "duplicate source cancellation preserves the other pending reference");
+    begin(*fixture.process, first, files.first.fd());
+    firstLife = pendingImage(*fixture.process, first);
+    firstObject = firstLife.lock();
+    watchImageClose(fixture, firstObject ? firstObject->descriptor() : -1, observed, outsideLocks);
+    firstObject.reset(); observed = false; outsideLocks = false;
+    int result = activateImage(fixture, second, files.second.fd());
+    CHECK(result == 0 && firstLife.expired() && !secondLife.expired() && observed && outsideLocks,
+        "selecting one source retires its old-image peers outside native locks");
+    cancel(*fixture.process, second);
+    CHECK(!secondLife.expired() && activeImage(*fixture.process) == secondLife.lock(),
+        "a delayed cancellation cannot retire the active selected source");
+    auto active = secondLife.lock();
+    watchImageClose(fixture, active ? active->descriptor() : -1, observed, outsideLocks);
+    active.reset(); observed = false; outsideLocks = false;
+    fixture.process->notifyDead();
+    CHECK(secondLife.expired() && observed && outsideLocks && !activeImage(*fixture.process),
+        "Process death retires the active source outside native locks");
+
+    Fixture rpc;
+    Attempt attempt(rpc, true, files.first.fd());
+    CHECK(attempt.call->reply == 0 && originalBytes(pendingImage(*rpc.process, attempt.id)),
+        "the actual Checkout handler binds its received source descriptor to the replied attempt");
+    Call::ExecCheckin checkin;
+    checkin._thread = rpc.main;
+    checkin._body = {attempt.identity, attempt.id, 0, files.second.fd()};
+    checkin.processCall();
+    CHECK(checkin.reply == -ESTALE && rpc.generation() == 0 && pending(*rpc.process) == 1,
+        "the actual ExecCheckin handler propagates received-object mismatch");
+    checkin._body.image_fd = files.first.fd();
+    checkin.processCall();
+    CHECK(checkin.reply == 0 && originalBytes(activeImage(*rpc.process)) &&
+        rpc.process->_dtapeTask->ordinaryExecCommits == 0,
+        "the actual ExecCheckin handler establishes only its descriptor-matched ordinary replacement");
+    complete(*rpc.process, attempt.identity, attempt.id);
+    attempt.replaced(); attempt.dispatch();
+    for (bool managed : {false, true}) {
+        auto rejected = std::make_shared<Call::Checkout>();
+        rejected->_thread = rpc.main;
+        rejected->_body = {-1, managed, files.first.fd()};
+        rejected->processCall();
+        CHECK(rejected->reply == -EINVAL && rpc.main->deaths == 0,
+            "an image-bearing teardown or nonmanaged checkout cannot kill the calling thread");
+    }
+}
+#endif
+
 int main() {
     alarm(15);
     delayedFailureAcrossReplacement();
@@ -948,6 +1263,13 @@ int main() {
     deathDuringReplacementCleanup();
     stagedResourceFailures();
     threadDisposalIdentity();
+#if EXEC_READABLE_OBJECT && EXEC_PROTOCOL
+    const unsigned beforeImages = nativeFDCount();
+    imageIdentityAndCompletion();
+    imageRefusalAndAllocation();
+    imageRetirementAndRPC();
+    CHECK(nativeFDCount() == beforeImages, "all connected image controls restore their native descriptor count");
+#endif
     std::printf("exec attempt controls: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

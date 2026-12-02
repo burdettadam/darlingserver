@@ -47,6 +47,9 @@ namespace DarlingServer {
 	namespace CodeSigning {
 		struct Image;
 	};
+	namespace Filesystem {
+		class ReadableObject;
+	};
 	class Server;
 	class Call;
 	struct ForkCredentials;
@@ -163,11 +166,14 @@ namespace DarlingServer {
 		// within this Process, including after replacement; late pipe callbacks
 		// must not cancel a later image's attempt. Protected by _rwlock.
 		ExecAttemptID _lastExecAttempt = 0;
-		std::unordered_set<ExecAttemptID> _pendingExecAttempts;
+		// A direct Mach-O attempt retains its opened source. Null retains the
+		// existing script/interpreter route without an image-identity claim.
+		std::unordered_map<ExecAttemptID, std::shared_ptr<Filesystem::ReadableObject>> _pendingExecAttempts;
 		// A replacement has registered, but the loader has not completed its
 		// existing image policy and startup work. No candidate privilege is
 		// established here; ordinary saved-ID completion remains deferred.
 		ExecAttemptID _activeExecAttempt = 0;
+		std::shared_ptr<Filesystem::ReadableObject> _activeExecImage;
 		bool _execReplacementReady = false;
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
@@ -272,13 +278,13 @@ namespace DarlingServer {
 		// Exact matched-runtime replacement entry. Invalid identities leave all
 		// pending attempts, task/thread state and committed credentials unchanged.
 		int beginExecReplacement(Architecture architecture, bool fromMainThread,
-			uint64_t processIdentity, ExecAttemptID attempt);
+			uint64_t processIdentity, ExecAttemptID attempt, int imageFD = -1);
 		// Complete only the registered attempt after loader policy/startup work.
 		// This applies the existing ordinary exec rule, with no set-ID authority.
 		int completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt);
 		// Record a managed checkout before replying. On failure return a negative
 		// Linux errno and leave attempt unchanged. A successful ID is Process-local.
-		int noteExecCheckout(ExecAttemptID& attempt);
+		int noteExecCheckout(ExecAttemptID& attempt, int imageFD = -1);
 		// Retire only this checkout; an unknown, completed or duplicate ID is harmless.
 		void noteExecFailed(ExecAttemptID attempt);
 
