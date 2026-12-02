@@ -52,13 +52,14 @@ PY
 set -- -std=c++17 -g -O1 -Wall -Wextra -Werror -pthread \
     -I"$work/include" -I"$source_root/internal-include" \
     -DEXEC_IMAGE_PROTOCOL="$image_protocol" \
-    -DEXEC_CHECKOUT_CONSTRUCTOR_INC=\""$work/checkout-constructor.inc"\" -Wl,--wrap=close
+    -DEXEC_CHECKOUT_CONSTRUCTOR_INC=\""$work/checkout-constructor.inc"\"
 if [ "${EXEC_PROTOCOL_SANITIZE:-0}" = 1 ]; then
     set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer
 fi
 # MessageQueue has an existing size_t/int sendMany comparison. Scope its
 # diagnostic accommodation to that unchanged production translation unit.
 "$cxx" "$@" -Wno-sign-compare -c "$source_root/src/message.cpp" -o "$work/message.o"
+# Linker wrapping belongs only to this final link, not the compile-only step.
 "$cxx" "$@" "$root/tests/host/exec_request_constructor_test.cpp" \
-    "$work/message.o" "$root/tests/host/log_stub.cpp" -o "$work/constructor-test"
+    "$work/message.o" "$root/tests/host/log_stub.cpp" -Wl,--wrap=close -o "$work/constructor-test"
 "$work/constructor-test"

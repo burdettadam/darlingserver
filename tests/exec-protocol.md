@@ -234,6 +234,51 @@ are historical fixture counts and must not be substituted for the current
 protocol-2 baseline results. Counts denote failed assertions, not independent
 root causes.
 
+### Compile-only linker flag correction
+
+The [fifteenth integration run](https://github.com/burdettadam/darling/actions/runs/46986463633/job/143841433208)
+completed all 67 generated C transport/shared-parser assertions, then Clang++
+rejected the constructor companion's compile-only `message.cpp` command. The
+shared C++ argument list included `-Wl,--wrap=close`, so `-Werror` made its unused
+linker-input diagnostic fatal. No constructor assertion ran in that CI job.
+
+The driver now supplies `--wrap=close` only on the final constructor-test link.
+The compile-only command retains its warning/error flags, and the final binary
+retains the same native `close` wrapper and its ownership/count assertions.
+There is no production, generator, fixture-body or acceptance change.
+
+The unchanged driver at `890d3afa2d65f13e408395e79b7725bc048bfb78`
+reproduced the exact failure with available native Debian Clang/Clang++ 19.1.7.
+Both compiler pairs were then checked with the corrected driver:
+
+| Native compiler pair | Original driver | Corrected driver |
+|---|---|---|
+| GCC/G++ 14.2.0 | 67 C and 57 constructor assertions passed | 67 C and 57 constructor assertions passed |
+| Clang/Clang++ 19.1.7 | 67 C assertions passed; compile-only linker-input error; exit 1 | 67 C and 57 constructor assertions passed |
+
+These are ordinary native runs. The earlier sanitizer results above remain
+their separately recorded evidence; no new sanitizer result is attributed to
+this driver-only correction.
+
+From this component checkout, select the installed native compiler executables
+with `CLANG_CC` and `CLANG_CXX` when they are not named `clang` and `clang++`:
+
+```sh
+sh tests/run-exec-protocol-transport.sh cc "$PWD" c++
+sh tests/run-exec-protocol-transport.sh "${CLANG_CC:-clang}" "$PWD" "${CLANG_CXX:-clang++}"
+
+# Reproduce the original driver without moving the checkout.
+transport_baseline=$(mktemp -d)
+trap 'rm -rf "$transport_baseline"' EXIT HUP INT TERM
+git archive 890d3afa2d65f13e408395e79b7725bc048bfb78 \
+    scripts/generate-rpc-wrappers.py include internal-include src/message.cpp \
+    tests/host tests/run-exec-protocol-transport.sh | tar -x -C "$transport_baseline"
+transport_status=0
+sh "$transport_baseline/tests/run-exec-protocol-transport.sh" \
+    "${CLANG_CC:-clang}" "$transport_baseline" "${CLANG_CXX:-clang++}" || transport_status=$?
+test "$transport_status" -eq 1
+```
+
 ## Remaining integration evidence
 
 Loader and XNU caller controls exercise their own actual source. These controls
