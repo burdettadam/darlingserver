@@ -24,6 +24,7 @@ cat > "$work/without-mount-root.h" <<'EOF'
 #undef STATX_ATTR_MOUNT_ROOT
 EOF
 cat > "$work/without-resolution.h" <<'EOF'
+#include <fcntl.h>
 #include <linux/openat2.h>
 #undef RESOLVE_BENEATH
 #undef RESOLVE_NO_MAGICLINKS
@@ -35,15 +36,29 @@ cat > "$work/without-open-syscall.h" <<'EOF'
 EOF
 for control in syscalls mount-id mount-root resolution open-syscall; do
 	case "$control" in
-		syscalls) expected=EXPECT_PIN_ERROR=ENOSYS ;;
-		mount-id) expected=EXPECT_PIN_ERROR=ENOTSUP ;;
-		mount-root) expected=EXPECT_DOMAIN_ERROR=ENOTSUP ;;
-		resolution) expected=EXPECT_OPEN_ERROR=ENOTSUP ;;
-		open-syscall) expected=EXPECT_OPEN_ERROR=ENOSYS ;;
+		syscalls)
+			expected=EXPECT_PIN_ERROR=ENOSYS
+			unexpected='defined(SYS_statx) || defined(SYS_openat2)' ;;
+		mount-id)
+			expected=EXPECT_PIN_ERROR=ENOTSUP
+			unexpected='defined(STATX_MNT_ID)' ;;
+		mount-root)
+			expected=EXPECT_DOMAIN_ERROR=ENOTSUP
+			unexpected='defined(STATX_ATTR_MOUNT_ROOT)' ;;
+		resolution)
+			expected=EXPECT_OPEN_ERROR=ENOTSUP
+			unexpected='defined(RESOLVE_BENEATH) || defined(RESOLVE_NO_MAGICLINKS) || defined(RESOLVE_NO_XDEV)' ;;
+		open-syscall)
+			expected=EXPECT_OPEN_ERROR=ENOSYS
+			unexpected='defined(SYS_openat2)' ;;
 	esac
-	"$compiler" -std=c++17 -Wall -Wextra -Werror \
+	printf 'Control: %s\n' "$control"
+	# Inspect the macros after every real component include. A libc header
+	# must not silently restore the declarations that this control removes.
+	printf '#if %s\n#error feature-absence control restored declarations\n#endif\n' "$unexpected" |
+		"$compiler" -std=c++17 -Wall -Wextra -Werror \
 		-I"$root/internal-include" -include "$work/without-$control.h" \
-		-c "$root/src/filesystem-object.cpp" -o "$work/component.o"
+		-include "$root/src/filesystem-object.cpp" -x c++ -c - -o "$work/component.o"
 	"$compiler" -std=c++17 -Wall -Wextra -Werror -I"$root/internal-include" \
 		-D"$expected" "$here/host/filesystem_object_capabilities_test.cpp" \
 		"$root/src/utility.cpp" "$work/component.o" -o "$work/test"

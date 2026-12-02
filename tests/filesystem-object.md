@@ -86,6 +86,24 @@ the compile-time absence paths; it does not claim execution on five older
 kernels. The production source treats `linux/openat2.h` as optional, and missing
 mount-root declarations remain unknown rather than becoming a guessed match.
 
+The first composed CI candidate, root `a1734f509880b0b3599b2d3a79573ba413b0631a`
+([run 46926279803](https://github.com/burdettadam/darling/actions/runs/46926279803)),
+passed the real descriptor fixture but failed the fourth declaration-absence
+control. Its glibc 2.43 `fcntl.h` supplied the resolution constants again after
+the test removed them from the Linux header. The original fixture reproduced
+that same three-pass/one-failure sequence using the actual Ubuntu
+`libc6-dev_2.43-2ubuntu2.7_amd64.deb` headers (archive SHA-256
+`338a4f0c8fc38f1002447096c62cb412cfa3a5eab034857aec33e343d429551d`).
+
+The corrected fixture loads both public declaration providers before removing
+the resolution constants. Every control now also verifies, after all real
+component includes, that none of its removed macros was restored. All five
+controls pass with both the local headers and the extracted Ubuntu headers.
+Only development headers were used from that archive; no package was installed
+and the local native compiler/runtime were retained. This is a reproduced test
+harness repair. The production component and its required errors are unchanged;
+a subsequent complete CI run must still qualify the composed host suite.
+
 The fixture covers native metadata, hard links and followed/unfollowed aliases,
 same-filesystem sibling and absolute-path escapes, malformed inputs, dangling
 and looping links, mount crossings, procfs magic links, native search denial,
