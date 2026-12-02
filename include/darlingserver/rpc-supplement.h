@@ -25,6 +25,23 @@ extern "C" {
 // The bound matches the public Darwin SDK's NGROUPS_MAX, not Linux's limit.
 #define DSERVER_GROUPS_MAX 16
 
+// Internal transport for the existing proc_info and KERN_PROC adapters. This
+// is one current Process snapshot, not client-supplied credential state. The
+// supplementary list is complete; no caller may silently truncate it.
+#define DSERVER_PROCESS_INFO_ANY_ID UINT64_MAX
+typedef struct dserver_process_info {
+	uint64_t eternal_id DSERVER_RPC_ALIGN64;
+	uint32_t real_uid;
+	uint32_t effective_uid;
+	uint32_t saved_uid;
+	uint32_t real_gid;
+	uint32_t effective_gid;
+	uint32_t saved_gid;
+	uint32_t group_count;
+	uint32_t is_64_bit;
+	uint32_t groups[DSERVER_GROUPS_MAX];
+} dserver_process_info_t;
+
 // The credentials RPC applies an operation to the caller's server-owned state.
 // GET uses two zero operands. Single-ID operations use first and require second
 // to be zero. Pair operations currently return EOPNOTSUPP; their intended

@@ -379,3 +379,23 @@ add_test(NAME darlingserver_filesystem_capabilities
 	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-filesystem-capabilities.sh" "${CMAKE_CXX_COMPILER}")
 set_tests_properties(darlingserver_filesystem_capabilities PROPERTIES TIMEOUT 30)
 
+# Current-Process credential snapshots and the basic process-info transport.
+add_custom_command(
+	OUTPUT ${gen}/process_info_snapshot.inc ${gen}/process_info_call.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_info_snapshot.inc
+		${host}/extract-static.sh ${root}/src/process.cpp DarlingServer::Process::credentialSnapshot
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_info_call.inc
+		${host}/extract-static.sh ${root}/src/call.cpp DarlingServer::Call::ProcessInfo::processCall
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp ${root}/src/call.cpp
+	VERBATIM
+)
+dserver_host_test(process_info SOURCES ${host}/process_info_test.cpp
+	${root}/duct-tape/src/task-credentials.c ${root}/src/utility.cpp ${gen}/process_info_snapshot.inc ${gen}/process_info_call.inc)
+target_include_directories(dserver_process_info_test BEFORE PRIVATE
+	${gen}/rpc/include ${host}/credentials-stubs ${root}/duct-tape/include ${root}/include ${root}/internal-include)
+target_compile_definitions(dserver_process_info_test PRIVATE
+	PROCESS_INFO_SNAPSHOT_INC="${gen}/process_info_snapshot.inc"
+	PROCESS_INFO_CALL_INC="${gen}/process_info_call.inc")
+add_dependencies(dserver_process_info_test dserver_test_rpc)
+set_tests_properties(darlingserver_process_info PROPERTIES TIMEOUT 25 FAIL_REGULAR_EXPRESSION "FAIL")

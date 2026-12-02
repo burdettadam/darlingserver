@@ -998,6 +998,14 @@ calls = [
 	('credential_taint', [], [
 		('tainted', 'uint32_t'),
 	]),
+	# Basic process identity for the existing public process-info adapters.
+	# The expected identity binds a follow-up read to the same registered Process.
+	('process_info', [
+		('id', 'int32_t'),
+		('expected_eternal_id', 'uint64_t'),
+		('info', 'void*', 'uint64_t'),
+		('size', 'uint64_t'),
+	], []),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

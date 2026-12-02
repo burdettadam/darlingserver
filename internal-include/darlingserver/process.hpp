@@ -325,6 +325,11 @@ namespace DarlingServer {
 		// errno, with the complete resulting state supplied by the task operation.
 		// Optional taint is written only on success, from that same locked snapshot.
 		int credentials(uint32_t operation, uint32_t first, uint32_t second, dtape_credentials_t& result, bool* tainted = nullptr);
+
+		// Current task IDs and Process groups are captured together. May suspend
+		// only after releasing native locks, and reselects the task after waiting.
+		// No output is published on error; callers must hold no native locks.
+		int credentialSnapshot(dserver_process_info_t& result);
 		// Capture the available fork credential state without suspending while
 		// holding a native Process lock. -EAGAIN means retry after dropping locks.
 		// Stored taint is captured; the child registration handshake remains inactive.

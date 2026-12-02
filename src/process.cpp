@@ -36,6 +36,7 @@
 
 #include <sys/mman.h>
 #include <sys/ioctl.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <atomic>
@@ -1252,6 +1253,67 @@ int DarlingServer::Process::credentials(uint32_t operation, uint32_t first, uint
 			case dtape_credential_unsupported: return -EOPNOTSUPP;
 		}
 		return -EINVAL;
+	}
+};
+
+int DarlingServer::Process::credentialSnapshot(dserver_process_info_t& result) {
+	for (;;) {
+		std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)> task(nullptr, dtape_task_release);
+		dserver_process_info_t snapshot = {};
+		bool complete = false;
+		{
+			// This lock fixes task selection and groups. The task-lock attempt
+			// cannot suspend while holding the native Process lock.
+			std::shared_lock lock(_rwlock);
+			if (_dead || !_dtapeTask || !_pidfd) return -ESRCH;
+			// Use the same lifetime source and terminal events as monitorProcess.
+			// It can already signal exit before the event loop marks _dead. The
+			// legacy lifetime pipe is distinct from the exec checkout pipe and
+			// its writer survives managed exec. Never wait or consume its data.
+			auto lifetimeStatus = [this]() {
+				struct pollfd descriptor = { _pidfd->fd(), POLLIN | POLLHUP, 0 };
+				int ready;
+				do {
+					ready = poll(&descriptor, 1, 0);
+				} while (ready < 0 && errno == EINTR);
+				if (ready < 0) return -errno;
+				if (descriptor.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) return -ESRCH;
+				return 0;
+			};
+			if (int status = lifetimeStatus(); status != 0) return status;
+			if (_groups.size() > DSERVER_GROUPS_MAX) return -EOVERFLOW;
+			dtape_task_retain(_dtapeTask);
+			task.reset(_dtapeTask);
+			if (dtape_task_try_lock_credentials(task.get())) {
+				dtape_credentials_t ids;
+				bool publish = false;
+				auto status = dtape_task_credentials_locked(task.get(), dserver_credential_get,
+					0, 0, &ids, &publish);
+				if (status == dtape_credential_success) {
+					snapshot.eternal_id = eternalID();
+					snapshot.real_uid = ids.real_uid;
+					snapshot.effective_uid = ids.effective_uid;
+					snapshot.saved_uid = ids.saved_uid;
+					snapshot.real_gid = ids.real_gid;
+					snapshot.effective_gid = ids.effective_gid;
+					snapshot.saved_gid = ids.saved_gid;
+					snapshot.group_count = _groups.size();
+					snapshot.is_64_bit = is64Bit();
+					std::copy(_groups.begin(), _groups.end(), snapshot.groups);
+					complete = true;
+				}
+				dtape_task_unlock_credentials(task.get());
+				if (!complete) return -EINVAL;
+				if (int status = lifetimeStatus(); status != 0) return status;
+			}
+		}
+		if (complete) {
+			result = snapshot;
+			return 0;
+		}
+		// Waiting on a retained old task is only a readiness hint. A task may
+		// have been replaced or the Process may have died; retry selection.
+		dtape_task_wait_for_credentials(task.get());
 	}
 };
 

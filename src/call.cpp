@@ -715,6 +715,35 @@ void DarlingServer::Call::CredentialTaint::processCall() {
 	_sendReply(code, value);
 };
 
+void DarlingServer::Call::ProcessInfo::processCall() {
+	int code = -ESRCH;
+	if (auto thread = _thread.lock()) {
+		if (auto caller = thread->process(); caller && !caller->isDead()) {
+			if (_body.size != sizeof(dserver_process_info_t)) {
+				code = -EINVAL;
+			} else if (!_body.info) {
+				code = -EFAULT;
+			} else if (auto entry = processRegistry().lookupEntryByNSID(_body.id)) {
+				// Like TaskIs64Bit, this only exposes basic identity of a guest
+				// in this server's registry. It does not grant a task port or
+				// relax the separate task-port and native procfs checks.
+				auto target = *entry;
+				if (_body.expected_eternal_id == DSERVER_PROCESS_INFO_ANY_ID ||
+					_body.expected_eternal_id == target->eternalID()) {
+					dserver_process_info_t info;
+					code = target->credentialSnapshot(info);
+					if (code == 0) {
+						int error = 0;
+						if (!caller->writeMemory(_body.info, &info, sizeof(info), &error))
+							code = -(error ? error : EFAULT);
+					}
+				}
+			}
+		}
+	}
+	_sendReply(code);
+};
+
 void DarlingServer::Call::SetThreadHandles::processCall() {
 	int code = 0;
 
