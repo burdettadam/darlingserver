@@ -34,10 +34,11 @@ separate integration work.
 directory on that mount. It uses `openat2` with `RESOLVE_BENEATH`,
 `RESOLVE_NO_MAGICLINKS` and `RESOLVE_NO_XDEV`, and returns an owned close-on-exec
 `O_PATH` reference. Following the final symlink is explicit; no-follow can retain
-the symlink itself, including a dangling link. Absolute names, escaping symlinks
-or parent traversals, and mount crossings fail; an internal `a/../b` traversal
-that stays beneath the supplied directory is permitted. This native operation does not
-replace vchroot's guest case lookup or guest absolute-symlink semantics.
+the symlink itself, including a dangling link. Absolute names, symlink escapes,
+escaping parent traversals, and mount crossings fail; an internal `a/../b`
+traversal that stays beneath the supplied directory is permitted. This native
+operation does not replace vchroot's guest case lookup or guest absolute-symlink
+semantics.
 
 All methods return zero or negative native errno. Failed operations leave
 outputs unchanged. Missing syscalls or required metadata produce an error;
