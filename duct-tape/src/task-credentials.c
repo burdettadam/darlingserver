@@ -9,6 +9,25 @@ static bool credentials_differ(const dtape_credentials_t* before, const dtape_cr
 		before->effective_gid != after->effective_gid || before->saved_gid != after->saved_gid;
 }
 
+// The caller holds the credential lock, or is initializing an unpublished task.
+// Keep non-identity audit fields intact; they are not derived from the six IDs.
+static bool update_token_ids(dtape_task_t* task) {
+	const dtape_credentials_t* ids = &task->credentials;
+	bool changed = task->xnu_task.sec_token.val[0] != ids->effective_uid ||
+		task->xnu_task.sec_token.val[1] != ids->effective_gid ||
+		task->xnu_task.audit_token.val[1] != ids->effective_uid ||
+		task->xnu_task.audit_token.val[2] != ids->effective_gid ||
+		task->xnu_task.audit_token.val[3] != ids->real_uid ||
+		task->xnu_task.audit_token.val[4] != ids->real_gid;
+	task->xnu_task.sec_token.val[0] = ids->effective_uid;
+	task->xnu_task.sec_token.val[1] = ids->effective_gid;
+	task->xnu_task.audit_token.val[1] = ids->effective_uid;
+	task->xnu_task.audit_token.val[2] = ids->effective_gid;
+	task->xnu_task.audit_token.val[3] = ids->real_uid;
+	task->xnu_task.audit_token.val[4] = ids->real_gid;
+	return changed;
+}
+
 dtape_credential_status_t dtape_task_credentials_locked(dtape_task_t* task, uint32_t operation,
 	uint32_t first, uint32_t second, dtape_credentials_t* credentials, bool* publish) {
 	dtape_credential_status_t status = dtape_credential_success;
@@ -48,19 +67,8 @@ dtape_credential_status_t dtape_task_credentials_locked(dtape_task_t* task, uint
 			// ID change sticky until a qualifying exec. A no-op is not a change.
 			// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/issetugid.2.html
 			task->credentials_tainted |= credentials_differ(&task->credentials, &next);
-			*publish = task->xnu_task.sec_token.val[0] != next.effective_uid ||
-				task->xnu_task.sec_token.val[1] != next.effective_gid ||
-				task->xnu_task.audit_token.val[1] != next.effective_uid ||
-				task->xnu_task.audit_token.val[2] != next.effective_gid ||
-				task->xnu_task.audit_token.val[3] != next.real_uid ||
-				task->xnu_task.audit_token.val[4] != next.real_gid;
 			task->credentials = next;
-			task->xnu_task.sec_token.val[0] = next.effective_uid;
-			task->xnu_task.sec_token.val[1] = next.effective_gid;
-			task->xnu_task.audit_token.val[1] = next.effective_uid;
-			task->xnu_task.audit_token.val[2] = next.effective_gid;
-			task->xnu_task.audit_token.val[3] = next.real_uid;
-			task->xnu_task.audit_token.val[4] = next.real_gid;
+			*publish = update_token_ids(task);
 		}
 	}
 
@@ -111,6 +119,18 @@ void dtape_task_initialize_credentials(dtape_task_t* task, dtape_task_t* parent)
 		task->xnu_task.sec_token = KERNEL_SECURITY_TOKEN;
 		task->xnu_task.audit_token = KERNEL_AUDIT_TOKEN;
 	}
+	// This entry point always initializes a guest, including a parentless root
+	// task or a child copied from the kernel. Neither PID nor parent selects role.
+	update_token_ids(task);
+	task->xnu_task.audit_token.val[5] = task->saved_pid;
+}
+
+void dtape_task_initialize_kernel_credentials(dtape_task_t* task) {
+	// Only the server's explicit kernel-construction path calls this initializer.
+	task->credentials = (dtape_credentials_t){0};
+	task->credentials_tainted = false;
+	task->xnu_task.sec_token = KERNEL_SECURITY_TOKEN;
+	task->xnu_task.audit_token = KERNEL_AUDIT_TOKEN;
 	task->xnu_task.audit_token.val[5] = task->saved_pid;
 }
 
@@ -166,25 +186,23 @@ void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_ui
 	if (old_gid) {
 		*old_gid = task->credentials.effective_gid;
 	}
-	// Preserve the legacy RPC's collapsed identity and permissive policy until
-	// clients use separate credential operations. -1 alone means unchanged;
-	// other negative values carry valid unsigned IDs, including nobody (-2).
+	// This internal helper retains collapsed IDs and previous-value returns.
+	// Guest legacy RPC writes remain rejected. -1 alone means unchanged; other
+	// negative values carry valid unsigned IDs, including nobody (-2).
 	if (new_uid != -1) {
 		task->credentials.real_uid = (uint32_t)new_uid;
 		task->credentials.effective_uid = (uint32_t)new_uid;
 		task->credentials.saved_uid = (uint32_t)new_uid;
-		task->xnu_task.audit_token.val[1] = (uint32_t)new_uid;
 	}
 	if (new_gid != -1) {
 		task->credentials.real_gid = (uint32_t)new_gid;
 		task->credentials.effective_gid = (uint32_t)new_gid;
 		task->credentials.saved_gid = (uint32_t)new_gid;
-		task->xnu_task.audit_token.val[2] = (uint32_t)new_gid;
 	}
 	task->credentials_tainted |= credentials_differ(&previous, &task->credentials);
-	// Keep the legacy security token and real-ID audit fields unchanged here.
-	// Aligning those views also changes Mach authorization and belongs with
-	// the coordinated activation of separate credential operations.
+	if (new_uid != -1 || new_gid != -1) {
+		update_token_ids(task);
+	}
 	task_unlock(&task->xnu_task);
 
 	if (new_uid != -1 || new_gid != -1) {

@@ -17,8 +17,9 @@ typedef struct dtape_credentials {
 	uint32_t saved_gid;
 } dtape_credentials_t;
 
-// Legacy collapsed-ID interface. Returns the previous effective IDs. -1 leaves
-// that tuple unchanged; every other bit pattern, including -2, is an ID.
+// Internal collapsed-ID interface; guest legacy RPC writes are rejected.
+// Returns previous effective IDs and projects mutations into coherent tokens.
+// -1 leaves that tuple unchanged; every other bit pattern, including -2, is an ID.
 void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_uid, int* old_gid);
 
 // Copies all six IDs under the task lock. The caller holds a reference to task.

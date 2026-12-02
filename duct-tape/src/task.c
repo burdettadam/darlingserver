@@ -27,6 +27,11 @@ extern void vm_map_copy_discard(vm_map_copy_t copy);
 
 task_t kernel_task = NULL;
 
+// Kernel role is selected only by the internal initialization call below, never
+// by a request's PID, parent pointer or effective credentials.
+static dtape_task_t* dtape_task_create_internal(dtape_task_t* parent_task, uint32_t nsid,
+	void* context, dserver_rpc_architecture_t architecture, bool is_kernel);
+
 void dtape_task_init(void) {
 	// this will assign to kernel_task
 	dserver_rpc_architecture_t arch = dserver_rpc_architecture_invalid;
@@ -43,27 +48,33 @@ void dtape_task_init(void) {
 	#error Unknown architecture
 #endif
 
-	if (!dtape_task_create(NULL, 0, NULL, arch)) {
+	if (kernel_task) {
+		panic("The kernel task has already been initialized");
+	}
+	if (!dtape_task_create_internal(NULL, 0, NULL, arch, true)) {
 		panic("Failed to create kernel task");
 	}
 };
 
 dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* context, dserver_rpc_architecture_t architecture) {
-	if (parent_task == NULL && nsid == 0 && kernel_task) {
-		dtape_task_t* task = dtape_task_for_xnu_task(kernel_task);
+	return dtape_task_create_internal(parent_task, nsid, context, architecture, false);
+};
 
-		// don't acquire an additional reference;
-		// the managing Task instance acquires ownership of the kernel task
-		//task_reference(kernel_task);
-
-		if (task->context) {
-			panic("The kernel task already has a context");
-		} else {
-			task->context = context;
-		}
-		return task;
+dtape_task_t* dtape_task_attach_kernel_context(void* context) {
+	if (!kernel_task || !context) {
+		panic("Kernel context attachment requires an initialized kernel task and context");
 	}
+	dtape_task_t* task = dtape_task_for_xnu_task(kernel_task);
+	if (task->context) {
+		panic("The kernel task already has a context");
+	}
+	// The tagged kernel Process takes the existing owning reference, as before.
+	task->context = context;
+	return task;
+};
 
+static dtape_task_t* dtape_task_create_internal(dtape_task_t* parent_task, uint32_t nsid,
+	void* context, dserver_rpc_architecture_t architecture, bool is_kernel) {
 	dtape_task_t* task = malloc(sizeof(dtape_task_t));
 	if (!task) {
 		return NULL;
@@ -113,7 +124,11 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 		ipc_importance_task_release(imp);
 	}
 
-	dtape_task_initialize_credentials(task, parent_task);
+	if (is_kernel) {
+		dtape_task_initialize_kernel_credentials(task);
+	} else {
+		dtape_task_initialize_credentials(task, parent_task);
+	}
 
 	if (architecture == dserver_rpc_architecture_x86_64 || architecture == dserver_rpc_architecture_arm64) {
 		task_set_64Bit_addr(&task->xnu_task);
@@ -128,7 +143,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 
 	dtape_psynch_task_init(task);
 
-	if (parent_task == NULL && nsid == 0) {
+	if (is_kernel) {
 		if (kernel_task) {
 			panic("Another kernel task has been created");
 		}

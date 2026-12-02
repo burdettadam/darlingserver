@@ -1,0 +1,297 @@
+// Execute task.c's actual creation/attachment functions and task-credentials.c.
+// Native IPC, VM, scheduler and reference objects are host stand-ins; see
+// tests/task-construction.md for the exact boundary and negative control.
+#include <darlingserver/duct-tape/task.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+const security_token_t KERNEL_SECURITY_TOKEN = {{0, 1}};
+const audit_token_t KERNEL_AUDIT_TOKEN = {{0}};
+static int failures, checks;
+#define CHECK(condition, message) do { \
+	int passed = !!(condition); ++checks; \
+	printf("%s %s\n", passed ? "PASS" : "FAIL", message); \
+	if (!passed) ++failures; \
+} while (0)
+
+static dtape_task_t* allocations[32];
+static size_t allocation_count;
+static bool fail_next_allocation;
+static unsigned int reference_acquisitions;
+static jmp_buf* panic_target;
+static char panic_message[160];
+
+static _Noreturn void panic(const char* format, ...) {
+	va_list args;
+	va_start(args, format);
+	vsnprintf(panic_message, sizeof(panic_message), format, args);
+	va_end(args);
+	if (panic_target) longjmp(*panic_target, 1);
+	abort();
+}
+
+static void* task_allocation(size_t size) {
+	if (fail_next_allocation) { fail_next_allocation = false; return NULL; }
+	if (size != sizeof(dtape_task_t) || allocation_count == 32) abort();
+	dtape_task_t* task = malloc(size);
+	if (!task) abort();
+	memset(task, 0xa5, size);
+	task->notifications = 0;
+	allocations[allocation_count++] = task;
+	return task;
+}
+
+static void fixture_mutex_init(pthread_mutex_t* mutex) {
+	pthread_mutexattr_t attr;
+	if (pthread_mutexattr_init(&attr) != 0 ||
+		pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK) != 0 ||
+		pthread_mutex_init(mutex, &attr) != 0) abort();
+	pthread_mutexattr_destroy(&attr);
+}
+static void dtape_mutex_init(pthread_mutex_t* mutex) { fixture_mutex_init(mutex); }
+static void dtape_condvar_init(pthread_cond_t* condition) {
+	if (pthread_cond_init(condition, NULL) != 0) abort();
+}
+static void lck_mtx_init(pthread_mutex_t* mutex, void* group, void* attributes) {
+	(void)group; (void)attributes; fixture_mutex_init(mutex);
+}
+static void os_ref_init(unsigned int* count, void* group) { (void)group; *count = 1; }
+static void queue_init(unsigned int* queue) { *queue = 0; }
+static struct fixture_map* dtape_vm_map_create(dtape_task_t* task) {
+	(void)task;
+	struct fixture_map* map = calloc(1, sizeof(*map));
+	if (!map) abort();
+	return map;
+}
+static void ipc_task_init(task_t task, task_t parent) {
+	(void)parent; task->ipc_initialized = true;
+}
+static void task_importance_init_from_parent(task_t task, task_t parent) {
+	(void)task; (void)parent;
+}
+typedef task_t ipc_importance_task_t;
+static ipc_importance_task_t ipc_importance_for_task(task_t task, bool donate) {
+	(void)donate; task->task_imp_base = task; return task;
+}
+static void ipc_importance_task_release(ipc_importance_task_t importance) { (void)importance; }
+static void task_set_64Bit_addr(task_t task) { task->addr64 = true; }
+static void task_set_64Bit_data(task_t task) { task->data64 = true; }
+static void ipc_task_enable(task_t task) {
+	if (!task->ipc_initialized) abort();
+	task->enabled_security = task->sec_token;
+	task->enabled_audit = task->audit_token;
+	task->ipc_enabled = true;
+}
+static void dtape_psynch_task_init(dtape_task_t* task) { (void)task; }
+static dtape_eternal_id_t task_eternal_id(void* context) { return context ? 123 : UINT64_MAX; }
+static const struct { dtape_eternal_id_t (*task_eternal_id)(void*); } fixture_hooks = {task_eternal_id};
+#define dtape_hooks (&fixture_hooks)
+#define TASK_UNSPECIFIED 0
+#define LCK_GRP_NULL NULL
+#define LCK_ATTR_NULL NULL
+#define IIT_NULL NULL
+#define VM_MAX_ADDRESS UINT32_MAX
+
+// These expose any extra reference the real attachment code might acquire.
+void task_reference(task_t task) { ++task->ref_count; ++reference_acquisitions; }
+void dtape_task_retain(dtape_task_t* task) { task_reference(&task->xnu_task); }
+void dtape_sq_task_tokens_changed(dtape_task_t* task) {
+	task_lock(&task->xnu_task);
+	++task->notifications;
+	task_unlock(&task->xnu_task);
+}
+
+dtape_task_t* dtape_task_create(dtape_task_t*, uint32_t, void*, dserver_rpc_architecture_t);
+#define malloc task_allocation
+#include TASK_CONSTRUCTION_INC
+#undef malloc
+
+static dserver_rpc_architecture_t native_architecture(void) {
+#if __x86_64__
+	return dserver_rpc_architecture_x86_64;
+#elif __i386__
+	return dserver_rpc_architecture_i386;
+#elif __aarch64__
+	return dserver_rpc_architecture_arm64;
+#elif __arm__
+	return dserver_rpc_architecture_arm32;
+#else
+#error Unsupported host architecture
+#endif
+}
+
+static dtape_task_t* attach_context(void* context) {
+#if TASK_CONSTRUCTION_SEPARATE_ATTACH
+	return dtape_task_attach_kernel_context(context);
+#else
+	// Previous production API for the SAME trusted context-attachment operation.
+	// This adapter adds no policy; every assertion below remains enabled.
+	return dtape_task_create(NULL, 0, context, native_architecture());
+#endif
+}
+
+static bool guest_tokens_match(const dtape_task_t* task) {
+	const dtape_credentials_t* ids = &task->credentials;
+	return task->xnu_task.sec_token.val[0] == ids->effective_uid &&
+		task->xnu_task.sec_token.val[1] == ids->effective_gid &&
+		task->xnu_task.audit_token.val[1] == ids->effective_uid &&
+		task->xnu_task.audit_token.val[2] == ids->effective_gid &&
+		task->xnu_task.audit_token.val[3] == ids->real_uid &&
+		task->xnu_task.audit_token.val[4] == ids->real_gid &&
+		task->xnu_task.audit_token.val[5] == task->saved_pid;
+}
+static bool enabled_with_final_tokens(const dtape_task_t* task) {
+	return task->xnu_task.ipc_enabled &&
+		memcmp(&task->xnu_task.enabled_security, &task->xnu_task.sec_token, sizeof(security_token_t)) == 0 &&
+		memcmp(&task->xnu_task.enabled_audit, &task->xnu_task.audit_token, sizeof(audit_token_t)) == 0;
+}
+static bool kernel_tokens_match(const dtape_task_t* task) {
+	return memcmp(&task->xnu_task.sec_token, &KERNEL_SECURITY_TOKEN, sizeof(security_token_t)) == 0 &&
+		memcmp(&task->xnu_task.audit_token, &KERNEL_AUDIT_TOKEN, sizeof(audit_token_t)) == 0;
+}
+
+static int kernel_context, other_context;
+static void initialize_kernel(void) { dtape_task_init(); }
+static void attach_nonnull(void) { (void)attach_context(&kernel_context); }
+static void attach_null(void) { (void)attach_context(NULL); }
+static void attach_other(void) { (void)attach_context(&other_context); }
+static void expect_panic(void (*operation)(void), const char* message) {
+	jmp_buf expected;
+	jmp_buf* previous = panic_target;
+	panic_target = &expected;
+	if (setjmp(expected) == 0) { operation(); CHECK(false, message); }
+	else CHECK(true, message);
+	panic_target = previous;
+}
+
+static void test_kernel_attachment(void) {
+	expect_panic(attach_nonnull, "kernel attachment requires prior explicit initialization");
+	CHECK(!kernel_task && allocation_count == 0, "premature attachment does not allocate or publish a task");
+	dtape_task_init();
+	dtape_task_t* kernel = dtape_task_for_xnu_task(kernel_task);
+	CHECK(kernel && kernel->saved_pid == 0 && !kernel->context && kernel_tokens_match(kernel),
+		"explicit initialization creates the distinguished kernel task without a Process context");
+	CHECK(enabled_with_final_tokens(kernel), "kernel identity is initialized before IPC enablement");
+	size_t original_allocations = allocation_count;
+	unsigned int original_references = kernel->xnu_task.ref_count;
+	unsigned int original_acquisitions = reference_acquisitions;
+	expect_panic(initialize_kernel, "repeated kernel initialization is rejected");
+	expect_panic(attach_null, "a NULL kernel Process context is rejected");
+	CHECK(kernel_task == &kernel->xnu_task && !kernel->context && allocation_count == original_allocations,
+		"rejected initialization and attachment preserve the kernel object");
+	dtape_task_t* attached = attach_context(&kernel_context);
+	CHECK(attached == kernel && kernel->context == &kernel_context && allocation_count == original_allocations,
+		"trusted attachment transfers the existing kernel object without allocation");
+	CHECK(kernel->xnu_task.ref_count == original_references && reference_acquisitions == original_acquisitions && kernel_tokens_match(kernel),
+		"attachment preserves the original owning reference and distinguished identity");
+	expect_panic(attach_other, "a second kernel Process context is rejected");
+	CHECK(kernel->context == &kernel_context && kernel_task == &kernel->xnu_task && kernel_tokens_match(kernel),
+		"repeated attachment cannot replace the context or alter kernel tokens");
+}
+
+static void test_guest_before_kernel(void) {
+	dtape_task_t* guest = dtape_task_create(NULL, 0, &other_context, native_architecture());
+	CHECK(guest && guest->context == &other_context && !kernel_task,
+		"a zero-NSID public creation before kernel startup remains an independent guest");
+	CHECK(guest_tokens_match(guest) && enabled_with_final_tokens(guest),
+		"that guest has coherent identity before its IPC space is enabled");
+}
+
+static void test_guest_before_attachment(void) {
+	dtape_task_init();
+	dtape_task_t* kernel = dtape_task_for_xnu_task(kernel_task);
+	dtape_task_t* guest = dtape_task_create(NULL, 0, NULL, native_architecture());
+	CHECK(guest != kernel && kernel_task == &kernel->xnu_task && !kernel->context,
+		"zero-NSID guest creation cannot claim an initialized but unattached kernel task");
+	CHECK(!guest->context && guest_tokens_match(guest) && enabled_with_final_tokens(guest),
+		"a NULL-context guest still follows the guest identity initializer");
+	CHECK(attach_context(&kernel_context) == kernel && kernel->context == &kernel_context && !guest->context,
+		"later trusted attachment updates only the kernel object's context");
+}
+
+static void test_guest_after_kernel(void) {
+	dtape_task_init();
+	dtape_task_t* kernel = attach_context(&kernel_context);
+	unsigned int original_references = kernel->xnu_task.ref_count;
+	const uint32_t ids[] = {1, 42, UINT32_MAX, 0};
+	for (size_t index = 0; index < sizeof(ids) / sizeof(ids[0]); ++index) {
+		dtape_task_t* guest = dtape_task_create(NULL, ids[index], &other_context, native_architecture());
+		CHECK(guest != kernel && kernel_task == &kernel->xnu_task && kernel->context == &kernel_context,
+			"a parentless public creation never aliases or recontextualizes the kernel");
+		CHECK(guest->saved_pid == ids[index] && guest_tokens_match(guest) && enabled_with_final_tokens(guest),
+			"public creation records the requested NSID with coherent guest tokens");
+	}
+	CHECK(kernel_tokens_match(kernel) && kernel->xnu_task.ref_count == original_references,
+		"all guest creations preserve the distinguished kernel object and owning reference");
+}
+
+static void test_parent_and_replacement(void) {
+	dtape_task_init();
+	dtape_task_t* kernel = attach_context(&kernel_context);
+	dtape_task_t* parent = dtape_task_create(kernel, 50, &other_context, native_architecture());
+	CHECK(parent != kernel && guest_tokens_match(parent) && enabled_with_final_tokens(parent) && kernel_tokens_match(kernel),
+		"a guest copied from the kernel receives guest tokens without changing the kernel");
+	dtape_task_uidgid(parent, 501, 20, NULL, NULL);
+	parent->xnu_task.audit_token.val[0] = 91;
+	parent->xnu_task.audit_token.val[6] = 92;
+	parent->xnu_task.audit_token.val[7] = 93;
+	dtape_task_t* child = dtape_task_create(parent, 51, &other_context, native_architecture());
+	dtape_task_t* replacement = dtape_task_create(parent, 50, &other_context, native_architecture());
+	CHECK(child != parent && replacement != parent && child != replacement &&
+		guest_tokens_match(child) && guest_tokens_match(replacement) &&
+		child->credentials.effective_uid == 501 && replacement->credentials.effective_gid == 20,
+		"child and same-NSID replacement creation keep the parent's authoritative guest identity");
+	CHECK(child->credentials_tainted && replacement->credentials_tainted &&
+		child->xnu_task.audit_token.val[0] == 91 && replacement->xnu_task.audit_token.val[6] == 92 &&
+		replacement->xnu_task.audit_token.val[7] == 93 && enabled_with_final_tokens(child) && enabled_with_final_tokens(replacement),
+		"guest creation preserves taint and unrelated audit words before IPC enablement");
+	CHECK(kernel_task == &kernel->xnu_task && kernel->context == &kernel_context && kernel_tokens_match(kernel),
+		"guest inheritance and replacement leave kernel role and identity intact");
+}
+
+static void test_allocation_failures(void) {
+	fail_next_allocation = true;
+	expect_panic(initialize_kernel, "kernel allocation failure is reported through the existing fatal path");
+	CHECK(!kernel_task && allocation_count == 0, "failed kernel allocation publishes no task");
+	dtape_task_init();
+	dtape_task_t* kernel = attach_context(&kernel_context);
+	fail_next_allocation = true;
+	CHECK(dtape_task_create(NULL, 0, &other_context, native_architecture()) == NULL,
+		"failed guest allocation returns NULL instead of returning the kernel task");
+	CHECK(allocation_count == 1 && kernel_task == &kernel->xnu_task && kernel->context == &kernel_context && kernel_tokens_match(kernel),
+		"guest allocation failure preserves kernel storage, context and tokens");
+}
+
+static void run_case(void (*test)(void), const char* name) {
+	jmp_buf unexpected;
+	panic_target = &unexpected;
+	if (setjmp(unexpected) == 0) test();
+	else { ++checks; ++failures; printf("FAIL %s: unexpected panic: %s\n", name, panic_message); }
+	panic_target = NULL;
+	for (size_t index = 0; index < allocation_count; ++index) {
+		dtape_task_t* task = allocations[index];
+		if (pthread_mutex_destroy(&task->xnu_task.lock) != 0 ||
+			pthread_mutex_destroy(&task->dyld_info_lock) != 0 ||
+			pthread_cond_destroy(&task->dyld_info_condvar) != 0) abort();
+		free(task->xnu_task.map);
+		free(task);
+	}
+	allocation_count = 0;
+	reference_acquisitions = 0;
+	fail_next_allocation = false;
+	kernel_task = NULL;
+}
+
+int main(void) {
+	run_case(test_kernel_attachment, "kernel attachment");
+	run_case(test_guest_before_kernel, "guest before kernel");
+	run_case(test_guest_before_attachment, "guest before attachment");
+	run_case(test_guest_after_kernel, "guest after kernel");
+	run_case(test_parent_and_replacement, "parent and replacement");
+	run_case(test_allocation_failures, "allocation failures");
+	printf("%s (%d failures, %d checks)\n", failures ? "FAILED" : "OK", failures, checks);
+	fflush(stdout);
+	return failures != 0;
+}

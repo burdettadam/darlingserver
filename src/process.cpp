@@ -172,7 +172,7 @@ DarlingServer::Process::Process(KernelProcessConstructorTag tag):
 	#error Unknown architecture
 #endif
 	_resetCodeSigningState();
-	_dtapeTask = dtape_task_create(nullptr, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
+	_dtapeTask = dtape_task_attach_kernel_context(this);
 };
 
 DarlingServer::Process::~Process() {

@@ -60,8 +60,8 @@ an unrelated or permanently discarded identity.
 
 The operation preserves unrelated audit fields. Changed tokens are published
 to shared queues after dropping the task lock, matching that notification's
-locking contract. A query alone does not alter the preparation branch's legacy
-token behavior; an accepted typed setter aligns its process's token fields.
+locking contract. A query alone never repairs stored tokens, even if a fixture
+deliberately makes them stale; an accepted typed setter aligns the token fields.
 
 `Process::credentials` retains and selects the task under a shared Process
 lock. It tries the task credential lock without suspending and, on success,
@@ -119,12 +119,13 @@ the preceding operations implementation, which retained the old task but
 released the Process lock before applying its transition.
 
 These tests use a real pthread lock and the actual task operation implementation;
-they do not run a server or guest. The pending token-activation diagnostic calls
-the internal legacy helper directly and is still expected to fail; it does not
-use the closed legacy RPC mutation route. Its target token values conflict with
-the retained preparation expectations, as explained in the
-[activation contract audit](task-credentials.md#current-token-activation-contract).
-No tests are inverted or disabled to turn that failure into success.
+they do not run a server or guest. The token-activation diagnostic calls the
+internal legacy helper directly, without using the closed legacy RPC mutation
+route. Its three failures at `f49bb609` are retained in the
+[baseline audit](task-credentials.md#current-token-activation-contract). The
+separate [coherence change](credential-token-coherence.md) fixes those causes
+with this failing fixture unchanged and explicitly migrates the older passing
+preparation expectations. No test is inverted or disabled.
 
 The [legacy `uidgid` RPC](legacy-uidgid.md) now rejects writes and keeps its
 read-only query on the checked Process path; the paired client must also reject
@@ -134,8 +135,9 @@ Mach authorization paths, reserve fork-time state, finish the child check-in
 failure protocol, and implement trusted set-ID exec, taint and group behavior.
 The current retained task protects storage across parent replacement, not the
 credential state at the instant of a guest fork. Mixing new operations with the
-internal legacy writer can also restore the old inconsistent token view. These
-are required activation dependencies, not accepted compatibility exceptions.
+internal legacy writer produced inconsistent tokens at `f49bb609`; the separate
+coherence change now aligns them. The remaining lifecycle requirements are
+activation dependencies, not accepted compatibility exceptions.
 
 The separate [token-reader fix](credential-token-readers.md) supplies coherent
 Mach token snapshots and effective-UID authorization reads for the compiled

@@ -49,11 +49,15 @@ typedef void (*dtape_kqchan_mach_port_notification_callback_f)(void* context);
 #define DTAPE_KERNEL_THREAD_ID_THRESHOLD (1ULL << 22)
 
 /**
- * Creates a new duct-tape task. The caller receives a reference on the new task.
+ * Creates a new guest duct-tape task. The caller receives a reference on it.
  *
- * An @p nsid value of `0` indicates the task being created is the kernel task.
+ * A zero @p nsid or missing parent never selects the kernel task. Kernel
+ * construction is private to initialization; its tagged Process attaches below.
  */
 dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* context, dserver_rpc_architecture_t architecture);
+// Attaches the trusted KernelProcess context to the existing kernel task once.
+// Transfers the original owning reference; it does not acquire another one.
+dtape_task_t* dtape_task_attach_kernel_context(void* context);
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context);
 dtape_kqchan_mach_port_t* dtape_kqchan_mach_port_create(dtape_task_t* owning_task, uint32_t port, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, dtape_kqchan_mach_port_notification_callback_f notification_callback, void* context);
 dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* owning_task, int initial_value);

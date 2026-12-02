@@ -3,8 +3,9 @@
 This separate behavior fix builds on the typed credential operation branch.
 It copies each pair of Mach sender tokens under the same task lock that protects
 credential writes. Exception-port registration uses the authoritative effective
-UID under that lock, rather than a security token that the legacy setter can
-leave at its initial kernel value.
+UID under that lock. The preparation implementation could leave the legacy
+setter's token at its initial kernel value; the later [coherence change](credential-token-coherence.md)
+repairs that writer without changing this reader's authority or locking.
 
 The effective UID determines privilege; a real or saved UID of zero does not
 make an effective UID of 501 privileged. This follows the public
@@ -62,7 +63,7 @@ Run `tests/run-host.sh credential_token_readers` or CTest
 `darlingserver_credential_token_readers`. This reuses the existing credential
 fixture, pthread task lock, actual credential writers and actual new readers.
 
-The cases check full-token preservation, optional outputs, a stale legacy root
+The cases check full-token preservation, optional outputs, an explicitly stale root
 token, distinct real/saved versus effective IDs, saved-root restoration and high
 unsigned IDs. A deterministic transaction test pauses a locked writer after
 updating only the security token. A lock-attempt hook in the pthread fixture
@@ -76,15 +77,14 @@ cases. That control deliberately changes the helper bodies; it is not a full
 runtime test of an older server revision. The host fixture does not compile the
 whole imported IPC implementation or prove a running guest's authorization.
 
-The stale-root case currently constructs its state by calling the internal
-legacy helper, then explicitly asserts that the security token stayed at root
-while the authoritative effective UID changed. That setup preserves the
-preparation policy. It conflicts with the pending activation fixture's
-expectation that the same helper align the security token. The authorization
-regression remains necessary, but the two phase-specific token policies cannot
-both become current production requirements. See the
-[activation contract audit](task-credentials.md#current-token-activation-contract)
-for the retained failures and required explicit reconciliation.
+At `f49bb609`, the stale-root case used the internal legacy helper's preparation
+behavior to create its adversarial state. The coherence change makes that helper
+align its tokens, so the reader test now injects the same stale kernel token
+explicitly while authoritative effective UID remains 501. It still requires
+unprivileged authorization, no read-side repair and no publication. Replacing
+only the authoritative UID read with the security-token UID fails two assertions
+in the migrated fixture. The [baseline audit](task-credentials.md#current-token-activation-contract)
+and [coherence evidence](credential-token-coherence.md) preserve the transition.
 
 ## Activation boundary
 
@@ -92,13 +92,13 @@ The original token-reader component did not itself close the legacy unrestricted
 setter or complete the other activation dependencies. In composed server
 `f49bb60910dc7661624235d4ab63b33e69efdc7d`, the separate legacy RPC closure and
 identity-reader repair leave no production caller of `dtape_task_uidgid`.
-Legacy `uidgid` RPC mutations remain rejected. Its failing activation fixture
-calls the internal helper directly; it is not evidence that that RPC route
-reopened.
+Legacy `uidgid` RPC mutations remain rejected. The activation fixture calls the
+internal helper directly; its new host pass does not exercise or reopen that
+RPC mutation route.
 
 Locked copying returns stored tokens and does not repair initial guest tokens
-or the internal legacy writer. Trusted kernel-versus-guest initialization and
-the conflicting preparation/activation expectations remain separate work.
+or the internal legacy writer. The separate coherence change handles those
+writers and distinguishes trusted kernel construction from guest creation.
 Fork-time reservations, trusted set-ID exec and complete pair semantics also
 remain unqualified by these reader tests.
 

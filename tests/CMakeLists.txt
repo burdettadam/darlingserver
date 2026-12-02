@@ -50,13 +50,29 @@ target_include_directories(dserver_fork_snapshot_test BEFORE PRIVATE ${host}/for
 target_compile_options(dserver_fork_snapshot_test PRIVATE $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
 set_tests_properties(darlingserver_fork_reservation darlingserver_fork_snapshot PROPERTIES TIMEOUT 20)
 
-# A known-failing activation contract, kept separate from state preparation.
-option(DSERVER_TEST_CREDENTIAL_TOKEN_ACTIVATION "Test pending credential-token alignment" OFF)
+# Standalone opt-in; integration enables this token-coherence contract as a required gate.
+option(DSERVER_TEST_CREDENTIAL_TOKEN_ACTIVATION "Test required credential-token coherence contract" OFF)
 if (DSERVER_TEST_CREDENTIAL_TOKEN_ACTIVATION)
 	dserver_host_test(task_credential_tokens SOURCES ${host}/task_credential_tokens_test.c ${root}/duct-tape/src/task-credentials.c)
 	target_include_directories(dserver_task_credential_tokens_test BEFORE PRIVATE ${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
 	target_compile_options(dserver_task_credential_tokens_test PRIVATE -std=gnu11)
 endif()
+
+# Actual task creation/attachment routing with host IPC/VM objects and real credentials.
+add_custom_command(
+	OUTPUT ${gen}/task_construction.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh ${host}/task-construction-inc.sh ${root} ${gen}/task_construction.inc
+	DEPENDS ${host}/task-construction-inc.sh ${root}/duct-tape/src/task.c
+	VERBATIM
+)
+dserver_host_test(task_construction SOURCES ${host}/task_construction_test.c
+	${root}/duct-tape/src/task-credentials.c ${gen}/task_construction.inc)
+target_include_directories(dserver_task_construction_test BEFORE PRIVATE
+	${host}/task-construction-stubs ${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
+target_compile_definitions(dserver_task_construction_test PRIVATE TASK_CONSTRUCTION_INC="${gen}/task_construction.inc")
+target_compile_options(dserver_task_construction_test PRIVATE -std=gnu11)
+set_tests_properties(darlingserver_task_construction PROPERTIES TIMEOUT 20)
 
 dserver_host_test(logging TEMP_DIR SOURCES ${host}/logging_test.cpp ${root}/src/logging.cpp)
 # stand-in server, process and thread headers, ahead of the real ones

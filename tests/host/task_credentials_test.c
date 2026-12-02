@@ -1,5 +1,5 @@
 // Tests the real task-credentials.c with a pthread task lock. Public contracts and
-// the boundary of this preparation step are recorded in tests/task-credentials.md.
+// the activation boundary are recorded in tests/task-credentials.md.
 #include <darlingserver/duct-tape/task.h>
 #include <darlingserver/rpc-supplement.h>
 #include <stdio.h>
@@ -24,7 +24,7 @@ void dtape_sq_task_tokens_changed(dtape_task_t* task) {
 	task_unlock(&task->xnu_task);
 }
 
-static void new_task(dtape_task_t* task, uint32_t pid, dtape_task_t* parent) {
+static void prepare_task(dtape_task_t* task, uint32_t pid) {
 	memset(task, 0, sizeof(*task));
 	task->saved_pid = pid;
 	pthread_mutexattr_t attributes;
@@ -32,6 +32,10 @@ static void new_task(dtape_task_t* task, uint32_t pid, dtape_task_t* parent) {
 		pthread_mutexattr_settype(&attributes, PTHREAD_MUTEX_ERRORCHECK) != 0 ||
 		pthread_mutex_init(&task->xnu_task.lock, &attributes) != 0) abort();
 	pthread_mutexattr_destroy(&attributes);
+}
+
+static void new_task(dtape_task_t* task, uint32_t pid, dtape_task_t* parent) {
+	prepare_task(task, pid);
 	dtape_task_initialize_credentials(task, parent);
 }
 
@@ -41,24 +45,41 @@ static int equal_credentials(const dtape_credentials_t* left, const dtape_creden
 		left->effective_gid == right->effective_gid && left->saved_gid == right->saved_gid;
 }
 
-static int legacy_effective_ids_match(const dtape_task_t* task) {
+static int credential_tokens_match(const dtape_task_t* task) {
 	const dtape_credentials_t* c = &task->credentials;
-	return task->xnu_task.audit_token.val[1] == c->effective_uid &&
+	return task->xnu_task.sec_token.val[0] == c->effective_uid &&
+		task->xnu_task.sec_token.val[1] == c->effective_gid &&
+		task->xnu_task.audit_token.val[1] == c->effective_uid &&
 		task->xnu_task.audit_token.val[2] == c->effective_gid &&
+		task->xnu_task.audit_token.val[3] == c->real_uid &&
+		task->xnu_task.audit_token.val[4] == c->real_gid &&
 		task->xnu_task.audit_token.val[5] == task->saved_pid;
 }
 
 static void test_initial_and_legacy_state(void) {
-	dtape_task_t task, kernel;
+	dtape_task_t task, kernel, zero_pid_guest;
 	dtape_credentials_t snapshot;
-	new_task(&kernel, 0, NULL);
+	prepare_task(&kernel, 0);
+	kernel.credentials_tainted = true;
+	dtape_task_initialize_kernel_credentials(&kernel);
 	CHECK(memcmp(&kernel.xnu_task.sec_token, &KERNEL_SECURITY_TOKEN, sizeof(KERNEL_SECURITY_TOKEN)) == 0,
 		"the kernel task retains its distinguished sender token");
+	const dtape_credentials_t root = {0};
+	CHECK(equal_credentials(&kernel.credentials, &root) && !kernel.credentials_tainted &&
+		memcmp(&kernel.xnu_task.audit_token, &KERNEL_AUDIT_TOKEN, sizeof(KERNEL_AUDIT_TOKEN)) == 0 && kernel.notifications == 0,
+		"explicit kernel initialization retains the kernel audit identity and initializes clean root state");
+	new_task(&zero_pid_guest, 0, NULL);
+	CHECK(equal_credentials(&zero_pid_guest.credentials, &root) && credential_tokens_match(&zero_pid_guest) &&
+		!zero_pid_guest.credentials_tainted && zero_pid_guest.notifications == 0,
+		"a parentless guest with PID zero still receives coherent guest tokens, not the kernel token");
 	new_task(&task, 42, &kernel);
 	dtape_task_get_credentials(&task, &snapshot);
-	const dtape_credentials_t root = {0};
 	CHECK(equal_credentials(&snapshot, &root), "the initial guest task starts with six root IDs");
-	CHECK(legacy_effective_ids_match(&task), "initial internal IDs match the legacy effective-ID audit fields");
+	CHECK(credential_tokens_match(&task) && !task.credentials_tainted && task.notifications == 0,
+		"a guest inheriting from the kernel derives both tokens from its guest IDs and records its PID");
+	task.xnu_task.audit_token.val[0] = 91;
+	task.xnu_task.audit_token.val[6] = 92;
+	task.xnu_task.audit_token.val[7] = 93;
 
 	int uid = -1, gid = -1;
 	dtape_task_uidgid(&task, 501, 20, &uid, &gid);
@@ -66,10 +87,10 @@ static void test_initial_and_legacy_state(void) {
 	dtape_task_get_credentials(&task, &snapshot);
 	const dtape_credentials_t legacy = {501, 501, 501, 20, 20, 20};
 	CHECK(equal_credentials(&snapshot, &legacy), "legacy updates preserve the client's collapsed identity");
-	CHECK(legacy_effective_ids_match(&task), "legacy updates still publish the effective-ID audit fields");
-	CHECK(memcmp(&task.xnu_task.sec_token, &KERNEL_SECURITY_TOKEN, sizeof(KERNEL_SECURITY_TOKEN)) == 0 &&
-		task.xnu_task.audit_token.val[3] == 0 && task.xnu_task.audit_token.val[4] == 0,
-		"preparation preserves legacy security-token and real-ID audit behavior");
+	CHECK(credential_tokens_match(&task), "legacy updates align security and audit effective and real IDs");
+	CHECK(task.xnu_task.audit_token.val[0] == 91 && task.xnu_task.audit_token.val[6] == 92 &&
+		task.xnu_task.audit_token.val[7] == 93,
+		"legacy token alignment preserves unrelated audit identity and session fields");
 	CHECK(task.notifications == 1, "a legacy update publishes the credential-token change");
 
 	dtape_task_uidgid(&task, -1, -1, &uid, &gid);
@@ -80,28 +101,35 @@ static void test_initial_and_legacy_state(void) {
 	dtape_task_get_credentials(&task, &snapshot);
 	const dtape_credentials_t nobody = {UINT32_MAX - 1, UINT32_MAX - 1, UINT32_MAX - 1, 20, 20, 20};
 	CHECK(equal_credentials(&snapshot, &nobody), "only minus one is a sentinel; nobody retains its unsigned ID");
-	CHECK(legacy_effective_ids_match(&task), "high unsigned IDs retain the legacy effective-ID token values");
+	CHECK(credential_tokens_match(&task), "high unsigned IDs remain coherent in every credential-token field");
 
 	dtape_task_uidgid(&task, -1, -2, NULL, NULL);
 	dtape_task_get_credentials(&task, &snapshot);
 	CHECK(snapshot.real_gid == UINT32_MAX - 1 && snapshot.effective_gid == UINT32_MAX - 1 &&
 		snapshot.saved_gid == UINT32_MAX - 1 && snapshot.real_uid == UINT32_MAX - 1,
 		"the same sentinel and unsigned-ID rules apply to groups");
+	CHECK(credential_tokens_match(&task), "high unsigned group IDs remain coherent in both tokens");
+	CHECK(equal_credentials(&kernel.credentials, &root) && !kernel.credentials_tainted &&
+		memcmp(&kernel.xnu_task.sec_token, &KERNEL_SECURITY_TOKEN, sizeof(KERNEL_SECURITY_TOKEN)) == 0 &&
+		memcmp(&kernel.xnu_task.audit_token, &KERNEL_AUDIT_TOKEN, sizeof(KERNEL_AUDIT_TOKEN)) == 0 && kernel.notifications == 0,
+		"guest initialization and updates do not alter the kernel task's distinguished identity");
 	pthread_mutex_destroy(&task.xnu_task.lock);
 	pthread_mutex_destroy(&kernel.xnu_task.lock);
+	pthread_mutex_destroy(&zero_pid_guest.xnu_task.lock);
 }
 
 static void test_task_copy_and_exec_state(void) {
 	dtape_task_t parent, child;
 	new_task(&parent, 50, NULL);
-	// A fixture with distinct IDs represents a process after the forthcoming
-	// typed operations. Legacy uidgid intentionally cannot express this state.
+	// Distinct IDs are an independent fixture; no privileged guest execution is claimed.
 	parent.credentials = (dtape_credentials_t){501, 0, 0, 20, 80, 80};
+	parent.credentials_tainted = true;
 	parent.xnu_task.sec_token = (security_token_t){{0, 80}};
 	parent.xnu_task.audit_token = (audit_token_t){{501, 0, 80, 501, 20, 50, 77, 88}};
 	new_task(&child, 51, &parent);
 	CHECK(equal_credentials(&child.credentials, &parent.credentials), "a child task snapshot preserves all six IDs");
-	CHECK(legacy_effective_ids_match(&child), "a child task snapshot retains effective IDs and records the child's PID");
+	CHECK(credential_tokens_match(&child) && child.credentials_tainted,
+		"a child task snapshot retains coherent tokens, taint and the child's PID");
 	CHECK(memcmp(&child.xnu_task.sec_token, &parent.xnu_task.sec_token, sizeof(security_token_t)) == 0 &&
 		child.xnu_task.audit_token.val[3] == 501 && child.xnu_task.audit_token.val[4] == 20,
 		"a child task snapshot preserves the parent's other credential-token fields");
@@ -116,10 +144,29 @@ static void test_task_copy_and_exec_state(void) {
 	dtape_task_credentials_on_exec(&child);
 	const dtape_credentials_t executed = {501, 502, 502, 20, 21, 21};
 	CHECK(equal_credentials(&child.credentials, &executed), "successful exec saves effective IDs and preserves real IDs");
-	CHECK(legacy_effective_ids_match(&child), "saving effective IDs on exec preserves the legacy audit fields");
+	CHECK(credential_tokens_match(&child) && child.credentials_tainted,
+		"saving effective IDs on exec preserves coherent tokens and known taint");
 	CHECK(parent.credentials.saved_uid == 0 && parent.credentials.saved_gid == 80,
 		"child exec does not alter the parent's saved IDs");
 	CHECK(child.notifications == 0, "saving IDs alone does not publish unchanged Mach tokens");
+	pthread_mutex_destroy(&child.xnu_task.lock);
+
+	// A historical or damaged parent token is not authoritative for a new guest.
+	// Keep the parent adversarial: initialization must normalize only the child.
+	parent.credentials = (dtape_credentials_t){501, 501, 501, 20, 20, 20};
+	parent.xnu_task.sec_token = KERNEL_SECURITY_TOKEN;
+	parent.xnu_task.audit_token.val[1] = parent.xnu_task.audit_token.val[2] = 0;
+	parent.xnu_task.audit_token.val[3] = parent.xnu_task.audit_token.val[4] = 0;
+	const security_token_t stale_security = parent.xnu_task.sec_token;
+	const audit_token_t stale_audit = parent.xnu_task.audit_token;
+	new_task(&child, 52, &parent);
+	CHECK(equal_credentials(&child.credentials, &parent.credentials) && credential_tokens_match(&child) &&
+		child.credentials_tainted && child.xnu_task.audit_token.val[0] == 501 &&
+		child.xnu_task.audit_token.val[6] == 77 && child.xnu_task.audit_token.val[7] == 88 && child.notifications == 0,
+		"guest inheritance derives identity fields from the locked credentials while preserving unrelated audit state");
+	CHECK(memcmp(&parent.xnu_task.sec_token, &stale_security, sizeof(stale_security)) == 0 &&
+		memcmp(&parent.xnu_task.audit_token, &stale_audit, sizeof(stale_audit)) == 0 && parent.notifications == 0,
+		"copying an adversarial parent snapshot does not repair or publish the parent's state");
 	pthread_mutex_destroy(&child.xnu_task.lock);
 	pthread_mutex_destroy(&parent.xnu_task.lock);
 }
@@ -152,7 +199,7 @@ static void test_concurrent_snapshot(void) {
 		dtape_task_get_credentials(&parent, &snapshot);
 		if (!coherent_pair(&snapshot)) snapshots_ok = 0;
 		dtape_task_initialize_credentials(&child, &parent);
-		if (!coherent_pair(&child.credentials) || !legacy_effective_ids_match(&child) || !child.credentials_tainted) child_copies_ok = 0;
+		if (!coherent_pair(&child.credentials) || !credential_tokens_match(&child) || !child.credentials_tainted) child_copies_ok = 0;
 	}
 	if (pthread_join(writer, NULL) != 0) abort();
 	CHECK(snapshots_ok, "concurrent readers never see a partially updated UID/GID tuple");
@@ -286,16 +333,35 @@ static void test_typed_lifecycle_and_publication(void) {
 	dtape_task_t task;
 	new_task(&task, 71, NULL);
 	dtape_credentials_t result;
-	// A read alone must not activate new token semantics for legacy clients.
-	dtape_task_uidgid(&task, 501, 20, NULL, NULL);
-	security_token_t legacy_token = task.xnu_task.sec_token;
+	// Deliberately inject stale tokens. Coherent production writers must not make
+	// the read-only/non-repair regression disappear by silently fixing its setup.
+	const dtape_credentials_t ordinary = {501, 501, 501, 20, 20, 20};
+	task.credentials = ordinary;
+	task.xnu_task.sec_token = KERNEL_SECURITY_TOKEN;
+	task.xnu_task.audit_token = (audit_token_t){{91, 0, 1, 0, 0, 71, 92, 93}};
+	const security_token_t stale_security = task.xnu_task.sec_token;
+	const audit_token_t stale_audit = task.xnu_task.audit_token;
+	int uid = -1, gid = -1;
+	dtape_task_uidgid(&task, -1, -1, &uid, &gid);
+	CHECK(uid == 501 && gid == 20 && equal_credentials(&task.credentials, &ordinary) &&
+		memcmp(&stale_security, &task.xnu_task.sec_token, sizeof(stale_security)) == 0 &&
+		memcmp(&stale_audit, &task.xnu_task.audit_token, sizeof(stale_audit)) == 0 &&
+		!task.credentials_tainted && task.notifications == 0,
+		"a read-only legacy query neither repairs adversarial tokens nor taints or publishes");
 	CHECK(dtape_task_credentials(&task, dserver_credential_get, 0, 0, &result) == dtape_credential_success &&
-		memcmp(&legacy_token, &task.xnu_task.sec_token, sizeof(legacy_token)) == 0,
-		"typed reads preserve the legacy token state during preparation");
+		equal_credentials(&result, &ordinary) && equal_credentials(&task.credentials, &ordinary) &&
+		memcmp(&stale_security, &task.xnu_task.sec_token, sizeof(stale_security)) == 0 &&
+		memcmp(&stale_audit, &task.xnu_task.audit_token, sizeof(stale_audit)) == 0 &&
+		!task.credentials_tainted && task.notifications == 0,
+		"typed GET remains read-only even when the stored security and audit tokens are stale");
 	CHECK(dtape_task_credentials(&task, dserver_credential_seteuid, 501, 0, &result) == dtape_credential_success &&
-		task.xnu_task.sec_token.val[0] == 501 && task.xnu_task.sec_token.val[1] == 20 &&
-		task.xnu_task.audit_token.val[3] == 501 && task.xnu_task.audit_token.val[4] == 20,
+		equal_credentials(&result, &ordinary) && credential_tokens_match(&task) &&
+		task.xnu_task.audit_token.val[0] == 91 && task.xnu_task.audit_token.val[6] == 92 &&
+		task.xnu_task.audit_token.val[7] == 93 && !task.credentials_tainted && task.notifications == 1,
 		"an accepted typed setter publishes aligned tokens even when IDs do not change");
+	CHECK(dtape_task_credentials(&task, dserver_credential_seteuid, 501, 0, &result) == dtape_credential_success &&
+		credential_tokens_match(&task) && !task.credentials_tainted && task.notifications == 1,
+		"a subsequent coherent no-op neither taints nor republishes tokens");
 	// An explicit fixture represents entry from a future validated set-ID exec.
 	task.credentials = (dtape_credentials_t){501, 0, 0, 20, 20, 20};
 	CHECK(dtape_task_credentials(&task, dserver_credential_seteuid, 501, 0, &result) == dtape_credential_success &&
@@ -330,9 +396,12 @@ static void test_typed_lifecycle_and_publication(void) {
 static void test_token_and_effective_uid_readers(void) {
 	dtape_task_t task;
 	new_task(&task, 70, NULL);
-	dtape_task_uidgid(&task, 501, 20, NULL, NULL);
-	CHECK(task.xnu_task.sec_token.val[0] == 0 && dtape_task_effective_uid(&task.xnu_task) == 501,
-		"a stale legacy kernel token does not grant effective root privilege");
+	// Preserve the stale-root authorization regression independently of any writer.
+	task.credentials = (dtape_credentials_t){501, 501, 501, 20, 20, 20};
+	task.xnu_task.sec_token = KERNEL_SECURITY_TOKEN;
+	CHECK(dtape_task_effective_uid(&task.xnu_task) == 501 &&
+		memcmp(&task.xnu_task.sec_token, &KERNEL_SECURITY_TOKEN, sizeof(KERNEL_SECURITY_TOKEN)) == 0 && task.notifications == 0,
+		"an explicitly stale kernel token neither grants effective root privilege nor gets repaired by the reader");
 	task.credentials.real_uid = task.credentials.saved_uid = 0;
 	CHECK(dtape_task_effective_uid(&task.xnu_task) == 501,
 		"real and saved root IDs do not grant effective root privilege");

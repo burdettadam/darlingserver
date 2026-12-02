@@ -55,6 +55,7 @@ static inline dtape_task_t* dtape_task_for_xnu_task(task_t task) {
 extern "C" {
 #endif
 void dtape_task_initialize_credentials(dtape_task_t* task, dtape_task_t* parent);
+void dtape_task_initialize_kernel_credentials(dtape_task_t* task);
 void dtape_task_copy_tokens(task_t task, security_token_t* security, audit_token_t* audit);
 uint32_t dtape_task_effective_uid(task_t task);
 #ifdef __cplusplus

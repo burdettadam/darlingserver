@@ -44,7 +44,10 @@ static dtape_task_t* dtape_task_for_xnu_task(task_t xnu_task) {
 };
 
 void dtape_task_init(void);
+// Initialize unpublished guest state. A missing parent does not imply kernel role.
 void dtape_task_initialize_credentials(dtape_task_t* task, dtape_task_t* parent);
+// Restricted to the explicit internal kernel-construction path.
+void dtape_task_initialize_kernel_credentials(dtape_task_t* task);
 
 // The caller keeps task alive and holds no task/IPC lock. Copy both Mach tokens
 // from one credential-lock snapshot; either output may be NULL.
