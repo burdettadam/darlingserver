@@ -409,3 +409,8 @@ set_tests_properties(darlingserver_exec_attempts PROPERTIES TIMEOUT 30 FAIL_REGU
 add_test(NAME darlingserver_monitor_registration
 	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-monitor-registration.sh" "${CMAKE_CXX_COMPILER}")
 set_tests_properties(darlingserver_monitor_registration PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
+# Transactional vchroot publication and one-snapshot path replies with native fds.
+add_test(NAME darlingserver_vchroot_publication
+	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-vchroot-publication.sh" "${CMAKE_CXX_COMPILER}")
+set_tests_properties(darlingserver_vchroot_publication PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
