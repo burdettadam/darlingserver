@@ -543,6 +543,28 @@ add_test(NAME darlingserver_image_generation_authority
 	COMMAND python3 -B ${root}/../../../tests/image-generation-authority.py --consumer $<TARGET_FILE:dserver_image_generation_authority_test>)
 set_tests_properties(darlingserver_image_generation_authority PROPERTIES TIMEOUT 90 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
+# The public protected type is never populated by these ordinary host controls.
+# Its test translation unit includes the shared reader for held-object coverage.
+add_executable(dserver_protected_generation_test ${host}/protected_generation_test.cpp
+	${root}/src/guest-metadata.cpp ${root}/src/startup-directories.cpp ${root}/src/protected-installation.cpp
+	${root}/src/filesystem-object.cpp ${root}/src/readable-object.cpp ${root}/src/filesystem-authority.cpp
+	${root}/src/filesystem-records.cpp ${root}/src/filesystem-path-context.cpp
+	${root}/src/filesystem-path-resolver.cpp ${root}/src/utility.cpp)
+target_compile_options(dserver_protected_generation_test PRIVATE -std=c++17 -pthread -Wall -Wextra -Werror)
+target_link_options(dserver_protected_generation_test PRIVATE -pthread -Wl,--wrap=openat)
+target_include_directories(dserver_protected_generation_test PRIVATE ${root}/internal-include)
+if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
+	target_include_directories(dserver_protected_generation_test PRIVATE ${OPENSSL_INCLUDE_DIR})
+endif()
+target_link_libraries(dserver_protected_generation_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+add_test(NAME darlingserver_protected_generation
+	COMMAND python3 -B ${root}/tests/protected-generation.py --server-root ${root}
+		--consumer $<TARGET_FILE:dserver_protected_generation_test>)
+set_tests_properties(darlingserver_protected_generation PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+add_test(NAME darlingserver_startup_protected_generation
+	COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/run-startup-protected-generation.sh ${CMAKE_CXX_COMPILER})
+set_tests_properties(darlingserver_startup_protected_generation PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
 # Current-Process credential snapshots and the basic process-info transport.
 add_custom_command(
 	OUTPUT ${gen}/process_info_snapshot.inc ${gen}/process_info_call.inc

@@ -633,8 +633,12 @@ struct DTapeHooks {
 // set while the main loop runs a call inline; the loop flushes the outbox itself right afterwards, so no eventfd wakeup is needed
 static thread_local bool runningInline = false;
 
-DarlingServer::Server::Server(std::string prefix, Filesystem::StartupDirectories startupDirectories):
+DarlingServer::Server::Server(std::string prefix, Filesystem::StartupDirectories startupDirectories,
+	StartupProtectedGeneration&& protectedGeneration):
 	_prefix(prefix),
+	// Validate before WorkQueue starts threads or the constructor opens a
+	// client socket. Captured input does not register a mounted lower.
+	_protectedGeneration(StartupProtectedGeneration::checkedForServer(std::move(protectedGeneration))),
 	_startupDirectories(std::move(startupDirectories)),
 	_installationDeclarations(Filesystem::InstallationDeclarations::load(_startupDirectories, DARLING_GUEST_METADATA_PATH)),
 	_socketPath(_prefix + "/.darlingserver.sock"),
@@ -732,6 +736,10 @@ const DarlingServer::Filesystem::StartupDirectories& DarlingServer::Server::star
 
 const DarlingServer::Filesystem::InstallationDeclarations& DarlingServer::Server::installationDeclarations() const {
 	return _installationDeclarations;
+}
+
+int DarlingServer::Server::protectedGeneration(const Filesystem::ProtectedGeneration*& output) const {
+	return _protectedGeneration.get(output);
 }
 
 void DarlingServer::Server::start() {

@@ -32,6 +32,7 @@
 #include <darlingserver/monitor.hpp>
 #include <darlingserver/startup-directories.hpp>
 #include <darlingserver/guest-metadata.hpp>
+#include <darlingserver/startup-protected-generation.hpp>
 
 namespace DarlingServer {
 	// NOTE: server instances MUST be created with `new` rather than as a normal local/stack variable
@@ -41,6 +42,7 @@ namespace DarlingServer {
 	private:
 		int _listenerSocket;
 		std::string _prefix;
+		StartupProtectedGeneration _protectedGeneration;
 		Filesystem::StartupDirectories _startupDirectories;
 		Filesystem::InstallationDeclarations _installationDeclarations;
 		std::string _socketPath;
@@ -64,7 +66,8 @@ namespace DarlingServer {
 		friend struct ::DTapeHooks;
 
 	public:
-		Server(std::string prefix, Filesystem::StartupDirectories startupDirectories);
+		Server(std::string prefix, Filesystem::StartupDirectories startupDirectories,
+			StartupProtectedGeneration&& protectedGeneration = {});
 		~Server();
 
 		Server(const Server&) = delete;
@@ -79,6 +82,7 @@ namespace DarlingServer {
 		std::string prefix() const;
 		const Filesystem::StartupDirectories& startupDirectories() const;
 		const Filesystem::InstallationDeclarations& installationDeclarations() const;
+		int protectedGeneration(const Filesystem::ProtectedGeneration*& output) const;
 
 		static Server& sharedInstance();
 

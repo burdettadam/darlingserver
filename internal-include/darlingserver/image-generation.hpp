@@ -3,6 +3,7 @@
 
 #include <darlingserver/guest-metadata.hpp>
 #include <darlingserver/filesystem-records.hpp>
+#include <string_view>
 
 namespace DarlingServer::Filesystem {
 class FilesystemAuthority;
@@ -33,6 +34,63 @@ public:
 	// Recheck every retained name, object observation, input byte, symlink text
 	// and payload digest. Failure does not mutate the source or this snapshot.
 	int revalidate() const;
+};
+
+// Trusted startup must supply both values independently of the selected
+// directory. A matching publication marker alone is never an admission token.
+struct ProtectedGenerationSelection {
+	PublishedGenerationId identifier;
+	DeclarationGeneration manifestDigest{};
+};
+
+// A native-root startup capture, distinct from development input and from a
+// runtime filesystem authority. Capture validates the complete published graph
+// while its private native backing is accessible; the capsule retains only
+// read-only/O_PATH references and never exports a descriptor. It is move-only
+// and cannot be promoted from PublishedGeneration or passed to its authority
+// constructors. No guest process, RPC or production activation is enabled here.
+//
+// Call captureAt in the single-threaded parent AFTER cloning the guest and
+// BEFORE dropping native privilege, with PR_GET_DUMPABLE == 0. The caller must
+// not fork or make the process dumpable while a populated capsule is retained.
+// Root protection is an observed supported-source constraint, not a claim of
+// kernel immutability or attestation of an arbitrary mount namespace.
+class ProtectedGeneration {
+	struct Contents;
+	std::shared_ptr<const Contents> _contents;
+public:
+	static constexpr size_t maxReadBytes = 64 * 1024;
+	ProtectedGeneration() = default;
+	ProtectedGeneration(ProtectedGeneration&&) noexcept = default;
+	ProtectedGeneration& operator=(ProtectedGeneration&&) noexcept = default;
+	ProtectedGeneration(const ProtectedGeneration&) = delete;
+	ProtectedGeneration& operator=(const ProtectedGeneration&) = delete;
+
+	// Failure leaves output unchanged. Root identity and the nondumpable state
+	// are checked before any caller-selected directory is observed or opened.
+	static int captureAt(int borrowedGenerationDirectory,
+		const ProtectedGenerationSelection& expected, ProtectedGeneration& output);
+	explicit operator bool() const noexcept { return bool(_contents); }
+	PublishedGenerationId identifier() const;
+	DeclarationGeneration manifestDigest() const noexcept;
+	size_t entryCount() const noexcept;
+
+	// Same capture process and namespaces, final ordinary real/effective/saved
+	// and filesystem IDs, no effective/permitted/inheritable native capability,
+	// and PR_GET_DUMPABLE == 0. Startup also binds the intended final UID/GID.
+	// These are current observations, not proof of uninterrupted confinement
+	// since capture. The future active startup protocol must establish that.
+	int confinementStatus() const;
+	// Post-drop held-object evidence only: fstat/statx, content hashes, and
+	// literal symlink text. No parent, child name or directory membership is
+	// reopened, so this is deliberately different from revalidate().
+	int observeRetained() const;
+	// Bounded internal read of an exact captured regular path under tree/.
+	// This is not guest pathname resolution or a guest authorization decision.
+	// The selected object's captured content/observations and confinement must
+	// still match. No output bytes are published on failure.
+	int readRegular(std::string_view relativePath, uint64_t offset, size_t count,
+		std::vector<uint8_t>& output) const;
 };
 }
 #endif

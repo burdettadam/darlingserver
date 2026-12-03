@@ -1362,9 +1362,25 @@ int main(int argc, char** argv) {
 		exit(1);
 	}
 
+	// This parent-only slot is intentionally empty until a complete protected
+	// selection contract is installed. It is distinct from SYSTEM_ROOT and the
+	// legacy mounted lower. Creating it after clone means launchd cannot inherit
+	// any future root-granted descriptors captured here (clone lacks CLONE_FILES).
+	DarlingServer::Filesystem::ProtectedGeneration capturedGeneration;
+	DarlingServer::StartupProtectedGeneration preparedGeneration;
+
 	// drop our privileges
 	perma_drop_privileges(originalUID, originalGID);
-	prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+	// Only this empty startup path keeps the legacy dumpability setting. The
+	// handoff requires existing confinement for a captured input and never
+	// repairs a native credential transition that made the process dumpable.
+	if (!capturedGeneration) prctl(PR_SET_DUMPABLE, 1UL, 0UL, 0UL, 0UL);
+	int generationError = DarlingServer::StartupProtectedGeneration::prepare(
+		std::move(capturedGeneration), originalUID, originalGID, preparedGeneration);
+	if (generationError) {
+		fprintf(stderr, "Cannot retain protected generation after privilege drop: %s\n", strerror(-generationError));
+		exit(1);
+	}
 	umask(userUmask);
 	if (setrlimit(RLIMIT_CORE, &core_limit) != 0) {
 		fprintf(stderr, "Warning: failed to increase core limit: %s\n", strerror(errno));
@@ -1389,7 +1405,7 @@ int main(int argc, char** argv) {
 	DarlingServer::Message::initializeServerCredentials();
 
 	// create the server
-	auto server = new DarlingServer::Server(prefix, std::move(startupDirectories));
+	auto server = new DarlingServer::Server(prefix, std::move(startupDirectories), std::move(preparedGeneration));
 
 	detachStdio();
 

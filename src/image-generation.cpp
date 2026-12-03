@@ -1,15 +1,28 @@
 #include <darlingserver/image-generation.hpp>
 #include <darlingserver/filesystem-authority.hpp>
 #include <darlingserver/metadata-parser.hpp>
+#include <darlingserver/protected-installation.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
 #include <map>
+#include <linux/capability.h>
+#include <linux/magic.h>
+#if defined(__has_include)
+#if __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
+#endif
+#endif
 #include <set>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/fsuid.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <tuple>
 #include <unistd.h>
 
@@ -277,11 +290,191 @@ Records::Kind recordKind(Declaration::Kind kind) {
 }
 }
 
-struct PublishedGeneration::Contents {
+namespace {
+int nativeIdentity(bool root) {
+	uid_t real, effective, saved; gid_t realGroup, effectiveGroup, savedGroup;
+	if (getresuid(&real, &effective, &saved) < 0 || getresgid(&realGroup, &effectiveGroup, &savedGroup) < 0) return -errno;
+	if (root) {
+		if (real || effective || saved || realGroup || effectiveGroup || savedGroup) return -EPERM;
+	} else if (!real || !realGroup || real == UINT32_MAX || realGroup == UINT32_MAX ||
+		real != effective || real != saved || realGroup != effectiveGroup || realGroup != savedGroup) return -EPERM;
+	if (static_cast<uid_t>(setfsuid(static_cast<uid_t>(-1))) != effective ||
+		static_cast<gid_t>(setfsgid(static_cast<gid_t>(-1))) != effectiveGroup) return -EPERM;
+	int dumpable = prctl(PR_GET_DUMPABLE);
+	if (dumpable < 0) return -errno;
+	if (dumpable != 0) return -EPERM;
+	if (root) return 0;
+#if !defined(SYS_capget)
+	return -ENOSYS;
+#else
+	struct __user_cap_header_struct header{_LINUX_CAPABILITY_VERSION_3, 0};
+	struct __user_cap_data_struct capabilities[2]{};
+	if (syscall(SYS_capget, &header, capabilities) < 0) return -errno;
+	for (const auto& part : capabilities)
+		if (part.effective || part.permitted || part.inheritable) return -EPERM;
+	return 0;
+#endif
+}
+
+int procOpen(int parent, const char* path, int flags) {
+#if !defined(SYS_openat2)
+	(void)parent; (void)path; (void)flags;
+	return -ENOSYS;
+#elif !defined(RESOLVE_BENEATH) || !defined(RESOLVE_NO_SYMLINKS) || !defined(RESOLVE_NO_MAGICLINKS) || !defined(RESOLVE_NO_XDEV)
+	(void)parent; (void)path; (void)flags;
+	return -ENOTSUP;
+#else
+	struct open_how how{};
+	how.flags = flags | O_CLOEXEC | O_NOFOLLOW;
+	how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV;
+	int opened = syscall(SYS_openat2, parent, path, &how, sizeof(how));
+	return opened < 0 ? -errno : opened;
+#endif
+}
+
+struct NamespaceObservation {
+	std::array<FD, 3> descriptors;
+	std::array<struct stat, 3> objects{};
+};
+bool sameIdentity(const struct stat& a, const struct stat& b) {
+	return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+bool sameNamespaces(const NamespaceObservation& a, const NamespaceObservation& b) {
+	for (size_t index = 0; index < a.objects.size(); ++index)
+		if (!sameIdentity(a.objects[index], b.objects[index])) return false;
+	return true;
+}
+int openNamespace(int directory, const char* name, FD& output, struct stat& identity) {
+	// This is the one intentional magic-link traversal: an entry in an actual
+	// held procfs task/ns directory. Require its result to be a real nsfs inode.
+	FD descriptor(openat(directory, name, O_RDONLY | O_CLOEXEC));
+	if (descriptor.fd() < 0) return -errno;
+	struct statfs filesystem{};
+	if (fstatfs(descriptor.fd(), &filesystem) < 0 || fstat(descriptor.fd(), &identity) < 0) return -errno;
+#if !defined(NSFS_MAGIC)
+	return -ENOTSUP;
+#else
+	if (filesystem.f_type != NSFS_MAGIC || !S_ISREG(identity.st_mode)) return -ENOTSUP;
+	output = std::move(descriptor); return 0;
+#endif
+}
+int identityMapAt(int task, const char* name) {
+	int opened = procOpen(task, name, O_RDONLY | O_NONBLOCK); if (opened < 0) return opened;
+	FD descriptor(opened); char bytes[256]; size_t used = 0;
+	for (;;) {
+		if (used == sizeof(bytes)) return -E2BIG;
+		ssize_t count = read(descriptor.fd(), bytes + used, sizeof(bytes) - used);
+		if (count < 0) { if (errno == EINTR) continue; return -errno; }
+		if (!count) break;
+		used += count;
+	}
+	return ProtectedInstallation::identityMap(std::string_view(bytes, used)) ? 0 : -ENOTSUP;
+}
+int observeNamespaces(bool captureRoot, NamespaceObservation& output) {
+	FD proc(open("/proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+	if (proc.fd() < 0) return -errno;
+	struct statfs filesystem{};
+	if (fstatfs(proc.fd(), &filesystem) < 0) return -errno;
+	if (filesystem.f_type != PROC_SUPER_MAGIC) return -ENOTSUP;
+	int opened = procOpen(proc.fd(), "thread-self", O_PATH); if (opened < 0) return opened;
+	FD self(opened); std::string path;
+	int error = linkText(self.fd(), path); if (error) return error;
+	const auto separator = path.find("/task/");
+	auto numeric = [](std::string_view value) {
+		return !value.empty() && value.size() < 32 && std::all_of(value.begin(), value.end(), [](char c) { return c >= '0' && c <= '9'; });
+	};
+	if (separator == std::string::npos || !numeric(std::string_view(path).substr(0, separator)) ||
+		!numeric(std::string_view(path).substr(separator + 6))) return -EINVAL;
+	opened = procOpen(proc.fd(), path.c_str(), O_PATH | O_DIRECTORY); if (opened < 0) return opened;
+	FD task(opened);
+	if (captureRoot) {
+		error = identityMapAt(task.fd(), "uid_map"); if (error) return error;
+		error = identityMapAt(task.fd(), "gid_map"); if (error) return error;
+	}
+	opened = procOpen(task.fd(), "ns", O_PATH | O_DIRECTORY); if (opened < 0) return opened;
+	FD namespaces(opened); NamespaceObservation candidate;
+	const char* names[] = {"user", "mnt", "pid"};
+	for (size_t index = 0; index < candidate.objects.size(); ++index) {
+		error = openNamespace(namespaces.fd(), names[index], candidate.descriptors[index], candidate.objects[index]);
+		if (error) return error;
+	}
+	if (captureRoot) {
+		opened = procOpen(proc.fd(), "1/ns", O_PATH | O_DIRECTORY); if (opened < 0) return opened;
+		FD initial(opened), userNamespace; struct stat identity{};
+		error = openNamespace(initial.fd(), "user", userNamespace, identity); if (error) return error;
+		if (!sameIdentity(candidate.objects[0], identity)) return -ENOTSUP;
+	}
+	output = std::move(candidate); return 0;
+}
+
+int protectedObject(int descriptor, bool ancestor) {
+	struct stat native{}; struct statfs filesystem{};
+	if (fstat(descriptor, &native) < 0 || fstatfs(descriptor, &filesystem) < 0) return -errno;
+	if (filesystem.f_type != EXT4_SUPER_MAGIC) return -ENOTSUP;
+	int error = ProtectedInstallation::unmappedMount(descriptor); if (error) return error;
+	if (native.st_uid || native.st_gid) return -EPERM;
+	if (ancestor && !S_ISDIR(native.st_mode)) return -ENOTDIR;
+	if (!S_ISLNK(native.st_mode) && (native.st_mode & 0022)) return -EPERM;
+	return 0;
+}
+
+struct ProtectedAncestor {
+	Object object;
+	NativeMetadata native{};
+	struct stat observed{};
+};
+bool sameNativeIdentity(const NativeMetadata& a, const NativeMetadata& b) {
+	return a.mountId == b.mountId && a.deviceMajor == b.deviceMajor && a.deviceMinor == b.deviceMinor && a.inode == b.inode;
+}
+int captureAncestors(int borrowed, std::vector<ProtectedAncestor>& output) {
+	std::vector<ProtectedAncestor> candidate;
+	Object current; int error = Object::pin(borrowed, current); if (error) return error;
+	for (size_t depth = 0; depth < 256; ++depth) {
+		ProtectedAncestor entry; entry.object = std::move(current);
+		error = protectedObject(entry.object.descriptor(), true); if (error) return error;
+		error = entry.object.metadata(entry.native); if (error) return error;
+		if (fstat(entry.object.descriptor(), &entry.observed) < 0) return -errno;
+		FD parent(openat(entry.object.descriptor(), "..", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+		if (parent.fd() < 0) return -errno;
+		error = Object::pin(parent.fd(), current); if (error) return error;
+		NativeMetadata above{}; error = current.metadata(above); if (error) return error;
+		bool top = sameNativeIdentity(entry.native, above);
+		candidate.push_back(std::move(entry));
+		if (!top) continue;
+		FD root(open("/", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+		if (root.fd() < 0) return -errno;
+		Object rootObject; error = Object::pin(root.fd(), rootObject); if (error) return error;
+		NativeMetadata nativeRoot{}; error = rootObject.metadata(nativeRoot); if (error) return error;
+		if (!sameNativeIdentity(above, nativeRoot)) return -ESTALE;
+		output = std::move(candidate); return 0;
+	}
+	return -ELOOP;
+}
+int verifyAncestors(const std::vector<ProtectedAncestor>& ancestors, bool names) {
+	for (size_t index = 0; index < ancestors.size(); ++index) {
+		const auto& ancestor = ancestors[index]; struct stat now{}; NativeMetadata native{};
+		if (fstat(ancestor.object.descriptor(), &now) < 0) return -errno;
+		int error = ancestor.object.metadata(native); if (error) return error;
+		if (!sameNativeIdentity(native, ancestor.native) || now.st_uid != ancestor.observed.st_uid ||
+			now.st_gid != ancestor.observed.st_gid || now.st_mode != ancestor.observed.st_mode) return -ESTALE;
+		if (!names) continue;
+		error = protectedObject(ancestor.object.descriptor(), true); if (error) return error;
+		FD parent(openat(ancestor.object.descriptor(), "..", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+		if (parent.fd() < 0) return -errno;
+		Object object; error = Object::pin(parent.fd(), object); if (error) return error;
+		error = object.metadata(native); if (error) return error;
+		const auto& expected = ancestors[std::min(index + 1, ancestors.size() - 1)].native;
+		if (!sameNativeIdentity(native, expected)) return -ESTALE;
+	}
+	return 0;
+}
+
+struct GenerationContents {
 	Manifest manifest;
 	Hash manifestHash{};
 	uint32_t uid = 0, gid = 0;
 	uint64_t mount = 0;
+	bool protectedInput = false;
 	Pins pins;
 	std::map<std::string, std::vector<std::string>> children;
 
@@ -289,6 +482,7 @@ struct PublishedGeneration::Contents {
 		Held value; value.path = path;
 		Object object; int error = Object::pin(borrowed, object); if (error) return error;
 		value.object = std::make_shared<const Object>(std::move(object));
+		if (protectedInput) { error = protectedObject(value.object->descriptor(), false); if (error) return error; }
 		if (fstat(value.object->descriptor(), &value.observed) < 0) return -errno;
 		NativeMetadata native{}; error = value.object->metadata(native); if (error) return error;
 		value.mount = native.mountId;
@@ -325,16 +519,14 @@ struct PublishedGeneration::Contents {
 		error = MetadataParsing::digest(bytes, held.hash); if (error) return error;
 		held.hashed = true; return 0;
 	}
-	int verify() const {
-		uint32_t currentUid, currentGid;
-		int error = ordinary(currentUid, currentGid); if (error) return error;
-		if (currentUid != uid || currentGid != gid) return -EPERM;
+	int verify(bool verifyNames = true) const {
+		int error;
 		for (const auto& item : pins) {
 			const auto& held = item.second; struct stat now{}; NativeMetadata native{};
 			if (fstat(held.object->descriptor(), &now) < 0) return -errno;
 			error = held.object->metadata(native); if (error) return error;
 			if (native.mountId != mount || !sameObservation(now, held.observed)) return -ESTALE;
-			if (!item.first.empty()) {
+			if (verifyNames && !item.first.empty()) {
 				auto parts = parentAndName(item.first);
 				FD named(openat(pins.at(parts.first).object->descriptor(), parts.second.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
 				if (named.fd() < 0) return -errno;
@@ -344,6 +536,7 @@ struct PublishedGeneration::Contents {
 				if (native.mountId != mount || !sameObservation(now, held.observed)) return -ESTALE;
 			}
 			if (S_ISDIR(held.observed.st_mode)) {
+				if (!verifyNames) continue;
 				std::vector<std::string> actual;
 				const auto& expected = children.at(item.first);
 				error = names(held.object->descriptor(), expected.size(), actual); if (error) return error;
@@ -360,11 +553,9 @@ struct PublishedGeneration::Contents {
 	}
 };
 
-int PublishedGeneration::readDevelopmentAt(int borrowed, const PublishedGenerationId& expected, PublishedGeneration& output) {
-	if (!validId(expected)) return -EINVAL;
-	try {
-		auto candidate = std::make_shared<Contents>();
-		int error = ordinary(candidate->uid, candidate->gid); if (error) return error;
+int readGenerationAt(int borrowed, const PublishedGenerationId& expected,
+	GenerationContents* candidate, const Hash* selectedManifest) {
+		int error;
 		struct stat original{}; if (fstat(borrowed, &original) < 0) return -errno;
 		FD directory(openat(borrowed, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
 		if (directory.fd() < 0) return -errno;
@@ -375,10 +566,13 @@ int PublishedGeneration::readDevelopmentAt(int borrowed, const PublishedGenerati
 		error = candidate->input("generation.json", maxInput, manifestBytes); if (error) return error;
 		error = GenerationParser(manifestBytes).manifest(candidate->manifest); if (error) return error;
 		auto& manifest = candidate->manifest;
-		if (!manifest.developmentKind || !manifest.development || manifest.observed ||
-			manifest.nativeUid != candidate->uid || manifest.nativeGid != candidate->gid) return -EPERM;
+		if (candidate->protectedInput) {
+			if (manifest.developmentKind || manifest.development || !manifest.observed) return -EPERM;
+		} else if (!manifest.developmentKind || !manifest.development || manifest.observed) return -EPERM;
+		if (manifest.nativeUid != candidate->uid || manifest.nativeGid != candidate->gid) return -EPERM;
 		if (manifest.generation != expected) return -ESTALE;
 		candidate->manifestHash = candidate->pins.at("generation.json").hash;
+		if (selectedManifest && candidate->manifestHash != *selectedManifest) return -ESTALE;
 		std::string envelopeBytes; Envelope envelope;
 		error = candidate->input("input.json", maxInput, envelopeBytes); if (error) return error;
 		if (candidate->pins.at("input.json").hash != manifest.input) return -ESTALE;
@@ -481,6 +675,55 @@ int PublishedGeneration::readDevelopmentAt(int borrowed, const PublishedGenerati
 			if (item.second != expectedGroup || candidate->pins.at("tree/" + path).observed.st_nlink != expectedGroup.size()) return -ESTALE;
 		}
 		for (auto& item : candidate->children) std::sort(item.second.begin(), item.second.end());
+		return 0;
+}
+
+int readHeldRegular(const GenerationContents& input, std::string_view path,
+	uint64_t offset, size_t count, std::vector<uint8_t>& output) {
+	if (path.size() > 4095) return -ENAMETOOLONG;
+	std::string relative(path);
+	if (!MetadataParsing::pathValid(relative)) return -EINVAL;
+	if (count > ProtectedGeneration::maxReadBytes) return -E2BIG;
+	if (offset > static_cast<uint64_t>(INT64_MAX)) return -EOVERFLOW;
+	auto selected = input.pins.find("tree/" + relative);
+	if (selected == input.pins.end()) return -ENOENT;
+	const auto& held = selected->second;
+	if (!S_ISREG(held.observed.st_mode)) return -EINVAL;
+	if (!held.hashed || held.observed.st_size < 0) return -ESTALE;
+	Hash actual{}; int error = hashBytes(held, actual); if (error) return error;
+	if (actual != held.hash) return -ESTALE;
+	NativeMetadata native{}; error = held.object->metadata(native); if (error) return error;
+	if (native.mountId != input.mount) return -ESTALE;
+	const uint64_t size = held.observed.st_size;
+	size_t requested = offset >= size ? 0 : std::min<uint64_t>(count, size - offset);
+	std::vector<uint8_t> bytes(requested); size_t used = 0;
+	while (used != requested) {
+		ssize_t read = pread(held.object->descriptor(), bytes.data() + used, requested - used, offset + used);
+		if (read < 0) { if (errno == EINTR) continue; return -errno; }
+		if (!read) return -ESTALE;
+		used += read;
+	}
+	struct stat after{}; if (fstat(held.object->descriptor(), &after) < 0) return -errno;
+	if (!sameObservation(held.observed, after)) return -ESTALE;
+	output = std::move(bytes); return 0;
+}
+}
+
+struct PublishedGeneration::Contents : GenerationContents {
+	int verify() const {
+		uint32_t currentUid, currentGid;
+		int error = ordinary(currentUid, currentGid); if (error) return error;
+		if (currentUid != uid || currentGid != gid) return -EPERM;
+		return GenerationContents::verify();
+	}
+};
+
+int PublishedGeneration::readDevelopmentAt(int borrowed, const PublishedGenerationId& expected, PublishedGeneration& output) {
+	if (!validId(expected)) return -EINVAL;
+	try {
+		auto candidate = std::make_shared<Contents>();
+		int error = ordinary(candidate->uid, candidate->gid); if (error) return error;
+		error = readGenerationAt(borrowed, expected, candidate.get(), nullptr); if (error) return error;
 		error = candidate->verify(); if (error) return error;
 		output._contents = std::move(candidate); return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -492,6 +735,65 @@ size_t PublishedGeneration::entryCount() const noexcept { return _contents ? _co
 int PublishedGeneration::revalidate() const {
 	if (!_contents) return -EBADF;
 	try { return _contents->verify(); } catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+struct ProtectedGeneration::Contents : GenerationContents {
+	pid_t process = -1;
+	NamespaceObservation namespaces;
+	std::vector<ProtectedAncestor> ancestors;
+};
+
+int ProtectedGeneration::captureAt(int borrowed, const ProtectedGenerationSelection& expected, ProtectedGeneration& output) {
+	if (!validId(expected.identifier) || std::none_of(expected.manifestDigest.begin(), expected.manifestDigest.end(),
+		[](uint8_t byte) { return byte != 0; })) return -EINVAL;
+	int error = nativeIdentity(true); if (error) return error;
+	try {
+		auto candidate = std::make_shared<Contents>();
+		candidate->protectedInput = true; candidate->process = getpid();
+		error = observeNamespaces(true, candidate->namespaces); if (error) return error;
+		error = captureAncestors(borrowed, candidate->ancestors); if (error) return error;
+		error = readGenerationAt(borrowed, expected.identifier, candidate.get(), &expected.manifestDigest); if (error) return error;
+		// Every root-only pathname check belongs to this capture transaction.
+		// Post-drop methods must never try to reopen these private directories.
+		error = verifyAncestors(candidate->ancestors, true); if (error) return error;
+		error = candidate->verify(); if (error) return error;
+		error = nativeIdentity(true); if (error) return error;
+		NamespaceObservation after;
+		error = observeNamespaces(true, after); if (error) return error;
+		if (candidate->process != getpid() || !sameNamespaces(candidate->namespaces, after)) return -ESTALE;
+		output._contents = std::move(candidate); return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+PublishedGenerationId ProtectedGeneration::identifier() const { return _contents ? _contents->manifest.generation : std::string(); }
+DeclarationGeneration ProtectedGeneration::manifestDigest() const noexcept { return _contents ? _contents->manifestHash : Hash{}; }
+size_t ProtectedGeneration::entryCount() const noexcept { return _contents ? _contents->manifest.entries.size() : 0; }
+int ProtectedGeneration::confinementStatus() const {
+	if (!_contents) return -EBADF;
+	if (_contents->process != getpid()) return -EPERM;
+	int error = nativeIdentity(false); if (error) return error;
+	try {
+		NamespaceObservation current;
+		error = observeNamespaces(false, current); if (error) return error;
+		return sameNamespaces(_contents->namespaces, current) ? 0 : -ESTALE;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+int ProtectedGeneration::observeRetained() const {
+	int error = confinementStatus(); if (error) return error;
+	try {
+		error = verifyAncestors(_contents->ancestors, false); if (error) return error;
+		error = _contents->verify(false); if (error) return error;
+		return confinementStatus();
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+int ProtectedGeneration::readRegular(std::string_view path, uint64_t offset, size_t count, std::vector<uint8_t>& output) const {
+	int error = confinementStatus(); if (error) return error;
+	try {
+		std::vector<uint8_t> bytes;
+		error = readHeldRegular(*_contents, path, offset, count, bytes); if (error) return error;
+		error = confinementStatus(); if (error) return error;
+		output = std::move(bytes); return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
 int FilesystemAuthority::constructDevelopmentGeneration(const PublishedGeneration& image, int stage, int store,
