@@ -266,6 +266,27 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 		if (error) return error;
 		return syscall(SYS_faccessat2, output->descriptor.fd(), "", X_OK, AT_EMPTY_PATH | AT_EACCESS) < 0 ? -errno : 0;
 	}
+	int namespaceParent(const RecordedReference& value, const OperationCredentials& credentials,
+		bool mutation, bool retained, std::shared_ptr<Node>& output) {
+		if (!retained) return parent(value, credentials, mutation, output);
+		int error = retainedDirectory(value, credentials, CredentialBasis::Effective, output); if (error) return error;
+		if (!mutation) return 0;
+		if (configuration.readOnly) return -EROFS;
+		const auto& entry = *record(snapshot, output->key);
+		if (!entry.logicalLinks) return -ENOENT;
+		return permission(entry.metadata, credentials, W_OK | X_OK, false);
+	}
+	int selected(const std::shared_ptr<Node>& directory, const std::string& name,
+		const RecordedReference* expected, std::shared_ptr<Node>& output) {
+		std::shared_ptr<Node> pinned;
+		if (expected && *expected) {
+			int error = reference(*expected, pinned); if (error) return error;
+		}
+		int error = resolve(directory, name, output);
+		if (error && error != -ENOENT) return error;
+		if (expected && (bool(pinned) != bool(output) || (pinned && pinned->key != output->key))) return -ESTALE;
+		return error;
+	}
 	int accessNode(const std::shared_ptr<Node>& node, const OperationCredentials& credentials, int mask) {
 		if (node->kind == Kind::Symlink) return -EOPNOTSUPP;
 		if ((mask & W_OK) && configuration.readOnly) return -EROFS;
@@ -591,6 +612,16 @@ int FilesystemAuthority::truncate(const RecordedReference& object, const Operati
 int FilesystemAuthority::create(const RecordedReference& directory, const std::string& name,
 	const OperationCredentials& credentials, Kind kind, uint16_t mode, const std::string& symlinkTarget,
 	DataAccess initialAccess, RecordedReference& output) {
+	return createImpl(directory, name, credentials, kind, mode, symlinkTarget, initialAccess, output, false);
+}
+int FilesystemAuthority::createRetained(const RecordedReference& directory, const std::string& name,
+	const OperationCredentials& credentials, Kind kind, uint16_t mode, const std::string& symlinkTarget,
+	DataAccess initialAccess, RecordedReference& output) {
+	return createImpl(directory, name, credentials, kind, mode, symlinkTarget, initialAccess, output, true);
+}
+int FilesystemAuthority::createImpl(const RecordedReference& directory, const std::string& name,
+	const OperationCredentials& credentials, Kind kind, uint16_t mode, const std::string& symlinkTarget,
+	DataAccess initialAccess, RecordedReference& output, bool retained) {
 	if (!_state) return -EBADF;
 	return _state->perform([&] {
 		if (!validName(name) || !validCredentials(credentials) || !validAccess(initialAccess)) return -EINVAL;
@@ -604,7 +635,7 @@ int FilesystemAuthority::create(const RecordedReference& directory, const std::s
 			if (symlinkTarget.empty() || symlinkTarget.size() > 4096 || symlinkTarget.find('\0') != std::string::npos) return -EINVAL;
 		} else if (!symlinkTarget.empty()) return -EINVAL;
 		std::shared_ptr<Node> parent, existing;
-		int error = _state->parent(directory, credentials, true, parent); if (error) return error;
+		int error = _state->namespaceParent(directory, credentials, true, retained, parent); if (error) return error;
 		error = _state->resolve(parent, name, existing);
 		if (!error) return -EEXIST;
 		if (error != -ENOENT) return error;
@@ -699,13 +730,24 @@ int FilesystemAuthority::chown(const RecordedReference& object, const OperationC
 }
 int FilesystemAuthority::link(const RecordedReference& sourceDirectory, const std::string& sourceName,
 	const RecordedReference& targetDirectory, const std::string& targetName, const OperationCredentials& credentials) {
+	return linkImpl(sourceDirectory, sourceName, targetDirectory, targetName, credentials, false, nullptr);
+}
+int FilesystemAuthority::linkRetained(const RecordedReference& sourceDirectory, const std::string& sourceName,
+	const RecordedReference& expectedSource, const RecordedReference& targetDirectory,
+	const std::string& targetName, const OperationCredentials& credentials) {
+	if (!expectedSource) return -EBADF;
+	return linkImpl(sourceDirectory, sourceName, targetDirectory, targetName, credentials, true, &expectedSource);
+}
+int FilesystemAuthority::linkImpl(const RecordedReference& sourceDirectory, const std::string& sourceName,
+	const RecordedReference& targetDirectory, const std::string& targetName, const OperationCredentials& credentials,
+	bool retained, const RecordedReference* expectedSource) {
 	if (!_state) return -EBADF;
 	return _state->perform([&] {
 		if (!validName(sourceName) || !validName(targetName)) return -EINVAL;
 		std::shared_ptr<Node> sourceParent, targetParent, source, target;
-		int error = _state->parent(sourceDirectory, credentials, false, sourceParent); if (error) return error;
-		error = _state->parent(targetDirectory, credentials, true, targetParent); if (error) return error;
-		error = _state->resolve(sourceParent, sourceName, source); if (error) return error;
+		int error = _state->namespaceParent(sourceDirectory, credentials, false, retained, sourceParent); if (error) return error;
+		error = _state->namespaceParent(targetDirectory, credentials, true, retained, targetParent); if (error) return error;
+		error = _state->selected(sourceParent, sourceName, expectedSource, source); if (error) return error;
 		if (source->kind == Kind::Directory) return -EPERM;
 		error = _state->resolve(targetParent, targetName, target);
 		if (!error) return -EEXIST;
@@ -723,17 +765,39 @@ int FilesystemAuthority::link(const RecordedReference& sourceDirectory, const st
 }
 int FilesystemAuthority::rename(const RecordedReference& sourceDirectory, const std::string& sourceName,
 	const RecordedReference& targetDirectory, const std::string& targetName, const OperationCredentials& credentials) {
+	return renameImpl(sourceDirectory, sourceName, targetDirectory, targetName, credentials, false, nullptr, nullptr);
+}
+int FilesystemAuthority::renameRetained(const RecordedReference& sourceDirectory, const std::string& sourceName,
+	const RecordedReference& expectedSource, const RecordedReference& targetDirectory,
+	const std::string& targetName, const RecordedReference& expectedTarget, const OperationCredentials& credentials) {
+	if (!expectedSource) return -EBADF;
+	return renameImpl(sourceDirectory, sourceName, targetDirectory, targetName, credentials, true, &expectedSource, &expectedTarget);
+}
+int FilesystemAuthority::renameImpl(const RecordedReference& sourceDirectory, const std::string& sourceName,
+	const RecordedReference& targetDirectory, const std::string& targetName, const OperationCredentials& credentials,
+	bool retained, const RecordedReference* expectedSource, const RecordedReference* expectedTarget) {
 	if (!_state) return -EBADF;
 	return _state->perform([&] {
 		if (!validName(sourceName) || !validName(targetName)) return -EINVAL;
 		std::shared_ptr<Node> sourceParent, targetParent, source, target;
-		int error = _state->parent(sourceDirectory, credentials, true, sourceParent); if (error) return error;
-		error = _state->parent(targetDirectory, credentials, true, targetParent); if (error) return error;
-		error = _state->resolve(sourceParent, sourceName, source); if (error) return error;
-		error = _state->resolve(targetParent, targetName, target); if (error && error != -ENOENT) return error;
+		int error = _state->namespaceParent(sourceDirectory, credentials, true, retained, sourceParent); if (error) return error;
+		error = _state->namespaceParent(targetDirectory, credentials, true, retained, targetParent); if (error) return error;
+		error = _state->selected(sourceParent, sourceName, expectedSource, source); if (error) return error;
+		error = _state->selected(targetParent, targetName, expectedTarget, target); if (error && error != -ENOENT) return error;
 		if (target && source->key == target->key) return 0;
 		error = _state->sticky(sourceParent, source, credentials); if (error) return error;
 		if (target && (error = _state->sticky(targetParent, target, credentials))) return error;
+		// Darwin rename(2) also requires directory-write permission on the
+		// directories being renamed/replaced. Keep the legacy component policy
+		// unchanged; the new pathname route supplies this documented check.
+		if (retained && source->kind == Kind::Directory) {
+			error = permission(record(_state->snapshot, source->key)->metadata, credentials, W_OK, false);
+			if (error) return error;
+		}
+		if (retained && target && target->kind == Kind::Directory) {
+			error = permission(record(_state->snapshot, target->key)->metadata, credentials, W_OK, false);
+			if (error) return error;
+		}
 		if (target && source->kind == Kind::Directory && target->kind != Kind::Directory) return -ENOTDIR;
 		if (target && source->kind != Kind::Directory && target->kind == Kind::Directory) return -EISDIR;
 		if (target && target->kind == Kind::Directory && hasChildren(_state->snapshot, target->key)) return -ENOTEMPTY;
@@ -762,11 +826,21 @@ int FilesystemAuthority::rename(const RecordedReference& sourceDirectory, const 
 }
 int FilesystemAuthority::remove(const RecordedReference& directory, const std::string& name,
 	const OperationCredentials& credentials, bool removeDirectory) {
+	return removeImpl(directory, name, credentials, removeDirectory, false, nullptr);
+}
+int FilesystemAuthority::removeRetained(const RecordedReference& directory, const std::string& name,
+	const RecordedReference& expectedObject, const OperationCredentials& credentials, bool removeDirectory) {
+	if (!expectedObject) return -EBADF;
+	return removeImpl(directory, name, credentials, removeDirectory, true, &expectedObject);
+}
+int FilesystemAuthority::removeImpl(const RecordedReference& directory, const std::string& name,
+	const OperationCredentials& credentials, bool removeDirectory, bool retained,
+	const RecordedReference* expectedObject) {
 	if (!_state) return -EBADF;
 	return _state->perform([&] {
 		std::shared_ptr<Node> parent, node;
-		int error = _state->parent(directory, credentials, true, parent); if (error) return error;
-		error = _state->resolve(parent, name, node); if (error) return error;
+		int error = _state->namespaceParent(directory, credentials, true, retained, parent); if (error) return error;
+		error = _state->selected(parent, name, expectedObject, node); if (error) return error;
 		if (removeDirectory && node->kind != Kind::Directory) return -ENOTDIR;
 		if (!removeDirectory && node->kind == Kind::Directory) return -EISDIR;
 		if (node->kind == Kind::Directory && hasChildren(_state->snapshot, node->key)) return -ENOTEMPTY;

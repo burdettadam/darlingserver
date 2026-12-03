@@ -512,8 +512,11 @@ dserver_host_test(filesystem_identity_profile TEMP_DIR SOURCES ${host}/filesyste
 	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
 	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
 target_link_options(dserver_filesystem_identity_profile_test PRIVATE -Wl,--wrap=name_to_handle_at)
+dserver_host_test(filesystem_path_mutations TEMP_DIR SOURCES ${host}/filesystem_path_mutation_test.cpp
+	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
+	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
 foreach(topic filesystem_records filesystem_account filesystem_authority filesystem_path_bound
-	filesystem_path_context filesystem_path_resolver filesystem_identity_profile)
+	filesystem_path_context filesystem_path_resolver filesystem_identity_profile filesystem_path_mutations)
 	target_compile_options(dserver_${topic}_test PRIVATE -Wall -Wextra -Werror)
 	if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
 		target_include_directories(dserver_${topic}_test PRIVATE ${OPENSSL_INCLUDE_DIR})

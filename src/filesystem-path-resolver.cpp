@@ -19,11 +19,12 @@ int validPath(const std::string& path) {
 	return path.find('\0') == std::string::npos ? 0 : -EINVAL;
 }
 int substituteSymlink(const std::string& target, const std::string& remaining, size_t suffix,
-	std::string& output) {
+	std::string& output, size_t reservedSuffix = 0) {
 	int error = validPath(target); if (error) return error;
 	if (suffix > remaining.size()) return -EINVAL;
 	size_t suffixBytes = remaining.size() - suffix;
-	if (suffixBytes > PathResolver::maxPathBytes || target.size() > PathResolver::maxPathBytes - suffixBytes)
+	if (reservedSuffix > PathResolver::maxPathBytes || suffixBytes > PathResolver::maxPathBytes - reservedSuffix ||
+		target.size() > PathResolver::maxPathBytes - reservedSuffix - suffixBytes)
 		return -ENAMETOOLONG;
 	std::string candidate = target + remaining.substr(suffix);
 	output = std::move(candidate); return 0;
@@ -32,7 +33,7 @@ int substituteSymlink(const std::string& target, const std::string& remaining, s
 
 int PathResolver::resolveWith(FilesystemAuthority& authority, const std::string& path,
 	const OperationCredentials& credentials, const ResolveOptions& options, PathSelection& output,
-	const RecordedReference* dirfd) const {
+	const RecordedReference* dirfd, size_t reservedSuffix) const {
 	if (!validOptions(options)) return -EINVAL;
 	int error = validPath(path); if (error) return error;
 	// Validate the explicit credentials and live authority without asking for
@@ -90,7 +91,7 @@ int PathResolver::resolveWith(FilesystemAuthority& authority, const std::string&
 				// POSIX permits ENOENT for an empty link target. This component
 				// chooses that conservative result rather than inventing a name.
 				std::string next;
-				error = substituteSymlink(target, remaining, end, next); if (error) return error;
+				error = substituteSymlink(target, remaining, end, next, reservedSuffix); if (error) return error;
 				if (target.front() == '/') current = _context._root;
 				// Otherwise current is still the retained containing directory.
 				remaining = std::move(next); offset = 0; continue;
@@ -160,5 +161,126 @@ int PathResolver::openSelected(const PathSelection& selected, const OperationCre
 	if (selected.requiresDirectory && state.metadata.kind != Records::Kind::Directory) return -ENOTDIR;
 	if (!selected.hasNamedLeaf()) return state.metadata.kind == Records::Kind::Directory ? -EISDIR : -EINVAL;
 	return authority.openRetained(selected.parent, selected.name, selected.object, credentials, accessValue, output);
+}
+
+int PathResolver::namespaceLeaf(const std::string& path, const OperationCredentials& credentials,
+	bool allowMissing, PathSelection& output, const RecordedReference* dirfd) const {
+	try {
+		int error = validPath(path); if (error) return error;
+		size_t last = path.find_last_not_of('/');
+		if (last == std::string::npos) return resolve(path, credentials, {}, output, dirfd);
+		size_t separator = path.rfind('/', last);
+		size_t begin = separator == std::string::npos ? 0 : separator + 1;
+		if (last - begin + 1 > maxComponentBytes) return -ENAMETOOLONG;
+		std::string name = path.substr(begin, last - begin + 1);
+		if (name == "." || name == "..") return resolve(path, credentials, {}, output, dirfd);
+		// Resolve only the prefix using the common traversal implementation.
+		// Its retained object remains the parent if it is renamed in the meantime.
+		std::string prefix = begin ? path.substr(0, begin) : ".";
+		PathSelection parent;
+		auto authority = _context._authority;
+		// Prefix expansion still consumes the original complete pathname budget,
+		// including the literal leaf and any trailing slash bytes removed here.
+		error = resolveWith(authority, prefix, credentials, {}, parent, dirfd, path.size() - begin);
+		if (error) return error;
+		PathSelection candidate;
+		candidate.parent = std::move(parent.object);
+		candidate.name = std::move(name);
+		candidate.requiresDirectory = last + 1 < path.size();
+		error = authority.lookupRetained(candidate.parent, candidate.name, credentials,
+			CredentialBasis::Effective, candidate.object);
+		if (error && (error != -ENOENT || !allowMissing)) return error;
+		output = std::move(candidate); return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int PathResolver::create(const std::string& path, const OperationCredentials& credentials,
+	Records::Kind kind, uint16_t mode, const std::string& symlinkTarget, DataAccess initialAccess,
+	RecordedReference& output, const RecordedReference* dirfd) const {
+	PathSelection selected;
+	int error = namespaceLeaf(path, credentials, true, selected, dirfd); if (error) return error;
+	if (selected.object) return -EEXIST;
+	if (!selected.hasNamedLeaf()) return -EINVAL;
+	if (selected.requiresDirectory && kind != Records::Kind::Directory) return -ENOENT;
+	auto authority = _context._authority;
+	return authority.createRetained(selected.parent, selected.name, credentials, kind, mode,
+		symlinkTarget, initialAccess, output);
+}
+
+int PathResolver::chmod(const std::string& path, const OperationCredentials& credentials, uint16_t mode,
+	PathFinalSymlink finalSymlink, const RecordedReference* dirfd) const {
+	PathSelection selected;
+	int error = resolve(path, credentials, {finalSymlink, MissingFinal::Reject, CredentialBasis::Effective}, selected, dirfd);
+	if (error) return error;
+	auto authority = _context._authority;
+	return authority.chmod(selected.object, credentials, mode);
+}
+
+int PathResolver::chown(const std::string& path, const OperationCredentials& credentials,
+	std::optional<uint32_t> uid, std::optional<uint32_t> gid, PathFinalSymlink finalSymlink,
+	const RecordedReference* dirfd) const {
+	PathSelection selected;
+	int error = resolve(path, credentials, {finalSymlink, MissingFinal::Reject, CredentialBasis::Effective}, selected, dirfd);
+	if (error) return error;
+	auto authority = _context._authority;
+	return authority.chown(selected.object, credentials, uid, gid);
+}
+
+int PathResolver::truncate(const std::string& path, const OperationCredentials& credentials, uint64_t size,
+	PathFinalSymlink finalSymlink, const RecordedReference* dirfd) const {
+	RecordedReference data;
+	int error = open(path, credentials, DataAccess::Write, finalSymlink, data, dirfd); if (error) return error;
+	auto authority = _context._authority;
+	return authority.truncate(data, credentials, size);
+}
+
+int PathResolver::link(const std::string& source, const RecordedReference* sourceDirectory,
+	const std::string& target, const RecordedReference* targetDirectory,
+	const OperationCredentials& credentials, PathFinalSymlink sourceSymlink) const {
+	PathSelection from, to;
+	int error = resolve(source, credentials, {sourceSymlink, MissingFinal::Reject, CredentialBasis::Effective}, from, sourceDirectory);
+	if (error) return error;
+	auto authority = _context._authority;
+	RecordedStatus state;
+	error = authority.status(from.object, state); if (error) return error;
+	if (state.metadata.kind == Records::Kind::Directory) return -EPERM;
+	if (!from.hasNamedLeaf()) return -EINVAL;
+	error = namespaceLeaf(target, credentials, true, to, targetDirectory); if (error) return error;
+	if (to.object) return -EEXIST;
+	if (!to.hasNamedLeaf()) return -EINVAL;
+	if (to.requiresDirectory) return -ENOTDIR;
+	return authority.linkRetained(from.parent, from.name, from.object, to.parent, to.name, credentials);
+}
+
+int PathResolver::rename(const std::string& source, const RecordedReference* sourceDirectory,
+	const std::string& target, const RecordedReference* targetDirectory,
+	const OperationCredentials& credentials) const {
+	PathSelection from, to;
+	int error = namespaceLeaf(source, credentials, false, from, sourceDirectory); if (error) return error;
+	error = namespaceLeaf(target, credentials, true, to, targetDirectory); if (error) return error;
+	if (!from.hasNamedLeaf() || !to.hasNamedLeaf()) return -EINVAL;
+	auto authority = _context._authority;
+	for (const auto* selected : {&from, &to}) {
+		if (!selected->requiresDirectory) continue;
+		if (!selected->object) return -ENOENT;
+		RecordedStatus state;
+		error = authority.status(selected->object, state); if (error) return error;
+		if (state.metadata.kind != Records::Kind::Directory) return -ENOTDIR;
+	}
+	return authority.renameRetained(from.parent, from.name, from.object, to.parent, to.name, to.object, credentials);
+}
+
+int PathResolver::remove(const std::string& path, const OperationCredentials& credentials, bool removeDirectory,
+	const RecordedReference* dirfd) const {
+	PathSelection selected;
+	int error = namespaceLeaf(path, credentials, false, selected, dirfd); if (error) return error;
+	if (!selected.hasNamedLeaf()) return path.find_first_not_of('/') == std::string::npos ? -EBUSY : -EINVAL;
+	auto authority = _context._authority;
+	if (selected.requiresDirectory) {
+		RecordedStatus state;
+		error = authority.status(selected.object, state); if (error) return error;
+		if (state.metadata.kind != Records::Kind::Directory) return -ENOTDIR;
+	}
+	return authority.removeRetained(selected.parent, selected.name, selected.object, credentials, removeDirectory);
 }
 }

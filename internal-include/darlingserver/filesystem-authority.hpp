@@ -57,6 +57,19 @@ public:
 // unsupported and detected mismatches withdraw reads as well as mutations.
 class FilesystemAuthority {
 	std::shared_ptr<AuthorityState> _state;
+	int createImpl(const RecordedReference& directory, const std::string& name,
+		const OperationCredentials& credentials, Records::Kind kind, uint16_t mode,
+		const std::string& symlinkTarget, DataAccess initialAccess, RecordedReference& output, bool retained);
+	int linkImpl(const RecordedReference& sourceDirectory, const std::string& sourceName,
+		const RecordedReference& targetDirectory, const std::string& targetName,
+		const OperationCredentials& credentials, bool retained, const RecordedReference* expectedSource);
+	int renameImpl(const RecordedReference& sourceDirectory, const std::string& sourceName,
+		const RecordedReference& targetDirectory, const std::string& targetName,
+		const OperationCredentials& credentials, bool retained,
+		const RecordedReference* expectedSource, const RecordedReference* expectedTarget);
+	int removeImpl(const RecordedReference& directory, const std::string& name,
+		const OperationCredentials& credentials, bool removeDirectory, bool retained,
+		const RecordedReference* expectedObject);
 public:
 	FilesystemAuthority() = default;
 	static int seedDevelopment(int borrowedRoot, int borrowedPrivateStage, int borrowedStore,
@@ -112,6 +125,25 @@ public:
 		const OperationCredentials& credentials);
 	int remove(const RecordedReference& directory, const std::string& name,
 		const OperationCredentials& credentials, bool removeDirectory);
+	// Path consumers have already searched their prefix. These routes recheck
+	// current permissions on the retained parents, then share the same locked
+	// mutation/accounting core as the legacy whole-ancestry entry points above.
+	// Source/destination expectations pin a selection, not a permission grant.
+	// An empty rename target explicitly requires absence; a different managed
+	// leaf returns ESTALE before mutation. Exclusive create/link retain EEXIST.
+	int createRetained(const RecordedReference& directory, const std::string& name,
+		const OperationCredentials& credentials, Records::Kind kind, uint16_t mode,
+		const std::string& symlinkTarget, DataAccess initialAccess, RecordedReference& output);
+	int linkRetained(const RecordedReference& sourceDirectory, const std::string& sourceName,
+		const RecordedReference& expectedSource, const RecordedReference& targetDirectory,
+		const std::string& targetName, const OperationCredentials& credentials);
+	int renameRetained(const RecordedReference& sourceDirectory, const std::string& sourceName,
+		const RecordedReference& expectedSource, const RecordedReference& targetDirectory,
+		const std::string& targetName, const RecordedReference& expectedTarget,
+		const OperationCredentials& credentials);
+	int removeRetained(const RecordedReference& directory, const std::string& name,
+		const RecordedReference& expectedObject, const OperationCredentials& credentials,
+		bool removeDirectory);
 	// Requires all issued references to have been released. Destruction alone
 	// leaves an active snapshot, which resumeDevelopment must refuse.
 	// A post-rename error poisons this instance but can leave a coherent clean

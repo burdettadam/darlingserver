@@ -27,7 +27,9 @@ class PathResolver {
 	PathContext _context;
 	int resolveWith(FilesystemAuthority& authority, const std::string& path,
 		const OperationCredentials& credentials, const ResolveOptions& options,
-		PathSelection& output, const RecordedReference* dirfd) const;
+		PathSelection& output, const RecordedReference* dirfd, size_t reservedSuffix = 0) const;
+	int namespaceLeaf(const std::string& path, const OperationCredentials& credentials,
+		bool allowMissing, PathSelection& output, const RecordedReference* dirfd) const;
 public:
 	// Development bounds, not a declaration of guest PATH_MAX/SYMLOOP_MAX.
 	static constexpr size_t maxPathBytes = 4096;
@@ -50,6 +52,29 @@ public:
 		const RecordedReference* dirfd = nullptr) const;
 	int openSelected(const PathSelection& selected, const OperationCredentials& credentials,
 		DataAccess access, RecordedReference& output) const;
+	// Exclusive creation and namespace mutations preserve the literal final
+	// name. Prefix symlinks still use the ordinary resolver; a trailing slash
+	// never turns a final namespace symlink into its target for these consumers.
+	int create(const std::string& path, const OperationCredentials& credentials,
+		Records::Kind kind, uint16_t mode, const std::string& symlinkTarget,
+		DataAccess initialAccess, RecordedReference& output, const RecordedReference* dirfd = nullptr) const;
+	int chmod(const std::string& path, const OperationCredentials& credentials, uint16_t mode,
+		PathFinalSymlink finalSymlink, const RecordedReference* dirfd = nullptr) const;
+	int chown(const std::string& path, const OperationCredentials& credentials,
+		std::optional<uint32_t> uid, std::optional<uint32_t> gid, PathFinalSymlink finalSymlink,
+		const RecordedReference* dirfd = nullptr) const;
+	int truncate(const std::string& path, const OperationCredentials& credentials, uint64_t size,
+		PathFinalSymlink finalSymlink, const RecordedReference* dirfd = nullptr) const;
+	// The source link policy is explicit, as with linkat's follow flag. The
+	// destination is always a literal name and must be absent.
+	int link(const std::string& source, const RecordedReference* sourceDirectory,
+		const std::string& target, const RecordedReference* targetDirectory,
+		const OperationCredentials& credentials, PathFinalSymlink sourceSymlink) const;
+	int rename(const std::string& source, const RecordedReference* sourceDirectory,
+		const std::string& target, const RecordedReference* targetDirectory,
+		const OperationCredentials& credentials) const;
+	int remove(const std::string& path, const OperationCredentials& credentials, bool removeDirectory,
+		const RecordedReference* dirfd = nullptr) const;
 };
 }
 #endif
