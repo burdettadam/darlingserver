@@ -2,7 +2,8 @@
 #include <cstdint>
 #include <darlingserver/observed-lock.hpp>
 namespace DarlingServer {
-struct Thread {
+class Thread {
+public:
 	mutable ObservedMutex _rwlock{true};
 	bool _dead = false, _releaseScheduled = false;
 	void* _dtapeThread = this;

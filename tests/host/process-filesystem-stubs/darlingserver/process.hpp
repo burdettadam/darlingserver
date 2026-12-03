@@ -24,7 +24,8 @@ void dtape_task_release(dtape_task_t*);
 namespace DarlingServer {
 using EternalID = uint64_t;
 constexpr EternalID EternalIDInvalid = std::numeric_limits<EternalID>::max();
-struct Process {
+class Process {
+public:
 	mutable ObservedMutex _rwlock;
 	dtape_task_t* _dtapeTask = nullptr;
 	std::shared_ptr<FD> _pidfd, lifetimeWriter;
