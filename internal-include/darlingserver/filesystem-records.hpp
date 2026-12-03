@@ -71,9 +71,9 @@ struct Snapshot {
 	std::optional<DevelopmentGenerationDigest> developmentGeneration;
 };
 
-constexpr size_t maxObjects = 1024;
-constexpr size_t maxEdges = 4096;
-constexpr size_t maxBytes = 4 * 1024 * 1024;
+constexpr size_t maxObjects = 16385;
+constexpr size_t maxEdges = 16384;
+constexpr size_t maxBytes = 32 * 1024 * 1024;
 constexpr size_t maxHandleBytes = 256;
 constexpr unsigned maxDepth = 64;
 constexpr size_t maxRelativePathBytes = 4096;

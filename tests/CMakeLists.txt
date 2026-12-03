@@ -494,27 +494,27 @@ dserver_host_test(filesystem_records TEMP_DIR SOURCES ${host}/filesystem_records
 	${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
 # The accounting control includes the actual authority implementation body.
 dserver_host_test(filesystem_account SOURCES ${host}/filesystem_account_test.cpp
-	${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+	${root}/src/filesystem-object.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
 foreach(topic filesystem_authority filesystem_path_bound)
 	dserver_host_test(${topic} TEMP_DIR SOURCES ${host}/${topic}_test.cpp
-		${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+		${root}/src/filesystem-authority.cpp ${root}/src/filesystem-object.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
 endforeach()
 # General retained pathname operations; still no production filesystem routing.
 dserver_host_test(filesystem_path_context TEMP_DIR SOURCES ${host}/filesystem_path_context_test.cpp
 	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
-	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-object.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
 # The resolver control includes its actual source once for language-only boundaries.
 dserver_host_test(filesystem_path_resolver TEMP_DIR SOURCES ${host}/filesystem_path_resolver_test.cpp
-	${root}/src/filesystem-path-context.cpp ${root}/src/filesystem-authority.cpp
+	${root}/src/filesystem-path-context.cpp ${root}/src/filesystem-authority.cpp ${root}/src/filesystem-object.cpp
 	${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
 # Explicit native identity domains; successful captures always use the real ABI.
 dserver_host_test(filesystem_identity_profile TEMP_DIR SOURCES ${host}/filesystem_identity_profile_test.cpp
 	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
-	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-object.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
 target_link_options(dserver_filesystem_identity_profile_test PRIVATE -Wl,--wrap=name_to_handle_at)
 dserver_host_test(filesystem_path_mutations TEMP_DIR SOURCES ${host}/filesystem_path_mutation_test.cpp
 	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
-	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-object.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
 foreach(topic filesystem_records filesystem_account filesystem_authority filesystem_path_bound
 	filesystem_path_context filesystem_path_resolver filesystem_identity_profile filesystem_path_mutations)
 	target_compile_options(dserver_${topic}_test PRIVATE -Wall -Wextra -Werror)
@@ -577,6 +577,7 @@ add_custom_command(
 )
 add_executable(dserver_process_filesystem_test ${host}/process_filesystem_test.cpp
 	${root}/src/process-filesystem.cpp ${root}/src/filesystem-process-state.cpp
+	${root}/src/filesystem-open-description.cpp
 	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
 	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp
 	${root}/src/image-generation.cpp ${root}/src/guest-metadata.cpp ${root}/src/startup-directories.cpp
@@ -613,6 +614,44 @@ add_test(NAME darlingserver_process_filesystem
 	COMMAND python3 -I -B ${root}/tests/process-filesystem-generation.py
 		--publisher-root ${DSERVER_IMAGE_PUBLISHER_ROOT} $<TARGET_FILE:dserver_process_filesystem_test>)
 set_tests_properties(darlingserver_process_filesystem PROPERTIES TIMEOUT 75 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
+# Regular-file descriptions, truthful counted progress and shared offsets.
+add_executable(dserver_open_file_description_test ${host}/open_file_description_test.cpp
+	${root}/src/process-filesystem.cpp ${root}/src/filesystem-process-state.cpp
+	${root}/src/filesystem-open-description.cpp
+	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
+	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp
+	${root}/src/image-generation.cpp ${root}/src/guest-metadata.cpp ${root}/src/startup-directories.cpp
+	${root}/src/protected-installation.cpp ${root}/src/filesystem-object.cpp ${root}/src/readable-object.cpp
+	${root}/duct-tape/src/task-credentials.c ${gen}/process_filesystem_declarations.inc)
+target_include_directories(dserver_open_file_description_test BEFORE PRIVATE
+	${host}/process-filesystem-stubs ${host}/credentials-stubs
+	${root}/duct-tape/include ${root}/include ${root}/internal-include)
+target_include_directories(dserver_open_file_description_test SYSTEM PRIVATE ${gen}/rpc/include)
+if (TARGET generate_dserver_rpc_wrappers)
+	# The enclosing server build also exposes this generated RPC header directory.
+	target_include_directories(dserver_open_file_description_test SYSTEM PRIVATE ${darlingserver_BINARY_DIR}/include)
+endif()
+target_compile_options(dserver_open_file_description_test PRIVATE -pthread -Wall -Wextra -Werror -Wno-attributes
+	-Wno-missing-field-initializers $<$<COMPILE_LANGUAGE:CXX>:-std=c++17> $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
+target_compile_definitions(dserver_open_file_description_test PRIVATE
+	PROCESS_FILESYSTEM_DECLARATIONS="${gen}/process_filesystem_declarations.inc")
+target_link_options(dserver_open_file_description_test PRIVATE -pthread
+	-Wl,--wrap=dtape_task_try_lock_credentials,--wrap=dtape_task_unlock_credentials,--wrap=dtape_task_wait_for_credentials
+	-Wl,--wrap=name_to_handle_at,--wrap=close,--wrap=pread,--wrap=pwrite)
+if (NOT "${dserver_sanitizers}" STREQUAL "")
+	target_compile_options(dserver_open_file_description_test PRIVATE -fsanitize=${dserver_sanitizers} -fno-omit-frame-pointer)
+	target_link_options(dserver_open_file_description_test PRIVATE -fsanitize=${dserver_sanitizers})
+endif()
+if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
+	target_include_directories(dserver_open_file_description_test PRIVATE ${OPENSSL_INCLUDE_DIR})
+endif()
+target_link_libraries(dserver_open_file_description_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+add_dependencies(dserver_open_file_description_test dserver_test_rpc)
+add_test(NAME darlingserver_open_file_description
+	COMMAND python3 -I -B ${root}/tests/process-filesystem-generation.py
+		--publisher-root ${DSERVER_IMAGE_PUBLISHER_ROOT} $<TARGET_FILE:dserver_open_file_description_test>)
+set_tests_properties(darlingserver_open_file_description PROPERTIES TIMEOUT 75 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
 # Managed exec attempt accounting; native pipes with controlled monitor dispatch.
 add_test(NAME darlingserver_exec_attempts

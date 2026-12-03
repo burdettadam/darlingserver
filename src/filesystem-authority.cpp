@@ -1,4 +1,5 @@
 #include <darlingserver/filesystem-authority.hpp>
+#include <darlingserver/filesystem-object.hpp>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -18,7 +19,15 @@ namespace DarlingServer::Filesystem {
 using namespace Records;
 namespace {
 constexpr size_t maxTransfer = 1024 * 1024;
-struct Node { Key key; Kind kind; FD descriptor; };
+struct Node {
+	Key key;
+	Kind kind;
+	FD descriptor;
+	// Only typed read-only generation construction supplies a shared pin.
+	// Mutable development components continue to own a separate descriptor.
+	std::shared_ptr<const Object> generationPin;
+	int fd() const { return generationPin ? generationPin->descriptor() : descriptor.fd(); }
+};
 using Nodes = std::map<Key, std::shared_ptr<Node>>;
 using Paths = std::map<std::string, Key>;
 
@@ -169,18 +178,23 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 	// Nonempty only for typed published-generation construction/resume.
 	// Retains that input's read-only pins and exact content binding through close.
 	std::function<int()> revalidateImage;
+	std::map<Key, std::shared_ptr<const Object>> imagePins;
 
-	template<class Function> int perform(Function function) {
+	template<class Function> int perform(Function function, ComponentState* completedState = nullptr) {
 		std::lock_guard<std::mutex> lock(mutex);
-		if (phase != ComponentState::ActiveDevelopment) return phase == ComponentState::Poisoned ? -EUCLEAN : -EBADF;
+		auto completed = [&](int error) {
+			if (completedState) *completedState = phase.load();
+			return error;
+		};
+		if (phase != ComponentState::ActiveDevelopment) return completed(phase == ComponentState::Poisoned ? -EUCLEAN : -EBADF);
 		mutating = false;
 		try {
 			int error = function();
 			if (error && mutating) phase = ComponentState::Poisoned;
-			mutating = false; return error;
+			mutating = false; return completed(error);
 		} catch (const std::bad_alloc&) {
 			if (mutating) phase = ComponentState::Poisoned;
-			mutating = false; return -ENOMEM;
+			mutating = false; return completed(-ENOMEM);
 		}
 	}
 	int poison(int error = -ESTALE) { phase = ComponentState::Poisoned; return error; }
@@ -204,18 +218,26 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 		Key key; uint64_t mount;
 		error = captureKey(owned.fd(), configuration.volume, configuration.generation, configuration.handleProfile, key, mount); if (error) return error;
 		if (mountId && mount != mountId) return -EXDEV;
-		auto node = std::make_shared<Node>(); node->key = std::move(key); node->kind = kind; node->descriptor = std::move(owned);
+		auto node = std::make_shared<Node>(); node->key = std::move(key); node->kind = kind;
+		if (revalidateImage) {
+			auto retained = imagePins.find(node->key);
+			if (retained == imagePins.end() || !retained->second) return -ESTALE;
+			struct stat pinned{};
+			if (fstat(retained->second->descriptor(), &pinned) < 0) return -errno;
+			if (!sameFile(state, pinned) || (state.st_mode & S_IFMT) != (pinned.st_mode & S_IFMT)) return -ESTALE;
+			node->generationPin = retained->second;
+		} else node->descriptor = std::move(owned);
 		output = std::move(node); return 0;
 	}
 	int scan(const std::shared_ptr<Node>& directory, const std::string& path, unsigned depth,
 		Nodes& found, Paths& paths, std::vector<Edge>& edges) {
 		if (depth > maxDepth || found.size() > maxObjects) return -E2BIG;
-		std::vector<std::string> children; int error = names(directory->descriptor.fd(), children); if (error) return error;
+		std::vector<std::string> children; int error = names(directory->fd(), children); if (error) return error;
 		for (const auto& name : children) {
 			if (!validName(name) || edges.size() == maxEdges) return -E2BIG;
 			std::string childPath = path.empty() ? name : path + "/" + name;
 			if (childPath.size() > maxRelativePathBytes) return -ENAMETOOLONG;
-			FD fd(openat(directory->descriptor.fd(), name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+			FD fd(openat(directory->fd(), name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
 			if (fd.fd() < 0) return -errno;
 			std::shared_ptr<Node> child; error = capture(fd.fd(), child); if (error) return error;
 			auto existing = found.find(child->key);
@@ -243,7 +265,7 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 		if (!validName(name)) return -EINVAL;
 		if (directory->kind != Kind::Directory) return -ENOTDIR;
 		auto* expected = edge(snapshot, directory->key, name);
-		FD fd(openat(directory->descriptor.fd(), name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+		FD fd(openat(directory->fd(), name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
 		if (fd.fd() < 0) return errno == ENOENT && expected ? poison() : -errno;
 		std::shared_ptr<Node> actual; int error = capture(fd.fd(), actual); if (error) return poison(error);
 		if (!expected || actual->key != expected->target) return poison();
@@ -267,7 +289,7 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 		if (output->kind != Kind::Directory) return -ENOTDIR;
 		error = permission(record(snapshot, output->key)->metadata, credentials, X_OK, basis == CredentialBasis::Real);
 		if (error) return error;
-		return syscall(SYS_faccessat2, output->descriptor.fd(), "", X_OK, AT_EMPTY_PATH | AT_EACCESS) < 0 ? -errno : 0;
+		return syscall(SYS_faccessat2, output->fd(), "", X_OK, AT_EMPTY_PATH | AT_EACCESS) < 0 ? -errno : 0;
 	}
 	int namespaceParent(const RecordedReference& value, const OperationCredentials& credentials,
 		bool mutation, bool retained, std::shared_ptr<Node>& output) {
@@ -295,7 +317,7 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 		if ((mask & W_OK) && configuration.readOnly) return -EROFS;
 		int error = permission(record(snapshot, node->key)->metadata, credentials, mask, true); if (error) return error;
 		// Guest permission cannot grant native rights to the ordinary process.
-		return syscall(SYS_faccessat2, node->descriptor.fd(), "", mask, AT_EMPTY_PATH | AT_EACCESS) < 0 ? -errno : 0;
+		return syscall(SYS_faccessat2, node->fd(), "", mask, AT_EMPTY_PATH | AT_EACCESS) < 0 ? -errno : 0;
 	}
 	int openNode(const std::shared_ptr<Node>& directory, const std::string& name, const std::shared_ptr<Node>& node,
 		const OperationCredentials& credentials, DataAccess access, RecordedReference& output) {
@@ -304,7 +326,7 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 		int mask = (readable(access) ? R_OK : 0) | (writable(access) ? W_OK : 0);
 		int error = permission(record(snapshot, node->key)->metadata, credentials, mask, false); if (error) return error;
 		int mode = access == DataAccess::Read ? O_RDONLY : access == DataAccess::Write ? O_WRONLY : O_RDWR;
-		FD data(openat(directory->descriptor.fd(), name.c_str(), mode | O_NOFOLLOW | O_CLOEXEC));
+		FD data(openat(directory->fd(), name.c_str(), mode | O_NOFOLLOW | O_CLOEXEC));
 		if (data.fd() < 0) return -errno;
 		Key actual; uint64_t mount;
 		error = captureKey(data.fd(), configuration.volume, configuration.generation, configuration.handleProfile, actual, mount);
@@ -346,11 +368,11 @@ namespace {
 int construct(int root, int stage, int store, const ComponentVolume& configuration,
 	bool fresh, const std::vector<ExplicitSeed>* seeds, std::shared_ptr<Faults> faults, std::shared_ptr<AuthorityState>& output,
 	const DevelopmentGenerationDigest* binding = nullptr,
-	std::function<int(std::vector<Key>&)> captureImageKeys = {}, std::function<int()> revalidate = {}) {
+	std::function<int(std::vector<Key>&, std::vector<std::shared_ptr<const Object>>&)> captureImagePins = {}, std::function<int()> revalidate = {}) {
 	try {
 		if (!validNativeHandleProfile(configuration.handleProfile)) return -EINVAL;
-		if ((fresh && !seeds) || (binding && (!seeds || !configuration.readOnly || !captureImageKeys || !revalidate)) ||
-			(!binding && (captureImageKeys || revalidate || (!fresh && seeds)))) return -EINVAL;
+		if ((fresh && !seeds) || (binding && (!seeds || !configuration.readOnly || !captureImagePins || !revalidate)) ||
+			(!binding && (captureImagePins || revalidate || (!fresh && seeds)))) return -EINVAL;
 		if (!getuid() || getuid() != geteuid() || !getgid() || getgid() != getegid()) return -EPERM;
 		auto state = std::make_shared<AuthorityState>(); state->configuration = configuration;
 		state->revalidateImage = std::move(revalidate);
@@ -376,9 +398,14 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 			if (state->snapshot.sequence == std::numeric_limits<uint64_t>::max()) return -EOVERFLOW;
 		}
 		std::vector<Key> expectedKeys;
-		if (captureImageKeys) {
-			error = captureImageKeys(expectedKeys); if (error) return error;
-			if (expectedKeys.size() != seeds->size()) return -EINVAL;
+		if (captureImagePins) {
+			std::vector<std::shared_ptr<const Object>> pins;
+			error = captureImagePins(expectedKeys, pins); if (error) return error;
+			if (expectedKeys.size() != seeds->size() || pins.size() != expectedKeys.size()) return -EINVAL;
+			for (size_t index = 0; index < pins.size(); ++index) {
+				if (!pins[index]) return -EINVAL;
+				state->imagePins.emplace(expectedKeys[index], std::move(pins[index]));
+			}
 		}
 		Key rootKey, stageKey; uint64_t stageMount;
 		error = captureKey(state->rootDirectory.fd(), configuration.volume, configuration.generation, configuration.handleProfile, rootKey, state->mountId); if (error) return error;
@@ -441,12 +468,12 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 
 int FilesystemAuthority::constructDevelopmentBound(int root, int stage, int store, const ComponentVolume& volume,
 	bool fresh, const std::vector<ExplicitSeed>& seeds, const Records::DevelopmentGenerationDigest& binding,
-	std::function<int(std::vector<Records::Key>&)> captureKeys,
+	std::function<int(std::vector<Records::Key>&, std::vector<std::shared_ptr<const Object>>&)> capturePins,
 	std::function<int()> revalidate, std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output) {
 	if (output._state && output._state->phase != ComponentState::Closed) return -EBUSY;
 	std::shared_ptr<AuthorityState> state;
 	int error = construct(root, stage, store, volume, fresh, &seeds, std::move(faults), state, &binding,
-		std::move(captureKeys), std::move(revalidate));
+		std::move(capturePins), std::move(revalidate));
 	if (!error) output._state = std::move(state);
 	return error;
 }
@@ -490,7 +517,7 @@ int FilesystemAuthority::status(const RecordedReference& object, RecordedStatus&
 	if (!_state) return -EBADF;
 	return _state->perform([&] {
 		std::shared_ptr<Node> node; int error = _state->reference(object, node); if (error) return error;
-		struct stat native{}; if (fstat(node->descriptor.fd(), &native) < 0) return -errno;
+		struct stat native{}; if (fstat(node->fd(), &native) < 0) return -errno;
 		Kind kind; error = nativeKind(native.st_mode, kind);
 		if (error || kind != node->kind || native.st_size < 0) return _state->poison();
 		const auto& value = *record(_state->snapshot, node->key);
@@ -503,7 +530,7 @@ int FilesystemAuthority::readlink(const RecordedReference& object, std::string& 
 	return _state->perform([&] {
 		std::shared_ptr<Node> node; int error = _state->reference(object, node); if (error) return error;
 		if (node->kind != Kind::Symlink) return -EINVAL;
-		char bytes[4097]; ssize_t count = readlinkat(node->descriptor.fd(), "", bytes, sizeof(bytes));
+		char bytes[4097]; ssize_t count = readlinkat(node->fd(), "", bytes, sizeof(bytes));
 		if (count < 0) return -errno;
 		if (static_cast<size_t>(count) == sizeof(bytes)) return -ENAMETOOLONG;
 		std::string candidate(bytes, count); output = std::move(candidate); return 0;
@@ -552,7 +579,7 @@ int FilesystemAuthority::parentRetainedDirectory(const RecordedReference& direct
 			auto* parent = parentEdge(_state->snapshot, node->key); if (!parent) return _state->poison();
 			auto found = _state->nodes.find(parent->parent);
 			if (found == _state->nodes.end() || found->second->kind != Kind::Directory) return _state->poison();
-			FD native(openat(node->descriptor.fd(), "..", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+			FD native(openat(node->fd(), "..", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
 			if (native.fd() < 0) return -errno;
 			std::shared_ptr<Node> actual; error = _state->capture(native.fd(), actual); if (error) return _state->poison(error);
 			if (actual->key != found->second->key) return _state->poison();
@@ -635,6 +662,56 @@ int FilesystemAuthority::write(const RecordedReference& object, const OperationC
 		return _state->commit(next);
 	});
 }
+CountedWriteOutcome FilesystemAuthority::writeCounted(const RecordedReference& object,
+	const OperationCredentials& credentials, uint64_t offset, WritePlacement placement, const std::vector<uint8_t>& bytes) {
+	CountedWriteOutcome outcome;
+	outcome.requested = bytes.size();
+	ComponentState completedState = ComponentState::Closed;
+	if (!_state) {
+		outcome.error = -EBADF;
+	} else outcome.error = _state->perform([&] {
+		if (!validCredentials(credentials) || (placement != WritePlacement::Offset && placement != WritePlacement::Append))
+			return -EINVAL;
+		if (bytes.size() > maxTransfer) return -EFBIG;
+		std::shared_ptr<Node> node; int error = _state->reference(object, node); if (error) return error;
+		const auto& held = *object._reference;
+		if (node->kind != Kind::Regular || held.data.fd() < 0 || !writable(held.access)) return -EBADF;
+		if (_state->configuration.readOnly) return -EROFS;
+		if (placement == WritePlacement::Append) {
+			struct stat native{};
+			if (fstat(held.data.fd(), &native) < 0) return -errno;
+			if (native.st_size < 0) return -EOVERFLOW;
+			offset = static_cast<uint64_t>(native.st_size);
+		}
+		if (!validRange(offset, bytes.size())) return -EFBIG;
+		outcome.startOffset = offset;
+		outcome.offsetSelected = true;
+		if (bytes.empty()) return 0;
+		// Prepare record ownership and all revision checks before native data.
+		Snapshot next; error = _state->begin(next); if (error) return error;
+		auto& metadata = record(next, node->key)->metadata;
+		if (metadata.contentRevision == std::numeric_limits<uint64_t>::max()) return -EOVERFLOW;
+		++metadata.contentRevision;
+		if (credentials.effectiveUid) metadata.mode &= ~06000;
+		error = _state->nativeBegin(); if (error) return error;
+		outcome.nativeAttempted = true;
+		ssize_t count;
+		do { count = pwrite(held.data.fd(), bytes.data(), bytes.size(), static_cast<off_t>(offset)); }
+		while (count < 0 && errno == EINTR);
+		if (count <= 0) return count < 0 ? -errno : -EIO;
+		// A positive short result is this operation's actual transfer. Never
+		// silently finish its remainder or discard it after a later failure.
+		outcome.transferred = static_cast<size_t>(count);
+		error = _state->sync(held.data.fd()); if (error) return error;
+		outcome.publication = WritePublication::Unconfirmed;
+		error = _state->commit(next); if (error) return error;
+		outcome.publication = WritePublication::Confirmed;
+		return 0;
+	}, &completedState);
+	outcome.authorityState = completedState;
+	return outcome;
+}
+
 int FilesystemAuthority::truncate(const RecordedReference& object, const OperationCredentials& credentials, uint64_t size) {
 	if (!_state) return -EBADF;
 	return _state->perform([&] {
@@ -730,8 +807,8 @@ int FilesystemAuthority::createImpl(const RecordedReference& directory, const st
 		error = captureKey(named.fd(), _state->configuration.volume, _state->configuration.generation,
 			_state->configuration.handleProfile, actual, mount);
 		if (error || actual != node->key || mount != _state->mountId) return error ? error : -ESTALE;
-		if (syscall(SYS_renameat2, _state->stagingDirectory.fd(), "pending", parent->descriptor.fd(), name.c_str(), RENAME_NOREPLACE) < 0) return -errno;
-		error = _state->sync(parent->descriptor.fd()); if (error) return error;
+		if (syscall(SYS_renameat2, _state->stagingDirectory.fd(), "pending", parent->fd(), name.c_str(), RENAME_NOREPLACE) < 0) return -errno;
+		error = _state->sync(parent->fd()); if (error) return error;
 		error = _state->sync(_state->stagingDirectory.fd()); if (error) return error;
 		error = _state->commit(next); if (error) return error;
 		output._reference = std::move(value); return 0;
@@ -805,8 +882,8 @@ int FilesystemAuthority::linkImpl(const RecordedReference& sourceDirectory, cons
 		next.edges.push_back({targetParent->key, targetName, source->key});
 		account(next); error = validate(next); if (error) return error;
 		error = _state->nativeBegin(); if (error) return error;
-		if (linkat(sourceParent->descriptor.fd(), sourceName.c_str(), targetParent->descriptor.fd(), targetName.c_str(), 0) < 0) return -errno;
-		error = _state->sync(targetParent->descriptor.fd()); if (error) return error;
+		if (linkat(sourceParent->fd(), sourceName.c_str(), targetParent->fd(), targetName.c_str(), 0) < 0) return -errno;
+		error = _state->sync(targetParent->fd()); if (error) return error;
 		return _state->commit(next);
 	});
 }
@@ -865,9 +942,9 @@ int FilesystemAuthority::renameImpl(const RecordedReference& sourceDirectory, co
 		// depth before invoking the native rename.
 		account(next); error = validate(next); if (error) return error;
 		error = _state->nativeBegin(); if (error) return error;
-		if (renameat(sourceParent->descriptor.fd(), sourceName.c_str(), targetParent->descriptor.fd(), targetName.c_str()) < 0) return -errno;
-		error = _state->sync(sourceParent->descriptor.fd()); if (error) return error;
-		if (sourceParent->key != targetParent->key && (error = _state->sync(targetParent->descriptor.fd()))) return error;
+		if (renameat(sourceParent->fd(), sourceName.c_str(), targetParent->fd(), targetName.c_str()) < 0) return -errno;
+		error = _state->sync(sourceParent->fd()); if (error) return error;
+		if (sourceParent->key != targetParent->key && (error = _state->sync(targetParent->fd()))) return error;
 		return _state->commit(next);
 	});
 }
@@ -895,8 +972,8 @@ int FilesystemAuthority::removeImpl(const RecordedReference& directory, const st
 		Snapshot next; error = _state->begin(next); if (error) return error;
 		eraseEdge(next, parent->key, name);
 		error = _state->nativeBegin(); if (error) return error;
-		if (unlinkat(parent->descriptor.fd(), name.c_str(), removeDirectory ? AT_REMOVEDIR : 0) < 0) return -errno;
-		error = _state->sync(parent->descriptor.fd()); if (error) return error;
+		if (unlinkat(parent->fd(), name.c_str(), removeDirectory ? AT_REMOVEDIR : 0) < 0) return -errno;
+		error = _state->sync(parent->fd()); if (error) return error;
 		return _state->commit(next);
 	});
 }
@@ -938,7 +1015,7 @@ int FilesystemAuthority::close() {
 		_state->closeState = CloseStatus::Confirmed;
 		_state->snapshot = std::move(next); _state->phase = ComponentState::Closed;
 		_state->nodes.clear(); _state->rootDirectory = FD(); _state->stagingDirectory = FD(); _state->store = Store();
-		_state->revalidateImage = {};
+		_state->imagePins.clear(); _state->revalidateImage = {};
 		return 0;
 	});
 }

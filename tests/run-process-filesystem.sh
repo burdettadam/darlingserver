@@ -19,6 +19,7 @@ fi
 "${CXX:-c++}" "$@" -std=c++17 -Wno-missing-field-initializers \
     -DPROCESS_FILESYSTEM_DECLARATIONS=\""$work/declarations.inc"\" \
     "$here/host/process_filesystem_test.cpp" "$root/src/process-filesystem.cpp" "$root/src/filesystem-process-state.cpp" \
+    "$root/src/filesystem-open-description.cpp" \
     "$root/src/filesystem-path-resolver.cpp" "$root/src/filesystem-path-context.cpp" \
     "$root/src/filesystem-authority.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" "$work/task.o" \
     "$root/src/image-generation.cpp" "$root/src/guest-metadata.cpp" "$root/src/startup-directories.cpp" \

@@ -206,7 +206,8 @@ namespace DarlingServer {
 		int _filesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
 		int _reserveDevelopmentHandle(const Filesystem::ProcessOperation& operation, size_t& slot, uint64_t& serial);
 		int _completeDevelopmentHandle(const Filesystem::ProcessOperation& operation, size_t slot, uint64_t serial,
-			Filesystem::RecordedReference object, bool closeOnExec, int status, Filesystem::DevelopmentHandle& output);
+			Filesystem::RecordedReference object, std::shared_ptr<Filesystem::RegularOpenDescription> description,
+			bool closeOnExec, int status, Filesystem::DevelopmentHandle& output);
 
 		// code signing state; see `dserver_cs_state_t`
 		dserver_cs_state_t _csState;
@@ -415,7 +416,7 @@ namespace DarlingServer {
 		// Internal development filesystem operations. They require an explicit
 		// attachment and an exact registered Thread, sample current task IDs,
 		// and never accept externally supplied credentials or native FDs.
-		// Offsets are explicit: this is not the guest open-file-description ABI.
+		// These opaque handles and internal flags are not a guest descriptor ABI.
 		int attachDevelopmentFilesystem(Filesystem::PathContext context, uint16_t mask,
 			size_t handleLimit = 256, size_t threadDirectoryLimit = 64);
 		int detachDevelopmentFilesystem();
@@ -435,10 +436,26 @@ namespace DarlingServer {
 			uint64_t offset, size_t size, std::vector<uint8_t>& output);
 		int developmentFilesystemWrite(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle,
 			uint64_t offset, const std::vector<uint8_t>& bytes);
+		int developmentFilesystemReadSequential(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle,
+			size_t size, std::vector<uint8_t>& output);
+		Filesystem::CountedWriteOutcome developmentFilesystemWriteSequential(const std::shared_ptr<Thread>& thread,
+			const Filesystem::DevelopmentHandle& handle, const std::vector<uint8_t>& bytes);
+		Filesystem::CountedWriteOutcome developmentFilesystemWriteCounted(const std::shared_ptr<Thread>& thread,
+			const Filesystem::DevelopmentHandle& handle, uint64_t offset, const std::vector<uint8_t>& bytes);
+		int developmentFilesystemSeek(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle,
+			int64_t offset, Filesystem::SeekOrigin origin, uint64_t& output);
+		int developmentFilesystemDescriptionStatus(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle,
+			Filesystem::OpenDescriptionStatus& output);
+		int developmentFilesystemSetStatusFlags(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle,
+			Filesystem::DescriptionFlags flags);
+		int developmentFilesystemGetCloseOnExec(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle,
+			bool& output);
+		int developmentFilesystemSetCloseOnExec(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle,
+			bool closeOnExec);
 		int developmentFilesystemStatus(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle,
 			Filesystem::RecordedStatus& output);
 		// Like the descriptor flag rule of dup, the new entry starts without
-		// CLOEXEC. The retained grant is shared; no sequential offset is offered.
+		// CLOEXEC. Regular data entries share their description, cursor and flags.
 		int developmentFilesystemDuplicate(const std::shared_ptr<Thread>& thread,
 			const Filesystem::DevelopmentHandle& handle, Filesystem::DevelopmentHandle& output);
 		int developmentFilesystemClose(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle);

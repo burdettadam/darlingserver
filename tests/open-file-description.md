@@ -1,0 +1,190 @@
+# Internal regular-file open descriptions
+
+This unit supplies shared regular-file descriptions for the explicit Process
+development attachment. It adds sequential reads, counted sequential and
+positional writes, checked seeks, shared append state and independent entry
+flags. Ordinary startup remains unattached and
+`FilesystemAuthority::productionActivationStatus()` remains `EOPNOTSUPP`.
+No public RPC, guest descriptor numbering, native FD export, fork inheritance
+or exec completion is introduced.
+
+## Ownership and admission
+
+Each regular open or exclusive creation prepares a `RegularOpenDescription`.
+It retains the exact authority and admitted data grant, an immutable access
+mode, one cursor and one supported status flag: `DescriptionFlags::Append`.
+These flag values are internal values, not native or Darwin flag encodings.
+Unsupported values return `EINVAL` without changing state. Independent opens,
+including opens through hardlink aliases, receive independent descriptions.
+A duplicate shares the original description. Directory handles continue to
+hold retained path anchors; regular data and seek operations reject them.
+
+The Process entry retains its own close-on-exec flag. A duplicate starts with
+that flag clear. Explicit internal get/set operations affect only that entry;
+they neither alter a sibling flag nor perform any exec operation. Handles keep
+their Process identity, attachment epoch and monotonically consumed serial.
+They do not implement lowest-numbered allocation, `dup2`, or `F_DUPFD`.
+
+Description object and shared-owner storage are prepared after reserving a
+table slot and before possible native creation. Binding the returned grant
+and publishing a reserved entry require no further description allocation.
+Allocation failure releases the reserved slot. A later lifetime/publication
+refusal can still follow an already committed namespace creation; it does not
+roll that creation back or imply that no native effect occurred.
+
+All new Process entry points use the existing exact registered Thread,
+Process lifetime, attachment and credential admission. Pending or active exec
+still refuses new development operations. An admitted operation retains its
+description and session outside the native locks, so concurrent close can
+remove the entry while that operation finishes. Detach still refuses while
+operations or entries remain. An operation admitted before checkout is not
+canceled retroactively; a later lifecycle unit must account for such work.
+
+## Counted writes and failure evidence
+
+`FilesystemAuthority::writeCounted` is a distinct internal operation. The
+existing all-or-error `write` method keeps its complete-buffer loop and return
+contract. Existing positional Process reads and all-or-error writes also keep
+their contracts and never change the shared cursor.
+
+A counted write attempts one native `pwrite` transfer, retrying a negative
+`EINTR` result before reported progress. A positive short result completes
+this transfer; the implementation does not silently write the remainder.
+The actual reported bytes receive one content revision and the authority's
+existing set-ID accounting. Native data sync and record publication then use
+the existing component policy. This private retry and result contract is not
+a complete guest syscall or signal-delivery ABI.
+
+`CountedWriteOutcome` reports the requested length, reported transferred
+length, selected start offset, whether that offset was selected and whether
+native writing was attempted, together with a negative error when applicable.
+The authority's completion state is sampled before releasing its mutex.
+If Process admission refused before reaching an authority, that state is
+absent. The publication field has three meanings:
+
+| Publication | Meaning |
+|---|---|
+| `NotAttempted` | The operation did not enter the record commit step. Native bytes can still have changed, for example before a data-sync error. |
+| `Confirmed` | The record commit returned success for the reported native progress. |
+| `Unconfirmed` | The record commit was attempted but did not return success. Its snapshot may already have been renamed; this value does not imply rollback. |
+
+`transferred` is the byte count reported by native `pwrite`. A negative native
+result provides no reported bytes; the result does not promise that every
+possible native failure left backing data unchanged. The existing conservative
+poison policy remains in force once the mutation phase is entered. An allocation
+failure after native progress also preserves that progress and poison state.
+
+## Cursor outcomes
+
+The description mutex covers sequential cursor selection, I/O and cursor
+update. A successful read advances by the returned vector length. A counted
+write advances to its selected start plus its positive reported byte count,
+including when later sync or record publication fails. The authority then
+refuses further data and seek operations if poisoned.
+
+| Outcome | Cursor |
+|---|---|
+| Successful full or positive short sequential transfer | Advances by the reported bytes. |
+| Sequential write reports bytes, then sync/publication fails | Advances by those reported bytes; poisoned authority remains unavailable. |
+| Pre-admission, range, allocation or revision refusal before reported bytes | Preserves the previous cursor. |
+| Native write reports an error or zero bytes | Preserves the previous cursor; the existing poison policy still applies. |
+| Zero-length write, including append | Preserves the previous cursor; no native mutation or revision occurs. |
+| EOF or zero-length read | Preserves the previous cursor. |
+| Positional read, counted write or legacy write | Never changes the cursor, including on partial progress or error. |
+| Failed seek | Preserves both the cursor and the caller's output. |
+
+`developmentFilesystemDescriptionStatus` exposes in-memory cursor, access and
+flag state for a live admitted handle, including after authority poison. This
+diagnostic state does not read file data or restore authority. Status-flag
+changes likewise affect only the in-memory description. Data and seek operations
+continue through the authority and cannot use this diagnostic access to bypass
+poison. Closing entries remains possible.
+
+## Append and seek
+
+Managed append selects native EOF, checks the selected range, performs the
+native write, syncs and commits under one existing authority mutex interval.
+That mutex covers all descriptions and aliases on this authority, including
+other managed writes and truncation. A separate status call followed by a write
+would not provide this property. Concurrent out-of-band native writers remain
+outside the component contract.
+
+Append is virtual description state. The retained native FD never receives
+`O_APPEND`; positional operations continue to use their explicit offsets.
+Append ignores the prior cursor when selecting a positive transfer's start.
+A zero-byte append leaves that prior cursor unchanged. A later truncate does
+not clamp any description cursor.
+
+Seek supports beginning, current cursor and current file size with a signed
+delta. Arithmetic handles `INT64_MIN` without signed negation overflow and
+rejects negative results or values beyond native `off_t`. Invalid origins
+refuse. Seeking beyond EOF does not enlarge the native file; a later write
+creates the ordinary zero-filled gap. The existing 1 MiB development transfer
+bound stays explicit. This unit does not silently split one append into
+separately interleavable operations or claim arbitrary guest transfer sizes.
+
+## Lock order and retirement
+
+The existing deferred Process/Thread lock pair selects the registered lifetime,
+current task credentials, groups and table entry. Task locking remains try-only
+inside that pair; credential waits and group allocation happen after unlocking.
+The selected description is retained without taking its mutex there.
+
+After native admission locks are released, sequential operations take the
+description mutex and then the authority mutex. Positional writes require only
+the authority mutex. Authority operations never acquire a Process, Thread or
+description lock. No task wait or callback into Process occurs while holding
+the description mutex. The existing authority fault controls are per-instance
+test seams and cannot reenter the volume.
+
+Close and failed publication retire description, data-grant and native
+descriptor ownership after the Process/Thread locks are released. The test
+adapter observes real native operations and releases to check this boundary.
+
+## Focused controls
+
+Run `tests/run-open-file-description.sh`, or CTest
+`darlingserver_open_file_description`. The actual production Process,
+description, authority, resolver, records, typed image and task-credential code
+is compiled. The existing small Process/Thread host containers remain explicitly
+labelled registration/lifetime adapters. They do not prove guest lifecycle
+execution. The publisher dependency is identical to the Process driver:
+`DSERVER_IMAGE_PUBLISHER_ROOT` must identify a complete Darling source tree when
+the server checkout is standalone. A missing publisher fails with a diagnostic.
+
+The driver exercises both native handle profiles and actual published readonly
+inputs. Controls cover duplicate/independent offsets, flags, signed seek bounds,
+sparse data, actual shortened `pread` and `pwrite`, the legacy complete-buffer
+loop, revision exhaustion, every existing mutation-publication fault point,
+allocation failure before create and after native write, concurrent duplicate
+reads, independent alias appenders, managed truncate ordering, close during
+I/O, retained Thread death, delayed creation publication and exec refusal.
+Native data and record state are inspected separately from method results.
+
+Link wrappers that shorten a transfer forward an actual smaller native syscall
+and verify its resulting bytes. Injected negative errors and zero returns are
+identified separately. Native-call gates control scheduling without replacing
+the implementation's locks. Allocation failure uses actual `operator new`.
+No wrapper reports a successful native handle capture without invoking the
+native operation. Descriptor counts, task ownership, native lock depth and
+native FD append flags supply additional controls.
+
+## Public contracts and remaining scope
+
+The API contracts used are Apple's archived manuals for
+[dup](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/dup.2.html),
+[read](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/read.2.html),
+[write](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/write.2.html),
+[lseek](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/lseek.2.html),
+[fcntl](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fcntl.2.html)
+and [open](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/open.2.html).
+The historical POSIX append interval and capacity-limited write contract is
+also available in the official [FIPS 151-2 publication](https://nvlpubs.nist.gov/nistpubs/Legacy/FIPS/fipspub151-2.pdf).
+Only public contracts and this project's source were used; no external Apple
+implementation or restricted material was inspected.
+
+This bounded regular-file layer does not implement pipes, devices, sockets,
+directory stream positioning, asynchronous I/O, native descriptor import/export,
+fileports, mmap, generic fcntl, guest descriptor allocation, trusted production
+generation admission or actual fork/exec activation. Per-thread cwd inheritance
+still has no inferred rule. Held StackPool and libkqueue work is untouched.

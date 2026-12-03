@@ -203,7 +203,7 @@ bool sameObservation(const struct stat& a, const struct stat& b) {
 		a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
 }
 struct Held {
-	Object object;
+	std::shared_ptr<const Object> object;
 	struct stat observed{};
 	uint64_t mount = 0;
 	std::string path, target;
@@ -236,13 +236,13 @@ int readBytes(const Held& held, size_t limit, std::string& output) {
 	if (held.observed.st_size < 0 || static_cast<uint64_t>(held.observed.st_size) > limit) return -E2BIG;
 	std::string bytes; char buffer[16384];
 	for (;;) {
-		ssize_t count = pread(held.object.descriptor(), buffer, sizeof(buffer), bytes.size());
+		ssize_t count = pread(held.object->descriptor(), buffer, sizeof(buffer), bytes.size());
 		if (count < 0) { if (errno == EINTR) continue; return -errno; }
 		if (!count) break;
 		if (static_cast<size_t>(count) > limit - bytes.size()) return -E2BIG;
 		bytes.append(buffer, count);
 	}
-	struct stat after{}; if (fstat(held.object.descriptor(), &after) < 0) return -errno;
+	struct stat after{}; if (fstat(held.object->descriptor(), &after) < 0) return -errno;
 	if (!sameObservation(held.observed, after) || bytes.size() != static_cast<uint64_t>(after.st_size)) return -ESTALE;
 	output = std::move(bytes); return 0;
 }
@@ -253,13 +253,13 @@ int hashBytes(const Held& held, Hash& output) {
 	char buffer[16384]; uint64_t offset = 0;
 	while (offset < static_cast<uint64_t>(held.observed.st_size)) {
 		size_t requested = std::min<uint64_t>(sizeof(buffer), held.observed.st_size - offset);
-		ssize_t count = pread(held.object.descriptor(), buffer, requested, offset);
+		ssize_t count = pread(held.object->descriptor(), buffer, requested, offset);
 		if (count < 0) { if (errno == EINTR) continue; return -errno; }
 		if (!count) return -ESTALE;
 		if (EVP_DigestUpdate(context.get(), buffer, count) != 1) return -EIO;
 		offset += count;
 	}
-	struct stat after{}; if (fstat(held.object.descriptor(), &after) < 0) return -errno;
+	struct stat after{}; if (fstat(held.object->descriptor(), &after) < 0) return -errno;
 	if (!sameObservation(held.observed, after)) return -ESTALE;
 	Hash hash{}; unsigned length = 0;
 	if (EVP_DigestFinal_ex(context.get(), hash.data(), &length) != 1 || length != hash.size()) return -EIO;
@@ -287,9 +287,10 @@ struct PublishedGeneration::Contents {
 
 	int pin(const std::string& path, int borrowed, Declaration::Kind kind) {
 		Held value; value.path = path;
-		int error = Object::pin(borrowed, value.object); if (error) return error;
-		if (fstat(value.object.descriptor(), &value.observed) < 0) return -errno;
-		NativeMetadata native{}; error = value.object.metadata(native); if (error) return error;
+		Object object; int error = Object::pin(borrowed, object); if (error) return error;
+		value.object = std::make_shared<const Object>(std::move(object));
+		if (fstat(value.object->descriptor(), &value.observed) < 0) return -errno;
+		NativeMetadata native{}; error = value.object->metadata(native); if (error) return error;
 		value.mount = native.mountId;
 		if (mount && value.mount != mount) return -EXDEV;
 		if (value.observed.st_uid != uid || value.observed.st_gid != gid) return -EPERM;
@@ -312,7 +313,7 @@ struct PublishedGeneration::Contents {
 		int flags = O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
 		flags |= kind == Declaration::Kind::Symlink ? O_PATH : O_RDONLY;
 		if (kind == Declaration::Kind::Directory) flags |= O_DIRECTORY;
-		FD fd(openat(parent->second.object.descriptor(), parts.second.c_str(), flags));
+		FD fd(openat(parent->second.object->descriptor(), parts.second.c_str(), flags));
 		if (fd.fd() < 0) return -errno;
 		return pin(path, fd.fd(), kind);
 	}
@@ -330,12 +331,12 @@ struct PublishedGeneration::Contents {
 		if (currentUid != uid || currentGid != gid) return -EPERM;
 		for (const auto& item : pins) {
 			const auto& held = item.second; struct stat now{}; NativeMetadata native{};
-			if (fstat(held.object.descriptor(), &now) < 0) return -errno;
-			error = held.object.metadata(native); if (error) return error;
+			if (fstat(held.object->descriptor(), &now) < 0) return -errno;
+			error = held.object->metadata(native); if (error) return error;
 			if (native.mountId != mount || !sameObservation(now, held.observed)) return -ESTALE;
 			if (!item.first.empty()) {
 				auto parts = parentAndName(item.first);
-				FD named(openat(pins.at(parts.first).object.descriptor(), parts.second.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+				FD named(openat(pins.at(parts.first).object->descriptor(), parts.second.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
 				if (named.fd() < 0) return -errno;
 				Object object; error = Object::pin(named.fd(), object); if (error) return error;
 				error = object.metadata(native); if (error) return error;
@@ -345,10 +346,10 @@ struct PublishedGeneration::Contents {
 			if (S_ISDIR(held.observed.st_mode)) {
 				std::vector<std::string> actual;
 				const auto& expected = children.at(item.first);
-				error = names(held.object.descriptor(), expected.size(), actual); if (error) return error;
+				error = names(held.object->descriptor(), expected.size(), actual); if (error) return error;
 				if (actual != expected) return -ESTALE;
 			} else if (S_ISLNK(held.observed.st_mode)) {
-				std::string target; error = linkText(held.object.descriptor(), target); if (error) return error;
+				std::string target; error = linkText(held.object->descriptor(), target); if (error) return error;
 				if (target != held.target) return -ESTALE;
 			} else if (held.hashed) {
 				Hash actual{}; error = hashBytes(held, actual); if (error) return error;
@@ -469,7 +470,7 @@ int PublishedGeneration::readDevelopmentAt(int borrowed, const PublishedGenerati
 				held.hashed = true;
 				actualAliases[{held.observed.st_dev, held.observed.st_ino, held.mount}].push_back(entry.path);
 			} else if (entry.kind == Declaration::Kind::Symlink) {
-				error = linkText(held.object.descriptor(), held.target); if (error) return error;
+				error = linkText(held.object->descriptor(), held.target); if (error) return error;
 				if (held.target != entry.target) return -ESTALE;
 			}
 		}
@@ -513,22 +514,23 @@ int FilesystemAuthority::constructDevelopmentGeneration(const PublishedGeneratio
 		for (const auto& entry : input->manifest.entries) add(entry);
 		// Resume first checks the persisted identity domain and manifest. Native
 		// handle requests can have side effects, so defer them until that check.
-		auto captureKeys = [input, configuration](std::vector<Records::Key>& keys) {
+		auto capturePins = [input, configuration](std::vector<Records::Key>& keys,
+			std::vector<std::shared_ptr<const Object>>& pins) {
 			auto capture = [&](const Declaration& declaration) {
 				const auto& held = input->pins.at(declaration.path.empty() ? "tree" : "tree/" + declaration.path);
 				Records::Key key; uint64_t mount = 0;
-				int status = Records::captureKey(held.object.descriptor(), configuration.volume, configuration.generation,
+				int status = Records::captureKey(held.object->descriptor(), configuration.volume, configuration.generation,
 					configuration.handleProfile, key, mount);
 				if (status) return status;
 				if (mount != input->mount) return -EXDEV;
-				keys.push_back(std::move(key)); return 0;
+				keys.push_back(std::move(key)); pins.push_back(held.object); return 0;
 			};
 			int status = capture(input->manifest.root); if (status) return status;
 			for (const auto& entry : input->manifest.entries) { status = capture(entry); if (status) return status; }
 			return 0;
 		};
-		return constructDevelopmentBound(input->pins.at("tree").object.descriptor(), stage, store, configuration,
-			fresh, seeds, input->manifestHash, std::move(captureKeys),
+		return constructDevelopmentBound(input->pins.at("tree").object->descriptor(), stage, store, configuration,
+			fresh, seeds, input->manifestHash, std::move(capturePins),
 			[input]() { return input->verify(); }, std::move(faults), output);
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }

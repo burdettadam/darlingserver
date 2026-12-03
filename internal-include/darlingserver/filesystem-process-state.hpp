@@ -2,6 +2,7 @@
 #define _DARLINGSERVER_FILESYSTEM_PROCESS_STATE_HPP_
 
 #include <darlingserver/filesystem-path-resolver.hpp>
+#include <darlingserver/filesystem-open-description.hpp>
 #include <array>
 
 namespace DarlingServer { class Process; class Thread; }
@@ -21,6 +22,7 @@ class ProcessState {
 		uint64_t serial = 0;
 		bool reserved = false, closeOnExec = false;
 		RecordedReference object;
+		std::shared_ptr<RegularOpenDescription> description;
 	};
 	struct ThreadDirectory {
 		uint64_t identity = 0;
@@ -48,6 +50,7 @@ class ProcessOperation {
 	std::shared_ptr<Thread> thread;
 	PathContext context;
 	RecordedReference object;
+	std::shared_ptr<RegularOpenDescription> description;
 	OperationCredentials credentials{};
 	uint64_t threadIdentity = 0, execSequence = 0;
 };

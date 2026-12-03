@@ -100,7 +100,7 @@ public:
 class InstallationDeclarations {
 public:
 	enum class State { Empty, StartupUnavailable, Unavailable, Loaded, Snapshot, ProtectedSnapshot };
-	static constexpr size_t maxEntries = 4096;
+	static constexpr size_t maxEntries = 16384;
 	static constexpr size_t maxCatalogs = 128;
 	static constexpr size_t maxBytes = 64u * 1024u * 1024u;
 	static constexpr size_t maxManifestBytes = 32u * 1024u;
@@ -160,7 +160,7 @@ public:
 
 	// Untrusted descriptor snapshot entry: requires the exact manifest/catalog
 	// set, eagerly pins all declared objects, and rejects conflicting held alias
-	// metadata. Returns Snapshot, never ProtectedSnapshot. Retains up to 4096
+	// metadata. Returns Snapshot, never ProtectedSnapshot. Retains up to 16384
 	// object descriptors; EMFILE/ENFILE reject the entire candidate, no fallback.
 	static int snapshotAt(int borrowedLower, int borrowedCatalogDirectory,
 		InstallationDeclarations& output);

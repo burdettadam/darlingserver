@@ -151,6 +151,7 @@ add_executable(darlingserver
 	src/filesystem-path-context.cpp
 	src/filesystem-path-resolver.cpp
 	src/filesystem-process-state.cpp
+	src/filesystem-open-description.cpp
 	src/protected-installation.cpp
 	src/readable-object.cpp
 	src/run-mode.cpp

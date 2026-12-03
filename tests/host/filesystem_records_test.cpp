@@ -71,6 +71,61 @@ static void codec() {
 	std::vector<uint8_t> unchanged{1, 2, 3}; value.records[0].metadata.uid = UINT32_MAX;
 	check(encode(value, unchanged) == -EINVAL && unchanged == std::vector<uint8_t>({1, 2, 3}), "encode refusal preserves caller bytes");
 }
+static void capacityCodec(const std::string& base) {
+	// Synthetic maximum-width opaque keys test only the bounded record codec
+	// and its private store. No native identity or authority is fabricated.
+	constexpr size_t entries = 16384;
+	Snapshot value; value.volume[0] = 1; value.generation.fill('b'); value.sequence = 1;
+	value.clean = true; value.readOnly = true; value.handleProfile = NativeHandleProfile::IdentityOnly;
+	value.developmentGeneration.emplace(); value.developmentGeneration->fill(0x42);
+	auto maximumKey = [&](uint32_t index) {
+		Key result{value.volume, value.generation, 77, std::vector<uint8_t>(256, 0xa5), value.handleProfile};
+		for (unsigned byte = 0; byte < 4; ++byte) result.bytes[byte] = static_cast<uint8_t>(index >> (24 - byte * 8));
+		return result;
+	};
+	value.root = maximumKey(0);
+	value.records.push_back({value.root, metadata(Kind::Directory, 0, 0, 0755), 2});
+	for (size_t index = 1; index <= entries; ++index) {
+		auto current = maximumKey(index); char prefix[16];
+		std::snprintf(prefix, sizeof(prefix), "entry%05u", static_cast<unsigned>(index));
+		std::string name(prefix); name.append(255 - name.size(), 'x');
+		value.records.push_back({current, metadata(Kind::Regular, 123, 456, 0644), 1});
+		value.edges.push_back({value.root, std::move(name), std::move(current)});
+	}
+	constexpr size_t encodedMaximum = 449 + (entries + 1) * 337 + entries * 877;
+	check(maxObjects == entries + 1 && maxEdges == entries && encodedMaximum < maxBytes,
+		"finite capacity includes the root and every maximum-width record and edge");
+	std::vector<uint8_t> encoded;
+	int result = encode(value, encoded);
+	check(result == 0 && encoded.size() == encodedMaximum && encoded.size() > 4u * 1024u * 1024u,
+		"maximum complete graph encodes beyond the historical byte bound with exact measured size");
+	if (result) return;
+	Snapshot decoded;
+	check(decode(encoded, decoded) == 0 && decoded.records.size() == entries + 1 && decoded.edges == value.edges &&
+		decoded.developmentGeneration == value.developmentGeneration,
+		"maximum-width complete graph decodes with all edges and its original manifest binding");
+	std::vector<uint8_t> canonical;
+	check(encode(decoded, canonical) == 0 && canonical == encoded, "maximum graph encoding remains canonical");
+	std::vector<uint8_t> unchanged{1, 2, 3};
+	value.records.push_back({maximumKey(entries + 1), metadata(Kind::Regular), 0});
+	check(encode(value, unchanged) == -EINVAL && unchanged == std::vector<uint8_t>({1, 2, 3}),
+		"one record beyond the finite object limit refuses without replacing output");
+	value.records.pop_back(); value.edges.push_back({value.root, "too-many", maximumKey(1)});
+	check(encode(value, unchanged) == -EINVAL && unchanged == std::vector<uint8_t>({1, 2, 3}),
+		"one edge beyond the finite namespace limit refuses without replacing output");
+	value.edges.pop_back();
+	std::vector<uint8_t> oversized(maxBytes + 1, 0); decoded.sequence = 777;
+	check(decode(oversized, decoded) == -EINVAL && decoded.sequence == 777,
+		"oversized record bytes refuse before decode and preserve the previous output");
+	Fixture fixture(base, "maximum-record-store"); Store store;
+	okay(Store::openAt(fixture.store.fd(), true, {}, store), "open maximum codec fixture store");
+	Snapshot persisted;
+	check(store.publish(value) == 0 && store.read(persisted) == 0 && persisted.edges == value.edges &&
+		nativeStat(fixture.store.fd(), "records").st_size == static_cast<off_t>(encodedMaximum),
+		"actual private store publishes and reads the complete maximum-width record bytes");
+	std::printf("OBSERVATION: maximum_records=%zu maximum_edges=%zu encoded_bytes=%zu byte_limit=%zu\n",
+		value.records.size(), value.edges.size(), encoded.size(), maxBytes);
+}
 static void publications(const std::string& base) {
 	Fixture fixture(base, "record-store"); Store store;
 	okay(Store::openAt(fixture.store.fd(), true, {}, store), "open fresh record store");
@@ -172,7 +227,7 @@ static void failedPublications(const std::string& base) {
 }
 int main(int argc, char** argv) {
 	require(argc == 2 && geteuid() != 0, "ordinary private-directory invocation"); alarm(30);
-	try { codec(); generationCodec(); publications(argv[1]); failedPublications(argv[1]); }
+	try { codec(); generationCodec(); capacityCodec(argv[1]); publications(argv[1]); failedPublications(argv[1]); }
 	catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
 	return finish("filesystem records");
 }

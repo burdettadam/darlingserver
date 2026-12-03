@@ -74,9 +74,11 @@ does not claim a cross-component transaction.
 Copies of the retained data grant support an in-flight operation and duplicate
 entries. Closing one entry makes new lookups of that handle fail while a prior
 selection and another duplicate remain usable. Duplicate starts with its own
-clear close-on-exec flag. These are internal descriptor-ownership rules, not a
-complete POSIX `dup` implementation: there is no sequential offset, append
-state, descriptor-number allocation or `dup2` operation here.
+clear close-on-exec flag. The subsequent [regular-file description unit](open-file-description.md)
+adds a shared cursor, append status, checked seeks and counted transfers to
+regular entries, with independent per-entry flags. These remain internal
+descriptor-ownership rules: guest descriptor-number allocation, `dup2` and
+actual exec flag consumption are not implemented.
 
 Reference, context, task and native descriptor retirement takes place after the
 native locks have been released. Detach refuses while handles or selected
@@ -151,7 +153,7 @@ and its explicit limits are:
 
 - [chdir/fchdir](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/chdir.2.html): relative path origin, directory search permission and unchanged cwd on refusal.
 - [umask](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/umask.2.html): process mask, low nine permission bits and prior-mask result.
-- [dup](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/dup.2.html): retained open description and independent descriptor flag; the shared sequential-offset part remains unimplemented here.
+- [dup](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/dup.2.html): retained open description and independent descriptor flag; shared sequential offsets are covered by the subsequent regular-file description unit.
 
 No private or proprietary Apple source, disassembly, decompilation or restricted
 crypto implementation informed this change. No undocumented per-thread

@@ -84,9 +84,12 @@ opens check that mode.
 Data write/truncate advances a positive content revision. A nonroot writer
 clears both recorded set-ID bits. Nonroot ownership changes also clear both;
 the public Darwin root exception is retained. Metadata changes advance the
-snapshot sequence without pretending that file data changed. Data writes are
-bounded all-or-error component operations, not a claim of full POSIX partial
-write-return compatibility. An uncertain or failed mutation withdraws the
+snapshot sequence without pretending that file data changed. The legacy write
+API remains a bounded all-or-error component operation. The subsequent
+[regular-file description unit](open-file-description.md) adds a distinct
+counted operation that preserves reported native progress and record-publication
+acknowledgement, including positive short writes. Neither API establishes full
+guest write-return compatibility. An uncertain or failed mutation withdraws the
 component instead of returning a fabricated rollback.
 
 ### Explicit development policies and unavailable semantics
@@ -171,7 +174,7 @@ owner can alter its own backing and records. Trusted-generation admission,
 immutable publisher protection, native backing capability, and complete guest
 adapters remain mandatory before any production activation could exist.
 
-Fixed component bounds are 1024 objects, 4096 edges, 4 MiB encoded records,
+Fixed component bounds are 16,385 objects, 16,384 edges, 32 MiB encoded records,
 256 opaque-handle bytes, 64 directory levels, 255 bytes per component name,
 4096 bytes for scanned relative paths and literal symlink targets, 256
 supplementary groups, and 1 MiB per data read/write. These are internal bounds,

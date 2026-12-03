@@ -102,7 +102,7 @@ have an empty file array. Record order is not authoritative: the producer uses
 its deterministic SHA-256-of-path configure-key order, and the reader accepts
 any unique order. Those ordering keys are not native object identities.
 
-The reader bounds this document to 64 MiB and 4,096 records. Unknown, duplicate
+The reader bounds this document to 64 MiB and 16,384 records. Unknown, duplicate
 or missing fields, invalid hashes and trailing bytes fail. The declared
 generation must equal the already verified declaration manifest. Held aliases
 must also agree on expected size and content digest. If present, the payload
@@ -202,9 +202,9 @@ held object, declaration digest and snapshot-instance token together;
 capture**. Later native bytes, modes and ownership may change. Binding does
 not recheck them or confer access.
 
-Limits remain 4,096 declarations, 128 catalogs, 64 MiB of catalog bytes,
+Limits are 16,384 declarations, 128 catalogs, 64 MiB of catalog bytes,
 4,095 bytes per path/target and 64 physical components per declared name.
-Eager snapshots retain up to 4,096 member descriptors plus the lower and
+Eager snapshots retain up to 16,384 member descriptors plus the lower and
 temporary construction descriptors. `EMFILE`, `ENFILE`, allocation errors,
 one missing/type-mismatched object, conflicting aliases or any other error
 reject the whole new snapshot. The reader does not raise descriptor limits,

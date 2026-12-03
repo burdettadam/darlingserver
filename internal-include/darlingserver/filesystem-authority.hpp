@@ -10,6 +10,7 @@ namespace DarlingServer::Filesystem {
 struct AuthorityState;
 struct AuthorityReference;
 class PublishedGeneration;
+class Object;
 
 // Internal inputs only. A later authenticated adapter must sample Process
 // credentials before acquiring the volume lock. No RPC accepts this struct.
@@ -39,6 +40,22 @@ enum class CloseStatus { NotAttempted, ReferencesOutstanding, FailedBeforeRename
 	IndeterminateAfterRename, Confirmed };
 enum class DataAccess { Read, Write, ReadWrite };
 enum class CredentialBasis { Effective, Real };
+enum class WritePlacement { Offset, Append };
+enum class WritePublication { NotAttempted, Confirmed, Unconfirmed };
+
+// Internal progress evidence, including errors after a real native write.
+// transferred counts bytes reported by pwrite, not a rollback guarantee when
+// it reports an error. Unconfirmed publication may already have renamed the
+// record snapshot. A missing authorityState means Process admission refused
+// before reaching an authority. This is not a public syscall return type.
+struct CountedWriteOutcome {
+	int error = 0;
+	size_t requested = 0, transferred = 0;
+	uint64_t startOffset = 0;
+	bool offsetSelected = false, nativeAttempted = false;
+	WritePublication publication = WritePublication::NotAttempted;
+	std::optional<ComponentState> authorityState;
+};
 
 // Copying this internal reference retains the same admitted component record.
 // No descriptor is exposed: all data writes stay inside revision accounting.
@@ -61,7 +78,7 @@ class FilesystemAuthority {
 	std::shared_ptr<AuthorityState> _state;
 	static int constructDevelopmentBound(int root, int stage, int store, const ComponentVolume& volume,
 		bool fresh, const std::vector<ExplicitSeed>& seeds, const Records::DevelopmentGenerationDigest& binding,
-		std::function<int(std::vector<Records::Key>&)> captureKeys,
+		std::function<int(std::vector<Records::Key>&, std::vector<std::shared_ptr<const Object>>&)> capturePins,
 		std::function<int()> revalidate, std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output);
 	static int constructDevelopmentGeneration(const PublishedGeneration& generation,
 		int stage, int store, const Records::VolumeId& volume, Records::NativeHandleProfile profile,
@@ -132,6 +149,11 @@ public:
 	int read(const RecordedReference& object, uint64_t offset, size_t size, std::vector<uint8_t>& output);
 	int write(const RecordedReference& object, const OperationCredentials& credentials,
 		uint64_t offset, const std::vector<uint8_t>& bytes);
+	// One counted native transfer, retaining positive short-write progress.
+	// Append selects EOF and writes inside the same volume lock. The legacy
+	// all-or-error write above deliberately keeps its existing contract.
+	CountedWriteOutcome writeCounted(const RecordedReference& object, const OperationCredentials& credentials,
+		uint64_t offset, WritePlacement placement, const std::vector<uint8_t>& bytes);
 	int truncate(const RecordedReference& object, const OperationCredentials& credentials, uint64_t size);
 	int create(const RecordedReference& directory, const std::string& name,
 		const OperationCredentials& credentials, Records::Kind kind, uint16_t mode,

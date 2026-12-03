@@ -12,10 +12,10 @@ if [ "${FILESYSTEM_PATH_SANITIZE:-0}" = 1 ]; then
 fi
 "$compiler" "$@" "$here/host/filesystem_path_context_test.cpp" \
 	"$root/src/filesystem-path-resolver.cpp" "$root/src/filesystem-path-context.cpp" \
-	"$root/src/filesystem-authority.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" \
+	"$root/src/filesystem-authority.cpp" "$root/src/filesystem-object.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" \
 	-lcrypto -o "$work/context"
 "$compiler" "$@" "$here/host/filesystem_path_resolver_test.cpp" \
-	"$root/src/filesystem-path-context.cpp" "$root/src/filesystem-authority.cpp" \
+	"$root/src/filesystem-path-context.cpp" "$root/src/filesystem-authority.cpp" "$root/src/filesystem-object.cpp" \
 	"$root/src/filesystem-records.cpp" "$root/src/utility.cpp" -lcrypto -o "$work/resolver"
 mkdir "$work/context-fixture" "$work/resolver-fixture"
 "$work/context" "$work/context-fixture"

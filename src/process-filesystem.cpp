@@ -119,7 +119,11 @@ int DarlingServer::Process::_selectDevelopmentFilesystem(const std::shared_ptr<T
 					if (handle->process != eternalID() || handle->attachment != selected.session->attachment || handle->serial == 0)
 						return -EBADF;
 					for (const auto& entry : selected.session->handles) {
-						if (entry.serial == handle->serial && !entry.reserved) { selected.object = entry.object; break; }
+						if (entry.serial == handle->serial && !entry.reserved) {
+							selected.object = entry.object;
+							selected.description = entry.description;
+							break;
+						}
 					}
 					if (!selected.object) return -EBADF;
 				}
@@ -165,7 +169,8 @@ int DarlingServer::Process::_reserveDevelopmentHandle(const ProcessOperation& op
 }
 
 int DarlingServer::Process::_completeDevelopmentHandle(const ProcessOperation& operation, size_t slot, uint64_t serial,
-	RecordedReference object, bool closeOnExec, int status, DevelopmentHandle& output) {
+	RecordedReference object, std::shared_ptr<RegularOpenDescription> description, bool closeOnExec, int status,
+	DevelopmentHandle& output) {
 	std::unique_lock lock(_rwlock, std::defer_lock);
 	std::shared_lock threadLock(operation.thread->_rwlock, std::defer_lock);
 	std::lock(lock, threadLock);
@@ -178,6 +183,7 @@ int DarlingServer::Process::_completeDevelopmentHandle(const ProcessOperation& o
 		return status;
 	}
 	entry.object = std::move(object); // Reserved entries own no prior reference.
+	entry.description = std::move(description);
 	entry.closeOnExec = closeOnExec;
 	entry.reserved = false;
 	output = {eternalID(), operation.session->attachment, serial};
@@ -262,12 +268,14 @@ int DarlingServer::Process::developmentFilesystemOpen(const std::shared_ptr<Thre
 	size_t slot; uint64_t serial;
 	if (int error = _reserveDevelopmentHandle(operation, slot, serial); error) return error;
 	RecordedReference opened;
-	int status;
+	std::shared_ptr<RegularOpenDescription> description;
+	int status = RegularOpenDescription::prepare(operation.session->authority, access, description);
 	try {
-		status = PathResolver(operation.context).open(path, operation.credentials, access, PathFinalSymlink::Follow,
+		if (!status) status = PathResolver(operation.context).open(path, operation.credentials, access, PathFinalSymlink::Follow,
 			opened, relativeDirectory ? &operation.object : nullptr);
 	} catch (const std::bad_alloc&) { status = -ENOMEM; }
-	return _completeDevelopmentHandle(operation, slot, serial, std::move(opened), closeOnExec, status, output);
+	if (!status) description->bind(opened);
+	return _completeDevelopmentHandle(operation, slot, serial, std::move(opened), std::move(description), closeOnExec, status, output);
 }
 
 int DarlingServer::Process::developmentFilesystemOpenDirectory(const std::shared_ptr<Thread>& thread, const std::string& path,
@@ -284,7 +292,7 @@ int DarlingServer::Process::developmentFilesystemOpenDirectory(const std::shared
 			relativeDirectory ? &operation.object : nullptr);
 		if (!status) status = operation.session->authority.searchRetainedDirectory(selected.object, operation.credentials, CredentialBasis::Effective);
 	} catch (const std::bad_alloc&) { status = -ENOMEM; }
-	return _completeDevelopmentHandle(operation, slot, serial, std::move(selected.object), closeOnExec, status, output);
+	return _completeDevelopmentHandle(operation, slot, serial, std::move(selected.object), {}, closeOnExec, status, output);
 }
 
 int DarlingServer::Process::developmentFilesystemCreate(const std::shared_ptr<Thread>& thread, const std::string& path,
@@ -295,12 +303,14 @@ int DarlingServer::Process::developmentFilesystemCreate(const std::shared_ptr<Th
 	size_t slot; uint64_t serial;
 	if (int error = _reserveDevelopmentHandle(operation, slot, serial); error) return error;
 	RecordedReference opened;
-	int status;
+	std::shared_ptr<RegularOpenDescription> description;
+	int status = RegularOpenDescription::prepare(operation.session->authority, access, description);
 	try {
-		status = PathResolver(operation.context).create(path, operation.credentials, Records::Kind::Regular, mode, "",
+		if (!status) status = PathResolver(operation.context).create(path, operation.credentials, Records::Kind::Regular, mode, "",
 			access, opened, relativeDirectory ? &operation.object : nullptr);
 	} catch (const std::bad_alloc&) { status = -ENOMEM; }
-	return _completeDevelopmentHandle(operation, slot, serial, std::move(opened), closeOnExec, status, output);
+	if (!status) description->bind(opened);
+	return _completeDevelopmentHandle(operation, slot, serial, std::move(opened), std::move(description), closeOnExec, status, output);
 }
 
 int DarlingServer::Process::developmentFilesystemRead(const std::shared_ptr<Thread>& thread, const DevelopmentHandle& handle,
@@ -327,19 +337,104 @@ int DarlingServer::Process::developmentFilesystemStatus(const std::shared_ptr<Th
 	catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
+int DarlingServer::Process::developmentFilesystemReadSequential(const std::shared_ptr<Thread>& thread,
+	const DevelopmentHandle& handle, size_t size, std::vector<uint8_t>& output) {
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
+	if (!operation.description) return -EBADF;
+	return operation.description->read(size, output);
+}
+
+CountedWriteOutcome DarlingServer::Process::developmentFilesystemWriteSequential(const std::shared_ptr<Thread>& thread,
+	const DevelopmentHandle& handle, const std::vector<uint8_t>& bytes) {
+	ProcessOperation operation;
+	CountedWriteOutcome refused;
+	refused.requested = bytes.size();
+	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) { refused.error = error; return refused; }
+	if (!operation.description) { refused.error = -EBADF; return refused; }
+	return operation.description->write(operation.credentials, bytes);
+}
+
+CountedWriteOutcome DarlingServer::Process::developmentFilesystemWriteCounted(const std::shared_ptr<Thread>& thread,
+	const DevelopmentHandle& handle, uint64_t offset, const std::vector<uint8_t>& bytes) {
+	ProcessOperation operation;
+	CountedWriteOutcome refused;
+	refused.requested = bytes.size();
+	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) { refused.error = error; return refused; }
+	if (!operation.description) { refused.error = -EBADF; return refused; }
+	return operation.description->writeAt(operation.credentials, offset, bytes);
+}
+
+int DarlingServer::Process::developmentFilesystemSeek(const std::shared_ptr<Thread>& thread, const DevelopmentHandle& handle,
+	int64_t offset, SeekOrigin origin, uint64_t& output) {
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
+	if (!operation.description) return -EBADF;
+	return operation.description->seek(offset, origin, output);
+}
+
+int DarlingServer::Process::developmentFilesystemDescriptionStatus(const std::shared_ptr<Thread>& thread,
+	const DevelopmentHandle& handle, OpenDescriptionStatus& output) {
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
+	if (!operation.description) return -EBADF;
+	return operation.description->status(output);
+}
+
+int DarlingServer::Process::developmentFilesystemSetStatusFlags(const std::shared_ptr<Thread>& thread,
+	const DevelopmentHandle& handle, DescriptionFlags flags) {
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
+	if (!operation.description) return -EBADF;
+	return operation.description->setFlags(flags);
+}
+
+int DarlingServer::Process::developmentFilesystemGetCloseOnExec(const std::shared_ptr<Thread>& thread,
+	const DevelopmentHandle& handle, bool& output) {
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
+	std::shared_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+	std::lock(lock, threadLock);
+	if (int error = _filesystemPublicationStatusLocked(operation); error) return error;
+	for (const auto& entry : operation.session->handles) {
+		if (entry.serial != handle.serial || entry.reserved) continue;
+		output = entry.closeOnExec;
+		return 0;
+	}
+	return -EBADF;
+}
+
+int DarlingServer::Process::developmentFilesystemSetCloseOnExec(const std::shared_ptr<Thread>& thread,
+	const DevelopmentHandle& handle, bool closeOnExec) {
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
+	std::unique_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+	std::lock(lock, threadLock);
+	if (int error = _filesystemPublicationStatusLocked(operation); error) return error;
+	for (auto& entry : operation.session->handles) {
+		if (entry.serial != handle.serial || entry.reserved) continue;
+		entry.closeOnExec = closeOnExec;
+		return 0;
+	}
+	return -EBADF;
+}
+
 int DarlingServer::Process::developmentFilesystemDuplicate(const std::shared_ptr<Thread>& thread,
 	const DevelopmentHandle& handle, DevelopmentHandle& output) {
 	ProcessOperation operation;
 	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
 	size_t slot; uint64_t serial;
 	if (int error = _reserveDevelopmentHandle(operation, slot, serial); error) return error;
-	return _completeDevelopmentHandle(operation, slot, serial, operation.object, false, 0, output);
+	return _completeDevelopmentHandle(operation, slot, serial, operation.object, operation.description, false, 0, output);
 }
 
 int DarlingServer::Process::developmentFilesystemClose(const std::shared_ptr<Thread>& thread, const DevelopmentHandle& handle) {
 	ProcessOperation operation;
 	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
 	RecordedReference retired;
+	std::shared_ptr<RegularOpenDescription> retiredDescription;
 	{
 		std::unique_lock lock(_rwlock, std::defer_lock);
 		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
@@ -348,6 +443,7 @@ int DarlingServer::Process::developmentFilesystemClose(const std::shared_ptr<Thr
 		for (auto& entry : operation.session->handles) {
 			if (entry.serial != handle.serial || entry.reserved) continue;
 			std::swap(retired, entry.object);
+			retiredDescription.swap(entry.description);
 			entry.serial = 0; entry.closeOnExec = false;
 			return 0;
 		}

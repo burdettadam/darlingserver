@@ -2,6 +2,7 @@
 #include <darlingserver/filesystem-authority.hpp>
 #include <darlingserver/filesystem-path-resolver.hpp>
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,11 +30,19 @@ __attribute__((noinline)) void operator delete(void* memory, std::size_t) noexce
 static unsigned passed, failed;
 // Observe requests while forwarding every call to the actual native API.
 // No successful native key or generation admission is synthesized.
-static unsigned nativeCaptures;
+static unsigned nativeCaptures, successfulNativeCaptures;
+static void (*successfulCaptureHook)(int) noexcept = nullptr;
 extern "C" int __real_name_to_handle_at(int, const char*, struct file_handle*, int*, int);
 extern "C" int __wrap_name_to_handle_at(int directory, const char* path, struct file_handle* handle, int* mount, int flags) {
 	++nativeCaptures;
-	return __real_name_to_handle_at(directory, path, handle, mount, flags);
+	int result = __real_name_to_handle_at(directory, path, handle, mount, flags);
+	int nativeError = errno;
+	if (result == 0) {
+		++successfulNativeCaptures;
+		if (successfulCaptureHook) successfulCaptureHook(directory);
+	}
+	errno = nativeError;
+	return result;
 }
 static void check(bool value, const char* label) {
 	std::printf("%s: %s\n", value ? "PASS" : "FAIL", label);
@@ -415,6 +424,175 @@ static void exhausted(int gen, const std::string& id) {
 	check(before == after && PublishedGeneration::readDevelopmentAt(gen, id, retry) == 0,
 		"failed partial capture releases its temporary descriptors");
 }
+static std::pair<unsigned, int> descriptors() {
+	struct rlimit limit{}; require(getrlimit(RLIMIT_NOFILE, &limit) == 0, "read actual descriptor limit");
+	unsigned count = 0; int highest = -1;
+	for (rlim_t fd = 0; fd < limit.rlim_cur; ++fd) {
+		if (fcntl(static_cast<int>(fd), F_GETFD) >= 0) { ++count; highest = static_cast<int>(fd); }
+	}
+	return {count, highest};
+}
+struct PinSubstitution {
+	int generation = -1, work = -1;
+	unsigned triggerAt = 0, substitutedAt = 0, replacementObservedAt = 0, replacementObservations = 0;
+	bool attempted = false, replaced = false;
+	int error = 0;
+	struct stat replacement{};
+};
+static PinSubstitution* pinSubstitution;
+static int substitutePinnedPayload(PinSubstitution& state) noexcept {
+	if (renameat(state.generation, "tree/aaa-substitution", state.work, "displaced-payload") < 0) return -errno;
+	FD original(openat(state.work, "displaced-payload", O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+	if (original.fd() < 0) return -errno;
+	FD replacement(openat(state.generation, "tree/aaa-substitution", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+	if (replacement.fd() < 0) return -errno;
+	char buffer[4096];
+	for (;;) {
+		ssize_t count = read(original.fd(), buffer, sizeof(buffer));
+		if (count < 0) { if (errno == EINTR) continue; return -errno; }
+		if (!count) break;
+		ssize_t done = 0;
+		while (done < count) {
+			ssize_t written = write(replacement.fd(), buffer + done, count - done);
+			if (written < 0) { if (errno == EINTR) continue; return -errno; }
+			if (!written) return -EIO;
+			done += written;
+		}
+	}
+	if (fstat(replacement.fd(), &state.replacement) < 0) return -errno;
+	state.replaced = true;
+	return 0;
+}
+static void observePinSubstitution(int descriptor) noexcept {
+	auto& state = *pinSubstitution;
+	if (!state.attempted && successfulNativeCaptures == state.triggerAt) {
+		state.attempted = true; state.substitutedAt = successfulNativeCaptures;
+		state.error = substitutePinnedPayload(state);
+	}
+	if (state.replaced) {
+		struct stat actual{};
+		if (fstat(descriptor, &actual) < 0) { state.error = -errno; return; }
+		if (actual.st_dev == state.replacement.st_dev && actual.st_ino == state.replacement.st_ino) {
+			state.replacementObservedAt = successfulNativeCaptures;
+			++state.replacementObservations;
+		}
+	}
+}
+static void substitutedPin(int gen, const std::string& id, int base) {
+	PublishedGeneration image;
+	require(PublishedGeneration::readDevelopmentAt(gen, id, image) == 0, "capture actual publisher input before native key substitution");
+	FD stage = createDirectory(base, "stage"), store = createDirectory(base, "records");
+	struct stat original{};
+	require(fstatat(gen, "tree/aaa-substitution", &original, AT_SYMLINK_NOFOLLOW) == 0 &&
+		S_ISREG(original.st_mode) && original.st_nlink == 1, "substitution target is an actual nonaliased published regular file");
+	const auto before = descriptors(); const auto digest = image.manifestDigest();
+	auto config = configuration(id, Records::NativeHandleProfile::IdentityOnly);
+	FilesystemAuthority authority;
+	PinSubstitution replacement; replacement.generation = gen; replacement.work = base;
+	replacement.triggerAt = static_cast<unsigned>(image.entryCount() + 1);
+	// All expected root/entry keys have actually been captured before replacing
+	// the first lexical entry. Later entries would expose any continued scan.
+	nativeCaptures = successfulNativeCaptures = 0;
+	pinSubstitution = &replacement; successfulCaptureHook = observePinSubstitution;
+	int result = FilesystemAuthority::seedDevelopmentGeneration(image, stage.fd(), store.fd(),
+		config.volume, config.handleProfile, {}, authority);
+	successfulCaptureHook = nullptr; pinSubstitution = nullptr;
+	check(replacement.attempted && replacement.replaced && replacement.error == 0 &&
+		replacement.substitutedAt == replacement.triggerAt,
+		"real payload substitution occurs only after all expected successful native key captures");
+	check(replacement.replacement.st_dev == original.st_dev && replacement.replacement.st_ino != original.st_ino,
+		"same-path copied payload has a distinct actual native identity while the original remains pinned");
+	check(replacement.replacementObservations == 1 &&
+		replacement.replacementObservedAt > replacement.substitutedAt &&
+		successfulNativeCaptures == replacement.replacementObservedAt,
+		"construction stops at the substituted native key before scanning later entries");
+	check(result == -ESTALE && authority.state() == ComponentState::Closed &&
+		authority.closeStatus() == CloseStatus::NotAttempted,
+		"missing retained pin key refuses without exposing or changing the Closed authority output");
+	struct stat checkpoint{};
+	check(fstatat(store.fd(), "records", &checkpoint, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT,
+		"key selection refusal precedes record checkpoint publication");
+	check(descriptors() == before && image.identifier() == id && image.manifestDigest() == digest,
+		"refused construction releases temporary descriptors and preserves the original retained input wrapper");
+	std::printf("OBSERVATION: expected_key_captures=%u substituted_at=%u replacement_key_at=%u successful_captures=%u native_attempts=%u\n",
+		replacement.triggerAt, replacement.substitutedAt, replacement.replacementObservedAt, successfulNativeCaptures, nativeCaptures);
+}
+class DescriptorLimit {
+	struct rlimit _original{};
+public:
+	explicit DescriptorLimit(rlim_t maximum) {
+		require(getrlimit(RLIMIT_NOFILE, &_original) == 0, "retain actual descriptor limit");
+		auto limit = _original; limit.rlim_cur = std::min(limit.rlim_cur, maximum);
+		require(setrlimit(RLIMIT_NOFILE, &limit) == 0, "apply private child descriptor budget");
+	}
+	~DescriptorLimit() { (void)setrlimit(RLIMIT_NOFILE, &_original); }
+};
+static void sharedPins(int gen, const std::string& id, int base) {
+	const auto initial = descriptors();
+	FD stage = createDirectory(base, "stage"), store = createDirectory(base, "records");
+	PublishedGeneration image;
+	require(PublishedGeneration::readDevelopmentAt(gen, id, image) == 0, "capture real many-object publisher output");
+	const auto loaded = descriptors();
+	check(image.entryCount() >= 600 && loaded.first >= initial.first + image.entryCount(),
+		"many-object image retains actual live native descriptors");
+	auto config = configuration(id, Records::NativeHandleProfile::IdentityOnly);
+	FilesystemAuthority authority;
+	{
+		// No authority/store has been published yet. Exhaustion must leave both
+		// the previous image wrapper and the empty authority output intact.
+		DescriptorLimit exhausted(static_cast<rlim_t>(loaded.second) + 1);
+		int result = FilesystemAuthority::seedDevelopmentGeneration(image, stage.fd(), store.fd(),
+			config.volume, config.handleProfile, {}, authority);
+		check((result == -EMFILE || result == -ENFILE) && authority.state() == ComponentState::Closed && image.identifier() == id,
+			"real exhausted join refuses without exposing an authority or replacing the input");
+	}
+	struct stat records{};
+	check(fstatat(store.fd(), "records", &records, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT && descriptors() == loaded,
+		"prepublication descriptor exhaustion leaves no checkpoint and releases temporary descriptors");
+	{
+		// Retain fewer than 48 extra FDs. A second descriptor for each of the
+		// 600+ objects cannot fit; this is a real OS limit, not an FD mock.
+		DescriptorLimit limited(static_cast<rlim_t>(loaded.second) + 48);
+		int result = FilesystemAuthority::seedDevelopmentGeneration(image, stage.fd(), store.fd(),
+			config.volume, config.handleProfile, {}, authority);
+		check(result == 0 && authority.state() == ComponentState::ActiveDevelopment,
+			"typed construction shares retained image pins within a fixed 47-descriptor headroom");
+		if (result) return;
+		check(descriptors().first <= loaded.first + 8,
+			"successful authority retains a constant number of additional native descriptors");
+		image = {};
+		{
+			PathContext context; require(PathContext::create(authority, context) == 0, "create retained shared-pin context");
+			PathResolver resolver(context); RecordedReference file; std::vector<uint8_t> bytes;
+			check(resolver.open("/bin/tool", credentials(), DataAccess::Read, PathFinalSymlink::Follow, file) == 0 &&
+				authority.read(file, 0, 4096, bytes) == 0 && std::string(bytes.begin(), bytes.end()) == "fixed installed executable bytes\n",
+				"shared pin ownership survives image-wrapper release and returns actual payload bytes");
+		}
+		check(authority.close() == 0 && authority.closeStatus() == CloseStatus::Confirmed,
+			"limited shared-pin authority publishes an actual clean checkpoint");
+		check(descriptors().first == initial.first + 2,
+			"confirmed close immediately releases image pins while the closed authority wrapper remains alive");
+	}
+	authority = {};
+	check(descriptors().first == initial.first + 2,
+		"retiring authority and image releases every retained object descriptor");
+	require(PublishedGeneration::readDevelopmentAt(gen, id, image) == 0, "reload many-object input after clean close");
+	const auto reloaded = descriptors();
+	{
+		DescriptorLimit limited(static_cast<rlim_t>(reloaded.second) + 48);
+		check(FilesystemAuthority::resumeDevelopmentGeneration(image, stage.fd(), store.fd(), config.volume,
+			config.handleProfile, {}, authority) == 0 && descriptors().first <= reloaded.first + 8,
+			"typed resume shares exact live input pins under the same fixed headroom");
+		check(authority.close() == 0, "resumed shared-pin authority closes successfully");
+		image = {};
+		check(descriptors().first == initial.first + 2,
+			"confirmed resumed close retains no image pins after the caller releases its image wrapper");
+	}
+	authority = {}; image = {};
+	check(descriptors().first == initial.first + 2, "typed resume retirement also releases every object descriptor");
+	std::printf("OBSERVATION: image_entries=%zu loaded_fds=%u initial_fds=%u headroom=47\n",
+		snapshot(store.fd()).edges.size(), loaded.first, initial.first);
+}
 int main(int argc, char** argv) {
 	try {
 		require(argc >= 4, "usage: test read|run|boundary GENERATION ID [WORK PROFILE|SCENARIO]");
@@ -435,6 +613,8 @@ int main(int argc, char** argv) {
 		else if (command == "boundary") boundary(generation.fd(), id, base.fd(), argv[5]);
 		else if (command == "close-allocation") closeAllocation(generation.fd(), id, base.fd());
 		else if (command == "exhaust") exhausted(generation.fd(), id);
+		else if (command == "shared-pins") sharedPins(generation.fd(), id, base.fd());
+		else if (command == "substituted-pin") substitutedPin(generation.fd(), id, base.fd());
 		else throw std::runtime_error("unknown test command");
 		std::printf("RESULT: %u passed, %u failed\n", passed, failed); return failed ? 1 : 0;
 	} catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }

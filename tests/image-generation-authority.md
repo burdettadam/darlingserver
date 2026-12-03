@@ -71,20 +71,49 @@ Neither a raw device/inode pair nor a mount ID becomes a persistent key. Live
 device/inode/mount comparisons are valid only with the corresponding held
 descriptors; actual `Records::captureKey` supplies every authority object key.
 
-The publisher's bounds remain: 4,096 entries, 128 catalogs, 64 MiB aggregate
-metadata, 32 KiB declaration manifest, 64 MiB each for the envelope/generation
-manifest, 4,095-byte physical paths/targets, 64 physical path components, 1 GiB
-per payload and 16 GiB aggregate declared payload bytes. Alias paths count
-toward the publisher's declared payload total, as in the producer. The
-authority's tighter 1,024 unique-object and 4,096-edge limits are preflighted
-for the whole input, including its root and explicit regular alias groups.
-An oversized image never becomes a partial admitted namespace.
+The publisher and declaration reader permit 16,384 nonroot entries, 128
+catalogs, 64 MiB aggregate metadata, a 32 KiB declaration manifest, 64 MiB each
+for the envelope/generation manifest, 4,095-byte physical paths/targets,
+64 physical path components, 1 GiB per payload and 16 GiB aggregate declared
+payload bytes. Alias paths count toward the declared payload total. Records
+permit 16,385 unique objects (including the root), 16,384 edges and 32 MiB of
+encoded bytes. The whole input is preflighted, including explicit alias groups;
+an oversized input never becomes a partial namespace. The generation-store
+name limit remains 4,096 and is independent of image entry capacity.
 
-Complete retention consumes bounded descriptors in addition to the authority's
-own retained references. Actual `EMFILE`/`ENFILE` remains a refusal; there is no
-lazy incomplete snapshot fallback. Allocation errors preserve output. The
-caller keeps its borrowed directory alive during capture and owns the separate
-private same-mount stage and private record-store directories.
+### Shared read-only image retention
+
+Each retained generation object is held by `shared_ptr<const Object>`. The
+private typed constructor passes the exact pins together with the keys captured
+from them. Resume still checks the persisted identity profile and manifest
+before any native key capture. The authority maps complete keys to these pins;
+its ordinary namespace scan must match both the key and the live native object
+(device/inode/type while both descriptors are held). Missing or different pins
+refuse. Authority Nodes retain those same objects rather than owning another
+long-lived native descriptor for every image member. The complete retained
+input and its revalidation callback remain alive through orderly close.
+
+This sharing applies only to typed read-only generation construction/resume.
+Mutable development components keep their independent owned descriptors, and
+open data grants still obtain their own access-checked descriptors. Directory
+enumeration and all regular reads use independent enumeration handles or
+positional reads, so sharing an image pin does not introduce a shared native
+file offset. No public descriptor or writable image descriptor is exported.
+
+The real 607-entry control limits its child process to 47 free descriptor
+numbers after loading the image. The preceding implementation fails that join;
+the shared-pin implementation seeds, reads after image-wrapper release, closes,
+resumes and retires all descriptors under the same limit. A separate actual
+publisher fixture covers 12,288 entries. Deliberate complete exhaustion refuses
+before checkpoint publication, preserves outputs and releases temporary
+references. The tests restore the child's original limit after each scope.
+
+Actual `EMFILE`/`ENFILE` remains a refusal; the numeric entry bound is not a
+promise that every host can retain that many descriptors. No resource limit
+is raised by product code, and no partial/lazy capture fallback is introduced.
+Allocation errors preserve output. The caller keeps its borrowed directory
+alive during capture and owns the separate private same-mount stage and
+private record-store directories.
 
 ## Revalidation and native caller limitations
 
@@ -224,6 +253,6 @@ Controls include both actual handle profiles, explicit metadata versus native
 backing, root-only mode-zero access policy, alias identity, retained lifetimes,
 read-only refusal across operation routes, record publication faults, source
 substitution/change across construction and close, actual descriptor exhaustion,
-schema/input/payload/alias/protection failures and tighter object/byte bounds.
+schema/input/payload/alias/protection failures and finite namespace/object/byte bounds.
 Historical component regressions remain separate required checks. Missing
 native profiles produce explicit `BLOCKED` failure, never synthetic success.

@@ -352,7 +352,7 @@ void publicationAndFailures(const std::string& base, ComponentVolume config) {
 	result = process.developmentFilesystemCreate(replacement, newName, 0600, DataAccess::ReadWrite, false, handle);
 	const bool failedOpen = allocationFailureObserved; failNextAllocation = false;
 	check(result == -ENOMEM && failedOpen && same(handle, prior),
-		"actual resolver allocation failure retires a reserved slot without table publication");
+		"actual open preparation allocation failure retires a reserved slot without table publication");
 	check(authority.state() == ComponentState::ActiveDevelopment &&
 		faccessat(fixture.root.fd(), newName.c_str(), F_OK, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT,
 		"pre-native allocation refusal leaves the authority active and creates no name");
