@@ -742,8 +742,9 @@ void DarlingServer::Server::start() {
 	// force the kernel process to be created now
 	Process::kernelProcess();
 
-	// perform dtape initialization that requires a microthread context
-	Thread::kernelSync(dtape_init_in_thread);
+	// The permanent cleanup microthread performs the remaining dtape
+	// initialization and parks before ordinary registrations are accepted.
+	Thread::initializeKernelCleanup();
 
 	while (true) {
 		if (_canRead) {
@@ -921,8 +922,23 @@ void DarlingServer::Server::_worker(std::shared_ptr<Thread> thread) {
 };
 
 void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {
+	if (thread->_preparedSchedule) {
+		thread->_preparedSchedule();
+		return;
+	}
 	_workQueue.push(thread);
 };
+
+std::shared_ptr<DarlingServer::Server::PreparedThread> DarlingServer::Server::prepareThread(std::shared_ptr<Thread> thread) {
+	auto slot = _workQueue.prepare(thread);
+	std::weak_ptr<PreparedThread> weakSlot = slot;
+	thread->_preparedSchedule = [this, weakSlot]() noexcept {
+		auto retainedSlot = weakSlot.lock();
+		if (!retainedSlot) std::terminate();
+		_workQueue.pushPrepared(retainedSlot);
+	};
+	return slot;
+}
 
 static void reserveMonitorSlot(std::vector<std::shared_ptr<DarlingServer::Monitor>>& monitors) {
 	if (monitors.size() < monitors.capacity()) return;

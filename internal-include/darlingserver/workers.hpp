@@ -29,21 +29,55 @@
 #include <unordered_map>
 #include <chrono>
 #include <optional>
+#include <memory>
+#include <type_traits>
 
 #include <darlingserver/config.hpp>
 
 namespace DarlingServer {
 	template<class WorkItem>
 	class WorkQueue {
+	public:
+		// A reusable slot for work whose wakeup must not allocate. The queue
+		// keeps a shared owner while the slot is pending; repeated wakeups of
+		// that same slot coalesce until a worker takes it.
+		class PreparedItem {
+			friend class WorkQueue;
+			WorkQueue* const _owner;
+			const WorkItem _item;
+			std::shared_ptr<PreparedItem> _next;
+			bool _queued = false;
+			PreparedItem(WorkQueue* owner, WorkItem item): _owner(owner), _item(std::move(item)) {}
+		public:
+			PreparedItem(const PreparedItem&) = delete;
+			PreparedItem& operator=(const PreparedItem&) = delete;
+		};
+
 	private:
 		std::mutex _queueMutex;
 		std::queue<WorkItem> _workItems;
+		std::shared_ptr<PreparedItem> _preparedHead;
+		std::shared_ptr<PreparedItem> _preparedTail;
 		std::function<void(WorkItem)> _workerFunction;
 		std::unordered_map<std::thread::id, std::thread> _workerThreads;
 		size_t _threadsAvailable = 0;
 		std::condition_variable _cv;
 		bool _dying = false;
 		bool _inlineActive = false;
+
+		bool _hasWork() const { return _preparedHead || !_workItems.empty(); }
+		WorkItem _takeWork() {
+			if (_preparedHead) {
+				auto slot = std::move(_preparedHead);
+				_preparedHead = std::move(slot->_next);
+				if (!_preparedHead) _preparedTail.reset();
+				slot->_queued = false;
+				return slot->_item;
+			}
+			auto item = std::move(_workItems.front());
+			_workItems.pop();
+			return item;
+		}
 
 		static constexpr unsigned int minimumThreads() {
 			return (Config::singleThreadedWorkQueue) ? 1 : 2;
@@ -88,9 +122,8 @@ namespace DarlingServer {
 
 					// if we have a work item ready, take it and stop waiting
 					// (unless the work is currently being run inline; items queued meanwhile wait for it to finish)
-					if (!_inlineActive && _workItems.size() > 0) {
-						workItem = std::move(_workItems.front());
-						_workItems.pop();
+					if (!_inlineActive && _hasWork()) {
+						workItem = _takeWork();
 						--_threadsAvailable;
 						return true;
 					}
@@ -160,6 +193,30 @@ namespace DarlingServer {
 		WorkQueue(WorkQueue&&) = delete;
 		WorkQueue& operator=(WorkQueue&&) = delete;
 
+		std::shared_ptr<PreparedItem> prepare(WorkItem item) {
+			static_assert(std::is_nothrow_copy_constructible_v<WorkItem>,
+				"Prepared work must be copyable without allocation or exceptions");
+			return std::shared_ptr<PreparedItem>(new PreparedItem(this, std::move(item)));
+		}
+
+		void pushPrepared(const std::shared_ptr<PreparedItem>& slot) noexcept {
+			// A prepared slot belongs to this queue for its entire lifetime.
+			// Queue shutdown is not a supported source of new wakeups.
+			if (!slot || slot->_owner != this) std::terminate();
+			{
+				std::lock_guard lock(_queueMutex);
+				if (_dying) std::terminate();
+				if (slot->_queued) return;
+				slot->_queued = true;
+				if (_preparedTail) _preparedTail->_next = slot;
+				else _preparedHead = slot;
+				_preparedTail = slot;
+			}
+			// Permanent native workers already exist. This path never creates
+			// a worker, a queue node, or a new shared_ptr control block.
+			_cv.notify_one();
+		}
+
 		/**
 		 * Runs the work item on the calling thread if a worker is idle and nothing is queued.
 		 *
@@ -175,7 +232,7 @@ namespace DarlingServer {
 
 			{
 				std::scoped_lock lock(_queueMutex);
-				if (_dying || _inlineActive || !_workItems.empty() || _threadsAvailable < minimumThreads()) {
+				if (_dying || _inlineActive || _hasWork() || _threadsAvailable < minimumThreads()) {
 					return false;
 				}
 				_inlineActive = true;
@@ -186,15 +243,14 @@ namespace DarlingServer {
 			// items queued while we ran (e.g. a thread woken by this call) are run here too,
 			// which spares a cross-thread wakeup on the way to the reply
 			std::unique_lock lock(_queueMutex);
-			while (!_workItems.empty() && !_dying) {
-				WorkItem next = std::move(_workItems.front());
-				_workItems.pop();
+			while (_hasWork() && !_dying) {
+				WorkItem next = _takeWork();
 				lock.unlock();
 				_workerFunction(std::move(next));
 				lock.lock();
 			}
 			_inlineActive = false;
-			bool pending = !_workItems.empty();
+			bool pending = _hasWork();
 			lock.unlock();
 
 			if (pending) {

@@ -278,7 +278,7 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 	threadLog.info() << "New thread created with ID " << _tid << " and NSID " << _nstid << " for process with ID " << (process ? process->id() : -1) << " and NSID " << (process ? process->nsid() : -1);
 };
 
-DarlingServer::Thread::Thread(KernelThreadConstructorTag tag):
+DarlingServer::Thread::Thread(UninitializedKernelThreadConstructorTag):
 	_tid(-1),
 	_process(Process::kernelProcess())
 {
@@ -292,12 +292,21 @@ DarlingServer::Thread::Thread(KernelThreadConstructorTag tag):
 	}
 	idLock.unlock();
 
+};
+
+DarlingServer::Thread::Thread(KernelThreadConstructorTag):
+	Thread(UninitializedKernelThreadConstructorTag())
+{
 	_dtapeThread = dtape_thread_create(Process::kernelProcess()->_dtapeTask, _nstid, this);
+	if (!_dtapeThread) {
+		throw std::system_error(ENOMEM, std::generic_category(), "Failed to create kernel thread");
+	}
 };
 
 void DarlingServer::Thread::registerWithProcess() {
 	std::unique_lock lock(_process->_rwlock);
 	_process->_threads[_nstid] = shared_from_this();
+	_registeredWithProcess = true;
 };
 
 DarlingServer::Thread::~Thread() noexcept(false) {
@@ -306,8 +315,11 @@ DarlingServer::Thread::~Thread() noexcept(false) {
 	if (_stack.isValid()) {
 		stackPool.free(_stack);
 	}
+	if (_preparedStartupStack.isValid()) {
+		stackPool.free(_preparedStartupStack);
+	}
 
-	if (!_process) {
+	if (!_process || (!_registeredWithProcess && !_dtapeThread)) {
 		return;
 	}
 
@@ -674,7 +686,11 @@ void DarlingServer::Thread::doWork() {
 			if (_continuationCallback) {
 				// for continuations, we discard the old stack and start with a new one
 				assert(!_stack.isValid());
-				stackPool.allocate(_stack);
+				if (_preparedStartupStack.isValid()) {
+					_stack = std::exchange(_preparedStartupStack, StackPool::Stack());
+				} else {
+					stackPool.allocate(_stack);
+				}
 
 				// we also ahve to set up the resume context properly with the new stack
 				_resumeContext.uc_stack.ss_sp = _stack.base;
@@ -880,13 +896,13 @@ void DarlingServer::Thread::terminate() {
 
 void DarlingServer::Thread::setupKernelThread(std::function<void()> startupCallback) {
 	std::unique_lock lock(_rwlock);
-	_continuationCallback = startupCallback;
+	_continuationCallback = std::move(startupCallback);
 	_suspended = true;
 	getcontext(&_resumeContext);
 };
 
 void DarlingServer::Thread::startKernelThread(std::function<void()> startupCallback) {
-	setupKernelThread(startupCallback);
+	setupKernelThread(std::move(startupCallback));
 	resume();
 };
 
@@ -972,6 +988,124 @@ void DarlingServer::Thread::syscallReturn(int resultCode) {
 	setcontext(&self->_topContext);
 	__builtin_unreachable();
 };
+
+// This separate lane is restricted to reference/semaphore cleanup. It does
+// not run general kernelAsync jobs, which can wait for other kernel work.
+struct KernelCleanupState {
+	libsimple_lock_t queueLock;
+	DarlingServer::PreparedKernelWork* first = nullptr;
+	DarlingServer::PreparedKernelWork* last = nullptr;
+	bool waiting = false;
+	std::shared_ptr<DarlingServer::Thread> thread;
+	std::shared_ptr<DarlingServer::Server::PreparedThread> slot;
+	std::mutex startupLock;
+	std::condition_variable startupCondition;
+	bool started = false;
+	std::exception_ptr startupFailure;
+	std::atomic<bool> ready{false};
+	KernelCleanupState() { libsimple_lock_init(&queueLock); }
+};
+
+// Like the server and kernel Process, this worker has process lifetime. Once
+// its dtape context exists, startup never drops its owning C++ context.
+static std::atomic<KernelCleanupState*> kernelCleanupState{nullptr};
+
+void DarlingServer::Thread::initializeKernelCleanup() {
+	if (kernelCleanupState.load(std::memory_order_acquire)) {
+		throw std::logic_error("Kernel cleanup worker is already initialized");
+	}
+	auto state = std::make_unique<KernelCleanupState>();
+	state->thread = std::shared_ptr<Thread>(new Thread(UninitializedKernelThreadConstructorTag()));
+	stackPool.allocate(state->thread->_preparedStartupStack);
+	state->slot = Server::sharedInstance().prepareThread(state->thread);
+	state->thread->setupKernelThread([worker = state.get()] {
+		// Match the original first kernelSync call's bootstrap ordering.
+		std::exception_ptr failure;
+		try {
+			dtape_init_in_thread();
+		} catch (...) {
+			failure = std::current_exception();
+		}
+		bool announceStartup = true;
+		for (;;) {
+			libsimple_lock_lock(&worker->queueLock);
+			if (announceStartup) {
+				{
+					std::lock_guard lock(worker->startupLock);
+					worker->startupFailure = failure;
+					worker->started = true;
+				}
+				worker->startupCondition.notify_one();
+				announceStartup = false;
+			}
+			if (!worker->first) {
+				worker->waiting = true;
+				// The scheduler releases this lock only after the microthread
+				// has parked. A concurrent post cannot lose the wakeup.
+				Thread::currentThread()->suspend(nullptr, &worker->queueLock);
+				continue;
+			}
+			std::unique_ptr<PreparedKernelWork> work(worker->first);
+			worker->first = work->_next;
+			if (!worker->first) worker->last = nullptr;
+			work->_next = nullptr;
+			libsimple_lock_unlock(&worker->queueLock);
+			// Cleanup callbacks must not escape through the microthread's
+			// ucontext boundary. An internal cleanup failure is fatal.
+			try {
+				work->_function();
+			} catch (...) {
+				std::terminate();
+			}
+		}
+	});
+
+	// No C++ allocation or worker creation follows this acquisition. Every
+	// earlier failure destroys only ordinary C++/stack state, with no raw
+	// dtape context left behind.
+	state->thread->_dtapeThread = dtape_thread_create(Process::kernelProcess()->_dtapeTask,
+		state->thread->_nstid, state->thread.get());
+	if (!state->thread->_dtapeThread) {
+		throw std::system_error(ENOMEM, std::generic_category(), "Failed to create kernel cleanup thread");
+	}
+	auto* worker = state.release();
+	kernelCleanupState.store(worker, std::memory_order_release);
+	worker->thread->_preparedSchedule();
+	{
+		std::unique_lock lock(worker->startupLock);
+		worker->startupCondition.wait(lock, [worker] { return worker->started; });
+	}
+	// The announcement is made with queueLock held. Before readiness no job
+	// can be posted, so acquiring it here confirms the first park completed.
+	libsimple_lock_lock(&worker->queueLock);
+	libsimple_lock_unlock(&worker->queueLock);
+	if (worker->startupFailure) std::rethrow_exception(worker->startupFailure);
+	worker->ready.store(true, std::memory_order_release);
+}
+
+std::unique_ptr<DarlingServer::PreparedKernelWork> DarlingServer::Thread::prepareKernelCleanup(std::function<void()> fn) {
+	auto* worker = kernelCleanupState.load(std::memory_order_acquire);
+	if (!worker || !worker->ready.load(std::memory_order_acquire)) {
+		throw std::system_error(EAGAIN, std::generic_category(), "Kernel cleanup worker is not ready");
+	}
+	return std::make_unique<PreparedKernelWork>(std::move(fn));
+}
+
+void DarlingServer::Thread::postKernelCleanup(std::unique_ptr<PreparedKernelWork> work) noexcept {
+	if (!work) return;
+	auto* worker = kernelCleanupState.load(std::memory_order_acquire);
+	if (!worker || !worker->ready.load(std::memory_order_acquire)) std::terminate();
+	auto* node = work.release();
+	libsimple_lock_lock(&worker->queueLock);
+	if (worker->last) worker->last->_next = node;
+	else worker->first = node;
+	worker->last = node;
+	bool wake = std::exchange(worker->waiting, false);
+	libsimple_lock_unlock(&worker->queueLock);
+	// This callable uses the already allocated native WorkQueue slot. It
+	// neither creates a worker nor calls the allocating general push path.
+	if (wake) worker->thread->_preparedSchedule();
+}
 
 static std::queue<std::function<void()>> kernelAsyncRunnerQueue;
 

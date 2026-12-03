@@ -198,6 +198,69 @@ static void publicationFaults(bool factory, bool populated, bool replace) {
 	check(rejected >= (replace ? 1U : 3U), "allocation injection reached every relevant index publication");
 }
 
+#if REGISTRY_BEFORE_PUBLICATION
+static void initializationBoundary() {
+	Registry registry{};
+	auto parent = std::make_shared<Entry>(1, 11);
+	registry.registerEntry(parent);
+	auto failed = std::make_shared<Entry>(2, 22);
+	DarlingServer::EternalID rejectedID = DarlingServer::EternalIDInvalid;
+	bool hidden = false, parentVisible = false, caught = false;
+	try {
+		registry.registerIfAbsent(22, [failed] { return failed; }, [&](const auto& entry, auto reservedID) {
+			rejectedID = reservedID;
+			entry->_setEternalID(reservedID); // as the task initialization caller does
+			hidden = !registry.lookupEntryByID(2) && !registry.lookupEntryByNSID(22) &&
+				!registry.lookupEntryByEternalID(reservedID) && registry.size() == 1 &&
+				registry.copyEntries() == std::vector<std::shared_ptr<Entry>>{parent};
+			parentVisible = indexed(registry, parent);
+			throw std::runtime_error("native initialization or monitor failure");
+		});
+	} catch (const std::runtime_error&) { caught = true; }
+	check(hidden && parentVisible, "initialization can read its parent but cannot observe pending empty index slots");
+	check(caught && indexed(registry, parent) && registry.size() == 1 && !registry.lookupEntryByID(2) && !registry.lookupEntryByNSID(22),
+		"callback failure rolls back all unpublished slots without altering existing entries");
+	auto next = std::make_shared<Entry>(3, 33);
+	registry.registerIfAbsent(33, [next] { return next; }, [&](const auto&, auto reservedID) {
+		check(reservedID != rejectedID, "a failed native initialization's reserved identity is never handed to the next callback");
+		failAllocation = 1;
+	});
+	const bool finalCommitDidNotAllocate = failAllocation == 1;
+	failAllocation = 0;
+	check(finalCommitDidNotAllocate && indexed(registry, next) && next->eternalID() == rejectedID + 1,
+		"no allocation follows a successful publication callback and failed reservations leave an identity gap");
+	bool invoked = false;
+	auto existing = registry.registerIfAbsent(33, [] { return std::make_shared<Entry>(30, 33); },
+		[&](const auto&, auto) { invoked = true; });
+	registry.registerIfAbsent(44, [] { return std::shared_ptr<Entry>(); },
+		[&](const auto&, auto) { invoked = true; });
+	check(existing == next && !invoked, "existing entries and empty factories do not invoke initialization");
+	check(lookupWaits(registry, [&] { return indexed(registry, parent); }, [&](const auto& gatedLookup) { return gatedLookup(); }),
+		"callback exception unwinding leaves native lookup locking active");
+
+	unsigned refused = 0;
+	for (unsigned failure = 1; failure <= 12; ++failure) {
+		Registry empty{};
+		auto candidate = std::make_shared<Entry>(4, 44);
+		bool callback = false, allocationFailed = false;
+		std::function<std::shared_ptr<Entry>()> factory = [candidate] { return candidate; };
+		std::function<void(const std::shared_ptr<Entry>&, DarlingServer::EternalID)> initialize =
+			[&](const auto&, auto) { callback = true; };
+		failAllocation = failure;
+		try { empty.registerIfAbsent(44, std::move(factory), std::move(initialize)); }
+		catch (const std::bad_alloc&) { allocationFailed = true; }
+		failAllocation = 0;
+		if (!allocationFailed) break;
+		++refused;
+		check(!callback && empty.size() == 0 && !empty.lookupEntryByID(4) && !empty.lookupEntryByNSID(44),
+			"each registry-slot allocation failure occurs before native initialization and leaves no indexes");
+		empty.registerIfAbsent(44, [candidate] { return candidate; });
+		check(candidate->eternalID() == 0, "a slot allocation failure before initialization consumes no identity");
+	}
+	check(refused >= 3, "the initialization boundary was tested across all three map allocations");
+}
+#endif
+
 int main() {
 	alarm(15);
 	scopedFactories();
@@ -207,6 +270,9 @@ int main() {
 	publicationFaults(false, true, false);
 	publicationFaults(true, true, false);
 	publicationFaults(false, true, true);
+#if REGISTRY_BEFORE_PUBLICATION
+	initializationBoundary();
+#endif
 	std::printf("%u checks, %u failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

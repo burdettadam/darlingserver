@@ -103,6 +103,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 
 	if ((header->number & DSERVER_CALL_UNMANAGED_FLAG) == 0) {
 		// now let's lookup (and possibly create) the process and thread making this call
+		Process::PendingRegistration pendingProcess;
 		process = processRegistry().registerIfAbsent(header->pid, [&]() {
 			std::shared_ptr<Process> tmp = nullptr;
 
@@ -121,14 +122,21 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 			}
 
 			try {
-				tmp = std::make_shared<Process>(requestMessage.pid(), header->pid, static_cast<Process::Architecture>(header->architecture), std::move(lifetimePipe), forkChild, forkParentNSID);
+				pendingProcess = Process::prepare(requestMessage.pid(), header->pid, static_cast<Process::Architecture>(header->architecture), std::move(lifetimePipe), forkChild, forkParentNSID);
+				tmp = pendingProcess.process();
 			} catch (std::system_error e) {
 				return tmp;
 			}
 
-			Server::sharedInstance().monitorProcess(tmp);
 			return tmp;
+		}, [&](const std::shared_ptr<Process>& pending, EternalID reservedID) {
+			// All registry map allocations have succeeded. Task initialization
+			// caches the reserved identity before the monitor is installed, and
+			// no allocating operation follows a successful monitor registration.
+			pendingProcess.initialize(reservedID);
+			Server::sharedInstance().monitorProcess(pending);
 		});
+		pendingProcess.commit();
 
 		if (!process) {
 			callLog.error() << "Received call from non-existent process?" << callLog.endLog;

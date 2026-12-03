@@ -38,6 +38,7 @@
 #include <darlingserver/logging.hpp>
 #include <darlingserver/registry.hpp>
 #include <darlingserver/rpc-supplement.h>
+#include <darlingserver/prepared-kernel-work.hpp>
 
 struct DTapeHooks;
 
@@ -117,13 +118,13 @@ namespace DarlingServer {
 	private:
 		pid_t _pid;
 		pid_t _nspid;
-		EternalID _eid;
+		EternalID _eid = EternalIDInvalid;
 		std::shared_ptr<FD> _pidfd;
 		mutable std::shared_mutex _rwlock;
 		std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
 		std::string _cachedVchrootPath;
 		std::shared_ptr<FD> _vchrootDescriptor;
-		dtape_task_t* _dtapeTask;
+		dtape_task_t* _dtapeTask = nullptr;
 
 		// highest values returned by memoryInfo() so far, so that the peaks never decrease
 		mutable std::atomic<uint64_t> _residentSizePeak{0};
@@ -181,7 +182,7 @@ namespace DarlingServer {
 		bool _execReplacementReady = false;
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
-		dtape_semaphore_t* _dtapeForkWaitSemaphore;
+		dtape_semaphore_t* _dtapeForkWaitSemaphore = nullptr;
 		Architecture _architecture;
 		std::weak_ptr<Process> _tracerProcess;
 		std::string _executablePath;
@@ -227,6 +228,26 @@ namespace DarlingServer {
 		using ID = pid_t;
 		using NSID = ID;
 
+		class PendingRegistration {
+			friend class Process;
+			std::shared_ptr<Process> _process;
+			std::unique_ptr<PreparedKernelWork> _cleanup;
+			bool _forkChild = false;
+			NSID _forkParentNSID = 0;
+			bool _initializationAttempted = false;
+			void _rollback() noexcept;
+		public:
+			PendingRegistration() = default;
+			PendingRegistration(PendingRegistration&&) noexcept = default;
+			PendingRegistration& operator=(PendingRegistration&& other) noexcept;
+			PendingRegistration(const PendingRegistration&) = delete;
+			PendingRegistration& operator=(const PendingRegistration&) = delete;
+			~PendingRegistration();
+			const std::shared_ptr<Process>& process() const { return _process; }
+			void initialize(EternalID reservedID);
+			void commit() noexcept;
+		};
+
 		/**
 		 * `forkParentNSID` is, for a fork child, the container PID of the process that called fork(), as the child saw it
 		 * before the fork. The child may check in after that process has died, when the kernel has already made the
@@ -235,7 +256,11 @@ namespace DarlingServer {
 		 * `pipe` transfers its native descriptor. An empty owner opens a pidfd;
 		 * neither descriptor may become unowned if construction fails.
 		 */
-		Process(ID id, NSID nsid, Architecture architecture, FD pipe = FD(), bool forkChild = false, NSID forkParentNSID = 0);
+		static PendingRegistration prepare(ID id, NSID nsid, Architecture architecture, FD pipe = FD(), bool forkChild = false, NSID forkParentNSID = 0);
+	private:
+		Process(ID id, NSID nsid, Architecture architecture, FD pipe, bool forkChild, NSID forkParentNSID);
+		void _initialize(bool forkChild, NSID forkParentNSID);
+	public:
 		Process(KernelProcessConstructorTag tag);
 		~Process();
 

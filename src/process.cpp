@@ -50,7 +50,7 @@
 
 static DarlingServer::Log processLog("process");
 
-DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD pipe, bool forkChild, NSID forkParentNSID):
+DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD pipe, bool forkChild, NSID):
 	_pid(id),
 	_nspid(nsid),
 	_forkCheckinState(forkChild ? ForkCheckinState::Pending : ForkCheckinState::NotForkChild),
@@ -62,9 +62,71 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 	}
 
 	_pidfd = std::make_shared<FD>(std::move(pidfd));
+};
+
+DarlingServer::Process::PendingRegistration DarlingServer::Process::prepare(ID id, NSID nsid, Architecture architecture, FD pipe, bool forkChild, NSID forkParentNSID) {
+	PendingRegistration pending;
+	pending._process = std::shared_ptr<Process>(new Process(id, nsid, architecture, std::move(pipe), forkChild, forkParentNSID));
+	pending._forkChild = forkChild;
+	pending._forkParentNSID = forkParentNSID;
+	// Allocate this owner and dispatch node before acquiring any dtape object.
+	// The callback context stays owned until final task disposal, even when
+	// releasing our reference is not itself the final task release.
+	pending._cleanup = Thread::prepareKernelCleanup([process = pending._process] {
+		auto* semaphore = std::exchange(process->_dtapeForkWaitSemaphore, nullptr);
+		if (semaphore) dtape_semaphore_destroy(semaphore);
+		if (process->_dtapeTask) dtape_task_release(process->_dtapeTask);
+	});
+	return pending;
+}
+
+void DarlingServer::Process::PendingRegistration::_rollback() noexcept {
+	if (_cleanup && _process && _process->_dtapeTask) {
+		// No registry has published this Process. The retained context is
+		// retired by _dispose, not merely when the release callback returns.
+		_process->_dead = true;
+		_process->_selfReference = _process;
+		Thread::postKernelCleanup(std::move(_cleanup));
+	}
+	_cleanup.reset();
+	_process.reset();
+}
+
+DarlingServer::Process::PendingRegistration::~PendingRegistration() {
+	_rollback();
+}
+
+DarlingServer::Process::PendingRegistration& DarlingServer::Process::PendingRegistration::operator=(PendingRegistration&& other) noexcept {
+	if (this != &other) {
+		_rollback();
+		_process = std::move(other._process);
+		_cleanup = std::move(other._cleanup);
+		_forkChild = other._forkChild;
+		_forkParentNSID = other._forkParentNSID;
+		_initializationAttempted = other._initializationAttempted;
+	}
+	return *this;
+}
+
+void DarlingServer::Process::PendingRegistration::initialize(EternalID reservedID) {
+	if (!_process || !_cleanup || _initializationAttempted) {
+		throw std::logic_error("Invalid pending Process initialization");
+	}
+	_initializationAttempted = true;
+	_process->_setEternalID(reservedID);
+	_process->_initialize(_forkChild, _forkParentNSID);
+}
+
+void DarlingServer::Process::PendingRegistration::commit() noexcept {
+	if (!_process) return;
+	if (!_initializationAttempted || !_process->_dtapeTask || !_process->_dtapeForkWaitSemaphore) std::terminate();
+	_cleanup.reset();
+}
+
+void DarlingServer::Process::_initialize(bool forkChild, NSID forkParentNSID) {
 
 	// we could use stat instead of status, but it's more complicated with comm potentially getting in the way of parsing (it can include whitespace and parentheses)
-	std::ifstream statusFile("/proc/" + std::to_string(id) + "/status");
+	std::ifstream statusFile("/proc/" + std::to_string(_pid) + "/status");
 	std::string line;
 
 	std::shared_ptr<Process> parentProcess = nullptr;
@@ -105,10 +167,17 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 	// Construction runs on the native server loop. The final task reference can
 	// require IPC teardown, so release it in a kernel microthread and keep its
 	// Process context alive until that release has completed.
-	auto releaseParentTask = [parentProcess](dtape_task_t* task) {
-		Thread::kernelAsync([task, parentProcess] { dtape_task_release(task); });
+	// The selected task can change during an exec. Prepare storage for the
+	// exact retained task before taking that reference, and keep its owner in
+	// the job independently of the child.
+	auto retainedParentTask = std::make_shared<dtape_task_t*>(nullptr);
+	auto parentCleanup = parentProcess ? Thread::prepareKernelCleanup([parentProcess, retainedParentTask] {
+		dtape_task_release(*retainedParentTask);
+	}) : nullptr;
+	auto releaseParentTask = [work = std::move(parentCleanup)](dtape_task_t*) mutable noexcept {
+		Thread::postKernelCleanup(std::move(work));
 	};
-	std::unique_ptr<dtape_task_t, decltype(releaseParentTask)> parentTask(nullptr, releaseParentTask);
+	std::unique_ptr<dtape_task_t, decltype(releaseParentTask)> parentTask(nullptr, std::move(releaseParentTask));
 
 	if (parentProcess) {
 		std::shared_lock parentLock(parentProcess->_rwlock);
@@ -121,6 +190,7 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 		// inheritance calls below, without holding the Process lock while they
 		// acquire task locks. The guard also releases it if construction throws.
 		dtape_task_retain(parentProcess->_dtapeTask);
+		*retainedParentTask = parentProcess->_dtapeTask;
 		parentTask.reset(parentProcess->_dtapeTask);
 
 		// inherit vchroot from parent process
@@ -153,14 +223,21 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 		_csMayRegister = (_nspid == 1);
 	}
 
-	// NOTE: see thread.cpp for why it's okay to use `this` here
+	// PendingRegistration already owns this callback context and its cleanup
+	// dispatch. A failed constructor can no longer leave a dangling raw this.
 	_dtapeTask = dtape_task_create(parentTask.get(), _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
+	if (!_dtapeTask) {
+		throw std::system_error(ENOMEM, std::generic_category(), "Failed to create process task");
+	}
 	if (parentTask && forkChild) {
 		// a fork child's dyld does not run again to report its image information (an exec reports it anew)
 		dtape_task_inherit_dyld_info(_dtapeTask, parentTask.get());
 	}
 	parentTask.reset();
 	_dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
+	if (!_dtapeForkWaitSemaphore) {
+		throw std::system_error(ENOMEM, std::generic_category(), "Failed to create process fork semaphore");
+	}
 
 	processLog.info() << "New process created with ID " << _pid << " and NSID " << _nspid;
 };

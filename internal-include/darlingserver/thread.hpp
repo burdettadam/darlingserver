@@ -37,6 +37,7 @@
 #include <darlingserver/logging.hpp>
 #include <darlingserver/stack-pool.hpp>
 #include <darlingserver/registry.hpp>
+#include <darlingserver/prepared-kernel-work.hpp>
 
 #include <ucontext.h>
 
@@ -48,6 +49,7 @@ namespace DarlingServer {
 
 	class Thread: public std::enable_shared_from_this<Thread>, public Loggable {
 		friend class Process;
+		friend class Server;
 		friend class Call; // HACK, see call.cpp
 		friend class Registry<Thread>;
 
@@ -84,6 +86,10 @@ namespace DarlingServer {
 		Address _address;
 		mutable std::shared_mutex _rwlock;
 		StackPool::Stack _stack;
+		StackPool::Stack _preparedStartupStack;
+		// Set once before a permanent cleanup worker is started. Its native
+		// work-queue slot and wakeup callable are already allocated.
+		std::function<void()> _preparedSchedule;
 		bool _suspended = false;
 		ucontext_t _resumeContext;
 		ucontext_t _topContext;
@@ -94,7 +100,8 @@ namespace DarlingServer {
 		const void* _asanOldStackBottom = nullptr;
 		size_t _asanOldStackSize = 0;
 #endif
-		dtape_thread_t* _dtapeThread;
+		dtape_thread_t* _dtapeThread = nullptr;
+		bool _registeredWithProcess = false;
 		// atomic so that exec can reset it while holding only the process lock
 		std::atomic<uintptr_t> _cancelMarkedAddress = 0;
 		std::function<void()> _continuationCallback = nullptr;
@@ -195,6 +202,8 @@ namespace DarlingServer {
 		static StackPool stackPool;
 
 		void _setEternalID(EternalID eid);
+		struct UninitializedKernelThreadConstructorTag {};
+		Thread(UninitializedKernelThreadConstructorTag);
 
 	public:
 		using ID = pid_t;
@@ -347,6 +356,12 @@ namespace DarlingServer {
 		 * Schedules the given function to be called within a duct-taped kernel microthread.
 		 */
 		static void kernelAsync(std::function<void()> fn);
+
+		// Startup only, before accepting ordinary process registration. The
+		// prepared lane has a permanent, already-parked kernel microthread.
+		static void initializeKernelCleanup();
+		static std::unique_ptr<PreparedKernelWork> prepareKernelCleanup(std::function<void()> fn);
+		static void postKernelCleanup(std::unique_ptr<PreparedKernelWork> work) noexcept;
 
 		/**
 		 * Runs the given function on a duct-taped kernel microthread and waits for it to return.

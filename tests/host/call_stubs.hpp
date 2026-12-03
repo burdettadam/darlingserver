@@ -66,6 +66,7 @@ static LogStub callLog;
 
 namespace DarlingServer {
 	using Address = std::string;
+	using EternalID = uint64_t;
 
 	struct Message {
 		inline static size_t extractedDescriptors = 0;
@@ -107,10 +108,36 @@ namespace DarlingServer {
 		pid_t _forkParentNSID;
 		FD lifetime;
 		inline static bool failConstruction = false;
+		inline static bool failInitialization = false;
+		inline static unsigned preparations = 0, initializations = 0, commits = 0, rollbacks = 0;
+		EternalID reservedIdentity = UINT64_MAX;
+		bool initialized = false;
 		using NSID = pid_t;
 		Process(pid_t id, pid_t nsid, Architecture, FD pipe, bool forkChild = false, pid_t forkParentNSID = 0):
 			_id(id), _nsid(nsid), _forkChild(forkChild), _forkParentNSID(forkParentNSID), lifetime(std::move(pipe)) {
 			if (failConstruction) throw std::system_error(ESRCH, std::generic_category());
+		}
+		class PendingRegistration {
+			std::shared_ptr<Process> _process;
+			bool armed = true;
+		public:
+			PendingRegistration() = default;
+			explicit PendingRegistration(std::shared_ptr<Process> process): _process(std::move(process)) {}
+			PendingRegistration(PendingRegistration&&) noexcept = default;
+			PendingRegistration& operator=(PendingRegistration&&) noexcept = default;
+			~PendingRegistration() { if (_process && armed) ++rollbacks; }
+			const std::shared_ptr<Process>& process() const { return _process; }
+			void initialize(EternalID reservedID) {
+				++initializations;
+				_process->reservedIdentity = reservedID;
+				if (failInitialization) throw std::system_error(ENOMEM, std::generic_category());
+				_process->initialized = true;
+			}
+			void commit() noexcept { if (_process) { ++commits; armed = false; } }
+		};
+		static PendingRegistration prepare(pid_t id, pid_t nsid, Architecture architecture, FD pipe, bool forkChild, pid_t parent) {
+			++preparations;
+			return PendingRegistration(std::make_shared<Process>(id, nsid, architecture, std::move(pipe), forkChild, parent));
 		}
 		pid_t id() const { return _id; }
 		pid_t nsid() const { return _nsid; }
@@ -156,10 +183,19 @@ namespace DarlingServer {
 
 	template<class T> struct Registry {
 		std::map<pid_t, std::shared_ptr<T>> m;
-		std::shared_ptr<T> registerIfAbsent(pid_t id, std::function<std::shared_ptr<T>()> make) {
+		bool failPublication = false;
+		EternalID nextIdentity = 1;
+		std::shared_ptr<T> registerIfAbsent(pid_t id, std::function<std::shared_ptr<T>()> make,
+			std::function<void(const std::shared_ptr<T>&, EternalID)> beforePublication = {}) {
 			if (m.count(id)) return m[id];
 			auto t = make();
-			if (t) m[id] = t;
+			if (t) {
+				if (failPublication) throw std::bad_alloc();
+				auto slot = m.emplace(id, nullptr).first;
+				try { if (beforePublication) beforePublication(t, nextIdentity++); }
+				catch (...) { m.erase(slot); throw; }
+				slot->second = t;
+			}
 			return t;
 		}
 	};
@@ -170,8 +206,10 @@ namespace DarlingServer {
 
 	struct Server {
 		inline static bool failMonitoring = false;
+		inline static unsigned monitorCalls = 0;
 		static Server& sharedInstance() { static Server s; return s; }
 		void monitorProcess(std::shared_ptr<Process>) {
+			++monitorCalls;
 			if (failMonitoring) throw std::runtime_error("injected monitor registration failure");
 		}
 	};

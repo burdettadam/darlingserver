@@ -88,6 +88,35 @@ static void lifetimeOwnership() {
 		"monitor setup failure releases the completed lifetime owner");
 	CHECK(fcntl(reader.fd(), F_GETFD) >= 0 && fcntl(writer.fd(), F_GETFD) >= 0,
 		"all failure paths preserve the independent native pipe endpoints");
+
+	const auto initialized = Process::initializations;
+	const auto monitored = Server::monitorCalls;
+	const auto discarded = Process::rollbacks;
+	procs.failPublication = true;
+	send(withLifetime(705, submitted));
+	procs.failPublication = false;
+	CHECK(!procs.m.count(705) && Process::initializations == initialized && Server::monitorCalls == monitored,
+		"registry-slot failure happens before task initialization or monitor installation");
+	CHECK(Process::rollbacks == discarded + 1 && fcntl(submitted, F_GETFD) < 0 && errno == EBADF,
+		"registry publication failure keeps the pending guard responsible for descriptor ownership");
+
+	Process::failInitialization = true;
+	send(withLifetime(706, submitted));
+	Process::failInitialization = false;
+	CHECK(!procs.m.count(706) && Server::monitorCalls == monitored && fcntl(submitted, F_GETFD) < 0 && errno == EBADF,
+		"initialization failure cannot publish a Process or install its monitor");
+
+	const auto committed = Process::commits;
+	send(withLifetime(707, submitted));
+	CHECK(procs.m.count(707) && procs.m[707]->initialized && procs.m[707]->reservedIdentity != UINT64_MAX && Process::commits == committed + 1,
+		"successful registration supplies the reserved identity and commits after initialization and monitoring");
+	const auto prepared = Process::preparations;
+	const auto nowInitialized = Process::initializations;
+	const auto nowMonitored = Server::monitorCalls;
+	send(dummy(707));
+	CHECK(Process::preparations == prepared && Process::initializations == nowInitialized && Server::monitorCalls == nowMonitored,
+		"an existing registered Process bypasses every new initialization and monitoring phase");
+	threads.m.clear(); procs.m.clear();
 }
 
 int main(int, char**) {

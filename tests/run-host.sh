@@ -65,7 +65,11 @@ trap 'rm -rf "$work"' EXIT
 flags="-std=c++17 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined -I$root/internal-include"
 case $test in
 	registry)
-		$cxx -I"$here/host/registry-stubs" $flags -Wall -Wextra -Werror -pthread \
+		registry_flags=
+		if grep -q 'BeforePublication' "$root/internal-include/darlingserver/registry.hpp"; then
+			registry_flags=-DREGISTRY_BEFORE_PUBLICATION=1
+		fi
+		$cxx -I"$here/host/registry-stubs" $flags $registry_flags -Wall -Wextra -Werror -pthread \
 			-o "$work/t" "$here/host/registry_test.cpp"
 		;;
 	task_construction)
@@ -110,6 +114,9 @@ case $test in
 		process_fd_flags=
 		if grep -q 'Architecture architecture, FD pipe' "$root/src/process.cpp"; then
 			process_fd_flags=-DPROCESS_OWNS_LIFETIME_FD=1
+		fi
+		if grep -q '^DarlingServer::Process::PendingRegistration DarlingServer::Process::prepare(' "$root/src/process.cpp"; then
+			process_fd_flags="$process_fd_flags -DPROCESS_TWO_PHASE=1"
 		fi
 		$cxx $flags $process_fd_flags -DPROCESS_CTOR_INC="\"$work/process_ctor.inc\"" -o "$work/t" \
 			"$here/host/${test}_test.cpp" "$root/src/utility.cpp"
@@ -211,6 +218,19 @@ case $test in
 		# Optimized ucontext migration is the contract; ASan requires a different fiber protocol.
 		$cxx -std=c++17 -O2 -g -pthread -DMICROTHREAD_INC="\"$work/microthread.inc\"" \
 			-o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	kernel_cleanup)
+		sh "$here/host/kernel-cleanup-inc.sh" "$root" "$work/kernel_cleanup.inc"
+		libsimple_root=$(cd "$root/../../libsimple" && pwd)
+		echo '#define LIBEXEC_PATH "/usr/local/libexec/darling"' > "$work/darling-config.h"
+		# Like microthread_migration this uses native ucontext, not ASan's
+		# different fiber protocol. UBSan still checks the compiled bodies.
+		$cc -std=gnu11 -O2 -g -fsanitize=undefined -fno-sanitize-recover=undefined \
+			-DLIBSIMPLE_LINUX=1 -I"$libsimple_root/include" -c "$libsimple_root/src/lock.c" -o "$work/lock.o"
+		$cxx -std=c++17 -O2 -g -pthread -fsanitize=undefined -fno-sanitize-recover=undefined \
+			-I"$root/internal-include" -I"$libsimple_root/include" -I"$work" -DDSERVER_SINGLE_THREADED=${SINGLE_THREADED:-1} \
+			-DKERNEL_CLEANUP_INC="\"$work/kernel_cleanup.inc\"" \
+			-o "$work/t" "$here/host/kernel_cleanup_test.cpp" "$work/lock.o"
 		;;
 	iosurface_registry)
 		$cxx $flags -I"$root/include" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/iosurface.cpp"

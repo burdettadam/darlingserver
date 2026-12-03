@@ -28,8 +28,11 @@ foreach(topic message_recv message_recv_reuse message_send message_direct_send m
 endforeach()
 
 dserver_host_test(workqueue_inline SOURCES ${host}/workqueue_inline_test.cpp)
+dserver_host_test(workqueue_prepared SOURCES ${host}/workqueue_prepared_test.cpp)
+set_tests_properties(darlingserver_workqueue_prepared PROPERTIES TIMEOUT 15)
 dserver_host_test(registry SOURCES ${host}/registry_test.cpp)
 target_include_directories(dserver_registry_test BEFORE PRIVATE ${host}/registry-stubs)
+target_compile_definitions(dserver_registry_test PRIVATE REGISTRY_BEFORE_PUBLICATION=1)
 set_tests_properties(darlingserver_registry PROPERTIES TIMEOUT 20)
 
 # Process credential state with the real implementation and a pthread task lock.
@@ -280,6 +283,14 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/kernel_cleanup.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh ${host}/kernel-cleanup-inc.sh ${root} ${gen}/kernel_cleanup.inc
+	DEPENDS ${host}/kernel-cleanup-inc.sh ${host}/microthread-inc.sh ${host}/extract-static.sh
+		${root}/src/thread.cpp ${root}/src/server.cpp
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/process_maps.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_maps.inc
@@ -333,7 +344,7 @@ dserver_host_test(arg_parse SOURCES ${host}/arg_parse_test.cpp ${gen}/arg_parse.
 target_compile_definitions(dserver_arg_parse_test PRIVATE ARG_PARSE_INC="${gen}/arg_parse.inc")
 
 dserver_host_test(process_fork_architecture SOURCES ${host}/process_fork_architecture_test.cpp ${gen}/process_ctor.inc ${root}/src/utility.cpp)
-target_compile_definitions(dserver_process_fork_architecture_test PRIVATE PROCESS_CTOR_INC="${gen}/process_ctor.inc" PROCESS_OWNS_LIFETIME_FD=1)
+target_compile_definitions(dserver_process_fork_architecture_test PRIVATE PROCESS_CTOR_INC="${gen}/process_ctor.inc" PROCESS_OWNS_LIFETIME_FD=1 PROCESS_TWO_PHASE=1)
 
 dserver_host_test(process_state TEMP_DIR SOURCES ${host}/process_state_test.cpp ${gen}/process_state.inc)
 target_compile_definitions(dserver_process_state_test PRIVATE PROCESS_STATE_INC="${gen}/process_state.inc")
@@ -352,6 +363,12 @@ target_compile_definitions(dserver_thread_discovery_test PRIVATE THREAD_DISCOVER
 dserver_host_test(microthread_migration SOURCES ${host}/microthread_migration_test.cpp ${gen}/microthread.inc)
 target_compile_options(dserver_microthread_migration_test PRIVATE -O2)
 target_compile_definitions(dserver_microthread_migration_test PRIVATE MICROTHREAD_INC="${gen}/microthread.inc")
+
+dserver_host_test(kernel_cleanup SOURCES ${host}/kernel_cleanup_test.cpp ${gen}/kernel_cleanup.inc ${root}/../../libsimple/src/lock.c)
+target_include_directories(dserver_kernel_cleanup_test PRIVATE ${root}/../../libsimple/include)
+target_compile_options(dserver_kernel_cleanup_test PRIVATE -O2)
+target_compile_definitions(dserver_kernel_cleanup_test PRIVATE KERNEL_CLEANUP_INC="${gen}/kernel_cleanup.inc" LIBSIMPLE_LINUX=1)
+set_tests_properties(darlingserver_kernel_cleanup PROPERTIES TIMEOUT 35)
 
 dserver_host_test(process_maps SOURCES ${host}/process_maps_test.cpp ${gen}/process_maps.inc)
 target_include_directories(dserver_process_maps_test PRIVATE ${root}/src)

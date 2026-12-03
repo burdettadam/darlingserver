@@ -17,6 +17,16 @@
 #include <thread>
 #include <ucontext.h>
 #include <utility>
+#if KERNEL_CLEANUP_CONTROL
+#include <atomic>
+#include <unordered_map>
+#include <system_error>
+#include <darlingserver/workers.hpp>
+#include <darlingserver/prepared-kernel-work.hpp>
+#include <libsimple/lock.h>
+constexpr uint64_t DTAPE_KERNEL_THREAD_ID_THRESHOLD = 65536;
+inline std::atomic<unsigned> liveFixtureStacks{0};
+#endif
 
 inline void check(bool ok, const char* message) {
 	if (!ok) {
@@ -25,6 +35,7 @@ inline void check(bool ok, const char* message) {
 	}
 }
 
+#if !KERNEL_CLEANUP_CONTROL
 struct libsimple_lock_t {
 	pthread_t owner{};
 	unsigned unlocks = 0;
@@ -36,6 +47,7 @@ inline void libsimple_lock_unlock(libsimple_lock_t* lock) {
 	if (lock->afterUnlock)
 		lock->afterUnlock();
 }
+#endif
 
 namespace DarlingServer {
 struct Log {
@@ -52,9 +64,29 @@ struct StackPool {
 		size_t size = 0;
 		bool isValid() const { return base != nullptr; }
 	};
-	void allocate(Stack& stack) { stack = {new char[65536], 65536}; }
-	void free(Stack& stack) { delete[] stack.base; stack = {}; }
+	void allocate(Stack& stack) {
+		stack = {new char[65536], 65536};
+#if KERNEL_CLEANUP_CONTROL
+		++liveFixtureStacks;
+#endif
+	}
+	void free(Stack& stack) {
+		delete[] stack.base; stack = {};
+#if KERNEL_CLEANUP_CONTROL
+		--liveFixtureStacks;
+#endif
+	}
 };
+#if KERNEL_CLEANUP_CONTROL
+struct Thread;
+struct Process {
+	std::shared_mutex _rwlock;
+	std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
+	void* _dtapeTask = this;
+	void notifyDead() { std::abort(); }
+	static std::shared_ptr<Process> kernelProcess() { static auto process = std::make_shared<Process>(); return process; }
+};
+#endif
 struct Call {
 	enum class Number { Other, InterruptEnter };
 	Number kind = Number::Other;
@@ -80,6 +112,19 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	int _tid = 1, _nstid = 1;
 	std::shared_mutex _rwlock;
 	StackPool::Stack _stack;
+	StackPool::Stack _preparedStartupStack;
+#if KERNEL_CLEANUP_CONTROL
+	std::shared_ptr<Process> _process;
+	bool _registeredWithProcess = false;
+	std::function<void()> _preparedSchedule;
+	struct UninitializedKernelThreadConstructorTag {};
+	Thread(UninitializedKernelThreadConstructorTag);
+	~Thread() noexcept(false);
+	static void initializeKernelCleanup();
+	static std::unique_ptr<PreparedKernelWork> prepareKernelCleanup(std::function<void()>);
+	static void postKernelCleanup(std::unique_ptr<PreparedKernelWork>) noexcept;
+	void resume();
+#endif
 	ucontext_t _resumeContext{}, _topContext{}, _syscallReturnHereDuringInterrupt{};
 	std::function<void()> _continuationCallback, _currentContinuation;
 	std::function<void()> _interruptedContinuation;
@@ -94,7 +139,11 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	std::deque<int> _pendingSavedReplies;
 	std::condition_variable_any _runningCondvar;
 	DeferralState _deferralState = DeferralState::NotDeferred;
+#if KERNEL_CLEANUP_CONTROL
+	void* _dtapeThread = nullptr;
+#else
 	void* _dtapeThread = this;
+#endif
 	pthread_t host{};
 	std::function<void()> onExit;
 	static StackPool stackPool;
@@ -112,8 +161,16 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	void _scheduleRelease() { std::abort(); }
 };
 struct Server {
+#if KERNEL_CLEANUP_CONTROL
+	using PreparedThread = WorkQueue<std::shared_ptr<Thread>>::PreparedItem;
+	WorkQueue<std::shared_ptr<Thread>> _workQueue{[](std::shared_ptr<Thread> thread) { thread->doWork(); }};
+	static Server& sharedInstance() { static Server* server = new Server; return *server; }
+	void scheduleThread(std::shared_ptr<Thread>);
+	std::shared_ptr<PreparedThread> prepareThread(std::shared_ptr<Thread>);
+#else
 	static Server& sharedInstance() { static Server server; return server; }
 	void scheduleThread(std::shared_ptr<Thread>) { std::abort(); }
+#endif
 };
 }
 

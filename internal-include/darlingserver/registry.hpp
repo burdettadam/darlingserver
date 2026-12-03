@@ -30,6 +30,7 @@
 #include <functional>
 #include <array>
 #include <tuple>
+#include <stdexcept>
 
 #include <sys/types.h>
 
@@ -73,7 +74,11 @@ namespace DarlingServer {
 		}
 
 		using RetiredEntries = std::array<std::shared_ptr<Entry>, 3>;
-		void _publishEntry(const std::shared_ptr<Entry>& entry, RetiredEntries& retired) {
+		using BeforePublication = std::function<void(const std::shared_ptr<Entry>&, EternalID)>;
+		void _publishEntry(const std::shared_ptr<Entry>& entry, RetiredEntries& retired,
+			const BeforePublication& beforePublication = {}) {
+			if (_eternalCounter == EternalIDInvalid) throw std::overflow_error("Registry eternal IDs exhausted");
+			const EternalID reservedID = _eternalCounter;
 			auto byID = _map.end();
 			auto byNSID = _nsmap.end();
 			auto byEternalID = _emap.end();
@@ -84,7 +89,15 @@ namespace DarlingServer {
 				// slots while the caller holds the registry's exclusive lock.
 				std::tie(byID, addedID) = _map.try_emplace(entry->id(), nullptr);
 				std::tie(byNSID, addedNSID) = _nsmap.try_emplace(entry->nsid(), nullptr);
-				std::tie(byEternalID, addedEternalID) = _emap.try_emplace(_eternalCounter, nullptr);
+				std::tie(byEternalID, addedEternalID) = _emap.try_emplace(reservedID, nullptr);
+				if (beforePublication) {
+					// Initialization may need parent lookups in this same registry.
+					// Once handed to initialization, an ID must not be reused even
+					// if an unpublished native context survives asynchronous rollback.
+					++_eternalCounter;
+					FactoryScope initialization(this);
+					beforePublication(entry, reservedID);
+				}
 			} catch (...) {
 				if (addedEternalID) _emap.erase(byEternalID);
 				if (addedNSID) _nsmap.erase(byNSID);
@@ -95,7 +108,8 @@ namespace DarlingServer {
 			// Process and Thread identity setters are scalar assignments. The
 			// remaining pointer moves/copies cannot allocate. Keep any displaced
 			// owners alive until the caller has released the registry lock.
-			entry->_setEternalID(_eternalCounter++);
+			entry->_setEternalID(reservedID);
+			if (!beforePublication) ++_eternalCounter;
 			retired = {std::move(byID->second), std::move(byNSID->second), std::move(byEternalID->second)};
 			byID->second = entry;
 			byNSID->second = entry;
@@ -106,7 +120,8 @@ namespace DarlingServer {
 		using ID = typename Entry::ID;
 		using NSID = typename Entry::NSID;
 
-		std::shared_ptr<Entry> registerIfAbsent(NSID nsid, std::function<std::shared_ptr<Entry>()> entryFactory) {
+		std::shared_ptr<Entry> registerIfAbsent(NSID nsid, std::function<std::shared_ptr<Entry>()> entryFactory,
+			BeforePublication beforePublication = {}) {
 			std::shared_ptr<Entry> entry;
 			RetiredEntries retired;
 			std::unique_lock lock(_rwlock);
@@ -125,7 +140,7 @@ namespace DarlingServer {
 				return nullptr;
 			}
 
-			_publishEntry(entry, retired);
+			_publishEntry(entry, retired, beforePublication);
 
 			return entry;
 		};
@@ -263,7 +278,7 @@ namespace DarlingServer {
 			}
 
 			auto it = _map.find(id);
-			if (it == _map.end()) {
+			if (it == _map.end() || !it->second) {
 				return std::nullopt;
 			}
 
@@ -278,7 +293,7 @@ namespace DarlingServer {
 			}
 
 			auto it2 = _nsmap.find(nsid);
-			if (it2 == _nsmap.end()) {
+			if (it2 == _nsmap.end() || !it2->second) {
 				return std::nullopt;
 			}
 
@@ -293,7 +308,7 @@ namespace DarlingServer {
 			}
 
 			auto it3 = _emap.find(eid);
-			if (it3 == _emap.end()) {
+			if (it3 == _emap.end() || !it3->second) {
 				return std::nullopt;
 			}
 
@@ -301,11 +316,12 @@ namespace DarlingServer {
 		};
 
 		std::vector<std::shared_ptr<Entry>> copyEntries() {
-			std::shared_lock lock(_rwlock);
+			std::shared_lock lock(_rwlock, std::defer_lock);
+			if (!_factoryOwnsLock()) lock.lock();
 			std::vector<std::shared_ptr<Entry>> entries;
 
 			for (const auto& [eid, entry]: _emap) {
-				entries.push_back(entry);
+				if (entry) entries.push_back(entry);
 			}
 
 			return entries;
@@ -340,7 +356,13 @@ namespace DarlingServer {
 		};
 
 		size_t size() const {
-			std::shared_lock lock(_rwlock);
+			std::shared_lock lock(_rwlock, std::defer_lock);
+			if (_factoryOwnsLock()) {
+				size_t result = 0;
+				for (const auto& [id, entry]: _map) if (entry) ++result;
+				return result;
+			}
+			lock.lock();
 			return _map.size();
 		};
 	};

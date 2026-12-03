@@ -83,6 +83,8 @@ namespace DarlingServer {
 		static Server& sharedInstance();
 
 		void scheduleThread(std::shared_ptr<Thread> thread);
+		using PreparedThread = WorkQueue<std::shared_ptr<Thread>>::PreparedItem;
+		std::shared_ptr<PreparedThread> prepareThread(std::shared_ptr<Thread> thread);
 
 		void addMonitor(std::shared_ptr<Monitor> monitor);
 		void removeMonitor(std::shared_ptr<Monitor> monitor);
