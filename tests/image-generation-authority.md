@@ -3,7 +3,9 @@
 `PublishedGeneration::readDevelopmentAt()` reads the actual format-1 output of
 the enclosing Darling tree's `tools/install/publish-image-generation.py`.
 `FilesystemAuthority::seedDevelopmentGeneration()` then constructs a fresh,
-read-only authority over that input's exact retained `tree` directory. This is
+read-only authority over that input's exact retained `tree` directory.
+`resumeDevelopmentGeneration()` can reopen its later clean bound checkpoint.
+This is
 the first direct consumer joining the independent publisher to the existing
 records, pathname, permission, and file-operation implementation.
 
@@ -27,8 +29,9 @@ existing 32-byte `Records::GenerationId`. The supplied nonzero 128-bit volume
 ID remains separate. The exact `generation.json` SHA-256 is retained as an input
 binding, not substituted for the publisher's explicit ID. The caller explicitly
 chooses Export or IdentityOnly; serialized claims never choose a profile or
-authorize a capture retry. Existing V1/V2 record bytes and generic APIs retain
-their prior contracts.
+authorize a capture retry. Existing unbound V1/V2 record bytes retain their
+prior contracts. New typed sessions use a distinct V3 record with the original
+manifest digest persisted alongside the explicit native profile.
 
 Only the development kind, `darling-development-image-generation`, is eligible
 for this reader. Its `development_untrusted` marker must be true and
@@ -108,7 +111,42 @@ construction can therefore affect reads before the next explicit/close
 revalidation. This component must not be exposed as protected immutable
 runtime authority on the strength of these observations.
 
-## Publication failure and fresh-only lifecycle
+## Bound checkpoints and typed resume
+
+V3 is exclusively a read-only development published-generation record. Its
+header retains the existing sequence, clean flag and read-only flag, followed
+by the explicit one-byte native profile and all 32 manifest-digest bytes. The
+existing volume, generation, root, complete graph and final record checksum
+follow. The checksum covers the binding too. A bound record requires a nonzero
+digest, canonical 32-byte lowercase hexadecimal generation identifier, content
+revision 1 for every record, and no unreachable objects. Unbound Export still
+encodes as V1, and unbound IdentityOnly still encodes as V2; both exact older
+encodings are pinned by independently compiled predecessor fixtures.
+
+Typed resume accepts only an actual retained development `PublishedGeneration`
+and a clean V3 checkpoint. Before any native handle request, it verifies the
+persisted profile, volume, generation, read-only policy, exact manifest digest
+and sequence capacity. It then compares the entire actual native-key graph,
+every path and alias, and all explicit metadata including content revision.
+Revalidation runs before and after active-record publication. Only complete
+success replaces the output authority and retains the new input lifetime.
+
+Prepublication refusals leave the record bytes unchanged. Unbound old records
+cannot be promoted by matching filenames or metadata; they return `ESTALE`.
+Generic `resumeDevelopment()` rejects a clean bound record with `EOPNOTSUPP`.
+An interrupted active checkpoint still returns `EUCLEAN`. These distinctions
+prevent accidental use of the wrong internal constructor; the ordinary native
+owner can still rewrite its own records, so neither the format nor its digest
+is an authentication or tamper-resistance boundary.
+
+The fresh constructor still refuses every existing store, including a clean
+bound checkpoint. It never silently selects resume. A caller must explicitly
+choose the typed resume route and supply the same complete retained image.
+Separate-process controls create and close a real published generation in one
+process and reopen it in another for both native profiles. A valid manifest
+whose whitespace alone changed is still rejected against the old checkpoint.
+
+## Publication failure and lifecycle
 
 Fresh construction uses the existing record-store publication and poisoning
 rules. Every generation record starts with explicit metadata and content
@@ -130,13 +168,13 @@ that failure after the actual record replacement and checks the retained clean
 snapshot. This remains orderly-checkpoint behavior, not a
 power-loss transaction over files and records.
 
-There is intentionally **no typed published-generation resume**. Existing
-snapshots do not persist the exact published-manifest digest. An existing
-record store therefore refuses the fresh constructor, even after clean close.
-The old generic `resumeDevelopment()` retains its original explicit-caller
-contract; it is not safe published-generation resume or production admission.
-A future typed resume must persist and verify the original complete image
-binding before it can reuse a volume's records.
+Resume uses the same publication boundary. A failure before replacement retains
+the older clean record and any observed pending-publication residue, which is
+not repaired implicitly. A failure after replacement retains the new active
+bound record and exposes no authority. This includes allocation failure in the
+post-publication image check. A subsequent attempt cannot treat the unfinished
+session as a clean checkpoint. No new crash or power-loss recovery guarantee
+is added.
 
 ## Future runtime ownership
 

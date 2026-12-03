@@ -106,6 +106,14 @@ void codec() {
 	std::map<Key, int> keys{{exportKey, 1}, {identityKey, 2}};
 	check(keys.size() == 2 && keys.at(exportKey) == 1 && keys.at(identityKey) == 2, "profile participates in map identity");
 	auto identity = sample(Profile::IdentityOnly); auto encoded = encodeValue(identity);
+	// Exact 72313679a4577ad48d40ca9fcd19a45e1035b99c encoder output,
+	// independently compiled by the generation-resume legacy codec receipt.
+	std::array<uint8_t, 32> identityDigest{}; unsigned identityDigestSize = 0;
+	require(EVP_Digest(encoded.data(), encoded.size(), identityDigest.data(), &identityDigestSize, EVP_sha256(), nullptr) == 1 &&
+		identityDigestSize == identityDigest.size(), "complete V2 fixture digest");
+	check(std::vector<uint8_t>(identityDigest.begin(), identityDigest.end()) ==
+		unhex("f7b0d56021404db3b7bb4dc167a141c87109533496422b9a69403b2de167e70a"),
+		"unbound IdentityOnly reproduces exact published DLMREC02 bytes");
 	check(encoded.size() == historical.size() + 1 && !memcmp(encoded.data(), "DLMREC02", 8) && encoded[18] == 2,
 		"IdentityOnly uses explicit canonical V2 profile byte");
 	okay(decode(encoded, decoded), "identity-only decode");
@@ -135,7 +143,7 @@ void codec() {
 				label(profile, "mixed-profile graph refuses at location ") + std::to_string(location));
 		}
 	}
-	auto damaged = encoded; damaged[7] = '3'; digest(damaged);
+	auto damaged = encoded; damaged[7] = '4'; digest(damaged);
 	rejectedDecode(damaged, -EINVAL, "unknown record version does not infer a capture domain");
 	damaged = encoded; damaged[18] ^= 1;
 	rejectedDecode(damaged, -EBADMSG, "profile byte participates in existing integrity digest");

@@ -493,9 +493,9 @@ int PublishedGeneration::revalidate() const {
 	try { return _contents->verify(); } catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
-int FilesystemAuthority::seedDevelopmentGeneration(const PublishedGeneration& image, int stage, int store,
+int FilesystemAuthority::constructDevelopmentGeneration(const PublishedGeneration& image, int stage, int store,
 	const Records::VolumeId& volume, Records::NativeHandleProfile profile,
-	std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output) {
+	bool fresh, std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output) {
 	if (!Records::validNativeHandleProfile(profile) ||
 		std::none_of(volume.begin(), volume.end(), [](uint8_t value) { return value != 0; })) return -EINVAL;
 	if (!image._contents) return -EBADF;
@@ -505,20 +505,41 @@ int FilesystemAuthority::seedDevelopmentGeneration(const PublishedGeneration& im
 		int error = input->verify(); if (error) return error;
 		ComponentVolume configuration{volume, {}, true, profile};
 		std::copy(input->manifest.generation.begin(), input->manifest.generation.end(), configuration.generation.begin());
-		std::vector<ExplicitSeed> seeds; std::vector<Records::Key> keys;
+		std::vector<ExplicitSeed> seeds;
 		auto add = [&](const Declaration& declaration) {
 			seeds.push_back({declaration.path, {recordKind(declaration.kind), declaration.uid, declaration.gid, declaration.mode, 1}});
-			const auto& held = input->pins.at(declaration.path.empty() ? "tree" : "tree/" + declaration.path);
-			Records::Key key; uint64_t mount = 0;
-			int status = Records::captureKey(held.object.descriptor(), volume, configuration.generation, profile, key, mount);
-			if (status) return status;
-			if (mount != input->mount) return -EXDEV;
-			keys.push_back(std::move(key)); return 0;
 		};
-		error = add(input->manifest.root); if (error) return error;
-		for (const auto& entry : input->manifest.entries) { error = add(entry); if (error) return error; }
-		return seedDevelopmentBound(input->pins.at("tree").object.descriptor(), stage, store, configuration, seeds, keys,
+		add(input->manifest.root);
+		for (const auto& entry : input->manifest.entries) add(entry);
+		// Resume first checks the persisted identity domain and manifest. Native
+		// handle requests can have side effects, so defer them until that check.
+		auto captureKeys = [input, configuration](std::vector<Records::Key>& keys) {
+			auto capture = [&](const Declaration& declaration) {
+				const auto& held = input->pins.at(declaration.path.empty() ? "tree" : "tree/" + declaration.path);
+				Records::Key key; uint64_t mount = 0;
+				int status = Records::captureKey(held.object.descriptor(), configuration.volume, configuration.generation,
+					configuration.handleProfile, key, mount);
+				if (status) return status;
+				if (mount != input->mount) return -EXDEV;
+				keys.push_back(std::move(key)); return 0;
+			};
+			int status = capture(input->manifest.root); if (status) return status;
+			for (const auto& entry : input->manifest.entries) { status = capture(entry); if (status) return status; }
+			return 0;
+		};
+		return constructDevelopmentBound(input->pins.at("tree").object.descriptor(), stage, store, configuration,
+			fresh, seeds, input->manifestHash, std::move(captureKeys),
 			[input]() { return input->verify(); }, std::move(faults), output);
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+int FilesystemAuthority::seedDevelopmentGeneration(const PublishedGeneration& image, int stage, int store,
+	const Records::VolumeId& volume, Records::NativeHandleProfile profile,
+	std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output) {
+	return constructDevelopmentGeneration(image, stage, store, volume, profile, true, std::move(faults), output);
+}
+int FilesystemAuthority::resumeDevelopmentGeneration(const PublishedGeneration& image, int stage, int store,
+	const Records::VolumeId& volume, Records::NativeHandleProfile profile,
+	std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output) {
+	return constructDevelopmentGeneration(image, stage, store, volume, profile, false, std::move(faults), output);
 }
 }

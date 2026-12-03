@@ -533,7 +533,7 @@ add_executable(dserver_image_generation_authority_test ${host}/image_generation_
 	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp
 	${root}/src/filesystem-path-context.cpp ${root}/src/filesystem-path-resolver.cpp ${root}/src/utility.cpp)
 target_compile_options(dserver_image_generation_authority_test PRIVATE -std=c++17 -pthread -Wall -Wextra -Werror)
-target_link_options(dserver_image_generation_authority_test PRIVATE -pthread)
+target_link_options(dserver_image_generation_authority_test PRIVATE -pthread -Wl,--wrap=name_to_handle_at)
 target_include_directories(dserver_image_generation_authority_test PRIVATE ${root}/internal-include)
 if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
 	target_include_directories(dserver_image_generation_authority_test PRIVATE ${OPENSSL_INCLUDE_DIR})

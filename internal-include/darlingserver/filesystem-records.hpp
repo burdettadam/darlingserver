@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,9 @@ namespace DarlingServer::Filesystem::Records {
 
 using VolumeId = std::array<uint8_t, 16>;
 using GenerationId = std::array<uint8_t, 32>;
+// Exact format-1 development publisher manifest bytes. Presence selects the
+// read-only published-generation record contract, not authenticated admission.
+using DevelopmentGenerationDigest = std::array<uint8_t, 32>;
 
 // Closed identity domains for the native request, not mount recipes or grants.
 // Export preserves the historical AT_EMPTY_PATH contract. IdentityOnly adds
@@ -64,6 +68,7 @@ struct Snapshot {
 	std::vector<Record> records;
 	std::vector<Edge> edges;
 	NativeHandleProfile handleProfile = NativeHandleProfile::Export;
+	std::optional<DevelopmentGenerationDigest> developmentGeneration;
 };
 
 constexpr size_t maxObjects = 1024;

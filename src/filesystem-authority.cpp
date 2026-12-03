@@ -166,7 +166,7 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 	FD rootDirectory, stagingDirectory;
 	uint64_t mountId = 0;
 	Nodes nodes;
-	// Nonempty only for the typed fresh published-generation constructor.
+	// Nonempty only for typed published-generation construction/resume.
 	// Retains that input's read-only pins and exact content binding through close.
 	std::function<int()> revalidateImage;
 
@@ -344,11 +344,13 @@ AuthorityReference::~AuthorityReference() { --owner->issued; }
 
 namespace {
 int construct(int root, int stage, int store, const ComponentVolume& configuration,
-	const std::vector<ExplicitSeed>* seeds, std::shared_ptr<Faults> faults, std::shared_ptr<AuthorityState>& output,
-	const std::vector<Key>* expectedKeys = nullptr, std::function<int()> revalidate = {}) {
+	bool fresh, const std::vector<ExplicitSeed>* seeds, std::shared_ptr<Faults> faults, std::shared_ptr<AuthorityState>& output,
+	const DevelopmentGenerationDigest* binding = nullptr,
+	std::function<int(std::vector<Key>&)> captureImageKeys = {}, std::function<int()> revalidate = {}) {
 	try {
 		if (!validNativeHandleProfile(configuration.handleProfile)) return -EINVAL;
-		if (expectedKeys && (!seeds || !configuration.readOnly || expectedKeys->size() != seeds->size() || !revalidate)) return -EINVAL;
+		if ((fresh && !seeds) || (binding && (!seeds || !configuration.readOnly || !captureImageKeys || !revalidate)) ||
+			(!binding && (captureImageKeys || revalidate || (!fresh && seeds)))) return -EINVAL;
 		if (!getuid() || getuid() != geteuid() || !getgid() || getgid() != getegid()) return -EPERM;
 		auto state = std::make_shared<AuthorityState>(); state->configuration = configuration;
 		state->revalidateImage = std::move(revalidate);
@@ -361,36 +363,51 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 		// A persisted profile is a constraint on an explicit request, never an
 		// instruction to choose or retry a native capture mode. Check it before
 		// any handle encoding (which can itself have native side effects).
-		if (!seeds) {
+		if (!fresh) {
 			error = Store::openAt(store, false, std::move(faults), state->store); if (error) return error;
 			error = state->store.read(state->snapshot); if (error) return error;
 			if (!state->snapshot.clean) return -EUCLEAN;
 			if (state->snapshot.handleProfile != configuration.handleProfile) return -ESTALE;
+			if (state->snapshot.volume != configuration.volume || state->snapshot.generation != configuration.generation ||
+				state->snapshot.readOnly != configuration.readOnly) return -ESTALE;
+			if (binding) {
+				if (!state->snapshot.developmentGeneration || *state->snapshot.developmentGeneration != *binding) return -ESTALE;
+			} else if (state->snapshot.developmentGeneration) return -EOPNOTSUPP;
+			if (state->snapshot.sequence == std::numeric_limits<uint64_t>::max()) return -EOVERFLOW;
+		}
+		std::vector<Key> expectedKeys;
+		if (captureImageKeys) {
+			error = captureImageKeys(expectedKeys); if (error) return error;
+			if (expectedKeys.size() != seeds->size()) return -EINVAL;
 		}
 		Key rootKey, stageKey; uint64_t stageMount;
 		error = captureKey(state->rootDirectory.fd(), configuration.volume, configuration.generation, configuration.handleProfile, rootKey, state->mountId); if (error) return error;
 		error = captureKey(state->stagingDirectory.fd(), configuration.volume, configuration.generation, configuration.handleProfile, stageKey, stageMount); if (error) return error;
 		if (stageMount != state->mountId || stageKey == rootKey) return -EXDEV;
-		if (seeds) { error = Store::openAt(store, true, std::move(faults), state->store); if (error) return error; }
+		if (fresh) { error = Store::openAt(store, true, std::move(faults), state->store); if (error) return error; }
 		std::shared_ptr<Node> rootNode; error = state->capture(state->rootDirectory.fd(), rootNode); if (error) return error;
 		if (rootNode->key != rootKey) return -ESTALE;
 		state->nodes.emplace(rootNode->key, rootNode); Paths paths{{"", rootNode->key}};
 		std::vector<Edge> edges; error = state->scan(rootNode, "", 0, state->nodes, paths, edges); if (error) return error;
 		std::sort(edges.begin(), edges.end());
+		std::map<Key, Metadata> metadata;
 		if (seeds) {
 			if (seeds->size() != paths.size() || seeds->empty()) return -ENODATA;
-			std::set<std::string> declared; std::map<Key, Metadata> metadata;
+			std::set<std::string> declared;
 			size_t index = 0;
 			for (const auto& seed : *seeds) {
 				auto found = paths.find(seed.path);
 				if (found == paths.end() || !declared.insert(seed.path).second || seed.metadata.kind != state->nodes.at(found->second)->kind) return -EINVAL;
-				if (expectedKeys && (*expectedKeys)[index] != found->second) return -ESTALE;
+				if (binding && expectedKeys[index] != found->second) return -ESTALE;
 				++index;
 				auto inserted = metadata.emplace(found->second, seed.metadata);
 				if (!inserted.second && !(inserted.first->second == seed.metadata)) return -EINVAL;
 			}
+		}
+		if (fresh) {
 			state->snapshot.volume = configuration.volume; state->snapshot.generation = configuration.generation;
 			state->snapshot.handleProfile = configuration.handleProfile;
+			if (binding) state->snapshot.developmentGeneration = *binding;
 			state->snapshot.root = rootNode->key; state->snapshot.sequence = 1; state->snapshot.readOnly = configuration.readOnly;
 			for (const auto& value : metadata) state->snapshot.records.push_back({value.first, value.second, 0});
 			state->snapshot.edges = std::move(edges); account(state->snapshot);
@@ -402,8 +419,11 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 			for (const auto& value : snapshot.records) {
 				auto found = state->nodes.find(value.key);
 				if (found == state->nodes.end() || value.metadata.kind != found->second->kind) return -ESTALE;
+				if (seeds) {
+					auto expected = metadata.find(value.key);
+					if (expected == metadata.end() || !(expected->second == value.metadata)) return -ESTALE;
+				}
 			}
-			if (snapshot.sequence == std::numeric_limits<uint64_t>::max()) return -EOVERFLOW;
 			state->snapshot.sequence++; state->snapshot.clean = false;
 		}
 		// A persisted active session encloses every operation. Restart requires a
@@ -419,12 +439,14 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 }
 }
 
-int FilesystemAuthority::seedDevelopmentBound(int root, int stage, int store, const ComponentVolume& volume,
-	const std::vector<ExplicitSeed>& seeds, const std::vector<Records::Key>& expectedKeys,
+int FilesystemAuthority::constructDevelopmentBound(int root, int stage, int store, const ComponentVolume& volume,
+	bool fresh, const std::vector<ExplicitSeed>& seeds, const Records::DevelopmentGenerationDigest& binding,
+	std::function<int(std::vector<Records::Key>&)> captureKeys,
 	std::function<int()> revalidate, std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output) {
 	if (output._state && output._state->phase != ComponentState::Closed) return -EBUSY;
 	std::shared_ptr<AuthorityState> state;
-	int error = construct(root, stage, store, volume, &seeds, std::move(faults), state, &expectedKeys, std::move(revalidate));
+	int error = construct(root, stage, store, volume, fresh, &seeds, std::move(faults), state, &binding,
+		std::move(captureKeys), std::move(revalidate));
 	if (!error) output._state = std::move(state);
 	return error;
 }
@@ -432,14 +454,14 @@ int FilesystemAuthority::seedDevelopmentBound(int root, int stage, int store, co
 int FilesystemAuthority::seedDevelopment(int root, int stage, int store, const ComponentVolume& volume,
 	const std::vector<ExplicitSeed>& seeds, std::shared_ptr<Faults> faults, FilesystemAuthority& output) {
 	if (output._state && output._state->phase != ComponentState::Closed) return -EBUSY;
-	std::shared_ptr<AuthorityState> state; int error = construct(root, stage, store, volume, &seeds, std::move(faults), state);
+	std::shared_ptr<AuthorityState> state; int error = construct(root, stage, store, volume, true, &seeds, std::move(faults), state);
 	if (!error) output._state = std::move(state);
 	return error;
 }
 int FilesystemAuthority::resumeDevelopment(int root, int stage, int store, const ComponentVolume& volume,
 	std::shared_ptr<Faults> faults, FilesystemAuthority& output) {
 	if (output._state && output._state->phase != ComponentState::Closed) return -EBUSY;
-	std::shared_ptr<AuthorityState> state; int error = construct(root, stage, store, volume, nullptr, std::move(faults), state);
+	std::shared_ptr<AuthorityState> state; int error = construct(root, stage, store, volume, false, nullptr, std::move(faults), state);
 	if (!error) output._state = std::move(state);
 	return error;
 }

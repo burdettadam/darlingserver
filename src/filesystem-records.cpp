@@ -188,6 +188,10 @@ int validate(const Snapshot& snapshot) {
 			snapshot.root.handleProfile != snapshot.handleProfile ||
 			!nonzero(snapshot.volume) || !nonzero(snapshot.generation) || !snapshot.sequence ||
 			snapshot.records.empty() || snapshot.records.size() > maxObjects || snapshot.edges.size() > maxEdges) return -EINVAL;
+		if (snapshot.developmentGeneration && (!snapshot.readOnly || !nonzero(*snapshot.developmentGeneration) ||
+			!std::all_of(snapshot.generation.begin(), snapshot.generation.end(), [](uint8_t value) {
+				return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f');
+			}))) return -EINVAL;
 		std::map<Key, const Record*> records;
 		std::map<Key, uint64_t> incoming, children, outgoing;
 		std::map<Key, const Edge*> parents;
@@ -196,6 +200,7 @@ int validate(const Snapshot& snapshot) {
 			if (!validKey(record.key) || record.key.handleProfile != snapshot.handleProfile ||
 				record.key.volume != snapshot.volume || record.key.generation != snapshot.generation ||
 				(previous && !(*previous < record.key)) || record.metadata.mode > 07777 || !record.metadata.contentRevision ||
+				(snapshot.developmentGeneration && record.metadata.contentRevision != 1) ||
 				record.metadata.uid == UINT32_MAX || record.metadata.gid == UINT32_MAX ||
 				(record.metadata.kind != Kind::Regular && record.metadata.kind != Kind::Directory && record.metadata.kind != Kind::Symlink)) return -EINVAL;
 			records.emplace(record.key, &record); incoming.emplace(record.key, 0); children.emplace(record.key, 0); outgoing.emplace(record.key, 0);
@@ -228,7 +233,7 @@ int validate(const Snapshot& snapshot) {
 				}
 				if (incoming.at(record.key) && cursor != snapshot.root) return -EINVAL;
 			}
-			if (record.logicalLinks != links || (snapshot.clean && !links)) return -EINVAL;
+			if (record.logicalLinks != links || ((snapshot.clean || snapshot.developmentGeneration) && !links)) return -EINVAL;
 		}
 		// All aliases and every descendant of a moved directory participate in
 		// the same accumulated-path invariant used by native admission scans.
@@ -248,12 +253,14 @@ int encode(const Snapshot& snapshot, std::vector<uint8_t>& output) {
 		int error = validate(snapshot); if (error) return error;
 		Writer writer;
 		bool identityOnly = snapshot.handleProfile == NativeHandleProfile::IdentityOnly;
-		writer.put(identityOnly ? "DLMREC02" : "DLMREC01", 8);
+		writer.put(snapshot.developmentGeneration ? "DLMREC03" : identityOnly ? "DLMREC02" : "DLMREC01", 8);
 		writer.number(snapshot.sequence, 8); writer.number(snapshot.clean ? 1 : 0, 1);
 		writer.number(snapshot.readOnly ? 1 : 0, 1);
-		// Version 1 remains byte-for-byte Export. Version 2 is canonical only
-		// for explicit IdentityOnly; the declared domain binds every wire key.
-		if (identityOnly) writer.number(static_cast<uint8_t>(snapshot.handleProfile), 1);
+		// Unbound V1/V2 bytes are unchanged. V3 is exclusively a read-only
+		// development generation, with an explicit profile and exact manifest.
+		if (identityOnly || snapshot.developmentGeneration) writer.number(static_cast<uint8_t>(snapshot.handleProfile), 1);
+		if (snapshot.developmentGeneration)
+			writer.put(snapshot.developmentGeneration->data(), snapshot.developmentGeneration->size());
 		writer.put(snapshot.volume.data(), snapshot.volume.size()); writer.put(snapshot.generation.data(), snapshot.generation.size());
 		writer.key(snapshot.root); writer.number(snapshot.records.size(), 4); writer.number(snapshot.edges.size(), 4);
 		for (const auto& record : snapshot.records) {
@@ -278,14 +285,20 @@ int decode(const std::vector<uint8_t>& bytes, Snapshot& output) {
 		if (!std::equal(digest.begin(), digest.end(), bytes.end() - 32)) return -EBADMSG;
 		Reader reader(bytes); char magic[8]{}; reader.get(magic, sizeof(magic));
 		bool identityOnly = memcmp(magic, "DLMREC02", 8) == 0;
-		if (!identityOnly && memcmp(magic, "DLMREC01", 8)) return -EINVAL;
+		bool generationBound = memcmp(magic, "DLMREC03", 8) == 0;
+		if (!identityOnly && !generationBound && memcmp(magic, "DLMREC01", 8)) return -EINVAL;
 		Snapshot candidate; candidate.sequence = reader.number(8); unsigned clean = reader.number(1);
 		if (clean > 1) return -EINVAL;
 		candidate.clean = clean;
 		unsigned readOnly = reader.number(1); if (readOnly > 1) return -EINVAL; candidate.readOnly = readOnly;
-		if (identityOnly) {
-			if (reader.number(1) != static_cast<uint8_t>(NativeHandleProfile::IdentityOnly)) return -EINVAL;
-			candidate.handleProfile = NativeHandleProfile::IdentityOnly;
+		if (identityOnly || generationBound) {
+			candidate.handleProfile = static_cast<NativeHandleProfile>(reader.number(1));
+			if (!validNativeHandleProfile(candidate.handleProfile) ||
+				(identityOnly && candidate.handleProfile != NativeHandleProfile::IdentityOnly)) return -EINVAL;
+		}
+		if (generationBound) {
+			candidate.developmentGeneration.emplace();
+			reader.get(candidate.developmentGeneration->data(), candidate.developmentGeneration->size());
 		}
 		reader.handleProfile = candidate.handleProfile;
 		reader.get(candidate.volume.data(), candidate.volume.size()); reader.get(candidate.generation.data(), candidate.generation.size());

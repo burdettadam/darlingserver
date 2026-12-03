@@ -109,6 +109,50 @@ static void publications(const std::string& base) {
 	okay(Store::openAt(corrupt.store.fd(), false, {}, store), "open damaged snapshot");
 	check(store.read(loaded) == -EBADMSG, "corrupt persisted bytes refuse instead of becoming defaults");
 }
+static void generationCodec() {
+	for (auto profile : {NativeHandleProfile::Export, NativeHandleProfile::IdentityOnly}) {
+		auto original = snapshot(); original.readOnly = true; original.handleProfile = profile;
+		original.generation.fill('a'); original.developmentGeneration.emplace();
+		original.developmentGeneration->fill(0x41); original.developmentGeneration->back() = 0xfe;
+		auto bind = [&](Key& key) { key.generation = original.generation; key.handleProfile = profile; };
+		bind(original.root);
+		for (auto& row : original.records) bind(row.key);
+		for (auto& row : original.edges) { bind(row.parent); bind(row.target); }
+		std::vector<uint8_t> bytes; Snapshot decoded;
+		check(encode(original, bytes) == 0 && !memcmp(bytes.data(), "DLMREC03", 8) && bytes[18] == static_cast<uint8_t>(profile) &&
+			std::equal(original.developmentGeneration->begin(), original.developmentGeneration->end(), bytes.begin() + 19),
+			"bound development record uses V3 with explicit profile and every manifest digest byte");
+		check(decode(bytes, decoded) == 0 && decoded.developmentGeneration == original.developmentGeneration &&
+			decoded.handleProfile == profile && decoded.readOnly && decoded.edges == original.edges,
+			"bound record round-trip preserves the whole graph and manifest binding");
+		std::vector<uint8_t> repeated;
+		check(encode(decoded, repeated) == 0 && repeated == bytes, "V3 encoding is canonical after decode");
+		auto damaged = bytes; damaged[50] ^= 1;
+		decoded.sequence = 999;
+		check(decode(damaged, decoded) == -EBADMSG && decoded.sequence == 999,
+			"digest binding is covered by record integrity and failed decode preserves output");
+		damaged = bytes; std::fill(damaged.begin() + 19, damaged.begin() + 51, 0); digest(damaged);
+		check(decode(damaged, decoded) == -EINVAL, "V3 zero manifest binding refuses even with matching record checksum");
+		damaged = bytes; damaged[17] = 0; digest(damaged);
+		check(decode(damaged, decoded) == -EINVAL, "V3 cannot declare a writable published generation");
+		for (uint8_t invalid : {0, 3, 255}) {
+			damaged = bytes; damaged[18] = invalid; digest(damaged);
+			check(decode(damaged, decoded) == -EINVAL, "V3 unknown native capture profile refuses");
+		}
+		auto invalid = original; invalid.records.back().metadata.contentRevision = 2;
+		check(validate(invalid) == -EINVAL, "bound immutable generation records retain their original content revision");
+		invalid = original; invalid.generation[0] = 'A';
+		check(validate(invalid) == -EINVAL, "bound publisher identifier is canonical lowercase hexadecimal ASCII");
+		damaged = bytes; damaged.erase(damaged.begin() + 19, damaged.begin() + 51); digest(damaged);
+		check(decode(damaged, decoded) == -EINVAL, "V3 cannot omit its persisted binding");
+		damaged = bytes; damaged.insert(damaged.end() - 32, 0); digest(damaged);
+		check(decode(damaged, decoded) == -EINVAL, "V3 trailing bytes refuse");
+		invalid = original; invalid.developmentGeneration.reset();
+		check(encode(invalid, repeated) == 0 && !memcmp(repeated.data(), profile == NativeHandleProfile::Export ? "DLMREC01" : "DLMREC02", 8) &&
+			decode(repeated, decoded) == 0 && !decoded.developmentGeneration,
+			"unbound snapshots still use only their original V1 or V2 record format");
+	}
+}
 static void failedPublications(const std::string& base) {
 	const std::pair<FaultPoint, const char*> points[] = {{FaultPoint::RecordWrite, "write"}, {FaultPoint::RecordWritten, "written"},
 		{FaultPoint::RecordSync, "file-sync"}, {FaultPoint::RecordRename, "rename"}, {FaultPoint::RecordRenamed, "renamed"}, {FaultPoint::StoreSync, "directory-sync"}};
@@ -128,7 +172,7 @@ static void failedPublications(const std::string& base) {
 }
 int main(int argc, char** argv) {
 	require(argc == 2 && geteuid() != 0, "ordinary private-directory invocation"); alarm(30);
-	try { codec(); publications(argv[1]); failedPublications(argv[1]); }
+	try { codec(); generationCodec(); publications(argv[1]); failedPublications(argv[1]); }
 	catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
 	return finish("filesystem records");
 }
