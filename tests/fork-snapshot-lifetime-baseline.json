@@ -1,0 +1,543 @@
+{
+  "format": "darling-fork-snapshot-lifetime-v1",
+  "baseline_revision": "b8384ae6cbc60706966b5862264fa66e253b8901",
+  "runtime_qualified": false,
+  "current_source_sha256": {
+    "src/process-fork.cpp": "d8caf17338ae60a8277c2f5aec2d1600cfb999d185d7988ae1a6068c58770cf6",
+    "internal-include/darlingserver/fork-reservation.hpp": "e888a9160305c49a06aa067099448d0bc6ba2cf4064608f1e683df22d7ae9a2a",
+    "tests/host/fork-stubs/darlingserver/thread.hpp": "e5240035173e7db7f91931784d69c4317f88c733688786a631653ebd37adf2bb",
+    "tests/host/fork_snapshot_test.cpp": "a040b623cac2f1584044ae2b06784fe26d9f5d5dba022ad25c476336c1c33a52",
+    "duct-tape/src/task-fork-credentials.c": "37d69e7d2d0a896e0c576d1e3423dd39e6ba62f01eb18ae8242d6f9a6a8059f5",
+    "duct-tape/src/task-credentials.c": "e2f65233cac578776f077c492d94feae42926ca119576ff62150141b309727ae"
+  },
+  "baseline_source_sha256": {
+    "src/process-fork.cpp": "95b910219f99ff37682f38b402750f5d734e1a434dd931f7ff800b631040894d",
+    "internal-include/darlingserver/fork-reservation.hpp": "7a82c8d99a81ddc5cb2277753c7efa48a8f02beceb861f5ac1e1737693bc40bd",
+    "duct-tape/src/task-fork-credentials.c": "37d69e7d2d0a896e0c576d1e3423dd39e6ba62f01eb18ae8242d6f9a6a8059f5",
+    "duct-tape/src/task-credentials.c": "e2f65233cac578776f077c492d94feae42926ca119576ff62150141b309727ae"
+  },
+  "runs": {
+    "current": {
+      "log": "current-final.log",
+      "sha256": "8d64ca848cbc8d74adfc715a03c1c362ec69d6fb5995e72890fec8af4532ba97",
+      "exit_code": 0,
+      "checks": 17,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "a busy task returns without suspension or a retained task leak"
+        },
+        {
+          "passed": true,
+          "description": "contention does not retain the Process lock"
+        },
+        {
+          "passed": true,
+          "description": "capture retains the exact selected task"
+        },
+        {
+          "passed": true,
+          "description": "capture preserves six IDs, both tokens and supplementary groups together"
+        },
+        {
+          "passed": true,
+          "description": "a real setter changes IDs and sticky taint immediately after capture unlocks"
+        },
+        {
+          "passed": true,
+          "description": "capture keeps the old ID and known untainted state from the same lock epoch"
+        },
+        {
+          "passed": true,
+          "description": "a later capture gets the new ID, both updated tokens and known tainted state"
+        },
+        {
+          "passed": true,
+          "description": "later credential, taint, group and task replacement cannot alter the captured state"
+        },
+        {
+          "passed": true,
+          "description": "an already-dead parent cannot issue another snapshot"
+        },
+        {
+          "passed": true,
+          "description": "captured state outlives its parent's registry lifetime"
+        },
+        {
+          "passed": true,
+          "description": "dropping the snapshot queues final release and retains Process context"
+        },
+        {
+          "passed": true,
+          "description": "kernel work releases the retained task before its Process context"
+        },
+        {
+          "passed": true,
+          "description": "unavailable prepared cleanup refuses capture before taking a task reference"
+        },
+        {
+          "passed": true,
+          "description": "all capture allocation failures preserve ownership, release under persistent denial, unlock and permit retry"
+        },
+        {
+          "passed": true,
+          "description": "final snapshot destruction allocates nothing and releases only its task reference while preserving an independent retain"
+        },
+        {
+          "passed": true,
+          "description": "predecessor snapshot can retire first without releasing the replacement's task"
+        },
+        {
+          "passed": true,
+          "description": "replacement snapshot can retire first without releasing the predecessor's task"
+        }
+      ]
+    },
+    "historical": {
+      "log": "baseline-final.log",
+      "sha256": "a6c750fee93337dbe1538a318af628cdeae1a96ed646336db6ecedff2d3ec162",
+      "exit_code": 1,
+      "checks": 17,
+      "failures": 5,
+      "cases": [
+        {
+          "passed": true,
+          "description": "a busy task returns without suspension or a retained task leak"
+        },
+        {
+          "passed": true,
+          "description": "contention does not retain the Process lock"
+        },
+        {
+          "passed": true,
+          "description": "capture retains the exact selected task"
+        },
+        {
+          "passed": true,
+          "description": "capture preserves six IDs, both tokens and supplementary groups together"
+        },
+        {
+          "passed": true,
+          "description": "a real setter changes IDs and sticky taint immediately after capture unlocks"
+        },
+        {
+          "passed": true,
+          "description": "capture keeps the old ID and known untainted state from the same lock epoch"
+        },
+        {
+          "passed": true,
+          "description": "a later capture gets the new ID, both updated tokens and known tainted state"
+        },
+        {
+          "passed": true,
+          "description": "later credential, taint, group and task replacement cannot alter the captured state"
+        },
+        {
+          "passed": true,
+          "description": "an already-dead parent cannot issue another snapshot"
+        },
+        {
+          "passed": true,
+          "description": "captured state outlives its parent's registry lifetime"
+        },
+        {
+          "passed": true,
+          "description": "dropping the snapshot queues final release and retains Process context"
+        },
+        {
+          "passed": true,
+          "description": "kernel work releases the retained task before its Process context"
+        },
+        {
+          "passed": false,
+          "description": "unavailable prepared cleanup refuses capture before taking a task reference"
+        },
+        {
+          "passed": false,
+          "description": "all capture allocation failures preserve ownership, release under persistent denial, unlock and permit retry"
+        },
+        {
+          "passed": false,
+          "description": "final snapshot destruction allocates nothing and releases only its task reference while preserving an independent retain"
+        },
+        {
+          "passed": false,
+          "description": "predecessor snapshot can retire first without releasing the replacement's task"
+        },
+        {
+          "passed": false,
+          "description": "replacement snapshot can retire first without releasing the predecessor's task"
+        }
+      ]
+    },
+    "reservation": {
+      "log": "reservation.log",
+      "sha256": "abd91f87f572e2656f8f23f213a0f45919aa858502d4b2faa00069a49fdb5689",
+      "exit_code": 0,
+      "checks": 28,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "a reservation cannot be created without its originating Process"
+        },
+        {
+          "passed": true,
+          "description": "both authority endpoints close on exec"
+        },
+        {
+          "passed": true,
+          "description": "matching requires the actual pinned pipe object"
+        },
+        {
+          "passed": true,
+          "description": "invalid descriptors and the read endpoint grant no authority"
+        },
+        {
+          "passed": true,
+          "description": "a duplicate holds the same authority"
+        },
+        {
+          "passed": true,
+          "description": "an unrelated pipe cannot consume a reservation"
+        },
+        {
+          "passed": true,
+          "description": "consumption requires a valid native PID"
+        },
+        {
+          "passed": true,
+          "description": "a registry-reported existing process is rejected before consumption"
+        },
+        {
+          "passed": true,
+          "description": "consumption delivers the immutable complete snapshot"
+        },
+        {
+          "passed": true,
+          "description": "successful consumption binds the authority to one native PID"
+        },
+        {
+          "passed": true,
+          "description": "a duplicate cannot replay or rebind a consumed authority"
+        },
+        {
+          "passed": true,
+          "description": "closing a consumed authority does not turn it into an abandoned one"
+        },
+        {
+          "passed": true,
+          "description": "missing taint state fails closed instead of becoming untainted"
+        },
+        {
+          "passed": true,
+          "description": "competing consumers have exactly one winner"
+        },
+        {
+          "passed": true,
+          "description": "an SCM_RIGHTS reference queued in the kernel keeps the snapshot alive"
+        },
+        {
+          "passed": true,
+          "description": "received authority is checked by object identity and received with CLOEXEC"
+        },
+        {
+          "passed": true,
+          "description": "a received writer retains the reservation"
+        },
+        {
+          "passed": true,
+          "description": "closing the last writer releases an unconsumed snapshot"
+        },
+        {
+          "passed": true,
+          "description": "abandonment is terminal and releases state only once"
+        },
+        {
+          "passed": true,
+          "description": "an undelivered reply still owns its queued authority"
+        },
+        {
+          "passed": true,
+          "description": "discarding an undelivered reply reclaims its authority"
+        },
+        {
+          "passed": true,
+          "description": "an inherited child writer survives closure of the parent's copy"
+        },
+        {
+          "passed": true,
+          "description": "the holder exits cleanly"
+        },
+        {
+          "passed": true,
+          "description": "child death closes the inherited authority without a timeout or PID lookup"
+        },
+        {
+          "passed": true,
+          "description": "one native child inherits all concurrent pending authorities: normal clients must close unrelated ones"
+        },
+        {
+          "passed": true,
+          "description": "the child forwarding inherited descriptors exits cleanly"
+        },
+        {
+          "passed": true,
+          "description": "a preexisting recipient can deliberately receive the same authority: FD possession does not prove parentage"
+        },
+        {
+          "passed": true,
+          "description": "the explicit delegation recipient exits cleanly"
+        }
+      ]
+    },
+    "completion": {
+      "log": "completion.log",
+      "sha256": "1abf05b0684378c6170b88b89a17ab643131b37bb8f042381e4556eb39c23a60",
+      "exit_code": 0,
+      "checks": 37,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "a new operation is pending, unbound and unsignalled"
+        },
+        {
+          "passed": true,
+          "description": "completion notification is nonblocking and closes on exec"
+        },
+        {
+          "passed": true,
+          "description": "another Process or no Process cannot observe issuer completion"
+        },
+        {
+          "passed": true,
+          "description": "an equal Process address with different ownership is not the issuer"
+        },
+        {
+          "passed": true,
+          "description": "a retained reference to the exact issuer can observe completion"
+        },
+        {
+          "passed": true,
+          "description": "a rejected descriptor receives no installation handle or completion signal"
+        },
+        {
+          "passed": true,
+          "description": "consumption spends authority but does not claim installed child state"
+        },
+        {
+          "passed": true,
+          "description": "consumption still transfers the original credential snapshot"
+        },
+        {
+          "passed": true,
+          "description": "issuer completion survives snapshot transfer and release"
+        },
+        {
+          "passed": true,
+          "description": "explicit installation publishes and notifies this operation"
+        },
+        {
+          "passed": true,
+          "description": "the issuer observes the complete terminal installation result"
+        },
+        {
+          "passed": true,
+          "description": "repeated completion and reservation replay cannot replace installed state"
+        },
+        {
+          "passed": true,
+          "description": "last-writer closure does not rewrite an installed result"
+        },
+        {
+          "passed": true,
+          "description": "invalid failure codes preserve the unfinished installation handle"
+        },
+        {
+          "passed": true,
+          "description": "moving a handle transfers its one completion right"
+        },
+        {
+          "passed": true,
+          "description": "explicit construction failure stays failed after all handles are destroyed"
+        },
+        {
+          "passed": true,
+          "description": "construction unwinding cancels and notifies an unfinished operation"
+        },
+        {
+          "passed": true,
+          "description": "construction failure does not restore spent authority"
+        },
+        {
+          "passed": true,
+          "description": "move assignment cancels the displaced operation without completing its replacement"
+        },
+        {
+          "passed": true,
+          "description": "self-move preserves the owned operation and completion reaches the replacement record"
+        },
+        {
+          "passed": true,
+          "description": "out-of-order completion cannot wake another operation with the same reported PID"
+        },
+        {
+          "passed": true,
+          "description": "a late failure is confined to its original operation"
+        },
+        {
+          "passed": true,
+          "description": "competing consumption produces exactly one unfinished installation handle"
+        },
+        {
+          "passed": true,
+          "description": "only the successful consumer can finish the recorded operation"
+        },
+        {
+          "passed": true,
+          "description": "a retained writer prevents premature abandonment or completion"
+        },
+        {
+          "passed": true,
+          "description": "last-writer abandonment notifies and releases the snapshot outside its mutex"
+        },
+        {
+          "passed": true,
+          "description": "abandonment has one terminal non-installation result"
+        },
+        {
+          "passed": true,
+          "description": "reusing an expired issuer's exact address does not rebind its completion authority"
+        },
+        {
+          "passed": true,
+          "description": "a retained child completion can finish after the issuer disappears"
+        },
+        {
+          "passed": true,
+          "description": "a moved installation handle retains its record after the reservation wrapper is released"
+        },
+        {
+          "passed": true,
+          "description": "readiness alone is not proof of installation"
+        },
+        {
+          "passed": true,
+          "description": "nonblocking notification failure is returned to the installing caller"
+        },
+        {
+          "passed": true,
+          "description": "notification failure preserves the installation outcome without claiming notified success"
+        },
+        {
+          "passed": true,
+          "description": "a repeated completion cannot hide a failed notification"
+        },
+        {
+          "passed": true,
+          "description": "factory controls exercise each allocation failure before a successful creation"
+        },
+        {
+          "passed": true,
+          "description": "failed factory allocations release captured references and endpoints while preserving the caller's descriptor"
+        },
+        {
+          "passed": true,
+          "description": "a missing issuer is rejected before publishing client authority"
+        }
+      ]
+    }
+  },
+  "historical_comparison": {
+    "previous_checks_preserved": 12,
+    "previous_check_failures": 0,
+    "common_allocation_ownership_controls": 4,
+    "historical_common_failures": 4,
+    "new_cleanup_readiness_guard": 1,
+    "historical_new_guard_failures": 1,
+    "historical_terminate_exit": 73,
+    "historical_final_drop_terminate_cases": 3,
+    "missing_api_compilation_failure": false
+  },
+  "fault_injection": {
+    "current_allocation_refusals": 6,
+    "current_failures_after_native_retention": 3,
+    "denial_remains_active_through_release": true,
+    "both_locks_released": true,
+    "retry_after_every_refusal": true,
+    "independent_native_retain": true,
+    "replacement_retirement_orders": [
+      "predecessor_first",
+      "replacement_first"
+    ]
+  },
+  "sanitizers": "address,undefined; ASAN_OPTIONS=detect_leaks=0",
+  "cmake": {
+    "tests": [
+      "darlingserver_fork_snapshot",
+      "darlingserver_fork_reservation",
+      "darlingserver_fork_completion"
+    ],
+    "passed": 3,
+    "failed": 0,
+    "build_log": "cmake-build.log",
+    "build_log_sha256": "f96abdb60fcbd79825c2c0dd2d38a88d492cb0feecf6a8af54f3d17ceebf8622",
+    "log": "ctest.log",
+    "log_sha256": "093346547dc119b7462dcc1be4a452f2af9f17f3d1e535c3f64b7e5b988333e2"
+  },
+  "full_source_syntax": {
+    "command": [
+      "c++",
+      "-std=c++17",
+      "-fsyntax-only",
+      "-Wno-attributes",
+      "-pthread",
+      "-DDSERVER_SINGLE_THREADED=1",
+      "-DDSERVER_ASAN=0",
+      "-I",
+      "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/include",
+      "-I",
+      "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/internal-include",
+      "-I",
+      "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/duct-tape/include",
+      "-I",
+      "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/../../libsimple/include",
+      "-I",
+      "/workspace/scratch/4f20db6481f9/kernel-async-syntax/include",
+      "-I",
+      "/workspace/scratch/4f20db6481f9/kernel-async-syntax/internal-include",
+      "-I",
+      "/workspace/scratch/4f20db6481f9/kernel-async-syntax",
+      "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/src/process-fork.cpp"
+    ],
+    "exit_code": 0,
+    "seconds": 0.9635892700025579,
+    "log": "syntax.log",
+    "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "retained_first_runs": {
+    "current-first.log": "8d64ca848cbc8d74adfc715a03c1c362ec69d6fb5995e72890fec8af4532ba97",
+    "baseline-first.log": "4f30458d3b69297de34069fc56fca0c46c53daf67080c4251cf994af1f5cd709"
+  },
+  "qualification_limit": "Actual Process capture, task credential copy and task mutation sources with stand-in native task container/locking/reference accounting and a bounded prepared-dispatch service. No full server, real XNU disposal, native fork/exec, native allocator or package qualification.",
+  "remaining_boundaries": [
+    "ordinary Thread primary release",
+    "ordinary Process primary release",
+    "Process-owned Mach-port channel async destruction",
+    "allocation during process-event/NOTE_EXIT storage"
+  ],
+  "provenance": {
+    "public_documentation": [
+      "https://eel.is/c++draft/util.smartptr.shared.const"
+    ],
+    "repository_interfaces": [
+      "Process pending preparation",
+      "PreparedKernelWork",
+      "ForkCredentials"
+    ],
+    "external_implementation_used": false,
+    "restricted_material_used": false
+  }
+}

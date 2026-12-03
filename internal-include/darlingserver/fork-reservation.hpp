@@ -20,6 +20,8 @@ namespace DarlingServer {
 		const std::optional<bool> tainted;
 		// The task deleter must schedule its release in a kernel microthread and
 		// keep this Process context alive until that release has completed.
+		// Release storage is prepared before retention; the deleter only posts
+		// that owned job, including control-block allocation failure unwinding.
 		const std::shared_ptr<dtape_task_t> parentTask;
 		const std::shared_ptr<Process> parentProcess;
 	};

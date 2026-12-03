@@ -94,8 +94,11 @@ yet connected to the actual native fork boundary.
 
 The snapshot retains the selected task and Process context. Later credential,
 taint or group changes, task replacement, or removal of the parent from the
-registry do not change that snapshot. Its task deleter schedules `dtape_task_release` through
-`Thread::kernelAsync`, keeping the Process context through that release.
+registry do not change that snapshot. Its task deleter posts a cleanup job
+prepared before retention, keeping the exact task and Process context through
+that release. Shared-control-block allocation failure, snapshot allocation
+failure and final destruction all use the same nonthrowing post. See
+[fork-snapshot lifetime](fork-snapshot-lifetime.md) for the failure controls.
 
 `ForkReservation` creates both pipe endpoints with `O_CLOEXEC`. It keeps the read
 endpoint open, pinning the pipe inode. A candidate must be an actual transferred

@@ -210,12 +210,15 @@ not a full server build or guest-runtime qualification.
 ## Remaining callers and limits
 
 Strong admission does not make every caller able to tolerate submission
-failure. Normal Process death, ordinary Thread death and fork-credential
-snapshot deleters still use allocating general submission. Migrating their
+failure. Normal Process death and ordinary Thread death still use allocating
+general submission. Migrating their
 reference/semaphore cleanup requires preparing the corresponding release
 ownership before resource acquisition and matching lifetime tests. This unit
 changes only async runner retirement to its already prepared cleanup job.
 It does not route arbitrary waiting jobs onto the cleanup lane.
+The subsequent [fork-snapshot lifetime unit](fork-snapshot-lifetime.md) prepares
+its retained-task release before acquisition and removes that remaining
+snapshot-deleter submission.
 
 The host controls do not validate real XNU teardown, native C allocation
 failures, arbitrary callback internals, full guest fork/exec delivery or

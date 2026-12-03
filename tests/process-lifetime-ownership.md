@@ -137,8 +137,9 @@ that has already retired. Kernel bootstrap registration remains separate.
 
 The following [general async ownership unit](kernel-async-ownership.md) removes
 allocating callable copies after acceptance and stages worker ownership before
-native acquisition. Its remaining release callers, including fork-credential
-snapshot disposal and ordinary death notification, still need independent
-preparation for submission failure. General callbacks are not routed onto the
+native acquisition. The subsequent [fork-snapshot lifetime unit](fork-snapshot-lifetime.md)
+adds prepared disposal for captured task references. Ordinary death
+notification still needs independent preparation for submission failure.
+General callbacks are not routed onto the
 narrow cleanup lane. Actual guest execution and authenticated native
 fork-birth/first-operation guarantees remain unqualified.
