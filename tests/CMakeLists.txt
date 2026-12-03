@@ -507,8 +507,13 @@ dserver_host_test(filesystem_path_context TEMP_DIR SOURCES ${host}/filesystem_pa
 dserver_host_test(filesystem_path_resolver TEMP_DIR SOURCES ${host}/filesystem_path_resolver_test.cpp
 	${root}/src/filesystem-path-context.cpp ${root}/src/filesystem-authority.cpp
 	${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+# Explicit native identity domains; successful captures always use the real ABI.
+dserver_host_test(filesystem_identity_profile TEMP_DIR SOURCES ${host}/filesystem_identity_profile_test.cpp
+	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
+	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+target_link_options(dserver_filesystem_identity_profile_test PRIVATE -Wl,--wrap=name_to_handle_at)
 foreach(topic filesystem_records filesystem_account filesystem_authority filesystem_path_bound
-	filesystem_path_context filesystem_path_resolver)
+	filesystem_path_context filesystem_path_resolver filesystem_identity_profile)
 	target_compile_options(dserver_${topic}_test PRIVATE -Wall -Wextra -Werror)
 	if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
 		target_include_directories(dserver_${topic}_test PRIVATE ${OPENSSL_INCLUDE_DIR})

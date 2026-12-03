@@ -78,6 +78,10 @@ case $test in
 		sh "$here/run-filesystem-path.sh" "$root"
 		exit $?
 		;;
+	filesystem_identity_profile)
+		sh "$here/run-filesystem-identity-profile.sh" "$root"
+		exit $?
+		;;
 	registry)
 		registry_flags=
 		if grep -q 'BeforePublication' "$root/internal-include/darlingserver/registry.hpp"; then

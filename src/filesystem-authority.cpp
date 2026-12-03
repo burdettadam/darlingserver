@@ -199,7 +199,7 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 			owned = std::move(readableDirectory);
 		}
 		Key key; uint64_t mount;
-		error = captureKey(owned.fd(), configuration.volume, configuration.generation, key, mount); if (error) return error;
+		error = captureKey(owned.fd(), configuration.volume, configuration.generation, configuration.handleProfile, key, mount); if (error) return error;
 		if (mountId && mount != mountId) return -EXDEV;
 		auto node = std::make_shared<Node>(); node->key = std::move(key); node->kind = kind; node->descriptor = std::move(owned);
 		output = std::move(node); return 0;
@@ -283,7 +283,7 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 		FD data(openat(directory->descriptor.fd(), name.c_str(), mode | O_NOFOLLOW | O_CLOEXEC));
 		if (data.fd() < 0) return -errno;
 		Key actual; uint64_t mount;
-		error = captureKey(data.fd(), configuration.volume, configuration.generation, actual, mount);
+		error = captureKey(data.fd(), configuration.volume, configuration.generation, configuration.handleProfile, actual, mount);
 		if (error || actual != node->key || mount != mountId) return poison(error ? error : -ESTALE);
 		auto value = makeReference(node, std::move(data), access);
 		output._reference = std::move(value); return 0;
@@ -322,6 +322,7 @@ namespace {
 int construct(int root, int stage, int store, const ComponentVolume& configuration,
 	const std::vector<ExplicitSeed>* seeds, std::shared_ptr<Faults> faults, std::shared_ptr<AuthorityState>& output) {
 	try {
+		if (!validNativeHandleProfile(configuration.handleProfile)) return -EINVAL;
 		if (!getuid() || getuid() != geteuid() || !getgid() || getgid() != getegid()) return -EPERM;
 		auto state = std::make_shared<AuthorityState>(); state->configuration = configuration;
 		int error = privateDirectory(root, state->rootDirectory); if (error) return error;
@@ -329,11 +330,20 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 		error = distinctDirectories(state->rootDirectory.fd(), state->stagingDirectory.fd(), store); if (error) return error;
 		std::vector<std::string> staged; error = names(state->stagingDirectory.fd(), staged); if (error) return error;
 		if (!staged.empty()) return -EUCLEAN;
+		// A persisted profile is a constraint on an explicit request, never an
+		// instruction to choose or retry a native capture mode. Check it before
+		// any handle encoding (which can itself have native side effects).
+		if (!seeds) {
+			error = Store::openAt(store, false, std::move(faults), state->store); if (error) return error;
+			error = state->store.read(state->snapshot); if (error) return error;
+			if (!state->snapshot.clean) return -EUCLEAN;
+			if (state->snapshot.handleProfile != configuration.handleProfile) return -ESTALE;
+		}
 		Key rootKey, stageKey; uint64_t stageMount;
-		error = captureKey(state->rootDirectory.fd(), configuration.volume, configuration.generation, rootKey, state->mountId); if (error) return error;
-		error = captureKey(state->stagingDirectory.fd(), configuration.volume, configuration.generation, stageKey, stageMount); if (error) return error;
+		error = captureKey(state->rootDirectory.fd(), configuration.volume, configuration.generation, configuration.handleProfile, rootKey, state->mountId); if (error) return error;
+		error = captureKey(state->stagingDirectory.fd(), configuration.volume, configuration.generation, configuration.handleProfile, stageKey, stageMount); if (error) return error;
 		if (stageMount != state->mountId || stageKey == rootKey) return -EXDEV;
-		error = Store::openAt(store, seeds != nullptr, std::move(faults), state->store); if (error) return error;
+		if (seeds) { error = Store::openAt(store, true, std::move(faults), state->store); if (error) return error; }
 		std::shared_ptr<Node> rootNode; error = state->capture(state->rootDirectory.fd(), rootNode); if (error) return error;
 		if (rootNode->key != rootKey) return -ESTALE;
 		state->nodes.emplace(rootNode->key, rootNode); Paths paths{{"", rootNode->key}};
@@ -349,13 +359,12 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 				if (!inserted.second && !(inserted.first->second == seed.metadata)) return -EINVAL;
 			}
 			state->snapshot.volume = configuration.volume; state->snapshot.generation = configuration.generation;
+			state->snapshot.handleProfile = configuration.handleProfile;
 			state->snapshot.root = rootNode->key; state->snapshot.sequence = 1; state->snapshot.readOnly = configuration.readOnly;
 			for (const auto& value : metadata) state->snapshot.records.push_back({value.first, value.second, 0});
 			state->snapshot.edges = std::move(edges); account(state->snapshot);
 		} else {
-			error = state->store.read(state->snapshot); if (error) return error;
 			const auto& snapshot = state->snapshot;
-			if (!snapshot.clean) return -EUCLEAN;
 			if (snapshot.volume != configuration.volume || snapshot.generation != configuration.generation ||
 				snapshot.readOnly != configuration.readOnly || snapshot.root != rootNode->key || snapshot.edges != edges ||
 				snapshot.records.size() != state->nodes.size()) return -ESTALE;
@@ -640,7 +649,8 @@ int FilesystemAuthority::create(const RecordedReference& directory, const std::s
 		FD named(openat(_state->stagingDirectory.fd(), "pending", O_PATH | O_NOFOLLOW | O_CLOEXEC));
 		if (named.fd() < 0) return -errno;
 		Key actual; uint64_t mount;
-		error = captureKey(named.fd(), _state->configuration.volume, _state->configuration.generation, actual, mount);
+		error = captureKey(named.fd(), _state->configuration.volume, _state->configuration.generation,
+			_state->configuration.handleProfile, actual, mount);
 		if (error || actual != node->key || mount != _state->mountId) return error ? error : -ESTALE;
 		if (syscall(SYS_renameat2, _state->stagingDirectory.fd(), "pending", parent->descriptor.fd(), name.c_str(), RENAME_NOREPLACE) < 0) return -errno;
 		error = _state->sync(parent->descriptor.fd()); if (error) return error;

@@ -20,6 +20,7 @@ struct ComponentVolume {
 	Records::VolumeId volume;
 	Records::GenerationId generation;
 	bool readOnly;
+	Records::NativeHandleProfile handleProfile = Records::NativeHandleProfile::Export;
 };
 struct ExplicitSeed {
 	std::string path; // Empty is the required root declaration; otherwise exact relative names.

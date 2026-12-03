@@ -13,6 +13,12 @@ namespace DarlingServer::Filesystem::Records {
 using VolumeId = std::array<uint8_t, 16>;
 using GenerationId = std::array<uint8_t, 32>;
 
+// Closed identity domains for the native request, not mount recipes or grants.
+// Export preserves the historical AT_EMPTY_PATH contract. IdentityOnly adds
+// AT_HANDLE_FID and makes no promise of opening an object by its handle.
+enum class NativeHandleProfile : uint8_t { Export = 1, IdentityOnly = 2 };
+bool validNativeHandleProfile(NativeHandleProfile profile) noexcept;
+
 // Complete opaque identity. Names, native owners, inode numbers and a mount ID
 // never replace this key. The IDs are explicit component inputs, not proof of
 // trusted image admission. No production authority is created by this module.
@@ -21,6 +27,7 @@ struct Key {
 	GenerationId generation{};
 	int32_t type = 0;
 	std::vector<uint8_t> bytes;
+	NativeHandleProfile handleProfile = NativeHandleProfile::Export;
 	bool operator==(const Key& other) const;
 	bool operator!=(const Key& other) const { return !(*this == other); }
 	bool operator<(const Key& other) const;
@@ -56,6 +63,7 @@ struct Snapshot {
 	bool readOnly = false;
 	std::vector<Record> records;
 	std::vector<Edge> edges;
+	NativeHandleProfile handleProfile = NativeHandleProfile::Export;
 };
 
 constexpr size_t maxObjects = 1024;
@@ -69,6 +77,8 @@ bool validName(const std::string& name);
 bool validKey(const Key& key);
 int captureKey(int borrowedFd, const VolumeId& volume, const GenerationId& generation,
 	Key& output, uint64_t& liveMountId);
+int captureKey(int borrowedFd, const VolumeId& volume, const GenerationId& generation,
+	NativeHandleProfile profile, Key& output, uint64_t& liveMountId);
 // Preflight one prospective edge against an existing valid graph, before an
 // object has a native key. Whole candidate-graph validation remains required.
 int validateChildPath(const Snapshot& snapshot, const Key& parent, const std::string& name, bool directory);

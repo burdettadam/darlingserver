@@ -69,6 +69,7 @@ struct Reader {
 	const std::vector<uint8_t>& bytes;
 	size_t offset = 0, end;
 	bool okay = true;
+	NativeHandleProfile handleProfile = NativeHandleProfile::Export;
 	explicit Reader(const std::vector<uint8_t>& input): bytes(input), end(input.size() - 32) {}
 	void get(void* output, size_t size) {
 		if (!okay || size > end - offset) { okay = false; return; }
@@ -81,6 +82,7 @@ struct Reader {
 	}
 	Key key() {
 		Key value;
+		value.handleProfile = handleProfile;
 		get(value.volume.data(), value.volume.size()); get(value.generation.data(), value.generation.size());
 		uint32_t type = number(4); memcpy(&value.type, &type, sizeof(type));
 		size_t size = number(2);
@@ -108,11 +110,13 @@ template<class ParentLookup> int boundedChildPath(const Key& root, const Key& pa
 }
 
 bool Key::operator==(const Key& other) const {
-	return volume == other.volume && generation == other.generation && type == other.type && bytes == other.bytes;
+	return volume == other.volume && generation == other.generation && handleProfile == other.handleProfile &&
+		type == other.type && bytes == other.bytes;
 }
 bool Key::operator<(const Key& other) const {
 	if (volume != other.volume) return volume < other.volume;
 	if (generation != other.generation) return generation < other.generation;
+	if (handleProfile != other.handleProfile) return handleProfile < other.handleProfile;
 	if (type != other.type) return type < other.type;
 	return bytes < other.bytes;
 }
@@ -131,22 +135,39 @@ bool validName(const std::string& name) {
 	return !name.empty() && name.size() <= 255 && name != "." && name != ".." &&
 		name.find('/') == std::string::npos && name.find('\0') == std::string::npos;
 }
+bool validNativeHandleProfile(NativeHandleProfile profile) noexcept {
+	return profile == NativeHandleProfile::Export || profile == NativeHandleProfile::IdentityOnly;
+}
 bool validKey(const Key& key) {
-	return nonzero(key.volume) && nonzero(key.generation) && !key.bytes.empty() && key.bytes.size() <= maxHandleBytes;
+	return validNativeHandleProfile(key.handleProfile) && nonzero(key.volume) && nonzero(key.generation) &&
+		!key.bytes.empty() && key.bytes.size() <= maxHandleBytes;
 }
 int captureKey(int fd, const VolumeId& volume, const GenerationId& generation, Key& output, uint64_t& liveMountId) {
+	return captureKey(fd, volume, generation, NativeHandleProfile::Export, output, liveMountId);
+}
+int captureKey(int fd, const VolumeId& volume, const GenerationId& generation,
+	NativeHandleProfile profile, Key& output, uint64_t& liveMountId) {
 	try {
-		if (!nonzero(volume) || !nonzero(generation)) return -EINVAL;
+		if (!validNativeHandleProfile(profile) || !nonzero(volume) || !nonzero(generation)) return -EINVAL;
+		int flags = AT_EMPTY_PATH;
+		if (profile == NativeHandleProfile::IdentityOnly) {
+#ifdef AT_HANDLE_FID
+			static_assert(AT_HANDLE_FID == 0x200, "public Linux identity-only request bit");
+			flags |= AT_HANDLE_FID;
+#else
+			return -EOPNOTSUPP;
+#endif
+		}
 		constexpr size_t capacity = MAX_HANDLE_SZ < maxHandleBytes ? MAX_HANDLE_SZ : maxHandleBytes;
 		static_assert(capacity > 0, "positive native opaque-handle capacity");
 		alignas(struct file_handle) uint8_t storage[sizeof(struct file_handle) + capacity]{};
 		auto* handle = reinterpret_cast<struct file_handle*>(storage);
 		handle->handle_bytes = capacity;
 		int mount = 0;
-		if (name_to_handle_at(fd, "", handle, &mount, AT_EMPTY_PATH) < 0) return -errno;
+		if (name_to_handle_at(fd, "", handle, &mount, flags) < 0) return -errno;
 		if (!handle->handle_bytes || handle->handle_bytes > capacity || mount <= 0) return -EOVERFLOW;
 		Key candidate{volume, generation, handle->handle_type,
-			std::vector<uint8_t>(handle->f_handle, handle->f_handle + handle->handle_bytes)};
+			std::vector<uint8_t>(handle->f_handle, handle->f_handle + handle->handle_bytes), profile};
 		output = std::move(candidate); liveMountId = mount; return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }
@@ -163,14 +184,17 @@ int validateChildPath(const Snapshot& snapshot, const Key& parent, const std::st
 
 int validate(const Snapshot& snapshot) {
 	try {
-		if (!nonzero(snapshot.volume) || !nonzero(snapshot.generation) || !snapshot.sequence ||
+		if (!validNativeHandleProfile(snapshot.handleProfile) || !validKey(snapshot.root) ||
+			snapshot.root.handleProfile != snapshot.handleProfile ||
+			!nonzero(snapshot.volume) || !nonzero(snapshot.generation) || !snapshot.sequence ||
 			snapshot.records.empty() || snapshot.records.size() > maxObjects || snapshot.edges.size() > maxEdges) return -EINVAL;
 		std::map<Key, const Record*> records;
 		std::map<Key, uint64_t> incoming, children, outgoing;
 		std::map<Key, const Edge*> parents;
 		const Key* previous = nullptr;
 		for (const auto& record : snapshot.records) {
-			if (!validKey(record.key) || record.key.volume != snapshot.volume || record.key.generation != snapshot.generation ||
+			if (!validKey(record.key) || record.key.handleProfile != snapshot.handleProfile ||
+				record.key.volume != snapshot.volume || record.key.generation != snapshot.generation ||
 				(previous && !(*previous < record.key)) || record.metadata.mode > 07777 || !record.metadata.contentRevision ||
 				record.metadata.uid == UINT32_MAX || record.metadata.gid == UINT32_MAX ||
 				(record.metadata.kind != Kind::Regular && record.metadata.kind != Kind::Directory && record.metadata.kind != Kind::Symlink)) return -EINVAL;
@@ -223,8 +247,13 @@ int encode(const Snapshot& snapshot, std::vector<uint8_t>& output) {
 	try {
 		int error = validate(snapshot); if (error) return error;
 		Writer writer;
-		writer.put("DLMREC01", 8); writer.number(snapshot.sequence, 8); writer.number(snapshot.clean ? 1 : 0, 1);
+		bool identityOnly = snapshot.handleProfile == NativeHandleProfile::IdentityOnly;
+		writer.put(identityOnly ? "DLMREC02" : "DLMREC01", 8);
+		writer.number(snapshot.sequence, 8); writer.number(snapshot.clean ? 1 : 0, 1);
 		writer.number(snapshot.readOnly ? 1 : 0, 1);
+		// Version 1 remains byte-for-byte Export. Version 2 is canonical only
+		// for explicit IdentityOnly; the declared domain binds every wire key.
+		if (identityOnly) writer.number(static_cast<uint8_t>(snapshot.handleProfile), 1);
 		writer.put(snapshot.volume.data(), snapshot.volume.size()); writer.put(snapshot.generation.data(), snapshot.generation.size());
 		writer.key(snapshot.root); writer.number(snapshot.records.size(), 4); writer.number(snapshot.edges.size(), 4);
 		for (const auto& record : snapshot.records) {
@@ -248,11 +277,17 @@ int decode(const std::vector<uint8_t>& bytes, Snapshot& output) {
 		int error = hash(bytes.data(), bytes.size() - 32, digest); if (error) return error;
 		if (!std::equal(digest.begin(), digest.end(), bytes.end() - 32)) return -EBADMSG;
 		Reader reader(bytes); char magic[8]{}; reader.get(magic, sizeof(magic));
-		if (memcmp(magic, "DLMREC01", 8)) return -EINVAL;
+		bool identityOnly = memcmp(magic, "DLMREC02", 8) == 0;
+		if (!identityOnly && memcmp(magic, "DLMREC01", 8)) return -EINVAL;
 		Snapshot candidate; candidate.sequence = reader.number(8); unsigned clean = reader.number(1);
 		if (clean > 1) return -EINVAL;
 		candidate.clean = clean;
 		unsigned readOnly = reader.number(1); if (readOnly > 1) return -EINVAL; candidate.readOnly = readOnly;
+		if (identityOnly) {
+			if (reader.number(1) != static_cast<uint8_t>(NativeHandleProfile::IdentityOnly)) return -EINVAL;
+			candidate.handleProfile = NativeHandleProfile::IdentityOnly;
+		}
+		reader.handleProfile = candidate.handleProfile;
 		reader.get(candidate.volume.data(), candidate.volume.size()); reader.get(candidate.generation.data(), candidate.generation.size());
 		candidate.root = reader.key(); size_t records = reader.number(4), edges = reader.number(4);
 		if (!reader.okay || !records || records > maxObjects || edges > maxEdges) return -EINVAL;

@@ -1,0 +1,475 @@
+{
+  "schema": 1,
+  "component": "explicit native handle profiles for internal development filesystem records and authority",
+  "baseline_server_commit": "d1862bba016dc796f13343f98f78fb45390ae612",
+  "generated_utc": "2026-12-03T15:38:32.088889+00:00",
+  "publication": "unpublished frozen candidate; parent publication pending",
+  "review": "production and architecture preliminarily reviewed; frozen evidence review pending",
+  "activation": {
+    "production_status": "EOPNOTSUPP",
+    "guest_or_package_qualification": false,
+    "mount_recipe_certified": false
+  },
+  "source_files": [
+    {
+      "path": "internal-include/darlingserver/filesystem-records.hpp",
+      "bytes": 4286,
+      "sha256": "9117b5dfb5503b2e19809e8205b79f6bd630a91a888f7664daafa8732aa27ac8"
+    },
+    {
+      "path": "internal-include/darlingserver/filesystem-authority.hpp",
+      "bytes": 6624,
+      "sha256": "00c3708e34a46c7a2a5727fd13fe475faf87f410b3b42d0d21b39da9df6a6f40"
+    },
+    {
+      "path": "src/filesystem-records.cpp",
+      "bytes": 19795,
+      "sha256": "32514b9d535bfdbad5ca1bd6fa0bba621d17f6754d0c05fab8a71b1f94654382"
+    },
+    {
+      "path": "src/filesystem-authority.cpp",
+      "bytes": 47273,
+      "sha256": "a5f852f3a77af45101fc2fe188b9566a5502d6efdd277792de4e5730fb2066a5"
+    },
+    {
+      "path": "tests/host/filesystem_identity_profile_test.cpp",
+      "bytes": 26060,
+      "sha256": "cf894f7d712524b1bb7a524411740fbf746727eb0c4517858530d209ac3aa6c8"
+    },
+    {
+      "path": "tests/run-filesystem-identity-profile.sh",
+      "bytes": 932,
+      "sha256": "1f7b91903ec59b41e60cb585d24aefed72740936e88475ea54a0bb732a4db454"
+    },
+    {
+      "path": "tests/CMakeLists.txt",
+      "bytes": 35260,
+      "sha256": "2655dd2e9875758b8a73b44a00caa1207423adf010f56e1fdd1aec0da4fe8e59"
+    },
+    {
+      "path": "tests/run-host.sh",
+      "bytes": 21761,
+      "sha256": "d9bc72e6cdf71fe8d3ce8e6842f21f8a095bb80e22d96edcb585aa713f97cc5c"
+    },
+    {
+      "path": "tests/filesystem-identity-profile.md",
+      "bytes": 12850,
+      "sha256": "c9169b775bfd443dbff0db88bb949082e9296fcb6b87857c07e11c294bca7fc1"
+    }
+  ],
+  "support_files": [
+    {
+      "path": "internal-include/darlingserver/filesystem-object.hpp",
+      "bytes": 2957,
+      "sha256": "024ad000c9b1b538d2fabbc7d71d511c1da5259dd152611234ca7d0c18263a1a"
+    },
+    {
+      "path": "internal-include/darlingserver/filesystem-path-context.hpp",
+      "bytes": 985,
+      "sha256": "401d95a3a274609f788a4ced518a0c07fffbb3237480b07adc61495161b7d8cb"
+    },
+    {
+      "path": "internal-include/darlingserver/filesystem-path-resolver.hpp",
+      "bytes": 2821,
+      "sha256": "906f20aaf7b9166f4ffdd4f011b37aa69979e89ec916abc38c33a333d0f88c5b"
+    },
+    {
+      "path": "src/filesystem-path-context.cpp",
+      "bytes": 825,
+      "sha256": "be473a1e0e2107471a970ef88d6f00531c525ed2def50d3e7961b7a626fe7158"
+    },
+    {
+      "path": "src/filesystem-path-resolver.cpp",
+      "bytes": 8235,
+      "sha256": "c23681f32f63d9d356a047da711cb0c17fcd3002e28903b8425cf3c55dc46604"
+    },
+    {
+      "path": "internal-include/darlingserver/utility.hpp",
+      "bytes": 452,
+      "sha256": "3993e5d90df85686b639d40f99fd85686f474d1dc312d7dc9a4d24b12abc05a5"
+    },
+    {
+      "path": "src/utility.cpp",
+      "bytes": 625,
+      "sha256": "1c637278deb21834bef227412b6be2bab6a5bbb8003364673d0c04490442c095"
+    },
+    {
+      "path": "tests/host/filesystem_authority_support.hpp",
+      "bytes": 6049,
+      "sha256": "43552c20065de85f1395472c3320ac083837d049c4abf4b7732fe7e8e9fdf578"
+    },
+    {
+      "path": "tests/host/filesystem_records_test.cpp",
+      "bytes": 9871,
+      "sha256": "7a7e9a144c33b05d885fdc64155617eedab1eed20ddfbfa809df707563e57b58"
+    },
+    {
+      "path": "tests/host/filesystem_account_test.cpp",
+      "bytes": 1858,
+      "sha256": "afe698e30ccb335e4dde35861633b5f223b54a9f412cfcf7793111ffa5dad8df"
+    },
+    {
+      "path": "tests/host/filesystem_authority_test.cpp",
+      "bytes": 32792,
+      "sha256": "b614a1a99a5112cf0653da89c7655434289c39df6a55f3540cb0442315e6f299"
+    },
+    {
+      "path": "tests/host/filesystem_path_bound_test.cpp",
+      "bytes": 13932,
+      "sha256": "f75701f4ba9e3fb38a699c1771666aec46aba7d076b7263d2f57284d66015c45"
+    },
+    {
+      "path": "tests/host/filesystem_path_context_test.cpp",
+      "bytes": 11788,
+      "sha256": "a560a6122bf8974a422868348d7b49b6903e0cbd05dc3627996f067d52046b64"
+    },
+    {
+      "path": "tests/host/filesystem_path_resolver_test.cpp",
+      "bytes": 22355,
+      "sha256": "fbf06ece31d3cfeea111eda94b29a9bd60ae88249bc2f8e7e3b4b2399ad79fb4"
+    },
+    {
+      "path": "tests/host/filesystem_path_support.hpp",
+      "bytes": 983,
+      "sha256": "d3ce09c547ca5bba0e7a0132c42cbc8ce7d71f9ee4912e61fbf4ed0ead8358dd"
+    },
+    {
+      "path": "tests/run-filesystem-authority.sh",
+      "bytes": 1537,
+      "sha256": "3b63fda1800c693d27e251d33c93af8afa4eda2b83bb44075bbf25fb21514d5d"
+    },
+    {
+      "path": "tests/run-filesystem-path.sh",
+      "bytes": 1205,
+      "sha256": "532f4da8b4c576ae8b0e163a1ebd67c44470d4d4001f53bb0855e763966fa296"
+    },
+    {
+      "path": "tests/host/with-temp-dir.sh",
+      "bytes": 285,
+      "sha256": "fd35fe08669bf0f067395cc56fb159684677c1207c05119e215c988ff5416da2"
+    }
+  ],
+  "profiles": {
+    "Export": {
+      "value": 1,
+      "native_flags": 4096,
+      "wire_magic": "DLMREC01",
+      "default": true
+    },
+    "IdentityOnly": {
+      "value": 2,
+      "native_flags": 4608,
+      "wire_magic": "DLMREC02",
+      "required_profile_byte_offset": 18
+    }
+  },
+  "authority_boundary": "requested/stored profile mismatch returns ESTALE before capture during resume; raw Store remains generic, untrusted and not authorization-bound to a profile",
+  "baseline_comparison": {
+    "kind": "exact legacy wire compatibility, not a new-API baseline runtime discriminator",
+    "revision": "d1862bba016dc796f13343f98f78fb45390ae612",
+    "files": [
+      {
+        "path": "internal-include/darlingserver/filesystem-records.hpp",
+        "bytes": 3624,
+        "sha256": "3e78e044b3e5c9b26a1c3fa5cd5ebd64e866225306ded6a94446ed4eb0f3f071"
+      },
+      {
+        "path": "src/filesystem-records.cpp",
+        "bytes": 17947,
+        "sha256": "583bb6e78b149ae26a7fcf23124e6bf43767a697486a39294b839f26ef915005"
+      },
+      {
+        "path": "internal-include/darlingserver/filesystem-authority.hpp",
+        "bytes": 6540,
+        "sha256": "f023db193ece5916d0a6ea829a3cad4754393a67d1f9d6b94889c4d0725100a0"
+      },
+      {
+        "path": "src/filesystem-authority.cpp",
+        "bytes": 46543,
+        "sha256": "b6faf02ca9728c75c47662475df188e27bfa82f716c6d7260e4d33533d99b9f6"
+      },
+      {
+        "path": "internal-include/darlingserver/utility.hpp",
+        "bytes": 452,
+        "sha256": "3993e5d90df85686b639d40f99fd85686f474d1dc312d7dc9a4d24b12abc05a5"
+      },
+      {
+        "path": "src/utility.cpp",
+        "bytes": 625,
+        "sha256": "1c637278deb21834bef227412b6be2bab6a5bbb8003364673d0c04490442c095"
+      }
+    ],
+    "fixture": "legacy-codec-fixture.cpp",
+    "hex": "legacy-codec.hex",
+    "encoded_bytes": 449,
+    "encoded_sha256": "54cd490dc76cf64458070776710cf40d5f74d758b1f603ba306cab2141ae9a1b",
+    "build_exit_code": 0,
+    "run_exit_code": 0,
+    "first_failure": {
+      "classification": "fixture-only -Werror misleading-indentation; no product runtime executed",
+      "source": "legacy-codec-fixture-first.cpp",
+      "log": "legacy-codec-build-first.log",
+      "receipt": "baseline-first.json"
+    }
+  },
+  "runs": {
+    "initial_syntax": {
+      "exit_code": 0,
+      "checks": null,
+      "mode": "strict full production translation-unit syntax",
+      "log": "initial-syntax.log"
+    },
+    "initial_profile": {
+      "exit_code": 0,
+      "passed": 102,
+      "total": 102,
+      "log": "profile-initial.log",
+      "source_snapshot": "initial-candidate",
+      "change_to_final": "two actual native EBADF controls added; observation label clarified to component_success"
+    },
+    "current_profile": {
+      "exit_code": 0,
+      "passed": 104,
+      "total": 104,
+      "log": "profile-current.log"
+    },
+    "current_profile_sanitized": {
+      "exit_code": 0,
+      "passed": 104,
+      "total": 104,
+      "sanitizers": [
+        "address",
+        "undefined"
+      ],
+      "leak_scanning": false,
+      "log": "profile-sanitized.log"
+    },
+    "preserved_authority": {
+      "exit_code": 0,
+      "passed": 204,
+      "total": 204,
+      "records": 47,
+      "account": 2,
+      "authority": 124,
+      "fresh_exec_resume": 1,
+      "path_bound": 30,
+      "log": "authority-current.log"
+    },
+    "preserved_path": {
+      "exit_code": 0,
+      "passed": 157,
+      "total": 157,
+      "context": 50,
+      "resolver": 107,
+      "log": "path-current.log"
+    },
+    "actual_cmake": {
+      "configure_exit_code": 0,
+      "build_exit_code": 0,
+      "ctest_exit_code": 0,
+      "tests_passed": 1,
+      "tests_total": 1,
+      "constituent_controls": 104,
+      "ctest_name": "darlingserver_filesystem_identity_profile",
+      "log": "ctest.log"
+    }
+  },
+  "control_scope": {
+    "native_successes": "always actual name_to_handle_at; no fabricated positive handle",
+    "native_errors": "real forwarded EBADF separately counted; explicit one-call EINVAL/EOPNOTSUPP/EOVERFLOW negative seam disarms",
+    "no_retry": "one request per attempt; no capacity or mode fallback",
+    "mismatch_directions": [
+      "Export store / IdentityOnly request",
+      "IdentityOnly store / Export request"
+    ],
+    "mismatch_observations": [
+      "zero wrapper calls",
+      "zero forwarded native calls",
+      "unchanged closed output and close status",
+      "exact unchanged stored bytes",
+      "no records.pending",
+      "subsequent correct explicit resume succeeds"
+    ],
+    "positive_operations": [
+      "directory/regular/literal-symlink capture",
+      "lookup and actual parent traversal",
+      "regular open/read/write/truncate",
+      "staged regular and symlink creation",
+      "symlink follow",
+      "hardlink/rename",
+      "clean close/resume",
+      "fresh executable resume for each profile"
+    ],
+    "combined_headers": [
+      "filesystem-object.hpp",
+      "filesystem-path-resolver.hpp"
+    ],
+    "codec_keys": "explicitly synthetic, only codec/equality controls",
+    "copy_of_implementation_in_fixture": false,
+    "missing_header_branch": "source policy only; no build or execution without AT_HANDLE_FID"
+  },
+  "public_sources": [
+    {
+      "url": "https://man7.org/linux/man-pages/man2/name_to_handle_at.2.html",
+      "used_for": "public native handle identity request and error contract; no implementation copied"
+    },
+    {
+      "local_receipt": "public-abi.json",
+      "used_for": "public installed header hashes, request macro and host/compiler identity"
+    }
+  ],
+  "limits": [
+    "development component only; production activation EOPNOTSUPP",
+    "no mount recipe or trusted installation/admission certification",
+    "raw Store generic/untrusted; digest is not authentication",
+    "same local ordinary filesystem observations do not establish hosted overlay identity behavior",
+    "no open_by_handle_at use or reopening guarantee",
+    "fixed handle capacity, one request, unsupported native configuration fails without fallback",
+    "no absent-AT_HANDLE_FID execution or support claim",
+    "no authenticated Process credentials, guest syscall adapter or FD adoption",
+    "existing authority/path limits including no external native writer and no crash/complete guest/package qualification remain",
+    "ASan/UBSan excludes leak scanning; no full CI/build or held units"
+  ],
+  "evidence_directory": "/workspace/scratch/4f20db6481f9/filesystem-profile-evidence",
+  "raw_logs": [
+    {
+      "path": "authority-current.log",
+      "bytes": 13985,
+      "sha256": "9c9d6fa3e74e1107dbb6e39478714fa9ee3180c1e228747304968370848c3e52"
+    },
+    {
+      "path": "cmake-build.log",
+      "bytes": 1229,
+      "sha256": "870762d95f826f58fb0c943dd1c431b9bcdc037cf7e63247ca8519984f236e30"
+    },
+    {
+      "path": "cmake-configure.log",
+      "bytes": 147,
+      "sha256": "e7947cf7c02cd706aa3d09552d17562fb9f09713ad1bc891772ceac6f4002099"
+    },
+    {
+      "path": "ctest.log",
+      "bytes": 14084,
+      "sha256": "a627a79286025a69a7bd0aa9346f5f77504297bf575d2727e27f2619a4e39126"
+    },
+    {
+      "path": "initial-syntax.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "legacy-codec-build-first.log",
+      "bytes": 748,
+      "sha256": "81d8be2febb525158dcc53ecedb3353acb95b233d67dd9866e23445a34e597d8"
+    },
+    {
+      "path": "legacy-codec-build.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "legacy-codec-run.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "path-current.log",
+      "bytes": 9472,
+      "sha256": "b20a9a281a7b6501ef41385dd0b0458994672df113a959e4fbd33a8af1730502"
+    },
+    {
+      "path": "profile-current.log",
+      "bytes": 12534,
+      "sha256": "4facaa3453092911c660f23fdde3c1063f0aac3b384f61db316a21581f0fc95a"
+    },
+    {
+      "path": "profile-initial.log",
+      "bytes": 11724,
+      "sha256": "c1c6b4329bd86d5af0e01019b5fd167f2a7ff7a0f5fe2ac7356c61b4f49270f7"
+    },
+    {
+      "path": "profile-sanitized.log",
+      "bytes": 12534,
+      "sha256": "4facaa3453092911c660f23fdde3c1063f0aac3b384f61db316a21581f0fc95a"
+    },
+    {
+      "path": "public-abi-macros.log",
+      "bytes": 90,
+      "sha256": "3607ba60e4d302849dbe809d4cc50513ada4d6ad4a8ff6f30826df627bce2aba"
+    }
+  ],
+  "command_receipts": [
+    {
+      "path": "authority-current-command.json",
+      "bytes": 7091,
+      "sha256": "f22ad5540723378e55305435b61158ffcc5492237e47f5a0f20f8ed2aa85537a"
+    },
+    {
+      "path": "cmake-build-command.json",
+      "bytes": 5531,
+      "sha256": "63905fb8c5b390bfd5ddd13f0eb6b9b16bc9b734147cf3fdda8abe1623cdbc23"
+    },
+    {
+      "path": "cmake-configure-command.json",
+      "bytes": 5521,
+      "sha256": "10fb0a47ef196efb01bcc38cd7dbbbb1da79418993902e6f419963c9de224055"
+    },
+    {
+      "path": "ctest-command.json",
+      "bytes": 5524,
+      "sha256": "32e8850e806abc2c4bdbc9e8deccd03f04dafbb8bd35914b9ddda3c8fdef8555"
+    },
+    {
+      "path": "initial-syntax-command.json",
+      "bytes": 659,
+      "sha256": "b0cbfc402e8fae026e788f71ac7cff6c85389e00dc0336611fef26e9856ed115"
+    },
+    {
+      "path": "path-current-command.json",
+      "bytes": 6390,
+      "sha256": "8b82783126b93cc779e8d85898b549fb0c69b021562a0f50cf57932942120947"
+    },
+    {
+      "path": "profile-current-command.json",
+      "bytes": 5374,
+      "sha256": "64efccf9178024c98cdc69ef9616f13dfbfa9efc51676555c124fb58bb6513d8"
+    },
+    {
+      "path": "profile-initial-command.json",
+      "bytes": 1607,
+      "sha256": "52d6caf93efd544641fffd6dcd16cfc917ef0372b37837badfbd022c782e6d6c"
+    },
+    {
+      "path": "profile-sanitized-command.json",
+      "bytes": 5464,
+      "sha256": "8c834c90b6152b887066831c55899f814571c1de5921d251d32b9ce54105e3bf"
+    }
+  ],
+  "additional_receipts": [
+    {
+      "path": "baseline.json",
+      "bytes": 1932,
+      "sha256": "f3d9d0125b6f31f71b904da1a29556b014353b1287df5c69594f30697f949c97"
+    },
+    {
+      "path": "baseline-first.json",
+      "bytes": 1715,
+      "sha256": "6b67b3fc4d76542bd07af9d40976addbe79549f9a3dca4c14ca41db257b8ca9a"
+    },
+    {
+      "path": "public-abi.json",
+      "bytes": 855,
+      "sha256": "7cda90532410ffc49a2d3665dd1e16f2d917447db0377bc15c846cce23c41d30"
+    },
+    {
+      "path": "run-scoped.py",
+      "bytes": 3438,
+      "sha256": "504f0506eddf1bd50cc2899077d9e4d2f655e829b458d48f24d664e40da653bf"
+    }
+  ],
+  "cmake_fixture": {
+    "path": "cmake-fixture/CMakeLists.txt",
+    "bytes": 533,
+    "sha256": "a35905543901fd60a0fd97fe3855e8e1c5cbf11be5f35fad4b0240712c6613a9"
+  }
+}
