@@ -15,6 +15,10 @@ bool sameThreadOwner(const std::weak_ptr<DarlingServer::Thread>& recorded,
 	// unrelated Thread while the Process lock is held.
 	return !recorded.owner_before(selected) && !selected.owner_before(recorded);
 }
+
+const DevelopmentHandle* relativeAnchor(const std::string& path, const DevelopmentHandle* directory) {
+	return !path.empty() && path.front() == '/' ? nullptr : directory;
+}
 }
 
 int DarlingServer::Process::_filesystemAdmissionStatusLocked() const {
@@ -71,6 +75,11 @@ int DarlingServer::Process::detachDevelopmentFilesystem() {
 
 int DarlingServer::Process::_selectDevelopmentFilesystem(const std::shared_ptr<Thread>& thread,
 	const DevelopmentHandle* handle, ProcessOperation& output) {
+	return _selectDevelopmentFilesystemAnchors(thread, {handle, nullptr}, output);
+}
+
+int DarlingServer::Process::_selectDevelopmentFilesystemAnchors(const std::shared_ptr<Thread>& thread,
+	const std::array<const DevelopmentHandle*, 2>& handles, ProcessOperation& output) {
 	if (!thread) return -ESRCH;
 	for (;;) {
 		std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)> task(nullptr, dtape_task_release);
@@ -115,17 +124,20 @@ int DarlingServer::Process::_selectDevelopmentFilesystem(const std::shared_ptr<T
 				dtape_task_unlock_credentials(task.get());
 				if (!complete) return -EINVAL;
 				if (int status = _filesystemAdmissionStatusLocked(); status) return status;
-				if (handle) {
+				for (size_t index = 0; index < handles.size(); ++index) {
+					const auto* handle = handles[index];
+					if (!handle) continue;
 					if (handle->process != eternalID() || handle->attachment != selected.session->attachment || handle->serial == 0)
 						return -EBADF;
+					auto& object = index == 0 ? selected.object : selected.secondObject;
 					for (const auto& entry : selected.session->handles) {
 						if (entry.serial == handle->serial && !entry.reserved) {
-							selected.object = entry.object;
-							selected.description = entry.description;
+							object = entry.object;
+							if (index == 0) selected.description = entry.description;
 							break;
 						}
 					}
-					if (!selected.object) return -EBADF;
+					if (!object) return -EBADF;
 				}
 			}
 		}
@@ -334,6 +346,150 @@ int DarlingServer::Process::developmentFilesystemStatus(const std::shared_ptr<Th
 	ProcessOperation operation;
 	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
 	try { return operation.session->authority.status(operation.object, output); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int DarlingServer::Process::developmentFilesystemPathStatus(const std::shared_ptr<Thread>& thread, const std::string& path,
+	PathFinalSymlink finalSymlink, RecordedStatus& output, const DevelopmentHandle* directory) {
+	directory = relativeAnchor(path, directory);
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, directory, operation); error) return error;
+	try { return PathResolver(operation.context).status(path, operation.credentials, finalSymlink, output,
+		directory ? &operation.object : nullptr); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int DarlingServer::Process::developmentFilesystemReadlink(const std::shared_ptr<Thread>& thread, const std::string& path,
+	std::string& output, const DevelopmentHandle* directory) {
+	directory = relativeAnchor(path, directory);
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, directory, operation); error) return error;
+	try { return PathResolver(operation.context).readlink(path, operation.credentials, output,
+		directory ? &operation.object : nullptr); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int DarlingServer::Process::developmentFilesystemAccess(const std::shared_ptr<Thread>& thread, const std::string& path,
+	int mask, const DevelopmentHandle* directory) {
+	directory = relativeAnchor(path, directory);
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, directory, operation); error) return error;
+	try { return PathResolver(operation.context).access(path, operation.credentials, mask,
+		directory ? &operation.object : nullptr); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int DarlingServer::Process::developmentFilesystemPathChmod(const std::shared_ptr<Thread>& thread, const std::string& path,
+	uint16_t mode, PathFinalSymlink finalSymlink, const DevelopmentHandle* directory) {
+	directory = relativeAnchor(path, directory);
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, directory, operation); error) return error;
+	try { return PathResolver(operation.context).chmod(path, operation.credentials, mode, finalSymlink,
+		directory ? &operation.object : nullptr); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int DarlingServer::Process::developmentFilesystemPathChown(const std::shared_ptr<Thread>& thread, const std::string& path,
+	std::optional<uint32_t> uid, std::optional<uint32_t> gid, PathFinalSymlink finalSymlink,
+	const DevelopmentHandle* directory) {
+	directory = relativeAnchor(path, directory);
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, directory, operation); error) return error;
+	try { return PathResolver(operation.context).chown(path, operation.credentials, uid, gid, finalSymlink,
+		directory ? &operation.object : nullptr); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int DarlingServer::Process::developmentFilesystemPathTruncate(const std::shared_ptr<Thread>& thread, const std::string& path,
+	uint64_t size, PathFinalSymlink finalSymlink, const DevelopmentHandle* directory) {
+	directory = relativeAnchor(path, directory);
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, directory, operation); error) return error;
+	try { return PathResolver(operation.context).truncate(path, operation.credentials, size, finalSymlink,
+		directory ? &operation.object : nullptr); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int DarlingServer::Process::developmentFilesystemChmod(const std::shared_ptr<Thread>& thread,
+	const DevelopmentHandle& handle, uint16_t mode) {
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
+	try { return operation.session->authority.chmod(operation.object, operation.credentials, mode); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int DarlingServer::Process::developmentFilesystemChown(const std::shared_ptr<Thread>& thread,
+	const DevelopmentHandle& handle, std::optional<uint32_t> uid, std::optional<uint32_t> gid) {
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
+	try { return operation.session->authority.chown(operation.object, operation.credentials, uid, gid); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int DarlingServer::Process::developmentFilesystemTruncate(const std::shared_ptr<Thread>& thread,
+	const DevelopmentHandle& handle, uint64_t size) {
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
+	// The authority validates the retained writable grant. Truncate changes
+	// the file size, never this or a sibling description's cursor or flags.
+	try { return operation.session->authority.truncate(operation.object, operation.credentials, size); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int DarlingServer::Process::developmentFilesystemMkdir(const std::shared_ptr<Thread>& thread, const std::string& path,
+	uint16_t mode, const DevelopmentHandle* directory) {
+	directory = relativeAnchor(path, directory);
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, directory, operation); error) return error;
+	RecordedReference created;
+	try { return PathResolver(operation.context).create(path, operation.credentials, Records::Kind::Directory, mode, "",
+		DataAccess::Read, created, directory ? &operation.object : nullptr); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int DarlingServer::Process::developmentFilesystemSymlink(const std::shared_ptr<Thread>& thread, const std::string& target,
+	const std::string& path, const DevelopmentHandle* directory) {
+	directory = relativeAnchor(path, directory);
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, directory, operation); error) return error;
+	RecordedReference created;
+	// Keep the authority's documented literal-link mode and target policy.
+	try { return PathResolver(operation.context).create(path, operation.credentials, Records::Kind::Symlink, 0777, target,
+		DataAccess::Read, created, directory ? &operation.object : nullptr); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int DarlingServer::Process::developmentFilesystemLink(const std::shared_ptr<Thread>& thread,
+	const std::string& source, const DevelopmentHandle* sourceDirectory,
+	const std::string& target, const DevelopmentHandle* targetDirectory, PathFinalSymlink sourceSymlink) {
+	sourceDirectory = relativeAnchor(source, sourceDirectory);
+	targetDirectory = relativeAnchor(target, targetDirectory);
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystemAnchors(thread, {sourceDirectory, targetDirectory}, operation); error) return error;
+	try { return PathResolver(operation.context).link(source, sourceDirectory ? &operation.object : nullptr,
+		target, targetDirectory ? &operation.secondObject : nullptr, operation.credentials, sourceSymlink); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int DarlingServer::Process::developmentFilesystemRename(const std::shared_ptr<Thread>& thread,
+	const std::string& source, const DevelopmentHandle* sourceDirectory,
+	const std::string& target, const DevelopmentHandle* targetDirectory) {
+	sourceDirectory = relativeAnchor(source, sourceDirectory);
+	targetDirectory = relativeAnchor(target, targetDirectory);
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystemAnchors(thread, {sourceDirectory, targetDirectory}, operation); error) return error;
+	try { return PathResolver(operation.context).rename(source, sourceDirectory ? &operation.object : nullptr,
+		target, targetDirectory ? &operation.secondObject : nullptr, operation.credentials); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int DarlingServer::Process::developmentFilesystemRemove(const std::shared_ptr<Thread>& thread, const std::string& path,
+	bool removeDirectory, const DevelopmentHandle* directory) {
+	directory = relativeAnchor(path, directory);
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, directory, operation); error) return error;
+	try { return PathResolver(operation.context).remove(path, operation.credentials, removeDirectory,
+		directory ? &operation.object : nullptr); }
 	catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 

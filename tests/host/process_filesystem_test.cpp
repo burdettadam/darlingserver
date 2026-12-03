@@ -25,6 +25,7 @@ const audit_token_t KERNEL_AUDIT_TOKEN = {{0}};
 static std::mutex taskMutex;
 static std::condition_variable taskChanged;
 static dtape_task_t* selectedTask;
+static void pauseAfterTaskRelease();
 void dtape_task_retain(dtape_task_t* task) {
 	__atomic_add_fetch(&task->references, 1, __ATOMIC_RELAXED);
 	{ std::lock_guard lock(taskMutex); selectedTask = task; }
@@ -33,6 +34,7 @@ void dtape_task_retain(dtape_task_t* task) {
 void dtape_task_release(dtape_task_t* task) {
 	if (processLockDepth || threadLockDepth || credentialLockDepth) ++lockedReleases;
 	__atomic_sub_fetch(&task->references, 1, __ATOMIC_RELAXED);
+	pauseAfterTaskRelease();
 }
 extern "C" void dtape_sq_task_tokens_changed(dtape_task_t* task) { ++task->notifications; }
 extern "C" bool __real_dtape_task_try_lock_credentials(dtape_task_t*);
@@ -63,6 +65,12 @@ struct NativeGate {
 	void wait() { std::unique_lock lock(mutex); changed.wait(lock, [&] { return entered; }); }
 	void release() { std::lock_guard lock(mutex); released = true; changed.notify_one(); }
 };
+// This gate runs after actual selection has released its native locks. It can
+// force changes between two selectors, without making up credentials or FDs.
+static thread_local NativeGate* taskReleaseGate;
+static void pauseAfterTaskRelease() {
+	if (auto gate = taskReleaseGate) { taskReleaseGate = nullptr; gate->enter(); }
+}
 static std::atomic<NativeGate*> nativeGate{nullptr};
 extern "C" int __real_name_to_handle_at(int, const char*, struct file_handle*, int*, int);
 extern "C" int __wrap_name_to_handle_at(int directory, const char* path, struct file_handle* handle, int* mount, int flags) {
@@ -205,6 +213,186 @@ void ordinary(const std::string& base, ComponentVolume config) {
 	okay(authority.close(), "close after all managed owners retire");
 	check(task.value.references == 1 && task.value.notifications == 0,
 		"filesystem snapshots release task ownership without credential publication");
+}
+
+void pathnameOperations(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "process-pathnames");
+	fixture.dir("source", metadata(Kind::Directory, 101, 201, 0777));
+	fixture.dir("target", metadata(Kind::Directory, 101, 201, 0777));
+	fixture.file("source/data", "CONTENT", metadata(Kind::Regular, 101, 201, 0600));
+	fixture.file("source/real", "REAL", metadata(Kind::Regular, 102, 202, 0600));
+	fixture.symlink("source/link", "data");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "pathname authority");
+	Task task, foreignTask(501, 601); Process process(&task.value), foreign(&task.value); foreign.identity = 8;
+	auto thread = process.addThread(), other = process.addThread(2, 12), foreignThread = foreign.addThread();
+	process._groups = {203};
+	okay(process.attachDevelopmentFilesystem(context(authority), 0027, 3), "pathname attachment");
+	okay(foreign.attachDevelopmentFilesystem(context(authority), 0022), "foreign pathname attachment");
+	DevelopmentHandle source, target, data, foreignDirectory, invalid{};
+	okay(process.developmentFilesystemOpenDirectory(thread, "source", false, source), "source anchor");
+	okay(process.developmentFilesystemOpenDirectory(thread, "target", false, target), "target anchor");
+	okay(process.developmentFilesystemOpen(thread, "data", DataAccess::ReadWrite, false, data, &source), "pathname data");
+	okay(foreign.developmentFilesystemOpenDirectory(foreignThread, "source", false, foreignDirectory), "foreign anchor");
+	RecordedStatus regular{}, link{}, result{};
+	check(process.developmentFilesystemPathStatus(thread, "link", PathFinalSymlink::Follow, regular, &source) == 0 &&
+		regular.metadata.kind == Kind::Regular && regular.nativeSize == 7 &&
+		process.developmentFilesystemPathStatus(thread, "link", PathFinalSymlink::Retain, link, &source) == 0 &&
+		link.metadata.kind == Kind::Symlink && link.key != regular.key,
+		"Process pathname status preserves explicit follow and retain policies");
+	std::string text = "sentinel";
+	check(process.developmentFilesystemReadlink(thread, "link", text, &source) == 0 && text == "data",
+		"Process readlink returns the literal retained target");
+	text = "sentinel"; result.nativeSize = 999;
+	check(process.developmentFilesystemReadlink(thread, "data", text, &source) == -EINVAL && text == "sentinel" &&
+		process.developmentFilesystemPathStatus(thread, "link", PathFinalSymlink::Reject, result, &source) == -ELOOP && result.nativeSize == 999 &&
+		process.developmentFilesystemPathStatus(thread, "", PathFinalSymlink::Follow, result) == -ENOENT && result.nativeSize == 999,
+		"pathname refusals preserve caller output and existing resolver errors");
+	check(process.developmentFilesystemAccess(thread, "data", R_OK, &source) == -EACCES &&
+		process.developmentFilesystemAccess(thread, "real", R_OK, &source) == 0 &&
+		process.developmentFilesystemAccess(thread, "data", F_OK, &source) == 0 &&
+		process.developmentFilesystemAccess(thread, "data", 8, &source) == -EINVAL,
+		"access uses current real IDs while the admitted data grant used effective IDs");
+	check(process.developmentFilesystemPathStatus(thread, "/source/data", PathFinalSymlink::Follow, result, &invalid) == 0 &&
+		process.developmentFilesystemReadlink(thread, "/source/link", text, &foreignDirectory) == 0,
+		"absolute pathname reads ignore invalid and foreign directory arguments");
+	check(process.developmentFilesystemPathStatus(thread, "data", PathFinalSymlink::Follow, result, &invalid) == -EBADF &&
+		process.developmentFilesystemPathStatus(thread, "data", PathFinalSymlink::Follow, result, &foreignDirectory) == -EBADF &&
+		process.developmentFilesystemPathStatus(thread, "data", PathFinalSymlink::Follow, result, &data) == -ENOTDIR,
+		"relative pathname selection refuses stale foreign and non-directory anchors");
+	check(process.developmentFilesystemMkdir(thread, "newdir", 0777, &target) == 0 &&
+		process.developmentFilesystemSymlink(thread, "../source/data", "newlink", &target) == 0,
+		"namespace-only creation works while all Process handle slots are occupied");
+	okay(process.developmentFilesystemPathStatus(thread, "newdir", PathFinalSymlink::Retain, result, &target), "created directory status");
+	check(result.metadata.uid == 101 && result.metadata.gid == 201 && result.metadata.mode == 0750,
+		"mkdir receives current guest ownership and creation mask");
+	okay(process.developmentFilesystemPathStatus(thread, "newlink", PathFinalSymlink::Retain, result, &target), "created link status");
+	check(result.metadata.kind == Kind::Symlink && result.metadata.mode == 0777 &&
+		process.developmentFilesystemReadlink(thread, "newlink", text, &target) == 0 && text == "../source/data",
+		"symlink preserves literal contents and the authority's unmasked link mode");
+	check(process.developmentFilesystemPathChmod(thread, "link", 0640, PathFinalSymlink::Follow, &source) == 0 &&
+		process.developmentFilesystemPathChmod(thread, "link", 0600, PathFinalSymlink::Retain, &source) == -EOPNOTSUPP &&
+		process.developmentFilesystemChmod(thread, data, 06750) == 0,
+		"pathname and retained chmod use the shared authority and explicit symlink policy");
+	check(process.developmentFilesystemPathChown(thread, "data", std::nullopt, 203, PathFinalSymlink::Follow, &source) == 0,
+		"pathname chown uses the selected supplementary group set");
+	okay(process.developmentFilesystemStatus(thread, data, result), "chown status");
+	check(result.metadata.uid == 101 && result.metadata.gid == 203 && result.metadata.mode == 0750,
+		"chown through a pathname updates the open object and clears set-ID bits");
+	process._groups.clear();
+	check(process.developmentFilesystemPathChown(thread, "data", std::nullopt, 203, PathFinalSymlink::Follow, &source) == -EPERM &&
+		process.developmentFilesystemChown(thread, data, std::nullopt, 201) == 0,
+		"metadata calls reselect current groups and retained chown shares that policy");
+	process._dtapeTask = &foreignTask.value;
+	check(process.developmentFilesystemChmod(thread, data, 0600) == -EPERM &&
+		process.developmentFilesystemPathChown(thread, "data", 101, std::nullopt, PathFinalSymlink::Follow, &source) == -EPERM,
+		"retained grants do not substitute old task ownership for current metadata credentials");
+	process._dtapeTask = &task.value;
+	check(process.developmentFilesystemPathChown(thread, "link", std::nullopt, 201, PathFinalSymlink::Retain, &source) == 0 &&
+		process.developmentFilesystemReadlink(thread, "link", text, &source) == 0 && text == "data",
+		"retained-symlink chown leaves its literal target intact");
+	check(process.developmentFilesystemLink(thread, "data", &source, "alias", &target, PathFinalSymlink::Retain) == 0 &&
+		process.developmentFilesystemPathStatus(thread, "alias", PathFinalSymlink::Follow, result, &target) == 0 &&
+		result.key == regular.key && result.logicalLinks == 2,
+		"link uses both retained directory anchors and preserves the object identity");
+	check(process.developmentFilesystemRename(thread, "alias", &target, "renamed", &source) == 0 &&
+		process.developmentFilesystemPathStatus(thread, "alias", PathFinalSymlink::Follow, result, &target) == -ENOENT &&
+		process.developmentFilesystemPathStatus(thread, "renamed", PathFinalSymlink::Follow, result, &source) == 0 && result.key == regular.key,
+		"rename moves the selected name between independently retained directories");
+	check(process.developmentFilesystemLink(thread, "/source/data", &invalid, "absolute-source", &target, PathFinalSymlink::Follow) == 0 &&
+		process.developmentFilesystemRename(thread, "absolute-source", &target, "/target/absolute-target", &foreignDirectory) == 0,
+		"each absolute operand independently ignores its own directory argument");
+	check(process.developmentFilesystemLink(thread, "data", &source, "bad", &foreignDirectory, PathFinalSymlink::Follow) == -EBADF &&
+		process.developmentFilesystemRename(thread, "data", &source, "bad", &invalid) == -EBADF &&
+		process.developmentFilesystemPathStatus(thread, "data", PathFinalSymlink::Follow, result, &source) == 0,
+		"invalid second anchors refuse both name operations before modifying the source");
+	check(process.developmentFilesystemRemove(thread, "newdir", false, &target) == -EISDIR &&
+		process.developmentFilesystemRemove(thread, "data", true, &source) == -ENOTDIR &&
+		process.developmentFilesystemRemove(thread, "newdir", true, &target) == 0 &&
+		process.developmentFilesystemRemove(thread, "newlink", false, &target) == 0,
+		"remove forwards the explicit directory intent and removes a link without following it");
+	check(process.developmentFilesystemChdir(other, "/target", true) == 0 &&
+		process.developmentFilesystemPathStatus(other, "absolute-target", PathFinalSymlink::Follow, result) == 0 &&
+		process.developmentFilesystemPathStatus(thread, "absolute-target", PathFinalSymlink::Follow, result) == -ENOENT,
+		"pathname consumers reuse the exact calling thread's selected cwd");
+	okay(process.developmentFilesystemClearThreadDirectory(other), "clear pathname thread cwd");
+	closeHandle(process, thread, data); closeHandle(process, thread, source); closeHandle(process, thread, target);
+	closeHandle(foreign, foreignThread, foreignDirectory);
+	okay(process.detachDevelopmentFilesystem(), "pathname detach"); okay(foreign.detachDevelopmentFilesystem(), "foreign detach");
+	okay(authority.close(), "pathname close");
+}
+
+void pairedAnchorAdmission(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "process-paired-anchors");
+	fixture.dir("source", metadata(Kind::Directory, 101, 201, 0700));
+	fixture.dir("target", metadata(Kind::Directory, 101, 201, 0700)); fixture.file("source/data", "PAIRED");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "paired authority");
+	Task task, replacement(501, 601); Process process(&task.value); auto thread = process.addThread();
+	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "paired attachment");
+	DevelopmentHandle source, target;
+	okay(process.developmentFilesystemOpenDirectory(thread, "source", false, source), "paired source");
+	okay(process.developmentFilesystemOpenDirectory(thread, "target", false, target), "paired target");
+	NativeGate gate; int result = 1;
+	std::thread worker([&] { taskReleaseGate = &gate;
+		result = process.developmentFilesystemRename(thread, "data", &source, "moved", &target); });
+	gate.wait();
+	closeHandle(process, thread, source); closeHandle(process, thread, target);
+	{ std::unique_lock lock(process._rwlock);
+		process._dtapeTask = &replacement.value; process._groups = {601};
+		process._lastExecAttempt = 1; process._activeExecAttempt = 1; }
+	gate.release(); worker.join();
+	check(result == 0 && nativeRead(fixture.root.fd(), "target/moved") == "PAIRED",
+		"one admission retains both anchors and credentials across close and later exec checkout");
+	RecordedStatus state{};
+	check(process.developmentFilesystemPathStatus(thread, "/target/moved", PathFinalSymlink::Follow, state) == -EBUSY,
+		"fresh pathname operations refuse the active replacement after an admitted mutation finishes");
+	{ std::unique_lock lock(process._rwlock); process._activeExecAttempt = 0; }
+	check(process.developmentFilesystemPathStatus(thread, "/target/moved", PathFinalSymlink::Follow, state) == -EACCES,
+		"fresh pathname traversal observes replacement credentials rather than the completed snapshot");
+	okay(process.detachDevelopmentFilesystem(), "paired detach"); okay(authority.close(), "paired close");
+	check(task.value.references == 1 && replacement.value.references == 1,
+		"paired admission and refusals balance both task lifetimes");
+}
+
+void truncateDescriptions(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "process-truncate"); fixture.file("data", "CONTENT", metadata(Kind::Regular, 101, 201, 06750));
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "truncate authority");
+	Task task; Process process(&task.value); auto thread = process.addThread();
+	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "truncate attachment");
+	DevelopmentHandle data, duplicate, independent, readonly, invalid{};
+	okay(process.developmentFilesystemOpen(thread, "data", DataAccess::ReadWrite, false, data), "truncate data");
+	okay(process.developmentFilesystemDuplicate(thread, data, duplicate), "truncate duplicate");
+	okay(process.developmentFilesystemOpen(thread, "data", DataAccess::ReadWrite, false, independent), "truncate independent");
+	okay(process.developmentFilesystemOpen(thread, "data", DataAccess::Read, false, readonly), "truncate readonly");
+	uint64_t offset;
+	okay(process.developmentFilesystemSeek(thread, data, 5, SeekOrigin::Begin, offset), "set shared cursor");
+	okay(process.developmentFilesystemSeek(thread, independent, 2, SeekOrigin::Begin, offset), "set independent cursor");
+	okay(process.developmentFilesystemSetStatusFlags(thread, data, DescriptionFlags::Append), "set append status");
+	RecordedStatus before{}, after{};
+	okay(process.developmentFilesystemStatus(thread, data, before), "before truncate");
+	check(process.developmentFilesystemPathTruncate(thread, "/data", 3, PathFinalSymlink::Follow, &invalid) == 0 &&
+		readHandle(process, thread, readonly) == "CON", "pathname truncate follows explicit path selection and changes real bytes");
+	okay(process.developmentFilesystemStatus(thread, data, after), "after truncate");
+	check(after.nativeSize == 3 && after.metadata.contentRevision == before.metadata.contentRevision + 1 && after.metadata.mode == 0750,
+		"pathname truncate shares content revision and nonroot set-ID clearing");
+	OpenDescriptionStatus shared{}, separate{};
+	check(process.developmentFilesystemDescriptionStatus(thread, duplicate, shared) == 0 && shared.offset == 5 && shared.flags == DescriptionFlags::Append &&
+		process.developmentFilesystemDescriptionStatus(thread, independent, separate) == 0 && separate.offset == 2 && separate.flags == DescriptionFlags::None,
+		"pathname truncate preserves shared and independent offsets and status flags");
+	check(process.developmentFilesystemTruncate(thread, readonly, 1) == -EBADF &&
+		process.developmentFilesystemTruncate(thread, invalid, 1) == -EBADF && readHandle(process, thread, data) == "CON",
+		"retained truncate requires a current writable data grant before changing bytes");
+	okay(process.developmentFilesystemChmod(thread, data, 0400), "withdraw future writable opens");
+	check(process.developmentFilesystemPathTruncate(thread, "data", 1, PathFinalSymlink::Follow) == -EACCES &&
+		process.developmentFilesystemTruncate(thread, duplicate, 5) == 0 && readHandle(process, thread, readonly) == std::string("CON\0\0", 5),
+		"pathname truncate rechecks permission while a retained writable grant can extend with zero bytes");
+	check(process.developmentFilesystemDescriptionStatus(thread, data, shared) == 0 && shared.offset == 5 && shared.flags == DescriptionFlags::Append &&
+		process.developmentFilesystemDescriptionStatus(thread, independent, separate) == 0 && separate.offset == 2,
+		"retained truncate also leaves every open description's cursor unchanged");
+	check(process.developmentFilesystemTruncate(thread, data, UINT64_MAX) == -EFBIG,
+		"retained truncate preserves the authority's size bound");
+	closeHandle(process, thread, data); closeHandle(process, thread, duplicate);
+	closeHandle(process, thread, independent); closeHandle(process, thread, readonly);
+	okay(process.detachDevelopmentFilesystem(), "truncate detach"); okay(authority.close(), "truncate close");
 }
 
 void limitsAndIsolation(const std::string& base, ComponentVolume config) {
@@ -433,6 +621,18 @@ void typedReadonly(const std::string& base, const std::string& generationPath, c
 	check(process.developmentFilesystemOpen(thread, "/bin/tool", DataAccess::Write, false, sentinel) == -EROFS &&
 		process.developmentFilesystemCreate(thread, "/bin/new", 0755, DataAccess::Write, false, sentinel) == -EROFS && same(sentinel, prior),
 		"typed read-only generation refuses Process write-open and creation with unchanged output");
+	check(process.developmentFilesystemPathChmod(thread, "/bin/tool", 0600, PathFinalSymlink::Follow) == -EROFS &&
+		process.developmentFilesystemChmod(thread, handle, 0600) == -EROFS &&
+		process.developmentFilesystemPathChown(thread, "/bin/tool", std::nullopt, 457, PathFinalSymlink::Follow) == -EROFS &&
+		process.developmentFilesystemChown(thread, handle, std::nullopt, 457) == -EROFS &&
+		process.developmentFilesystemPathTruncate(thread, "/bin/tool", 0, PathFinalSymlink::Follow) == -EROFS,
+		"typed read-only generation refuses all new pathname and retained metadata mutations");
+	check(process.developmentFilesystemMkdir(thread, "/bin/newdir", 0700) == -EROFS &&
+		process.developmentFilesystemSymlink(thread, "tool", "/bin/newlink") == -EROFS &&
+		process.developmentFilesystemLink(thread, "/bin/tool", nullptr, "/bin/alias", nullptr, PathFinalSymlink::Follow) == -EROFS &&
+		process.developmentFilesystemRename(thread, "/bin/tool", nullptr, "/bin/renamed", nullptr) == -EROFS &&
+		process.developmentFilesystemRemove(thread, "/bin/tool", false) == -EROFS,
+		"typed read-only generation refuses every new namespace mutation");
 	check(FilesystemAuthority::productionActivationStatus() == -EOPNOTSUPP,
 		"Process development join cannot activate a production guest filesystem");
 	closeHandle(process, thread, handle); okay(process.detachDevelopmentFilesystem(), "typed detach");
@@ -449,7 +649,8 @@ int main(int argc, char** argv) {
 		pathNativePrerequisite(argv[1]);
 		for (auto profile : {NativeHandleProfile::Export, NativeHandleProfile::IdentityOnly}) {
 			auto config = volume(); config.handleProfile = profile;
-			ordinary(argv[1], config); limitsAndIsolation(argv[1], config); coherentRetry(argv[1], config);
+			ordinary(argv[1], config); pathnameOperations(argv[1], config); pairedAnchorAdmission(argv[1], config);
+			truncateDescriptions(argv[1], config); limitsAndIsolation(argv[1], config); coherentRetry(argv[1], config);
 			publicationAndFailures(argv[1], config); retainedThreadLifetime(argv[1], config);
 			typedReadonly(argv[1], argv[2], argv[3], profile);
 		}

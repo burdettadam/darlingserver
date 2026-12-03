@@ -203,6 +203,8 @@ namespace DarlingServer {
 		bool _filesystemThreadMatchesLocked(const std::shared_ptr<Thread>& thread, uint64_t identity) const;
 		int _selectDevelopmentFilesystem(const std::shared_ptr<Thread>& thread,
 			const Filesystem::DevelopmentHandle* handle, Filesystem::ProcessOperation& output);
+		int _selectDevelopmentFilesystemAnchors(const std::shared_ptr<Thread>& thread,
+			const std::array<const Filesystem::DevelopmentHandle*, 2>& handles, Filesystem::ProcessOperation& output);
 		int _filesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
 		int _reserveDevelopmentHandle(const Filesystem::ProcessOperation& operation, size_t& slot, uint64_t& serial);
 		int _completeDevelopmentHandle(const Filesystem::ProcessOperation& operation, size_t slot, uint64_t serial,
@@ -454,6 +456,44 @@ namespace DarlingServer {
 			bool closeOnExec);
 		int developmentFilesystemStatus(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle,
 			Filesystem::RecordedStatus& output);
+		// Existing resolver/authority consumers with one current credential and
+		// path-context selection. Each absolute operand ignores its directory.
+		// An admitted mutation may finish after close, death or exec checkout;
+		// its native effects are not rolled back by later Process state changes.
+		int developmentFilesystemPathStatus(const std::shared_ptr<Thread>& thread, const std::string& path,
+			Filesystem::PathFinalSymlink finalSymlink, Filesystem::RecordedStatus& output,
+			const Filesystem::DevelopmentHandle* directory = nullptr);
+		int developmentFilesystemReadlink(const std::shared_ptr<Thread>& thread, const std::string& path,
+			std::string& output, const Filesystem::DevelopmentHandle* directory = nullptr);
+		int developmentFilesystemAccess(const std::shared_ptr<Thread>& thread, const std::string& path,
+			int mask, const Filesystem::DevelopmentHandle* directory = nullptr);
+		int developmentFilesystemPathChmod(const std::shared_ptr<Thread>& thread, const std::string& path,
+			uint16_t mode, Filesystem::PathFinalSymlink finalSymlink, const Filesystem::DevelopmentHandle* directory = nullptr);
+		int developmentFilesystemPathChown(const std::shared_ptr<Thread>& thread, const std::string& path,
+			std::optional<uint32_t> uid, std::optional<uint32_t> gid, Filesystem::PathFinalSymlink finalSymlink,
+			const Filesystem::DevelopmentHandle* directory = nullptr);
+		int developmentFilesystemPathTruncate(const std::shared_ptr<Thread>& thread, const std::string& path,
+			uint64_t size, Filesystem::PathFinalSymlink finalSymlink, const Filesystem::DevelopmentHandle* directory = nullptr);
+		int developmentFilesystemChmod(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle,
+			uint16_t mode);
+		int developmentFilesystemChown(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle,
+			std::optional<uint32_t> uid, std::optional<uint32_t> gid);
+		int developmentFilesystemTruncate(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle,
+			uint64_t size);
+		// Namespace-only creation does not allocate a Process table entry.
+		int developmentFilesystemMkdir(const std::shared_ptr<Thread>& thread, const std::string& path,
+			uint16_t mode, const Filesystem::DevelopmentHandle* directory = nullptr);
+		int developmentFilesystemSymlink(const std::shared_ptr<Thread>& thread, const std::string& target,
+			const std::string& path, const Filesystem::DevelopmentHandle* directory = nullptr);
+		int developmentFilesystemLink(const std::shared_ptr<Thread>& thread,
+			const std::string& source, const Filesystem::DevelopmentHandle* sourceDirectory,
+			const std::string& target, const Filesystem::DevelopmentHandle* targetDirectory,
+			Filesystem::PathFinalSymlink sourceSymlink);
+		int developmentFilesystemRename(const std::shared_ptr<Thread>& thread,
+			const std::string& source, const Filesystem::DevelopmentHandle* sourceDirectory,
+			const std::string& target, const Filesystem::DevelopmentHandle* targetDirectory);
+		int developmentFilesystemRemove(const std::shared_ptr<Thread>& thread, const std::string& path,
+			bool removeDirectory, const Filesystem::DevelopmentHandle* directory = nullptr);
 		// Like the descriptor flag rule of dup, the new entry starts without
 		// CLOEXEC. Regular data entries share their description, cursor and flags.
 		int developmentFilesystemDuplicate(const std::shared_ptr<Thread>& thread,

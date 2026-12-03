@@ -50,6 +50,9 @@ class ProcessOperation {
 	std::shared_ptr<Thread> thread;
 	PathContext context;
 	RecordedReference object;
+	// A second pathname anchor is selected in the same credential/context
+	// admission as object. No separately sampled operation is combined later.
+	RecordedReference secondObject;
 	std::shared_ptr<RegularOpenDescription> description;
 	OperationCredentials credentials{};
 	uint64_t threadIdentity = 0, execSequence = 0;

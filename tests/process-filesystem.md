@@ -45,7 +45,10 @@ adapter does not claim that evidence.
 
 The development methods provide regular-file open, exclusive regular-file
 creation, retained-directory selection, process cwd and explicit thread cwd
-selection, status, explicit-offset read/write, duplicate and close. They reuse
+selection, status, explicit-offset read/write, duplicate and close. Pathname
+consumers also provide status with explicit final-symlink policy, literal
+readlink, real-ID access checks, chmod/chown/truncate, mkdir, symlink, link,
+rename and removal. Retained handles provide chmod/chown/truncate. They reuse
 `PathResolver`, `PathContext` and `FilesystemAuthority`. They neither construct
 guest ownership from native stat nor recreate a separate permissions engine.
 Current guest credentials and the process mask reach the shared authority on
@@ -60,6 +63,25 @@ the previous context intact. Per-thread overrides are keyed by exact registered
 identity and weak ownership. They supply no inferred macOS fork/exec rule.
 Expired override slots can be replaced; their retained context is retired after
 unlocking.
+
+Link and rename select both directory anchors in one admission together with
+the same task credentials, groups and cwd. Each absolute operand independently
+ignores its directory argument. An invalid relative anchor refuses before
+namespace work; two separately sampled Process operations are never combined.
+Once admitted, the resolver and authority may finish a namespace or metadata
+mutation after another caller closes an anchor or begins exec checkout. These
+methods return the authority's actual result, without reporting a late Process
+publication refusal as if it had undone an already committed mutation. Fresh
+operations still enforce the current lifecycle state.
+
+Mkdir and symlink create namespace entries without reserving Process handle
+slots. They use the existing explicit metadata, mask and literal-symlink policy.
+Pathname truncate reopens the selected object with a current writable grant;
+retained truncate uses the writable grant already admitted to that handle.
+Both route through the authority's existing serialized content mutation and
+revision accounting. Neither alters shared or independent open-description
+offsets or status flags. Unsupported mode/symlink cases keep the lower layer's
+explicit refusal; these internal methods do not define a new Darwin syscall ABI.
 
 An open/create reserves a preallocated table slot before filesystem work. Thus
 table exhaustion cannot create a new native name. Reservation serials are
@@ -130,6 +152,15 @@ They also count native descriptors before and after, and detect allocation
 while the task credential lock is held, native identity calls under native
 locks, locked task waits and locked native-resource retirement.
 
+The pathname controls cover real/effective credential choice, explicit final
+symlink handling, separate source and destination anchors, metadata changes
+through retained grants, full-table namespace creation and all read-only
+mutation refusals. A deterministic gate after real task selection closes both
+anchors and changes the current task/exec state before rename resumes. The
+admitted rename must finish with its original coherent snapshot while fresh
+operations observe the new state. Truncate checks cover real bytes, revisions,
+set-ID clearing and unchanged shared/independent cursors.
+
 The CMake target is `dserver_process_filesystem_test`; CTest registers it as
 `darlingserver_process_filesystem`. It runs the same actual publisher wrapper.
 The standalone sanitizer selection is `PROCESS_FILESYSTEM_SANITIZE=1`.
@@ -154,6 +185,8 @@ and its explicit limits are:
 - [chdir/fchdir](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/chdir.2.html): relative path origin, directory search permission and unchanged cwd on refusal.
 - [umask](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/umask.2.html): process mask, low nine permission bits and prior-mask result.
 - [dup](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/dup.2.html): retained open description and independent descriptor flag; shared sequential offsets are covered by the subsequent regular-file description unit.
+- [truncate/ftruncate](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/ftruncate.2.html) and [FileDescriptor resize](https://developer.apple.com/documentation/system/filedescriptor/resize(to:retryoninterrupt:)): writable grants, resizing and preservation of open-file offsets.
+- [access](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/access.2.html), [stat/lstat](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/stat.2.html) and [readlink](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/readlink.2.html): real-ID access and explicit final-symlink behavior. The existing resolver/authority contract remains the source of internal policy refusals.
 
 No private or proprietary Apple source, disassembly, decompilation or restricted
 crypto implementation informed this change. No undocumented per-thread
