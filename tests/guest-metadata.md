@@ -5,13 +5,16 @@ metadata catalogs after receiving its captured Root/kernel-overlay startup
 references. A strict declaration manifest, protected native inputs and eager
 object retention now provide a bounded protected declaration snapshot. This
 remains an input to filesystem admission; no ownership query, access decision
-or set-ID transition consumes it as authority.
+or set-ID transition consumes it as authority. An optional installer payload
+manifest can additionally supply expected regular-file content. A separate
+bounded capture produces sealed immutable copies verified against those records;
+it does not make the original installation immutable.
 
 ## Entry points and states
 
 | Entry point/state | Established facts |
 |---|---|
-| `loadAt` / `Loaded` | Strict parsed catalogs and a held lower root. Binding resolves a current physical name. The reserved `generation.manifest` name is ignored **without validating it**. |
+| `loadAt` / `Loaded` | Strict parsed catalogs and a held lower root. Binding resolves a current physical name. Reserved `generation.manifest` and `payloads.manifest` names are ignored **without validating them**. |
 | `snapshotAt` / `Snapshot` | One exact digest manifest/catalog set, immutable parsed declarations, all declared objects retained together, and an opaque snapshot-instance identity. No input authentication is claimed. |
 | Production `load` / `ProtectedSnapshot` | The same snapshot plus the restricted native protection checks below. These are historical checks at capture, not a current permission grant. |
 | `StartupUnavailable` | No eligible retained Root/kernel-overlay startup references. |
@@ -49,8 +52,9 @@ covers the exact catalog bytes; the snapshot's declaration generation is
 SHA-256 of the complete exact manifest bytes, using the server's existing
 OpenSSL EVP dependency.
 
-The directory must contain exactly the listed catalogs and the one reserved
-manifest, with no unexpected entries. Missing, extra or mismatched catalogs
+The directory must contain exactly the listed catalogs, the declaration
+manifest and an optional `payloads.manifest`, with no unexpected entries.
+Missing, extra or mismatched catalogs
 reject the complete candidate. Catalogs and the manifest must be regular
 non-symlinks on their directory's mount. Reads are bounded and compare native
 identity/size/mode/owner/timestamps before and after the read. This detects
@@ -69,6 +73,58 @@ declarations produces the same declaration generation. This mechanism does
 not prove payload-byte coherence across an in-place install, latest-version
 freshness or anti-rollback. Administrators must finish installation before
 starting a new server snapshot. No live reload is performed.
+
+## Installer payload records
+
+The ordinary root installation has a separate full-install payload finalizer.
+It emits `payloads.manifest` as JSON after observing the explicitly declared
+regular files. The producer contract and installation invalidation limits are
+documented in the root [declaration module](../../../../cmake/guest-metadata.md).
+Its schema is exactly:
+
+```json
+{
+  "format": 1,
+  "kind": "darling-guest-payloads",
+  "declarations": "<SHA-256 of exact generation.manifest bytes>",
+  "files": [
+    {"path":"private/file","size":"1234","sha256":"<64 lowercase hex digits>"}
+  ]
+}
+```
+
+`size` is a canonical decimal **string** covering uint64, including `"0"`.
+Signs, leading zeroes, coercion from JSON numbers and overflow fail. Paths use
+the same physical-name grammar as declarations. The document must name exactly
+the declared regular files, with no missing, duplicate, directory, symlink or
+unlisted records. An installation with only directory/link declarations may
+have an empty file array. Record order is not authoritative: the producer uses
+its deterministic SHA-256-of-path configure-key order, and the reader accepts
+any unique order. Those ordering keys are not native object identities.
+
+The reader bounds this document to 64 MiB and 4,096 records. Unknown, duplicate
+or missing fields, invalid hashes and trailing bytes fail. The declared
+generation must equal the already verified declaration manifest. Held aliases
+must also agree on expected size and content digest. If present, the payload
+manifest receives the same native file protection checks as the catalogs on
+the production path. Its appearance/disappearance during capture invalidates
+the candidate; it cannot silently degrade to declaration-only loading.
+
+Missing `payloads.manifest` preserves the existing declaration-only snapshot.
+`payloadGeneration()` is then empty and immutable capture returns `-ENODATA`.
+A present but invalid document rejects the whole candidate without replacing a
+previous snapshot. The noncatalog filename deliberately leaves a component named
+`payloads`, and thus its `payloads.json` catalog, available.
+
+The exact payload manifest SHA-256 is a distinct content-manifest digest. It
+binds expected bytes and explicit declarations; it is not an installation
+epoch, latest-version statement, signature or anti-rollback mechanism. Loading
+the manifest does **not** read or validate the regular-file payload bytes.
+`Snapshot` remains untrusted and `ProtectedSnapshot` retains its historical
+input-protection meaning. Installer catalog updates invalidate the payload
+completion record when their catalog script runs; there is no global fence
+before all payload writes, atomic installation transaction or current-source
+permission grant.
 
 ## Restricted native protection
 
@@ -208,11 +264,54 @@ requires a successful duplicate of the retained member and declaration copy.
 Every failure preserves the complete output binding. Allocation failures during
 declaration copying return `-ENOMEM` without publishing a partial result.
 
+## Immutable payload capture
+
+`capturePayload(borrowedReadFd, expectedSnapshot, output)` uses the optional
+payload records to capture one bounded regular file. The caller supplies an
+already readable, read-only descriptor and keeps it open until duplication.
+The reader pins it as a `ReadableObject` and matches that retained object to
+the exact snapshot token and held membership. Writable descriptions, `O_PATH`
+and nonregular objects fail; the original installation object is never reopened
+through a pathname or given stronger native access.
+
+One capture is limited to 1 GiB. A larger declared size returns `-EFBIG` before
+payload reading or allocation. Native read/write/allocation/sealing failures
+remain failures with no weaker copy fallback. The method copies with positioned
+I/O, preserving the caller's shared offset. It checks source length, EOF and
+before/after native observations, then installs `F_SEAL_WRITE`, `F_SEAL_GROW`,
+`F_SEAL_SHRINK` and `F_SEAL_SEAL` on its newly created memfd.
+
+The SHA-256 check reads the **sealed copy**, after sealing, and compares its
+exact size/content with the installer record. Hashing only the source before
+sealing would leave a mutation window if another process with the same native
+UID found the temporary descriptor through procfs. Writable shared mappings
+prevent the required write seal; later byte writes and length changes are
+blocked by the native seals. There is no fallback to a merely read-only FD or
+`F_SEAL_FUTURE_WRITE`.
+
+The only proc-fd reopen obtains an `O_RDONLY | O_CLOEXEC` view of that newly
+created sealed memfd. It is checked against the still-owned memfd's native
+identity before use. This is not a reopen of the original lower object.
+The returned `CapturedPayload` retains that read-only `ReadableObject`, the
+original `DeclaredObject`, declaration and payload digests, expected content
+digest, size, snapshot token and historical protection flag. It can outlive
+the originating snapshot and the source's names. The copied bytes and original
+source deliberately have different native identities.
+
+Missing content records return `-ENODATA`; invalid readable descriptions return
+`-EINVAL`; token/member failures retain the lookup errors; size or digest
+disagreement returns `-ESTALE`. Every failure preserves the old output. A copy
+may remain readable after the original is modified or unlinked: only the copy
+is immutable. This supplies no access-route, current credential/permission,
+code-signature, execution or set-ID authorization. No loader or guest operation
+is switched to these bytes by this increment.
+
 ## Remaining authority boundary
 
 No state supplies a merged-prefix-to-lower origin, existing-prefix admission,
-copy-up/migration semantics, durable identity, host-owner projection, sealed
-payload bytes or coherent filesystem operation authorization. A protected
+copy-up/migration semantics, durable identity, host-owner projection or coherent
+filesystem operation authorization. Per-file sealed captures do not make the
+installed lower immutable or establish an atomic complete-image generation. A protected
 declaration snapshot is not an admitted guest owner or a trust-store code
 signature. Stat/getattrlist, search/access/open, creation/mutation and set-ID
 paths require the same coherent source/operation contract before activation.
@@ -226,9 +325,11 @@ CMAKE=/absolute/path/to/cmake sh src/external/darlingserver/tests/run-guest-meta
 ```
 
 The driver compiles the actual parser, manifest reader, protected-input helpers,
-Object/FD and startup-reference sources. It builds catalogs and a manifest with
-the actual root CMake producer and feeds those exact bytes to the snapshot
-consumer. It uses private ordinary-user files and existing mount observations;
+Object/FD, ReadableObject and startup-reference sources. It builds catalogs and
+a declaration manifest with the actual root CMake producer. It also executes
+the real full-install payload finalizer against its explicitly installed fixture
+and feeds those exact files to the snapshot/capture interfaces. It uses private
+ordinary-user files and existing mount observations;
 it creates no privileged mounts. Controls cover strict parsing, digest/name
 disagreement, alias conflicts, eager replace/unlink retention, borrowed FDs,
 type/link checks, unsupported protection facts and descriptor exhaustion in a
@@ -242,6 +343,15 @@ path-only output, borrowed-FD close/reuse, rename/replacement/unlink, moved
 snapshots and a retained member surviving snapshot destruction. These controls
 exercise the actual reader and native file descriptors; they do not fabricate
 an overlay origin or claim guest authorization.
+
+Payload controls cover strict schema, decimal bounds, exact file sets, alias
+content conflicts, optional/malformed receipts, read-only input requirements,
+native seals, source mutation and independent copied bytes. A test-only wrapped
+`pwrite` changes a temporary copy before sealing; verification must reject it.
+This specifically checks the post-seal hash boundary. Real kernel controls
+reject writes, shrink/grow and shared writable mappings of the completed copy.
+The producer-to-capture positive is an untrusted ordinary-user snapshot, not a
+new native protected-installation or guest admission result.
 
 Set `GUEST_METADATA_SANITIZE=1` for the same implementation under ASan/UBSan.
 CTest remains `darlingserver_guest_metadata`; no additional long CI cohort is
@@ -280,6 +390,8 @@ user's explicit metadata-source decision. Public contracts consulted include
 [statmount](https://man7.org/linux/man-pages/man2/statmount.2.html),
 [kernel ID mappings](https://docs.kernel.org/filesystems/idmappings.html),
 [setfsuid](https://man7.org/linux/man-pages/man2/setfsuid.2.html) and
-[access/faccessat2](https://man7.org/linux/man-pages/man2/access.2.html).
+[access/faccessat2](https://man7.org/linux/man-pages/man2/access.2.html),
+[memfd_create](https://man7.org/linux/man-pages/man2/memfd_create.2.html) and
+[file seals](https://man7.org/linux/man-pages/man2/F_ADD_SEALS.2const.html).
 No external implementation was copied and no restricted Apple material was
 used. No undocumented Darwin credential rule is introduced.

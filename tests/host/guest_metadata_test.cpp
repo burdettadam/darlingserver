@@ -7,12 +7,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
 #include <iterator>
 #include <linux/magic.h>
 #include <string>
 #include <sys/resource.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/wait.h>
@@ -23,6 +25,17 @@
 using namespace DarlingServer;
 using namespace DarlingServer::Filesystem;
 static unsigned checks, failures;
+static bool tamperPayloadCopy;
+extern "C" ssize_t __real_pwrite(int, const void*, size_t, off_t);
+extern "C" ssize_t __wrap_pwrite(int fd, const void* buffer, size_t count, off_t offset) {
+	ssize_t result = __real_pwrite(fd, buffer, count, offset);
+	if (tamperPayloadCopy && result > 0) {
+		tamperPayloadCopy = false;
+		unsigned char changed = static_cast<const unsigned char*>(buffer)[0] ^ 0xff;
+		if (__real_pwrite(fd, &changed, 1, offset) != 1) std::abort();
+	}
+	return result;
+}
 #define CHECK(value, label) do { ++checks; if (!(value)) { ++failures; \
 	std::printf("FAIL: %s (errno=%d)\n", label, errno); } else std::printf("PASS: %s\n", label); } while (0)
 
@@ -70,6 +83,33 @@ static std::string manifest(const std::vector<std::pair<std::string, std::string
 static void installCatalog(const std::string& directory, const std::string& bytes) {
 	writeFile(directory + "/core.json", bytes);
 	writeFile(directory + "/generation.manifest", manifest({{"core.json", bytes}}));
+}
+static std::string payloadEntry(const std::string& path, const std::string& bytes) {
+	return "{\"path\":\"" + path + "\",\"size\":\"" + std::to_string(bytes.size()) +
+		"\",\"sha256\":\"" + hexDigest(bytes) + "\"}";
+}
+static std::string payloadManifest(const std::string& declarations, const std::string& entries) {
+	return "{\"format\":1,\"kind\":\"darling-guest-payloads\",\"declarations\":\"" + hexDigest(declarations) +
+		"\",\"files\":[" + entries + "]}";
+}
+static std::string capturedBytes(const CapturedPayload& payload) {
+	std::string bytes(payload.size(), '\0');
+	size_t count = 0;
+	require(payload.bytes().readAt(bytes.data(), bytes.size(), 0, count) == 0 && count == bytes.size(), "read captured payload");
+	return bytes;
+}
+static size_t descriptorCount() {
+	DIR* directory = opendir("/proc/self/fd");
+	require(directory != nullptr, "descriptor accounting directory");
+	size_t count = 0;
+	for (;;) {
+		errno = 0;
+		dirent* item = readdir(directory);
+		if (!item) { require(errno == 0, "descriptor accounting read"); break; }
+		if (std::strcmp(item->d_name, ".") && std::strcmp(item->d_name, "..")) ++count;
+	}
+	require(closedir(directory) == 0, "descriptor accounting close");
+	return count;
 }
 static void parseRejected(const std::string& text, const char* label, int wanted = -EINVAL) {
 	std::string component = "unchanged";
@@ -543,6 +583,170 @@ static void membershipControls(const std::string& base) {
 		"retained old token cannot select a new snapshot after the old snapshot is destroyed");
 }
 
+static void payloadControls(const std::string& base) {
+	const std::string lower = base + "/payload-lower", catalogs = base + "/payload-catalogs";
+	require(mkdir(lower.c_str(), 0700) == 0 && mkdir(catalogs.c_str(), 0700) == 0, "payload fixture directories");
+	std::string bytes(40001, 'a');
+	bytes[16384] = '\0'; bytes.back() = 'z';
+	writeFile(lower + "/file", bytes);
+	writeFile(lower + "/empty", "");
+	writeFile(lower + "/other", bytes);
+	require(link((lower + "/file").c_str(), (lower + "/alias").c_str()) == 0, "payload alias");
+	const auto catalogBytes = catalog(entry() + "," + entry("alias") + "," + entry("empty"));
+	installCatalog(catalogs, catalogBytes);
+	const auto declarations = readFile(catalogs + "/generation.manifest");
+	const auto records = payloadEntry("file", bytes) + "," + payloadEntry("empty", "") + "," + payloadEntry("alias", bytes);
+	const auto manifestBytes = payloadManifest(declarations, records);
+	DeclarationGeneration declaredDigest{};
+	std::vector<InstallationDeclarations::PayloadDigest> parsed;
+	CHECK(InstallationDeclarations::parsePayloadManifest(manifestBytes, declaredDigest, parsed) == 0 && parsed.size() == 3 &&
+		parsed[0].size == bytes.size() && parsed[1].size == 0, "payload parser accepts explicit byte sizes and unsorted unique paths");
+	const auto maximum = replace(payloadManifest(declarations, payloadEntry("file", "")), "\"size\":\"0\"", "\"size\":\"18446744073709551615\"");
+	CHECK(InstallationDeclarations::parsePayloadManifest(maximum, declaredDigest, parsed) == 0 && parsed[0].size == UINT64_MAX,
+		"payload size syntax spans uint64 independently of capture resource bounds");
+	auto reject = [&](const std::string& input, const char* label) {
+		DeclarationGeneration before{}; before.fill(0xa5); declaredDigest = before;
+		parsed.resize(1); parsed[0].path = "sentinel";
+		CHECK(InstallationDeclarations::parsePayloadManifest(input, declaredDigest, parsed) == -EINVAL &&
+			declaredDigest == before && parsed.size() == 1 && parsed[0].path == "sentinel", label);
+	};
+	reject(replace(manifestBytes, "\"format\":1", "\"format\":2"), "unknown payload format rejected atomically");
+	reject(replace(manifestBytes, "\"format\":1", "\"format\":1,\"format\":1"), "duplicate payload root key rejected");
+	reject(replace(manifestBytes, "darling-guest-payloads", "other"), "unknown payload kind rejected");
+	reject(replace(manifestBytes, "\"files\":", "\"unknown\":"), "missing or unknown payload field rejected");
+	reject(replace(manifestBytes, "\"size\":\"40001\"", "\"size\":40001"), "numeric payload size is not coerced to its string contract");
+	for (const char* invalid : {"", "00", "040001", "-1", "+1", "1e4", "1.0", "18446744073709551616"})
+		reject(replace(manifestBytes, "\"size\":\"40001\"", std::string("\"size\":\"") + invalid + "\""), "noncanonical or overflowing payload size rejected");
+	reject(replace(manifestBytes, "\"sha256\":\"", "\"sha256\":\"F"), "malformed payload digest rejected");
+	reject(payloadManifest(declarations, payloadEntry("../file", bytes)), "escaping payload physical name rejected");
+	reject(payloadManifest(declarations, payloadEntry("file", bytes) + "," + payloadEntry("file", bytes)), "duplicate payload physical name rejected");
+	reject(manifestBytes + "{}", "trailing payload bytes rejected");
+	CHECK(InstallationDeclarations::parsePayloadManifest(payloadManifest(declarations, ""), declaredDigest, parsed) == 0 && parsed.empty(),
+		"empty regular-file payload set is representable");
+	std::string many;
+	for (size_t i = 0; i < InstallationDeclarations::maxEntries; ++i) {
+		if (i) many += ',';
+		many += payloadEntry("f" + std::to_string(i), "");
+	}
+	CHECK(InstallationDeclarations::parsePayloadManifest(payloadManifest(declarations, many), declaredDigest, parsed) == 0 &&
+		parsed.size() == InstallationDeclarations::maxEntries, "payload record-count boundary accepted");
+	CHECK(InstallationDeclarations::parsePayloadManifest(payloadManifest(declarations, many + "," + payloadEntry("extra", "")),
+		declaredDigest, parsed) == -E2BIG && parsed.size() == InstallationDeclarations::maxEntries,
+		"payload record-count overflow rejects without changing parsed output");
+
+	FD lowerFd(open(lower.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+	FD catalogsFd(open(catalogs.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+	FD source(open((lower + "/file").c_str(), O_RDONLY | O_CLOEXEC));
+	FD alias(open((lower + "/alias").c_str(), O_RDONLY | O_CLOEXEC));
+	FD empty(open((lower + "/empty").c_str(), O_RDONLY | O_CLOEXEC));
+	FD writable(open((lower + "/file").c_str(), O_RDWR | O_CLOEXEC));
+	FD other(open((lower + "/other").c_str(), O_RDONLY | O_CLOEXEC));
+	require(lowerFd.fd() >= 0 && catalogsFd.fd() >= 0 && source.fd() >= 0 && alias.fd() >= 0 &&
+		empty.fd() >= 0 && writable.fd() >= 0 && other.fd() >= 0, "payload fixture descriptors");
+	InstallationDeclarations data, withoutPayload, legacy;
+	CapturedPayload held;
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), withoutPayload) == 0 && !withoutPayload.payloadGeneration() &&
+		withoutPayload.capturePayload(source.fd(), withoutPayload.snapshot(), held) == -ENODATA && held.bytes().descriptor() < 0,
+		"old declaration-only snapshots remain available without inventing payload evidence");
+	writeFile(catalogs + "/payloads.manifest", manifestBytes);
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), data) == 0 && data.payloadGeneration() &&
+		data.state() == InstallationDeclarations::State::Snapshot, "payload manifest binds the exact declared regular-file set without promotion to protection");
+	const auto token = data.snapshot();
+	require(token && data.payloadGeneration(), "payload snapshot publication");
+	const auto payloadGeneration = *data.payloadGeneration();
+	require(lseek(source.fd(), 7, SEEK_SET) == 7, "source offset before payload capture");
+	CHECK(data.capturePayload(source.fd(), token, held) == 0 && held.source().snapshot() == token && !held.source().protectedInput() &&
+		held.source().declaration().uid == 123 && held.source().declaration().gid == 456 && *held.payloadGeneration() == payloadGeneration &&
+		held.size() == bytes.size() && capturedBytes(held) == bytes && lseek(source.fd(), 0, SEEK_CUR) == 7,
+		"capture binds sealed binary bytes and explicit provenance without changing the source offset");
+	require(held.bytes().descriptor() >= 0, "sealed payload capture capability");
+	constexpr int seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+	CHECK((fcntl(held.bytes().descriptor(), F_GET_SEALS) & seals) == seals &&
+		(fcntl(held.bytes().descriptor(), F_GETFL) & O_ACCMODE) == O_RDONLY &&
+		(fcntl(held.bytes().descriptor(), F_GETFD) & FD_CLOEXEC), "captured bytes require all immutable seals and a read-only close-on-exec view");
+	bool same = true;
+	CHECK(held.bytes().matches(source.fd(), same) == 0 && !same && held.source().matches(source.fd(), same) == 0 && same,
+		"immutable copy and retained mutable installation source have distinct native identities");
+	char sealedPath[64]; std::snprintf(sealedPath, sizeof(sealedPath), "/proc/self/fd/%d", held.bytes().descriptor());
+	FD writableCopy(open(sealedPath, O_RDWR | O_CLOEXEC));
+	require(writableCopy.fd() >= 0, "open separate sealed descriptor for kernel denial controls");
+	CHECK(pwrite(writableCopy.fd(), "x", 1, 0) < 0 && errno == EPERM && ftruncate(writableCopy.fd(), 0) < 0 && errno == EPERM &&
+		ftruncate(writableCopy.fd(), bytes.size() + 1) < 0 && errno == EPERM,
+		"kernel seals reject byte writes and both length changes through another writable description");
+	void* mapping = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, writableCopy.fd(), 0);
+	CHECK(mapping == MAP_FAILED && errno == EPERM, "sealed payload refuses a shared writable mapping");
+	if (mapping != MAP_FAILED) munmap(mapping, 4096);
+	const int outputFd = held.bytes().descriptor();
+	auto unchanged = [&] { return held.bytes().descriptor() == outputFd && held.source().snapshot() == token &&
+		held.payloadGeneration() && *held.payloadGeneration() == payloadGeneration && capturedBytes(held) == bytes; };
+	const auto beforeFailures = descriptorCount();
+	CHECK(data.capturePayload(source.fd(), withoutPayload.snapshot(), held) == -ESTALE && unchanged(), "wrong snapshot cannot capture another generation's member");
+	CHECK(data.capturePayload(source.fd(), {}, held) == -EINVAL && unchanged(), "missing snapshot identity preserves payload output");
+	CHECK(data.capturePayload(writable.fd(), token, held) == -EINVAL && unchanged(), "capture does not accept a writable source description");
+	CHECK(data.capturePayload(held.source().object().descriptor(), token, held) == -EINVAL && unchanged(), "capture does not upgrade a retained O_PATH source");
+	CHECK(data.capturePayload(other.fd(), token, held) == -ENOENT && unchanged(), "matching unregistered bytes do not establish source membership");
+	CHECK(data.capturePayload(-1, token, held) == -EBADF && unchanged(), "invalid capture descriptor preserves the entire output");
+	tamperPayloadCopy = true;
+	CHECK(data.capturePayload(source.fd(), token, held) == -ESTALE && !tamperPayloadCopy && unchanged(),
+		"verification hashes the sealed copy and detects a write between copying and sealing");
+	CHECK(descriptorCount() == beforeFailures, "failed capture paths release input pins, bindings and temporary copies");
+	CapturedPayload aliasCopy, emptyCopy;
+	CHECK(data.capturePayload(alias.fd(), token, aliasCopy) == 0 && aliasCopy.source().snapshot() == token && capturedBytes(aliasCopy) == bytes,
+		"held hard-link membership carries the same expected payload bytes");
+	CHECK(data.capturePayload(empty.fd(), token, emptyCopy) == 0 && emptyCopy.size() == 0 && capturedBytes(emptyCopy).empty(),
+		"empty files have a verified sealed zero-length payload");
+	writeFile(lower + "/file", std::string(bytes.size(), 'b'));
+	CHECK(data.capturePayload(source.fd(), token, held) == -ESTALE && unchanged(), "same-size native payload mutation cannot inherit the declared content digest");
+	writeFile(lower + "/file", "short");
+	CHECK(data.capturePayload(source.fd(), token, held) == -ESTALE && unchanged(), "native source length disagreement preserves old immutable capture");
+	writeFile(lower + "/file", bytes);
+
+	auto rejectedLoad = [&](const std::string& payload, int error, const char* label) {
+		writeFile(catalogs + "/payloads.manifest", payload);
+		CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), data) == error && data.snapshot() == token &&
+			*data.payloadGeneration() == payloadGeneration, label);
+	};
+	rejectedLoad(payloadManifest("other declarations", records), -ESTALE, "payload declaration-generation disagreement rejects atomically");
+	rejectedLoad(payloadManifest(declarations, payloadEntry("file", bytes)), -ESTALE, "missing declared file rejects payload set");
+	rejectedLoad(payloadManifest(declarations, records + "," + payloadEntry("other", bytes)), -ESTALE, "undeclared file rejects payload set");
+	rejectedLoad(payloadManifest(declarations, payloadEntry("file", bytes) + "," + payloadEntry("empty", "") + "," + payloadEntry("alias", "different")),
+		-EINVAL, "held aliases cannot carry conflicting expected payload bytes");
+	rejectedLoad("bad payload", -EINVAL, "malformed optional payload manifest cannot be silently ignored by snapshots");
+	CHECK(InstallationDeclarations::loadAt(lowerFd.fd(), catalogsFd.fd(), legacy) == 0 && !legacy.payloadGeneration(),
+		"legacy parser ignores reserved payload filename without validating its contents");
+	require(unlink((catalogs + "/payloads.manifest").c_str()) == 0 && symlink("core.json", (catalogs + "/payloads.manifest").c_str()) == 0,
+		"payload symlink fixture");
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), data) == -ELOOP && data.snapshot() == token,
+		"payload manifest symlink cannot replace protected regular input");
+	require(unlink((catalogs + "/payloads.manifest").c_str()) == 0, "remove payload symlink");
+	writeFile(catalogs + "/payloads.manifest", replace(replace(manifestBytes, "\"size\":\"40001\"", "\"size\":\"1073741825\""),
+		"\"size\":\"40001\"", "\"size\":\"1073741825\""));
+	InstallationDeclarations oversized;
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), oversized) == 0 &&
+		oversized.capturePayload(source.fd(), oversized.snapshot(), held) == -EFBIG && unchanged(),
+		"capture resource ceiling rejects oversized declared bytes before allocation or reading");
+	data = InstallationDeclarations();
+	require(unlink((lower + "/file").c_str()) == 0 && unlink((lower + "/alias").c_str()) == 0, "unlink mutable payload source");
+	CHECK(held.source().snapshot() == token && capturedBytes(held) == bytes, "sealed payload and provenance survive snapshot destruction and source unlink");
+}
+
+static void producerPayloadControls(const std::string& prefix) {
+	const auto lower = prefix + "/libexec/darling";
+	const auto catalogs = prefix + "/share/darling/guest-metadata";
+	FD lowerFd(open(lower.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+	FD catalogsFd(open(catalogs.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+	FD source(open((lower + "/private/file").c_str(), O_RDONLY | O_CLOEXEC));
+	require(lowerFd.fd() >= 0 && catalogsFd.fd() >= 0 && source.fd() >= 0, "actual installed producer payload");
+	InstallationDeclarations data;
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), data) == 0 && data.payloadGeneration() &&
+		data.size() == 3 && data.state() == InstallationDeclarations::State::Snapshot,
+		"actual full CMake payload publication binds to the server's exact declaration snapshot");
+	CapturedPayload held;
+	CHECK(data.capturePayload(source.fd(), data.snapshot(), held) == 0 && capturedBytes(held) == "producer payload" &&
+		held.source().declaration().uid == 123 && held.source().declaration().gid == 456 && held.source().declaration().mode == 0600 &&
+		!held.source().protectedInput(), "actual installer-observed content becomes a sealed copy without inventing guest authority");
+}
+
 static void protectionControls(const std::string& base) {
 	CHECK(ProtectedInstallation::identityMap("         0          0 4294967295\n"), "complete native identity map accepted");
 	for (const char* bytes : {"", "0 1000 1\n", "1000 0 1\n", "0 0 1\n", "0 0 4294967295\n0 0 1\n", "0 0 4294967296\n", "0 0 4294967295junk", "00 0 4294967295", "0\n0 4294967295\n", "0 0 4294967295\n\n"})
@@ -628,14 +832,15 @@ static void protectionControls(const std::string& base) {
 }
 
 int main(int argc, char** argv) {
-	require(argc == 2 || argc == 3, "private fixture argument");
+	require(argc == 2 || argc == 3 || argc == 4, "private fixture argument");
 	alarm(20);
 	parserControls();
 	bindingControls(argv[1]);
 	manifestControls();
 	membershipControls(argv[1]);
+	payloadControls(argv[1]);
 	protectionControls(argv[1]);
-	if (argc == 3) {
+	if (argc >= 3) {
 		std::ifstream input(argv[2], std::ios::binary);
 		require(input.good(), "actual producer catalog");
 		std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
@@ -645,6 +850,7 @@ int main(int argc, char** argv) {
 			"actual CMake producer catalog consumed by actual server parser");
 		snapshotControls(argv[1], argv[2]);
 	}
+	if (argc == 4) producerPayloadControls(argv[3]);
 	std::printf("guest metadata: %u checks, %u failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

@@ -2,6 +2,7 @@
 #define _DARLINGSERVER_GUEST_METADATA_HPP_
 
 #include <darlingserver/filesystem-object.hpp>
+#include <darlingserver/readable-object.hpp>
 #include <darlingserver/startup-directories.hpp>
 #include <array>
 #include <memory>
@@ -64,6 +65,32 @@ public:
 	int matches(int borrowedFd, bool& output) const;
 };
 
+// Immutable copied regular-file bytes, verified against an installer payload
+// record after native sealing. The retained source identifies the original
+// declared object; it does not claim that object's bytes remain unchanged.
+// This supplies no access-route, execution, guest-owner or set-ID authority.
+class CapturedPayload {
+private:
+	ReadableObject _bytes;
+	DeclaredObject _source;
+	DeclarationGeneration _payloadGeneration{};
+	DeclarationGeneration _contentDigest{};
+	uint64_t _size = 0;
+	friend class InstallationDeclarations;
+
+public:
+	CapturedPayload() = default;
+	CapturedPayload(CapturedPayload&&) = default;
+	CapturedPayload& operator=(CapturedPayload&&) = default;
+	CapturedPayload(const CapturedPayload&) = delete;
+	CapturedPayload& operator=(const CapturedPayload&) = delete;
+	const ReadableObject& bytes() const noexcept;
+	const DeclaredObject& source() const noexcept;
+	const DeclarationGeneration* payloadGeneration() const noexcept;
+	const DeclarationGeneration* contentDigest() const noexcept;
+	uint64_t size() const noexcept;
+};
+
 // A bounded, immutable, process-local snapshot of partial declaration catalogs.
 // The untrusted reader verifies syntax and consistency. Snapshot loading also
 // verifies one exact digest manifest and retains every declared object. The
@@ -77,9 +104,16 @@ public:
 	static constexpr size_t maxCatalogs = 128;
 	static constexpr size_t maxBytes = 64u * 1024u * 1024u;
 	static constexpr size_t maxManifestBytes = 32u * 1024u;
+	static constexpr size_t maxPayloadManifestBytes = 64u * 1024u * 1024u;
+	static constexpr uint64_t maxPayloadBytes = 1024ull * 1024ull * 1024ull;
 	struct CatalogDigest {
 		std::string filename;
 		DeclarationGeneration digest;
+	};
+	struct PayloadDigest {
+		std::string path;
+		uint64_t size = 0;
+		DeclarationGeneration digest{};
 	};
 
 private:
@@ -104,6 +138,8 @@ public:
 	static int parse(std::string_view bytes, std::string& component,
 		std::vector<GuestMetadataDeclaration>& output);
 	static int parseManifest(std::string_view bytes, std::vector<CatalogDigest>& output);
+	static int parsePayloadManifest(std::string_view bytes, DeclarationGeneration& declarations,
+		std::vector<PayloadDigest>& output);
 
 	// Production entry: only a captured startup lower is eligible. The catalog
 	// directory is the compiled ordinary-install path, never a guest/RPC path.
@@ -116,7 +152,8 @@ public:
 	// Internal descriptor entry used by load and native component controls.
 	// Inputs stay borrowed. Each component file must be a regular non-symlink
 	// named <component>.json on the catalog directory's mount. The reserved name
-	// generation.manifest is ignored WITHOUT validating it. Entire declarations
+	// generation.manifest and payloads.manifest are ignored WITHOUT validating
+	// them. Entire declarations
 	// publish together; one malformed/unreadable/conflicting catalog rejects all.
 	static int loadAt(int borrowedLower, int borrowedCatalogDirectory,
 		InstallationDeclarations& output);
@@ -133,6 +170,9 @@ public:
 	size_t size() const noexcept;
 	size_t catalogCount() const noexcept;
 	const DeclarationGeneration* generation() const noexcept;
+	// Exact payloads.manifest digest, if present and bound to the complete
+	// declared regular-file set. No payload bytes are validated by loading it.
+	const DeclarationGeneration* payloadGeneration() const noexcept;
 	// Only Snapshot/ProtectedSnapshot have an identity. Retaining it does not
 	// retain the entire declaration set or its native descriptors.
 	InstallationSnapshot snapshot() const noexcept;
@@ -152,6 +192,17 @@ public:
 	// The caller keeps borrowedFd open until it has been duplicated.
 	int lookup(int borrowedFd, const InstallationSnapshot& expectedSnapshot,
 		DeclaredObject& output) const;
+
+	// Copy one exact retained member from a caller-supplied read-only regular
+	// descriptor, then seal and hash the copy against its installer record.
+	// Never reopen the original O_PATH member or upgrade native access. A new
+	// O_RDONLY view is opened only for our owned sealed memfd and identity-checked.
+	// Missing payload manifest: ENODATA; non-readable input: EINVAL; size/content
+	// disagreement: ESTALE; capture over maxPayloadBytes: EFBIG. lookup's token
+	// and membership errors and native failures remain errors. No unsealed
+	// fallback. Failure preserves output; success survives snapshot destruction.
+	int capturePayload(int borrowedReadFd, const InstallationSnapshot& expectedSnapshot,
+		CapturedPayload& output) const;
 
 	// Loaded re-resolves a declared physical name below the retained lower.
 	// Snapshot/ProtectedSnapshot duplicate the eagerly held member instead;

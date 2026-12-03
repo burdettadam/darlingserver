@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
@@ -12,7 +13,11 @@
 #if __has_include(<linux/openat2.h>)
 #include <linux/openat2.h>
 #endif
+#if __has_include(<linux/memfd.h>)
+#include <linux/memfd.h>
 #endif
+#endif
+#include <limits>
 #include <map>
 #include <new>
 #include <set>
@@ -30,6 +35,21 @@ using ObjectIdentity = std::tuple<uint64_t, uint32_t, uint32_t, uint64_t>;
 
 ObjectIdentity objectIdentity(const NativeMetadata& native) {
 	return {native.mountId, native.deviceMajor, native.deviceMinor, native.inode};
+}
+
+bool decodeDigest(std::string_view text, DeclarationGeneration& output) {
+	if (text.size() != output.size() * 2) return false;
+	for (size_t index = 0; index < output.size(); ++index) {
+		unsigned value = 0;
+		for (unsigned half = 0; half < 2; ++half) {
+			char c = text[index * 2 + half];
+			if (c >= '0' && c <= '9') value = value * 16 + (c - '0');
+			else if (c >= 'a' && c <= 'f') value = value * 16 + (c - 'a') + 10;
+			else return false;
+		}
+		output[index] = value;
+	}
+	return true;
 }
 
 bool componentValid(const std::string& value) {
@@ -181,6 +201,22 @@ class Parser {
 		if (entry.kind == Declaration::Kind::Symlink) required.insert("target");
 		return keys == required;
 	}
+	bool payload(InstallationDeclarations::PayloadDigest& entry) {
+		std::set<std::string> keys;
+		if (!object([&](const std::string& key) {
+			if (key == "path") return string(entry.path) && pathValid(entry.path);
+			std::string value;
+			if (key == "sha256") return string(value, 64) && decodeDigest(value, entry.digest);
+			if (key != "size" || !string(value, 20) || value.empty() ||
+				(value.size() > 1 && value[0] == '0')) return false;
+			for (char digit : value) {
+				if (digit < '0' || digit > '9' || entry.size > (UINT64_MAX - (digit - '0')) / 10) return false;
+				entry.size = entry.size * 10 + (digit - '0');
+			}
+			return true;
+		}, keys)) return false;
+		return keys == std::set<std::string>{"path", "size", "sha256"};
+	}
 
 public:
 	explicit Parser(std::string_view bytes): _bytes(bytes) {}
@@ -210,6 +246,30 @@ public:
 		if (_at != _bytes.size() || keys != std::set<std::string>{"format", "kind", "component", "coverage", "runtime_admitted", "entries"}) return -EINVAL;
 		for (auto& entry : entries) entry.component = component;
 		return validateSet(entries);
+	}
+	int parsePayload(DeclarationGeneration& declarations, std::vector<InstallationDeclarations::PayloadDigest>& entries) {
+		std::set<std::string> keys, paths;
+		int error = -EINVAL;
+		if (!object([&](const std::string& key) {
+			if (key == "format") { uint32_t version; return number(version) && version == 1; }
+			if (key == "kind" || key == "declarations") {
+				std::string value;
+				if (!string(value, 64)) return false;
+				return key == "kind" ? value == "darling-guest-payloads" : decodeDigest(value, declarations);
+			}
+			if (key != "files" || !take('[')) return false;
+			if (take(']')) return true;
+			do {
+				if (entries.size() == InstallationDeclarations::maxEntries) { error = -E2BIG; return false; }
+				InstallationDeclarations::PayloadDigest next;
+				if (!payload(next) || !paths.insert(next.path).second) return false;
+				entries.push_back(std::move(next));
+				if (take(']')) return true;
+			} while (take(','));
+			return false;
+		}, keys)) return error;
+		whitespace();
+		return _at == _bytes.size() && keys == std::set<std::string>{"format", "kind", "declarations", "files"} ? 0 : -EINVAL;
 	}
 };
 
@@ -271,7 +331,7 @@ int readCatalog(int directory, const std::string& name, size_t& budget, std::str
 	return 0;
 }
 
-int catalogNames(int directory, std::vector<std::string>& names, bool& hasManifest) {
+int catalogNames(int directory, std::vector<std::string>& names, bool& hasManifest, bool& hasPayloads) {
 	// Every enumeration gets its own open description; the borrowed directory's
 	// offset and the offset of any previous listing remain untouched.
 	int opened = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -286,6 +346,7 @@ int catalogNames(int directory, std::vector<std::string>& names, bool& hasManife
 		std::string name(item->d_name);
 		if (name == "." || name == "..") continue;
 		if (name == "generation.manifest") { hasManifest = true; continue; }
+		if (name == "payloads.manifest") { hasPayloads = true; continue; }
 		if (names.size() == InstallationDeclarations::maxCatalogs) return -E2BIG;
 		if (name.size() <= 5 || name.compare(name.size() - 5, 5, ".json") ||
 			!componentValid(name.substr(0, name.size() - 5))) return -EINVAL;
@@ -342,6 +403,91 @@ bool sameDeclaration(const Declaration& a, const Declaration& b) {
 	return a.kind == b.kind && a.uid == b.uid && a.gid == b.gid && a.mode == b.mode && a.target == b.target;
 }
 
+int captureBytes(const ReadableObject& source, const InstallationDeclarations::PayloadDigest& expected,
+	ReadableObject& output) {
+#if !defined(SYS_memfd_create) || !defined(MFD_CLOEXEC) || !defined(MFD_ALLOW_SEALING) || \
+	!defined(F_ADD_SEALS) || !defined(F_GET_SEALS) || !defined(F_SEAL_WRITE) || \
+	!defined(F_SEAL_GROW) || !defined(F_SEAL_SHRINK) || !defined(F_SEAL_SEAL)
+	(void)source; (void)expected; (void)output;
+	return -ENOTSUP;
+#else
+	if (expected.size > InstallationDeclarations::maxPayloadBytes) return -EFBIG;
+	if (expected.size > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) return -EOVERFLOW;
+	struct stat before{}, after{};
+	if (fstat(source.descriptor(), &before) < 0) return -errno;
+	if (before.st_size < 0 || static_cast<uint64_t>(before.st_size) != expected.size) return -ESTALE;
+	int created = syscall(SYS_memfd_create, "darling-installation-payload", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	if (created < 0) return -errno;
+	FD copy(created);
+	char buffer[16384];
+	uint64_t offset = 0;
+	while (offset < expected.size) {
+		size_t count = 0;
+		int error = source.readAt(buffer, std::min<uint64_t>(sizeof(buffer), expected.size - offset), offset, count);
+		if (error == -EINTR) continue;
+		if (error < 0) return error;
+		if (!count) return -ESTALE;
+		for (size_t written = 0; written < count;) {
+			ssize_t result = pwrite(copy.fd(), buffer + written, count - written, static_cast<off_t>(offset + written));
+			if (result < 0) { if (errno == EINTR) continue; return -errno; }
+			if (!result) return -EIO;
+			written += result;
+		}
+		offset += count;
+	}
+	size_t extra = 0;
+	int error;
+	do { error = source.readAt(buffer, 1, expected.size, extra); } while (error == -EINTR);
+	if (error < 0) return error;
+	if (extra) return -ESTALE;
+	if (fstat(source.descriptor(), &after) < 0) return -errno;
+	if (!sameObservation(before, after)) return -ESTALE;
+	constexpr int seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+	if (fcntl(copy.fd(), F_ADD_SEALS, seals) < 0) return -errno;
+	int actualSeals = fcntl(copy.fd(), F_GET_SEALS);
+	if (actualSeals < 0) return -errno;
+	if ((actualSeals & seals) != seals) return -ENOTSUP;
+
+	// Reopen only this newly created sealed memfd as O_RDONLY. The original
+	// installation member is never reopened or given stronger native access.
+	// Verify the reopened object before publishing or consuming its bytes.
+	char name[64];
+	std::snprintf(name, sizeof(name), "/proc/self/fd/%d", copy.fd());
+	FD readOnly(open(name, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY));
+	if (readOnly.fd() < 0) return -errno;
+	ReadableObject candidate;
+	error = ReadableObject::pin(readOnly.fd(), candidate);
+	if (error < 0) return error;
+	bool same = false;
+	error = candidate.matches(copy.fd(), same);
+	if (error < 0) return error;
+	if (!same) return -ESTALE;
+	if (fstat(candidate.descriptor(), &after) < 0) return -errno;
+	if (after.st_size < 0 || static_cast<uint64_t>(after.st_size) != expected.size) return -ESTALE;
+
+	// Hash after sealing the copy itself. Another same-native-UID process may
+	// have found the temporary fd through procfs before seals were installed;
+	// hashing only the source during copying would leave a mutation window.
+	std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+	if (!hash) return -ENOMEM;
+	if (EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr) != 1) return -EIO;
+	for (offset = 0; offset < expected.size;) {
+		size_t count = 0;
+		error = candidate.readAt(buffer, std::min<uint64_t>(sizeof(buffer), expected.size - offset), offset, count);
+		if (error == -EINTR) continue;
+		if (error < 0) return error;
+		if (!count || EVP_DigestUpdate(hash.get(), buffer, count) != 1) return -EIO;
+		offset += count;
+	}
+	DeclarationGeneration actual{};
+	unsigned length = 0;
+	if (EVP_DigestFinal_ex(hash.get(), actual.data(), &length) != 1 || length != actual.size()) return -EIO;
+	if (actual != expected.digest) return -ESTALE;
+	output = std::move(candidate);
+	return 0;
+#endif
+}
+
 }
 
 class InstallationSnapshotIdentity final {
@@ -360,8 +506,11 @@ struct InstallationDeclarations::Contents {
 	// Entries and objects are retained together. The declaration nodes stay at
 	// fixed addresses for the entire immutable Contents lifetime.
 	std::map<ObjectIdentity, const Declaration*> members;
+	std::map<std::string, PayloadDigest> payloads;
 	DeclarationGeneration generation{};
+	DeclarationGeneration payloadGeneration{};
 	InstallationSnapshot snapshot;
+	bool hasPayloads = false;
 	size_t catalogs = 0;
 };
 
@@ -370,6 +519,16 @@ const GuestMetadataDeclaration& DeclaredObject::declaration() const noexcept { r
 const DeclarationGeneration* DeclaredObject::generation() const noexcept { return _hasGeneration ? &_generation : nullptr; }
 InstallationSnapshot DeclaredObject::snapshot() const noexcept { return _snapshot; }
 bool DeclaredObject::protectedInput() const noexcept { return _protectedInput; }
+
+const ReadableObject& CapturedPayload::bytes() const noexcept { return _bytes; }
+const DeclaredObject& CapturedPayload::source() const noexcept { return _source; }
+const DeclarationGeneration* CapturedPayload::payloadGeneration() const noexcept {
+	return _bytes.descriptor() >= 0 ? &_payloadGeneration : nullptr;
+}
+const DeclarationGeneration* CapturedPayload::contentDigest() const noexcept {
+	return _bytes.descriptor() >= 0 ? &_contentDigest : nullptr;
+}
+uint64_t CapturedPayload::size() const noexcept { return _bytes.descriptor() >= 0 ? _size : 0; }
 
 int DeclaredObject::matches(int borrowedFd, bool& output) const {
 	NativeMetadata ours{}, theirs{};
@@ -452,6 +611,20 @@ int InstallationDeclarations::parseManifest(std::string_view bytes, std::vector<
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
+int InstallationDeclarations::parsePayloadManifest(std::string_view bytes, DeclarationGeneration& declarations,
+	std::vector<PayloadDigest>& output) {
+	if (bytes.size() > maxPayloadManifestBytes) return -E2BIG;
+	try {
+		DeclarationGeneration generation{};
+		std::vector<PayloadDigest> entries;
+		int error = Parser(bytes).parsePayload(generation, entries);
+		if (error < 0) return error;
+		declarations = generation;
+		output = std::move(entries);
+		return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
 int InstallationDeclarations::loadImpl(int borrowedLower, int borrowedCatalogDirectory,
 	bool snapshot, bool protect, InstallationDeclarations& output) {
 	try {
@@ -469,8 +642,8 @@ int InstallationDeclarations::loadImpl(int borrowedLower, int borrowedCatalogDir
 			if (error < 0) return error;
 		}
 		std::vector<std::string> names;
-		bool hasManifest = false;
-		error = catalogNames(directory.fd(), names, hasManifest);
+		bool hasManifest = false, hasPayloads = false;
+		error = catalogNames(directory.fd(), names, hasManifest, hasPayloads);
 		if (error < 0) return error;
 		std::vector<CatalogDigest> manifest;
 		if (snapshot) {
@@ -513,6 +686,29 @@ int InstallationDeclarations::loadImpl(int borrowedLower, int borrowedCatalogDir
 			candidate->entries.emplace(std::move(path), std::move(entry));
 		}
 		if (snapshot) {
+			if (hasPayloads) {
+				size_t budget = maxPayloadManifestBytes;
+				std::string bytes;
+				error = readCatalog(directory.fd(), "payloads.manifest", budget, bytes, protect);
+				if (error < 0) return error;
+				DeclarationGeneration declarations{};
+				std::vector<PayloadDigest> payloads;
+				error = parsePayloadManifest(bytes, declarations, payloads);
+				if (error < 0) return error;
+				if (declarations != candidate->generation) return -ESTALE;
+				for (auto& payload : payloads) {
+					auto declared = candidate->entries.find(payload.path);
+					if (declared == candidate->entries.end() || declared->second.kind != Declaration::Kind::File) return -ESTALE;
+					std::string path = payload.path;
+					candidate->payloads.emplace(std::move(path), std::move(payload));
+				}
+				for (const auto& entry : candidate->entries) {
+					if (entry.second.kind == Declaration::Kind::File && !candidate->payloads.count(entry.first)) return -ESTALE;
+				}
+				error = digest(bytes, candidate->payloadGeneration);
+				if (error < 0) return error;
+				candidate->hasPayloads = true;
+			}
 			for (const auto& entry : candidate->entries) {
 				Object held;
 				error = bindObject(candidate->lower.descriptor(), entry.second, protect, held);
@@ -522,13 +718,18 @@ int InstallationDeclarations::loadImpl(int borrowedLower, int borrowedCatalogDir
 				if (error < 0) return error;
 				auto alias = candidate->members.emplace(objectIdentity(native), &entry.second);
 				if (!alias.second && !sameDeclaration(*alias.first->second, entry.second)) return -EINVAL;
+				if (!alias.second && candidate->hasPayloads && entry.second.kind == Declaration::Kind::File) {
+					const auto& first = candidate->payloads.at(alias.first->second->path);
+					const auto& next = candidate->payloads.at(entry.first);
+					if (first.size != next.size || first.digest != next.digest) return -EINVAL;
+				}
 				candidate->objects.emplace(entry.first, std::move(held));
 			}
 			std::vector<std::string> finalNames;
-			bool finalManifest = false;
-			error = catalogNames(directory.fd(), finalNames, finalManifest);
+			bool finalManifest = false, finalPayloads = false;
+			error = catalogNames(directory.fd(), finalNames, finalManifest, finalPayloads);
 			if (error < 0) return error;
-			if (!finalManifest || finalNames != names) return -ESTALE;
+			if (!finalManifest || finalPayloads != hasPayloads || finalNames != names) return -ESTALE;
 			candidate->snapshot = InstallationSnapshot(new InstallationSnapshotIdentity());
 		}
 		candidate->catalogs = names.size();
@@ -573,6 +774,9 @@ size_t InstallationDeclarations::catalogCount() const noexcept { return _content
 const DeclarationGeneration* InstallationDeclarations::generation() const noexcept {
 	return _contents && (_state == State::Snapshot || _state == State::ProtectedSnapshot) ? &_contents->generation : nullptr;
 }
+const DeclarationGeneration* InstallationDeclarations::payloadGeneration() const noexcept {
+	return _contents && _contents->hasPayloads ? &_contents->payloadGeneration : nullptr;
+}
 InstallationSnapshot InstallationDeclarations::snapshot() const noexcept {
 	return _contents ? _contents->snapshot : InstallationSnapshot{};
 }
@@ -595,6 +799,26 @@ int InstallationDeclarations::lookup(int borrowedFd, const InstallationSnapshot&
 	// The borrowed descriptor remains pinned until bind has duplicated our
 	// retained member. bind does not resolve a pathname in an eager snapshot.
 	return bind(member->second->path, output);
+}
+
+int InstallationDeclarations::capturePayload(int borrowedReadFd, const InstallationSnapshot& expectedSnapshot,
+	CapturedPayload& output) const {
+	if (!payloadGeneration()) return -ENODATA;
+	ReadableObject source;
+	int error = ReadableObject::pin(borrowedReadFd, source);
+	if (error < 0) return error;
+	CapturedPayload candidate;
+	error = lookup(source.descriptor(), expectedSnapshot, candidate._source);
+	if (error < 0) return error;
+	auto expected = _contents->payloads.find(candidate._source.declaration().path);
+	if (expected == _contents->payloads.end()) return -ENODATA;
+	error = captureBytes(source, expected->second, candidate._bytes);
+	if (error < 0) return error;
+	candidate._payloadGeneration = _contents->payloadGeneration;
+	candidate._contentDigest = expected->second.digest;
+	candidate._size = expected->second.size;
+	output = std::move(candidate);
+	return 0;
 }
 
 int InstallationDeclarations::bind(const std::string& physicalPath, DeclaredObject& output) const {
