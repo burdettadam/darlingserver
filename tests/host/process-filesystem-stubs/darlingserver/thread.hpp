@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <darlingserver/prepared-kernel-work.hpp>
@@ -15,6 +16,10 @@ public:
 	uint64_t eternalID() const { return identity; }
 	static std::unique_ptr<PreparedKernelWork> prepareKernelCleanup(std::function<void()> work);
 	static void postKernelCleanup(std::unique_ptr<PreparedKernelWork> work) noexcept;
-	static void runPrepared(std::unique_ptr<PreparedKernelWork> work) { work->_function(); }
+	static void runPrepared(std::unique_ptr<PreparedKernelWork> work) {
+		// Each fixture slot owns one detached node, never an intrusive chain.
+		if (!work || work->_next) std::terminate();
+		work->_function();
+	}
 };
 }

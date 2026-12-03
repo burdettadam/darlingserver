@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -197,7 +198,8 @@ struct FD {
     int fd() const { return value; }
 };
 #endif
-struct Thread {
+class Thread {
+public:
     int _nstid = 7;
     bool _dead = false;
     std::shared_ptr<Process> _process;
@@ -225,7 +227,12 @@ struct Thread {
     void _dispose(dtape_thread_t*);
     template<class T> void deactivateCall(T) { ++deactivations; }
     static void kernelAsync(std::function<void()> function) { function(); }
-    static void postKernelCleanup(std::unique_ptr<PreparedKernelWork> work) noexcept { if (work) work->_function(); }
+    static void postKernelCleanup(std::unique_ptr<PreparedKernelWork> work) noexcept {
+        if (!work) return;
+        // This synchronous fixture accepts an individually owned detached node.
+        if (work->_next) std::terminate();
+        work->_function();
+    }
 };
 namespace CodeSigning {
 static unsigned darlingFlagsKeptAcrossExec(unsigned flags) { return flags; }
