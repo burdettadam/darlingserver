@@ -1,0 +1,3846 @@
+{
+  "scope": "Ordinary Process and Thread primary native-reference and semaphore release ownership",
+  "baseline_revision": "c3de65d0e30487cfefd2e8cd335cd21734134348",
+  "evidence_directory": "/workspace/scratch/4f20db6481f9/ordinary-lifetime-evidence",
+  "source_sha256": {
+    "src/process.cpp": "4e90993d58593f250677b2377c8d2faef1e3cd7a41222d89ce2f9f2a4c68abcb",
+    "src/thread.cpp": "fa15f7fa94be3f6eadfea39733cb913767a9c91cdde4cbfcca053555a3c178dc",
+    "src/call.cpp": "ad34c1e71ada3e26c5b9b0b9332fc9949866839483fe57bcd28884a3382b5478",
+    "internal-include/darlingserver/process.hpp": "ca00c9465e0fc60aa367385a804f9ef4fa55d86c961083717e6099eb3d815f23",
+    "internal-include/darlingserver/thread.hpp": "9adc804048a8dfbcaae6ce9cf42aa7fd7183d53a06154416d5d4ada26a1389ce",
+    "internal-include/darlingserver/registry.hpp": "56a2354ba8e7cbb55eda585846fd272d44841f545d8e7ad73e04ecaceffd9549",
+    "internal-include/darlingserver/prepared-kernel-work.hpp": "341b3b5161efb2ba8d4aaef6de69dd274b9c0bdb8afebf1db9fcff294dde81da",
+    "duct-tape/src/thread.c": "8860d0af8ef99734a5fd58bdb96195606fb67198fe62ab190293da2ef7c7c1c5"
+  },
+  "baseline_source_sha256": {
+    "include/darlingserver/dc_codesign.h": "62ae5f05523f4a68bea2872807e014a40621b60a2f31cb4e1c7824356fcc0313",
+    "include/darlingserver/dc_entitlements.h": "6919af8bf96c82fe04f9be95321151ad5ae7a93fe9e3304afe1d80529bc948b8",
+    "include/darlingserver/exec-transition.h": "5ebf11d73aa0bbdbf8342bb7a2fbc6b725b921cd6bad52134e53d673edfee060",
+    "include/darlingserver/mach-sq.h": "5acd5307662d2047503406b47970c25c3b28642a8589700f0aabb24a41e2ee1d",
+    "include/darlingserver/rpc-supplement.h": "104dfde44002132616ac2bfe4b78afaa0f91d6ffe9dd4f389d4aaeecc6c297b5",
+    "internal-include/darlingserver/async-writer.hpp": "399e7bb7a3c7c5871847f456aa9df8e0d78d34b91e18fb309f82934010241ef9",
+    "internal-include/darlingserver/call.hpp": "39a8671eeeaa967ceb5318b8016341bc9ae8af3e261cbddd6a2803bd1fb648d5",
+    "internal-include/darlingserver/code-signing.hpp": "f9ea4eb6fb1ed8204382ec114a0c40545391dcb93d4604fe0497212eb4a85a66",
+    "internal-include/darlingserver/config.hpp": "1161a4d36e1db821411037e10f719c1bb15843f6e4ec6146ac1fe327633bf0fc",
+    "internal-include/darlingserver/filesystem-object.hpp": "024ad000c9b1b538d2fabbc7d71d511c1da5259dd152611234ca7d0c18263a1a",
+    "internal-include/darlingserver/fork-reservation.hpp": "e888a9160305c49a06aa067099448d0bc6ba2cf4064608f1e683df22d7ae9a2a",
+    "internal-include/darlingserver/guest-metadata.hpp": "dd9c27dc2f2a5b2a16b55c6ffd86c415b3c8bb5d4d46168350b58a8d2d4f5340",
+    "internal-include/darlingserver/iosurface.hpp": "9fa9d0ba41fd41e845ea8a578425aff063292b9d0207b4a7d2641562791ed73b",
+    "internal-include/darlingserver/kqchan.hpp": "99fb70362114410a01f93893ab9a76f7fceaddd7bb53b1eb017aff85352b576e",
+    "internal-include/darlingserver/logging.hpp": "46e1f28b994d66225ecd085a1f64c9a99581178c7aad4eefc4bd3399fdb8787e",
+    "internal-include/darlingserver/message.hpp": "2f1fdec749c314e63871eaba1bfd8b2a63419ede25ecceb8407719d4886383d3",
+    "internal-include/darlingserver/monitor.hpp": "5e8183acda3f453be6329605ee0663331c9669283550286597d1829213181934",
+    "internal-include/darlingserver/platform-identity.hpp": "6ad8ac3ba6cf7b65fb4010ccfb8ea5f718059fc4e3b78c2d0618eeba7e749aa5",
+    "internal-include/darlingserver/prefix-setup.hpp": "cb9ba01388424df1f8483e4a53c70055b8eeed7995935033b27e409b9664e292",
+    "internal-include/darlingserver/prepared-kernel-work.hpp": "341b3b5161efb2ba8d4aaef6de69dd274b9c0bdb8afebf1db9fcff294dde81da",
+    "internal-include/darlingserver/process.hpp": "193eb3e71f44d8c543990d7e1ce94f1b38871513bc1fa3a76c55581fac72ccf5",
+    "internal-include/darlingserver/protected-installation.hpp": "a9d0208124efc4086f6e5553bbbaee4799ae68c7687a699bfb454ec75fe4a1d2",
+    "internal-include/darlingserver/readable-object.hpp": "1d2ec603bc2a51fe9e9db7b10e2b9f247f30c2f3ee9898670274b58736bcaefc",
+    "internal-include/darlingserver/registry.hpp": "56a2354ba8e7cbb55eda585846fd272d44841f545d8e7ad73e04ecaceffd9549",
+    "internal-include/darlingserver/run-mode.hpp": "2c4481d69d462e9eca01af49617903bd947435d931cc8d67f223de9dc3d78f6f",
+    "internal-include/darlingserver/server.hpp": "aa246675ab0702ed42e55207338d7d33db89acffbb850f94c9fba46d9b35d963",
+    "internal-include/darlingserver/stack-pool.hpp": "8d27361e83249b10069ca05c7a8f54aefd85fe5bf9287660dbb8870b4881e09f",
+    "internal-include/darlingserver/startup-directories.hpp": "b838fcd3629dff618e8a0d5d6b02647b8831b7593a64178bf2b5cf0bd4e088a1",
+    "internal-include/darlingserver/system-config.hpp": "356a19771297ac8ea752070a28ef247c1ee44b8559426eaf02a654e31b639c65",
+    "internal-include/darlingserver/thread.hpp": "b4d356ef14841472a560791d4d6d3f21970fb88db766c9dc9e722f4416b9aad6",
+    "internal-include/darlingserver/trust-store.hpp": "fa0a00c4c899da906c7ee801f2afb4fd9e0409b165aca1f57c270be6caadbfae",
+    "internal-include/darlingserver/utility.hpp": "3993e5d90df85686b639d40f99fd85686f474d1dc312d7dc9a4d24b12abc05a5",
+    "internal-include/darlingserver/workers.hpp": "a871ec5e9554863cafd44203a86d8b849fd9cf854896ed651f4b2596ef115bec",
+    "src/call.cpp": "ad34c1e71ada3e26c5b9b0b9332fc9949866839483fe57bcd28884a3382b5478",
+    "src/filesystem-object.cpp": "9e413c7892cb54473c36e6bded5676ce318ae0742ec468df8c0d7ab1d9db60ce",
+    "src/process.cpp": "94c0503b2454ae9d7a035365466270b34831a5612cfb3ff5a1a2b08a26386468",
+    "src/readable-object.cpp": "9ff85571f7cde321a741f5fb6516bc91e6341a52c9724dac23b83966341f9950",
+    "src/server.cpp": "246476221d612ff0fcdc31c8e8697774f145fd510ed2c41288c6ed5e259ba4f7",
+    "src/thread.cpp": "5d2123c229120fb0162633ebc8c5f18d17c5165357c932b202c6e48a27ba7b14",
+    "src/utility.cpp": "1c637278deb21834bef227412b6be2bab6a5bbb8003364673d0c04490442c095"
+  },
+  "runs": {
+    "current": {
+      "log": "current-reviewed.log",
+      "sha256": "8ddf53dc15079101f0963836fdf3e5e27a0a73270a2c73a7bad07cf130523956",
+      "exit_code": 0,
+      "checks": 9,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "prepared ordinary death preserves ordering, retires outside locks, and releases each primary reference once under allocation and logging failure"
+        },
+        {
+          "passed": true,
+          "description": "a NOTE_EXIT delivery exception is preserved after native death and primary cleanup are attempted"
+        },
+        {
+          "passed": true,
+          "description": "an active-call wake failure retains native ownership until modeled call completion posts the prepared release"
+        },
+        {
+          "passed": true,
+          "description": "rollback after published death leaves an active call's prepared primary release owned until modeled completion"
+        },
+        {
+          "passed": true,
+          "description": "Process rollback after published death cannot post a second primary release"
+        },
+        {
+          "passed": true,
+          "description": "Thread rollback after published death preserves the extra retain and does not release twice"
+        },
+        {
+          "passed": true,
+          "description": "Process death after publication and before commit permits commit after semaphore retirement and preserves an extra native retain"
+        },
+        {
+          "passed": true,
+          "description": "Thread death after publication and before commit permits commit after exact native disposal"
+        },
+        {
+          "passed": true,
+          "description": "death during Thread initialization prevents reinsertion into the retired Process map"
+        }
+      ]
+    },
+    "historical": {
+      "log": "baseline-reviewed.log",
+      "sha256": "86682407b5637835902c30a8c916f26736d993e41d68e0457756ed3f53336bf1",
+      "exit_code": 1,
+      "checks": 9,
+      "failures": 9,
+      "cases": [
+        {
+          "passed": false,
+          "description": "prepared ordinary death preserves ordering, retires outside locks, and releases each primary reference once under allocation and logging failure"
+        },
+        {
+          "passed": false,
+          "description": "a NOTE_EXIT delivery exception is preserved after native death and primary cleanup are attempted"
+        },
+        {
+          "passed": false,
+          "description": "an active-call wake failure retains native ownership until modeled call completion posts the prepared release"
+        },
+        {
+          "passed": false,
+          "description": "rollback after published death leaves an active call's prepared primary release owned until modeled completion"
+        },
+        {
+          "passed": false,
+          "description": "Process rollback after published death cannot post a second primary release"
+        },
+        {
+          "passed": false,
+          "description": "Thread rollback after published death preserves the extra retain and does not release twice"
+        },
+        {
+          "passed": false,
+          "description": "Process death after publication and before commit permits commit after semaphore retirement and preserves an extra native retain"
+        },
+        {
+          "passed": false,
+          "description": "Thread death after publication and before commit permits commit after exact native disposal"
+        },
+        {
+          "passed": false,
+          "description": "death during Thread initialization prevents reinsertion into the retired Process map"
+        }
+      ]
+    },
+    "preserved_thread_baseline": {
+      "log": "thread_registration-baseline.log",
+      "sha256": "8fd7ba92e3e8fc761627b53e026c01899545dd96955ab3225813ef5990a7e572",
+      "exit_code": 0,
+      "checks": 35,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "unavailable cleanup preparation acquires no native thread or semaphore"
+        },
+        {
+          "passed": true,
+          "description": "NULL native thread creation refuses registration before Process publication"
+        },
+        {
+          "passed": true,
+          "description": "NULL native thread creation leaves no semaphore resources"
+        },
+        {
+          "passed": true,
+          "description": "each partial semaphore acquisition refuses both public registries"
+        },
+        {
+          "passed": true,
+          "description": "partial initialization preserves its raw context until queued cleanup executes"
+        },
+        {
+          "passed": true,
+          "description": "cleanup releases only acquired semaphores before final native thread disposal"
+        },
+        {
+          "passed": true,
+          "description": "each partial semaphore acquisition refuses both public registries"
+        },
+        {
+          "passed": true,
+          "description": "partial initialization preserves its raw context until queued cleanup executes"
+        },
+        {
+          "passed": true,
+          "description": "cleanup releases only acquired semaphores before final native thread disposal"
+        },
+        {
+          "passed": true,
+          "description": "each partial semaphore acquisition refuses both public registries"
+        },
+        {
+          "passed": true,
+          "description": "partial initialization preserves its raw context until queued cleanup executes"
+        },
+        {
+          "passed": true,
+          "description": "cleanup releases only acquired semaphores before final native thread disposal"
+        },
+        {
+          "passed": true,
+          "description": "each partial semaphore acquisition refuses both public registries"
+        },
+        {
+          "passed": true,
+          "description": "partial initialization preserves its raw context until queued cleanup executes"
+        },
+        {
+          "passed": true,
+          "description": "cleanup releases only acquired semaphores before final native thread disposal"
+        },
+        {
+          "passed": true,
+          "description": "a late initialization exception leaves no published owner"
+        },
+        {
+          "passed": true,
+          "description": "a late initialization exception retires its entire native resource set"
+        },
+        {
+          "passed": true,
+          "description": "each registry index allocation fails before native acquisition and permits retry"
+        },
+        {
+          "passed": true,
+          "description": "each registry index allocation fails before native acquisition and permits retry"
+        },
+        {
+          "passed": true,
+          "description": "each registry index allocation fails before native acquisition and permits retry"
+        },
+        {
+          "passed": true,
+          "description": "Process-list allocation failure keeps the unpublished native owner on prepared cleanup"
+        },
+        {
+          "passed": true,
+          "description": "same native thread retries with a distinct reserved identity while failed cleanup is outstanding"
+        },
+        {
+          "passed": true,
+          "description": "first cleanup release keeps an extra-retained context alive and leaves its successor registered"
+        },
+        {
+          "passed": true,
+          "description": "final failed-context disposal cannot remove the retry's Process slot"
+        },
+        {
+          "passed": true,
+          "description": "retry and failed predecessor both release all of their resources"
+        },
+        {
+          "passed": true,
+          "description": "pending move assignment posts previous cleanup without allocating"
+        },
+        {
+          "passed": true,
+          "description": "pending move leaves one new owner and retires the old native context"
+        },
+        {
+          "passed": true,
+          "description": "native procfs identity is preserved and the callback context is owned before creation"
+        },
+        {
+          "passed": true,
+          "description": "all four ordinary semaphores retain their established initial counts"
+        },
+        {
+          "passed": true,
+          "description": "scheduled release retains its context while an independent native reference remains"
+        },
+        {
+          "passed": true,
+          "description": "actual final disposal releases the scheduled owner's self reference"
+        },
+        {
+          "passed": true,
+          "description": "stale native disposal cannot clear a replacement pointer or its owning context"
+        },
+        {
+          "passed": true,
+          "description": "a retired predecessor cannot erase its still-registered successor's Process membership"
+        },
+        {
+          "passed": true,
+          "description": "a predecessor retiring after its successor accepts an absent slot without a second death notification"
+        },
+        {
+          "passed": true,
+          "description": "the parent fixture ends without native resources or registry entries"
+        }
+      ]
+    },
+    "preserved_process_baseline": {
+      "log": "process_fork_architecture-baseline.log",
+      "sha256": "8e8835c7f8310517791aa9d0651defd8e7d85f87790b9e794cadc98278937d6e",
+      "exit_code": 0,
+      "checks": 40,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "pidfd shared-owner allocation failure closes the just-opened native descriptor"
+        },
+        {
+          "passed": true,
+          "description": "supplied lifetime descriptor stays owned across shared-owner allocation failure"
+        },
+        {
+          "passed": true,
+          "description": "failed lifetime adoption preserves the independent caller descriptor"
+        },
+        {
+          "passed": true,
+          "description": "successful construction transfers the same native lifetime descriptor without duplicating it"
+        },
+        {
+          "passed": true,
+          "description": "destroying the constructed owner closes its lifetime descriptor"
+        },
+        {
+          "passed": true,
+          "description": "a later constructor exception releases the adopted lifetime descriptor"
+        },
+        {
+          "passed": true,
+          "description": "cleanup preparation failure happens before task acquisition and closes the lifetime descriptor"
+        },
+        {
+          "passed": true,
+          "description": "a NULL task refuses registration without scheduling a nonexistent resource"
+        },
+        {
+          "passed": true,
+          "description": "a post-task failure retains its already-owned callback context until queued cleanup"
+        },
+        {
+          "passed": true,
+          "description": "fork semaphore acquisition failure releases its task and callback context in kernel work"
+        },
+        {
+          "passed": true,
+          "description": "a post-task failure retains its already-owned callback context until queued cleanup"
+        },
+        {
+          "passed": true,
+          "description": "cleanup callback return preserves the Process while an extra dtape reference remains"
+        },
+        {
+          "passed": true,
+          "description": "actual final disposal releases the retained Process exactly once"
+        },
+        {
+          "passed": true,
+          "description": "rollback destroys an acquired fork semaphore before releasing its task"
+        },
+        {
+          "passed": true,
+          "description": "task creation sees both its shared Process owner and its reserved eternal identity"
+        },
+        {
+          "passed": true,
+          "description": "preparation alone acquires no task before registry slots are ready"
+        },
+        {
+          "passed": true,
+          "description": "pending-registration rollback posts its prepared owner without allocating"
+        },
+        {
+          "passed": true,
+          "description": "abandoning an initialized unpublished Process performs final cleanup"
+        },
+        {
+          "passed": true,
+          "description": "move assignment retires the old pending Process and transfers one new rollback owner"
+        },
+        {
+          "passed": true,
+          "description": "commit disarms the prepared rollback without releasing a published task"
+        },
+        {
+          "passed": true,
+          "description": "a fork child without a known parent keeps the reported architecture"
+        },
+        {
+          "passed": true,
+          "description": "the parent is found through PPid"
+        },
+        {
+          "passed": true,
+          "description": "a fork child's task takes its parent's architecture, not the reported one"
+        },
+        {
+          "passed": true,
+          "description": "construction reserves one fork notification only for the fork child"
+        },
+        {
+          "passed": true,
+          "description": "a process that is no fork child keeps the reported architecture"
+        },
+        {
+          "passed": true,
+          "description": "ordinary construction cannot later announce itself as a fork child"
+        },
+        {
+          "passed": true,
+          "description": "a fork child whose named parent is gone is marked, so that no one is woken for it"
+        },
+        {
+          "passed": true,
+          "description": "it still inherits from the process the kernel reports"
+        },
+        {
+          "passed": true,
+          "description": "a fork child takes the parent it names over the one PPid reports"
+        },
+        {
+          "passed": true,
+          "description": "and inherits that parent's architecture"
+        },
+        {
+          "passed": true,
+          "description": "a fork child that names no parent keeps the PPid lookup"
+        },
+        {
+          "passed": true,
+          "description": "task and dyld inheritance use the same retained parent across a parent exec"
+        },
+        {
+          "passed": true,
+          "description": "fork image path and UUID use the same parent-state selection before a later parent exec"
+        },
+        {
+          "passed": true,
+          "description": "the inherited task stays live until kernel work releases it"
+        },
+        {
+          "passed": true,
+          "description": "the inherited parent task is released in the queued kernel work"
+        },
+        {
+          "passed": true,
+          "description": "an exited parent is rejected through the existing registration failure path"
+        },
+        {
+          "passed": true,
+          "description": "a parent without a task is rejected before inheritance"
+        },
+        {
+          "passed": true,
+          "description": "failed construction schedules its parent task release"
+        },
+        {
+          "passed": true,
+          "description": "queued task release keeps the parent Process context alive"
+        },
+        {
+          "passed": true,
+          "description": "queued cleanup releases both the retained task and Process after a construction failure"
+        }
+      ]
+    },
+    "preserved_exec_baseline": {
+      "log": "exec-baseline-adapted.log",
+      "sha256": "3036e00b6fdb8aca2092d317dba17a7265190354abada907895aed529cab419d",
+      "exit_code": 0,
+      "checks": 146,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "B check-in replaces once and retires the old image's cohort"
+        },
+        {
+          "passed": true,
+          "description": "A's delayed failure cannot consume C's checkout"
+        },
+        {
+          "passed": true,
+          "description": "C still completes its own replacement and emits its normal exec notification"
+        },
+        {
+          "passed": true,
+          "description": "late managed EOF callbacks and worker check-in cannot repeat replacement"
+        },
+        {
+          "passed": true,
+          "description": "simultaneous pending attempts have distinct identities"
+        },
+        {
+          "passed": true,
+          "description": "cancellation removes only its own current attempt"
+        },
+        {
+          "passed": true,
+          "description": "duplicate and unknown cancellation preserve the other attempt"
+        },
+        {
+          "passed": true,
+          "description": "successful replacement retires every old-image attempt"
+        },
+        {
+          "passed": true,
+          "description": "all retired cohort callbacks leave the new cohort untouched"
+        },
+        {
+          "passed": true,
+          "description": "a fully cancelled cohort cannot trigger replacement"
+        },
+        {
+          "passed": true,
+          "description": "replacement retires its cohort before unlocked old-task cleanup"
+        },
+        {
+          "passed": true,
+          "description": "active replacement explicitly refuses a new checkout during unlocked cleanup"
+        },
+        {
+          "passed": true,
+          "description": "a subsequent checkout survives old-image cleanup and delayed cancellation"
+        },
+        {
+          "passed": true,
+          "description": "the preserved checkout can complete afterward"
+        },
+        {
+          "passed": true,
+          "description": "old attempts are retired before unlocked worker-thread retirement"
+        },
+        {
+          "passed": true,
+          "description": "active replacement refuses a new checkout during worker retirement"
+        },
+        {
+          "passed": true,
+          "description": "later accounting survives callbacks from every replacement cleanup unlock"
+        },
+        {
+          "passed": true,
+          "description": "initial main-thread registration does not replace a task"
+        },
+        {
+          "passed": true,
+          "description": "worker registration cannot consume a pending managed exec"
+        },
+        {
+          "passed": true,
+          "description": "fork-child registration wakes its parent without consuming either process's exec state"
+        },
+        {
+          "passed": true,
+          "description": "the actual Checkin handler refuses a worker's fork announcement without consuming the transition"
+        },
+        {
+          "passed": true,
+          "description": "ordinary worker registration leaves the child's main-thread transition available"
+        },
+        {
+          "passed": true,
+          "description": "the actual main-thread Checkin handler completes the constructor-bound fork once"
+        },
+        {
+          "passed": true,
+          "description": "repeated main-thread acknowledgement cannot wake a future fork waiter or emit another NOTE_FORK"
+        },
+        {
+          "passed": true,
+          "description": "a completed transition does not turn worker fork announcements into valid replays"
+        },
+        {
+          "passed": true,
+          "description": "a Process constructed through ordinary registration cannot invent a fork notification"
+        },
+        {
+          "passed": true,
+          "description": "concurrent duplicate arrivals acknowledge one transition and publish only one parent notification"
+        },
+        {
+          "passed": true,
+          "description": "an orphan completes its transition without notifying the recorded reaper"
+        },
+        {
+          "passed": true,
+          "description": "a child whose parent is unavailable still consumes its own transition"
+        },
+        {
+          "passed": true,
+          "description": "a duplicate after parent disappearance cannot manufacture a delayed parent notification"
+        },
+        {
+          "passed": true,
+          "description": "pending managed exec takes precedence over a completed fork replay"
+        },
+        {
+          "passed": true,
+          "description": "a registered replacement retires the old image's fork-check-in classification"
+        },
+        {
+          "passed": true,
+          "description": "death takes precedence over every fork-check-in phase"
+        },
+        {
+          "passed": true,
+          "description": "monitor construction failure rolls back only its new checkout"
+        },
+        {
+          "passed": true,
+          "description": "monitor registration failure cannot leave a phantom managed checkout"
+        },
+        {
+          "passed": true,
+          "description": "returning non-managed exec failure leaves managed accounting unchanged"
+        },
+        {
+          "passed": true,
+          "description": "non-managed exec keeps the existing death path and retires pending attempts"
+        },
+        {
+          "passed": true,
+          "description": "a dead Process cannot allocate a new attempt or modify its output"
+        },
+        {
+          "passed": true,
+          "description": "cancellation after death is harmless"
+        },
+        {
+          "passed": true,
+          "description": "attempt allocation failure preserves pending records, ID sequence and output"
+        },
+        {
+          "passed": true,
+          "description": "the last representable identity is usable without wrap"
+        },
+        {
+          "passed": true,
+          "description": "identity exhaustion fails explicitly without reusing a retired ID"
+        },
+        {
+          "passed": true,
+          "description": "zero Process identity cannot select a pending replacement"
+        },
+        {
+          "passed": true,
+          "description": "zero attempt cannot select a pending replacement"
+        },
+        {
+          "passed": true,
+          "description": "another Process incarnation cannot select this pending replacement"
+        },
+        {
+          "passed": true,
+          "description": "unknown attempt cannot select an unrelated pending replacement"
+        },
+        {
+          "passed": true,
+          "description": "a worker check-in cannot select even the correct replacement tuple"
+        },
+        {
+          "passed": true,
+          "description": "invalid architecture is rejected before task or registration mutation"
+        },
+        {
+          "passed": true,
+          "description": "an unknown architecture value is rejected before task or registration mutation"
+        },
+        {
+          "passed": true,
+          "description": "an unversioned main check-in cannot consume a pending exact attempt"
+        },
+        {
+          "passed": true,
+          "description": "matching begin establishes the new task without committing credentials or NOTE_EXEC"
+        },
+        {
+          "passed": true,
+          "description": "completion during unlocked task preparation is explicitly refused"
+        },
+        {
+          "passed": true,
+          "description": "reads during active replacement preserve all copied IDs, taint and groups"
+        },
+        {
+          "passed": true,
+          "description": "group publication cannot cross an active replacement even for an authorized adapter"
+        },
+        {
+          "passed": true,
+          "description": "credential writers fail unchanged while replacement is active"
+        },
+        {
+          "passed": true,
+          "description": "active replacement refuses a second checkout without publishing an identity"
+        },
+        {
+          "passed": true,
+          "description": "duplicate begin cannot replace the prepared task again"
+        },
+        {
+          "passed": true,
+          "description": "legacy main and fork check-ins cannot disturb an active replacement"
+        },
+        {
+          "passed": true,
+          "description": "a late cancellation cannot erase an attempt already selected by the new image"
+        },
+        {
+          "passed": true,
+          "description": "invalid completion tuples cannot commit credentials or emit NOTE_EXEC"
+        },
+        {
+          "passed": true,
+          "description": "the matching completion commits exactly one ordinary exec effect and notification"
+        },
+        {
+          "passed": true,
+          "description": "replayed completion cannot repeat the credential effect or notification"
+        },
+        {
+          "passed": true,
+          "description": "ordinary group and credential paths resume after matching completion"
+        },
+        {
+          "passed": true,
+          "description": "the actual Checkout handler replies with its Process and attempt identities"
+        },
+        {
+          "passed": true,
+          "description": "the actual legacy Checkin handler propagates unmatched replacement refusal"
+        },
+        {
+          "passed": true,
+          "description": "the actual ExecCheckin handler preserves Process-incarnation rejection"
+        },
+        {
+          "passed": true,
+          "description": "the actual ExecCheckin handler establishes only the selected ordinary task"
+        },
+        {
+          "passed": true,
+          "description": "the actual ExecComplete handler refuses a worker's completion"
+        },
+        {
+          "passed": true,
+          "description": "the actual main-thread completion handler commits the selected attempt"
+        },
+        {
+          "passed": true,
+          "description": "the actual completion handler propagates replay refusal"
+        },
+        {
+          "passed": true,
+          "description": "completion waits on a retained task outside the native Process lock"
+        },
+        {
+          "passed": true,
+          "description": "a resumed completion reselects the active tuple instead of committing a retired task"
+        },
+        {
+          "passed": true,
+          "description": "death during credential-lock contention prevents any delayed completion"
+        },
+        {
+          "passed": true,
+          "description": "death during unlocked old-task cleanup cannot publish a ready replacement"
+        },
+        {
+          "passed": true,
+          "description": "death during unlocked worker retirement cannot create a replacement task"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "disposing an unpublished native thread preserves the current Thread context"
+        },
+        {
+          "passed": true,
+          "description": "disposing the retired native thread preserves the replacement context"
+        },
+        {
+          "passed": true,
+          "description": "disposing the exact current native thread releases its final reference outside the Thread lock"
+        },
+        {
+          "passed": true,
+          "description": "cancellation acknowledges absence of its attempt before or after the pipe monitor runs"
+        },
+        {
+          "passed": true,
+          "description": "acknowledged returning failure preserves the current task, all IDs, groups and event state"
+        },
+        {
+          "passed": true,
+          "description": "a duplicate acknowledgement and delayed pipe callback preserve a concurrent checkout"
+        },
+        {
+          "passed": true,
+          "description": "the remaining checkout can still replace and complete normally"
+        },
+        {
+          "passed": true,
+          "description": "acknowledging an older issued ID never rolls back an already completed image"
+        },
+        {
+          "passed": true,
+          "description": "cancellation acknowledges absence of its attempt before or after the pipe monitor runs"
+        },
+        {
+          "passed": true,
+          "description": "acknowledged returning failure preserves the current task, all IDs, groups and event state"
+        },
+        {
+          "passed": true,
+          "description": "a duplicate acknowledgement and delayed pipe callback preserve a concurrent checkout"
+        },
+        {
+          "passed": true,
+          "description": "the remaining checkout can still replace and complete normally"
+        },
+        {
+          "passed": true,
+          "description": "acknowledging an older issued ID never rolls back an already completed image"
+        },
+        {
+          "passed": true,
+          "description": "zero, foreign-incarnation and unissued cancellation tuples leave pending state intact"
+        },
+        {
+          "passed": true,
+          "description": "zero, foreign-incarnation and unissued cancellation tuples leave pending state intact"
+        },
+        {
+          "passed": true,
+          "description": "zero, foreign-incarnation and unissued cancellation tuples leave pending state intact"
+        },
+        {
+          "passed": true,
+          "description": "zero, foreign-incarnation and unissued cancellation tuples leave pending state intact"
+        },
+        {
+          "passed": true,
+          "description": "cancellation cannot undo the selected attempt while native replacement preparation runs unlocked"
+        },
+        {
+          "passed": true,
+          "description": "an active ready replacement refuses cancellation without committing or restoring an image"
+        },
+        {
+          "passed": true,
+          "description": "returning failure from an authenticated worker can retire its Process checkout"
+        },
+        {
+          "passed": true,
+          "description": "the supplied identity cannot select another Process through the cancellation handler"
+        },
+        {
+          "passed": true,
+          "description": "a missing caller cannot acknowledge cancellation"
+        },
+        {
+          "passed": true,
+          "description": "a dead Process cannot issue a successful cancellation acknowledgement"
+        },
+        {
+          "passed": true,
+          "description": "checkout pins the actual readable source independently of its borrowed descriptor"
+        },
+        {
+          "passed": true,
+          "description": "reusing the caller FD for a different object cannot select or retarget the held source"
+        },
+        {
+          "passed": true,
+          "description": "an independent hard-link FD selects the same held object after rename and unlink"
+        },
+        {
+          "passed": true,
+          "description": "matching completion retires the actual source FD outside Process and Thread locks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "an unbound script attempt cannot acquire a source object at check-in"
+        },
+        {
+          "passed": true,
+          "description": "image-owner or pending-map allocation failure closes the unpublished pin and preserves the output"
+        },
+        {
+          "passed": true,
+          "description": "image-owner or pending-map allocation failure closes the unpublished pin and preserves the output"
+        },
+        {
+          "passed": true,
+          "description": "cancellation retires only its own real source reference outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "duplicate source cancellation preserves the other pending reference"
+        },
+        {
+          "passed": true,
+          "description": "selecting one source retires its old-image peers outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a delayed cancellation cannot retire the active selected source"
+        },
+        {
+          "passed": true,
+          "description": "Process death retires the active source outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "the actual Checkout handler binds its received source descriptor to the replied attempt"
+        },
+        {
+          "passed": true,
+          "description": "the actual ExecCheckin handler propagates received-object mismatch"
+        },
+        {
+          "passed": true,
+          "description": "the actual ExecCheckin handler establishes only its descriptor-matched ordinary replacement"
+        },
+        {
+          "passed": true,
+          "description": "an image-bearing teardown or nonmanaged checkout cannot kill the calling thread"
+        },
+        {
+          "passed": true,
+          "description": "an image-bearing teardown or nonmanaged checkout cannot kill the calling thread"
+        },
+        {
+          "passed": true,
+          "description": "the source reference closes outside native locks before cancellation acknowledgement is sent"
+        },
+        {
+          "passed": true,
+          "description": "retiring the server source keeps the independently owned caller descriptor intact"
+        },
+        {
+          "passed": true,
+          "description": "a later pipe callback cannot revive or close an already retired source again"
+        },
+        {
+          "passed": true,
+          "description": "all connected image controls restore their native descriptor count"
+        }
+      ]
+    },
+    "thread_initial_current": {
+      "log": "thread-current-first.log",
+      "sha256": "8fd7ba92e3e8fc761627b53e026c01899545dd96955ab3225813ef5990a7e572",
+      "exit_code": 0,
+      "checks": 35,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "unavailable cleanup preparation acquires no native thread or semaphore"
+        },
+        {
+          "passed": true,
+          "description": "NULL native thread creation refuses registration before Process publication"
+        },
+        {
+          "passed": true,
+          "description": "NULL native thread creation leaves no semaphore resources"
+        },
+        {
+          "passed": true,
+          "description": "each partial semaphore acquisition refuses both public registries"
+        },
+        {
+          "passed": true,
+          "description": "partial initialization preserves its raw context until queued cleanup executes"
+        },
+        {
+          "passed": true,
+          "description": "cleanup releases only acquired semaphores before final native thread disposal"
+        },
+        {
+          "passed": true,
+          "description": "each partial semaphore acquisition refuses both public registries"
+        },
+        {
+          "passed": true,
+          "description": "partial initialization preserves its raw context until queued cleanup executes"
+        },
+        {
+          "passed": true,
+          "description": "cleanup releases only acquired semaphores before final native thread disposal"
+        },
+        {
+          "passed": true,
+          "description": "each partial semaphore acquisition refuses both public registries"
+        },
+        {
+          "passed": true,
+          "description": "partial initialization preserves its raw context until queued cleanup executes"
+        },
+        {
+          "passed": true,
+          "description": "cleanup releases only acquired semaphores before final native thread disposal"
+        },
+        {
+          "passed": true,
+          "description": "each partial semaphore acquisition refuses both public registries"
+        },
+        {
+          "passed": true,
+          "description": "partial initialization preserves its raw context until queued cleanup executes"
+        },
+        {
+          "passed": true,
+          "description": "cleanup releases only acquired semaphores before final native thread disposal"
+        },
+        {
+          "passed": true,
+          "description": "a late initialization exception leaves no published owner"
+        },
+        {
+          "passed": true,
+          "description": "a late initialization exception retires its entire native resource set"
+        },
+        {
+          "passed": true,
+          "description": "each registry index allocation fails before native acquisition and permits retry"
+        },
+        {
+          "passed": true,
+          "description": "each registry index allocation fails before native acquisition and permits retry"
+        },
+        {
+          "passed": true,
+          "description": "each registry index allocation fails before native acquisition and permits retry"
+        },
+        {
+          "passed": true,
+          "description": "Process-list allocation failure keeps the unpublished native owner on prepared cleanup"
+        },
+        {
+          "passed": true,
+          "description": "same native thread retries with a distinct reserved identity while failed cleanup is outstanding"
+        },
+        {
+          "passed": true,
+          "description": "first cleanup release keeps an extra-retained context alive and leaves its successor registered"
+        },
+        {
+          "passed": true,
+          "description": "final failed-context disposal cannot remove the retry's Process slot"
+        },
+        {
+          "passed": true,
+          "description": "retry and failed predecessor both release all of their resources"
+        },
+        {
+          "passed": true,
+          "description": "pending move assignment posts previous cleanup without allocating"
+        },
+        {
+          "passed": true,
+          "description": "pending move leaves one new owner and retires the old native context"
+        },
+        {
+          "passed": true,
+          "description": "native procfs identity is preserved and the callback context is owned before creation"
+        },
+        {
+          "passed": true,
+          "description": "all four ordinary semaphores retain their established initial counts"
+        },
+        {
+          "passed": true,
+          "description": "scheduled release retains its context while an independent native reference remains"
+        },
+        {
+          "passed": true,
+          "description": "actual final disposal releases the scheduled owner's self reference"
+        },
+        {
+          "passed": true,
+          "description": "stale native disposal cannot clear a replacement pointer or its owning context"
+        },
+        {
+          "passed": true,
+          "description": "a retired predecessor cannot erase its still-registered successor's Process membership"
+        },
+        {
+          "passed": true,
+          "description": "a predecessor retiring after its successor accepts an absent slot without a second death notification"
+        },
+        {
+          "passed": true,
+          "description": "the parent fixture ends without native resources or registry entries"
+        }
+      ]
+    },
+    "process_initial_current": {
+      "log": "process-current-first.log",
+      "sha256": "8e8835c7f8310517791aa9d0651defd8e7d85f87790b9e794cadc98278937d6e",
+      "exit_code": 0,
+      "checks": 40,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "pidfd shared-owner allocation failure closes the just-opened native descriptor"
+        },
+        {
+          "passed": true,
+          "description": "supplied lifetime descriptor stays owned across shared-owner allocation failure"
+        },
+        {
+          "passed": true,
+          "description": "failed lifetime adoption preserves the independent caller descriptor"
+        },
+        {
+          "passed": true,
+          "description": "successful construction transfers the same native lifetime descriptor without duplicating it"
+        },
+        {
+          "passed": true,
+          "description": "destroying the constructed owner closes its lifetime descriptor"
+        },
+        {
+          "passed": true,
+          "description": "a later constructor exception releases the adopted lifetime descriptor"
+        },
+        {
+          "passed": true,
+          "description": "cleanup preparation failure happens before task acquisition and closes the lifetime descriptor"
+        },
+        {
+          "passed": true,
+          "description": "a NULL task refuses registration without scheduling a nonexistent resource"
+        },
+        {
+          "passed": true,
+          "description": "a post-task failure retains its already-owned callback context until queued cleanup"
+        },
+        {
+          "passed": true,
+          "description": "fork semaphore acquisition failure releases its task and callback context in kernel work"
+        },
+        {
+          "passed": true,
+          "description": "a post-task failure retains its already-owned callback context until queued cleanup"
+        },
+        {
+          "passed": true,
+          "description": "cleanup callback return preserves the Process while an extra dtape reference remains"
+        },
+        {
+          "passed": true,
+          "description": "actual final disposal releases the retained Process exactly once"
+        },
+        {
+          "passed": true,
+          "description": "rollback destroys an acquired fork semaphore before releasing its task"
+        },
+        {
+          "passed": true,
+          "description": "task creation sees both its shared Process owner and its reserved eternal identity"
+        },
+        {
+          "passed": true,
+          "description": "preparation alone acquires no task before registry slots are ready"
+        },
+        {
+          "passed": true,
+          "description": "pending-registration rollback posts its prepared owner without allocating"
+        },
+        {
+          "passed": true,
+          "description": "abandoning an initialized unpublished Process performs final cleanup"
+        },
+        {
+          "passed": true,
+          "description": "move assignment retires the old pending Process and transfers one new rollback owner"
+        },
+        {
+          "passed": true,
+          "description": "commit disarms the prepared rollback without releasing a published task"
+        },
+        {
+          "passed": true,
+          "description": "a fork child without a known parent keeps the reported architecture"
+        },
+        {
+          "passed": true,
+          "description": "the parent is found through PPid"
+        },
+        {
+          "passed": true,
+          "description": "a fork child's task takes its parent's architecture, not the reported one"
+        },
+        {
+          "passed": true,
+          "description": "construction reserves one fork notification only for the fork child"
+        },
+        {
+          "passed": true,
+          "description": "a process that is no fork child keeps the reported architecture"
+        },
+        {
+          "passed": true,
+          "description": "ordinary construction cannot later announce itself as a fork child"
+        },
+        {
+          "passed": true,
+          "description": "a fork child whose named parent is gone is marked, so that no one is woken for it"
+        },
+        {
+          "passed": true,
+          "description": "it still inherits from the process the kernel reports"
+        },
+        {
+          "passed": true,
+          "description": "a fork child takes the parent it names over the one PPid reports"
+        },
+        {
+          "passed": true,
+          "description": "and inherits that parent's architecture"
+        },
+        {
+          "passed": true,
+          "description": "a fork child that names no parent keeps the PPid lookup"
+        },
+        {
+          "passed": true,
+          "description": "task and dyld inheritance use the same retained parent across a parent exec"
+        },
+        {
+          "passed": true,
+          "description": "fork image path and UUID use the same parent-state selection before a later parent exec"
+        },
+        {
+          "passed": true,
+          "description": "the inherited task stays live until kernel work releases it"
+        },
+        {
+          "passed": true,
+          "description": "the inherited parent task is released in the queued kernel work"
+        },
+        {
+          "passed": true,
+          "description": "an exited parent is rejected through the existing registration failure path"
+        },
+        {
+          "passed": true,
+          "description": "a parent without a task is rejected before inheritance"
+        },
+        {
+          "passed": true,
+          "description": "failed construction schedules its parent task release"
+        },
+        {
+          "passed": true,
+          "description": "queued task release keeps the parent Process context alive"
+        },
+        {
+          "passed": true,
+          "description": "queued cleanup releases both the retained task and Process after a construction failure"
+        }
+      ]
+    },
+    "exec_current": {
+      "log": "exec-current-first.log",
+      "sha256": "3036e00b6fdb8aca2092d317dba17a7265190354abada907895aed529cab419d",
+      "exit_code": 0,
+      "checks": 146,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "B check-in replaces once and retires the old image's cohort"
+        },
+        {
+          "passed": true,
+          "description": "A's delayed failure cannot consume C's checkout"
+        },
+        {
+          "passed": true,
+          "description": "C still completes its own replacement and emits its normal exec notification"
+        },
+        {
+          "passed": true,
+          "description": "late managed EOF callbacks and worker check-in cannot repeat replacement"
+        },
+        {
+          "passed": true,
+          "description": "simultaneous pending attempts have distinct identities"
+        },
+        {
+          "passed": true,
+          "description": "cancellation removes only its own current attempt"
+        },
+        {
+          "passed": true,
+          "description": "duplicate and unknown cancellation preserve the other attempt"
+        },
+        {
+          "passed": true,
+          "description": "successful replacement retires every old-image attempt"
+        },
+        {
+          "passed": true,
+          "description": "all retired cohort callbacks leave the new cohort untouched"
+        },
+        {
+          "passed": true,
+          "description": "a fully cancelled cohort cannot trigger replacement"
+        },
+        {
+          "passed": true,
+          "description": "replacement retires its cohort before unlocked old-task cleanup"
+        },
+        {
+          "passed": true,
+          "description": "active replacement explicitly refuses a new checkout during unlocked cleanup"
+        },
+        {
+          "passed": true,
+          "description": "a subsequent checkout survives old-image cleanup and delayed cancellation"
+        },
+        {
+          "passed": true,
+          "description": "the preserved checkout can complete afterward"
+        },
+        {
+          "passed": true,
+          "description": "old attempts are retired before unlocked worker-thread retirement"
+        },
+        {
+          "passed": true,
+          "description": "active replacement refuses a new checkout during worker retirement"
+        },
+        {
+          "passed": true,
+          "description": "later accounting survives callbacks from every replacement cleanup unlock"
+        },
+        {
+          "passed": true,
+          "description": "initial main-thread registration does not replace a task"
+        },
+        {
+          "passed": true,
+          "description": "worker registration cannot consume a pending managed exec"
+        },
+        {
+          "passed": true,
+          "description": "fork-child registration wakes its parent without consuming either process's exec state"
+        },
+        {
+          "passed": true,
+          "description": "the actual Checkin handler refuses a worker's fork announcement without consuming the transition"
+        },
+        {
+          "passed": true,
+          "description": "ordinary worker registration leaves the child's main-thread transition available"
+        },
+        {
+          "passed": true,
+          "description": "the actual main-thread Checkin handler completes the constructor-bound fork once"
+        },
+        {
+          "passed": true,
+          "description": "repeated main-thread acknowledgement cannot wake a future fork waiter or emit another NOTE_FORK"
+        },
+        {
+          "passed": true,
+          "description": "a completed transition does not turn worker fork announcements into valid replays"
+        },
+        {
+          "passed": true,
+          "description": "a Process constructed through ordinary registration cannot invent a fork notification"
+        },
+        {
+          "passed": true,
+          "description": "concurrent duplicate arrivals acknowledge one transition and publish only one parent notification"
+        },
+        {
+          "passed": true,
+          "description": "an orphan completes its transition without notifying the recorded reaper"
+        },
+        {
+          "passed": true,
+          "description": "a child whose parent is unavailable still consumes its own transition"
+        },
+        {
+          "passed": true,
+          "description": "a duplicate after parent disappearance cannot manufacture a delayed parent notification"
+        },
+        {
+          "passed": true,
+          "description": "pending managed exec takes precedence over a completed fork replay"
+        },
+        {
+          "passed": true,
+          "description": "a registered replacement retires the old image's fork-check-in classification"
+        },
+        {
+          "passed": true,
+          "description": "death takes precedence over every fork-check-in phase"
+        },
+        {
+          "passed": true,
+          "description": "monitor construction failure rolls back only its new checkout"
+        },
+        {
+          "passed": true,
+          "description": "monitor registration failure cannot leave a phantom managed checkout"
+        },
+        {
+          "passed": true,
+          "description": "returning non-managed exec failure leaves managed accounting unchanged"
+        },
+        {
+          "passed": true,
+          "description": "non-managed exec keeps the existing death path and retires pending attempts"
+        },
+        {
+          "passed": true,
+          "description": "a dead Process cannot allocate a new attempt or modify its output"
+        },
+        {
+          "passed": true,
+          "description": "cancellation after death is harmless"
+        },
+        {
+          "passed": true,
+          "description": "attempt allocation failure preserves pending records, ID sequence and output"
+        },
+        {
+          "passed": true,
+          "description": "the last representable identity is usable without wrap"
+        },
+        {
+          "passed": true,
+          "description": "identity exhaustion fails explicitly without reusing a retired ID"
+        },
+        {
+          "passed": true,
+          "description": "zero Process identity cannot select a pending replacement"
+        },
+        {
+          "passed": true,
+          "description": "zero attempt cannot select a pending replacement"
+        },
+        {
+          "passed": true,
+          "description": "another Process incarnation cannot select this pending replacement"
+        },
+        {
+          "passed": true,
+          "description": "unknown attempt cannot select an unrelated pending replacement"
+        },
+        {
+          "passed": true,
+          "description": "a worker check-in cannot select even the correct replacement tuple"
+        },
+        {
+          "passed": true,
+          "description": "invalid architecture is rejected before task or registration mutation"
+        },
+        {
+          "passed": true,
+          "description": "an unknown architecture value is rejected before task or registration mutation"
+        },
+        {
+          "passed": true,
+          "description": "an unversioned main check-in cannot consume a pending exact attempt"
+        },
+        {
+          "passed": true,
+          "description": "matching begin establishes the new task without committing credentials or NOTE_EXEC"
+        },
+        {
+          "passed": true,
+          "description": "completion during unlocked task preparation is explicitly refused"
+        },
+        {
+          "passed": true,
+          "description": "reads during active replacement preserve all copied IDs, taint and groups"
+        },
+        {
+          "passed": true,
+          "description": "group publication cannot cross an active replacement even for an authorized adapter"
+        },
+        {
+          "passed": true,
+          "description": "credential writers fail unchanged while replacement is active"
+        },
+        {
+          "passed": true,
+          "description": "active replacement refuses a second checkout without publishing an identity"
+        },
+        {
+          "passed": true,
+          "description": "duplicate begin cannot replace the prepared task again"
+        },
+        {
+          "passed": true,
+          "description": "legacy main and fork check-ins cannot disturb an active replacement"
+        },
+        {
+          "passed": true,
+          "description": "a late cancellation cannot erase an attempt already selected by the new image"
+        },
+        {
+          "passed": true,
+          "description": "invalid completion tuples cannot commit credentials or emit NOTE_EXEC"
+        },
+        {
+          "passed": true,
+          "description": "the matching completion commits exactly one ordinary exec effect and notification"
+        },
+        {
+          "passed": true,
+          "description": "replayed completion cannot repeat the credential effect or notification"
+        },
+        {
+          "passed": true,
+          "description": "ordinary group and credential paths resume after matching completion"
+        },
+        {
+          "passed": true,
+          "description": "the actual Checkout handler replies with its Process and attempt identities"
+        },
+        {
+          "passed": true,
+          "description": "the actual legacy Checkin handler propagates unmatched replacement refusal"
+        },
+        {
+          "passed": true,
+          "description": "the actual ExecCheckin handler preserves Process-incarnation rejection"
+        },
+        {
+          "passed": true,
+          "description": "the actual ExecCheckin handler establishes only the selected ordinary task"
+        },
+        {
+          "passed": true,
+          "description": "the actual ExecComplete handler refuses a worker's completion"
+        },
+        {
+          "passed": true,
+          "description": "the actual main-thread completion handler commits the selected attempt"
+        },
+        {
+          "passed": true,
+          "description": "the actual completion handler propagates replay refusal"
+        },
+        {
+          "passed": true,
+          "description": "completion waits on a retained task outside the native Process lock"
+        },
+        {
+          "passed": true,
+          "description": "a resumed completion reselects the active tuple instead of committing a retired task"
+        },
+        {
+          "passed": true,
+          "description": "death during credential-lock contention prevents any delayed completion"
+        },
+        {
+          "passed": true,
+          "description": "death during unlocked old-task cleanup cannot publish a ready replacement"
+        },
+        {
+          "passed": true,
+          "description": "death during unlocked worker retirement cannot create a replacement task"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "disposing an unpublished native thread preserves the current Thread context"
+        },
+        {
+          "passed": true,
+          "description": "disposing the retired native thread preserves the replacement context"
+        },
+        {
+          "passed": true,
+          "description": "disposing the exact current native thread releases its final reference outside the Thread lock"
+        },
+        {
+          "passed": true,
+          "description": "cancellation acknowledges absence of its attempt before or after the pipe monitor runs"
+        },
+        {
+          "passed": true,
+          "description": "acknowledged returning failure preserves the current task, all IDs, groups and event state"
+        },
+        {
+          "passed": true,
+          "description": "a duplicate acknowledgement and delayed pipe callback preserve a concurrent checkout"
+        },
+        {
+          "passed": true,
+          "description": "the remaining checkout can still replace and complete normally"
+        },
+        {
+          "passed": true,
+          "description": "acknowledging an older issued ID never rolls back an already completed image"
+        },
+        {
+          "passed": true,
+          "description": "cancellation acknowledges absence of its attempt before or after the pipe monitor runs"
+        },
+        {
+          "passed": true,
+          "description": "acknowledged returning failure preserves the current task, all IDs, groups and event state"
+        },
+        {
+          "passed": true,
+          "description": "a duplicate acknowledgement and delayed pipe callback preserve a concurrent checkout"
+        },
+        {
+          "passed": true,
+          "description": "the remaining checkout can still replace and complete normally"
+        },
+        {
+          "passed": true,
+          "description": "acknowledging an older issued ID never rolls back an already completed image"
+        },
+        {
+          "passed": true,
+          "description": "zero, foreign-incarnation and unissued cancellation tuples leave pending state intact"
+        },
+        {
+          "passed": true,
+          "description": "zero, foreign-incarnation and unissued cancellation tuples leave pending state intact"
+        },
+        {
+          "passed": true,
+          "description": "zero, foreign-incarnation and unissued cancellation tuples leave pending state intact"
+        },
+        {
+          "passed": true,
+          "description": "zero, foreign-incarnation and unissued cancellation tuples leave pending state intact"
+        },
+        {
+          "passed": true,
+          "description": "cancellation cannot undo the selected attempt while native replacement preparation runs unlocked"
+        },
+        {
+          "passed": true,
+          "description": "an active ready replacement refuses cancellation without committing or restoring an image"
+        },
+        {
+          "passed": true,
+          "description": "returning failure from an authenticated worker can retire its Process checkout"
+        },
+        {
+          "passed": true,
+          "description": "the supplied identity cannot select another Process through the cancellation handler"
+        },
+        {
+          "passed": true,
+          "description": "a missing caller cannot acknowledge cancellation"
+        },
+        {
+          "passed": true,
+          "description": "a dead Process cannot issue a successful cancellation acknowledgement"
+        },
+        {
+          "passed": true,
+          "description": "checkout pins the actual readable source independently of its borrowed descriptor"
+        },
+        {
+          "passed": true,
+          "description": "reusing the caller FD for a different object cannot select or retarget the held source"
+        },
+        {
+          "passed": true,
+          "description": "an independent hard-link FD selects the same held object after rename and unlink"
+        },
+        {
+          "passed": true,
+          "description": "matching completion retires the actual source FD outside Process and Thread locks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "an unbound script attempt cannot acquire a source object at check-in"
+        },
+        {
+          "passed": true,
+          "description": "image-owner or pending-map allocation failure closes the unpublished pin and preserves the output"
+        },
+        {
+          "passed": true,
+          "description": "image-owner or pending-map allocation failure closes the unpublished pin and preserves the output"
+        },
+        {
+          "passed": true,
+          "description": "cancellation retires only its own real source reference outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "duplicate source cancellation preserves the other pending reference"
+        },
+        {
+          "passed": true,
+          "description": "selecting one source retires its old-image peers outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a delayed cancellation cannot retire the active selected source"
+        },
+        {
+          "passed": true,
+          "description": "Process death retires the active source outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "the actual Checkout handler binds its received source descriptor to the replied attempt"
+        },
+        {
+          "passed": true,
+          "description": "the actual ExecCheckin handler propagates received-object mismatch"
+        },
+        {
+          "passed": true,
+          "description": "the actual ExecCheckin handler establishes only its descriptor-matched ordinary replacement"
+        },
+        {
+          "passed": true,
+          "description": "an image-bearing teardown or nonmanaged checkout cannot kill the calling thread"
+        },
+        {
+          "passed": true,
+          "description": "an image-bearing teardown or nonmanaged checkout cannot kill the calling thread"
+        },
+        {
+          "passed": true,
+          "description": "the source reference closes outside native locks before cancellation acknowledgement is sent"
+        },
+        {
+          "passed": true,
+          "description": "retiring the server source keeps the independently owned caller descriptor intact"
+        },
+        {
+          "passed": true,
+          "description": "a later pipe callback cannot revive or close an already retired source again"
+        },
+        {
+          "passed": true,
+          "description": "all connected image controls restore their native descriptor count"
+        }
+      ]
+    },
+    "async_initial_current": {
+      "log": "async-current-first.log",
+      "sha256": "67f8311cf79e22d34b3ee3ca941e5e91a41b4e215ec6c3fd14fd1379b9cb3ba1",
+      "exit_code": 0,
+      "checks": 16,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "submission before cleanup readiness rejects without native context acquisition"
+        },
+        {
+          "passed": true,
+          "description": "every admission allocation refusal releases owners and locks, accepts no job, and permits retry"
+        },
+        {
+          "passed": true,
+          "description": "NULL native creation leaves no accepted job or resource and later submission recovers"
+        },
+        {
+          "passed": true,
+          "description": "native acquisition, accepted startup and idle reuse need no further C++ allocation"
+        },
+        {
+          "passed": true,
+          "description": "submission and dispatch move a callback whose copy constructor would throw"
+        },
+        {
+          "passed": true,
+          "description": "last callback-capture destruction can submit new work outside the admission lock"
+        },
+        {
+          "passed": true,
+          "description": "a suspended general job can depend on another general job without blocking the cleanup lane"
+        },
+        {
+          "passed": true,
+          "description": "concurrent native submitters execute each accepted callback exactly once"
+        },
+        {
+          "passed": true,
+          "description": "temporary workers retire without allocation or self-cycles and extra native retention delays exact final disposal"
+        },
+        {
+          "passed": true,
+          "description": "diagnostic stream-construction failures cannot prevent admission rollback or temporary retirement"
+        },
+        {
+          "passed": true,
+          "description": "diagnostic formatting failures cannot prevent admission rollback or temporary retirement"
+        },
+        {
+          "passed": true,
+          "description": "kernelSync finishes notification before the native caller can destroy its completion state"
+        },
+        {
+          "passed": true,
+          "description": "kernelSync signals completion, rethrows the original callback exception, and permits subsequent work"
+        },
+        {
+          "passed": true,
+          "description": "kernelSync refuses a microthread caller before a native blocking wait"
+        },
+        {
+          "passed": true,
+          "description": "an unhandled async callback exception reaches the explicit fatal boundary"
+        },
+        {
+          "passed": true,
+          "description": "empty async callbacks are rejected before admission"
+        }
+      ]
+    },
+    "scheduler_current": {
+      "log": "scheduler-current-first.log",
+      "sha256": "86c9c840535c99a98e38890c34b81810225c7f0139d9d02ee4521c73b0fbb75a",
+      "exit_code": 0,
+      "checks": 6,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "call completion cannot release the native pointer while the dying callback still uses it",
+          "child_exit_code": 0
+        },
+        {
+          "passed": true,
+          "description": "a deactivated call's running scheduler retains native state through native exit and then releases once",
+          "child_exit_code": 0
+        },
+        {
+          "passed": true,
+          "description": "scheduler exit posts the deferred primary release with every C++ allocation denied",
+          "child_exit_code": 0
+        },
+        {
+          "passed": true,
+          "description": "an impersonation already in progress at death retains native state until target exit",
+          "child_exit_code": 0
+        },
+        {
+          "passed": true,
+          "description": "impersonation exit preserves a wake error after posting its now-safe deferred primary release",
+          "child_exit_code": 0
+        },
+        {
+          "passed": true,
+          "description": "bootstrap fallback refusal preserves ownership and a retried release is submitted only once",
+          "child_exit_code": 0
+        }
+      ]
+    },
+    "scheduler_historical": {
+      "log": "scheduler-baseline-first.log",
+      "sha256": "f0a19690886718c69370e208785bffb79168cafad5894e4f4df06391fc23630b",
+      "exit_code": 1,
+      "checks": 6,
+      "failures": 6,
+      "cases": [
+        {
+          "passed": false,
+          "description": "call completion cannot release the native pointer while the dying callback still uses it",
+          "child_exit_code": 1
+        },
+        {
+          "passed": false,
+          "description": "a deactivated call's running scheduler retains native state through native exit and then releases once",
+          "child_exit_code": 1
+        },
+        {
+          "passed": false,
+          "description": "scheduler exit posts the deferred primary release with every C++ allocation denied",
+          "child_exit_code": 1
+        },
+        {
+          "passed": false,
+          "description": "an impersonation already in progress at death retains native state until target exit",
+          "child_exit_code": 1
+        },
+        {
+          "passed": false,
+          "description": "impersonation exit preserves a wake error after posting its now-safe deferred primary release",
+          "child_exit_code": 1
+        },
+        {
+          "passed": false,
+          "description": "bootstrap fallback refusal preserves ownership and a retried release is submitted only once",
+          "child_exit_code": 1
+        }
+      ]
+    },
+    "scheduler_pre_review": {
+      "log": "scheduler-pre-review-first.log",
+      "sha256": "f0a19690886718c69370e208785bffb79168cafad5894e4f4df06391fc23630b",
+      "exit_code": 1,
+      "checks": 6,
+      "failures": 6,
+      "cases": [
+        {
+          "passed": false,
+          "description": "call completion cannot release the native pointer while the dying callback still uses it",
+          "child_exit_code": 1
+        },
+        {
+          "passed": false,
+          "description": "a deactivated call's running scheduler retains native state through native exit and then releases once",
+          "child_exit_code": 1
+        },
+        {
+          "passed": false,
+          "description": "scheduler exit posts the deferred primary release with every C++ allocation denied",
+          "child_exit_code": 1
+        },
+        {
+          "passed": false,
+          "description": "an impersonation already in progress at death retains native state until target exit",
+          "child_exit_code": 1
+        },
+        {
+          "passed": false,
+          "description": "impersonation exit preserves a wake error after posting its now-safe deferred primary release",
+          "child_exit_code": 1
+        },
+        {
+          "passed": false,
+          "description": "bootstrap fallback refusal preserves ownership and a retried release is submitted only once",
+          "child_exit_code": 1
+        }
+      ]
+    },
+    "reviewed_darlingserver_process_fork_architecture": {
+      "log": "ctest-darlingserver_process_fork_architecture.log",
+      "sha256": "2693c99d81da3b5c9ba701ffe1045592d0fd6435fe2291492ba46ba37afcceac",
+      "exit_code": 0,
+      "checks": 40,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "pidfd shared-owner allocation failure closes the just-opened native descriptor"
+        },
+        {
+          "passed": true,
+          "description": "supplied lifetime descriptor stays owned across shared-owner allocation failure"
+        },
+        {
+          "passed": true,
+          "description": "failed lifetime adoption preserves the independent caller descriptor"
+        },
+        {
+          "passed": true,
+          "description": "successful construction transfers the same native lifetime descriptor without duplicating it"
+        },
+        {
+          "passed": true,
+          "description": "destroying the constructed owner closes its lifetime descriptor"
+        },
+        {
+          "passed": true,
+          "description": "a later constructor exception releases the adopted lifetime descriptor"
+        },
+        {
+          "passed": true,
+          "description": "cleanup preparation failure happens before task acquisition and closes the lifetime descriptor"
+        },
+        {
+          "passed": true,
+          "description": "a NULL task refuses registration without scheduling a nonexistent resource"
+        },
+        {
+          "passed": true,
+          "description": "a post-task failure retains its already-owned callback context until queued cleanup"
+        },
+        {
+          "passed": true,
+          "description": "fork semaphore acquisition failure releases its task and callback context in kernel work"
+        },
+        {
+          "passed": true,
+          "description": "a post-task failure retains its already-owned callback context until queued cleanup"
+        },
+        {
+          "passed": true,
+          "description": "cleanup callback return preserves the Process while an extra dtape reference remains"
+        },
+        {
+          "passed": true,
+          "description": "actual final disposal releases the retained Process exactly once"
+        },
+        {
+          "passed": true,
+          "description": "rollback destroys an acquired fork semaphore before releasing its task"
+        },
+        {
+          "passed": true,
+          "description": "task creation sees both its shared Process owner and its reserved eternal identity"
+        },
+        {
+          "passed": true,
+          "description": "preparation alone acquires no task before registry slots are ready"
+        },
+        {
+          "passed": true,
+          "description": "pending-registration rollback posts its prepared owner without allocating"
+        },
+        {
+          "passed": true,
+          "description": "abandoning an initialized unpublished Process performs final cleanup"
+        },
+        {
+          "passed": true,
+          "description": "move assignment retires the old pending Process and transfers one new rollback owner"
+        },
+        {
+          "passed": true,
+          "description": "commit disarms the prepared rollback without releasing a published task"
+        },
+        {
+          "passed": true,
+          "description": "a fork child without a known parent keeps the reported architecture"
+        },
+        {
+          "passed": true,
+          "description": "the parent is found through PPid"
+        },
+        {
+          "passed": true,
+          "description": "a fork child's task takes its parent's architecture, not the reported one"
+        },
+        {
+          "passed": true,
+          "description": "construction reserves one fork notification only for the fork child"
+        },
+        {
+          "passed": true,
+          "description": "a process that is no fork child keeps the reported architecture"
+        },
+        {
+          "passed": true,
+          "description": "ordinary construction cannot later announce itself as a fork child"
+        },
+        {
+          "passed": true,
+          "description": "a fork child whose named parent is gone is marked, so that no one is woken for it"
+        },
+        {
+          "passed": true,
+          "description": "it still inherits from the process the kernel reports"
+        },
+        {
+          "passed": true,
+          "description": "a fork child takes the parent it names over the one PPid reports"
+        },
+        {
+          "passed": true,
+          "description": "and inherits that parent's architecture"
+        },
+        {
+          "passed": true,
+          "description": "a fork child that names no parent keeps the PPid lookup"
+        },
+        {
+          "passed": true,
+          "description": "task and dyld inheritance use the same retained parent across a parent exec"
+        },
+        {
+          "passed": true,
+          "description": "fork image path and UUID use the same parent-state selection before a later parent exec"
+        },
+        {
+          "passed": true,
+          "description": "the inherited task stays live until kernel work releases it"
+        },
+        {
+          "passed": true,
+          "description": "the inherited parent task is released in the queued kernel work"
+        },
+        {
+          "passed": true,
+          "description": "an exited parent is rejected through the existing registration failure path"
+        },
+        {
+          "passed": true,
+          "description": "a parent without a task is rejected before inheritance"
+        },
+        {
+          "passed": true,
+          "description": "failed construction schedules its parent task release"
+        },
+        {
+          "passed": true,
+          "description": "queued task release keeps the parent Process context alive"
+        },
+        {
+          "passed": true,
+          "description": "queued cleanup releases both the retained task and Process after a construction failure"
+        }
+      ]
+    },
+    "reviewed_darlingserver_thread_registration": {
+      "log": "ctest-darlingserver_thread_registration.log",
+      "sha256": "d3074e2a804f4274dc2d774d255ea67e98fb77ed089c14b49c40a21a6bbe6497",
+      "exit_code": 0,
+      "checks": 35,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "unavailable cleanup preparation acquires no native thread or semaphore"
+        },
+        {
+          "passed": true,
+          "description": "NULL native thread creation refuses registration before Process publication"
+        },
+        {
+          "passed": true,
+          "description": "NULL native thread creation leaves no semaphore resources"
+        },
+        {
+          "passed": true,
+          "description": "each partial semaphore acquisition refuses both public registries"
+        },
+        {
+          "passed": true,
+          "description": "partial initialization preserves its raw context until queued cleanup executes"
+        },
+        {
+          "passed": true,
+          "description": "cleanup releases only acquired semaphores before final native thread disposal"
+        },
+        {
+          "passed": true,
+          "description": "each partial semaphore acquisition refuses both public registries"
+        },
+        {
+          "passed": true,
+          "description": "partial initialization preserves its raw context until queued cleanup executes"
+        },
+        {
+          "passed": true,
+          "description": "cleanup releases only acquired semaphores before final native thread disposal"
+        },
+        {
+          "passed": true,
+          "description": "each partial semaphore acquisition refuses both public registries"
+        },
+        {
+          "passed": true,
+          "description": "partial initialization preserves its raw context until queued cleanup executes"
+        },
+        {
+          "passed": true,
+          "description": "cleanup releases only acquired semaphores before final native thread disposal"
+        },
+        {
+          "passed": true,
+          "description": "each partial semaphore acquisition refuses both public registries"
+        },
+        {
+          "passed": true,
+          "description": "partial initialization preserves its raw context until queued cleanup executes"
+        },
+        {
+          "passed": true,
+          "description": "cleanup releases only acquired semaphores before final native thread disposal"
+        },
+        {
+          "passed": true,
+          "description": "a late initialization exception leaves no published owner"
+        },
+        {
+          "passed": true,
+          "description": "a late initialization exception retires its entire native resource set"
+        },
+        {
+          "passed": true,
+          "description": "each registry index allocation fails before native acquisition and permits retry"
+        },
+        {
+          "passed": true,
+          "description": "each registry index allocation fails before native acquisition and permits retry"
+        },
+        {
+          "passed": true,
+          "description": "each registry index allocation fails before native acquisition and permits retry"
+        },
+        {
+          "passed": true,
+          "description": "Process-list allocation failure keeps the unpublished native owner on prepared cleanup"
+        },
+        {
+          "passed": true,
+          "description": "same native thread retries with a distinct reserved identity while failed cleanup is outstanding"
+        },
+        {
+          "passed": true,
+          "description": "first cleanup release keeps an extra-retained context alive and leaves its successor registered"
+        },
+        {
+          "passed": true,
+          "description": "final failed-context disposal cannot remove the retry's Process slot"
+        },
+        {
+          "passed": true,
+          "description": "retry and failed predecessor both release all of their resources"
+        },
+        {
+          "passed": true,
+          "description": "pending move assignment posts previous cleanup without allocating"
+        },
+        {
+          "passed": true,
+          "description": "pending move leaves one new owner and retires the old native context"
+        },
+        {
+          "passed": true,
+          "description": "native procfs identity is preserved and the callback context is owned before creation"
+        },
+        {
+          "passed": true,
+          "description": "all four ordinary semaphores retain their established initial counts"
+        },
+        {
+          "passed": true,
+          "description": "scheduled release retains its context while an independent native reference remains"
+        },
+        {
+          "passed": true,
+          "description": "actual final disposal releases the scheduled owner's self reference"
+        },
+        {
+          "passed": true,
+          "description": "stale native disposal cannot clear a replacement pointer or its owning context"
+        },
+        {
+          "passed": true,
+          "description": "a retired predecessor cannot erase its still-registered successor's Process membership"
+        },
+        {
+          "passed": true,
+          "description": "a predecessor retiring after its successor accepts an absent slot without a second death notification"
+        },
+        {
+          "passed": true,
+          "description": "the parent fixture ends without native resources or registry entries"
+        }
+      ]
+    },
+    "reviewed_darlingserver_ordinary_lifetime": {
+      "log": "ctest-darlingserver_ordinary_lifetime.log",
+      "sha256": "120a0f767f8565c325bdc9d18082b1baee6803312e6e5fb9272eeca9626ac68a",
+      "exit_code": 0,
+      "checks": 9,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "prepared ordinary death preserves ordering, retires outside locks, and releases each primary reference once under allocation and logging failure"
+        },
+        {
+          "passed": true,
+          "description": "a NOTE_EXIT delivery exception is preserved after native death and primary cleanup are attempted"
+        },
+        {
+          "passed": true,
+          "description": "an active-call wake failure retains native ownership until modeled call completion posts the prepared release"
+        },
+        {
+          "passed": true,
+          "description": "rollback after published death leaves an active call's prepared primary release owned until modeled completion"
+        },
+        {
+          "passed": true,
+          "description": "Process rollback after published death cannot post a second primary release"
+        },
+        {
+          "passed": true,
+          "description": "Thread rollback after published death preserves the extra retain and does not release twice"
+        },
+        {
+          "passed": true,
+          "description": "Process death after publication and before commit permits commit after semaphore retirement and preserves an extra native retain"
+        },
+        {
+          "passed": true,
+          "description": "Thread death after publication and before commit permits commit after exact native disposal"
+        },
+        {
+          "passed": true,
+          "description": "death during Thread initialization prevents reinsertion into the retired Process map"
+        }
+      ]
+    },
+    "reviewed_darlingserver_ordinary_lifetime_scheduler": {
+      "log": "ctest-darlingserver_ordinary_lifetime_scheduler.log",
+      "sha256": "63bd657cd505c3c84eff0c98c396b0ae0382716f424f0479e36ba153cd0ea733",
+      "exit_code": 0,
+      "checks": 6,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "call completion cannot release the native pointer while the dying callback still uses it",
+          "child_exit_code": 0
+        },
+        {
+          "passed": true,
+          "description": "a deactivated call's running scheduler retains native state through native exit and then releases once",
+          "child_exit_code": 0
+        },
+        {
+          "passed": true,
+          "description": "scheduler exit posts the deferred primary release with every C++ allocation denied",
+          "child_exit_code": 0
+        },
+        {
+          "passed": true,
+          "description": "an impersonation already in progress at death retains native state until target exit",
+          "child_exit_code": 0
+        },
+        {
+          "passed": true,
+          "description": "impersonation exit preserves a wake error after posting its now-safe deferred primary release",
+          "child_exit_code": 0
+        },
+        {
+          "passed": true,
+          "description": "bootstrap fallback refusal preserves ownership and a retried release is submitted only once",
+          "child_exit_code": 0
+        }
+      ]
+    },
+    "reviewed_darlingserver_microthread_migration": {
+      "log": "ctest-darlingserver_microthread_migration.log",
+      "sha256": "24cb2c2827812e129f10def0c8ed028bc7ca4eedf3b8a29f570ea74f7bf39dac",
+      "exit_code": 0,
+      "checks": 9,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "migration scenario 0"
+        },
+        {
+          "passed": true,
+          "description": "migration scenario 1"
+        },
+        {
+          "passed": true,
+          "description": "migration scenario 2"
+        },
+        {
+          "passed": true,
+          "description": "migration scenario 3"
+        },
+        {
+          "passed": true,
+          "description": "migration scenario 4"
+        },
+        {
+          "passed": true,
+          "description": "migration scenario 5"
+        },
+        {
+          "passed": true,
+          "description": "migration scenario 6"
+        },
+        {
+          "passed": true,
+          "description": "suspension lock survives host handoff"
+        },
+        {
+          "passed": true,
+          "description": "stale continuation is dropped"
+        }
+      ]
+    },
+    "reviewed_darlingserver_kernel_cleanup": {
+      "log": "ctest-darlingserver_kernel_cleanup.log",
+      "sha256": "c32b125baad8d7d7f71067f6b215e2fb52027e935ef17c3d2ca0064e1435bde0",
+      "exit_code": 0,
+      "checks": 6,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "cleanup preparation refuses before the permanent worker is ready"
+        },
+        {
+          "passed": true,
+          "description": "every injected startup allocation fails before dtape acquisition and releases its ordinary stack/owner state"
+        },
+        {
+          "passed": true,
+          "description": "successful startup creates an owned dtape context and parks with all later C++ allocations denied"
+        },
+        {
+          "passed": true,
+          "description": "a NULL bootstrap thread leaves no raw context or prepared stack behind"
+        },
+        {
+          "passed": true,
+          "description": "bootstrap failure reaches startup while its existing raw context remains owned and registration stays unavailable"
+        },
+        {
+          "passed": true,
+          "description": "prepared posts, queued owner lifetime, lock suspension, resume wake and later reuse survive complete C++ allocation denial"
+        }
+      ]
+    },
+    "reviewed_darlingserver_kernel_async": {
+      "log": "ctest-darlingserver_kernel_async.log",
+      "sha256": "c266d806c38a44a2e1f931aaa81eaa1aaca5e3673299c05227ee5833b79605b8",
+      "exit_code": 0,
+      "checks": 16,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "submission before cleanup readiness rejects without native context acquisition"
+        },
+        {
+          "passed": true,
+          "description": "every admission allocation refusal releases owners and locks, accepts no job, and permits retry"
+        },
+        {
+          "passed": true,
+          "description": "NULL native creation leaves no accepted job or resource and later submission recovers"
+        },
+        {
+          "passed": true,
+          "description": "native acquisition, accepted startup and idle reuse need no further C++ allocation"
+        },
+        {
+          "passed": true,
+          "description": "submission and dispatch move a callback whose copy constructor would throw"
+        },
+        {
+          "passed": true,
+          "description": "last callback-capture destruction can submit new work outside the admission lock"
+        },
+        {
+          "passed": true,
+          "description": "a suspended general job can depend on another general job without blocking the cleanup lane"
+        },
+        {
+          "passed": true,
+          "description": "concurrent native submitters execute each accepted callback exactly once"
+        },
+        {
+          "passed": true,
+          "description": "temporary workers retire without allocation or self-cycles and extra native retention delays exact final disposal"
+        },
+        {
+          "passed": true,
+          "description": "diagnostic stream-construction failures cannot prevent admission rollback or temporary retirement"
+        },
+        {
+          "passed": true,
+          "description": "diagnostic formatting failures cannot prevent admission rollback or temporary retirement"
+        },
+        {
+          "passed": true,
+          "description": "kernelSync finishes notification before the native caller can destroy its completion state"
+        },
+        {
+          "passed": true,
+          "description": "kernelSync signals completion, rethrows the original callback exception, and permits subsequent work"
+        },
+        {
+          "passed": true,
+          "description": "kernelSync refuses a microthread caller before a native blocking wait"
+        },
+        {
+          "passed": true,
+          "description": "an unhandled async callback exception reaches the explicit fatal boundary"
+        },
+        {
+          "passed": true,
+          "description": "empty async callbacks are rejected before admission"
+        }
+      ]
+    },
+    "reviewed_darlingserver_exec_attempts": {
+      "log": "ctest-darlingserver_exec_attempts.log",
+      "sha256": "cf8b2db04a793a5cdcaa67e35b7c4bf5874abab166475ac09d32a68d96d247af",
+      "exit_code": 0,
+      "checks": 146,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "B check-in replaces once and retires the old image's cohort"
+        },
+        {
+          "passed": true,
+          "description": "A's delayed failure cannot consume C's checkout"
+        },
+        {
+          "passed": true,
+          "description": "C still completes its own replacement and emits its normal exec notification"
+        },
+        {
+          "passed": true,
+          "description": "late managed EOF callbacks and worker check-in cannot repeat replacement"
+        },
+        {
+          "passed": true,
+          "description": "simultaneous pending attempts have distinct identities"
+        },
+        {
+          "passed": true,
+          "description": "cancellation removes only its own current attempt"
+        },
+        {
+          "passed": true,
+          "description": "duplicate and unknown cancellation preserve the other attempt"
+        },
+        {
+          "passed": true,
+          "description": "successful replacement retires every old-image attempt"
+        },
+        {
+          "passed": true,
+          "description": "all retired cohort callbacks leave the new cohort untouched"
+        },
+        {
+          "passed": true,
+          "description": "a fully cancelled cohort cannot trigger replacement"
+        },
+        {
+          "passed": true,
+          "description": "replacement retires its cohort before unlocked old-task cleanup"
+        },
+        {
+          "passed": true,
+          "description": "active replacement explicitly refuses a new checkout during unlocked cleanup"
+        },
+        {
+          "passed": true,
+          "description": "a subsequent checkout survives old-image cleanup and delayed cancellation"
+        },
+        {
+          "passed": true,
+          "description": "the preserved checkout can complete afterward"
+        },
+        {
+          "passed": true,
+          "description": "old attempts are retired before unlocked worker-thread retirement"
+        },
+        {
+          "passed": true,
+          "description": "active replacement refuses a new checkout during worker retirement"
+        },
+        {
+          "passed": true,
+          "description": "later accounting survives callbacks from every replacement cleanup unlock"
+        },
+        {
+          "passed": true,
+          "description": "initial main-thread registration does not replace a task"
+        },
+        {
+          "passed": true,
+          "description": "worker registration cannot consume a pending managed exec"
+        },
+        {
+          "passed": true,
+          "description": "fork-child registration wakes its parent without consuming either process's exec state"
+        },
+        {
+          "passed": true,
+          "description": "the actual Checkin handler refuses a worker's fork announcement without consuming the transition"
+        },
+        {
+          "passed": true,
+          "description": "ordinary worker registration leaves the child's main-thread transition available"
+        },
+        {
+          "passed": true,
+          "description": "the actual main-thread Checkin handler completes the constructor-bound fork once"
+        },
+        {
+          "passed": true,
+          "description": "repeated main-thread acknowledgement cannot wake a future fork waiter or emit another NOTE_FORK"
+        },
+        {
+          "passed": true,
+          "description": "a completed transition does not turn worker fork announcements into valid replays"
+        },
+        {
+          "passed": true,
+          "description": "a Process constructed through ordinary registration cannot invent a fork notification"
+        },
+        {
+          "passed": true,
+          "description": "concurrent duplicate arrivals acknowledge one transition and publish only one parent notification"
+        },
+        {
+          "passed": true,
+          "description": "an orphan completes its transition without notifying the recorded reaper"
+        },
+        {
+          "passed": true,
+          "description": "a child whose parent is unavailable still consumes its own transition"
+        },
+        {
+          "passed": true,
+          "description": "a duplicate after parent disappearance cannot manufacture a delayed parent notification"
+        },
+        {
+          "passed": true,
+          "description": "pending managed exec takes precedence over a completed fork replay"
+        },
+        {
+          "passed": true,
+          "description": "a registered replacement retires the old image's fork-check-in classification"
+        },
+        {
+          "passed": true,
+          "description": "death takes precedence over every fork-check-in phase"
+        },
+        {
+          "passed": true,
+          "description": "monitor construction failure rolls back only its new checkout"
+        },
+        {
+          "passed": true,
+          "description": "monitor registration failure cannot leave a phantom managed checkout"
+        },
+        {
+          "passed": true,
+          "description": "returning non-managed exec failure leaves managed accounting unchanged"
+        },
+        {
+          "passed": true,
+          "description": "non-managed exec keeps the existing death path and retires pending attempts"
+        },
+        {
+          "passed": true,
+          "description": "a dead Process cannot allocate a new attempt or modify its output"
+        },
+        {
+          "passed": true,
+          "description": "cancellation after death is harmless"
+        },
+        {
+          "passed": true,
+          "description": "attempt allocation failure preserves pending records, ID sequence and output"
+        },
+        {
+          "passed": true,
+          "description": "the last representable identity is usable without wrap"
+        },
+        {
+          "passed": true,
+          "description": "identity exhaustion fails explicitly without reusing a retired ID"
+        },
+        {
+          "passed": true,
+          "description": "zero Process identity cannot select a pending replacement"
+        },
+        {
+          "passed": true,
+          "description": "zero attempt cannot select a pending replacement"
+        },
+        {
+          "passed": true,
+          "description": "another Process incarnation cannot select this pending replacement"
+        },
+        {
+          "passed": true,
+          "description": "unknown attempt cannot select an unrelated pending replacement"
+        },
+        {
+          "passed": true,
+          "description": "a worker check-in cannot select even the correct replacement tuple"
+        },
+        {
+          "passed": true,
+          "description": "invalid architecture is rejected before task or registration mutation"
+        },
+        {
+          "passed": true,
+          "description": "an unknown architecture value is rejected before task or registration mutation"
+        },
+        {
+          "passed": true,
+          "description": "an unversioned main check-in cannot consume a pending exact attempt"
+        },
+        {
+          "passed": true,
+          "description": "matching begin establishes the new task without committing credentials or NOTE_EXEC"
+        },
+        {
+          "passed": true,
+          "description": "completion during unlocked task preparation is explicitly refused"
+        },
+        {
+          "passed": true,
+          "description": "reads during active replacement preserve all copied IDs, taint and groups"
+        },
+        {
+          "passed": true,
+          "description": "group publication cannot cross an active replacement even for an authorized adapter"
+        },
+        {
+          "passed": true,
+          "description": "credential writers fail unchanged while replacement is active"
+        },
+        {
+          "passed": true,
+          "description": "active replacement refuses a second checkout without publishing an identity"
+        },
+        {
+          "passed": true,
+          "description": "duplicate begin cannot replace the prepared task again"
+        },
+        {
+          "passed": true,
+          "description": "legacy main and fork check-ins cannot disturb an active replacement"
+        },
+        {
+          "passed": true,
+          "description": "a late cancellation cannot erase an attempt already selected by the new image"
+        },
+        {
+          "passed": true,
+          "description": "invalid completion tuples cannot commit credentials or emit NOTE_EXEC"
+        },
+        {
+          "passed": true,
+          "description": "the matching completion commits exactly one ordinary exec effect and notification"
+        },
+        {
+          "passed": true,
+          "description": "replayed completion cannot repeat the credential effect or notification"
+        },
+        {
+          "passed": true,
+          "description": "ordinary group and credential paths resume after matching completion"
+        },
+        {
+          "passed": true,
+          "description": "the actual Checkout handler replies with its Process and attempt identities"
+        },
+        {
+          "passed": true,
+          "description": "the actual legacy Checkin handler propagates unmatched replacement refusal"
+        },
+        {
+          "passed": true,
+          "description": "the actual ExecCheckin handler preserves Process-incarnation rejection"
+        },
+        {
+          "passed": true,
+          "description": "the actual ExecCheckin handler establishes only the selected ordinary task"
+        },
+        {
+          "passed": true,
+          "description": "the actual ExecComplete handler refuses a worker's completion"
+        },
+        {
+          "passed": true,
+          "description": "the actual main-thread completion handler commits the selected attempt"
+        },
+        {
+          "passed": true,
+          "description": "the actual completion handler propagates replay refusal"
+        },
+        {
+          "passed": true,
+          "description": "completion waits on a retained task outside the native Process lock"
+        },
+        {
+          "passed": true,
+          "description": "a resumed completion reselects the active tuple instead of committing a retired task"
+        },
+        {
+          "passed": true,
+          "description": "death during credential-lock contention prevents any delayed completion"
+        },
+        {
+          "passed": true,
+          "description": "death during unlocked old-task cleanup cannot publish a ready replacement"
+        },
+        {
+          "passed": true,
+          "description": "death during unlocked worker retirement cannot create a replacement task"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a null native staging allocation leaves committed state and completion unchanged"
+        },
+        {
+          "passed": true,
+          "description": "each unpublished staged resource is disposed exactly once outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "disposing an unpublished native thread preserves the current Thread context"
+        },
+        {
+          "passed": true,
+          "description": "disposing the retired native thread preserves the replacement context"
+        },
+        {
+          "passed": true,
+          "description": "disposing the exact current native thread releases its final reference outside the Thread lock"
+        },
+        {
+          "passed": true,
+          "description": "cancellation acknowledges absence of its attempt before or after the pipe monitor runs"
+        },
+        {
+          "passed": true,
+          "description": "acknowledged returning failure preserves the current task, all IDs, groups and event state"
+        },
+        {
+          "passed": true,
+          "description": "a duplicate acknowledgement and delayed pipe callback preserve a concurrent checkout"
+        },
+        {
+          "passed": true,
+          "description": "the remaining checkout can still replace and complete normally"
+        },
+        {
+          "passed": true,
+          "description": "acknowledging an older issued ID never rolls back an already completed image"
+        },
+        {
+          "passed": true,
+          "description": "cancellation acknowledges absence of its attempt before or after the pipe monitor runs"
+        },
+        {
+          "passed": true,
+          "description": "acknowledged returning failure preserves the current task, all IDs, groups and event state"
+        },
+        {
+          "passed": true,
+          "description": "a duplicate acknowledgement and delayed pipe callback preserve a concurrent checkout"
+        },
+        {
+          "passed": true,
+          "description": "the remaining checkout can still replace and complete normally"
+        },
+        {
+          "passed": true,
+          "description": "acknowledging an older issued ID never rolls back an already completed image"
+        },
+        {
+          "passed": true,
+          "description": "zero, foreign-incarnation and unissued cancellation tuples leave pending state intact"
+        },
+        {
+          "passed": true,
+          "description": "zero, foreign-incarnation and unissued cancellation tuples leave pending state intact"
+        },
+        {
+          "passed": true,
+          "description": "zero, foreign-incarnation and unissued cancellation tuples leave pending state intact"
+        },
+        {
+          "passed": true,
+          "description": "zero, foreign-incarnation and unissued cancellation tuples leave pending state intact"
+        },
+        {
+          "passed": true,
+          "description": "cancellation cannot undo the selected attempt while native replacement preparation runs unlocked"
+        },
+        {
+          "passed": true,
+          "description": "an active ready replacement refuses cancellation without committing or restoring an image"
+        },
+        {
+          "passed": true,
+          "description": "returning failure from an authenticated worker can retire its Process checkout"
+        },
+        {
+          "passed": true,
+          "description": "the supplied identity cannot select another Process through the cancellation handler"
+        },
+        {
+          "passed": true,
+          "description": "a missing caller cannot acknowledge cancellation"
+        },
+        {
+          "passed": true,
+          "description": "a dead Process cannot issue a successful cancellation acknowledgement"
+        },
+        {
+          "passed": true,
+          "description": "checkout pins the actual readable source independently of its borrowed descriptor"
+        },
+        {
+          "passed": true,
+          "description": "reusing the caller FD for a different object cannot select or retarget the held source"
+        },
+        {
+          "passed": true,
+          "description": "an independent hard-link FD selects the same held object after rename and unlink"
+        },
+        {
+          "passed": true,
+          "description": "matching completion retires the actual source FD outside Process and Thread locks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "invalid, closed, writable, path-only and nonregular checkout sources fail without publication or FD leaks"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "missing, invalid or mismatched check-in sources cannot select or partially publish a replacement"
+        },
+        {
+          "passed": true,
+          "description": "an unbound script attempt cannot acquire a source object at check-in"
+        },
+        {
+          "passed": true,
+          "description": "image-owner or pending-map allocation failure closes the unpublished pin and preserves the output"
+        },
+        {
+          "passed": true,
+          "description": "image-owner or pending-map allocation failure closes the unpublished pin and preserves the output"
+        },
+        {
+          "passed": true,
+          "description": "cancellation retires only its own real source reference outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "duplicate source cancellation preserves the other pending reference"
+        },
+        {
+          "passed": true,
+          "description": "selecting one source retires its old-image peers outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "a delayed cancellation cannot retire the active selected source"
+        },
+        {
+          "passed": true,
+          "description": "Process death retires the active source outside native locks"
+        },
+        {
+          "passed": true,
+          "description": "the actual Checkout handler binds its received source descriptor to the replied attempt"
+        },
+        {
+          "passed": true,
+          "description": "the actual ExecCheckin handler propagates received-object mismatch"
+        },
+        {
+          "passed": true,
+          "description": "the actual ExecCheckin handler establishes only its descriptor-matched ordinary replacement"
+        },
+        {
+          "passed": true,
+          "description": "an image-bearing teardown or nonmanaged checkout cannot kill the calling thread"
+        },
+        {
+          "passed": true,
+          "description": "an image-bearing teardown or nonmanaged checkout cannot kill the calling thread"
+        },
+        {
+          "passed": true,
+          "description": "the source reference closes outside native locks before cancellation acknowledgement is sent"
+        },
+        {
+          "passed": true,
+          "description": "retiring the server source keeps the independently owned caller descriptor intact"
+        },
+        {
+          "passed": true,
+          "description": "a later pipe callback cannot revive or close an already retired source again"
+        },
+        {
+          "passed": true,
+          "description": "all connected image controls restore their native descriptor count"
+        }
+      ]
+    }
+  },
+  "commands": {
+    "current": [
+      "env",
+      "SANITIZE=undefined",
+      "sh",
+      "tests/run-host.sh",
+      "ordinary_lifetime"
+    ],
+    "historical": [
+      "env",
+      "SANITIZE=undefined",
+      "sh",
+      "tests/run-host.sh",
+      "ordinary_lifetime",
+      "/workspace/scratch/4f20db6481f9/ordinary-lifetime-evidence/baseline"
+    ],
+    "preserved_registration_baselines": [
+      {
+        "command": [
+          "sh",
+          "tests/run-host.sh",
+          "thread_registration",
+          "/workspace/scratch/4f20db6481f9/ordinary-lifetime-evidence/baseline"
+        ],
+        "exit_code": 0,
+        "seconds": 3.0024462990004395
+      },
+      {
+        "command": [
+          "sh",
+          "tests/run-host.sh",
+          "process_fork_architecture",
+          "/workspace/scratch/4f20db6481f9/ordinary-lifetime-evidence/baseline"
+        ],
+        "exit_code": 0,
+        "seconds": 2.945304690998455
+      }
+    ],
+    "scheduler_current": [
+      "sh",
+      "tests/run-host.sh",
+      "ordinary_lifetime_scheduler"
+    ],
+    "scheduler_historical": [
+      "env",
+      "LIBSIMPLE_ROOT=/workspace/scratch/8c7f57c41726/darling/src/libsimple",
+      "sh",
+      "tests/run-host.sh",
+      "ordinary_lifetime_scheduler",
+      "/workspace/scratch/4f20db6481f9/ordinary-lifetime-evidence/baseline"
+    ],
+    "scheduler_pre_review": [
+      "env",
+      "LIBSIMPLE_ROOT=/workspace/scratch/8c7f57c41726/darling/src/libsimple",
+      "sh",
+      "tests/run-host.sh",
+      "ordinary_lifetime_scheduler",
+      "/workspace/scratch/4f20db6481f9/ordinary-lifetime-evidence/pre-review"
+    ]
+  },
+  "historical_comparison": {
+    "checks": 9,
+    "failures": 9,
+    "ownership_error_controls": 8,
+    "dead_process_admission_control": 1,
+    "terminate_exit": 73,
+    "terminate_cases": 2,
+    "missing_api_compilation_failure_used_as_behavioral_evidence": false,
+    "old_exec_assertions": 146,
+    "old_exec_failures": 0,
+    "old_thread_assertions": 35,
+    "old_thread_failures": 0,
+    "old_process_assertions": 40,
+    "old_process_failures": 0,
+    "final_fixture_stops_after_detecting_double_primary_release": true
+  },
+  "interleavings": [
+    "Process death after actual Registry publication before PendingRegistration commit; semaphore retired, extra task retain survives",
+    "Thread death after actual Registry publication before PendingRegistration commit; exact native disposal completes first",
+    "Process and Thread rollback after published death; no second primary release may consume independent native retain",
+    "Thread pending rollback after death while active call remains; cleanup is deferred until modeled call completion",
+    "Process death during actual Thread initialization before Process-list insertion; ESRCH and no reinsertion"
+  ],
+  "fault_injection": {
+    "persistent_cpp_allocation_denial_during_death_and_primary_release": true,
+    "general_async_refusal_during_prepared_release": true,
+    "optional_lifecycle_log_failure": true,
+    "note_exit_error_preserved_after_cleanup_attempts": true,
+    "ordinary_active_call_wake_refusal_keeps_native_owner": true,
+    "real_ordinary_wake_execution": false,
+    "server_monitor_execution": false,
+    "pending_native_notification_preserves_reference": true,
+    "running_scheduler_retires_after_native_exit": true,
+    "in_progress_impersonation_exit_preserves_first_wake_error": true,
+    "later_impersonation_admission_is_qualified": false
+  },
+  "cmake": {
+    "tests": [
+      "darlingserver_process_fork_architecture",
+      "darlingserver_thread_registration",
+      "darlingserver_ordinary_lifetime",
+      "darlingserver_ordinary_lifetime_scheduler",
+      "darlingserver_microthread_migration",
+      "darlingserver_kernel_cleanup",
+      "darlingserver_kernel_async",
+      "darlingserver_exec_attempts"
+    ],
+    "passed": 8,
+    "failed": 0,
+    "configure_log": {
+      "file": "cmake-configure-reviewed.log",
+      "sha256": "a561bbe1b5b4a3fcc592d0a794d55262fac85dc5c85b00433df97b372264cbbc"
+    },
+    "build_log": {
+      "file": "cmake-build-reviewed.log",
+      "sha256": "78c4bed0e95b73c6157f1ae9ee159eac5727918dad632962a92d58332046cf6a"
+    },
+    "log": {
+      "file": "ctest-reviewed.log",
+      "sha256": "85d47917df287e924ec424b66231eb299548d0625ae7347f4f1b12078548dc85"
+    },
+    "detail_log": {
+      "file": "ctest-detail-reviewed.log",
+      "sha256": "f7be16e6131e482b8af14000b8a2a547378ce29aee87faeaec38e8bf0c1a5dfb"
+    }
+  },
+  "full_production_source_syntax": {
+    "commands": [
+      {
+        "command": [
+          "c++",
+          "-std=c++17",
+          "-fsyntax-only",
+          "-Wno-attributes",
+          "-pthread",
+          "-DDSERVER_SINGLE_THREADED=1",
+          "-DDSERVER_ASAN=0",
+          "-I",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/include",
+          "-I",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/internal-include",
+          "-I",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/duct-tape/include",
+          "-I",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/../../libsimple/include",
+          "-I",
+          "/workspace/scratch/4f20db6481f9/kernel-async-syntax/include",
+          "-I",
+          "/workspace/scratch/4f20db6481f9/kernel-async-syntax/internal-include",
+          "-I",
+          "/workspace/scratch/4f20db6481f9/kernel-async-syntax",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/src/thread.cpp"
+        ],
+        "exit_code": 0,
+        "seconds": 3.8560740660032025
+      },
+      {
+        "command": [
+          "c++",
+          "-std=c++17",
+          "-fsyntax-only",
+          "-Wno-attributes",
+          "-pthread",
+          "-DDSERVER_SINGLE_THREADED=1",
+          "-DDSERVER_ASAN=0",
+          "-I",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/include",
+          "-I",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/internal-include",
+          "-I",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/duct-tape/include",
+          "-I",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/../../libsimple/include",
+          "-I",
+          "/workspace/scratch/4f20db6481f9/kernel-async-syntax/include",
+          "-I",
+          "/workspace/scratch/4f20db6481f9/kernel-async-syntax/internal-include",
+          "-I",
+          "/workspace/scratch/4f20db6481f9/kernel-async-syntax",
+          "-idirafter",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/duct-tape/xnu/osfmk",
+          "-idirafter",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/duct-tape/xnu/bsd",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/src/process.cpp"
+        ],
+        "exit_code": 0,
+        "seconds": 2.077342155000224
+      },
+      {
+        "command": [
+          "c++",
+          "-std=c++17",
+          "-fsyntax-only",
+          "-Wno-attributes",
+          "-pthread",
+          "-DDSERVER_SINGLE_THREADED=1",
+          "-DDSERVER_ASAN=0",
+          "-I",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/include",
+          "-I",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/internal-include",
+          "-I",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/duct-tape/include",
+          "-I",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/../../libsimple/include",
+          "-I",
+          "/workspace/scratch/4f20db6481f9/kernel-async-syntax/include",
+          "-I",
+          "/workspace/scratch/4f20db6481f9/kernel-async-syntax/internal-include",
+          "-I",
+          "/workspace/scratch/4f20db6481f9/kernel-async-syntax",
+          "-idirafter",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/duct-tape/xnu/osfmk",
+          "-idirafter",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/duct-tape/xnu/bsd",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/src/call.cpp"
+        ],
+        "exit_code": 0,
+        "seconds": 3.268184464999649
+      }
+    ],
+    "log": "syntax-reviewed.log",
+    "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "warning_exception": "Previously established -Wno-attributes only",
+    "links_or_runs_complete_server": false
+  },
+  "retained_first_runs": {
+    "current-first.log": "c3d2df3397f5252353f235758d6a8ee114caf94280bf67bf5cea7a51bfe41e6c",
+    "baseline-first.log": "4085436fc978fa182053d609a96783b3af79c07070114dc126780ac8a4498ba8",
+    "current-second.log": "8e0b4dcd32d03d554cdc53eafc8b25f6a7480b9ed1b8ba3117b2ed1060928795",
+    "baseline-second.log": "4f9812dee34af85dbeeca089c7b0135040d4269d215f90ffeab54dae4a27828c",
+    "exec-baseline-first.log": "b6acb46297a5487f64c73d40da2fc2a95e806f451c3b9ce508a90623e1614f95",
+    "syntax-first.log": "3977a3c9440ec3aa6788bdaf5eb3d9ec086c1f9a8d4a96622a91120333b8853c",
+    "syntax-first.json": "8a34c3fc15a425e807af0ec2246c95dc3676acaf6d016dc7de9037214aa7ddd9",
+    "syntax-process-second.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "syntax-process-second.json": "700320848ff51bc7bcb669ec4ca028d2175e978da9110aa789f4d6523ff181aa"
+  },
+  "first_failure_interpretation": {
+    "ordinary_fixture_compilation": "Initial current/baseline attempts incorrectly redeclared Registry functions static; fixed only the fixture. These compile failures are not behavioral evidence.",
+    "exec_baseline_compilation": "Exact c3de production _dispose already requires KernelAsyncRunner member missing from old exec fixture. Adapted fixture preserves all 146 original assertions on c3de and current.",
+    "initial_eight_case_behavior": "Two old rollback controls continued after an observed double primary release and reached the fixture native-reference abort. Final fixture stops before that extra release and adds active-call rollback control.",
+    "process_full_syntax": "First Process syntax invocation omitted existing public cs_blobs.h header search directories; established Call header paths solve it without source substitution or additional warning exclusions."
+  },
+  "qualification_limit": "Actual complete registration/death/disposal/release production bodies, Registry and native-ucontext scheduler bodies, with explicitly modeled native resources and reference primitives, Process initialization, Thread discovery constructor, event delivery, fixed prepared/general dispatch and ordinary Server scheduling. No full server, real XNU disposal, native monitor scheduling, guest fork/exec, native allocator or package qualification.",
+  "remaining_boundaries": [
+    "ordinary active-call wake allocation; failure retains context until independent completion",
+    "native task selection across ordinary Thread birth and Process death/exec",
+    "fresh impersonation after death/release submission; current in-progress-use coordination does not establish later borrower admission",
+    "Process-owned Mach-port channel general async destruction and possible noexcept termination",
+    "allocation during process-event/NOTE_EXIT storage",
+    "bootstrap general-submission fallback",
+    "held native StackPool failure and libkqueue work remain untouched"
+  ],
+  "provenance": {
+    "repository_interfaces": [
+      "Process and Thread two-phase registration",
+      "Registry before-publication hook",
+      "exact-pointer native disposal",
+      "PreparedKernelWork"
+    ],
+    "external_implementation_used": false,
+    "restricted_material_used": false,
+    "new_platform_quirk": false
+  },
+  "review_history": {
+    "prior_receipt": {
+      "file": "receipt-before-review-coordination.json",
+      "sha256": "18c5189b361cd97e3348147ce9d99fd451b9b4f37e55716d0c653537685ad7e0"
+    },
+    "prior_manifest": {
+      "file": "frozen-files-before-review-coordination.json",
+      "sha256": "05f30b32c82a4112dec0e395031b41bd98657fc3314e57fe712a00309f402b9f"
+    },
+    "prior_primary_current_run": {
+      "log": "current-final.log",
+      "sha256": "8ddf53dc15079101f0963836fdf3e5e27a0a73270a2c73a7bad07cf130523956",
+      "exit_code": 0,
+      "checks": 9,
+      "failures": 0,
+      "cases": [
+        {
+          "passed": true,
+          "description": "prepared ordinary death preserves ordering, retires outside locks, and releases each primary reference once under allocation and logging failure"
+        },
+        {
+          "passed": true,
+          "description": "a NOTE_EXIT delivery exception is preserved after native death and primary cleanup are attempted"
+        },
+        {
+          "passed": true,
+          "description": "an active-call wake failure retains native ownership until modeled call completion posts the prepared release"
+        },
+        {
+          "passed": true,
+          "description": "rollback after published death leaves an active call's prepared primary release owned until modeled completion"
+        },
+        {
+          "passed": true,
+          "description": "Process rollback after published death cannot post a second primary release"
+        },
+        {
+          "passed": true,
+          "description": "Thread rollback after published death preserves the extra retain and does not release twice"
+        },
+        {
+          "passed": true,
+          "description": "Process death after publication and before commit permits commit after semaphore retirement and preserves an extra native retain"
+        },
+        {
+          "passed": true,
+          "description": "Thread death after publication and before commit permits commit after exact native disposal"
+        },
+        {
+          "passed": true,
+          "description": "death during Thread initialization prevents reinsertion into the retired Process map"
+        }
+      ]
+    },
+    "prior_primary_historical_run": {
+      "log": "baseline-final.log",
+      "sha256": "86682407b5637835902c30a8c916f26736d993e41d68e0457756ed3f53336bf1",
+      "exit_code": 1,
+      "checks": 9,
+      "failures": 9,
+      "cases": [
+        {
+          "passed": false,
+          "description": "prepared ordinary death preserves ordering, retires outside locks, and releases each primary reference once under allocation and logging failure"
+        },
+        {
+          "passed": false,
+          "description": "a NOTE_EXIT delivery exception is preserved after native death and primary cleanup are attempted"
+        },
+        {
+          "passed": false,
+          "description": "an active-call wake failure retains native ownership until modeled call completion posts the prepared release"
+        },
+        {
+          "passed": false,
+          "description": "rollback after published death leaves an active call's prepared primary release owned until modeled completion"
+        },
+        {
+          "passed": false,
+          "description": "Process rollback after published death cannot post a second primary release"
+        },
+        {
+          "passed": false,
+          "description": "Thread rollback after published death preserves the extra retain and does not release twice"
+        },
+        {
+          "passed": false,
+          "description": "Process death after publication and before commit permits commit after semaphore retirement and preserves an extra native retain"
+        },
+        {
+          "passed": false,
+          "description": "Thread death after publication and before commit permits commit after exact native disposal"
+        },
+        {
+          "passed": false,
+          "description": "death during Thread initialization prevents reinsertion into the retired Process map"
+        }
+      ]
+    },
+    "prior_cmake": {
+      "tests": [
+        "darlingserver_process_fork_architecture",
+        "darlingserver_thread_registration",
+        "darlingserver_ordinary_lifetime",
+        "darlingserver_microthread_migration",
+        "darlingserver_kernel_cleanup",
+        "darlingserver_kernel_async",
+        "darlingserver_exec_attempts"
+      ],
+      "passed": 7,
+      "failed": 0,
+      "configure_log": {
+        "file": "cmake-configure.log",
+        "sha256": "c88018c5379d890e517e16de9252816d3dc14f3a087be7461cdc5273b8d5798a"
+      },
+      "build_log": {
+        "file": "cmake-build.log",
+        "sha256": "2f89adc6df4205c59be1a9dd11dc98d428b152362004e63990fe6ad9e82b1ddc"
+      },
+      "log": {
+        "file": "ctest.log",
+        "sha256": "bab33fdb5ff5e6f216033c0ac0abeafe080401b0105864a1e8ff9aae78c0e2fd"
+      },
+      "detail_log": {
+        "file": "ctest-detail.log",
+        "sha256": "56f7c3d3015774b02281b61b25f8353d808fc4ab194374273ca86dcedc8ba68a"
+      }
+    },
+    "prior_syntax": {
+      "commands": [
+        {
+          "command": [
+            "c++",
+            "-std=c++17",
+            "-fsyntax-only",
+            "-Wno-attributes",
+            "-pthread",
+            "-DDSERVER_SINGLE_THREADED=1",
+            "-DDSERVER_ASAN=0",
+            "-I",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/include",
+            "-I",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/internal-include",
+            "-I",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/duct-tape/include",
+            "-I",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/../../libsimple/include",
+            "-I",
+            "/workspace/scratch/4f20db6481f9/kernel-async-syntax/include",
+            "-I",
+            "/workspace/scratch/4f20db6481f9/kernel-async-syntax/internal-include",
+            "-I",
+            "/workspace/scratch/4f20db6481f9/kernel-async-syntax",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/src/thread.cpp"
+          ],
+          "exit_code": 0,
+          "seconds": 2.708360136999545
+        },
+        {
+          "command": [
+            "c++",
+            "-std=c++17",
+            "-fsyntax-only",
+            "-Wno-attributes",
+            "-pthread",
+            "-DDSERVER_SINGLE_THREADED=1",
+            "-DDSERVER_ASAN=0",
+            "-I",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/include",
+            "-I",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/internal-include",
+            "-I",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/duct-tape/include",
+            "-I",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/../../libsimple/include",
+            "-I",
+            "/workspace/scratch/4f20db6481f9/kernel-async-syntax/include",
+            "-I",
+            "/workspace/scratch/4f20db6481f9/kernel-async-syntax/internal-include",
+            "-I",
+            "/workspace/scratch/4f20db6481f9/kernel-async-syntax",
+            "-idirafter",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/duct-tape/xnu/osfmk",
+            "-idirafter",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/duct-tape/xnu/bsd",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/src/process.cpp"
+          ],
+          "exit_code": 0,
+          "seconds": 1.3489065460016718
+        },
+        {
+          "command": [
+            "c++",
+            "-std=c++17",
+            "-fsyntax-only",
+            "-Wno-attributes",
+            "-pthread",
+            "-DDSERVER_SINGLE_THREADED=1",
+            "-DDSERVER_ASAN=0",
+            "-I",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/include",
+            "-I",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/internal-include",
+            "-I",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/duct-tape/include",
+            "-I",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/../../libsimple/include",
+            "-I",
+            "/workspace/scratch/4f20db6481f9/kernel-async-syntax/include",
+            "-I",
+            "/workspace/scratch/4f20db6481f9/kernel-async-syntax/internal-include",
+            "-I",
+            "/workspace/scratch/4f20db6481f9/kernel-async-syntax",
+            "-idirafter",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/duct-tape/xnu/osfmk",
+            "-idirafter",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/duct-tape/xnu/bsd",
+            "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/src/call.cpp"
+          ],
+          "exit_code": 0,
+          "seconds": 4.053981296001439
+        }
+      ],
+      "log": "syntax-final.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "warning_exception": "Previously established -Wno-attributes only",
+      "links_or_runs_complete_server": false
+    },
+    "finding": "Primary release could race a pending native-dying use or native scheduler exit; native entering/exiting/dying take no retain.",
+    "correction": "Defer reference transfer during pending notification or running native use; retry after completion outside the object lock; admit at most one release; preserve deferred fallback ownership on strong rejection.",
+    "pre_review_sources_sha256": {
+      "src/thread.cpp": "5ac38002b111c0076f62e32ef065ec65394d17991e7d03cb78101bcdc51394d2",
+      "src/process.cpp": "4e90993d58593f250677b2377c8d2faef1e3cd7a41222d89ce2f9f2a4c68abcb",
+      "internal-include/darlingserver/thread.hpp": "c08c7e485b8a4a2328ffb0176ae2de3cf795c30382d17f19931fb323155db101",
+      "internal-include/darlingserver/process.hpp": "ca00c9465e0fc60aa367385a804f9ef4fa55d86c961083717e6099eb3d815f23"
+    },
+    "pre_review_provenance": "Reconstructed only the changed Thread coordination in scratch, then verified all four exact production-file hashes against the earlier frozen manifest before executing the same final scheduler fixture."
+  },
+  "control_source_sha256": {
+    "tests/host/ordinary_lifetime_test.cpp": "7691f1f9798eb20b765da37ae18be96bc3fb1a237bf2500db3467fd37c9b8f49",
+    "tests/host/ordinary-lifetime-inc.sh": "a9814c0eeb11e76830100ff462f84d015a8c14a279140369f67ca5f37aea9791",
+    "tests/host/ordinary_lifetime_scheduler_test.cpp": "ca9d8530ebdac66bb37998585465b2dc8f5bab42d410837b28a9f6d0d731c072",
+    "tests/host/ordinary-lifetime-scheduler-inc.sh": "ea72fc2b8a816daca0e9b0c4d1053a0b8b916b0049084fd74872144b1bc4441a",
+    "tests/host/microthread_stubs.hpp": "03cbe0e4f1602265fdb88863cca770f4801e656fe8adcc1510640a0af321983a"
+  },
+  "scheduler_comparison": {
+    "checks": 6,
+    "current_failures": 0,
+    "c3de_failures": 6,
+    "pre_review_candidate_failures": 6,
+    "missing_api_compile_failure_used": false,
+    "historical_invalid_pointer_return_is_avoided": true,
+    "impersonation_wake_refusal_scope": "Combined ownership/error coverage: historical cases first fail on premature native release, so this row is not an isolated historical undefer-exception discriminator.",
+    "production_bodies": [
+      "doWork",
+      "microthreadContinuation",
+      "resume",
+      "notifyDead",
+      "_dispose",
+      "_scheduleRelease",
+      "impersonate",
+      "_deferLocked",
+      "_undeferLocked"
+    ],
+    "seams": [
+      "fixed prepared and general dispatch queues",
+      "ordinary Server scheduling",
+      "native reference and exit primitives",
+      "logging",
+      "StackPool storage",
+      "native creation and reference-only prepared job setup"
+    ],
+    "post_deactivation_state": "A running continuation with no active Call; actual Call deactivation is not included.",
+    "allocation_fault_scope": "All C++ allocations denied during one actual scheduler/native-exit/release sequence; real queue admission and native allocator behavior remain separate."
+  }
+}

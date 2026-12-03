@@ -275,26 +275,33 @@ DarlingServer::Thread::PendingRegistration DarlingServer::Thread::prepare(std::s
 	pending._thread = std::shared_ptr<Thread>(new Thread(std::move(process), nsid, stackHint));
 	// Allocate the owning context and cleanup node before acquiring resources
 	// whose final release requires a kernel microthread.
-	pending._cleanup = prepareKernelCleanup([thread = pending._thread] {
-		for (auto* slot : {&thread->_s2cPerformSempahore, &thread->_s2cReplySempahore,
-			&thread->_s2cInterruptEnterSemaphore, &thread->_s2cInterruptExitSemaphore}) {
-			if (auto* semaphore = std::exchange(*slot, nullptr)) dtape_semaphore_destroy(semaphore);
-		}
-		// Keep the pointer and callback context until actual final disposal;
-		// another native reference can outlive this first release.
-		if (thread->_dtapeThread) dtape_thread_release(thread->_dtapeThread);
+	pending._thread->_primaryRelease = prepareKernelCleanup([weakThread = std::weak_ptr<Thread>(pending._thread)] {
+		auto thread = weakThread.lock();
+		if (!thread) std::terminate();
+		thread->_releasePrimaryResources();
 	});
+	pending._thread->_primaryReleasePrepared = true;
 	return pending;
 }
 
 void DarlingServer::Thread::PendingRegistration::_rollback() noexcept {
-	if (_cleanup && _thread && _thread->_dtapeThread) {
-		_thread->_dead = true;
-		_thread->_terminating = true;
-		_thread->_selfReference = _thread;
-		postKernelCleanup(std::move(_cleanup));
+	std::unique_ptr<PreparedKernelWork> work;
+	bool release = false;
+	if (!_committed && _thread) {
+		std::unique_lock lock(_thread->_rwlock);
+		// Once death has taken responsibility, an active call may still need
+		// this job. Abandoning registration cannot release its native state.
+		if (!_thread->_dead) {
+			work = std::move(_thread->_primaryRelease);
+			if (work && _thread->_dtapeThread) {
+				_thread->_dead = true;
+				_thread->_terminating = true;
+				_thread->_selfReference = _thread;
+				release = true;
+			}
+		}
 	}
-	_cleanup.reset();
+	if (release) postKernelCleanup(std::move(work));
 	_thread.reset();
 }
 
@@ -306,14 +313,15 @@ DarlingServer::Thread::PendingRegistration& DarlingServer::Thread::PendingRegist
 	if (this != &other) {
 		_rollback();
 		_thread = std::move(other._thread);
-		_cleanup = std::move(other._cleanup);
 		_initializationAttempted = other._initializationAttempted;
+		_initializationComplete = other._initializationComplete;
+		_committed = other._committed;
 	}
 	return *this;
 }
 
 void DarlingServer::Thread::PendingRegistration::initialize(EternalID reservedID) {
-	if (!_thread || !_cleanup || _initializationAttempted) {
+	if (!_thread || !_thread->_primaryRelease || _initializationAttempted) {
 		throw std::logic_error("Invalid pending Thread initialization");
 	}
 	_initializationAttempted = true;
@@ -322,12 +330,15 @@ void DarlingServer::Thread::PendingRegistration::initialize(EternalID reservedID
 	// Process-list insertion is the final fallible operation. Registry has
 	// already prepared all its slots and publishes only after this succeeds.
 	_thread->registerWithProcess();
+	_initializationComplete = true;
 }
 
 void DarlingServer::Thread::PendingRegistration::commit() noexcept {
 	if (!_thread) return;
-	if (!_initializationAttempted || !_thread->_dtapeThread || !_thread->_registeredWithProcess) std::terminate();
-	_cleanup.reset();
+	if (!_initializationComplete) std::terminate();
+	// Publication or Process-list visibility can already have raced death.
+	// The prepared job was installed before native acquisition, not here.
+	_committed = true;
 }
 
 void DarlingServer::Thread::_initialize() {
@@ -373,6 +384,7 @@ DarlingServer::Thread::Thread(KernelThreadConstructorTag):
 
 void DarlingServer::Thread::registerWithProcess() {
 	std::unique_lock lock(_process->_rwlock);
+	if (_process->_dead) throw std::system_error(ESRCH, std::generic_category(), "Process exited before thread registration");
 	_process->_threads[_nstid] = shared_from_this();
 	_registeredWithProcess = true;
 };
@@ -830,7 +842,7 @@ doneWorking:
 		currentThreadVar = nullptr;
 		_running = false;
 	}
-	bool canRelease = false;
+	bool canRelease = _releaseDeferred;
 	if (_dead) {
 		// Optional lifecycle diagnostics cannot prevent ownership retirement.
 		try {
@@ -1010,12 +1022,21 @@ void DarlingServer::Thread::impersonate(std::shared_ptr<Thread> thread) {
 	}
 
 	if (oldThread) {
+		bool release = false;
+		std::exception_ptr failure;
 		{
 			std::unique_lock lock(oldThread->_rwlock);
 			oldThread->_running = false;
-			oldThread->_undeferLocked(lock);
+			release = oldThread->_releaseDeferred;
+			try { oldThread->_undeferLocked(lock); }
+			catch (...) { failure = std::current_exception(); }
 		}
 		oldThread->_runningCondvar.notify_all();
+		if (release) {
+			try { oldThread->_scheduleRelease(); }
+			catch (...) { if (!failure) failure = std::current_exception(); }
+		}
+		if (failure) std::rethrow_exception(failure);
 	}
 };
 
@@ -2141,7 +2162,9 @@ void DarlingServer::Thread::jumpToResume(void* stack, size_t stackSize) {
 };
 
 void DarlingServer::Thread::notifyDead() {
+	auto self = shared_from_this();
 	bool canRelease = false;
+	dtape_thread_t* native = nullptr;
 
 	{
 		std::unique_lock lock(_rwlock);
@@ -2155,6 +2178,9 @@ void DarlingServer::Thread::notifyDead() {
 		} catch (...) {
 		}
 		_dead = true;
+		_selfReference = self;
+		native = _dtapeThread;
+		_deathNotificationPending = true;
 
 		// the thread's TSD may be unmapped from now on
 		_cancelMarkedAddress = 0;
@@ -2167,18 +2193,25 @@ void DarlingServer::Thread::notifyDead() {
 		}
 	}
 
-	// keep ourselves alive until the duct-taped context is done
-	_selfReference = shared_from_this();
-
-	dtape_thread_dying(_dtapeThread);
-
-	if (canRelease) {
-		_scheduleRelease();
-	} else {
-		resume();
+	std::exception_ptr failure;
+	auto attempt = [&failure](auto&& operation) {
+		try { operation(); }
+		catch (...) { if (!failure) failure = std::current_exception(); }
+	};
+	attempt([&] { dtape_thread_dying(native); });
+	{
+		std::unique_lock lock(_rwlock);
+		_deathNotificationPending = false;
+		canRelease = canRelease || _releaseDeferred;
 	}
-
-	threadRegistry().unregisterEntry(shared_from_this());
+	attempt([&] {
+		if (canRelease) _scheduleRelease();
+		else resume();
+	});
+	attempt([&] { threadRegistry().unregisterEntry(self); });
+	// An active call still owns native state if its ordinary wake fails.
+	// Keep the self reference and prepared release until that call finishes.
+	if (failure) std::rethrow_exception(failure);
 };
 
 bool DarlingServer::Thread::isDead() const {
@@ -2189,6 +2222,7 @@ bool DarlingServer::Thread::isDead() const {
 void DarlingServer::Thread::_dispose(dtape_thread_t* thread) {
 	std::shared_ptr<Thread> retiredReference;
 	std::shared_ptr<KernelAsyncRunner> retiredRunner;
+	std::unique_ptr<PreparedKernelWork> retiredRelease;
 	{
 		std::unique_lock lock(_rwlock);
 		// Exec can retire an old thread or discard an unpublished candidate
@@ -2197,6 +2231,7 @@ void DarlingServer::Thread::_dispose(dtape_thread_t* thread) {
 		_dtapeThread = nullptr;
 		retiredReference = std::move(_selfReference);
 		retiredRunner = std::move(_kernelAsyncRunner);
+		retiredRelease = std::move(_primaryRelease);
 	}
 	// Optional lifecycle diagnostics cannot prevent ownership retirement.
 	try {
@@ -2206,10 +2241,30 @@ void DarlingServer::Thread::_dispose(dtape_thread_t* thread) {
 };
 
 void DarlingServer::Thread::_scheduleRelease() {
-	if (_kernelAsyncRunner) {
-		// Async runners reserved this exact reference-release job before
-		// native creation. Temporary retirement cannot allocate another runner.
-		postKernelCleanup(std::move(_kernelAsyncRunner->cleanup));
+	std::unique_ptr<PreparedKernelWork> work;
+	bool prepared = false;
+	{
+		std::unique_lock lock(_rwlock);
+		if (_releaseScheduled) return;
+		// Native dying and the scheduler/impersonator still use this pointer.
+		// Their completion paths retry after publishing that use has ended.
+		if (_deathNotificationPending || _running) {
+			_releaseDeferred = true;
+			return;
+		}
+		_releaseDeferred = false;
+		_releaseScheduled = true;
+		if (_kernelAsyncRunner) {
+			work = std::move(_kernelAsyncRunner->cleanup);
+			prepared = true;
+		} else if (_primaryReleasePrepared) {
+			work = std::move(_primaryRelease);
+			prepared = true;
+		}
+	}
+	if (prepared) {
+		// A duplicate request has an empty node and cannot release twice.
+		postKernelCleanup(std::move(work));
 		return;
 	}
 	// schedule the duct-taped thread to be released
@@ -2219,26 +2274,32 @@ void DarlingServer::Thread::_scheduleRelease() {
 		threadLog.debug() << *this << ": scheduling release" << threadLog.endLog;
 	} catch (...) {
 	}
-	kernelAsync([self = shared_from_this()]() {
-		if (self->_s2cPerformSempahore) {
-			dtape_semaphore_destroy(self->_s2cPerformSempahore);
-			self->_s2cPerformSempahore = nullptr;
-		}
-		if (self->_s2cReplySempahore) {
-			dtape_semaphore_destroy(self->_s2cReplySempahore);
-			self->_s2cReplySempahore = nullptr;
-		}
-		if (self->_s2cInterruptEnterSemaphore) {
-			dtape_semaphore_destroy(self->_s2cInterruptEnterSemaphore);
-			self->_s2cInterruptEnterSemaphore = nullptr;
-		}
-		if (self->_s2cInterruptExitSemaphore) {
-			dtape_semaphore_destroy(self->_s2cInterruptExitSemaphore);
-			self->_s2cInterruptExitSemaphore = nullptr;
-		}
-		dtape_thread_release(self->_dtapeThread);
-	});
+	try {
+		kernelAsync([self = shared_from_this()] { self->_releasePrimaryResources(); });
+	} catch (...) {
+		// Strong admission rejects this fallback without accepting its job.
+		std::unique_lock lock(_rwlock);
+		_releaseScheduled = false;
+		_releaseDeferred = true;
+		throw;
+	}
 };
+
+void DarlingServer::Thread::_releasePrimaryResources() {
+	dtape_semaphore_t* semaphores[4];
+	dtape_thread_t* native;
+	{
+		std::unique_lock lock(_rwlock);
+		semaphores[0] = std::exchange(_s2cPerformSempahore, nullptr);
+		semaphores[1] = std::exchange(_s2cReplySempahore, nullptr);
+		semaphores[2] = std::exchange(_s2cInterruptEnterSemaphore, nullptr);
+		semaphores[3] = std::exchange(_s2cInterruptExitSemaphore, nullptr);
+		native = _dtapeThread;
+	}
+	for (auto* semaphore : semaphores) if (semaphore) dtape_semaphore_destroy(semaphore);
+	// Retain the pointer until the exact native object's final disposal.
+	if (native) dtape_thread_release(native);
+}
 
 void DarlingServer::Thread::_handleInterruptEnterForCurrentThread(bool transparent) {
 	// FIXME: this currently does not work properly if the thread was suspended waiting for a lock

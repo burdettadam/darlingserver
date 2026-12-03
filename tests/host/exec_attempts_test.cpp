@@ -28,6 +28,7 @@
 #include <dirent.h>
 #include <poll.h>
 #include <unistd.h>
+#include "../../internal-include/darlingserver/prepared-kernel-work.hpp"
 #if EXEC_READABLE_OBJECT
 #include <darlingserver/readable-object.hpp>
 #endif
@@ -186,6 +187,7 @@ namespace DarlingServer {
 using EternalID = uint64_t;
 static EternalID nextIdentity = 100;
 struct Process;
+struct KernelAsyncRunner;
 #if !EXEC_READABLE_OBJECT
 struct FD {
     int value;
@@ -199,6 +201,8 @@ struct Thread {
     bool _dead = false;
     std::shared_ptr<Process> _process;
     std::shared_ptr<Thread> _selfReference;
+    std::shared_ptr<KernelAsyncRunner> _kernelAsyncRunner;
+    std::unique_ptr<PreparedKernelWork> _primaryRelease;
     dtape_thread_t* _dtapeThread = nullptr;
     uintptr_t _cancelMarkedAddress = 1;
     dtape_semaphore_t *_s2cPerformSempahore = nullptr, *_s2cReplySempahore = nullptr;
@@ -217,6 +221,7 @@ struct Thread {
     void _dispose(dtape_thread_t*);
     template<class T> void deactivateCall(T) { ++deactivations; }
     static void kernelAsync(std::function<void()> function) { function(); }
+    static void postKernelCleanup(std::unique_ptr<PreparedKernelWork> work) noexcept { if (work) work->_function(); }
 };
 namespace CodeSigning {
 static unsigned darlingFlagsKeptAcrossExec(unsigned flags) { return flags; }
@@ -242,6 +247,7 @@ struct Process: std::enable_shared_from_this<Process> {
     const EternalID _eid = nextIdentity++;
     std::weak_ptr<Process> _parentProcess;
     std::shared_ptr<Process> _selfReference;
+    std::unique_ptr<PreparedKernelWork> _primaryRelease;
     std::vector<int> _kqchannels;
     ExecAttemptID _lastExecAttempt = 0;
     ExecAttemptID _activeExecAttempt = 0;
@@ -282,6 +288,7 @@ struct Process: std::enable_shared_from_this<Process> {
     int cancelExecCheckout(uint64_t, ExecAttemptID);
 #endif
     void notifyDead();
+    void _releasePrimaryResources();
     static const char* architectureToString(Architecture) { return "native"; }
     int id() const { return _nspid; }
     int nsid() const { return _nspid; }

@@ -231,13 +231,19 @@ case $test in
 			-DTHREAD_REGISTRATION_INC="\"$work/thread_registration.inc\"" \
 			-o "$work/t" "$here/host/thread_registration_test.cpp"
 		;;
+	ordinary_lifetime)
+		sh "$here/host/ordinary-lifetime-inc.sh" "$root" "$work/ordinary_lifetime.inc"
+		$cxx -I"$here/host/registry-stubs" $flags -pthread \
+			-DORDINARY_LIFETIME_INC="\"$work/ordinary_lifetime.inc\"" \
+			-o "$work/t" "$here/host/ordinary_lifetime_test.cpp"
+		;;
 	microthread_migration)
 		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"
 		# Optimized ucontext migration is the contract; ASan requires a different fiber protocol.
 		$cxx -std=c++17 -O2 -g -pthread -DMICROTHREAD_INC="\"$work/microthread.inc\"" \
 			-o "$work/t" "$here/host/${test}_test.cpp"
 		;;
-	kernel_cleanup|kernel_async)
+	kernel_cleanup|kernel_async|ordinary_lifetime_scheduler)
 		kernel_control_name=$(printf '%s' "$test" | tr _ -)
 		sh "$here/host/${kernel_control_name}-inc.sh" "$root" "$work/${test}.inc"
 		libsimple_root=$(cd "${LIBSIMPLE_ROOT:-$root/../../libsimple}" && pwd)
@@ -249,6 +255,8 @@ case $test in
 			if grep -q '^struct DarlingServer::KernelAsyncRunner ' "$root/src/thread.cpp"; then
 				kernel_control_flags="$kernel_control_flags -DKERNEL_ASYNC_PREPARED=1"
 			fi
+		elif [ "$test" = ordinary_lifetime_scheduler ]; then
+			kernel_control_flags="-DORDINARY_LIFETIME_SCHEDULER_INC=\"$work/${test}.inc\""
 		fi
 		echo '#define LIBEXEC_PATH "/usr/local/libexec/darling"' > "$work/darling-config.h"
 		# Like microthread_migration this uses native ucontext, not ASan's

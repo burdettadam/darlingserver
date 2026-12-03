@@ -29,6 +29,7 @@ inline std::atomic<unsigned> liveFixtureStacks{0};
 #endif
 #if KERNEL_ASYNC_CONTROL
 using dtape_thread_t = void;
+struct dtape_semaphore_t;
 // Real Stream flush/destruction is tested by logging_test. This seam injects
 // constructor/formatting failures into the actual Thread lifecycle expressions.
 inline std::atomic<unsigned> fixtureLogFailure{0}, fixtureLogFailures{0};
@@ -133,6 +134,8 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	bool _registeredWithProcess = false;
 	std::function<void()> _preparedSchedule;
 	std::shared_ptr<KernelAsyncRunner> _kernelAsyncRunner;
+	std::unique_ptr<PreparedKernelWork> _primaryRelease;
+	bool _primaryReleasePrepared = false;
 	struct UninitializedKernelThreadConstructorTag {};
 	Thread(UninitializedKernelThreadConstructorTag);
 	~Thread() noexcept(false);
@@ -145,16 +148,17 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	Thread(KernelThreadConstructorTag);
 	std::shared_ptr<Thread> _selfReference;
 	uintptr_t _cancelMarkedAddress = 0;
-	void* _s2cPerformSempahore = nullptr;
-	void* _s2cReplySempahore = nullptr;
-	void* _s2cInterruptEnterSemaphore = nullptr;
-	void* _s2cInterruptExitSemaphore = nullptr;
+	dtape_semaphore_t* _s2cPerformSempahore = nullptr;
+	dtape_semaphore_t* _s2cReplySempahore = nullptr;
+	dtape_semaphore_t* _s2cInterruptEnterSemaphore = nullptr;
+	dtape_semaphore_t* _s2cInterruptExitSemaphore = nullptr;
 	static void kernelAsync(std::function<void()>);
 	static void kernelSync(std::function<void()>);
 	static void _runKernelAsync(std::shared_ptr<Thread>);
 	void startKernelThread(std::function<void()>);
 	void terminate();
 	void _dispose(void*);
+	void _releasePrimaryResources();
 #endif
 #endif
 	ucontext_t _resumeContext{}, _topContext{}, _syscallReturnHereDuringInterrupt{};
@@ -162,6 +166,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	std::function<void()> _interruptedContinuation;
 	libsimple_lock_t* _unlockMeWhenSuspending = nullptr;
 	bool _suspended = false, _running = false, _terminating = false, _dead = false;
+	bool _deathNotificationPending = false, _releaseDeferred = false, _releaseScheduled = false;
 	bool _pendingCallOverride = false, _handlingInterruptedCall = false;
 	bool _didSyscallReturnDuringInterrupt = false, _interruptedForSignal = false;
 	unsigned _bsdReturnValue = 0;
@@ -185,6 +190,13 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	static void syscallReturn(int code);
 	static void _handleInterruptEnterForCurrentThread(bool transparent);
 	void doWork();
+#if ORDINARY_LIFETIME_SCHEDULER_CONTROL
+	std::shared_ptr<Thread> _impersonating;
+	void impersonate(std::shared_ptr<Thread>);
+	void _deferLocked(bool, std::unique_lock<std::shared_mutex>&);
+	void _undeferLocked(std::unique_lock<std::shared_mutex>&);
+	static void drainFixture();
+#endif
 	void suspend(std::function<void()> continuation = nullptr, libsimple_lock_t* unlock = nullptr);
 	void setupKernelThread(std::function<void()> continuation);
 	void jumpToResume(void*, size_t);
@@ -198,7 +210,10 @@ struct Thread: std::enable_shared_from_this<Thread> {
 #endif
 };
 struct Server {
-#if KERNEL_CLEANUP_CONTROL
+#if ORDINARY_LIFETIME_SCHEDULER_CONTROL
+	static Server& sharedInstance() { static Server server; return server; }
+	void scheduleThread(std::shared_ptr<Thread>);
+#elif KERNEL_CLEANUP_CONTROL
 	using PreparedThread = WorkQueue<std::shared_ptr<Thread>>::PreparedItem;
 	WorkQueue<std::shared_ptr<Thread>> _workQueue{[](std::shared_ptr<Thread> thread) { thread->doWork(); }};
 	static Server& sharedInstance() { static Server* server = new Server; return *server; }

@@ -129,6 +129,7 @@ namespace DarlingServer {
 		EternalID _eid = UINT64_MAX;
 		void _setEternalID(EternalID id) { _eid = id; }
 		std::shared_ptr<Process> _selfReference;
+		std::unique_ptr<PreparedKernelWork> _primaryRelease;
 
 		ID _pid;
 		NSID _nspid;
@@ -166,6 +167,7 @@ namespace DarlingServer {
 			bool _forkChild = false;
 			NSID _forkParentNSID = 0;
 			bool _initializationAttempted = false;
+			bool _initializationComplete = false, _committed = false;
 			void _rollback() noexcept;
 		public:
 			PendingRegistration() = default;
@@ -179,6 +181,7 @@ namespace DarlingServer {
 		static PendingRegistration prepare(ID, NSID, Architecture, FD pipe = FD(), bool forkChild = false, NSID forkParentNSID = 0);
 		void _initialize(bool, NSID);
 		void _dispose(dtape_task_t*);
+		void _releasePrimaryResources();
 #endif
 	};
 

@@ -189,6 +189,9 @@ namespace DarlingServer {
 		std::array<uint8_t, 16> _executableUuid = {};
 		bool _dead = false;
 		std::shared_ptr<Process> _selfReference = nullptr;
+		// Weak-capturing primary release, prepared before acquisition and kept
+		// through publication. Death or rollback supplies the strong owner.
+		std::unique_ptr<PreparedKernelWork> _primaryRelease;
 		std::vector<uint32_t> _groups;
 
 		// code signing state; see `dserver_cs_state_t`
@@ -221,6 +224,7 @@ namespace DarlingServer {
 		std::shared_ptr<Thread> _pickS2CThread(void) const;
 
 		void _dispose(dtape_task_t* task);
+		void _releasePrimaryResources();
 
 		void _setEternalID(EternalID eid);
 
@@ -231,10 +235,11 @@ namespace DarlingServer {
 		class PendingRegistration {
 			friend class Process;
 			std::shared_ptr<Process> _process;
-			std::unique_ptr<PreparedKernelWork> _cleanup;
 			bool _forkChild = false;
 			NSID _forkParentNSID = 0;
 			bool _initializationAttempted = false;
+			bool _initializationComplete = false;
+			bool _committed = false;
 			void _rollback() noexcept;
 		public:
 			PendingRegistration() = default;

@@ -9,6 +9,10 @@ for method in notifyCheckin noteExecCheckout noteExecFailed notifyDead credentia
     sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
         "DarlingServer::Process::$method" >> "$work/process.inc"
 done
+if grep -q '^void DarlingServer::Process::_releasePrimaryResources(' "$source_root/src/process.cpp"; then
+    sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
+        DarlingServer::Process::_releasePrimaryResources >> "$work/process.inc"
+fi
 protocol=0
 image_protocol=0
 readable_object=0

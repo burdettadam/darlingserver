@@ -210,11 +210,12 @@ not a full server build or guest-runtime qualification.
 ## Remaining callers and limits
 
 Strong admission does not make every caller able to tolerate submission
-failure. Normal Process death and ordinary Thread death still use allocating
-general submission. Migrating their
-reference/semaphore cleanup requires preparing the corresponding release
-ownership before resource acquisition and matching lifetime tests. This unit
-changes only async runner retirement to its already prepared cleanup job.
+failure. This unit changes async runner retirement to its already prepared
+cleanup job. The subsequent
+[ordinary primary-release unit](ordinary-lifetime-ownership.md) prepares ordinary
+Process and Thread reference/semaphore release before native acquisition and
+retains that ownership through publication. Ordinary active-call wakes and
+Process-owned channel destruction still have independent allocation limits.
 It does not route arbitrary waiting jobs onto the cleanup lane.
 The subsequent [fork-snapshot lifetime unit](fork-snapshot-lifetime.md) prepares
 its retained-task release before acquisition and removes that remaining

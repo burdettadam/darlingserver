@@ -72,23 +72,27 @@ DarlingServer::Process::PendingRegistration DarlingServer::Process::prepare(ID i
 	// Allocate this owner and dispatch node before acquiring any dtape object.
 	// The callback context stays owned until final task disposal, even when
 	// releasing our reference is not itself the final task release.
-	pending._cleanup = Thread::prepareKernelCleanup([process = pending._process] {
-		auto* semaphore = std::exchange(process->_dtapeForkWaitSemaphore, nullptr);
-		if (semaphore) dtape_semaphore_destroy(semaphore);
-		if (process->_dtapeTask) dtape_task_release(process->_dtapeTask);
+	pending._process->_primaryRelease = Thread::prepareKernelCleanup([weakProcess = std::weak_ptr<Process>(pending._process)] {
+		auto process = weakProcess.lock();
+		if (!process) std::terminate();
+		process->_releasePrimaryResources();
 	});
 	return pending;
 }
 
 void DarlingServer::Process::PendingRegistration::_rollback() noexcept {
-	if (_cleanup && _process && _process->_dtapeTask) {
-		// No registry has published this Process. The retained context is
-		// retired by _dispose, not merely when the release callback returns.
-		_process->_dead = true;
-		_process->_selfReference = _process;
-		Thread::postKernelCleanup(std::move(_cleanup));
+	std::unique_ptr<PreparedKernelWork> work;
+	bool release = false;
+	if (!_committed && _process) {
+		std::unique_lock lock(_process->_rwlock);
+		work = std::move(_process->_primaryRelease);
+		if (work && _process->_dtapeTask) {
+			_process->_dead = true;
+			_process->_selfReference = _process;
+			release = true;
+		}
 	}
-	_cleanup.reset();
+	if (release) Thread::postKernelCleanup(std::move(work));
 	_process.reset();
 }
 
@@ -100,27 +104,29 @@ DarlingServer::Process::PendingRegistration& DarlingServer::Process::PendingRegi
 	if (this != &other) {
 		_rollback();
 		_process = std::move(other._process);
-		_cleanup = std::move(other._cleanup);
 		_forkChild = other._forkChild;
 		_forkParentNSID = other._forkParentNSID;
 		_initializationAttempted = other._initializationAttempted;
+		_initializationComplete = other._initializationComplete;
+		_committed = other._committed;
 	}
 	return *this;
 }
 
 void DarlingServer::Process::PendingRegistration::initialize(EternalID reservedID) {
-	if (!_process || !_cleanup || _initializationAttempted) {
+	if (!_process || !_process->_primaryRelease || _initializationAttempted) {
 		throw std::logic_error("Invalid pending Process initialization");
 	}
 	_initializationAttempted = true;
 	_process->_setEternalID(reservedID);
 	_process->_initialize(_forkChild, _forkParentNSID);
+	_initializationComplete = true;
 }
 
 void DarlingServer::Process::PendingRegistration::commit() noexcept {
 	if (!_process) return;
-	if (!_initializationAttempted || !_process->_dtapeTask || !_process->_dtapeForkWaitSemaphore) std::terminate();
-	_cleanup.reset();
+	if (!_initializationComplete) std::terminate();
+	_committed = true;
 }
 
 void DarlingServer::Process::_initialize(bool forkChild, NSID forkParentNSID) {
@@ -262,7 +268,11 @@ DarlingServer::Process::Process(KernelProcessConstructorTag tag):
 };
 
 DarlingServer::Process::~Process() {
-	processLog.info() << *this << ": process being destroyed" << processLog.endLog;
+	try {
+		processLog.info() << *this << ": process being destroyed" << processLog.endLog;
+	} catch (...) {
+		// Optional diagnostics cannot prevent ownership retirement.
+	}
 	_closeMapsDescriptor();
 	_closeSmapsDescriptor();
 };
@@ -1748,37 +1758,51 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 };
 
 void DarlingServer::Process::notifyDead() {
+	auto self = shared_from_this();
 	decltype(_threads) threads;
+	decltype(_kqchannels) retiredChannels;
 	decltype(_pendingExecAttempts) retiredAttempts;
 	std::shared_ptr<Filesystem::ReadableObject> retiredImage;
+	struct ReleaseOnExit {
+		std::unique_ptr<PreparedKernelWork> work;
+		~ReleaseOnExit() { Thread::postKernelCleanup(std::move(work)); }
+	} release;
+	dtape_task_t* native = nullptr;
 	{
 		std::unique_lock lock(_rwlock);
 		if (_dead) {
 			return;
 		}
 
-		processLog.info() << *this << ": process dying" << processLog.endLog;
+		try {
+			processLog.info() << *this << ": process dying" << processLog.endLog;
+		} catch (...) {
+		}
+		_selfReference = self;
 		_dead = true;
+		native = _dtapeTask;
+		release.work = std::move(_primaryRelease);
 		_pendingExecAttempts.swap(retiredAttempts);
 		_activeExecAttempt = 0;
 		retiredImage = std::move(_activeExecImage);
 		_execReplacementReady = false;
-		threads = _threads;
-
-		// clear out all kqchannels we own
-		_kqchannels.clear();
+		// A dead Process cannot accept a new Thread. Transfer the weak map
+		// without allocating; delayed Thread destructors accept retired slots.
+		_threads.swap(threads);
+		_kqchannels.swap(retiredChannels);
 	}
 
-	// keep ourselves alive until the duct-taped context is done
-	_selfReference = shared_from_this();
-
-	// a dead process holds no IOSurfaces
-	IOSurfaceRegistry::sharedInstance().forgetProcess(id());
-
-	// TODO: get exit status
-	_notifyListeningKqchannels(NOTE_EXIT, 0);
-
-	dtape_task_dying(_dtapeTask);
+	std::exception_ptr failure;
+	auto attempt = [&failure](auto&& operation) {
+		try { operation(); }
+		catch (...) { if (!failure) failure = std::current_exception(); }
+	};
+	// Last channel owners are released outside the Process lock, before the
+	// existing NOTE_EXIT -> native dying -> Thread notification sequence.
+	attempt([&] { retiredChannels.clear(); });
+	attempt([&] { IOSurfaceRegistry::sharedInstance().forgetProcess(id()); });
+	attempt([&] { _notifyListeningKqchannels(NOTE_EXIT, 0); });
+	attempt([&] { dtape_task_dying(native); });
 
 	// notify all our threads that we're dead
 	for (auto [id, maybeThread]: threads) {
@@ -1786,29 +1810,22 @@ void DarlingServer::Process::notifyDead() {
 		if (!thread) {
 			continue;
 		}
-		thread->notifyDead();
+		attempt([&] { thread->notifyDead(); });
 	}
 
-	// schedule the duct-taped task to be released
-	// dtape_thread_release needs a microthread context, so we call it within a kernel microthread
-	// also destroy the fork-wait semaphore here
-	Thread::kernelAsync([self = shared_from_this()]() {
-		dtape_semaphore_t* forkWaitSemaphore = nullptr;
-		{
-			std::unique_lock lock(self->_rwlock);
-			forkWaitSemaphore = self->_dtapeForkWaitSemaphore;
-			self->_dtapeForkWaitSemaphore = nullptr;
-		}
-		if (forkWaitSemaphore) {
-			dtape_semaphore_destroy(forkWaitSemaphore);
-		}
-		dtape_task_release(self->_dtapeTask);
-	});
-
-	processRegistry().unregisterEntry(shared_from_this());
+	if (release.work) {
+		Thread::postKernelCleanup(std::move(release.work));
+	} else {
+		// Kernel bootstrap objects retain their historical dispatch path.
+		attempt([&] { Thread::kernelAsync([self] { self->_releasePrimaryResources(); }); });
+	}
+	attempt([&] { processRegistry().unregisterEntry(self); });
+	if (failure) std::rethrow_exception(failure);
 };
 
 void DarlingServer::Process::_dispose(dtape_task_t* task) {
+	std::shared_ptr<Process> retiredReference;
+	std::unique_ptr<PreparedKernelWork> retiredRelease;
 	{
 		std::unique_lock lock(_rwlock);
 		// Exec replaces the task while retaining this Process context. Destroying
@@ -1817,9 +1834,22 @@ void DarlingServer::Process::_dispose(dtape_task_t* task) {
 			return;
 		}
 		_dtapeTask = nullptr;
+		retiredReference = std::move(_selfReference);
+		retiredRelease = std::move(_primaryRelease);
 	}
-	_selfReference = nullptr;
 };
+
+void DarlingServer::Process::_releasePrimaryResources() {
+	dtape_semaphore_t* semaphore;
+	dtape_task_t* native;
+	{
+		std::unique_lock lock(_rwlock);
+		semaphore = std::exchange(_dtapeForkWaitSemaphore, nullptr);
+		native = _dtapeTask;
+	}
+	if (semaphore) dtape_semaphore_destroy(semaphore);
+	if (native) dtape_task_release(native);
+}
 
 bool DarlingServer::Process::isDead() const {
 	std::shared_lock lock(_rwlock);

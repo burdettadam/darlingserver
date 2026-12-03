@@ -90,6 +90,7 @@ struct Process {
 	std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
 	void* _dtapeTask = this;
 	unsigned deaths = 0;
+	bool _dead = false;
 	pid_t id() const { return getpid(); }
 	pid_t nsid() const { return getpid(); }
 	void notifyDead() { ++deaths; }
@@ -110,11 +111,15 @@ public:
 	bool _registeredWithProcess = false, _dead = false, _terminating = false;
 	std::shared_ptr<Thread> _selfReference;
 	std::shared_ptr<KernelAsyncRunner> _kernelAsyncRunner;
+	std::unique_ptr<PreparedKernelWork> _primaryRelease;
+	bool _primaryReleasePrepared = false;
+	bool _running = false, _deathNotificationPending = false, _releaseDeferred = false, _releaseScheduled = false;
 	class PendingRegistration {
 		friend class Thread;
 		std::shared_ptr<Thread> _thread;
 		std::unique_ptr<PreparedKernelWork> _cleanup;
 		bool _initializationAttempted = false;
+		bool _initializationComplete = false, _committed = false;
 		void _rollback() noexcept;
 	public:
 		PendingRegistration() = default;
@@ -134,6 +139,7 @@ public:
 	void registerWithProcess();
 	void _dispose(dtape_thread_t*);
 	void _scheduleRelease();
+	void _releasePrimaryResources();
 	void _setEternalID(EternalID id) { _eid = id; }
 	EternalID eternalID() const { return _eid; }
 	pid_t id() const { return _tid; }
@@ -146,6 +152,7 @@ public:
 	inline static PreparedKernelWork* last = nullptr;
 	inline static unsigned posts = 0;
 	static void postKernelCleanup(std::unique_ptr<PreparedKernelWork> work) noexcept {
+		if (!work) return;
 		auto* item = work.release();
 		if (last) last->_next = item; else first = item;
 		last = item;
@@ -289,6 +296,7 @@ static void retire(std::shared_ptr<Thread>& thread) {
 	thread->_selfReference = thread;
 	thread->_scheduleRelease();
 	thread.reset();
+	Thread::drain();
 }
 template<class Function> static bool rejects(Function function, int expected) {
 	try { function(); return false; }

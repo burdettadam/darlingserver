@@ -13,6 +13,7 @@ awk '
 	/^void DarlingServer::Thread::registerWithProcess\(/ ||
 	/^DarlingServer::Thread::~Thread\(/ ||
 	/^void DarlingServer::Thread::_dispose\(/ ||
+	/^void DarlingServer::Thread::_releasePrimaryResources\(/ ||
 	/^void DarlingServer::Thread::_scheduleRelease\(/ { on = 1; ++found }
 	on { print }
 	on && /^};?$/ { on = 0 }

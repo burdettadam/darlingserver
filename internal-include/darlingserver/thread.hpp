@@ -94,6 +94,13 @@ namespace DarlingServer {
 		// General async runners retain their scheduling slot and release job
 		// until exact native disposal, including temporary runner retirement.
 		std::shared_ptr<KernelAsyncRunner> _kernelAsyncRunner;
+		// Installed before native acquisition, retained through registration,
+		// and transferred once when primary reference release becomes safe.
+		std::unique_ptr<PreparedKernelWork> _primaryRelease;
+		bool _primaryReleasePrepared = false;
+		bool _deathNotificationPending = false;
+		bool _releaseDeferred = false;
+		bool _releaseScheduled = false;
 		bool _suspended = false;
 		ucontext_t _resumeContext;
 		ucontext_t _topContext;
@@ -200,6 +207,7 @@ namespace DarlingServer {
 
 		void _dispose(dtape_thread_t* thread);
 		void _scheduleRelease();
+		void _releasePrimaryResources();
 		static void _runKernelAsync(std::shared_ptr<Thread> self);
 
 		static void _handleInterruptEnterForCurrentThread(bool transparent);
@@ -221,8 +229,9 @@ namespace DarlingServer {
 		class PendingRegistration {
 			friend class Thread;
 			std::shared_ptr<Thread> _thread;
-			std::unique_ptr<PreparedKernelWork> _cleanup;
 			bool _initializationAttempted = false;
+			bool _initializationComplete = false;
+			bool _committed = false;
 			void _rollback() noexcept;
 		public:
 			PendingRegistration() = default;

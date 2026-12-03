@@ -39,7 +39,9 @@ the actual `_dispose` callback, and posts the already prepared cleanup. Its
 semaphore is destroyed before the owning task reference is released. Returning
 from the cleanup callable does not destroy a Process if another dtape reference
 still exists. Move assignment retires the previous pending owner; commit
-disarms cleanup for successful registration.
+disarms the pending guard's rollback responsibility. The following
+[ordinary primary-release unit](ordinary-lifetime-ownership.md) keeps the prepared
+job on the Process through publication for later death notification.
 
 The exact selected parent task has a separate prepared release job, allocated
 before retention. It retains the parent Process context and posts only after
@@ -138,8 +140,10 @@ that has already retired. Kernel bootstrap registration remains separate.
 The following [general async ownership unit](kernel-async-ownership.md) removes
 allocating callable copies after acceptance and stages worker ownership before
 native acquisition. The subsequent [fork-snapshot lifetime unit](fork-snapshot-lifetime.md)
-adds prepared disposal for captured task references. Ordinary death
-notification still needs independent preparation for submission failure.
+adds prepared disposal for captured task references. The subsequent
+[ordinary primary-release unit](ordinary-lifetime-ownership.md) preserves that
+prepared ownership through normal Process and Thread death. Ordinary active-call
+wakes and Process-owned channel destruction retain separate allocation limits.
 General callbacks are not routed onto the
 narrow cleanup lane. Actual guest execution and authenticated native
 fork-birth/first-operation guarantees remain unqualified.

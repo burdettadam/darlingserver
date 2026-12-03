@@ -15,7 +15,8 @@ if grep -q '^DarlingServer::Process::PendingRegistration DarlingServer::Process:
 		/^DarlingServer::Process::PendingRegistration::~PendingRegistration\(/ ||
 		/^DarlingServer::Process::PendingRegistration& DarlingServer::Process::PendingRegistration::operator=/ ||
 		/^void DarlingServer::Process::_initialize\(/ ||
-		/^void DarlingServer::Process::_dispose\(/ { on = 1 }
+		/^void DarlingServer::Process::_dispose\(/ ||
+		/^void DarlingServer::Process::_releasePrimaryResources\(/ { on = 1 }
 		on { print }
 		on && /^};?$/ { on = 0 }
 	' "$1/src/process.cpp" >> "$2"

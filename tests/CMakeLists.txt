@@ -296,6 +296,20 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/ordinary_lifetime.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh ${host}/ordinary-lifetime-inc.sh ${root} ${gen}/ordinary_lifetime.inc
+	DEPENDS ${host}/ordinary-lifetime-inc.sh ${root}/src/process.cpp ${root}/src/thread.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/ordinary_lifetime_scheduler.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh ${host}/ordinary-lifetime-scheduler-inc.sh ${root} ${gen}/ordinary_lifetime_scheduler.inc
+	DEPENDS ${host}/ordinary-lifetime-scheduler-inc.sh ${host}/microthread-inc.sh ${host}/extract-static.sh ${root}/src/thread.cpp
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/kernel_cleanup.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh ${host}/kernel-cleanup-inc.sh ${root} ${gen}/kernel_cleanup.inc
@@ -386,6 +400,17 @@ dserver_host_test(thread_registration SOURCES ${host}/thread_registration_test.c
 target_include_directories(dserver_thread_registration_test BEFORE PRIVATE ${host}/registry-stubs)
 target_compile_definitions(dserver_thread_registration_test PRIVATE THREAD_REGISTRATION_INC="${gen}/thread_registration.inc" THREAD_TWO_PHASE=1)
 set_tests_properties(darlingserver_thread_registration PROPERTIES TIMEOUT 25)
+dserver_host_test(ordinary_lifetime SOURCES ${host}/ordinary_lifetime_test.cpp ${gen}/ordinary_lifetime.inc)
+target_include_directories(dserver_ordinary_lifetime_test BEFORE PRIVATE ${host}/registry-stubs)
+target_compile_definitions(dserver_ordinary_lifetime_test PRIVATE ORDINARY_LIFETIME_INC="${gen}/ordinary_lifetime.inc")
+set_tests_properties(darlingserver_ordinary_lifetime PROPERTIES TIMEOUT 45)
+dserver_host_test(ordinary_lifetime_scheduler SOURCES ${host}/ordinary_lifetime_scheduler_test.cpp
+	${gen}/ordinary_lifetime_scheduler.inc ${root}/../../libsimple/src/lock.c)
+target_include_directories(dserver_ordinary_lifetime_scheduler_test PRIVATE ${root}/../../libsimple/include)
+target_compile_options(dserver_ordinary_lifetime_scheduler_test PRIVATE -O2)
+target_compile_definitions(dserver_ordinary_lifetime_scheduler_test PRIVATE
+	ORDINARY_LIFETIME_SCHEDULER_INC="${gen}/ordinary_lifetime_scheduler.inc" LIBSIMPLE_LINUX=1)
+set_tests_properties(darlingserver_ordinary_lifetime_scheduler PROPERTIES TIMEOUT 35)
 
 dserver_host_test(microthread_migration SOURCES ${host}/microthread_migration_test.cpp ${gen}/microthread.inc)
 target_compile_options(dserver_microthread_migration_test PRIVATE -O2)

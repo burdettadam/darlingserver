@@ -21,4 +21,7 @@ sh "$here/extract-static.sh" "$root/src/thread.cpp" \
 	DarlingServer::Thread::startKernelThread DarlingServer::Thread::terminate \
 	DarlingServer::Thread::notifyDead DarlingServer::Thread::_dispose \
 	DarlingServer::Thread::_scheduleRelease >> "$out"
+if grep -q '^void DarlingServer::Thread::_releasePrimaryResources(' "$root/src/thread.cpp"; then
+	sh "$here/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::_releasePrimaryResources >> "$out"
+fi
 sh "$here/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::kernelSync > "$out.sync"

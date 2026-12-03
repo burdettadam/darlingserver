@@ -96,8 +96,9 @@ native fork/exec delivery, native allocator failure or package installation.
 The fixture's extra task retain checks reference independence; it does not
 establish all real Process/native callback lifetime behavior.
 
-Ordinary Thread and Process death still need their own prepared primary-release
-ownership. Process-owned Mach-port channel destruction still submits general
+The subsequent [ordinary primary-release unit](ordinary-lifetime-ownership.md)
+adds prepared ownership for normal Thread and Process reference/semaphore release.
+Ordinary active-call wakes remain separate. Process-owned Mach-port channel destruction still submits general
 async work, and process event delivery can allocate event storage. Those
 channel and NOTE_EXIT boundaries remain separate; this unit changes neither
 their ordering nor the held libkqueue work.
