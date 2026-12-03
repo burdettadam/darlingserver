@@ -44,8 +44,9 @@ typedef struct dserver_process_info {
 
 // The credentials RPC applies an operation to the caller's server-owned state.
 // GET uses two zero operands. Single-ID operations use first and require second
-// to be zero. Pair operations currently return EOPNOTSUPP; their intended
-// unchanged-ID operand is UINT32_MAX. See tests/credential-operations.md.
+// to be zero. Pair operations use first for the real ID and second for the
+// effective ID; UINT32_MAX leaves that operand unchanged. A successful pair
+// saves the resulting effective ID. See tests/credential-pairs.md.
 enum dserver_credential_operation {
 	dserver_credential_get = 0,
 	dserver_credential_setuid = 1,

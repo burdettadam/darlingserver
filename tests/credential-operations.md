@@ -2,6 +2,8 @@
 
 This experimental component branch adds a private server RPC for a coherent
 six-ID query and atomic `setuid`, `seteuid`, `setgid` and `setegid` transitions.
+The separately approved [pair contract](credential-pairs.md) adds `setreuid`
+and `setregid` at the same task credential boundary.
 It builds on the separately reviewed credential-state preparation. It does not
 complete credential activation or qualify an upstream sudo replacement.
 
@@ -18,8 +20,8 @@ fields are `uint32_t operation`, `first` and `second`. Operations are named in
 | 2 | `dserver_credential_seteuid` | New effective UID in `first`; `second` zero |
 | 3 | `dserver_credential_setgid` | New GID in `first`; `second` zero |
 | 4 | `dserver_credential_setegid` | New effective GID in `first`; `second` zero |
-| 5 | `dserver_credential_setreuid` | Reserved; currently unsupported |
-| 6 | `dserver_credential_setregid` | Reserved; currently unsupported |
+| 5 | `dserver_credential_setreuid` | Real UID in `first`; effective UID in `second` |
+| 6 | `dserver_credential_setregid` | Real GID in `first`; effective GID in `second` |
 
 The reply contains six `uint32_t` fields, in order: `real_uid`, `effective_uid`,
 `saved_uid`, `real_gid`, `effective_gid`, `saved_gid`. They describe one snapshot
@@ -32,10 +34,11 @@ boundary. No client-supplied credential tuple is authoritative.
 Unknown operations and nonzero reserved operands return `-EINVAL`. Single-ID
 operations reject `UINT32_MAX`: it is not an identity-setting operation's
 unchanged sentinel. Other 32-bit IDs, including the conventional unsigned
-representation of `nobody` (`UINT32_MAX - 1`), remain valid. The reserved pair
-operations return `-EOPNOTSUPP` without mutation, including when either operand
-is `UINT32_MAX`. Clients must not route the existing libc pair wrappers through
-these unimplemented operations.
+representation of `nobody` (`UINT32_MAX - 1`), remain valid. Pair operations
+use `UINT32_MAX` to leave an individual operand unchanged. Their approved
+authorization and saved-ID behavior are recorded in
+[credential-pairs.md](credential-pairs.md); matching clients must use a single
+pair RPC rather than composing effective-only setters.
 
 ## Implemented transitions
 
@@ -79,16 +82,18 @@ runs outside the Process lock because task disposal can reenter the Process.
 Its managed RPC runs in a kernel microthread, where reference cleanup can
 perform IPC teardown. The caller holds the Process alive for the operation.
 
-## Deliberately incomplete pair operations
+## Approved paired saved-ID rule
 
 Apple's public [setreuid][setreuid] and [setregid][setregid] manuals describe
 real/effective assignments, swaps and `-1` operands, but do not specify how the
 saved IDs change. The [POSIX pair specification][posix-pair] supplies a saved-ID
 rule, but it does not establish that Darwin's extensions use that rule.
-Those operations therefore remain reserved and fail explicitly, rather than
-silently inventing saved-ID behavior. No undocumented compatibility rule is
-implemented here. Existing libc pair wrappers remain a separate unresolved
-component and must not be presented as fixed by this branch.
+The native public-API matrix and explicit 2026-12-03 development approval now
+support the isolated [pair inference](credential-pairs.md): after a successful
+atomic pair, saved becomes the resulting effective ID. The evidence limits,
+conservative real-ID permission boundary, historical unsupported-test receipt,
+matching client requirements and independent runtime gates are recorded there.
+Backend support alone does not qualify the client wrappers or guest runtime.
 
 ## Tests and activation boundary
 

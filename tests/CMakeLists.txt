@@ -41,6 +41,10 @@ target_include_directories(dserver_task_credentials_test BEFORE PRIVATE ${host}/
 target_compile_options(dserver_task_credentials_test PRIVATE -std=gnu11)
 
 add_test(NAME darlingserver_credential_operations COMMAND dserver_task_credentials_test operations)
+dserver_host_test(credential_pairs SOURCES ${host}/credential_pairs_test.c ${root}/duct-tape/src/task-credentials.c)
+target_include_directories(dserver_credential_pairs_test BEFORE PRIVATE ${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
+target_compile_options(dserver_credential_pairs_test PRIVATE -std=gnu11)
+set_tests_properties(darlingserver_credential_pairs PROPERTIES TIMEOUT 25)
 add_test(NAME darlingserver_credential_taint COMMAND dserver_task_credentials_test taint)
 add_test(NAME darlingserver_credential_token_readers COMMAND dserver_task_credentials_test readers)
 set_tests_properties(darlingserver_credential_token_readers PROPERTIES TIMEOUT 25)

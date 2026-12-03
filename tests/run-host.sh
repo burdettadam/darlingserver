@@ -12,7 +12,7 @@
 #              (tests/host/extract-function.py) against stand-in types (tests/host/call_stubs.hpp).
 #   system_config  links <source-root>/src/system-config.cpp and duct-tape/src/csr.c, compiled unchanged;
 #              <sys/csr.h> comes from the imported XNU headers.
-#   task_credentials / task_credential_tokens / credential_operations / credential_token_readers / credential_taint
+#   task_credentials / task_credential_tokens / credential_operations / credential_pairs / credential_token_readers / credential_taint
 #              link the real task credential state with a pthread task lock.
 #   task_construction uses actual task creation/attachment and credentials with host IPC/VM objects.
 #   process_credentials links that implementation to the real Process::credentials method,
@@ -79,7 +79,7 @@ case $test in
 			-I"$root/duct-tape/include" -I"$root/include" -DTASK_CONSTRUCTION_INC="\"$work/task_construction.inc\"" \
 			-o "$work/t" "$here/host/task_construction_test.c" "$root/duct-tape/src/task-credentials.c"
 		;;
-	task_credentials|task_credential_tokens|credential_operations|credential_token_readers|credential_taint)
+	task_credentials|task_credential_tokens|credential_operations|credential_pairs|credential_token_readers|credential_taint)
 		credential_test_source=$test
 		if [ "$test" = credential_operations ]; then credential_test_source=task_credentials; arg=operations; fi
 		if [ "$test" = credential_token_readers ]; then credential_test_source=task_credentials; arg=readers; fi

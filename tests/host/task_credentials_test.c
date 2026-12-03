@@ -281,10 +281,13 @@ static void test_typed_operations(void) {
 			dtape_credential_invalid, elevated},
 		{"single-ID operations reject their reserved operand", elevated, dserver_credential_setuid, 502, 1,
 			dtape_credential_invalid, elevated},
-		{"setreuid remains explicitly unsupported pending its full contract", elevated, dserver_credential_setreuid, UINT32_MAX, 501,
-			dtape_credential_unsupported, elevated},
-		{"setregid remains explicitly unsupported pending its full contract", elevated, dserver_credential_setregid, 20, UINT32_MAX,
-			dtape_credential_unsupported, elevated},
+		// Intentional unsupported expectations at 1eb530e4 are retained in the
+		// old-contract receipt in credential-pairs.md. This is explicit activation
+		// of the approved pair contract; the denial and invalid-input rows stay.
+		{"setreuid commits the approved real/effective/saved pair contract", elevated, dserver_credential_setreuid, UINT32_MAX, 501,
+			dtape_credential_success, {501, 501, 501, 20, 80, 80}},
+		{"setregid accepts explicit current real while preserving effective group", elevated, dserver_credential_setregid, 20, UINT32_MAX,
+			dtape_credential_success, elevated},
 	};
 	for (size_t index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
 		const struct transition* c = &cases[index];

@@ -169,10 +169,10 @@ static bool userIdsAre(const dtape_task_t& task, uint32_t id) {
 }
 
 enum class Race { Replacement, Death, MissingTask };
-enum class Operation { SetUid, QueryTaint, QueryUid };
+enum class Operation { SetUid, SetUidPair, QueryTaint, QueryUid };
 
 static void testRetry(Race race, Operation operation = Operation::SetUid) {
-	bool query = operation != Operation::SetUid;
+	bool query = operation == Operation::QueryTaint || operation == Operation::QueryUid;
 	dtape_task_t oldTask, replacement;
 	newTask(oldTask);
 	newTask(replacement, &oldTask);
@@ -199,8 +199,9 @@ static void testRetry(Race race, Operation operation = Operation::SetUid) {
 		if (operation == Operation::QueryUid) {
 			status = process.guestUID(uid);
 		} else {
-			status = process.credentials(query ? dserver_credential_get : dserver_credential_setuid,
-				query ? 0 : 501, 0, result, &tainted);
+			status = process.credentials(query ? dserver_credential_get :
+				operation == Operation::SetUidPair ? dserver_credential_setreuid : dserver_credential_setuid,
+				query ? 0 : 501, operation == Operation::SetUidPair ? 501 : 0, result, &tainted);
 		}
 	});
 	{
@@ -261,11 +262,50 @@ static void testCompletedBeforeExec() {
 	CHECK(process.credentials(dserver_credential_setuid, 0, 0, result) == -EPERM && userIdsAre(replacement, 501),
 		"the Process entry point retains server-side permission validation");
 	CHECK(process.credentials(dserver_credential_setuid, UINT32_MAX, 0, result) == -EINVAL &&
-		process.credentials(dserver_credential_setreuid, UINT32_MAX, UINT32_MAX, result) == -EOPNOTSUPP,
-		"the Process entry point preserves invalid and unsupported error categories");
+		process.credentials(dserver_credential_setreuid, UINT32_MAX, UINT32_MAX, result) == 0 && userIdsAre(replacement, 501),
+		"the Process entry point retains single-ID validation and activates the approved unchanged pair");
 	observedProcess = nullptr;
 	pthread_mutex_destroy(&task.xnu_task.lock);
 	pthread_mutex_destroy(&replacement.xnu_task.lock);
+}
+
+static void testCredentialPairs() {
+	dtape_task_t task;
+	newTask(task);
+	task.credentials = {501, 0, 0, 20, 0, 0};
+	task.xnu_task.sec_token = {{0, 0}};
+	task.xnu_task.audit_token = {{91, 0, 0, 501, 20, task.saved_pid, 92, 93}};
+	DarlingServer::Process process{{}, &task};
+	process._groups = {20, 80, UINT32_C(0x80000000)};
+	const auto groups = process._groups;
+	observedProcess = &process;
+	dtape_credentials_t result{};
+	bool tainted = false;
+	CHECK(process.credentials(dserver_credential_setregid, UINT32_MAX, 20, result, &tainted) == 0 &&
+		result.real_gid == 20 && result.effective_gid == 20 && result.saved_gid == 20 && tainted,
+		"Process group pair commits its saved-ID transition with the credential and taint snapshot");
+	CHECK(process.credentials(dserver_credential_setreuid, UINT32_MAX, 501, result, &tainted) == 0 &&
+		userIdsAre(task, 501) && tainted && process._groups == groups && task.notifications == 2,
+		"Process UID pair permanently drops root while preserving supplementary groups");
+	const dtape_credentials_t before = task.credentials;
+	const security_token_t security = task.xnu_task.sec_token;
+	const audit_token_t audit = task.xnu_task.audit_token;
+	CHECK(process.credentials(dserver_credential_seteuid, 0, 0, result) == -EPERM &&
+		process.credentials(dserver_credential_setreuid, 0, 501, result) == -EPERM &&
+		process.credentials(dserver_credential_setregid, 20, 0, result) == -EPERM &&
+		std::memcmp(&task.credentials, &before, sizeof(before)) == 0 &&
+		std::memcmp(&task.xnu_task.sec_token, &security, sizeof(security)) == 0 &&
+		std::memcmp(&task.xnu_task.audit_token, &audit, sizeof(audit)) == 0 &&
+		process._groups == groups && task.notifications == 2,
+		"restoring discarded IDs or mixing a denied pair operand cannot mutate any current-process state");
+	process._activeExecAttempt = 7;
+	CHECK(process.credentials(dserver_credential_setreuid, UINT32_MAX, UINT32_MAX, result) == -EBUSY &&
+		process.credentials(dserver_credential_setregid, 20, 20, result) == -EBUSY &&
+		std::memcmp(&task.credentials, &before, sizeof(before)) == 0 && task.notifications == 2,
+		"an active exec attempt excludes both pair setters before any credential mutation");
+	CHECK(task.references == 1, "pair success, denial and exec exclusion release every selected task reference");
+	observedProcess = nullptr;
+	pthread_mutex_destroy(&task.xnu_task.lock);
 }
 
 static void testLegacyUidgid() {
@@ -376,8 +416,8 @@ static void testTaintQuery() {
 	CHECK(process->credentials(dserver_credential_setuid, 0, 0, values, &tainted) == -EPERM && tainted &&
 		!clean.credentials_tainted, "a denied operation leaves optional taint output and stored state untouched");
 	CHECK(process->credentials(dserver_credential_get, 1, 0, values, &tainted) == -EINVAL && tainted &&
-		process->credentials(dserver_credential_setreuid, 0, 0, values, &tainted) == -EOPNOTSUPP && tainted,
-		"invalid and unsupported operations do not publish a taint output");
+		process->credentials(dserver_credential_setreuid, 0, 0, values, &tainted) == -EPERM && tainted,
+		"invalid operations and unauthorized pairs do not publish a taint output");
 	call.processCall();
 	CHECK(call.reply.header.code == 0 && call.reply.body.tainted == 0 && clean.notifications == 0,
 		"repeated queries read the current task and never mutate its state");
@@ -682,6 +722,10 @@ int main(int argc, char** argv) {
 		testRetry(Race::Death);
 		testRetry(Race::MissingTask);
 		testCompletedBeforeExec();
+		testRetry(Race::Replacement, Operation::SetUidPair);
+		testRetry(Race::Death, Operation::SetUidPair);
+		testRetry(Race::MissingTask, Operation::SetUidPair);
+		testCredentialPairs();
 	}
 	CHECK(notificationsUnlocked, "token notification runs after releasing task and Process locks");
 	CHECK(finalReleaseUnlocked, "final task release runs after releasing the Process lock");
