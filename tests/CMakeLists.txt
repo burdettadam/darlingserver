@@ -433,3 +433,8 @@ set_tests_properties(darlingserver_exec_protocol_transport PROPERTIES TIMEOUT 30
 add_test(NAME darlingserver_startup_directories
 	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-startup-directories.sh" "${CMAKE_CXX_COMPILER}")
 set_tests_properties(darlingserver_startup_directories PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
+# Actual process-event queue/transport ordering; no public guest fence claim.
+add_test(NAME darlingserver_kqchan_ordering
+	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-kqchan-ordering.sh" "${CMAKE_CXX_COMPILER}")
+set_tests_properties(darlingserver_kqchan_ordering PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
