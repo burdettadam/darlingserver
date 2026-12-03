@@ -586,6 +586,10 @@ target_include_directories(dserver_process_filesystem_test BEFORE PRIVATE
 	${host}/process-filesystem-stubs ${host}/credentials-stubs
 	${root}/duct-tape/include ${root}/include ${root}/internal-include)
 target_include_directories(dserver_process_filesystem_test SYSTEM PRIVATE ${gen}/rpc/include)
+if (TARGET generate_dserver_rpc_wrappers)
+	# The enclosing server build also exposes this generated RPC header directory.
+	target_include_directories(dserver_process_filesystem_test SYSTEM PRIVATE ${darlingserver_BINARY_DIR}/include)
+endif()
 target_compile_options(dserver_process_filesystem_test PRIVATE -pthread -Wall -Wextra -Werror -Wno-attributes
 	-Wno-missing-field-initializers $<$<COMPILE_LANGUAGE:CXX>:-std=c++17> $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
 target_compile_definitions(dserver_process_filesystem_test PRIVATE
