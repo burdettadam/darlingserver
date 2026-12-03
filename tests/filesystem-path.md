@@ -52,7 +52,7 @@ root. Targets are read from the selected retained link. No diagnostic pathname,
 `/proc` name, host-export convention, or native privilege route supplies object
 identity.
 
-| Final policy | Final symlink without a trailing slash | Prefix symlink or trailing slash |
+| `PathFinalSymlink` policy | Final symlink without a trailing slash | Prefix symlink or trailing slash |
 |---|---|---|
 | `Follow` | Substitute the target | Substitute the target |
 | `Retain` | Return the link itself | Substitute the target |
@@ -222,3 +222,10 @@ The prior Darling `vchroot_userspace.c` and `vchroot_expand.h` interfaces were
 reviewed for integration boundaries, especially retained native selection
 versus diagnostic paths. Their native host-export and compatibility-prefix
 behavior is neither imported nor activated by this recorded-authority layer.
+
+The pathname enum is `PathFinalSymlink`, distinct from the existing native
+`Filesystem::FinalSymlink` used by `filesystem-object.hpp`. The context test
+includes both headers and checks their distinct types and enum members at
+compile time. The original naming collision and its separate correction are
+recorded in `filesystem-path-enum.md`; the earlier component receipts remain
+historical evidence for their original source.

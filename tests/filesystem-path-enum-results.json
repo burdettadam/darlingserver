@@ -1,0 +1,166 @@
+{
+  "schema": 1,
+  "component": "isolated pathname enum/header composition correction",
+  "base_server_commit": "c5f028e79402a8155c0c9f30e13d1a9788228465",
+  "publication": "unpublished candidate; publication pending",
+  "review": "pending independent read-only review",
+  "change": "rename only new recorded pathname enum FinalSymlink to PathFinalSymlink; compile both public internal filesystem headers in existing context control",
+  "source_files": [
+    {
+      "path": "internal-include/darlingserver/filesystem-path-resolver.hpp",
+      "bytes": 2821,
+      "sha256": "906f20aaf7b9166f4ffdd4f011b37aa69979e89ec916abc38c33a333d0f88c5b"
+    },
+    {
+      "path": "src/filesystem-path-resolver.cpp",
+      "bytes": 8235,
+      "sha256": "c23681f32f63d9d356a047da711cb0c17fcd3002e28903b8425cf3c55dc46604"
+    },
+    {
+      "path": "tests/host/filesystem_path_context_test.cpp",
+      "bytes": 11788,
+      "sha256": "a560a6122bf8974a422868348d7b49b6903e0cbd05dc3627996f067d52046b64"
+    },
+    {
+      "path": "tests/host/filesystem_path_resolver_test.cpp",
+      "bytes": 22355,
+      "sha256": "fbf06ece31d3cfeea111eda94b29a9bd60ae88249bc2f8e7e3b4b2399ad79fb4"
+    },
+    {
+      "path": "tests/filesystem-path.md",
+      "bytes": 14419,
+      "sha256": "b71f5cfc7e8268787010e11d6e3cf8a18ff5ad173348316eec6e226326b2b744"
+    },
+    {
+      "path": "tests/filesystem-path-enum.md",
+      "bytes": 2288,
+      "sha256": "27682e270d5f02035a3c859681c54c249cbf2ec5f1f097cabcc5d9d0951498d7"
+    }
+  ],
+  "unchanged_files": [
+    {
+      "path": "internal-include/darlingserver/filesystem-object.hpp",
+      "bytes": 2957,
+      "sha256": "024ad000c9b1b538d2fabbc7d71d511c1da5259dd152611234ca7d0c18263a1a"
+    },
+    {
+      "path": "src/filesystem-object.cpp",
+      "bytes": 4615,
+      "sha256": "9e413c7892cb54473c36e6bded5676ce318ae0742ec468df8c0d7ab1d9db60ce"
+    },
+    {
+      "path": "internal-include/darlingserver/filesystem-authority.hpp",
+      "bytes": 6540,
+      "sha256": "f023db193ece5916d0a6ea829a3cad4754393a67d1f9d6b94889c4d0725100a0"
+    },
+    {
+      "path": "src/filesystem-authority.cpp",
+      "bytes": 46543,
+      "sha256": "b6faf02ca9728c75c47662475df188e27bfa82f716c6d7260e4d33533d99b9f6"
+    },
+    {
+      "path": "tests/CMakeLists.txt",
+      "bytes": 34764,
+      "sha256": "a5ea0fe2edb40d0f6814263626111f2cb8ac18ac34ca4283f999e2797f891f95"
+    },
+    {
+      "path": "tests/run-host.sh",
+      "bytes": 21660,
+      "sha256": "79b62d352e59f91ad21ffb7b583dea9d3726580a762dc69547682846f6f46b94"
+    }
+  ],
+  "validation": {
+    "baseline_combined_headers": {
+      "exit_code": 1,
+      "classification": "compile-time regression: actual multiple definition of the same enum; no runtime claim",
+      "log": "baseline-syntax.log",
+      "source_and_command": "baseline.json"
+    },
+    "current_same_combined_headers": {
+      "exit_code": 0,
+      "log": "header-syntax.log",
+      "command": "header-syntax-command.json"
+    },
+    "standalone": {
+      "exit_code": 0,
+      "context": 50,
+      "resolver": 107,
+      "total_passed": 157,
+      "total": 157,
+      "log": "standalone.log",
+      "command": "standalone-command.json"
+    },
+    "cmake": {
+      "build_exit_code": 0,
+      "ctest_exit_code": 0,
+      "tests_passed": 2,
+      "tests_total": 2,
+      "context": 50,
+      "resolver": 107,
+      "constituent_controls": 157,
+      "log": "ctest.log",
+      "commands": "cmake-commands.json"
+    },
+    "static_assertions": {
+      "distinct_enum_types": true,
+      "existing_native_members": "Follow,NoFollow",
+      "recorded_path_members": "Follow,Retain,Reject",
+      "runtime_control_count_contribution": 0
+    },
+    "authority_suite_rerun": false,
+    "reason": "authority sources unchanged; prior204 controls remain historical evidence",
+    "full_build_or_ci": false
+  },
+  "raw_logs": [
+    {
+      "path": "baseline-syntax.log",
+      "bytes": 780,
+      "sha256": "ea7c6757a66108d7ada0741d827a4b614620dd7ac5d656f84fdac01da461c991"
+    },
+    {
+      "path": "build.log",
+      "bytes": 709,
+      "sha256": "258e393275004e5c85097bbeb897c5f6d253341c8d9cadcd3abed37ad08479a8"
+    },
+    {
+      "path": "ctest.log",
+      "bytes": 11655,
+      "sha256": "d96f31e955a5051b07aca02415d035ad20b71120371afa37361af14586789f84"
+    },
+    {
+      "path": "header-syntax.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "standalone.log",
+      "bytes": 9472,
+      "sha256": "b20a9a281a7b6501ef41385dd0b0458994672df113a959e4fbd33a8af1730502"
+    }
+  ],
+  "commands": [
+    {
+      "path": "cmake-commands.json",
+      "bytes": 717,
+      "sha256": "1a2b684cbbb0fd2358b3083fd26859eb2b6f082cf79e1b2d72712b82968e3be6"
+    },
+    {
+      "path": "header-syntax-command.json",
+      "bytes": 395,
+      "sha256": "481a60d6a122f34a665595836d320fe81c67c6766fe7db6544303d253344d86c"
+    },
+    {
+      "path": "standalone-command.json",
+      "bytes": 165,
+      "sha256": "6488d8d7bde5934bc35b169a1797337388f97ed24adbc85b69dbf4a1c1212c28"
+    }
+  ],
+  "evidence_directory": "/workspace/scratch/4f20db6481f9/filesystem-path-enum-evidence",
+  "limits": [
+    "compile-time integration correction only",
+    "existing native Object API unchanged",
+    "no identity-profile or store changes",
+    "production activation remains unavailable",
+    "no guest/package/privileged native qualification"
+  ]
+}

@@ -8,11 +8,11 @@
 using namespace ComponentTest;
 
 namespace {
-ResolveOptions options(FinalSymlink link = FinalSymlink::Follow, MissingFinal missing = MissingFinal::Reject,
+ResolveOptions options(PathFinalSymlink link = PathFinalSymlink::Follow, MissingFinal missing = MissingFinal::Reject,
 	CredentialBasis basis = CredentialBasis::Effective) { return {link, missing, basis}; }
 
 std::string opened(PathResolver& resolver, FilesystemAuthority& authority, const std::string& path,
-	const OperationCredentials& user, FinalSymlink links = FinalSymlink::Follow) {
+	const OperationCredentials& user, PathFinalSymlink links = PathFinalSymlink::Follow) {
 	RecordedReference data;
 	okay(resolver.open(path, user, DataAccess::Read, links, data), "regular resolved data open");
 	return read(authority, data);
@@ -62,7 +62,7 @@ void traversal(const std::string& base) {
 		check(opened(resolver, a, "a/b/root", owner) == "TOP", "absolute symlink resets to retained managed root");
 		check(opened(resolver, a, "slash/top", owner) == "TOP" && opened(resolver, a, "slashes/top", owner) == "TOP",
 			"slash-only symlink targets preserve following components");
-		check(opened(resolver, a, "dirlink/data", owner, FinalSymlink::Reject) == "DATA", "final no-follow still follows a prefix symlink");
+		check(opened(resolver, a, "dirlink/data", owner, PathFinalSymlink::Reject) == "DATA", "final no-follow still follows a prefix symlink");
 		check(resolver.resolve("top/../a", owner, {}, selected) == -ENOTDIR, "dotdot cannot erase a nondirectory prefix");
 		check(resolver.resolve("absent/../top", owner, {}, selected) == -ENOENT, "dotdot cannot erase a missing prefix");
 		check(resolver.resolve("no-search/../top", owner, {}, selected) == -EACCES, "dotdot cannot erase a denied existing ancestor");
@@ -71,7 +71,7 @@ void traversal(const std::string& base) {
 		check(resolver.resolve("native-looking", owner, {}, selected) == -ENOENT, "absolute links cannot select native host paths");
 		check(resolver.resolve("/.nofollow/top", owner, {}, selected) == -ENOENT, "no compatibility prefix bypass is added");
 
-		for (auto policy : {FinalSymlink::Follow, FinalSymlink::Retain, FinalSymlink::Reject}) {
+		for (auto policy : {PathFinalSymlink::Follow, PathFinalSymlink::Retain, PathFinalSymlink::Reject}) {
 			std::string tag = std::to_string(static_cast<int>(policy));
 			okay(resolver.resolve("dirlink///", owner, options(policy), selected), "trailing directory link");
 			check(status(a, selected.object).metadata.kind == Kind::Directory && selected.requiresDirectory,
@@ -85,11 +85,11 @@ void traversal(const std::string& base) {
 			check(resolver.resolve("dangling/", owner, options(policy), selected) == -ENOENT,
 				"trailing slash refuses dangling link for final policy " + tag);
 		}
-		okay(resolver.status("rel", owner, FinalSymlink::Retain, value), "literal final link status");
+		okay(resolver.status("rel", owner, PathFinalSymlink::Retain, value), "literal final link status");
 		check(value.metadata.kind == Kind::Symlink, "retain policy selects the final symlink itself");
-		check(resolver.resolve("rel", owner, options(FinalSymlink::Reject), selected) == -ELOOP,
+		check(resolver.resolve("rel", owner, options(PathFinalSymlink::Reject), selected) == -ELOOP,
 			"reject policy reports ELOOP for a final symlink");
-		check(resolver.open("rel", owner, DataAccess::Read, FinalSymlink::Retain, data) == -EOPNOTSUPP,
+		check(resolver.open("rel", owner, DataAccess::Read, PathFinalSymlink::Retain, data) == -EOPNOTSUPP,
 			"literal-link selection does not fabricate regular data access");
 		std::string target;
 		okay(resolver.readlink("rel", owner, target), "read selected link");
@@ -115,7 +115,7 @@ void traversal(const std::string& base) {
 			"empty pathname refuses without replacing selected output");
 		check(resolver.resolve(std::string("top\0ignored", 11), owner, {}, selected) == -EINVAL && status(a, selected.object).key == saved,
 			"embedded pathname NUL is rejected by the internal string interface");
-		auto bad = options(); bad.finalSymlink = static_cast<FinalSymlink>(99);
+		auto bad = options(); bad.finalSymlink = static_cast<PathFinalSymlink>(99);
 		check(resolver.resolve("top", owner, bad, selected) == -EINVAL, "unknown final-link policy refuses");
 		bad = options(); bad.missingFinal = static_cast<MissingFinal>(99);
 		check(resolver.resolve("top", owner, bad, selected) == -EINVAL, "unknown missing-leaf policy refuses");
@@ -152,7 +152,7 @@ void credentialsAndOperations(const std::string& base) {
 		OperationCredentials split{111, 222, 211, 222, {}, 0022};
 		RecordedReference data;
 		check(resolver.access("real-link", split, R_OK) == 0, "access uses real credentials through symlink prefixes and final object");
-		check(resolver.open("real-link", split, DataAccess::Read, FinalSymlink::Follow, data) == -EACCES,
+		check(resolver.open("real-link", split, DataAccess::Read, PathFinalSymlink::Follow, data) == -EACCES,
 			"data open uses effective credentials through the same link");
 		check(opened(resolver, a, "effective-link", split) == "EFFECTIVE", "effective-only path opens actual data");
 		check(resolver.access("effective-link", split, R_OK) == -EACCES, "real-ID access cannot borrow an effective search grant");
@@ -198,36 +198,36 @@ void credentialsAndOperations(const std::string& base) {
 			"openSelected rechecks final permissions instead of using selection as a grant");
 		check(a.accessRetained(selected.object, owner, R_OK) == -EACCES, "retained access rechecks final permissions");
 		okay(a.chmod(selected.object, owner, 0600), "restore selected permissions");
-		okay(resolver.open("mutable", owner, DataAccess::ReadWrite, FinalSymlink::Follow, data), "resolved writable data");
+		okay(resolver.open("mutable", owner, DataAccess::ReadWrite, PathFinalSymlink::Follow, data), "resolved writable data");
 		auto revision = status(a, data).metadata.contentRevision;
 		okay(a.write(data, owner, 0, bytes("EDIT")), "data write after resolution");
 		okay(a.truncate(data, owner, 4), "data truncate after resolution");
 		check(read(a, data) == "EDIT" && nativeRead(f.root.fd(), "mutable") == "EDIT" &&
 			status(a, data).metadata.contentRevision == revision + 2, "resolved data writes and truncate use actual native data and revision accounting");
 
-		okay(resolver.resolve("writable/new", owner, options(FinalSymlink::Follow, MissingFinal::Allow), selected), "select missing final for create");
+		okay(resolver.resolve("writable/new", owner, options(PathFinalSymlink::Follow, MissingFinal::Allow), selected), "select missing final for create");
 		check(!selected.object && selected.hasNamedLeaf() && selected.name == "new" && !selected.requiresDirectory,
 			"missing-final selection returns a retained parent and exact leaf");
 		okay(a.create(selected.parent, selected.name, owner, Kind::Regular, 0666, "", DataAccess::ReadWrite, data), "create at resolved parent");
 		okay(a.write(data, owner, 0, bytes("CREATED")), "write newly created data");
 		check(opened(resolver, a, "writable/new", owner) == "CREATED" && nativeRead(f.root.fd(), "writable/new") == "CREATED",
 			"general missing-leaf selection composes with actual authority creation and data operations");
-		check(resolver.resolve("missing/child", owner, options(FinalSymlink::Follow, MissingFinal::Allow), selected) == -ENOENT,
+		check(resolver.resolve("missing/child", owner, options(PathFinalSymlink::Follow, MissingFinal::Allow), selected) == -ENOENT,
 			"missing-final allowance never skips a missing ancestor");
-		check(resolver.resolve("writable/missing/.", owner, options(FinalSymlink::Follow, MissingFinal::Allow), selected) == -ENOENT,
+		check(resolver.resolve("writable/missing/.", owner, options(PathFinalSymlink::Follow, MissingFinal::Allow), selected) == -ENOENT,
 			"missing-final allowance does not erase an explicit trailing dot");
-		okay(resolver.resolve("missing-link", owner, options(FinalSymlink::Follow, MissingFinal::Allow), selected), "select dangling link target");
+		okay(resolver.resolve("missing-link", owner, options(PathFinalSymlink::Follow, MissingFinal::Allow), selected), "select dangling link target");
 		check(!selected.object && selected.name == "missing", "follow policy selects a missing link target rather than the link name");
-		okay(resolver.resolve("missing-link", owner, options(FinalSymlink::Retain, MissingFinal::Allow), selected), "retain dangling link");
+		okay(resolver.resolve("missing-link", owner, options(PathFinalSymlink::Retain, MissingFinal::Allow), selected), "retain dangling link");
 		check(status(a, selected.object).metadata.kind == Kind::Symlink, "retain policy preserves an existing dangling final link");
-		check(resolver.resolve("writable/new-directory/", owner, options(FinalSymlink::Follow, MissingFinal::Allow), selected) == -ENOENT,
+		check(resolver.resolve("writable/new-directory/", owner, options(PathFinalSymlink::Follow, MissingFinal::Allow), selected) == -ENOENT,
 			"ordinary missing-final allowance cannot create a nondirectory through trailing slash");
-		okay(resolver.resolve("writable/new-directory/", owner, options(FinalSymlink::Follow, MissingFinal::AllowDirectory), selected), "select missing directory");
+		okay(resolver.resolve("writable/new-directory/", owner, options(PathFinalSymlink::Follow, MissingFinal::AllowDirectory), selected), "select missing directory");
 		check(!selected.object && selected.requiresDirectory, "directory-creation selection preserves trailing slash requirement");
 		okay(a.create(selected.parent, selected.name, owner, Kind::Directory, 0755, "", DataAccess::Read, data), "create selected directory");
 		check(status(a, data).metadata.kind == Kind::Directory && S_ISDIR(nativeStat(f.root.fd(), "writable/new-directory").st_mode),
 			"directory selection composes with an actual native directory create");
-		okay(resolver.resolve("no-write/new", owner, options(FinalSymlink::Follow, MissingFinal::Allow), selected), "select in unwritable directory");
+		okay(resolver.resolve("no-write/new", owner, options(PathFinalSymlink::Follow, MissingFinal::Allow), selected), "select in unwritable directory");
 		check(a.create(selected.parent, selected.name, owner, Kind::Regular, 0600, "", DataAccess::Read, data) == -EACCES,
 			"missing-final selection does not grant parent write permission");
 		check(faccessat(f.root.fd(), "no-write/new", F_OK, 0) < 0 && errno == ENOENT,
@@ -256,9 +256,9 @@ void disposition(const std::string& base) {
 			auto owner = credentials(); PathSelection selected; RecordedReference data;
 			check(opened(resolver, a, "data", owner) == "READONLY", "readonly volume still permits resolved data reads");
 			check(resolver.access("data", owner, W_OK) == -EROFS, "resolved access preserves readonly refusal");
-			check(resolver.open("data", owner, DataAccess::Write, FinalSymlink::Follow, data) == -EROFS,
+			check(resolver.open("data", owner, DataAccess::Write, PathFinalSymlink::Follow, data) == -EROFS,
 				"resolved writable open preserves readonly refusal");
-			okay(resolver.resolve("new", owner, options(FinalSymlink::Follow, MissingFinal::Allow), selected), "readonly missing selection");
+			okay(resolver.resolve("new", owner, options(PathFinalSymlink::Follow, MissingFinal::Allow), selected), "readonly missing selection");
 			check(a.create(selected.parent, selected.name, owner, Kind::Regular, 0600, "", DataAccess::Read, data) == -EROFS,
 				"readonly missing selection is not mutation authorization");
 		}
@@ -269,7 +269,7 @@ void disposition(const std::string& base) {
 		FilesystemAuthority a; okay(f.admit(a, fault), "poison path authority");
 		PathContext context; okay(PathContext::create(a, context), "poison context"); PathResolver resolver(context);
 		auto owner = credentials(); RecordedReference data; PathSelection selected;
-		okay(resolver.open("data", owner, DataAccess::ReadWrite, FinalSymlink::Follow, data), "open before poison");
+		okay(resolver.open("data", owner, DataAccess::ReadWrite, PathFinalSymlink::Follow, data), "open before poison");
 		fault->arm(FaultPoint::BeforeNativeMutation);
 		check(a.write(data, owner, 0, bytes("AFTER")) == -EIO, "recorded mutation fault remains a real authority refusal");
 		check(resolver.resolve("/", owner, {}, selected) == -EUCLEAN, "slash-only resolution cannot use poisoned authority");
@@ -277,7 +277,7 @@ void disposition(const std::string& base) {
 		check(a.searchRetainedDirectory(context.root(), owner, CredentialBasis::Effective) == -EUCLEAN,
 			"retained directory helper preserves withdrawal");
 		check(resolver.access("data", owner, R_OK) == -EUCLEAN &&
-			resolver.open("data", owner, DataAccess::Read, FinalSymlink::Follow, data) == -EUCLEAN,
+			resolver.open("data", owner, DataAccess::Read, PathFinalSymlink::Follow, data) == -EUCLEAN,
 			"path consumers preserve poisoned read refusal");
 	}
 }

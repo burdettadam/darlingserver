@@ -4,10 +4,10 @@
 #include <darlingserver/filesystem-path-context.hpp>
 
 namespace DarlingServer::Filesystem {
-enum class FinalSymlink { Follow, Retain, Reject };
+enum class PathFinalSymlink { Follow, Retain, Reject };
 enum class MissingFinal { Reject, Allow, AllowDirectory };
 struct ResolveOptions {
-	FinalSymlink finalSymlink = FinalSymlink::Follow;
+	PathFinalSymlink finalSymlink = PathFinalSymlink::Follow;
 	MissingFinal missingFinal = MissingFinal::Reject;
 	CredentialBasis credentialBasis = CredentialBasis::Effective;
 };
@@ -38,7 +38,7 @@ public:
 		const ResolveOptions& options, PathSelection& output,
 		const RecordedReference* dirfd = nullptr) const;
 	int status(const std::string& path, const OperationCredentials& credentials,
-		FinalSymlink finalSymlink, RecordedStatus& output, const RecordedReference* dirfd = nullptr) const;
+		PathFinalSymlink finalSymlink, RecordedStatus& output, const RecordedReference* dirfd = nullptr) const;
 	int readlink(const std::string& path, const OperationCredentials& credentials,
 		std::string& output, const RecordedReference* dirfd = nullptr) const;
 	int access(const std::string& path, const OperationCredentials& credentials,
@@ -46,7 +46,7 @@ public:
 	// Regular data opening only. Retain selects the literal link but cannot
 	// grant data access to it. Reject models a final no-follow refusal.
 	int open(const std::string& path, const OperationCredentials& credentials,
-		DataAccess access, FinalSymlink finalSymlink, RecordedReference& output,
+		DataAccess access, PathFinalSymlink finalSymlink, RecordedReference& output,
 		const RecordedReference* dirfd = nullptr) const;
 	int openSelected(const PathSelection& selected, const OperationCredentials& credentials,
 		DataAccess access, RecordedReference& output) const;

@@ -1,10 +1,22 @@
 #ifndef FILESYSTEM_PATH_LEGACY_CONTRACT
+#include <darlingserver/filesystem-object.hpp>
 #include <darlingserver/filesystem-path-resolver.hpp>
+#include <type_traits>
 #endif
 #include "filesystem_path_support.hpp"
 #include <csignal>
 
 using namespace ComponentTest;
+
+#ifndef FILESYSTEM_PATH_LEGACY_CONTRACT
+static_assert(!std::is_same<FinalSymlink, PathFinalSymlink>::value,
+	"native mount lookup and recorded pathname policies are distinct types");
+static_assert(FinalSymlink::Follow != FinalSymlink::NoFollow,
+	"the existing native policy retains both public members");
+static_assert(PathFinalSymlink::Follow != PathFinalSymlink::Retain &&
+	PathFinalSymlink::Follow != PathFinalSymlink::Reject && PathFinalSymlink::Retain != PathFinalSymlink::Reject,
+	"the recorded pathname policy retains its three distinct choices");
+#endif
 
 namespace {
 void retainedContract(const std::string& base) {
@@ -27,7 +39,7 @@ void retainedContract(const std::string& base) {
 		int opened = a.open(cwd, "data", owner, DataAccess::Read, data);
 		int accessed = a.access(cwd, "data", owner, R_OK);
 #else
-		int opened = resolver.open("data", owner, DataAccess::Read, FinalSymlink::Follow, data);
+		int opened = resolver.open("data", owner, DataAccess::Read, PathFinalSymlink::Follow, data);
 		int accessed = resolver.access("data", owner, R_OK);
 #endif
 		std::printf("RETAINED_CONTRACT: open=%d access=%d\n", opened, accessed);
@@ -41,7 +53,7 @@ void retainedContract(const std::string& base) {
 std::string opened(PathResolver& resolver, FilesystemAuthority& authority, const std::string& path,
 	const OperationCredentials& user, const RecordedReference* dirfd = nullptr) {
 	RecordedReference data;
-	okay(resolver.open(path, user, DataAccess::Read, FinalSymlink::Follow, data, dirfd), "open path data");
+	okay(resolver.open(path, user, DataAccess::Read, PathFinalSymlink::Follow, data, dirfd), "open path data");
 	return read(authority, data);
 }
 void context(const std::string& base) {

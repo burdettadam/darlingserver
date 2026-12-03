@@ -7,8 +7,8 @@
 namespace DarlingServer::Filesystem {
 namespace {
 bool validOptions(const ResolveOptions& options) {
-	return (options.finalSymlink == FinalSymlink::Follow || options.finalSymlink == FinalSymlink::Retain ||
-		options.finalSymlink == FinalSymlink::Reject) &&
+	return (options.finalSymlink == PathFinalSymlink::Follow || options.finalSymlink == PathFinalSymlink::Retain ||
+		options.finalSymlink == PathFinalSymlink::Reject) &&
 		(options.missingFinal == MissingFinal::Reject || options.missingFinal == MissingFinal::Allow ||
 		options.missingFinal == MissingFinal::AllowDirectory) &&
 		(options.credentialBasis == CredentialBasis::Effective || options.credentialBasis == CredentialBasis::Real);
@@ -81,8 +81,8 @@ int PathResolver::resolveWith(FilesystemAuthority& authority, const std::string&
 		RecordedStatus state;
 		error = authority.status(candidate.object, state); if (error) return error;
 		if (state.metadata.kind == Records::Kind::Symlink) {
-			if (last && !trailing && options.finalSymlink == FinalSymlink::Reject) return -ELOOP;
-			if (!last || trailing || options.finalSymlink == FinalSymlink::Follow) {
+			if (last && !trailing && options.finalSymlink == PathFinalSymlink::Reject) return -ELOOP;
+			if (!last || trailing || options.finalSymlink == PathFinalSymlink::Follow) {
 				if (links == maxSymbolicLinks) return -ELOOP;
 				++links;
 				std::string target;
@@ -115,7 +115,7 @@ int PathResolver::resolve(const std::string& path, const OperationCredentials& c
 }
 
 int PathResolver::status(const std::string& path, const OperationCredentials& credentials,
-	FinalSymlink finalSymlink, RecordedStatus& output, const RecordedReference* dirfd) const {
+	PathFinalSymlink finalSymlink, RecordedStatus& output, const RecordedReference* dirfd) const {
 	PathSelection selected;
 	int error = resolve(path, credentials, {finalSymlink, MissingFinal::Reject, CredentialBasis::Effective}, selected, dirfd);
 	if (error) return error;
@@ -126,7 +126,7 @@ int PathResolver::status(const std::string& path, const OperationCredentials& cr
 int PathResolver::readlink(const std::string& path, const OperationCredentials& credentials,
 	std::string& output, const RecordedReference* dirfd) const {
 	PathSelection selected;
-	int error = resolve(path, credentials, {FinalSymlink::Retain, MissingFinal::Reject, CredentialBasis::Effective}, selected, dirfd);
+	int error = resolve(path, credentials, {PathFinalSymlink::Retain, MissingFinal::Reject, CredentialBasis::Effective}, selected, dirfd);
 	if (error) return error;
 	auto authority = _context._authority;
 	return authority.readlink(selected.object, output);
@@ -136,14 +136,14 @@ int PathResolver::access(const std::string& path, const OperationCredentials& cr
 	int mask, const RecordedReference* dirfd) const {
 	if (mask & ~7) return -EINVAL;
 	PathSelection selected;
-	int error = resolve(path, credentials, {FinalSymlink::Follow, MissingFinal::Reject, CredentialBasis::Real}, selected, dirfd);
+	int error = resolve(path, credentials, {PathFinalSymlink::Follow, MissingFinal::Reject, CredentialBasis::Real}, selected, dirfd);
 	if (error) return error;
 	auto authority = _context._authority;
 	return authority.accessRetained(selected.object, credentials, mask);
 }
 
 int PathResolver::open(const std::string& path, const OperationCredentials& credentials,
-	DataAccess accessValue, FinalSymlink finalSymlink, RecordedReference& output, const RecordedReference* dirfd) const {
+	DataAccess accessValue, PathFinalSymlink finalSymlink, RecordedReference& output, const RecordedReference* dirfd) const {
 	if (accessValue != DataAccess::Read && accessValue != DataAccess::Write && accessValue != DataAccess::ReadWrite) return -EINVAL;
 	PathSelection selected;
 	int error = resolve(path, credentials, {finalSymlink, MissingFinal::Reject, CredentialBasis::Effective}, selected, dirfd);
