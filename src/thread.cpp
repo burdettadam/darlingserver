@@ -268,14 +268,82 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 		throw std::system_error(ESRCH, std::generic_category(), "Failed to find thread ID within darlingserver's namespace");
 	}
 
-	// NOTE: it's okay to use raw `this` without a shared pointer because the duct-taped thread will always live for less time than this Thread instance
-	_dtapeThread = dtape_thread_create(process->_dtapeTask, _nstid, this);
-	_s2cPerformSempahore = dtape_semaphore_create(process->_dtapeTask, 1);
-	_s2cReplySempahore = dtape_semaphore_create(process->_dtapeTask, 0);
-	_s2cInterruptEnterSemaphore = dtape_semaphore_create(process->_dtapeTask, 0);
-	_s2cInterruptExitSemaphore = dtape_semaphore_create(process->_dtapeTask, 0);
+};
 
-	threadLog.info() << "New thread created with ID " << _tid << " and NSID " << _nstid << " for process with ID " << (process ? process->id() : -1) << " and NSID " << (process ? process->nsid() : -1);
+DarlingServer::Thread::PendingRegistration DarlingServer::Thread::prepare(std::shared_ptr<Process> process, NSID nsid, void* stackHint) {
+	PendingRegistration pending;
+	pending._thread = std::shared_ptr<Thread>(new Thread(std::move(process), nsid, stackHint));
+	// Allocate the owning context and cleanup node before acquiring resources
+	// whose final release requires a kernel microthread.
+	pending._cleanup = prepareKernelCleanup([thread = pending._thread] {
+		for (auto* slot : {&thread->_s2cPerformSempahore, &thread->_s2cReplySempahore,
+			&thread->_s2cInterruptEnterSemaphore, &thread->_s2cInterruptExitSemaphore}) {
+			if (auto* semaphore = std::exchange(*slot, nullptr)) dtape_semaphore_destroy(semaphore);
+		}
+		// Keep the pointer and callback context until actual final disposal;
+		// another native reference can outlive this first release.
+		if (thread->_dtapeThread) dtape_thread_release(thread->_dtapeThread);
+	});
+	return pending;
+}
+
+void DarlingServer::Thread::PendingRegistration::_rollback() noexcept {
+	if (_cleanup && _thread && _thread->_dtapeThread) {
+		_thread->_dead = true;
+		_thread->_terminating = true;
+		_thread->_selfReference = _thread;
+		postKernelCleanup(std::move(_cleanup));
+	}
+	_cleanup.reset();
+	_thread.reset();
+}
+
+DarlingServer::Thread::PendingRegistration::~PendingRegistration() {
+	_rollback();
+}
+
+DarlingServer::Thread::PendingRegistration& DarlingServer::Thread::PendingRegistration::operator=(PendingRegistration&& other) noexcept {
+	if (this != &other) {
+		_rollback();
+		_thread = std::move(other._thread);
+		_cleanup = std::move(other._cleanup);
+		_initializationAttempted = other._initializationAttempted;
+	}
+	return *this;
+}
+
+void DarlingServer::Thread::PendingRegistration::initialize(EternalID reservedID) {
+	if (!_thread || !_cleanup || _initializationAttempted) {
+		throw std::logic_error("Invalid pending Thread initialization");
+	}
+	_initializationAttempted = true;
+	_thread->_setEternalID(reservedID);
+	_thread->_initialize();
+	// Process-list insertion is the final fallible operation. Registry has
+	// already prepared all its slots and publishes only after this succeeds.
+	_thread->registerWithProcess();
+}
+
+void DarlingServer::Thread::PendingRegistration::commit() noexcept {
+	if (!_thread) return;
+	if (!_initializationAttempted || !_thread->_dtapeThread || !_thread->_registeredWithProcess) std::terminate();
+	_cleanup.reset();
+}
+
+void DarlingServer::Thread::_initialize() {
+	_dtapeThread = dtape_thread_create(_process->_dtapeTask, _nstid, this);
+	if (!_dtapeThread) {
+		throw std::system_error(ENOMEM, std::generic_category(), "Failed to create thread");
+	}
+	for (auto* slot : {&_s2cPerformSempahore, &_s2cReplySempahore,
+		&_s2cInterruptEnterSemaphore, &_s2cInterruptExitSemaphore}) {
+		*slot = dtape_semaphore_create(_process->_dtapeTask, slot == &_s2cPerformSempahore ? 1 : 0);
+		if (!*slot) {
+			throw std::system_error(ENOMEM, std::generic_category(), "Failed to create thread semaphore");
+		}
+	}
+
+	threadLog.info() << "New thread created with ID " << _tid << " and NSID " << _nstid << " for process with ID " << _process->id() << " and NSID " << _process->nsid();
 };
 
 DarlingServer::Thread::Thread(UninitializedKernelThreadConstructorTag):
@@ -319,21 +387,20 @@ DarlingServer::Thread::~Thread() noexcept(false) {
 		stackPool.free(_preparedStartupStack);
 	}
 
-	if (!_process || (!_registeredWithProcess && !_dtapeThread)) {
+	if (!_process) return;
+	if (!_registeredWithProcess) {
+		if (_dtapeThread) throw std::runtime_error("Live thread was not registered with Process");
 		return;
 	}
 
 	std::unique_lock lock(_process->_rwlock);
-	auto it = _process->_threads.begin();
-	while (it != _process->_threads.end()) {
-		if (it->first == _nstid) {
-			break;
-		}
-		++it;
-	}
-	if (it == _process->_threads.end()) {
-		throw std::runtime_error("Thread was not registered with Process");
-	}
+	auto it = _process->_threads.find(_nstid);
+	if (it == _process->_threads.end()) return;
+	// A previous native context can outlive registry replacement. Only the
+	// owner installed in this slot may remove it, even after its weak pointer
+	// has expired while the final C++ destructor is running.
+	auto owner = weak_from_this();
+	if (owner.owner_before(it->second) || it->second.owner_before(owner)) return;
 	_process->_threads.erase(it);
 
 	if (_process->_threads.empty()) {
@@ -2082,6 +2149,7 @@ void DarlingServer::Thread::_dispose(dtape_thread_t* thread) {
 		// Exec can retire an old thread or discard an unpublished candidate
 		// with this same context. Neither may dispose the current thread.
 		if (_dtapeThread != thread) return;
+		_dtapeThread = nullptr;
 		retiredReference = std::move(_selfReference);
 	}
 	threadLog.debug() << *this << ": dispose thread context" << threadLog.endLog;
@@ -2109,7 +2177,6 @@ void DarlingServer::Thread::_scheduleRelease() {
 			self->_s2cInterruptExitSemaphore = nullptr;
 		}
 		dtape_thread_release(self->_dtapeThread);
-		self->_dtapeThread = nullptr;
 	});
 };
 

@@ -184,6 +184,13 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/thread_registration.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh ${host}/thread-registration-inc.sh ${root} ${gen}/thread_registration.inc
+	DEPENDS ${host}/thread-registration-inc.sh ${root}/src/thread.cpp
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/process_credentials.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_credentials.inc
@@ -339,6 +346,7 @@ foreach(topic call_peer_uid call_pid_order call_push_reply_pipe call_thread_owne
 	target_compile_definitions(dserver_${topic}_test PRIVATE CALL_FROM_MESSAGE_INC="${gen}/call.inc")
 	add_dependencies(dserver_${topic}_test dserver_test_call_inc)
 endforeach()
+target_compile_definitions(dserver_call_thread_owner_test PRIVATE CALL_THREAD_PENDING=1)
 
 dserver_host_test(arg_parse SOURCES ${host}/arg_parse_test.cpp ${gen}/arg_parse.inc)
 target_compile_definitions(dserver_arg_parse_test PRIVATE ARG_PARSE_INC="${gen}/arg_parse.inc")
@@ -359,6 +367,11 @@ target_compile_definitions(dserver_guest_core_limit_test PRIVATE GUEST_CORE_LIMI
 
 dserver_host_test(thread_discovery SOURCES ${host}/thread_discovery_test.cpp ${gen}/thread_discovery.inc)
 target_compile_definitions(dserver_thread_discovery_test PRIVATE THREAD_DISCOVERY_INC="${gen}/thread_discovery.inc")
+
+dserver_host_test(thread_registration SOURCES ${host}/thread_registration_test.cpp ${gen}/thread_registration.inc)
+target_include_directories(dserver_thread_registration_test BEFORE PRIVATE ${host}/registry-stubs)
+target_compile_definitions(dserver_thread_registration_test PRIVATE THREAD_REGISTRATION_INC="${gen}/thread_registration.inc" THREAD_TWO_PHASE=1)
+set_tests_properties(darlingserver_thread_registration PROPERTIES TIMEOUT 25)
 
 dserver_host_test(microthread_migration SOURCES ${host}/microthread_migration_test.cpp ${gen}/microthread.inc)
 target_compile_options(dserver_microthread_migration_test PRIVATE -O2)

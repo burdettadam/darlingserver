@@ -80,7 +80,7 @@ namespace DarlingServer {
 
 		pid_t _tid;
 		pid_t _nstid;
-		EternalID _eid;
+		EternalID _eid = EternalIDInvalid;
 		std::shared_ptr<Process> _process;
 		std::shared_ptr<Call> _pendingCall;
 		Address _address;
@@ -202,6 +202,8 @@ namespace DarlingServer {
 		static StackPool stackPool;
 
 		void _setEternalID(EternalID eid);
+		void _initialize();
+		Thread(std::shared_ptr<Process> process, pid_t nsid, void* stackHint);
 		struct UninitializedKernelThreadConstructorTag {};
 		Thread(UninitializedKernelThreadConstructorTag);
 
@@ -211,7 +213,25 @@ namespace DarlingServer {
 
 		struct KernelThreadConstructorTag {};
 
-		Thread(std::shared_ptr<Process> process, NSID nsid, void* stackHint = nullptr);
+		class PendingRegistration {
+			friend class Thread;
+			std::shared_ptr<Thread> _thread;
+			std::unique_ptr<PreparedKernelWork> _cleanup;
+			bool _initializationAttempted = false;
+			void _rollback() noexcept;
+		public:
+			PendingRegistration() = default;
+			PendingRegistration(PendingRegistration&&) noexcept = default;
+			PendingRegistration& operator=(PendingRegistration&& other) noexcept;
+			PendingRegistration(const PendingRegistration&) = delete;
+			PendingRegistration& operator=(const PendingRegistration&) = delete;
+			~PendingRegistration();
+			const std::shared_ptr<Thread>& thread() const { return _thread; }
+			void initialize(EternalID reservedID);
+			void commit() noexcept;
+		};
+
+		static PendingRegistration prepare(std::shared_ptr<Process> process, NSID nsid, void* stackHint = nullptr);
 		Thread(KernelThreadConstructorTag tag);
 		~Thread() noexcept(false);
 

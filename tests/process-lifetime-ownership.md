@@ -128,12 +128,12 @@ the host driver enables UBSan, not ASan's separate fiber protocol.
 
 ## Remaining lifetime boundaries
 
-The ordinary Thread constructor and its four semaphore acquisitions still need
-their own two-phase owner/registration transaction. A live unregistered thread
-continues to trigger the existing destructor invariant; this change skips
-Process-list removal only for an unregistered thread with no dtape context,
-including a failed cleanup-worker preparation. Registered ordinary threads
-retain their existing Process-list removal behavior.
+The following [ordinary Thread registration increment](thread-lifetime-ownership.md)
+adds its own two-phase owner and cleanup transaction for the native thread and
+four semaphores. A live unregistered thread continues to trigger the destructor
+invariant. Failed registration retains its C++ context until actual native
+disposal; Process-list retirement compares ownership and tolerates a successor
+that has already retired. Kernel bootstrap registration remains separate.
 
 General `kernelAsync` still copies a callable into an allocating queue and may
 create a worker under its lock. Its allocation-failure and release callers,

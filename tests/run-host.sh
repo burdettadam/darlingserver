@@ -100,7 +100,11 @@ case $test in
 		;;
 	call_*)
 		python3 "$here/host/extract-function.py" "$root/src/call.cpp" "$work/call.inc"
-		$cxx $flags -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" \
+		call_flags=
+		if grep -q 'Thread::PendingRegistration pendingThread' "$root/src/call.cpp"; then
+			call_flags=-DCALL_THREAD_PENDING=1
+		fi
+		$cxx $flags $call_flags -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" \
 			"$here/host/${test}_test.cpp" "$root/src/utility.cpp"
 		;;
 	system_config)
@@ -212,6 +216,16 @@ case $test in
 	thread_discovery)
 		"$here/host/extract-static.sh" "$root/src/thread.cpp" findThreadByStackHint > "$work/thread_discovery.inc"
 		$cxx $flags -pthread -DTHREAD_DISCOVERY_INC="\"$work/thread_discovery.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	thread_registration)
+		sh "$here/host/thread-registration-inc.sh" "$root" "$work/thread_registration.inc"
+		thread_phase=0
+		if grep -q '^DarlingServer::Thread::PendingRegistration DarlingServer::Thread::prepare(' "$root/src/thread.cpp"; then
+			thread_phase=1
+		fi
+		$cxx -I"$here/host/registry-stubs" $flags -Wall -Wextra -Werror -Wno-unused-function -Wno-sign-compare -pthread -DTHREAD_TWO_PHASE=$thread_phase \
+			-DTHREAD_REGISTRATION_INC="\"$work/thread_registration.inc\"" \
+			-o "$work/t" "$here/host/thread_registration_test.cpp"
 		;;
 	microthread_migration)
 		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"

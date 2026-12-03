@@ -163,12 +163,40 @@ namespace DarlingServer {
 		std::shared_ptr<Call> _pendingCall;
 		std::stack<Interrupt> _interrupts;
 		std::queue<std::shared_ptr<Call>> _pendingInterrupts;
+		inline static bool failPreparation = false, failInitialization = false, failAddress = false;
+		inline static unsigned preparations = 0, initializations = 0, commits = 0, rollbacks = 0, processRegistrations = 0;
+		EternalID reservedIdentity = UINT64_MAX;
+		bool initialized = false;
 		Thread(std::shared_ptr<Process> p, pid_t nsid, void* hint): _process(p), _nsid(nsid), observedStackHint(hint) {}
+		class PendingRegistration {
+			std::shared_ptr<Thread> _thread;
+			bool armed = true;
+		public:
+			PendingRegistration() = default;
+			explicit PendingRegistration(std::shared_ptr<Thread> thread): _thread(std::move(thread)) {}
+			PendingRegistration(PendingRegistration&&) noexcept = default;
+			PendingRegistration& operator=(PendingRegistration&&) noexcept = default;
+			~PendingRegistration() { if (_thread && armed) ++rollbacks; }
+			const std::shared_ptr<Thread>& thread() const { return _thread; }
+			void initialize(EternalID reservedID) {
+				++initializations;
+				_thread->reservedIdentity = reservedID;
+				if (failInitialization) throw std::system_error(ENOMEM, std::generic_category());
+				_thread->initialized = true;
+				_thread->registerWithProcess();
+			}
+			void commit() noexcept { if (_thread) { ++commits; armed = false; } }
+		};
+		static PendingRegistration prepare(std::shared_ptr<Process> process, pid_t nsid, void* hint) {
+			++preparations;
+			if (failPreparation) throw std::system_error(ESRCH, std::generic_category());
+			return PendingRegistration(std::make_shared<Thread>(std::move(process), nsid, hint));
+		}
 		std::shared_ptr<Process> process() const { return _process; }
 		pid_t id() const { return _nsid; }
 		pid_t nsid() const { return _nsid; }
-		void setAddress(Address a) { address = a; }
-		void registerWithProcess() {}
+		void setAddress(Address a) { if (failAddress) throw std::bad_alloc(); address = std::move(a); }
+		void registerWithProcess() { ++processRegistrations; }
 		bool rejectPendingCall = false; // as when a competing call is already pending
 		void setPendingCall(std::shared_ptr<Call> c) {
 			if (rejectPendingCall) throw std::runtime_error("a call is already pending");

@@ -151,6 +151,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 			throw std::runtime_error("System-reported message PID != darlingserver-recorded PID");
 		}
 
+		Thread::PendingRegistration pendingThread;
 		thread = threadRegistry().registerIfAbsent(header->tid, [&]() {
 			std::shared_ptr<Thread> tmp = nullptr;
 
@@ -165,15 +166,18 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 			}
 
 			try {
-				tmp = std::make_shared<Thread>(process, header->tid, stackHint);
+				pendingThread = Thread::prepare(process, header->tid, stackHint);
+				tmp = pendingThread.thread();
 			} catch (std::system_error e) {
 				return tmp;
 			}
 
 			tmp->setAddress(requestMessage.address());
-			tmp->registerWithProcess();
 			return tmp;
+		}, [&](const std::shared_ptr<Thread>&, EternalID reservedID) {
+			pendingThread.initialize(reservedID);
 		});
+		pendingThread.commit();
 
 		if (!thread) {
 			callLog.error() << "Received call from non-existent thread?" << callLog.endLog;

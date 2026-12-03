@@ -13,6 +13,9 @@ static int fails;
 // process B: kernel pid 600, namespace pid 200, thread 201 (reply address "b-registered")
 static void reset() {
 	procs.m.clear(); threads.m.clear();
+	threads.failPublication = false;
+	Thread::failPreparation = Thread::failInitialization = Thread::failAddress = false;
+	Thread::preparations = Thread::initializations = Thread::commits = Thread::rollbacks = Thread::processRegistrations = 0;
 	auto a = std::make_shared<Process>(500, 100, Process::Architecture::x86_64, -1);
 	procs.m[100] = a;
 	auto ta = std::make_shared<Thread>(a, 101, nullptr);
@@ -60,6 +63,42 @@ int main(int, char**) {
 
 	reset();
 	CHECK(!threw(msg(dserver_callnum_dbg, 600, 200, 101)), "an unmanaged call does not look up a thread, so it is not affected");
+
+#ifdef CALL_THREAD_PENDING
+	reset();
+	CHECK(!threw(msg(dserver_callnum_dummy, 600, 200, 202)) && Thread::preparations == 1 && Thread::initializations == 1 &&
+		Thread::processRegistrations == 1 && Thread::commits == 1 && Thread::rollbacks == 0 && threads.m[202]->reservedIdentity != UINT64_MAX,
+		"new ordinary thread initializes with a reserved identity and commits once after publication");
+	CHECK(!threw(msg(dserver_callnum_dummy, 600, 200, 201)) && Thread::preparations == 1,
+		"existing ordinary thread does not create another pending registration");
+
+	reset();
+	Thread::failPreparation = true;
+	CHECK(!Call::callFromMessage(msg(dserver_callnum_dummy, 600, 200, 202)) && !threads.m.count(202) &&
+		Thread::initializations == 0 && Thread::processRegistrations == 0,
+		"ordinary preparation refusal leaves no published or Process-listed thread");
+
+	reset();
+	Thread::failAddress = true;
+	CHECK(threw(msg(dserver_callnum_dummy, 600, 200, 202)) && !threads.m.count(202) && Thread::initializations == 0 &&
+		Thread::rollbacks == 1 && Thread::commits == 0,
+		"initial reply-address failure retires the pending owner before native initialization");
+
+	reset();
+	threads.failPublication = true;
+	CHECK(threw(msg(dserver_callnum_dummy, 600, 200, 202)) && !threads.m.count(202) && Thread::initializations == 0 &&
+		Thread::rollbacks == 1 && Thread::commits == 0,
+		"registry slot failure retires the pending owner before native initialization");
+
+	reset();
+	Thread::failInitialization = true;
+	CHECK(threw(msg(dserver_callnum_dummy, 600, 200, 202)) && !threads.m.count(202) && Thread::initializations == 1 &&
+		Thread::processRegistrations == 0 && Thread::rollbacks == 1 && Thread::commits == 0,
+		"native initialization failure never publishes or commits its pending thread");
+	Thread::failInitialization = false;
+	CHECK(!threw(msg(dserver_callnum_dummy, 600, 200, 202)) && threads.m.count(202) && Thread::commits == 1 && Thread::processRegistrations == 1,
+		"the same ordinary thread can register after a failed initialization");
+#endif
 
 	std::printf("%s (%d failures)\n", fails ? "FAILED" : "OK", fails);
 	return fails != 0;
