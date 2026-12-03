@@ -64,16 +64,22 @@ namespace DarlingServer {
 		std::condition_variable _cv;
 		bool _dying = false;
 		bool _inlineActive = false;
+		bool _preferPrepared = true;
 
 		bool _hasWork() const { return _preparedHead || !_workItems.empty(); }
 		WorkItem _takeWork() {
-			if (_preparedHead) {
+			// Both lanes must make progress even if a prepared callback keeps
+			// reposting itself. Alternate while both have work; preserve FIFO
+			// within each lane without allocating an ordinary queue node.
+			if (_preparedHead && (_workItems.empty() || _preferPrepared)) {
+				_preferPrepared = false;
 				auto slot = std::move(_preparedHead);
 				_preparedHead = std::move(slot->_next);
 				if (!_preparedHead) _preparedTail.reset();
 				slot->_queued = false;
 				return slot->_item;
 			}
+			_preferPrepared = true;
 			auto item = std::move(_workItems.front());
 			_workItems.pop();
 			return item;

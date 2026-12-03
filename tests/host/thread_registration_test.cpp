@@ -78,6 +78,9 @@ struct LogStub {
 static LogStub threadLog;
 
 namespace DarlingServer {
+struct KernelAsyncRunner {
+	std::unique_ptr<PreparedKernelWork> cleanup;
+};
 struct StackPool {
 	struct Stack { bool isValid() const { return false; } };
 	void free(Stack&) { std::abort(); }
@@ -106,6 +109,7 @@ public:
 	dtape_semaphore_t *_s2cInterruptEnterSemaphore = nullptr, *_s2cInterruptExitSemaphore = nullptr;
 	bool _registeredWithProcess = false, _dead = false, _terminating = false;
 	std::shared_ptr<Thread> _selfReference;
+	std::shared_ptr<KernelAsyncRunner> _kernelAsyncRunner;
 	class PendingRegistration {
 		friend class Thread;
 		std::shared_ptr<Thread> _thread;

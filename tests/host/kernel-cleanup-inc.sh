@@ -13,7 +13,8 @@ awk '
 ' "$root/src/thread.cpp" >> "$out"
 awk '
 	/^struct KernelCleanupState / { on = 1 }
-	/^static std::queue<std::function<void\(\)>> kernelAsyncRunnerQueue/ { on = 0; found = 1 }
+	/^static std::queue<std::function<void\(\)>> kernelAsyncRunnerQueue/ ||
+	/^struct DarlingServer::KernelAsyncRunner / { on = 0; found = 1 }
 	on { print }
 	END { exit found ? 0 : 1 }
 ' "$root/src/thread.cpp" >> "$out"

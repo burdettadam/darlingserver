@@ -135,9 +135,10 @@ invariant. Failed registration retains its C++ context until actual native
 disposal; Process-list retirement compares ownership and tolerates a successor
 that has already retired. Kernel bootstrap registration remains separate.
 
-General `kernelAsync` still copies a callable into an allocating queue and may
-create a worker under its lock. Its allocation-failure and release callers,
-including fork-credential snapshot disposal and ordinary death notification,
-remain separate work. This batch does not route those arbitrary callbacks onto
-the narrow cleanup lane. Actual guest execution and authenticated native
+The following [general async ownership unit](kernel-async-ownership.md) removes
+allocating callable copies after acceptance and stages worker ownership before
+native acquisition. Its remaining release callers, including fork-credential
+snapshot disposal and ordinary death notification, still need independent
+preparation for submission failure. General callbacks are not routed onto the
+narrow cleanup lane. Actual guest execution and authenticated native
 fork-birth/first-operation guarantees remain unqualified.

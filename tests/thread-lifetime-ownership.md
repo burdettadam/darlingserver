@@ -101,9 +101,11 @@ fork birth, managed-exec completion or privileged entry.
 
 Kernel bootstrap constructors and their registration route are unchanged. Native
 thread identity discovery, credentials, parent selection and general
-`kernelAsync` scheduling policy are unchanged. General async queue allocation and
-exception behavior, normal Process death dispatch and full runtime qualification
-remain separate work. The narrow cleanup lane still accepts only reference and
+`kernelAsync` scheduling policy are unchanged by the ordinary registration unit.
+The following [general async ownership unit](kernel-async-ownership.md) adds
+strong admission, prepared runner wake/retirement and explicit exception handling.
+Normal Process death dispatch and full runtime qualification remain separate
+work. The narrow cleanup lane still accepts only reference and
 semaphore cleanup that does not wait for another job on that same lane.
 
 Provenance: the implementation uses this repository's existing Process pending

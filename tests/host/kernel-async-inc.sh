@@ -1,0 +1,24 @@
+#!/bin/sh
+# Whole production async/cleanup/scheduler bodies; no rewritten implementation.
+set -eu
+root=$1
+out=$2
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+sh "$here/kernel-cleanup-inc.sh" "$root" "$out"
+awk '
+	/^DarlingServer::Thread::Thread\(KernelThreadConstructorTag/ { on = 1 }
+	on { print }
+	on && /^};?$/ { on = 0 }
+' "$root/src/thread.cpp" >> "$out"
+awk '
+	/^struct DarlingServer::KernelAsyncRunner / ||
+	/^static std::queue<std::function<void\(\)>> kernelAsyncRunnerQueue/ { on = 1 }
+	/^std::shared_ptr<DarlingServer::Thread> DarlingServer::Thread::threadForPort/ { on = 0; found = 1 }
+	on { print }
+	END { exit found ? 0 : 1 }
+' "$root/src/thread.cpp" >> "$out"
+sh "$here/extract-static.sh" "$root/src/thread.cpp" \
+	DarlingServer::Thread::startKernelThread DarlingServer::Thread::terminate \
+	DarlingServer::Thread::notifyDead DarlingServer::Thread::_dispose \
+	DarlingServer::Thread::_scheduleRelease >> "$out"
+sh "$here/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::kernelSync > "$out.sync"

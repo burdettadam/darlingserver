@@ -8,6 +8,7 @@
 #   registry   includes the real Registry template with native locks and allocation-failure controls.
 #   logging    links <source-root>/src/logging.cpp, compiled unchanged against stand-in server, process
 #              and thread headers (tests/host/logging-stubs).
+#   stack_pool links the actual StackPool with native mappings and allocation-denied cache returns.
 #   call_*     includes Call::callFromMessage cut verbatim out of <source-root>/src/call.cpp
 #              (tests/host/extract-function.py) against stand-in types (tests/host/call_stubs.hpp).
 #   system_config  links <source-root>/src/system-config.cpp and duct-tape/src/csr.c, compiled unchanged;
@@ -97,6 +98,9 @@ case $test in
 		;;
 	logging)
 		$cxx -I"$here/host/logging-stubs" $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/logging.cpp"
+		;;
+	stack_pool)
+		$cxx $flags -pthread -DDSERVER_ASAN=0 -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/stack-pool.cpp"
 		;;
 	call_*)
 		python3 "$here/host/extract-function.py" "$root/src/call.cpp" "$work/call.inc"
@@ -233,9 +237,19 @@ case $test in
 		$cxx -std=c++17 -O2 -g -pthread -DMICROTHREAD_INC="\"$work/microthread.inc\"" \
 			-o "$work/t" "$here/host/${test}_test.cpp"
 		;;
-	kernel_cleanup)
-		sh "$here/host/kernel-cleanup-inc.sh" "$root" "$work/kernel_cleanup.inc"
-		libsimple_root=$(cd "$root/../../libsimple" && pwd)
+	kernel_cleanup|kernel_async)
+		kernel_control_name=$(printf '%s' "$test" | tr _ -)
+		sh "$here/host/${kernel_control_name}-inc.sh" "$root" "$work/${test}.inc"
+		libsimple_root=$(cd "${LIBSIMPLE_ROOT:-$root/../../libsimple}" && pwd)
+		kernel_control_flags="-DKERNEL_CLEANUP_INC=\"$work/${test}.inc\""
+		kernel_control_extra_source=
+		if [ "$test" = kernel_async ]; then
+			kernel_control_flags="-DKERNEL_ASYNC_INC=\"$work/${test}.inc\" -DKERNEL_SYNC_INC=\"$work/${test}.inc.sync\""
+			kernel_control_extra_source="$here/host/kernel_sync_lifetime_control.cpp"
+			if grep -q '^struct DarlingServer::KernelAsyncRunner ' "$root/src/thread.cpp"; then
+				kernel_control_flags="$kernel_control_flags -DKERNEL_ASYNC_PREPARED=1"
+			fi
+		fi
 		echo '#define LIBEXEC_PATH "/usr/local/libexec/darling"' > "$work/darling-config.h"
 		# Like microthread_migration this uses native ucontext, not ASan's
 		# different fiber protocol. UBSan still checks the compiled bodies.
@@ -243,8 +257,8 @@ case $test in
 			-DLIBSIMPLE_LINUX=1 -I"$libsimple_root/include" -c "$libsimple_root/src/lock.c" -o "$work/lock.o"
 		$cxx -std=c++17 -O2 -g -pthread -fsanitize=undefined -fno-sanitize-recover=undefined \
 			-I"$root/internal-include" -I"$libsimple_root/include" -I"$work" -DDSERVER_SINGLE_THREADED=${SINGLE_THREADED:-1} \
-			-DKERNEL_CLEANUP_INC="\"$work/kernel_cleanup.inc\"" \
-			-o "$work/t" "$here/host/kernel_cleanup_test.cpp" "$work/lock.o"
+			$kernel_control_flags \
+			-o "$work/t" "$here/host/${test}_test.cpp" $kernel_control_extra_source "$work/lock.o"
 		;;
 	iosurface_registry)
 		$cxx $flags -I"$root/include" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/iosurface.cpp"

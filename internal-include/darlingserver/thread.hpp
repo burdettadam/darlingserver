@@ -46,6 +46,7 @@ struct DTapeHooks;
 namespace DarlingServer {
 	class Process;
 	class Call;
+	struct KernelAsyncRunner;
 
 	class Thread: public std::enable_shared_from_this<Thread>, public Loggable {
 		friend class Process;
@@ -87,9 +88,12 @@ namespace DarlingServer {
 		mutable std::shared_mutex _rwlock;
 		StackPool::Stack _stack;
 		StackPool::Stack _preparedStartupStack;
-		// Set once before a permanent cleanup worker is started. Its native
+		// Set once before a prepared kernel worker is started. Its native
 		// work-queue slot and wakeup callable are already allocated.
 		std::function<void()> _preparedSchedule;
+		// General async runners retain their scheduling slot and release job
+		// until exact native disposal, including temporary runner retirement.
+		std::shared_ptr<KernelAsyncRunner> _kernelAsyncRunner;
 		bool _suspended = false;
 		ucontext_t _resumeContext;
 		ucontext_t _topContext;
@@ -196,6 +200,7 @@ namespace DarlingServer {
 
 		void _dispose(dtape_thread_t* thread);
 		void _scheduleRelease();
+		static void _runKernelAsync(std::shared_ptr<Thread> self);
 
 		static void _handleInterruptEnterForCurrentThread(bool transparent);
 
@@ -374,6 +379,8 @@ namespace DarlingServer {
 
 		/**
 		 * Schedules the given function to be called within a duct-taped kernel microthread.
+		 * A throwing submission has not accepted the function. Accepted functions
+		 * must not throw; an exception terminates at the microthread boundary.
 		 */
 		static void kernelAsync(std::function<void()> fn);
 
@@ -385,6 +392,7 @@ namespace DarlingServer {
 
 		/**
 		 * Runs the given function on a duct-taped kernel microthread and waits for it to return.
+		 * Native callers only. Callback exceptions are rethrown to the caller.
 		 */
 		static void kernelSync(std::function<void()> fn);
 

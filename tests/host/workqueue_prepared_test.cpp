@@ -23,6 +23,50 @@ static void check(bool value, const char* description) {
 	std::printf("%s %s\n", value ? "PASS" : "FAIL", description);
 }
 
+static bool mixedLaneProgress() {
+	using Queue = DarlingServer::WorkQueue<unsigned>;
+	std::mutex mutex;
+	std::condition_variable condition;
+	bool blocked = false, release = false, ordinaryRan = false;
+	unsigned repeats = 0, repeatsBeforeOrdinary = 0;
+	std::shared_ptr<Queue::PreparedItem> repeat;
+	Queue* owner = nullptr;
+	Queue queue([&](unsigned item) {
+		std::unique_lock lock(mutex);
+		if (item == 0) {
+			blocked = true;
+			condition.notify_all();
+			condition.wait(lock, [&] { return release; });
+		} else if (item == 1) {
+			++repeats;
+			if (!ordinaryRan && repeats < 10000) owner->pushPrepared(repeat);
+		} else {
+			repeatsBeforeOrdinary = repeats;
+			ordinaryRan = true;
+			condition.notify_all();
+		}
+	});
+	owner = &queue;
+	auto blocker = queue.prepare(0);
+	repeat = queue.prepare(1);
+	queue.pushPrepared(blocker);
+	{
+		std::unique_lock lock(mutex);
+		if (!condition.wait_for(lock, std::chrono::seconds(2), [&] { return blocked; })) return false;
+	}
+	queue.push(2);
+	queue.pushPrepared(repeat);
+	{
+		std::lock_guard lock(mutex);
+		release = true;
+		condition.notify_all();
+	}
+	std::unique_lock lock(mutex);
+	bool completed = condition.wait_for(lock, std::chrono::seconds(2), [&] { return ordinaryRan; });
+	std::printf("prepared callbacks before queued ordinary item: %u\n", repeatsBeforeOrdinary);
+	return completed && repeatsBeforeOrdinary <= 1;
+}
+
 int main() {
 	alarm(10);
 	struct Item {
@@ -116,6 +160,9 @@ int main() {
 		std::lock_guard lock(mutex);
 		check(ranInline && executions[10] == 1 && executions[11] == 1,
 			"the existing inline-drain path also consumes prepared follow-up work");
+	}
+	if (DarlingServer::Config::singleThreadedWorkQueue) {
+		check(mixedLaneProgress(), "self-reposting prepared work cannot starve an already queued ordinary item");
 	}
 	std::printf("%u checks, %u failures\n", checks, failures);
 	return failures ? 1 : 0;

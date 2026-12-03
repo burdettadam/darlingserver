@@ -27,6 +27,12 @@
 constexpr uint64_t DTAPE_KERNEL_THREAD_ID_THRESHOLD = 65536;
 inline std::atomic<unsigned> liveFixtureStacks{0};
 #endif
+#if KERNEL_ASYNC_CONTROL
+using dtape_thread_t = void;
+// Real Stream flush/destruction is tested by logging_test. This seam injects
+// constructor/formatting failures into the actual Thread lifecycle expressions.
+inline std::atomic<unsigned> fixtureLogFailure{0}, fixtureLogFailures{0};
+#endif
 
 inline void check(bool ok, const char* message) {
 	if (!ok) {
@@ -52,11 +58,19 @@ inline void libsimple_lock_unlock(libsimple_lock_t* lock) {
 namespace DarlingServer {
 struct Log {
 	int endLog = 0;
-	Log& debug() { return *this; }
-	Log& warning() { return *this; }
-	Log& error() { return *this; }
-	Log& info() { return *this; }
-	template<class T> Log& operator<<(const T&) { return *this; }
+	void mayFail(unsigned stage) {
+#if KERNEL_ASYNC_CONTROL
+		if (fixtureLogFailure == stage) {
+			++fixtureLogFailures;
+			throw std::bad_alloc();
+		}
+#endif
+	}
+	Log& debug() { mayFail(1); return *this; }
+	Log& warning() { mayFail(1); return *this; }
+	Log& error() { mayFail(1); return *this; }
+	Log& info() { mayFail(1); return *this; }
+	template<class T> Log& operator<<(const T&) { mayFail(2); return *this; }
 };
 struct StackPool {
 	struct Stack {
@@ -79,6 +93,7 @@ struct StackPool {
 };
 #if KERNEL_CLEANUP_CONTROL
 struct Thread;
+struct KernelAsyncRunner;
 struct Process {
 	std::shared_mutex _rwlock;
 	std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
@@ -117,6 +132,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	std::shared_ptr<Process> _process;
 	bool _registeredWithProcess = false;
 	std::function<void()> _preparedSchedule;
+	std::shared_ptr<KernelAsyncRunner> _kernelAsyncRunner;
 	struct UninitializedKernelThreadConstructorTag {};
 	Thread(UninitializedKernelThreadConstructorTag);
 	~Thread() noexcept(false);
@@ -124,6 +140,22 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	static std::unique_ptr<PreparedKernelWork> prepareKernelCleanup(std::function<void()>);
 	static void postKernelCleanup(std::unique_ptr<PreparedKernelWork>) noexcept;
 	void resume();
+#if KERNEL_ASYNC_CONTROL
+	struct KernelThreadConstructorTag {};
+	Thread(KernelThreadConstructorTag);
+	std::shared_ptr<Thread> _selfReference;
+	uintptr_t _cancelMarkedAddress = 0;
+	void* _s2cPerformSempahore = nullptr;
+	void* _s2cReplySempahore = nullptr;
+	void* _s2cInterruptEnterSemaphore = nullptr;
+	void* _s2cInterruptExitSemaphore = nullptr;
+	static void kernelAsync(std::function<void()>);
+	static void kernelSync(std::function<void()>);
+	static void _runKernelAsync(std::shared_ptr<Thread>);
+	void startKernelThread(std::function<void()>);
+	void terminate();
+	void _dispose(void*);
+#endif
 #endif
 	ucontext_t _resumeContext{}, _topContext{}, _syscallReturnHereDuringInterrupt{};
 	std::function<void()> _continuationCallback, _currentContinuation;
@@ -157,8 +189,13 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	void setupKernelThread(std::function<void()> continuation);
 	void jumpToResume(void*, size_t);
 	void makePendingCallActive() { _activeCall = std::move(_pendingCall); }
+#if KERNEL_ASYNC_CONTROL
+	void notifyDead();
+	void _scheduleRelease();
+#else
 	void notifyDead() { std::abort(); }
 	void _scheduleRelease() { std::abort(); }
+#endif
 };
 struct Server {
 #if KERNEL_CLEANUP_CONTROL

@@ -378,7 +378,11 @@ void DarlingServer::Thread::registerWithProcess() {
 };
 
 DarlingServer::Thread::~Thread() noexcept(false) {
-	threadLog.info() << *this << ": thread being destroyed" << threadLog.endLog;
+	// Optional lifecycle diagnostics cannot prevent ownership retirement.
+	try {
+		threadLog.info() << *this << ": thread being destroyed" << threadLog.endLog;
+	} catch (...) {
+	}
 
 	if (_stack.isValid()) {
 		stackPool.free(_stack);
@@ -659,7 +663,11 @@ void DarlingServer::Thread::doWork() {
 	_rwlock.lock();
 
 	if (_deferralState != DeferralState::NotDeferred) {
-		microthreadLog.debug() << _tid << "(" << _nstid << "): execution was deferred" << microthreadLog.endLog;
+		// Optional diagnostics cannot prevent a prepared job from parking.
+		try {
+			microthreadLog.debug() << _tid << "(" << _nstid << "): execution was deferred" << microthreadLog.endLog;
+		} catch (...) {
+		}
 		_deferralState = DeferralState::DeferredPending;
 		_rwlock.unlock();
 		return;
@@ -667,7 +675,10 @@ void DarlingServer::Thread::doWork() {
 
 	if (_running) {
 		// this is probably an error
-		microthreadLog.warning() << _tid << "(" << _nstid << "): attempt to re-run already running microthread on another thread" << microthreadLog.endLog;
+		try {
+			microthreadLog.warning() << _tid << "(" << _nstid << "): attempt to re-run already running microthread on another thread" << microthreadLog.endLog;
+		} catch (...) {
+		}
 		_rwlock.unlock();
 		return;
 	}
@@ -821,7 +832,11 @@ doneWorking:
 	}
 	bool canRelease = false;
 	if (_dead) {
-		threadLog.debug() << *this << ": dead thread returning. active call? " << (!!_activeCall ? "true" : "false") << " terminating? " << (_terminating ? "true" : "false") << threadLog.endLog;
+		// Optional lifecycle diagnostics cannot prevent ownership retirement.
+		try {
+			threadLog.debug() << *this << ": dead thread returning. active call? " << (!!_activeCall ? "true" : "false") << " terminating? " << (_terminating ? "true" : "false") << threadLog.endLog;
+		} catch (...) {
+		}
 	}
 	if (_dead && !_activeCall && !_terminating) {
 		// this is the case when `notifyDead` notified us we were dead
@@ -1174,112 +1189,136 @@ void DarlingServer::Thread::postKernelCleanup(std::unique_ptr<PreparedKernelWork
 	if (wake) worker->thread->_preparedSchedule();
 }
 
-static std::queue<std::function<void()>> kernelAsyncRunnerQueue;
-
-// we have to use a regular lock here because it needs to be lockable from both a microthread and normal thread context.
-// additionally, it's only locked for brief periods.
-//
-// we use libsimple_lock_t so we can pass it to `suspend` to unlock it after suspending.
-// XXX: we could use a std::mutex if we add an overload to `suspend` for it.
-static libsimple_lock_t kernelAsyncRunnerQueueLock;
-static dtape_semaphore_t* kernelAsyncRunnerQueueSempahore = nullptr;
-static uint64_t kernelAsyncRunnersAvailable = 0;
-static std::vector<std::shared_ptr<DarlingServer::Thread>> permanentKernelAsyncRunners;
-
-#define MAX_PERMANENT_KERNEL_RUNNERS 10
-
-static void kernelAsyncRunnerThreadWorker(bool permanent, std::shared_ptr<DarlingServer::Thread> self) {
-	do {
-		// we're going to wait for work; we're available now.
-		libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
-		++kernelAsyncRunnersAvailable;
-		libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
-
-		if (!dtape_semaphore_down_simple(kernelAsyncRunnerQueueSempahore)) {
-			// we were interrupted. go again if we're permanent; otherwise, die.
-			libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
-			--kernelAsyncRunnersAvailable;
-			libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
-
-			if (permanent) {
-				continue;
-			} else {
-				break;
-			}
-		}
-
-		libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
-
-		if (kernelAsyncRunnerQueue.empty()) {
-			// we didn't find any work (we were probably awoken spuriously).
-			// go again if we're permanent; otherwise, die.
-			--kernelAsyncRunnersAvailable;
-			libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
-
-			if (permanent) {
-				continue;
-			} else {
-				break;
-			}
-		}
-
-		// we're going to perform some work; we're no longer available
-		--kernelAsyncRunnersAvailable;
-
-		auto func = kernelAsyncRunnerQueue.front();
-		kernelAsyncRunnerQueue.pop();
-
-		libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
-
-		// perform the work
-		func();
-	} while (permanent);
-
-	self = nullptr;
-	DarlingServer::Thread::currentThread()->terminate();
-	__builtin_unreachable();
+struct DarlingServer::KernelAsyncRunner {
+	std::weak_ptr<Thread> thread;
+	std::shared_ptr<Server::PreparedThread> slot;
+	std::unique_ptr<PreparedKernelWork> cleanup;
+	std::function<void()> work;
+	std::shared_ptr<KernelAsyncRunner> nextIdle;
+	bool permanent = false;
 };
+
+struct KernelAsyncState {
+	libsimple_lock_t lock;
+	std::shared_ptr<DarlingServer::KernelAsyncRunner> idle;
+	unsigned permanentCount = 0;
+	KernelAsyncState() { libsimple_lock_init(&lock); }
+};
+
+static KernelAsyncState kernelAsyncState;
+static constexpr unsigned maximumPermanentKernelRunners = 10;
+
+// Admission can allocate while preparing a new runner. Always release this
+// native lock before unwinding callback/runner owners after a failed admission.
+class KernelAsyncLock {
+public:
+	KernelAsyncLock() { libsimple_lock_lock(&kernelAsyncState.lock); }
+	~KernelAsyncLock() { libsimple_lock_unlock(&kernelAsyncState.lock); }
+	KernelAsyncLock(const KernelAsyncLock&) = delete;
+	KernelAsyncLock& operator=(const KernelAsyncLock&) = delete;
+};
+
+void DarlingServer::Thread::_runKernelAsync(std::shared_ptr<Thread> self) {
+	auto runner = self->_kernelAsyncRunner;
+	for (;;) {
+		libsimple_lock_lock(&kernelAsyncState.lock);
+		if (!runner->work) {
+			// Admission removes an idle runner before assigning its next job.
+			// The scheduler unlocks only after parking, so posting cannot lose
+			// a wakeup or assign two outstanding jobs to one idle runner.
+			runner->nextIdle = std::move(kernelAsyncState.idle);
+			kernelAsyncState.idle = runner;
+			self->suspend(nullptr, &kernelAsyncState.lock);
+			continue;
+		}
+		auto work = std::move(runner->work);
+		libsimple_lock_unlock(&kernelAsyncState.lock);
+		try {
+			work();
+		} catch (...) {
+			// General async work has no exception recipient. Never unwind
+			// through a ucontext boundary or silently discard a failed job.
+			std::terminate();
+		}
+		// Releasing captures can submit more work; it must happen outside the
+		// admission lock and before this runner becomes available again.
+		work = nullptr;
+		if (!runner->permanent) break;
+	}
+	// terminate() does not return. Leave no strong owner on this abandoned
+	// stack or in the startup closure; exact native disposal owns retirement.
+	Thread* thread = self.get();
+	runner.reset();
+	self.reset();
+	thread->terminate();
+	__builtin_unreachable();
+}
 
 void DarlingServer::Thread::kernelAsync(std::function<void()> fn) {
-	static bool inited = []() {
-		kernelAsyncRunnerQueueSempahore = dtape_semaphore_create(Process::kernelProcess()->_dtapeTask, 0);
-		return true;
-	}();
-
-	libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
-	kernelAsyncRunnerQueue.push(fn);
-	if (kernelAsyncRunnersAvailable == 0) {
-		// we need to get some work done, but there are no workers available.
-		// if we have less workers than the max permanent number of workers,
-		// let's spawn a permanent worker. otherwise, just spawn a temporary worker.
-		auto thread = std::make_shared<Thread>(KernelThreadConstructorTag());
-		auto permanent = permanentKernelAsyncRunners.size() < MAX_PERMANENT_KERNEL_RUNNERS;
-		thread->startKernelThread(std::bind(kernelAsyncRunnerThreadWorker, permanent, thread));
-		if (permanent) {
-			permanentKernelAsyncRunners.push_back(std::move(thread));
+	if (!fn) throw std::invalid_argument("Cannot schedule empty kernel work");
+	std::shared_ptr<Thread> thread;
+	std::shared_ptr<KernelAsyncRunner> runner;
+	{
+		KernelAsyncLock lock;
+		if (kernelAsyncState.idle) {
+			runner = std::move(kernelAsyncState.idle);
+			kernelAsyncState.idle = std::move(runner->nextIdle);
+			thread = runner->thread.lock();
+			if (!thread || runner->work) std::terminate();
+		} else {
+			// Ordinary C++ ownership, stack, callable, release job and native
+			// scheduling slot all exist before acquiring the dtape context.
+			runner = std::make_shared<KernelAsyncRunner>();
+			thread = std::shared_ptr<Thread>(new Thread(UninitializedKernelThreadConstructorTag()));
+			runner->thread = thread;
+			runner->permanent = kernelAsyncState.permanentCount < maximumPermanentKernelRunners;
+			runner->cleanup = prepareKernelCleanup([thread] {
+				if (thread->_dtapeThread) dtape_thread_release(thread->_dtapeThread);
+			});
+			stackPool.allocate(thread->_preparedStartupStack);
+			runner->slot = Server::sharedInstance().prepareThread(thread);
+			thread->setupKernelThread([weakThread = std::weak_ptr<Thread>(thread)] {
+				auto owner = weakThread.lock();
+				if (!owner) std::terminate();
+				_runKernelAsync(std::move(owner));
+			});
+			thread->_dtapeThread = dtape_thread_create(Process::kernelProcess()->_dtapeTask,
+				thread->_nstid, thread.get());
+			if (!thread->_dtapeThread) {
+				throw std::system_error(ENOMEM, std::generic_category(), "Failed to create async kernel thread");
+			}
+			// From this acquisition through acceptance and wakeup, only
+			// non-allocating moves, ownership increments and prepared posts remain.
+			thread->_selfReference = thread;
+			thread->_kernelAsyncRunner = runner;
+			if (runner->permanent) ++kernelAsyncState.permanentCount;
 		}
+		runner->work = std::move(fn);
 	}
-	libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
-
-	// increment the semaphore to let workers know there's work available.
-	dtape_semaphore_up(kernelAsyncRunnerQueueSempahore);
-};
+	thread->_preparedSchedule();
+}
 
 void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
+	if (currentThread()) throw std::logic_error("kernelSync requires a native caller");
 	std::mutex mutex;
 	std::condition_variable condvar;
 	bool done = false;
+	std::exception_ptr failure;
 
 	kernelAsync([&]() {
-		fn();
+		try {
+			fn();
+		} catch (...) {
+			failure = std::current_exception();
+		}
 
 		{
 			std::unique_lock lock2(mutex);
 			done = true;
+			// The caller can finish as soon as it observes done. Complete the
+			// last access to its stack condition variable before releasing mutex.
+			condvar.notify_all();
 		}
-
-		// notify all, but there should only be one thread waiting
-		condvar.notify_all();
 	});
 
 	{
@@ -1288,6 +1327,7 @@ void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
 			return done;
 		});
 	}
+	if (failure) std::rethrow_exception(failure);
 };
 
 std::shared_ptr<DarlingServer::Thread> DarlingServer::Thread::threadForPort(uint32_t thread_port) {
@@ -2109,7 +2149,11 @@ void DarlingServer::Thread::notifyDead() {
 			return;
 		}
 
-		threadLog.info() << *this << ": thread dying" << threadLog.endLog;
+		// Optional lifecycle diagnostics cannot prevent ownership retirement.
+		try {
+			threadLog.info() << *this << ": thread dying" << threadLog.endLog;
+		} catch (...) {
+		}
 		_dead = true;
 
 		// the thread's TSD may be unmapped from now on
@@ -2144,6 +2188,7 @@ bool DarlingServer::Thread::isDead() const {
 
 void DarlingServer::Thread::_dispose(dtape_thread_t* thread) {
 	std::shared_ptr<Thread> retiredReference;
+	std::shared_ptr<KernelAsyncRunner> retiredRunner;
 	{
 		std::unique_lock lock(_rwlock);
 		// Exec can retire an old thread or discard an unpublished candidate
@@ -2151,14 +2196,29 @@ void DarlingServer::Thread::_dispose(dtape_thread_t* thread) {
 		if (_dtapeThread != thread) return;
 		_dtapeThread = nullptr;
 		retiredReference = std::move(_selfReference);
+		retiredRunner = std::move(_kernelAsyncRunner);
 	}
-	threadLog.debug() << *this << ": dispose thread context" << threadLog.endLog;
+	// Optional lifecycle diagnostics cannot prevent ownership retirement.
+	try {
+		threadLog.debug() << *this << ": dispose thread context" << threadLog.endLog;
+	} catch (...) {
+	}
 };
 
 void DarlingServer::Thread::_scheduleRelease() {
+	if (_kernelAsyncRunner) {
+		// Async runners reserved this exact reference-release job before
+		// native creation. Temporary retirement cannot allocate another runner.
+		postKernelCleanup(std::move(_kernelAsyncRunner->cleanup));
+		return;
+	}
 	// schedule the duct-taped thread to be released
 	// dtape_thread_release needs a microthread context, so we call it within a kernel microthread
-	threadLog.debug() << *this << ": scheduling release" << threadLog.endLog;
+	// Optional lifecycle diagnostics cannot prevent ownership retirement.
+	try {
+		threadLog.debug() << *this << ": scheduling release" << threadLog.endLog;
+	} catch (...) {
+	}
 	kernelAsync([self = shared_from_this()]() {
 		if (self->_s2cPerformSempahore) {
 			dtape_semaphore_destroy(self->_s2cPerformSempahore);

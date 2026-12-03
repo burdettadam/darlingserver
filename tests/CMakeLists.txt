@@ -30,6 +30,8 @@ endforeach()
 dserver_host_test(workqueue_inline SOURCES ${host}/workqueue_inline_test.cpp)
 dserver_host_test(workqueue_prepared SOURCES ${host}/workqueue_prepared_test.cpp)
 set_tests_properties(darlingserver_workqueue_prepared PROPERTIES TIMEOUT 15)
+dserver_host_test(stack_pool SOURCES ${host}/stack_pool_test.cpp ${root}/src/stack-pool.cpp)
+set_tests_properties(darlingserver_stack_pool PROPERTIES TIMEOUT 20)
 dserver_host_test(registry SOURCES ${host}/registry_test.cpp)
 target_include_directories(dserver_registry_test BEFORE PRIVATE ${host}/registry-stubs)
 target_compile_definitions(dserver_registry_test PRIVATE REGISTRY_BEFORE_PUBLICATION=1)
@@ -302,6 +304,14 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/kernel_async.inc ${gen}/kernel_async.inc.sync
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh ${host}/kernel-async-inc.sh ${root} ${gen}/kernel_async.inc
+	DEPENDS ${host}/kernel-async-inc.sh ${host}/kernel-cleanup-inc.sh ${host}/microthread-inc.sh ${host}/extract-static.sh
+		${root}/src/thread.cpp ${root}/src/server.cpp
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/process_maps.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_maps.inc
@@ -386,6 +396,13 @@ target_include_directories(dserver_kernel_cleanup_test PRIVATE ${root}/../../lib
 target_compile_options(dserver_kernel_cleanup_test PRIVATE -O2)
 target_compile_definitions(dserver_kernel_cleanup_test PRIVATE KERNEL_CLEANUP_INC="${gen}/kernel_cleanup.inc" LIBSIMPLE_LINUX=1)
 set_tests_properties(darlingserver_kernel_cleanup PROPERTIES TIMEOUT 35)
+dserver_host_test(kernel_async SOURCES ${host}/kernel_async_test.cpp ${host}/kernel_sync_lifetime_control.cpp
+	${gen}/kernel_async.inc ${gen}/kernel_async.inc.sync ${root}/../../libsimple/src/lock.c)
+target_include_directories(dserver_kernel_async_test PRIVATE ${root}/../../libsimple/include)
+target_compile_options(dserver_kernel_async_test PRIVATE -O2)
+target_compile_definitions(dserver_kernel_async_test PRIVATE KERNEL_ASYNC_INC="${gen}/kernel_async.inc"
+	KERNEL_SYNC_INC="${gen}/kernel_async.inc.sync" KERNEL_ASYNC_PREPARED=1 LIBSIMPLE_LINUX=1)
+set_tests_properties(darlingserver_kernel_async PROPERTIES TIMEOUT 95)
 
 dserver_host_test(process_maps SOURCES ${host}/process_maps_test.cpp ${gen}/process_maps.inc)
 target_include_directories(dserver_process_maps_test PRIVATE ${root}/src)

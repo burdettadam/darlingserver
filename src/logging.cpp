@@ -52,7 +52,12 @@ DarlingServer::Log::Stream::Stream(Type type, const Log& log):
 	{};
 
 DarlingServer::Log::Stream::~Stream() {
-	*this << endLog;
+	// Diagnostic flushing must not terminate an otherwise valid cleanup or
+	// double-throw while unwinding a failed explicit flush or formatting call.
+	try {
+		*this << endLog;
+	} catch (...) {
+	}
 };
 
 DarlingServer::Log::Stream& DarlingServer::Log::Stream::operator<<(EndLog value) {

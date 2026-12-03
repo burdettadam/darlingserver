@@ -3,11 +3,25 @@
 // so a Loggable written to it is never asked to describe itself and nothing reaches the log file.
 #include <darlingserver/logging.hpp>
 #include <darlingserver/server.hpp>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <fstream>
+#include <new>
 #include <sstream>
 #include <string>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static bool refuseAllocation = false;
+void* operator new(std::size_t size) {
+	if (refuseAllocation) throw std::bad_alloc();
+	if (void* result = std::malloc(size ? size : 1)) return result;
+	throw std::bad_alloc();
+}
+void operator delete(void* value) noexcept { std::free(value); }
+void operator delete(void* value, std::size_t) noexcept { std::free(value); }
 
 using namespace DarlingServer;
 static int fails;
@@ -50,6 +64,31 @@ static std::string logContents() {
 	return ss.str();
 }
 
+static bool flushFailureSurvives(Log& log, bool explicitFlush) {
+	std::fflush(nullptr);
+	pid_t child = fork();
+	if (child < 0) return false;
+	if (!child) {
+		alarm(3);
+		std::set_terminate([] { std::_Exit(73); });
+		bool threw = false;
+		try {
+			auto stream = log.info();
+			stream << "A message longer than any small-string buffer, so copying the pending diagnostic during flush requires an allocation.";
+			refuseAllocation = true;
+			if (explicitFlush) stream << log.endLog;
+		} catch (const std::bad_alloc&) {
+			threw = true;
+		}
+		refuseAllocation = false;
+		std::_Exit(threw == explicitFlush ? 0 : 1);
+	}
+	int status = 0;
+	pid_t waited;
+	do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+	return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 int main(int, char** argv) {
 	prefixDir = argv[1];
 	setenv("DSERVER_LOG_LEVEL", "info", 1);
@@ -76,6 +115,8 @@ int main(int, char** argv) {
 	auto contents = logContents();
 	CHECK(contents.find("kept-text counted-value kept-loggable") != std::string::npos, "the enabled message reaches the log file");
 	CHECK(contents.find("dropped") == std::string::npos, "the disabled message does not reach the log file");
+	CHECK(flushFailureSurvives(log, false), "an implicit diagnostic flush allocation failure cannot terminate cleanup");
+	CHECK(flushFailureSurvives(log, true), "an explicit diagnostic flush exception propagates without a second exception during destruction");
 
 	std::printf("%s (%d failures)\n", fails ? "FAILED" : "OK", fails);
 	return fails != 0;
