@@ -88,6 +88,14 @@ void Server::scheduleThread(std::shared_ptr<Thread>) {
 	if (refuseSchedule) throw std::bad_alloc();
 	// Tests invoke doWork explicitly; ordinary queue dispatch is not qualified.
 }
+std::shared_ptr<Server::PreparedThread> Server::prepareThreadWake(std::shared_ptr<Thread> thread) {
+	return std::make_shared<PreparedThread>(std::move(thread));
+}
+void Server::postThreadWake(const std::shared_ptr<PreparedThread>&) noexcept {
+	// These six controls never arrange an owned pending wake. The separate
+	// impersonation_admission driver uses the real prepared WorkQueue lane.
+	std::abort();
+}
 }
 #include ORDINARY_LIFETIME_SCHEDULER_INC
 
@@ -160,6 +168,20 @@ int main() {
 		report([refuse] {
 			auto impersonator = std::make_shared<Thread>(Thread::UninitializedKernelThreadConstructorTag{});
 			auto target = makeThread(); auto* context = target.get();
+#if IMPERSONATION_SCOPED
+			currentThreadVar = impersonator;
+			if (refuse) target->defer(false);
+			int status = impersonator->withImpersonation(target, [&] {
+				target->notifyDead(); Thread::drainFixture();
+				if (native(context).references != 1) std::_Exit(1);
+				if (refuse) target->doWork(); // public deferral owns this wake
+				refuseSchedule = refuse;
+			});
+			bool preserved = !refuse || target->_deferralState == Thread::DeferralState::DeferredPending;
+			currentThreadVar.reset();
+			Thread::drainFixture(); target.reset(); impersonator.reset();
+			return status == 0 && preserved && native(context).references == 0 && native(context).releases == 1 && native(context).owner.expired();
+#else
 			impersonator->impersonate(target); target->notifyDead(); Thread::drainFixture();
 			if (native(context).references != 1) return false;
 			if (refuse) target->_deferralState = Thread::DeferralState::DeferredPending;
@@ -167,7 +189,13 @@ int main() {
 			try { impersonator->impersonate(nullptr); } catch (const std::bad_alloc&) { caught = true; }
 			Thread::drainFixture(); target.reset(); impersonator.reset();
 			return caught == refuse && native(context).references == 0 && native(context).releases == 1 && native(context).owner.expired();
-		}, refuse ? "impersonation exit preserves a wake error after posting its now-safe deferred primary release" :
+#endif
+		}, refuse ?
+#if IMPERSONATION_SCOPED
+			"scoped impersonation preserves public deferral while posting its now-safe deferred primary release" :
+#else
+			"impersonation exit preserves a wake error after posting its now-safe deferred primary release" :
+#endif
 			"an impersonation already in progress at death retains native state until target exit");
 	}
 	report([] {

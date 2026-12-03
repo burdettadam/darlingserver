@@ -326,33 +326,46 @@ void DarlingServer::Kqchan::MachPort::_processMessages() {
 	}
 };
 
+template<class Operation>
+static int kqchanMachPortWithThread(const std::weak_ptr<DarlingServer::Process>& process,
+	const std::shared_ptr<DarlingServer::Thread>& thread, Operation&& operation) noexcept {
+	try {
+		auto owner = process.lock();
+		if (!owner || !thread || thread->process() != owner) return ESRCH;
+		auto current = DarlingServer::Thread::currentThread();
+		if (!current) return EINVAL;
+		// Callable conversion and admission preparation both precede native
+		// borrowing. Their allocation failures become a reply/event outcome.
+		return current->withImpersonation(thread, std::forward<Operation>(operation));
+	} catch (const std::bad_alloc&) { return ENOMEM; }
+	catch (...) { return EIO; }
+}
+
 void DarlingServer::Kqchan::MachPort::_modify(uint64_t receiveBuffer, uint64_t receiveBufferSize, uint64_t savedFilterFlags, pid_t nstid) {
 	kqchanMachPortLog.debug() << *this << ": Received modification request with {receiveBuffer=" << receiveBuffer << ",receiveBufferSize=" << receiveBufferSize << ",savedFilterFlags=" << savedFilterFlags << "}" << kqchanMachPortLog.endLog;
 
 	auto maybeThread = threadRegistry().lookupEntryByNSID(nstid);
 
-	if (!maybeThread) {
-		throw std::runtime_error("No thread for Mach port kqchan modification?");
-	}
-
-	auto thread = *maybeThread;
+	auto thread = maybeThread ? *maybeThread : nullptr;
 
 	auto self = shared_from_this();
 	Thread::kernelAsync([self, thread, receiveBuffer, receiveBufferSize, savedFilterFlags]() {
-		kqchanMachPortLog.debug() << *self << ": Handling modification request in microthread" << kqchanMachPortLog.endLog;
+		try { kqchanMachPortLog.debug() << *self << ": Handling modification request in microthread" << kqchanMachPortLog.endLog; }
+		catch (...) {}
+		int error = kqchanMachPortWithThread(self->_process, thread, [&] {
+			dtape_kqchan_mach_port_modify(self->_dtapeKqchan, receiveBuffer, receiveBufferSize, savedFilterFlags);
+		});
 
-		Thread::currentThread()->impersonate(thread);
-		dtape_kqchan_mach_port_modify(self->_dtapeKqchan, receiveBuffer, receiveBufferSize, savedFilterFlags);
-		Thread::currentThread()->impersonate(nullptr);
-
-		Message msg(sizeof(dserver_kqchan_reply_mach_port_modify_t), 0, self->_checkForEventsAsyncFactory());
+		Message msg(sizeof(dserver_kqchan_reply_mach_port_modify_t), 0,
+			error ? std::function<void()>() : self->_checkForEventsAsyncFactory());
 
 		auto reply = reinterpret_cast<dserver_kqchan_reply_mach_port_modify_t*>(msg.data().data());
 
 		reply->header.number = dserver_kqchan_msgnum_mach_port_modify;
-		reply->header.code = 0;
+		reply->header.code = -error;
 
-		kqchanMachPortLog.debug() << *self << ": Sending modification reply/acknowledgement" << kqchanMachPortLog.endLog;
+		try { kqchanMachPortLog.debug() << *self << ": Sending modification reply/acknowledgement" << kqchanMachPortLog.endLog; }
+		catch (...) {}
 
 		self->_outbox.push(std::move(msg));
 	});
@@ -366,11 +379,7 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 
 	auto maybeThread = threadRegistry().lookupEntryByNSID(nstid);
 
-	if (!maybeThread) {
-		throw std::runtime_error("No thread for Mach port kqchan read?");
-	}
-
-	auto thread = *maybeThread;
+	auto thread = maybeThread ? *maybeThread : nullptr;
 	bool armed;
 
 	{
@@ -389,9 +398,11 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 	Thread::kernelAsync([self, thread, defaultBuffer, defaultBufferSize, armed]() {
 		Message msg(sizeof(dserver_kqchan_reply_mach_port_read_t), 0);
 
-		kqchanMachPortLog.debug() << *self << ": handling read request in microthread" << kqchanMachPortLog.endLog;
+		try { kqchanMachPortLog.debug() << *self << ": handling read request in microthread" << kqchanMachPortLog.endLog; }
+		catch (...) {}
 
 		auto reply = reinterpret_cast<dserver_kqchan_reply_mach_port_read_t*>(msg.data().data());
+		memset(reply, 0, sizeof(*reply));
 
 		reply->header.code = 0;
 		reply->header.number = dserver_kqchan_msgnum_mach_port_read;
@@ -399,13 +410,25 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 		bool reopen = false;
 		bool awaitRead = false;
 
-		Thread::currentThread()->impersonate(thread);
-		if (!dtape_kqchan_mach_port_fill(self->_dtapeKqchan, reply, defaultBuffer, defaultBufferSize)) {
-			kqchanMachPortLog.debug() << *self << ": no events to read" << kqchanMachPortLog.endLog;
+		bool filled = false;
+		bool more = false;
+		int error = kqchanMachPortWithThread(self->_process, thread, [&] {
+			filled = dtape_kqchan_mach_port_fill(self->_dtapeKqchan, reply, defaultBuffer, defaultBufferSize);
+			if (filled && (reply->kev.flags & kqchanEventVanished) == 0 && armed) {
+				more = dtape_kqchan_mach_port_has_events(self->_dtapeKqchan);
+			}
+		});
+		if (error) {
+			memset(&reply->kev, 0, sizeof(reply->kev));
+			reply->header.code = -error;
+			reopen = true;
+		} else if (!filled) {
+			try { kqchanMachPortLog.debug() << *self << ": no events to read" << kqchanMachPortLog.endLog; }
+			catch (...) {}
 			reply->header.code = 0xdead;
 			reopen = true;
 		} else if ((reply->kev.flags & kqchanEventVanished) == 0) {
-			if (armed && dtape_kqchan_mach_port_has_events(self->_dtapeKqchan)) {
+			if (more) {
 				// see DSERVER_KQCHAN_MACH_PORT_MORE
 				reply->header.code = DSERVER_KQCHAN_MACH_PORT_MORE;
 				awaitRead = true;
@@ -413,7 +436,6 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 				reopen = true;
 			}
 		}
-		Thread::currentThread()->impersonate(nullptr);
 
 		self->_outbox.push(std::move(msg));
 
@@ -639,9 +661,15 @@ void DarlingServer::Kqchan::MachPort::_processInline() {
 				dserver_kqchan_reply_mach_port_read_t reply;
 				memset(&reply, 0, sizeof(reply));
 
-				Thread::currentThread()->impersonate(thread);
-				bool processed = dtape_kqchan_mach_port_fill(_dtapeKqchan, &reply, defaultBuffer, defaultBufferSize);
-				if (processed) {
+				bool processed = false;
+				bool more = false;
+				int error = kqchanMachPortWithThread(_process, thread, [&] {
+					processed = dtape_kqchan_mach_port_fill(_dtapeKqchan, &reply, defaultBuffer, defaultBufferSize);
+					if (processed && (reply.kev.flags & kqchanEventVanished) == 0) {
+						more = dtape_kqchan_mach_port_has_events(_dtapeKqchan);
+					}
+				});
+				if (!error && processed) {
 					event->kind = dserver_kqchan_mach_port_event_processed;
 					static_assert(sizeof(event->kev) == sizeof(reply.kev), "kevent layouts must match");
 					memcpy(&event->kev, &reply.kev, sizeof(event->kev));
@@ -649,25 +677,25 @@ void DarlingServer::Kqchan::MachPort::_processInline() {
 						std::unique_lock lock(_notificationMutex);
 						_lastArming = arming;
 					}
-					if ((reply.kev.flags & kqchanEventVanished) == 0 && dtape_kqchan_mach_port_has_events(_dtapeKqchan)) {
+					if (more) {
 						// see DSERVER_KQCHAN_MACH_PORT_MORE
 						event->flags |= DSERVER_KQCHAN_MACH_PORT_MORE;
 						awaitRead = true;
 					} else {
 						reopen = true;
 					}
-				} else {
+				} else if (!error) {
 					event->kind = dserver_kqchan_mach_port_event_none;
 					reopen = true;
 				}
-				Thread::currentThread()->impersonate(nullptr);
 			}
 		}
 	}
 
 	if (send) {
 		event->sequence = sequence;
-		kqchanMachPortLog.debug() << *this << ": sending event " << sequence << " of kind " << event->kind << kqchanMachPortLog.endLog;
+		try { kqchanMachPortLog.debug() << *this << ": sending event " << sequence << " of kind " << event->kind << kqchanMachPortLog.endLog; }
+		catch (...) {}
 		_outbox.push(std::move(msg));
 	}
 

@@ -2,6 +2,7 @@
 // Executes actual Process checkout/cancellation/check-in/death and Checkout RPC
 // bodies with native pipes and controlled monitor dispatch. The task/thread
 // adapters observe lifecycle effects; they do not qualify guest credentials.
+#include <condition_variable>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -202,6 +203,9 @@ struct Thread {
     std::shared_ptr<Process> _process;
     std::shared_ptr<Thread> _selfReference;
     std::shared_ptr<KernelAsyncRunner> _kernelAsyncRunner;
+    std::shared_ptr<struct ImpersonationWake> _impersonationWake;
+    bool _impersonationWorkPending = false, _impersonationWakePosted = false;
+    std::condition_variable_any _runningCondvar;
     std::unique_ptr<PreparedKernelWork> _primaryRelease;
     dtape_thread_t* _dtapeThread = nullptr;
     uintptr_t _cancelMarkedAddress = 1;

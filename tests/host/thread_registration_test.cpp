@@ -1,6 +1,7 @@
 // Whole production Thread registration and retirement bodies with actual
 // Registry, native procfs discovery and C++ ownership. dtape resources,
 // cleanup dispatch, Process and StackPool storage are controlled stand-ins.
+#include <condition_variable>
 #include <darlingserver/registry.hpp>
 #include <darlingserver/prepared-kernel-work.hpp>
 #include <array>
@@ -111,6 +112,9 @@ public:
 	bool _registeredWithProcess = false, _dead = false, _terminating = false;
 	std::shared_ptr<Thread> _selfReference;
 	std::shared_ptr<KernelAsyncRunner> _kernelAsyncRunner;
+	std::shared_ptr<struct ImpersonationWake> _impersonationWake;
+	bool _impersonationWorkPending = false, _impersonationWakePosted = false;
+	std::condition_variable_any _runningCondvar;
 	std::unique_ptr<PreparedKernelWork> _primaryRelease;
 	bool _primaryReleasePrepared = false;
 	bool _running = false, _deathNotificationPending = false, _releaseDeferred = false, _releaseScheduled = false;

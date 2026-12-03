@@ -674,7 +674,24 @@ void DarlingServer::Thread::doWork() {
 
 	_rwlock.lock();
 
+	_impersonationWakePosted = false;
+	if (_releaseScheduled || !_dtapeThread) {
+		// An old queue item may outlive exact native disposal while canceled
+		// reservations are still retiring. It must not recreate pending work
+		// after disposal detached its wake slot. Death alone is insufficient:
+		// an active call can still need scheduler completion before release.
+		_impersonationWorkPending = false;
+		_impersonationWake.reset();
+		_rwlock.unlock();
+		return;
+	}
 	if (_deferralState != DeferralState::NotDeferred) {
+		if (_impersonationReservations == 0) {
+			_impersonationWorkPending = false;
+			// The scheduler caller owns this Thread through doWork(). This
+			// reference-only slot cannot release its last owner under the lock.
+			_impersonationWake.reset();
+		}
 		// Optional diagnostics cannot prevent a prepared job from parking.
 		try {
 			microthreadLog.debug() << _tid << "(" << _nstid << "): execution was deferred" << microthreadLog.endLog;
@@ -685,7 +702,14 @@ void DarlingServer::Thread::doWork() {
 		return;
 	}
 
+	if (_impersonationReservations != 0) {
+		_impersonationWorkPending = true;
+		_rwlock.unlock();
+		return;
+	}
+
 	if (_running) {
+		if (_impersonationWake) _impersonationWorkPending = true;
 		// this is probably an error
 		try {
 			microthreadLog.warning() << _tid << "(" << _nstid << "): attempt to re-run already running microthread on another thread" << microthreadLog.endLog;
@@ -694,6 +718,9 @@ void DarlingServer::Thread::doWork() {
 		_rwlock.unlock();
 		return;
 	}
+
+	_impersonationWorkPending = false;
+	_impersonationWake.reset();
 
 	if (_terminating) {
 		goto doneWorking;
@@ -843,6 +870,7 @@ doneWorking:
 		_running = false;
 	}
 	bool canRelease = _releaseDeferred;
+	bool dispatchImpersonation = _impersonationWorkPending && _impersonationReservations == 0;
 	if (_dead) {
 		// Optional lifecycle diagnostics cannot prevent ownership retirement.
 		try {
@@ -881,6 +909,7 @@ doneWorking:
 		libsimple_lock_unlock(unlockMe);
 	}
 	_runningCondvar.notify_all();
+	if (dispatchImpersonation) _dispatchImpersonationWork();
 	if (canRelease) {
 		_scheduleRelease();
 	}
@@ -1000,45 +1029,115 @@ void DarlingServer::Thread::startKernelThread(std::function<void()> startupCallb
 	resume();
 };
 
-void DarlingServer::Thread::impersonate(std::shared_ptr<Thread> thread) {
-	std::shared_ptr<Thread> oldThread;
+struct DarlingServer::ImpersonationWake {
+	std::shared_ptr<Server::PreparedThread> slot;
+};
 
-	if (thread) {
-		// prevent the thread from running while we're impersonating it
-		// FIXME: this may lead to blocking natively while we're on a microthread.
-		//        we would prefer to block using duct-taped facilities instead.
-		{
-			std::unique_lock lock(thread->_rwlock);
-			thread->_deferLocked(true, lock);
-			thread->_running = true;
-		}
-		thread->_runningCondvar.notify_all();
-	}
-
+void DarlingServer::Thread::_dispatchImpersonationWork() {
+	std::shared_ptr<ImpersonationWake> wake;
+	std::shared_ptr<ImpersonationWake> retired;
 	{
 		std::unique_lock lock(_rwlock);
-		oldThread = _impersonating;
-		_impersonating = thread;
+		if (_impersonationReservations != 0) return;
+		if (_impersonationWorkPending && _deferralState != DeferralState::NotDeferred) {
+			_deferralState = DeferralState::DeferredPending;
+			_impersonationWorkPending = false;
+		}
+		if (!_impersonationWorkPending && !_impersonationWakePosted) {
+			retired = std::move(_impersonationWake);
+		} else if (_impersonationWorkPending && !_running && !_impersonationWakePosted) {
+			wake = _impersonationWake;
+			if (!wake) std::terminate();
+			_impersonationWakePosted = true;
+		}
 	}
+	if (wake) Server::sharedInstance().postThreadWake(wake->slot);
+}
 
-	if (oldThread) {
-		bool release = false;
-		std::exception_ptr failure;
+int DarlingServer::Thread::withImpersonation(const std::shared_ptr<Thread>& thread, const std::function<void()>& operation) noexcept {
+	if (!thread || !operation || thread.get() == this || currentThread().get() != this) return EINVAL;
+	std::shared_ptr<Thread> previous;
+	std::shared_ptr<ImpersonationWake> prepared;
+	bool reserved = false, admitted = false, changed = false;
+	int error = 0;
+	auto recordException = [&error]() noexcept {
+		try { throw; }
+		catch (const std::bad_alloc&) { if (!error) error = ENOMEM; }
+		catch (const std::system_error& exception) {
+			if (!error) error = exception.code().value() > 0 ? exception.code().value() : EIO;
+		}
+		catch (...) { if (!error) error = EIO; }
+	};
+	try {
+		previous = impersonatingThread();
+		bool reused;
 		{
-			std::unique_lock lock(oldThread->_rwlock);
-			oldThread->_running = false;
-			release = oldThread->_releaseDeferred;
-			try { oldThread->_undeferLocked(lock); }
-			catch (...) { failure = std::current_exception(); }
+			std::unique_lock lock(thread->_rwlock);
+			if (thread->_dead || thread->_releaseScheduled || !thread->_dtapeThread) return ESRCH;
+			reused = thread->_impersonationBorrower == this;
+			if (!reused && previous && thread->_running) return EAGAIN;
 		}
-		oldThread->_runningCondvar.notify_all();
-		if (release) {
-			try { oldThread->_scheduleRelease(); }
-			catch (...) { if (!failure) failure = std::current_exception(); }
+		if (!reused) {
+			// Every cancellation/exit wake is allocated before this scope owns
+			// a reservation. It never changes the permanent scheduling route.
+			prepared = std::make_shared<ImpersonationWake>();
+			prepared->slot = Server::sharedInstance().prepareThreadWake(thread);
+			std::unique_lock lock(thread->_rwlock);
+			if (thread->_dead || thread->_releaseScheduled || !thread->_dtapeThread) return ESRCH;
+			if (previous && thread->_running) return EAGAIN;
+			if (thread->_impersonationReservations == SIZE_MAX) return EOVERFLOW;
+			if (!thread->_impersonationWake) thread->_impersonationWake = prepared;
+			++thread->_impersonationReservations;
+			reserved = true;
+			thread->_runningCondvar.wait(lock, [&] {
+				return thread->_dead || thread->_releaseScheduled || !thread->_dtapeThread || !thread->_running;
+			});
+			if (thread->_dead || thread->_releaseScheduled || !thread->_dtapeThread) {
+				error = ESRCH;
+			} else {
+				thread->_running = true;
+				thread->_impersonationBorrower = this;
+				admitted = true;
+			}
 		}
-		if (failure) std::rethrow_exception(failure);
+		if (admitted) thread->_runningCondvar.notify_all();
+		if (!error) {
+			{
+				std::unique_lock lock(_rwlock);
+				_impersonating = thread;
+				changed = true;
+			}
+			operation();
+		}
+	} catch (...) { recordException(); }
+
+	// Restore the outer admitted context before retiring only this scope's
+	// reservation. A canceled waiter never clears another user's running bit.
+	if (changed) {
+		std::unique_lock lock(_rwlock);
+		_impersonating = previous;
 	}
-};
+	bool release = false;
+	if (reserved) {
+		{
+			std::unique_lock lock(thread->_rwlock);
+			if (admitted) {
+				thread->_running = false;
+				thread->_impersonationBorrower = nullptr;
+				release = thread->_releaseDeferred;
+			}
+			--thread->_impersonationReservations;
+		}
+		thread->_runningCondvar.notify_all();
+		try { thread->_dispatchImpersonationWork(); }
+		catch (...) { recordException(); }
+		if (release) {
+			try { thread->_scheduleRelease(); }
+			catch (...) { recordException(); }
+		}
+	}
+	return error;
+}
 
 std::shared_ptr<DarlingServer::Thread> DarlingServer::Thread::impersonatingThread() const {
 	std::shared_lock lock(_rwlock);
@@ -2193,6 +2292,7 @@ void DarlingServer::Thread::notifyDead() {
 		}
 	}
 
+	_runningCondvar.notify_all();
 	std::exception_ptr failure;
 	auto attempt = [&failure](auto&& operation) {
 		try { operation(); }
@@ -2223,6 +2323,7 @@ void DarlingServer::Thread::_dispose(dtape_thread_t* thread) {
 	std::shared_ptr<Thread> retiredReference;
 	std::shared_ptr<KernelAsyncRunner> retiredRunner;
 	std::unique_ptr<PreparedKernelWork> retiredRelease;
+	std::shared_ptr<ImpersonationWake> retiredWake;
 	{
 		std::unique_lock lock(_rwlock);
 		// Exec can retire an old thread or discard an unpublished candidate
@@ -2232,7 +2333,11 @@ void DarlingServer::Thread::_dispose(dtape_thread_t* thread) {
 		retiredReference = std::move(_selfReference);
 		retiredRunner = std::move(_kernelAsyncRunner);
 		retiredRelease = std::move(_primaryRelease);
+		retiredWake = std::move(_impersonationWake);
+		_impersonationWorkPending = false;
+		_impersonationWakePosted = false;
 	}
+	_runningCondvar.notify_all();
 	// Optional lifecycle diagnostics cannot prevent ownership retirement.
 	try {
 		threadLog.debug() << *this << ": dispose thread context" << threadLog.endLog;
@@ -2262,6 +2367,7 @@ void DarlingServer::Thread::_scheduleRelease() {
 			prepared = true;
 		}
 	}
+	_runningCondvar.notify_all();
 	if (prepared) {
 		// A duplicate request has an empty node and cannot release twice.
 		postKernelCleanup(std::move(work));

@@ -318,6 +318,21 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/impersonation_admission.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh ${host}/impersonation-admission-inc.sh ${root} ${gen}/impersonation_admission.inc
+	DEPENDS ${host}/impersonation-admission-inc.sh ${host}/ordinary-lifetime-scheduler-inc.sh
+		${host}/microthread-inc.sh ${host}/extract-static.sh ${root}/src/thread.cpp ${root}/src/server.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/machport_admission.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh ${host}/machport-admission-inc.sh ${root} ${gen}/machport_admission.inc
+	DEPENDS ${host}/machport-admission-inc.sh ${host}/extract-static.sh ${root}/src/kqchan.cpp
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/kernel_async.inc ${gen}/kernel_async.inc.sync
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh ${host}/kernel-async-inc.sh ${root} ${gen}/kernel_async.inc
@@ -409,8 +424,21 @@ dserver_host_test(ordinary_lifetime_scheduler SOURCES ${host}/ordinary_lifetime_
 target_include_directories(dserver_ordinary_lifetime_scheduler_test PRIVATE ${root}/../../libsimple/include)
 target_compile_options(dserver_ordinary_lifetime_scheduler_test PRIVATE -O2)
 target_compile_definitions(dserver_ordinary_lifetime_scheduler_test PRIVATE
-	ORDINARY_LIFETIME_SCHEDULER_INC="${gen}/ordinary_lifetime_scheduler.inc" LIBSIMPLE_LINUX=1)
+	ORDINARY_LIFETIME_SCHEDULER_INC="${gen}/ordinary_lifetime_scheduler.inc" LIBSIMPLE_LINUX=1 IMPERSONATION_SCOPED=1)
 set_tests_properties(darlingserver_ordinary_lifetime_scheduler PROPERTIES TIMEOUT 35)
+
+dserver_host_test(impersonation_admission SOURCES ${host}/impersonation_admission_test.cpp
+	${gen}/impersonation_admission.inc ${root}/../../libsimple/src/lock.c)
+target_include_directories(dserver_impersonation_admission_test PRIVATE ${root}/../../libsimple/include)
+target_compile_options(dserver_impersonation_admission_test PRIVATE -O2)
+target_compile_definitions(dserver_impersonation_admission_test PRIVATE
+	IMPERSONATION_ADMISSION_INC="${gen}/impersonation_admission.inc" LIBSIMPLE_LINUX=1 IMPERSONATION_SCOPED=1)
+set_tests_properties(darlingserver_impersonation_admission PROPERTIES TIMEOUT 95)
+dserver_host_test(machport_admission SOURCES ${host}/machport_admission_test.cpp ${gen}/machport_admission.inc)
+target_include_directories(dserver_machport_admission_test PRIVATE ${root}/include)
+target_compile_definitions(dserver_machport_admission_test PRIVATE
+	MACHPORT_ADMISSION_INC="${gen}/machport_admission.inc" IMPERSONATION_SCOPED=1)
+set_tests_properties(darlingserver_machport_admission PROPERTIES TIMEOUT 20)
 
 dserver_host_test(microthread_migration SOURCES ${host}/microthread_migration_test.cpp ${gen}/microthread.inc)
 target_compile_options(dserver_microthread_migration_test PRIVATE -O2)

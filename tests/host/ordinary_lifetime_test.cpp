@@ -1,6 +1,7 @@
 // Actual registration guards, Registry, death, disposal and release bodies.
 // Native resources/constructors, event delivery, resume and prepared dispatch
 // are explicit stand-ins; other drivers cover native discovery and scheduling.
+#include <condition_variable>
 #include <array>
 #include <cerrno>
 #include <cstdio>
@@ -163,6 +164,9 @@ public:
 	dtape_semaphore_t *_s2cInterruptEnterSemaphore = nullptr, *_s2cInterruptExitSemaphore = nullptr;
 	std::shared_ptr<Thread> _selfReference;
 	std::shared_ptr<KernelAsyncRunner> _kernelAsyncRunner;
+	std::shared_ptr<struct ImpersonationWake> _impersonationWake;
+	bool _impersonationWorkPending = false, _impersonationWakePosted = false;
+	std::condition_variable_any _runningCondvar;
 	std::unique_ptr<PreparedKernelWork> _primaryRelease;
 	StackPool::Stack _stack, _preparedStartupStack;
 	static StackPool stackPool;

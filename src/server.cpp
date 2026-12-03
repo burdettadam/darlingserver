@@ -940,6 +940,15 @@ std::shared_ptr<DarlingServer::Server::PreparedThread> DarlingServer::Server::pr
 	return slot;
 }
 
+std::shared_ptr<DarlingServer::Server::PreparedThread> DarlingServer::Server::prepareThreadWake(std::shared_ptr<Thread> thread) {
+	// A scoped wake does not replace the Thread's permanent scheduler route.
+	return _workQueue.prepare(std::move(thread));
+}
+
+void DarlingServer::Server::postThreadWake(const std::shared_ptr<PreparedThread>& wake) noexcept {
+	_workQueue.pushPrepared(wake);
+}
+
 static void reserveMonitorSlot(std::vector<std::shared_ptr<DarlingServer::Monitor>>& monitors) {
 	if (monitors.size() < monitors.capacity()) return;
 	const auto capacity = monitors.capacity();

@@ -1,5 +1,11 @@
 # Ordinary Process and Thread primary release
 
+Historical unit note: the primary-release results and limits below describe the
+published 24af unit. The later [scoped impersonation admission
+unit](impersonation-admission.md) addresses fresh native borrowing and owned
+reservation wakes, with separate exact-baseline evidence. Ordinary active-call
+wake allocation and broad channel teardown limits remain.
+
 Ordinary registration now retains its prepared primary-release job through
 successful publication. Process death and safe Thread retirement can therefore
 release their native references and semaphores without submitting another general

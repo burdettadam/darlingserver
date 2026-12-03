@@ -237,13 +237,21 @@ case $test in
 			-DORDINARY_LIFETIME_INC="\"$work/ordinary_lifetime.inc\"" \
 			-o "$work/t" "$here/host/ordinary_lifetime_test.cpp"
 		;;
+	machport_admission)
+		sh "$here/host/machport-admission-inc.sh" "$root" "$work/machport_admission.inc"
+		machport_flags=
+		if grep -q '^static int kqchanMachPortWithThread(' "$root/src/kqchan.cpp"; then machport_flags=-DIMPERSONATION_SCOPED=1; fi
+		$cxx $flags -pthread -I"$root/include" $machport_flags \
+			-DMACHPORT_ADMISSION_INC="\"$work/machport_admission.inc\"" \
+			-o "$work/t" "$here/host/machport_admission_test.cpp"
+		;;
 	microthread_migration)
 		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"
 		# Optimized ucontext migration is the contract; ASan requires a different fiber protocol.
 		$cxx -std=c++17 -O2 -g -pthread -DMICROTHREAD_INC="\"$work/microthread.inc\"" \
 			-o "$work/t" "$here/host/${test}_test.cpp"
 		;;
-	kernel_cleanup|kernel_async|ordinary_lifetime_scheduler)
+	kernel_cleanup|kernel_async|ordinary_lifetime_scheduler|impersonation_admission)
 		kernel_control_name=$(printf '%s' "$test" | tr _ -)
 		sh "$here/host/${kernel_control_name}-inc.sh" "$root" "$work/${test}.inc"
 		libsimple_root=$(cd "${LIBSIMPLE_ROOT:-$root/../../libsimple}" && pwd)
@@ -257,6 +265,11 @@ case $test in
 			fi
 		elif [ "$test" = ordinary_lifetime_scheduler ]; then
 			kernel_control_flags="-DORDINARY_LIFETIME_SCHEDULER_INC=\"$work/${test}.inc\""
+		elif [ "$test" = impersonation_admission ]; then
+			kernel_control_flags="-DIMPERSONATION_ADMISSION_INC=\"$work/${test}.inc\""
+		fi
+		if grep -q '^int DarlingServer::Thread::withImpersonation(' "$root/src/thread.cpp"; then
+			kernel_control_flags="$kernel_control_flags -DIMPERSONATION_SCOPED=1"
 		fi
 		echo '#define LIBEXEC_PATH "/usr/local/libexec/darling"' > "$work/darling-config.h"
 		# Like microthread_migration this uses native ucontext, not ASan's

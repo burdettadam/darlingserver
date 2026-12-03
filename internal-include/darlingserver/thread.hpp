@@ -47,6 +47,7 @@ namespace DarlingServer {
 	class Process;
 	class Call;
 	struct KernelAsyncRunner;
+	struct ImpersonationWake;
 
 	class Thread: public std::enable_shared_from_this<Thread>, public Loggable {
 		friend class Process;
@@ -120,6 +121,12 @@ namespace DarlingServer {
 		bool _terminating = false;
 		std::shared_ptr<Call> _activeCall = nullptr;
 		std::shared_ptr<Thread> _impersonating = nullptr;
+		// Reservations belong to scopes, independently of public defer().
+		size_t _impersonationReservations = 0;
+		Thread* _impersonationBorrower = nullptr;
+		bool _impersonationWorkPending = false;
+		bool _impersonationWakePosted = false;
+		std::shared_ptr<ImpersonationWake> _impersonationWake;
 		bool _processingSignal = false;
 		bool _pendingCallOverride = false;
 		dtape_semaphore_t* _s2cPerformSempahore = nullptr;
@@ -208,6 +215,7 @@ namespace DarlingServer {
 		void _dispose(dtape_thread_t* thread);
 		void _scheduleRelease();
 		void _releasePrimaryResources();
+		void _dispatchImpersonationWork();
 		static void _runKernelAsync(std::shared_ptr<Thread> self);
 
 		static void _handleInterruptEnterForCurrentThread(bool transparent);
@@ -308,9 +316,13 @@ namespace DarlingServer {
 		 * that it's running on a particular user microthread when in fact
 		 * it is running on a kernel microthread.
 		 *
-		 * Pass `nullptr` to reset.
+		 * The previous admitted context remains owned throughout this scope.
+		 * Returns zero or an errno value after restoring that context. A dead
+		 * target is refused before native use; a nested scope never blocks on
+		 * another running borrower. Must be called on the current microthread.
+		 * Construction of the caller's std::function precedes this boundary.
 		 */
-		void impersonate(std::shared_ptr<Thread> thread);
+		int withImpersonation(const std::shared_ptr<Thread>& thread, const std::function<void()>& operation) noexcept;
 
 		/**
 		 * The thread that this thread is impersonating.

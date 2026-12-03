@@ -57,6 +57,40 @@ inline void libsimple_lock_unlock(libsimple_lock_t* lock) {
 #endif
 
 namespace DarlingServer {
+struct ImpersonationWake;
+#if IMPERSONATION_CONTROL
+// Real condition_variable_any with a test-only native scheduling gate. The
+// adapter delays lock reacquisition, not the production predicate, so a waiter
+// can remain descheduled after notification while the target's lock is free.
+struct FixtureRunningCondition {
+	std::condition_variable_any native;
+	std::atomic<unsigned> waits{0};
+	std::atomic<bool> delayReacquire{false}, delayed{false};
+	template<class Lock, class Predicate> void wait(Lock& lock, Predicate predicate) {
+		struct Reacquire {
+			Lock& lock;
+			FixtureRunningCondition& condition;
+			void unlock() { lock.unlock(); }
+			void lockAgain() {
+				if (condition.delayReacquire) {
+					condition.delayed = true;
+					while (condition.delayReacquire) std::this_thread::yield();
+				}
+				lock.lock();
+			}
+		};
+		struct NativeLock {
+			Reacquire& state;
+			void unlock() { state.unlock(); }
+			void lock() { state.lockAgain(); }
+		};
+		Reacquire state{lock, *this}; NativeLock observed{state};
+		++waits;
+		native.wait(observed, predicate);
+	}
+	void notify_all() noexcept { native.notify_all(); }
+};
+#endif
 struct Log {
 	int endLog = 0;
 	void mayFail(unsigned stage) {
@@ -126,7 +160,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 		std::shared_ptr<Call> interruptedCall;
 	};
 	int _tid = 1, _nstid = 1;
-	std::shared_mutex _rwlock;
+	mutable std::shared_mutex _rwlock;
 	StackPool::Stack _stack;
 	StackPool::Stack _preparedStartupStack;
 #if KERNEL_CLEANUP_CONTROL
@@ -167,6 +201,10 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	libsimple_lock_t* _unlockMeWhenSuspending = nullptr;
 	bool _suspended = false, _running = false, _terminating = false, _dead = false;
 	bool _deathNotificationPending = false, _releaseDeferred = false, _releaseScheduled = false;
+	size_t _impersonationReservations = 0;
+	Thread* _impersonationBorrower = nullptr;
+	bool _impersonationWorkPending = false, _impersonationWakePosted = false;
+	std::shared_ptr<ImpersonationWake> _impersonationWake;
 	bool _pendingCallOverride = false, _handlingInterruptedCall = false;
 	bool _didSyscallReturnDuringInterrupt = false, _interruptedForSignal = false;
 	unsigned _bsdReturnValue = 0;
@@ -174,7 +212,15 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	std::queue<std::shared_ptr<Call>> _pendingInterrupts;
 	std::stack<InterruptContext> _interrupts;
 	std::deque<int> _pendingSavedReplies;
+#if IMPERSONATION_CONTROL
+	FixtureRunningCondition _runningCondvar;
+	std::function<void()> beforeFixtureDispatch;
+	std::atomic<unsigned> fixtureDispatches{0};
+	void waitUntilRunning();
+	void waitUntilNotRunning();
+#else
 	std::condition_variable_any _runningCondvar;
+#endif
 	DeferralState _deferralState = DeferralState::NotDeferred;
 #if KERNEL_CLEANUP_CONTROL
 	void* _dtapeThread = nullptr;
@@ -190,12 +236,21 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	static void syscallReturn(int code);
 	static void _handleInterruptEnterForCurrentThread(bool transparent);
 	void doWork();
-#if ORDINARY_LIFETIME_SCHEDULER_CONTROL
+#if ORDINARY_LIFETIME_SCHEDULER_CONTROL || IMPERSONATION_CONTROL
 	std::shared_ptr<Thread> _impersonating;
 	void impersonate(std::shared_ptr<Thread>);
+	int withImpersonation(const std::shared_ptr<Thread>&, const std::function<void()>&) noexcept;
+	std::shared_ptr<Thread> impersonatingThread() const;
 	void _deferLocked(bool, std::unique_lock<std::shared_mutex>&);
 	void _undeferLocked(std::unique_lock<std::shared_mutex>&);
+	void defer(bool);
+	void undefer();
 	static void drainFixture();
+#endif
+#if IMPERSONATION_CONTROL || (ORDINARY_LIFETIME_SCHEDULER_CONTROL && IMPERSONATION_SCOPED)
+	void _dispatchImpersonationWork();
+#else
+	void _dispatchImpersonationWork() { std::abort(); }
 #endif
 	void suspend(std::function<void()> continuation = nullptr, libsimple_lock_t* unlock = nullptr);
 	void setupKernelThread(std::function<void()> continuation);
@@ -211,14 +266,27 @@ struct Thread: std::enable_shared_from_this<Thread> {
 };
 struct Server {
 #if ORDINARY_LIFETIME_SCHEDULER_CONTROL
+	struct PreparedThread { std::shared_ptr<Thread> thread; explicit PreparedThread(std::shared_ptr<Thread> value): thread(std::move(value)) {} };
 	static Server& sharedInstance() { static Server server; return server; }
 	void scheduleThread(std::shared_ptr<Thread>);
+	std::shared_ptr<PreparedThread> prepareThreadWake(std::shared_ptr<Thread>);
+	void postThreadWake(const std::shared_ptr<PreparedThread>&) noexcept;
 #elif KERNEL_CLEANUP_CONTROL
 	using PreparedThread = WorkQueue<std::shared_ptr<Thread>>::PreparedItem;
-	WorkQueue<std::shared_ptr<Thread>> _workQueue{[](std::shared_ptr<Thread> thread) { thread->doWork(); }};
+	WorkQueue<std::shared_ptr<Thread>> _workQueue{[](std::shared_ptr<Thread> thread) {
+#if IMPERSONATION_CONTROL
+		if (thread->beforeFixtureDispatch) thread->beforeFixtureDispatch();
+#endif
+		thread->doWork();
+#if IMPERSONATION_CONTROL
+		++thread->fixtureDispatches;
+#endif
+	}};
 	static Server& sharedInstance() { static Server* server = new Server; return *server; }
 	void scheduleThread(std::shared_ptr<Thread>);
 	std::shared_ptr<PreparedThread> prepareThread(std::shared_ptr<Thread>);
+	std::shared_ptr<PreparedThread> prepareThreadWake(std::shared_ptr<Thread>);
+	void postThreadWake(const std::shared_ptr<PreparedThread>&) noexcept;
 #else
 	static Server& sharedInstance() { static Server server; return server; }
 	void scheduleThread(std::shared_ptr<Thread>) { std::abort(); }
