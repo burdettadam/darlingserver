@@ -123,6 +123,7 @@ int permission(const Metadata& metadata, const OperationCredentials& credentials
 	return (bits & mask) == static_cast<unsigned>(mask) ? 0 : -EACCES;
 }
 bool validAccess(DataAccess access) { return access == DataAccess::Read || access == DataAccess::Write || access == DataAccess::ReadWrite; }
+bool validBasis(CredentialBasis basis) { return basis == CredentialBasis::Effective || basis == CredentialBasis::Real; }
 bool readable(DataAccess access) { return access == DataAccess::Read || access == DataAccess::ReadWrite; }
 bool writable(DataAccess access) { return access == DataAccess::Write || access == DataAccess::ReadWrite; }
 bool validCredentials(const OperationCredentials& credentials) {
@@ -255,6 +256,37 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 		if (mutation && configuration.readOnly) return -EROFS;
 		error = ancestry(output->key, credentials, real); if (error) return error;
 		return mutation ? permission(record(snapshot, output->key)->metadata, credentials, W_OK | X_OK, false) : 0;
+	}
+	int retainedDirectory(const RecordedReference& value, const OperationCredentials& credentials,
+		CredentialBasis basis, std::shared_ptr<Node>& output) {
+		if (!validCredentials(credentials) || !validBasis(basis)) return -EINVAL;
+		int error = reference(value, output); if (error) return error;
+		if (output->kind != Kind::Directory) return -ENOTDIR;
+		error = permission(record(snapshot, output->key)->metadata, credentials, X_OK, basis == CredentialBasis::Real);
+		if (error) return error;
+		return syscall(SYS_faccessat2, output->descriptor.fd(), "", X_OK, AT_EMPTY_PATH | AT_EACCESS) < 0 ? -errno : 0;
+	}
+	int accessNode(const std::shared_ptr<Node>& node, const OperationCredentials& credentials, int mask) {
+		if (node->kind == Kind::Symlink) return -EOPNOTSUPP;
+		if ((mask & W_OK) && configuration.readOnly) return -EROFS;
+		int error = permission(record(snapshot, node->key)->metadata, credentials, mask, true); if (error) return error;
+		// Guest permission cannot grant native rights to the ordinary process.
+		return syscall(SYS_faccessat2, node->descriptor.fd(), "", mask, AT_EMPTY_PATH | AT_EACCESS) < 0 ? -errno : 0;
+	}
+	int openNode(const std::shared_ptr<Node>& directory, const std::string& name, const std::shared_ptr<Node>& node,
+		const OperationCredentials& credentials, DataAccess access, RecordedReference& output) {
+		if (node->kind != Kind::Regular) return node->kind == Kind::Symlink ? -EOPNOTSUPP : -EISDIR;
+		if (writable(access) && configuration.readOnly) return -EROFS;
+		int mask = (readable(access) ? R_OK : 0) | (writable(access) ? W_OK : 0);
+		int error = permission(record(snapshot, node->key)->metadata, credentials, mask, false); if (error) return error;
+		int mode = access == DataAccess::Read ? O_RDONLY : access == DataAccess::Write ? O_WRONLY : O_RDWR;
+		FD data(openat(directory->descriptor.fd(), name.c_str(), mode | O_NOFOLLOW | O_CLOEXEC));
+		if (data.fd() < 0) return -errno;
+		Key actual; uint64_t mount;
+		error = captureKey(data.fd(), configuration.volume, configuration.generation, actual, mount);
+		if (error || actual != node->key || mount != mountId) return poison(error ? error : -ESTALE);
+		auto value = makeReference(node, std::move(data), access);
+		output._reference = std::move(value); return 0;
 	}
 	int sticky(const std::shared_ptr<Node>& directory, const std::shared_ptr<Node>& target, const OperationCredentials& credentials) {
 		const auto& parent = record(snapshot, directory->key)->metadata;
@@ -408,13 +440,7 @@ int FilesystemAuthority::access(const RecordedReference& directory, const std::s
 		std::shared_ptr<Node> parent, node;
 		int error = _state->parent(directory, credentials, false, parent, true); if (error) return error;
 		error = _state->resolve(parent, name, node); if (error) return error;
-		// This component does not interpret symlink target path language.
-		if (node->kind == Kind::Symlink) return -EOPNOTSUPP;
-		if ((mask & W_OK) && _state->configuration.readOnly) return -EROFS;
-		error = permission(record(_state->snapshot, node->key)->metadata, credentials, mask, true); if (error) return error;
-		// Guest permission cannot grant rights unavailable to the ordinary native
-		// process. No credential change or open_by_handle_at is used here.
-		return syscall(SYS_faccessat2, node->descriptor.fd(), "", mask, AT_EMPTY_PATH | AT_EACCESS) < 0 ? -errno : 0;
+		return _state->accessNode(node, credentials, mask);
 	});
 }
 int FilesystemAuthority::open(const RecordedReference& directory, const std::string& name,
@@ -425,18 +451,69 @@ int FilesystemAuthority::open(const RecordedReference& directory, const std::str
 		std::shared_ptr<Node> parent, node;
 		int error = _state->parent(directory, credentials, false, parent); if (error) return error;
 		error = _state->resolve(parent, name, node); if (error) return error;
-		if (node->kind != Kind::Regular) return node->kind == Kind::Symlink ? -EOPNOTSUPP : -EISDIR;
-		if (writable(accessValue) && _state->configuration.readOnly) return -EROFS;
-		int mask = (readable(accessValue) ? R_OK : 0) | (writable(accessValue) ? W_OK : 0);
-		error = permission(record(_state->snapshot, node->key)->metadata, credentials, mask, false); if (error) return error;
-		int mode = accessValue == DataAccess::Read ? O_RDONLY : accessValue == DataAccess::Write ? O_WRONLY : O_RDWR;
-		FD data(openat(parent->descriptor.fd(), name.c_str(), mode | O_NOFOLLOW | O_CLOEXEC));
-		if (data.fd() < 0) return -errno;
-		Key actual; uint64_t mount;
-		error = captureKey(data.fd(), _state->configuration.volume, _state->configuration.generation, actual, mount);
-		if (error || actual != node->key || mount != _state->mountId) return _state->poison(error ? error : -ESTALE);
-		auto value = _state->makeReference(node, std::move(data), accessValue);
-		output._reference = std::move(value); return 0;
+		return _state->openNode(parent, name, node, credentials, accessValue, output);
+	});
+}
+int FilesystemAuthority::searchRetainedDirectory(const RecordedReference& directory,
+	const OperationCredentials& credentials, CredentialBasis basis) {
+	if (!_state) return -EBADF;
+	return _state->perform([&] {
+		std::shared_ptr<Node> node;
+		return _state->retainedDirectory(directory, credentials, basis, node);
+	});
+}
+int FilesystemAuthority::parentRetainedDirectory(const RecordedReference& directory,
+	const OperationCredentials& credentials, CredentialBasis basis, RecordedReference& output) {
+	if (!_state) return -EBADF;
+	return _state->perform([&] {
+		std::shared_ptr<Node> node;
+		int error = _state->retainedDirectory(directory, credentials, basis, node); if (error) return error;
+		if (node->key != _state->snapshot.root) {
+			// Removed directories retain their object, but the record graph does
+			// not retain their former parent. Do not invent a parent or use root.
+			if (!record(_state->snapshot, node->key)->logicalLinks) return -EOPNOTSUPP;
+			auto* parent = parentEdge(_state->snapshot, node->key); if (!parent) return _state->poison();
+			auto found = _state->nodes.find(parent->parent);
+			if (found == _state->nodes.end() || found->second->kind != Kind::Directory) return _state->poison();
+			FD native(openat(node->descriptor.fd(), "..", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+			if (native.fd() < 0) return -errno;
+			std::shared_ptr<Node> actual; error = _state->capture(native.fd(), actual); if (error) return _state->poison(error);
+			if (actual->key != found->second->key) return _state->poison();
+			node = found->second;
+		}
+		auto value = _state->makeReference(node); output._reference = std::move(value); return 0;
+	});
+}
+int FilesystemAuthority::lookupRetained(const RecordedReference& directory, const std::string& name,
+	const OperationCredentials& credentials, CredentialBasis basis, RecordedReference& output) {
+	if (!_state) return -EBADF;
+	return _state->perform([&] {
+		std::shared_ptr<Node> parent, node;
+		int error = _state->retainedDirectory(directory, credentials, basis, parent); if (error) return error;
+		error = _state->resolve(parent, name, node); if (error) return error;
+		auto value = _state->makeReference(node); output._reference = std::move(value); return 0;
+	});
+}
+int FilesystemAuthority::accessRetained(const RecordedReference& object, const OperationCredentials& credentials, int mask) {
+	if (!_state) return -EBADF;
+	return _state->perform([&] {
+		if ((mask & ~7) || !validCredentials(credentials)) return -EINVAL;
+		std::shared_ptr<Node> node; int error = _state->reference(object, node); if (error) return error;
+		return _state->accessNode(node, credentials, mask);
+	});
+}
+int FilesystemAuthority::openRetained(const RecordedReference& directory, const std::string& name,
+	const RecordedReference& expectedObject, const OperationCredentials& credentials, DataAccess access,
+	RecordedReference& output) {
+	if (!_state) return -EBADF;
+	return _state->perform([&] {
+		if (!validAccess(access)) return -EINVAL;
+		std::shared_ptr<Node> expected, parent, node;
+		int error = _state->reference(expectedObject, expected); if (error) return error;
+		error = _state->retainedDirectory(directory, credentials, CredentialBasis::Effective, parent); if (error) return error;
+		error = _state->resolve(parent, name, node); if (error) return error;
+		if (node->key != expected->key) return -ESTALE;
+		return _state->openNode(parent, name, node, credentials, access, output);
 	});
 }
 int FilesystemAuthority::read(const RecordedReference& object, uint64_t offset, size_t size, std::vector<uint8_t>& output) {

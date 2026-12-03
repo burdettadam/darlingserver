@@ -73,6 +73,11 @@ case $test in
 		sh "$here/run-filesystem-authority.sh" "$root"
 		exit $?
 		;;
+	filesystem_path)
+		# Two actual-source pathname drivers, with real native identity prerequisites.
+		sh "$here/run-filesystem-path.sh" "$root"
+		exit $?
+		;;
 	registry)
 		registry_flags=
 		if grep -q 'BeforePublication' "$root/internal-include/darlingserver/registry.hpp"; then

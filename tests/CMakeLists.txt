@@ -499,7 +499,16 @@ foreach(topic filesystem_authority filesystem_path_bound)
 	dserver_host_test(${topic} TEMP_DIR SOURCES ${host}/${topic}_test.cpp
 		${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
 endforeach()
-foreach(topic filesystem_records filesystem_account filesystem_authority filesystem_path_bound)
+# General retained pathname operations; still no production filesystem routing.
+dserver_host_test(filesystem_path_context TEMP_DIR SOURCES ${host}/filesystem_path_context_test.cpp
+	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
+	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+# The resolver control includes its actual source once for language-only boundaries.
+dserver_host_test(filesystem_path_resolver TEMP_DIR SOURCES ${host}/filesystem_path_resolver_test.cpp
+	${root}/src/filesystem-path-context.cpp ${root}/src/filesystem-authority.cpp
+	${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+foreach(topic filesystem_records filesystem_account filesystem_authority filesystem_path_bound
+	filesystem_path_context filesystem_path_resolver)
 	target_compile_options(dserver_${topic}_test PRIVATE -Wall -Wextra -Werror)
 	if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
 		target_include_directories(dserver_${topic}_test PRIVATE ${OPENSSL_INCLUDE_DIR})

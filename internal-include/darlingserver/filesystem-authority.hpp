@@ -35,6 +35,7 @@ enum class ComponentState { ActiveDevelopment, Poisoned, Closed };
 enum class CloseStatus { NotAttempted, ReferencesOutstanding, FailedBeforeRename,
 	IndeterminateAfterRename, Confirmed };
 enum class DataAccess { Read, Write, ReadWrite };
+enum class CredentialBasis { Effective, Real };
 
 // Copying this internal reference retains the same admitted component record.
 // No descriptor is exposed: all data writes stay inside revision accounting.
@@ -50,7 +51,7 @@ public:
 
 // A complete bounded *component* for a caller-owned subtree. Every constructor
 // is explicitly developmental. No startup registration, trusted-generation
-// admission, guest path-language resolver, FD adoption or activation exists.
+// admission, guest syscall adapter, FD adoption or activation exists.
 // Component-name operations are serialized; out-of-band native mutations are
 // unsupported and detected mismatches withdraw reads as well as mutations.
 class FilesystemAuthority {
@@ -74,6 +75,24 @@ public:
 		const OperationCredentials& credentials, int mask);
 	int open(const RecordedReference& directory, const std::string& name,
 		const OperationCredentials& credentials, DataAccess access, RecordedReference& output);
+	// Internal pathname-layer route. Search only the retained directory actually
+	// traversed, using this operation's credentials. Legacy component-name entry
+	// points above retain their conservative whole-ancestry policy.
+	int searchRetainedDirectory(const RecordedReference& directory,
+		const OperationCredentials& credentials, CredentialBasis basis);
+	int parentRetainedDirectory(const RecordedReference& directory,
+		const OperationCredentials& credentials, CredentialBasis basis, RecordedReference& output);
+	int lookupRetained(const RecordedReference& directory, const std::string& name,
+		const OperationCredentials& credentials, CredentialBasis basis, RecordedReference& output);
+	// The path layer already searched the selected prefix. Access checks the
+	// retained final object with real IDs; it grants no future open permission.
+	int accessRetained(const RecordedReference& object, const OperationCredentials& credentials, int mask);
+	// Rechecks the directory, final permissions and expected identity under one
+	// volume lock. A different managed leaf returns ESTALE without poisoning;
+	// a missing name returns ENOENT. No descriptor or cached grant is exported.
+	int openRetained(const RecordedReference& directory, const std::string& name,
+		const RecordedReference& expectedObject, const OperationCredentials& credentials,
+		DataAccess access, RecordedReference& output);
 	int read(const RecordedReference& object, uint64_t offset, size_t size, std::vector<uint8_t>& output);
 	int write(const RecordedReference& object, const OperationCredentials& credentials,
 		uint64_t offset, const std::vector<uint8_t>& bytes);
