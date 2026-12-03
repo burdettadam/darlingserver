@@ -662,6 +662,25 @@ void DarlingServer::Process::noteExecFailed(ExecAttemptID attempt) {
 	}
 };
 
+int DarlingServer::Process::cancelExecCheckout(uint64_t processIdentity, ExecAttemptID attempt) {
+	decltype(_pendingExecAttempts)::node_type retired;
+	{
+		std::unique_lock lock(_rwlock);
+		if (_dead || !_dtapeTask) return -ESRCH;
+		if (!processIdentity || !attempt) return -EINVAL;
+		if (processIdentity != eternalID()) return -ESRCH;
+		if (attempt > _lastExecAttempt) return -ESTALE;
+		if (_activeExecAttempt == attempt) return -EBUSY;
+		// The listener may already have retired this attempt. Success means
+		// only that this issued ID is absent from the pending set; it makes
+		// no claim that native exec returned or that an older image can resume.
+		retired = _pendingExecAttempts.extract(attempt);
+	}
+	// Object destruction can close descriptors. Keep it outside the native
+	// Process lock and finish it before the caller sends its acknowledgement.
+	return 0;
+};
+
 void DarlingServer::Process::registerKqchan(std::shared_ptr<Kqchan> kqchan) {
 	std::unique_lock lock(_rwlock);
 

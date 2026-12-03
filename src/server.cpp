@@ -636,6 +636,7 @@ static thread_local bool runningInline = false;
 DarlingServer::Server::Server(std::string prefix, Filesystem::StartupDirectories startupDirectories):
 	_prefix(prefix),
 	_startupDirectories(std::move(startupDirectories)),
+	_installationDeclarations(Filesystem::InstallationDeclarations::load(_startupDirectories, DARLING_GUEST_METADATA_PATH)),
 	_socketPath(_prefix + "/.darlingserver.sock"),
 	_workQueue(std::bind(&Server::_worker, this, std::placeholders::_1))
 {
@@ -727,6 +728,10 @@ DarlingServer::Server::~Server() {
 
 const DarlingServer::Filesystem::StartupDirectories& DarlingServer::Server::startupDirectories() const {
 	return _startupDirectories;
+}
+
+const DarlingServer::Filesystem::InstallationDeclarations& DarlingServer::Server::installationDeclarations() const {
+	return _installationDeclarations;
 }
 
 void DarlingServer::Server::start() {

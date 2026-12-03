@@ -276,6 +276,7 @@ struct Process: std::enable_shared_from_this<Process> {
     int noteExecCheckout(ExecAttemptID&);
 #endif
     void noteExecFailed(ExecAttemptID);
+    int cancelExecCheckout(uint64_t, ExecAttemptID);
 #endif
     void notifyDead();
     static const char* architectureToString(Architecture) { return "native"; }
@@ -349,6 +350,14 @@ struct Call {
         int reply = 1;
         void processCall();
         void _sendReply(int code) { reply = code; }
+    };
+    struct ExecCancel {
+        std::weak_ptr<Thread> _thread;
+        struct { uint64_t process_identity = 0, exec_attempt = 0; } _body;
+        int reply = 1;
+        std::function<void()> onReply;
+        void processCall();
+        void _sendReply(int code) { if (onReply) onReply(); reply = code; }
     };
     struct ExecComplete {
         std::weak_ptr<Thread> _thread;
@@ -1247,6 +1256,121 @@ static void imageRetirementAndRPC() {
 }
 #endif
 
+static void acknowledgedCancellation() {
+#if EXEC_CANCEL_PROTOCOL
+    for (bool monitorFirst : {false, true}) {
+        Fixture fixture;
+        Attempt first(fixture), peer(fixture);
+        const auto task = fixture.process->_dtapeTask;
+        const auto ids = task->ids;
+        const auto groups = fixture.process->_groups;
+        first.returnedFailure();
+        if (monitorFirst) first.dispatch();
+        Call::ExecCancel cancelCall;
+        cancelCall._thread = fixture.main;
+        cancelCall._body = {first.identity, first.id};
+        bool absentAtReply = false;
+        cancelCall.onReply = [&] {
+            absentAtReply = fixture.process->_pendingExecAttempts.count(first.id) == 0;
+        };
+        cancelCall.processCall();
+        CHECK(cancelCall.reply == 0 && absentAtReply && pending(*fixture.process) == 1,
+            "cancellation acknowledges absence of its attempt before or after the pipe monitor runs");
+        CHECK(fixture.process->_dtapeTask == task && sameIDs(task->ids, ids) &&
+            fixture.process->_groups == groups && task->ordinaryExecCommits == 0 &&
+            fixture.process->execNotifications == 0 && fixture.generation() == 0,
+            "acknowledged returning failure preserves the current task, all IDs, groups and event state");
+        cancelCall.processCall();
+        if (!monitorFirst) first.dispatch();
+        CHECK(cancelCall.reply == 0 && pending(*fixture.process) == 1,
+            "a duplicate acknowledgement and delayed pipe callback preserve a concurrent checkout");
+        peer.replaced();
+        CHECK(replace(fixture, peer.id) == 0 && fixture.process->execNotifications == 1,
+            "the remaining checkout can still replace and complete normally");
+        peer.dispatch();
+        cancelCall._body.exec_attempt = peer.id;
+        cancelCall.processCall();
+        CHECK(cancelCall.reply == 0 && fixture.generation() == 1 && fixture.process->execNotifications == 1,
+            "acknowledging an older issued ID never rolls back an already completed image");
+    }
+
+    Fixture fixture;
+    Process::ExecAttemptID attempt = 0;
+    begin(*fixture.process, attempt);
+    const auto identity = fixture.process->eternalID();
+    const uint64_t identities[] = {0, identity, identity + 1, identity};
+    const uint64_t attempts[] = {attempt, 0, attempt, attempt + 1};
+    const int expected[] = {-EINVAL, -EINVAL, -ESRCH, -ESTALE};
+    for (unsigned index = 0; index < 4; ++index) {
+        int result = fixture.process->cancelExecCheckout(identities[index], attempts[index]);
+        CHECK(result == expected[index] && pending(*fixture.process) == 1 && fixture.generation() == 0,
+            "zero, foreign-incarnation and unissued cancellation tuples leave pending state intact");
+    }
+    int duringPreparation = 0;
+    duringNativeCreate = [&](const char*) {
+        duringPreparation = fixture.process->cancelExecCheckout(identity, attempt);
+    };
+    CHECK(activate(*fixture.process, identity, attempt) == 0 && duringPreparation == -EBUSY &&
+        fixture.process->_activeExecAttempt == attempt,
+        "cancellation cannot undo the selected attempt while native replacement preparation runs unlocked");
+    duringNativeCreate = {};
+    CHECK(fixture.process->cancelExecCheckout(identity, attempt) == -EBUSY &&
+        fixture.process->_execReplacementReady && fixture.process->_dtapeTask->ordinaryExecCommits == 0,
+        "an active ready replacement refuses cancellation without committing or restoring an image");
+    complete(*fixture.process, identity, attempt);
+    begin(*fixture.process, attempt);
+    auto worker = std::make_shared<Thread>();
+    worker->_nstid = 8; worker->_process = fixture.process;
+    Call::ExecCancel cancelCall;
+    cancelCall._thread = worker;
+    cancelCall._body = {identity, attempt};
+    cancelCall.processCall();
+    CHECK(cancelCall.reply == 0 && pending(*fixture.process) == 0,
+        "returning failure from an authenticated worker can retire its Process checkout");
+    Fixture foreign;
+    begin(*foreign.process, attempt);
+    cancelCall._body = {foreign.process->eternalID(), attempt};
+    cancelCall.processCall();
+    CHECK(cancelCall.reply == -ESRCH && pending(*foreign.process) == 1,
+        "the supplied identity cannot select another Process through the cancellation handler");
+    cancelCall._thread.reset();
+    cancelCall.processCall();
+    CHECK(cancelCall.reply == -ESRCH && pending(*foreign.process) == 1,
+        "a missing caller cannot acknowledge cancellation");
+    foreign.process->notifyDead();
+    CHECK(foreign.process->cancelExecCheckout(foreign.process->eternalID(), attempt) == -ESRCH,
+        "a dead Process cannot issue a successful cancellation acknowledgement");
+#else
+    CHECK(false, "the historical protocol lacks acknowledged exact-attempt cancellation");
+#endif
+}
+
+static void acknowledgedImageRetirement() {
+#if EXEC_CANCEL_PROTOCOL && EXEC_READABLE_OBJECT
+    ImageFiles files;
+    Fixture fixture;
+    Attempt attempt(fixture, true, files.first.fd());
+    std::weak_ptr<Filesystem::ReadableObject> life = pendingImage(*fixture.process, attempt.id);
+    auto image = life.lock();
+    const int heldFD = image ? image->descriptor() : -1;
+    image.reset();
+    bool closed = false, outsideLocks = false, releasedAtReply = false;
+    watchImageClose(fixture, heldFD, closed, outsideLocks);
+    Call::ExecCancel cancelCall;
+    cancelCall._thread = fixture.main;
+    cancelCall._body = {attempt.identity, attempt.id};
+    cancelCall.onReply = [&] { releasedAtReply = life.expired() && closed && outsideLocks; };
+    cancelCall.processCall();
+    CHECK(cancelCall.reply == 0 && releasedAtReply && pending(*fixture.process) == 0,
+        "the source reference closes outside native locks before cancellation acknowledgement is sent");
+    CHECK(fcntl(files.first.fd(), F_GETFD) == FD_CLOEXEC,
+        "retiring the server source keeps the independently owned caller descriptor intact");
+    attempt.returnedFailure(); attempt.dispatch();
+    CHECK(life.expired() && pending(*fixture.process) == 0,
+        "a later pipe callback cannot revive or close an already retired source again");
+#endif
+}
+
 int main() {
     alarm(15);
     delayedFailureAcrossReplacement();
@@ -1263,11 +1387,13 @@ int main() {
     deathDuringReplacementCleanup();
     stagedResourceFailures();
     threadDisposalIdentity();
+    acknowledgedCancellation();
 #if EXEC_READABLE_OBJECT && EXEC_PROTOCOL
     const unsigned beforeImages = nativeFDCount();
     imageIdentityAndCompletion();
     imageRefusalAndAllocation();
     imageRetirementAndRPC();
+    acknowledgedImageRetirement();
     CHECK(nativeFDCount() == beforeImages, "all connected image controls restore their native descriptor count");
 #endif
     std::printf("exec attempt controls: %u checks, %u failures\n", checks, failures);

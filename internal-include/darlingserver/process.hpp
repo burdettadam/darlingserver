@@ -287,6 +287,11 @@ namespace DarlingServer {
 		int noteExecCheckout(ExecAttemptID& attempt, int imageFD = -1);
 		// Retire only this checkout; an unknown, completed or duplicate ID is harmless.
 		void noteExecFailed(ExecAttemptID attempt);
+		// Acknowledge that an issued checkout is no longer pending. This is
+		// idempotent after pipe cancellation, but cannot cancel an active native
+		// replacement or undo a completed image. Releases its pending image
+		// ownership before return; other in-flight pins can retain the object.
+		int cancelExecCheckout(uint64_t processIdentity, ExecAttemptID attempt);
 
 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);
 		void unregisterKqchan(std::shared_ptr<Kqchan> kqchan);

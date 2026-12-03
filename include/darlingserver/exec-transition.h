@@ -27,7 +27,7 @@
 
 /* Internal matched-runtime protocol. This identifies an operation; it does
  * not attest an executable or authorize a change of guest/native privilege. */
-#define DSERVER_EXEC_PROTOCOL_VERSION UINT32_C(2)
+#define DSERVER_EXEC_PROTOCOL_VERSION UINT32_C(3)
 #define DSERVER_EXEC_ENV_NAME "__mldr_exec"
 #define DSERVER_EXEC_ENV_PREFIX DSERVER_EXEC_ENV_NAME "="
 #define DSERVER_EXEC_TRANSITION_TEXT_SIZE 64

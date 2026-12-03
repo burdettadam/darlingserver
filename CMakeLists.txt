@@ -143,8 +143,13 @@ add_executable(darlingserver
 	src/prefix-setup.cpp
 	src/filesystem-object.cpp
 	src/startup-directories.cpp
+	src/guest-metadata.cpp
 	src/readable-object.cpp
 	src/run-mode.cpp
+)
+
+target_compile_definitions(darlingserver PRIVATE
+	DARLING_GUEST_METADATA_PATH="${CMAKE_INSTALL_PREFIX}/share/darling/guest-metadata"
 )
 
 add_dependencies(darlingserver

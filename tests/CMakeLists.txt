@@ -438,3 +438,8 @@ set_tests_properties(darlingserver_startup_directories PROPERTIES TIMEOUT 30 FAI
 add_test(NAME darlingserver_kqchan_ordering
 	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-kqchan-ordering.sh" "${CMAKE_CXX_COMPILER}")
 set_tests_properties(darlingserver_kqchan_ordering PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
+# Actual partial installation catalogs and constrained lower object bindings.
+add_test(NAME darlingserver_guest_metadata
+    COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-guest-metadata.sh" "${CMAKE_CXX_COMPILER}" "${CMAKE_COMMAND}")
+set_tests_properties(darlingserver_guest_metadata PROPERTIES TIMEOUT 40 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")

@@ -571,6 +571,27 @@ void DarlingServer::Call::ExecComplete::processCall() {
 	_sendReply(code);
 };
 
+void DarlingServer::Call::ExecCancel::processCall() {
+	int code = -ESRCH;
+	try {
+		if (auto thread = _thread.lock()) {
+			if (auto process = thread->process()) {
+				// An exec can return failure to any calling thread. The ordinary
+				// RPC envelope selects that thread's authenticated Process, not
+				// a Process looked up from the supplied operation identity.
+				code = process->cancelExecCheckout(_body.process_identity, _body.exec_attempt);
+			}
+		}
+	} catch (const std::bad_alloc&) {
+		code = -ENOMEM;
+	} catch (const std::system_error& error) {
+		code = error.code().value() > 0 ? -error.code().value() : -EIO;
+	} catch (...) {
+		code = -EIO;
+	}
+	_sendReply(code);
+};
+
 void DarlingServer::Call::VchrootPath::processCall() {
 	int code = 0;
 	size_t fullLength = 0;

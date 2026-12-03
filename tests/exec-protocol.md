@@ -3,9 +3,15 @@
 The connected protocol selects a Process-owned pending attempt, carries a pinned
 readable source object for direct Mach-O execution, and defers the existing
 ordinary credential effect until matched loader completion. The current private
-protocol is version 2. It supplies no privilege-bearing credential candidate,
+protocol is version 3. It supplies no privilege-bearing credential candidate,
 trusted guest ownership decision, new saved-ID formula or full guest fork/exec
 qualification.
+
+The [acknowledged cancellation increment](exec-cancellation.md) adds production
+`exec_cancel` handling and the matching returning-failure caller. Its focused
+controls pass 133 Process/RPC, 96 generated transport and 57 constructor checks.
+The protocol-1/2 measurements below remain historical results of their named
+sources; they are not new guest qualification or the current assertion counts.
 
 ## Production boundary exercised
 

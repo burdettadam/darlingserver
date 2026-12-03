@@ -1024,6 +1024,12 @@ calls = [
 		('process_identity', 'uint64_t'),
 		('exec_attempt', 'uint64_t'),
 	], []),
+	# Protocol 3 acknowledges retirement before a returning managed-exec
+	# failure reaches the old image. The existing listener remains a fallback.
+	('exec_cancel', [
+		('process_identity', 'uint64_t'),
+		('exec_attempt', 'uint64_t'),
+	], []),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

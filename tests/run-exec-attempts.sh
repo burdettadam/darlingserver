@@ -12,6 +12,7 @@ done
 protocol=0
 image_protocol=0
 readable_object=0
+cancel_protocol=0
 if grep -q 'int DarlingServer::Process::beginExecReplacement(' "$source_root/src/process.cpp"; then
     protocol=1
     for method in beginExecReplacement completeExecReplacement; do
@@ -24,6 +25,11 @@ fi
 if grep -q '_activeExecImage' "$source_root/src/process.cpp"; then
     image_protocol=1
 fi
+if grep -q 'int DarlingServer::Process::cancelExecCheckout(' "$source_root/src/process.cpp"; then
+    cancel_protocol=1
+    sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
+        DarlingServer::Process::cancelExecCheckout >> "$work/process.inc"
+fi
 if [ -f "$source_root/internal-include/darlingserver/readable-object.hpp" ]; then
     readable_object=1
 fi
@@ -35,7 +41,11 @@ if [ "$protocol" = 1 ]; then
             "DarlingServer::Call::$name::processCall" >> "$work/checkout.inc"
     done
 fi
-set -- -std=c++17 -g -O1 -Wall -Wextra -Werror -Wno-unused-parameter \
+if [ "$cancel_protocol" = 1 ]; then
+    sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
+        DarlingServer::Call::ExecCancel::processCall >> "$work/checkout.inc"
+fi
+set -- -DEXEC_CANCEL_PROTOCOL="$cancel_protocol" -std=c++17 -g -O1 -Wall -Wextra -Werror -Wno-unused-parameter \
     -Wno-unused-function -pthread -DEXEC_PROCESS_INC=\""$work/process.inc"\" \
     -DEXEC_CHECKOUT_INC=\""$work/checkout.inc"\" -DEXEC_PROTOCOL="$protocol" \
     -DEXEC_IMAGE_PROTOCOL="$image_protocol" -DEXEC_READABLE_OBJECT="$readable_object"

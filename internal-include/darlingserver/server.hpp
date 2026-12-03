@@ -31,6 +31,7 @@
 #include <darlingserver/utility.hpp>
 #include <darlingserver/monitor.hpp>
 #include <darlingserver/startup-directories.hpp>
+#include <darlingserver/guest-metadata.hpp>
 
 namespace DarlingServer {
 	// NOTE: server instances MUST be created with `new` rather than as a normal local/stack variable
@@ -41,6 +42,7 @@ namespace DarlingServer {
 		int _listenerSocket;
 		std::string _prefix;
 		Filesystem::StartupDirectories _startupDirectories;
+		Filesystem::InstallationDeclarations _installationDeclarations;
 		std::string _socketPath;
 		int _epollFD;
 		MessageQueue _inbox;
@@ -76,6 +78,7 @@ namespace DarlingServer {
 
 		std::string prefix() const;
 		const Filesystem::StartupDirectories& startupDirectories() const;
+		const Filesystem::InstallationDeclarations& installationDeclarations() const;
 
 		static Server& sharedInstance();
 

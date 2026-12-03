@@ -102,6 +102,17 @@ static void drainRequest(int socket, dserver_callnum_t expected, unsigned descri
     }
     CHECK(attached == descriptors,
         "the request transfers exactly its intended descriptor references");
+#if EXEC_CANCEL_PROTOCOL
+    if (expected == dserver_callnum_exec_cancel) {
+        dserver_rpc_call_exec_cancel_t call;
+        if (length != (ssize_t)sizeof(call)) abort();
+        memcpy(&call, bytes, sizeof(call));
+        CHECK(descriptors == 0 && call.body.process_identity == UINT64_MAX - 1 &&
+            call.body.exec_attempt == UINT64_MAX,
+            "the cancellation request preserves both full-width identities without descriptors");
+        return;
+    }
+#endif
     if (descriptors) {
 #if EXEC_IMAGE_PROTOCOL
         if (expected == dserver_callnum_exec_checkin) {
@@ -328,8 +339,8 @@ static void privateCarrier(void) {
 
 static void privateImageCarrier(void) {
 #if EXEC_IMAGE_PROTOCOL
-    CHECK(DSERVER_EXEC_PROTOCOL_VERSION == 2,
-        "the descriptor-bearing protocol has an explicit matched version");
+    CHECK(DSERVER_EXEC_PROTOCOL_VERSION == 3,
+        "descriptor handoff and acknowledged cancellation use matched protocol three");
     int descriptor = -1;
     char maximum[32];
     snprintf(maximum, sizeof(maximum), "%d", INT_MAX);
@@ -421,6 +432,55 @@ static void imageRequestTransfers(void) {
 #endif
 }
 
+static long failedCancellationReceive(int socket, struct msghdr* message) {
+    (void)socket; (void)message;
+    return -EIO;
+}
+
+static void cancellationReplies(void) {
+#if EXEC_CANCEL_PROTOCOL
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sockets)) abort();
+    hook_socket = sockets[0];
+    const int before = fdCount();
+    dserver_rpc_reply_exec_cancel_t reply = {0};
+    reply.header.number = dserver_callnum_exec_cancel;
+    for (int codeIndex = 0; codeIndex < 3; ++codeIndex) {
+        const int codes[] = {0, -EBUSY, -ESTALE};
+        reply.header.code = codes[codeIndex];
+        queueBytes(sockets[1], &reply, sizeof(reply), false);
+        CHECK(dserver_rpc_exec_cancel(UINT64_MAX - 1, UINT64_MAX) == codes[codeIndex],
+            "the actual cancellation wrapper preserves acknowledgement and server refusal results");
+        drainRequest(sockets[1], dserver_callnum_exec_cancel, 0);
+    }
+    reply.header.code = 0;
+    queueBytes(sockets[1], &reply, sizeof(reply) - 1, false);
+    CHECK(dserver_rpc_exec_cancel(UINT64_MAX - 1, UINT64_MAX) == HOOK_COMM_ERROR,
+        "a truncated cancellation reply cannot acknowledge retirement");
+    drainRequest(sockets[1], dserver_callnum_exec_cancel, 0);
+    unsigned char oversized[sizeof(reply) + 1] = {0};
+    memcpy(oversized, &reply, sizeof(reply));
+    queueBytes(sockets[1], oversized, sizeof(oversized), false);
+    CHECK(dserver_rpc_exec_cancel(UINT64_MAX - 1, UINT64_MAX) == HOOK_COMM_ERROR,
+        "an oversized cancellation reply cannot acknowledge retirement");
+    drainRequest(sockets[1], dserver_callnum_exec_cancel, 0);
+    queueBytes(sockets[1], &reply, sizeof(reply), true);
+    CHECK(dserver_rpc_exec_cancel(UINT64_MAX - 1, UINT64_MAX) == HOOK_BAD_MESSAGE && fdCount() == before,
+        "an unexpected cancellation-reply descriptor is rejected and closed");
+    drainRequest(sockets[1], dserver_callnum_exec_cancel, 0);
+    rpc_test_receive = failedCancellationReceive;
+    int result = dserver_rpc_exec_cancel(UINT64_MAX - 1, UINT64_MAX);
+    rpc_test_receive = NULL;
+    CHECK(result == -EIO, "a lost cancellation reply retains the transport failure instead of claiming acknowledgement");
+    drainRequest(sockets[1], dserver_callnum_exec_cancel, 0);
+    CHECK(fdCount() == before && rpc_test_atomic_depth == 0,
+        "every cancellation reply path restores descriptors and the transport atomic scope");
+    close(sockets[0]); close(sockets[1]);
+#else
+    CHECK(false, "the selected historical wrappers lack acknowledged exact-attempt cancellation");
+#endif
+}
+
 int main(void) {
     alarm(15);
     int before = fdCount();
@@ -429,6 +489,7 @@ int main(void) {
     loaderReplies();
     checkoutReplies();
     imageRequestTransfers();
+    cancellationReplies();
     CHECK(fdCount() == before, "the complete wire control restores its original descriptor count");
     printf("exec protocol transport controls: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
