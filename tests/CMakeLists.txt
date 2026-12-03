@@ -28,6 +28,9 @@ foreach(topic message_recv message_recv_reuse message_send message_direct_send m
 endforeach()
 
 dserver_host_test(workqueue_inline SOURCES ${host}/workqueue_inline_test.cpp)
+dserver_host_test(registry SOURCES ${host}/registry_test.cpp)
+target_include_directories(dserver_registry_test BEFORE PRIVATE ${host}/registry-stubs)
+set_tests_properties(darlingserver_registry PROPERTIES TIMEOUT 20)
 
 # Process credential state with the real implementation and a pthread task lock.
 dserver_host_test(task_credentials SOURCES ${host}/task_credentials_test.c ${root}/duct-tape/src/task-credentials.c)
@@ -320,7 +323,7 @@ add_custom_target(dserver_test_rpc DEPENDS ${gen}/rpc/include/darlingserver/rpc.
 add_dependencies(dserver_process_credentials_test dserver_test_rpc)
 
 foreach(topic call_peer_uid call_pid_order call_push_reply_pipe call_thread_owner call_fork_checkin call_sigprocess_legacy call_refused_pending call_body_validation)
-	dserver_host_test(${topic} SOURCES ${host}/${topic}_test.cpp)
+	dserver_host_test(${topic} SOURCES ${host}/${topic}_test.cpp ${root}/src/utility.cpp)
 	target_include_directories(dserver_${topic}_test PRIVATE ${host})
 	target_compile_definitions(dserver_${topic}_test PRIVATE CALL_FROM_MESSAGE_INC="${gen}/call.inc")
 	add_dependencies(dserver_${topic}_test dserver_test_call_inc)
@@ -329,8 +332,8 @@ endforeach()
 dserver_host_test(arg_parse SOURCES ${host}/arg_parse_test.cpp ${gen}/arg_parse.inc)
 target_compile_definitions(dserver_arg_parse_test PRIVATE ARG_PARSE_INC="${gen}/arg_parse.inc")
 
-dserver_host_test(process_fork_architecture SOURCES ${host}/process_fork_architecture_test.cpp ${gen}/process_ctor.inc)
-target_compile_definitions(dserver_process_fork_architecture_test PRIVATE PROCESS_CTOR_INC="${gen}/process_ctor.inc")
+dserver_host_test(process_fork_architecture SOURCES ${host}/process_fork_architecture_test.cpp ${gen}/process_ctor.inc ${root}/src/utility.cpp)
+target_compile_definitions(dserver_process_fork_architecture_test PRIVATE PROCESS_CTOR_INC="${gen}/process_ctor.inc" PROCESS_OWNS_LIFETIME_FD=1)
 
 dserver_host_test(process_state TEMP_DIR SOURCES ${host}/process_state_test.cpp ${gen}/process_state.inc)
 target_compile_definitions(dserver_process_state_test PRIVATE PROCESS_STATE_INC="${gen}/process_state.inc")

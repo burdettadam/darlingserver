@@ -12,7 +12,7 @@ or set-ID transition consumes it as authority.
 | Entry point/state | Established facts |
 |---|---|
 | `loadAt` / `Loaded` | Strict parsed catalogs and a held lower root. Binding resolves a current physical name. The reserved `generation.manifest` name is ignored **without validating it**. |
-| `snapshotAt` / `Snapshot` | One exact digest manifest/catalog set, immutable parsed declarations, and all declared objects retained together. No input authentication is claimed. |
+| `snapshotAt` / `Snapshot` | One exact digest manifest/catalog set, immutable parsed declarations, all declared objects retained together, and an opaque snapshot-instance identity. No input authentication is claimed. |
 | Production `load` / `ProtectedSnapshot` | The same snapshot plus the restricted native protection checks below. These are historical checks at capture, not a current permission grant. |
 | `StartupUnavailable` | No eligible retained Root/kernel-overlay startup references. |
 | `Unavailable` | Protection, manifest, catalog, object or resource failure; the native error is retained. |
@@ -135,15 +135,16 @@ and never followed or normalized.
 
 All aliases encountered in the declared set must agree on explicit guest
 kind/UID/GID/mode/target, even across components. Identity comparison uses
-mount/device/inode only while the native references are held. Unlisted aliases
-and persistent object keys are not supplied by this check.
+mount/device/inode only while the native references are held. This does not
+enumerate unlisted aliases or supply persistent object keys.
 
 Snapshot binding duplicates a held member; it never re-resolves the old name
 and attaches its declaration to a replacement inode. Rename, replacement and
 unlink cannot redirect that reference. `DeclaredObject` keeps the declaration,
-held object and declaration digest together; `protectedInput()` records only
-that protected input checks passed **at capture**. Later native bytes, modes
-and ownership may change. Binding does not recheck them or confer access.
+held object, declaration digest and snapshot-instance token together;
+`protectedInput()` records only that protected input checks passed **at
+capture**. Later native bytes, modes and ownership may change. Binding does
+not recheck them or confer access.
 
 Limits remain 4,096 declarations, 128 catalogs, 64 MiB of catalog bytes,
 4,095 bytes per path/target and 64 physical components per declared name.
@@ -152,6 +153,60 @@ temporary construction descriptors. `EMFILE`, `ENFILE`, allocation errors,
 one missing/type-mismatched object, conflicting aliases or any other error
 reject the whole new snapshot. The reader does not raise descriptor limits,
 drop records, publish a partial set or substitute lazy binding.
+
+## Descriptor membership and snapshot continuity
+
+`lookup(borrowedFd, expectedSnapshot, output)` answers whether an already-open
+native object is one of this eager snapshot's retained members. It duplicates
+the borrowed descriptor before observing its mount/device/inode, then compares
+that identity against an index built during eager capture. The caller must
+keep the borrowed descriptor open until duplication. The duplicate and every
+indexed object remain held throughout the comparison; descriptor-number and
+inode reuse after their release cannot attach old metadata to a new object.
+
+A successful lookup duplicates the snapshot's stored `O_PATH | O_CLOEXEC`
+member. It does not carry through read/write rights from the supplied FD. Its
+declaration is one canonical registered record for that object, including a
+declared path/component; those strings do not describe the caller's lookup
+route. A hard link through an unlisted name can identify the same retained
+object, while `bind` still refuses that unlisted name. Membership supplies no
+permission to traverse or operate through the alias. Access-route and domain
+authorization remain separate requirements.
+
+Objects on another mount, including the merged overlay, and unmatched upper
+or native objects have no member in this index. Matching bytes, native owners,
+or a currently reused declaration pathname cannot supply a missing match.
+No lower-to-merged origin inference is performed.
+
+Each successful eager capture creates a fresh opaque `InstallationSnapshot`
+token. Both the snapshot and its returned members retain this shared lifetime
+identity. A lookup requires the same identity object **and** shared ownership;
+reconstructing a shared pointer around the same raw address does not suffice.
+The token is internal process-local continuity, never authentication, a guest
+handle, serialized authority or an installation generation number. Separate
+captures have different identities even when every declaration byte and held
+native object is equal. Moving a snapshot preserves its identity; the moved-from
+instance becomes empty.
+
+The token alone retains no catalog, membership index or native descriptors.
+A returned `DeclaredObject` retains its own object, declaration and token, so
+it remains usable after the parent snapshot is destroyed. A later snapshot
+cannot accept that earlier token, including when a reinstall produces the
+same declaration digest. Historical `protectedInput()` semantics are unchanged.
+
+| Lookup condition | Result |
+|---|---|
+| Empty, unavailable or lazy `Loaded` instance | `-ENODATA` |
+| No expected instance token | `-EINVAL` |
+| Different instance or different shared lifetime ownership | `-ESTALE` |
+| Invalid/unreadable native descriptor or unavailable identity facts | Native pin/stat error |
+| No exact held member | `-ENOENT` |
+| Same instance and exact held member | A duplicate of the stored member with its explicit declaration |
+
+State and token checks precede pinning the input. A matching object still
+requires a successful duplicate of the retained member and declaration copy.
+Every failure preserves the complete output binding. Allocation failures during
+declaration copying return `-ENOMEM` without publishing a partial result.
 
 ## Remaining authority boundary
 
@@ -179,6 +234,14 @@ disagreement, alias conflicts, eager replace/unlink retention, borrowed FDs,
 type/link checks, unsupported protection facts and descriptor exhaustion in a
 bounded child. The declaration digest equality control deliberately captures
 different payload objects with the same declarations.
+
+Descriptor-membership controls also cover equal-digest/different-instance
+refusal, same-address/different-ownership refusal, unlisted hard-link equality,
+native-object mismatch, exact output preservation, read/write input versus
+path-only output, borrowed-FD close/reuse, rename/replacement/unlink, moved
+snapshots and a retained member surviving snapshot destruction. These controls
+exercise the actual reader and native file descriptors; they do not fabricate
+an overlay origin or claim guest authorization.
 
 Set `GUEST_METADATA_SANITIZE=1` for the same implementation under ASan/UBSan.
 CTest remains `darlingserver_guest_metadata`; no additional long CI cohort is

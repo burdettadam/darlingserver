@@ -232,8 +232,10 @@ namespace DarlingServer {
 		 * before the fork. The child may check in after that process has died, when the kernel has already made the
 		 * child the reaper's, so the parent recorded here is the one the child names rather than the one the kernel
 		 * reports. Zero means the caller does not know it.
+		 * `pipe` transfers its native descriptor. An empty owner opens a pidfd;
+		 * neither descriptor may become unowned if construction fails.
 		 */
-		Process(ID id, NSID nsid, Architecture architecture, int pipe = -1, bool forkChild = false, NSID forkParentNSID = 0);
+		Process(ID id, NSID nsid, Architecture architecture, FD pipe = FD(), bool forkChild = false, NSID forkParentNSID = 0);
 		Process(KernelProcessConstructorTag tag);
 		~Process();
 

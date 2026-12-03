@@ -5,6 +5,7 @@
 #   message_*  links <source-root>/src/message.cpp, compiled unchanged (real sockets, real MessageQueue).
 #   workqueue_*  header-only: includes <source-root>/internal-include/darlingserver/workers.hpp unchanged;
 #              SINGLE_THREADED=0 builds it as the multi-threaded queue.
+#   registry   includes the real Registry template with native locks and allocation-failure controls.
 #   logging    links <source-root>/src/logging.cpp, compiled unchanged against stand-in server, process
 #              and thread headers (tests/host/logging-stubs).
 #   call_*     includes Call::callFromMessage cut verbatim out of <source-root>/src/call.cpp
@@ -63,6 +64,10 @@ trap 'rm -rf "$work"' EXIT
 
 flags="-std=c++17 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined -I$root/internal-include"
 case $test in
+	registry)
+		$cxx -I"$here/host/registry-stubs" $flags -Wall -Wextra -Werror -pthread \
+			-o "$work/t" "$here/host/registry_test.cpp"
+		;;
 	task_construction)
 		sh "$here/host/task-construction-inc.sh" "$root" "$work/task_construction.inc"
 		$cc -std=gnu11 -g -O0 -pthread -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
@@ -91,7 +96,8 @@ case $test in
 		;;
 	call_*)
 		python3 "$here/host/extract-function.py" "$root/src/call.cpp" "$work/call.inc"
-		$cxx $flags -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		$cxx $flags -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" \
+			"$here/host/${test}_test.cpp" "$root/src/utility.cpp"
 		;;
 	system_config)
 		# -idirafter: only headers the host lacks (sys/csr.h, sys/appleapiopts.h) come from XNU
@@ -101,7 +107,12 @@ case $test in
 		;;
 	process_fork_architecture)
 		sh "$here/host/process-ctor-inc.sh" "$root" "$work/process_ctor.inc"
-		$cxx $flags -DPROCESS_CTOR_INC="\"$work/process_ctor.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		process_fd_flags=
+		if grep -q 'Architecture architecture, FD pipe' "$root/src/process.cpp"; then
+			process_fd_flags=-DPROCESS_OWNS_LIFETIME_FD=1
+		fi
+		$cxx $flags $process_fd_flags -DPROCESS_CTOR_INC="\"$work/process_ctor.inc\"" -o "$work/t" \
+			"$here/host/${test}_test.cpp" "$root/src/utility.cpp"
 		;;
 	process_memory)
 		"$here/host/extract-static.sh" "$root/src/process.cpp" \

@@ -26,6 +26,11 @@ namespace DarlingServer::Filesystem {
 namespace {
 
 using Declaration = GuestMetadataDeclaration;
+using ObjectIdentity = std::tuple<uint64_t, uint32_t, uint32_t, uint64_t>;
+
+ObjectIdentity objectIdentity(const NativeMetadata& native) {
+	return {native.mountId, native.deviceMajor, native.deviceMinor, native.inode};
+}
 
 bool componentValid(const std::string& value) {
 	if (value.empty() || value.size() > 64) return false;
@@ -339,17 +344,31 @@ bool sameDeclaration(const Declaration& a, const Declaration& b) {
 
 }
 
+class InstallationSnapshotIdentity final {
+	friend class InstallationDeclarations;
+	InstallationSnapshotIdentity() = default;
+public:
+	~InstallationSnapshotIdentity() = default;
+	InstallationSnapshotIdentity(const InstallationSnapshotIdentity&) = delete;
+	InstallationSnapshotIdentity& operator=(const InstallationSnapshotIdentity&) = delete;
+};
+
 struct InstallationDeclarations::Contents {
 	Object lower;
 	std::map<std::string, Declaration> entries;
 	std::map<std::string, Object> objects;
+	// Entries and objects are retained together. The declaration nodes stay at
+	// fixed addresses for the entire immutable Contents lifetime.
+	std::map<ObjectIdentity, const Declaration*> members;
 	DeclarationGeneration generation{};
+	InstallationSnapshot snapshot;
 	size_t catalogs = 0;
 };
 
 const Object& DeclaredObject::object() const noexcept { return _object; }
 const GuestMetadataDeclaration& DeclaredObject::declaration() const noexcept { return _declaration; }
 const DeclarationGeneration* DeclaredObject::generation() const noexcept { return _hasGeneration ? &_generation : nullptr; }
+InstallationSnapshot DeclaredObject::snapshot() const noexcept { return _snapshot; }
 bool DeclaredObject::protectedInput() const noexcept { return _protectedInput; }
 
 int DeclaredObject::matches(int borrowedFd, bool& output) const {
@@ -494,8 +513,6 @@ int InstallationDeclarations::loadImpl(int borrowedLower, int borrowedCatalogDir
 			candidate->entries.emplace(std::move(path), std::move(entry));
 		}
 		if (snapshot) {
-			using Identity = std::tuple<uint64_t, uint32_t, uint32_t, uint64_t>;
-			std::map<Identity, const Declaration*> aliases;
 			for (const auto& entry : candidate->entries) {
 				Object held;
 				error = bindObject(candidate->lower.descriptor(), entry.second, protect, held);
@@ -503,8 +520,7 @@ int InstallationDeclarations::loadImpl(int borrowedLower, int borrowedCatalogDir
 				NativeMetadata native{};
 				error = held.metadata(native);
 				if (error < 0) return error;
-				Identity identity{native.mountId, native.deviceMajor, native.deviceMinor, native.inode};
-				auto alias = aliases.emplace(identity, &entry.second);
+				auto alias = candidate->members.emplace(objectIdentity(native), &entry.second);
 				if (!alias.second && !sameDeclaration(*alias.first->second, entry.second)) return -EINVAL;
 				candidate->objects.emplace(entry.first, std::move(held));
 			}
@@ -513,6 +529,7 @@ int InstallationDeclarations::loadImpl(int borrowedLower, int borrowedCatalogDir
 			error = catalogNames(directory.fd(), finalNames, finalManifest);
 			if (error < 0) return error;
 			if (!finalManifest || finalNames != names) return -ESTALE;
+			candidate->snapshot = InstallationSnapshot(new InstallationSnapshotIdentity());
 		}
 		candidate->catalogs = names.size();
 		InstallationDeclarations result;
@@ -556,6 +573,29 @@ size_t InstallationDeclarations::catalogCount() const noexcept { return _content
 const DeclarationGeneration* InstallationDeclarations::generation() const noexcept {
 	return _contents && (_state == State::Snapshot || _state == State::ProtectedSnapshot) ? &_contents->generation : nullptr;
 }
+InstallationSnapshot InstallationDeclarations::snapshot() const noexcept {
+	return _contents ? _contents->snapshot : InstallationSnapshot{};
+}
+
+int InstallationDeclarations::lookup(int borrowedFd, const InstallationSnapshot& expectedSnapshot, DeclaredObject& output) const {
+	if (!_contents || !_contents->snapshot) return -ENODATA;
+	if (!expectedSnapshot) return -EINVAL;
+	// Shared lifetime ownership matters as well as the opaque object's address.
+	// An independently constructed control block cannot redeem a raw address.
+	if (expectedSnapshot != _contents->snapshot || expectedSnapshot.owner_before(_contents->snapshot) ||
+		_contents->snapshot.owner_before(expectedSnapshot)) return -ESTALE;
+	Object candidate;
+	int error = Object::pin(borrowedFd, candidate);
+	if (error < 0) return error;
+	NativeMetadata native{};
+	error = candidate.metadata(native);
+	if (error < 0) return error;
+	auto member = _contents->members.find(objectIdentity(native));
+	if (member == _contents->members.end()) return -ENOENT;
+	// The borrowed descriptor remains pinned until bind has duplicated our
+	// retained member. bind does not resolve a pathname in an eager snapshot.
+	return bind(member->second->path, output);
+}
 
 int InstallationDeclarations::bind(const std::string& physicalPath, DeclaredObject& output) const {
 	if (!_contents) return -ENODATA;
@@ -570,6 +610,7 @@ int InstallationDeclarations::bind(const std::string& physicalPath, DeclaredObje
 			int error = Object::pin(member->second.descriptor(), candidate._object);
 			if (error < 0) return error;
 			candidate._generation = _contents->generation;
+			candidate._snapshot = _contents->snapshot;
 			candidate._hasGeneration = true;
 			candidate._protectedInput = _state == State::ProtectedSnapshot;
 		} else {

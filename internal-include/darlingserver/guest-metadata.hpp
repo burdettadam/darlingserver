@@ -13,6 +13,12 @@ namespace DarlingServer::Filesystem {
 
 using DeclarationGeneration = std::array<uint8_t, 32>;
 
+// Internal process-local instance identity. Only a successfully captured eager
+// snapshot can create one. Retaining this opaque token prevents identity reuse;
+// it is neither a serialized handle nor proof of authentication/authorization.
+class InstallationSnapshotIdentity;
+using InstallationSnapshot = std::shared_ptr<const InstallationSnapshotIdentity>;
+
 // Intended guest values supplied explicitly by installation. Native owner and
 // mode bits are deliberately not used to fill missing declaration fields.
 struct GuestMetadataDeclaration {
@@ -35,6 +41,7 @@ private:
 	Object _object;
 	GuestMetadataDeclaration _declaration;
 	DeclarationGeneration _generation{};
+	InstallationSnapshot _snapshot;
 	bool _hasGeneration = false;
 	bool _protectedInput = false;
 	friend class InstallationDeclarations;
@@ -49,6 +56,9 @@ public:
 	const GuestMetadataDeclaration& declaration() const noexcept;
 	// Declaration-content digest only, not immutable native payload identity.
 	const DeclarationGeneration* generation() const noexcept;
+	// Retained eager snapshot instance, or empty for a lazy Loaded binding.
+	// The binding and its token may outlive the snapshot that produced them.
+	InstallationSnapshot snapshot() const noexcept;
 	// Historical input checks at capture, never a current permission grant.
 	bool protectedInput() const noexcept;
 	int matches(int borrowedFd, bool& output) const;
@@ -123,6 +133,25 @@ public:
 	size_t size() const noexcept;
 	size_t catalogCount() const noexcept;
 	const DeclarationGeneration* generation() const noexcept;
+	// Only Snapshot/ProtectedSnapshot have an identity. Retaining it does not
+	// retain the entire declaration set or its native descriptors.
+	InstallationSnapshot snapshot() const noexcept;
+
+	// Match the pinned borrowed object against this eager snapshot's retained
+	// members; no pathname, byte comparison or owner projection supplies origin.
+	// A hard-link alias to the same held native object matches. A different
+	// mount (including the merged overlay) or an unmatched upper/native object
+	// does not. The returned declaration is a canonical registered record, not
+	// a claim about the caller's lookup path or access route.
+	//
+	// Requires an exact retained snapshot instance, not its declaration digest.
+	// Loaded/unavailable: ENODATA; null identity: EINVAL; other identity: ESTALE;
+	// unmatched object: ENOENT. Native pin/stat errors propagate. All errors
+	// preserve output. Success duplicates the stored O_PATH member, not any
+	// read/write privileges of borrowedFd, and does not authorize an operation.
+	// The caller keeps borrowedFd open until it has been duplicated.
+	int lookup(int borrowedFd, const InstallationSnapshot& expectedSnapshot,
+		DeclaredObject& output) const;
 
 	// Loaded re-resolves a declared physical name below the retained lower.
 	// Snapshot/ProtectedSnapshot duplicate the eagerly held member instead;

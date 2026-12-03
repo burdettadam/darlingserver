@@ -446,6 +446,103 @@ static void snapshotControls(const std::string& base, const std::string& produce
 		"move transfers declaration generation and all held members");
 }
 
+static void membershipControls(const std::string& base) {
+	const std::string lower = base + "/membership-lower", catalogs = base + "/membership-catalogs";
+	require(mkdir(lower.c_str(), 0700) == 0 && mkdir(catalogs.c_str(), 0700) == 0, "membership fixture directories");
+	writeFile(lower + "/member", "same bytes");
+	writeFile(lower + "/other", "same bytes");
+	require(link((lower + "/member").c_str(), (lower + "/unlisted-alias").c_str()) == 0, "unlisted native member alias");
+	installCatalog(catalogs, catalog(entry("member")));
+	FD lowerFd(open(lower.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+	FD catalogsFd(open(catalogs.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+	FD borrowed(open((lower + "/member").c_str(), O_RDWR | O_CLOEXEC));
+	FD alias(open((lower + "/unlisted-alias").c_str(), O_PATH | O_CLOEXEC));
+	FD other(open((lower + "/other").c_str(), O_PATH | O_CLOEXEC));
+	FD foreignMount(open("/proc/version", O_PATH | O_CLOEXEC));
+	require(lowerFd.fd() >= 0 && catalogsFd.fd() >= 0 && borrowed.fd() >= 0 && alias.fd() >= 0 &&
+		other.fd() >= 0 && foreignMount.fd() >= 0, "membership fixture descriptors");
+	InstallationDeclarations first, second, legacy, empty;
+	require(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), first) == 0 &&
+		InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), second) == 0 &&
+		InstallationDeclarations::loadAt(lowerFd.fd(), catalogsFd.fd(), legacy) == 0, "membership fixture snapshots");
+	const auto token = first.snapshot();
+	const auto generation = *first.generation();
+	CHECK(token && second.snapshot() && token != second.snapshot() && generation == *second.generation(),
+		"equal declaration bytes create distinct retained snapshot instances");
+	CHECK(!legacy.snapshot() && !empty.snapshot(), "lazy and empty declarations have no membership identity");
+	DeclaredObject member;
+	CHECK(first.lookup(borrowed.fd(), token, member) == 0 && member.snapshot() == token && member.generation() &&
+		*member.generation() == generation && member.declaration().uid == 123 && member.declaration().gid == 456 &&
+		member.declaration().mode == 0600 && !member.protectedInput(),
+		"descriptor lookup returns explicit declaration and the exact untrusted snapshot identity");
+	require(member.object().descriptor() >= 0, "initial descriptor membership binding");
+	CHECK((fcntl(member.object().descriptor(), F_GETFL) & O_PATH) &&
+		(fcntl(member.object().descriptor(), F_GETFD) & FD_CLOEXEC) &&
+		(fcntl(borrowed.fd(), F_GETFL) & O_ACCMODE) == O_RDWR,
+		"membership duplicates the stored path-only member and leaves borrowed read-write FD unchanged");
+	bool same = false;
+	CHECK(first.lookup(alias.fd(), token, member) == 0 && member.matches(borrowed.fd(), same) == 0 && same &&
+		member.declaration().path == "member", "unlisted hard-link route matches retained object without inventing a path declaration");
+	const int originalFd = member.object().descriptor();
+	const auto originalDeclaration = member.declaration();
+	auto unchanged = [&] {
+		const auto& current = member.declaration();
+		return member.object().descriptor() == originalFd && member.snapshot() == token && member.generation() &&
+			*member.generation() == generation && !member.protectedInput() && current.path == originalDeclaration.path &&
+			current.component == originalDeclaration.component && current.kind == originalDeclaration.kind &&
+			current.uid == originalDeclaration.uid && current.gid == originalDeclaration.gid &&
+			current.mode == originalDeclaration.mode && current.target == originalDeclaration.target;
+	};
+	CHECK(first.bind("unlisted-alias", member) == -ENOENT && unchanged(), "object membership does not add undeclared path bindings");
+	CHECK(first.lookup(borrowed.fd(), {}, member) == -EINVAL && unchanged(), "missing snapshot identity preserves the entire output");
+	CHECK(first.lookup(borrowed.fd(), second.snapshot(), member) == -ESTALE && unchanged(),
+		"same declaration generation cannot substitute a different snapshot instance");
+	InstallationSnapshot rawAddress(token.get(), [](const InstallationSnapshotIdentity*) {});
+	CHECK(first.lookup(borrowed.fd(), rawAddress, member) == -ESTALE && unchanged(),
+		"same raw identity address without shared lifetime ownership is refused");
+	CHECK(first.lookup(-1, token, member) == -EBADF && unchanged(), "invalid borrowed member descriptor preserves the entire output");
+	CHECK(first.lookup(other.fd(), token, member) == -ENOENT && unchanged(),
+		"same bytes and native owner do not establish installation membership");
+	CHECK(first.lookup(foreignMount.fd(), token, member) == -ENOENT && unchanged(), "foreign native mount supplies no installation member");
+	CHECK(legacy.lookup(borrowed.fd(), token, member) == -ENODATA && unchanged(), "lazy parsed declarations cannot answer membership");
+	CHECK(empty.lookup(borrowed.fd(), token, member) == -ENODATA && unchanged(), "empty declarations cannot answer membership");
+	InstallationDeclarations moved(std::move(first));
+	CHECK(moved.snapshot() == token && !first.snapshot() && first.state() == InstallationDeclarations::State::Empty &&
+		moved.lookup(alias.fd(), token, member) == 0 && member.snapshot() == token,
+		"moving an eager snapshot preserves instance identity and its reverse membership index");
+	const int heldFd = member.object().descriptor();
+	CHECK(first.lookup(alias.fd(), token, member) == -ENODATA && member.object().descriptor() == heldFd,
+		"moved-from snapshot no longer resolves membership");
+	const int borrowedNumber = borrowed.extract();
+	require(close(borrowedNumber) == 0, "close borrowed membership descriptor");
+	FD reused(dup2(other.fd(), borrowedNumber));
+	require(reused.fd() == borrowedNumber, "reuse borrowed membership descriptor number");
+	CHECK(member.matches(alias.fd(), same) == 0 && same && member.matches(reused.fd(), same) == 0 && !same,
+		"returned member remains bound when borrowed FD number is closed and reused");
+	CHECK(moved.lookup(reused.fd(), token, member) == -ENOENT && member.object().descriptor() == heldFd && member.snapshot() == token,
+		"reused descriptor is checked as its new object and cannot redeem old membership");
+	require(rename((lower + "/member").c_str(), (lower + "/old").c_str()) == 0, "rename membership object");
+	writeFile(lower + "/member", "same bytes");
+	FD replacement(open((lower + "/member").c_str(), O_PATH | O_CLOEXEC));
+	require(replacement.fd() >= 0, "replacement membership descriptor");
+	CHECK(moved.lookup(replacement.fd(), token, member) == -ENOENT && member.object().descriptor() == heldFd,
+		"replacement at a declared name cannot redeem the old held membership");
+	require(unlink((lower + "/old").c_str()) == 0 && unlink((lower + "/unlisted-alias").c_str()) == 0,
+		"unlink original membership names");
+	CHECK(moved.lookup(member.object().descriptor(), token, member) == 0 && member.matches(alias.fd(), same) == 0 && same,
+		"open-unlinked member remains queryable even when input and output refer to the same binding");
+	second = InstallationDeclarations();
+	moved = InstallationDeclarations();
+	CHECK(member.snapshot() == token && member.generation() && *member.generation() == generation &&
+		member.matches(alias.fd(), same) == 0 && same, "returned member and identity survive destruction of every owning snapshot");
+	InstallationDeclarations fresh;
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), fresh) == 0 && *fresh.generation() == generation &&
+		fresh.snapshot() != token, "reinstalling equal declarations cannot reuse a retained instance token");
+	const int survivorFd = member.object().descriptor();
+	CHECK(fresh.lookup(replacement.fd(), token, member) == -ESTALE && member.object().descriptor() == survivorFd && member.snapshot() == token,
+		"retained old token cannot select a new snapshot after the old snapshot is destroyed");
+}
+
 static void protectionControls(const std::string& base) {
 	CHECK(ProtectedInstallation::identityMap("         0          0 4294967295\n"), "complete native identity map accepted");
 	for (const char* bytes : {"", "0 1000 1\n", "1000 0 1\n", "0 0 1\n", "0 0 4294967295\n0 0 1\n", "0 0 4294967296\n", "0 0 4294967295junk", "00 0 4294967295", "0\n0 4294967295\n", "0 0 4294967295\n\n"})
@@ -536,6 +633,7 @@ int main(int argc, char** argv) {
 	parserControls();
 	bindingControls(argv[1]);
 	manifestControls();
+	membershipControls(argv[1]);
 	protectionControls(argv[1]);
 	if (argc == 3) {
 		std::ifstream input(argv[2], std::ios::binary);

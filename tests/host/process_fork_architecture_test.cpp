@@ -4,12 +4,17 @@
 // The parent is found the way the server finds it: through the PPid line of /proc/<pid>/status.
 #include <cerrno>
 #include <array>
+#include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
+#include <dirent.h>
+#include <fcntl.h>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
+#include <new>
 #include <mutex>
 #include <optional>
 #include <ostream>
@@ -19,6 +24,16 @@
 #include <vector>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <darlingserver/utility.hpp>
+
+static bool failNextAllocation = false;
+void* operator new(std::size_t length) {
+	if (failNextAllocation) { failNextAllocation = false; throw std::bad_alloc(); }
+	if (void* memory = std::malloc(length ? length : 1)) return memory;
+	throw std::bad_alloc();
+}
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 
 typedef int dserver_rpc_architecture_t;
 typedef struct { uint32_t darling_flags; } dserver_cs_state_t;
@@ -69,13 +84,6 @@ namespace DarlingServer {
 		static void kernelAsync(std::function<void()> work) { kernelWork.push_back(std::move(work)); }
 	};
 
-	class FD {
-		int _fd;
-	public:
-		FD(int fd): _fd(fd) {}
-		~FD() { if (_fd >= 0) close(_fd); }
-	};
-
 	namespace CodeSigning {
 		struct Image {};
 		static uint32_t darlingFlagsInheritedByFork(uint32_t flags) { return flags; }
@@ -108,7 +116,12 @@ namespace DarlingServer {
 		bool _csMayRegister = false;
 		void _resetCodeSigningState() {}
 
-		Process(ID id, NSID nsid, Architecture architecture, int pipe = -1, bool forkChild = false, NSID forkParentNSID = 0);
+#if PROCESS_OWNS_LIFETIME_FD
+		using Lifetime = FD;
+#else
+		using Lifetime = int;
+#endif
+		Process(ID id, NSID nsid, Architecture architecture, Lifetime pipe = -1, bool forkChild = false, NSID forkParentNSID = 0);
 	};
 
 	static struct {
@@ -136,7 +149,87 @@ static bool hasArchitecture(const Process& p, Arch a) {
 	return p._architecture == a && p._dtapeTask && p._dtapeTask->architecture == static_cast<dserver_rpc_architecture_t>(a);
 }
 
+static Process::Lifetime transfer(FD& descriptor) {
+#if PROCESS_OWNS_LIFETIME_FD
+	return std::move(descriptor);
+#else
+	return descriptor.extract();
+#endif
+}
+
+static std::vector<int> descriptors() {
+	auto closeDirectory = [](DIR* value) { closedir(value); };
+	std::unique_ptr<DIR, decltype(closeDirectory)> directory(opendir("/proc/self/fd"), closeDirectory);
+	if (!directory) throw std::runtime_error("enumerate native descriptors");
+	std::vector<int> result;
+	for (;;) {
+		errno = 0;
+		dirent* entry = readdir(directory.get());
+		if (!entry) {
+			if (errno) throw std::system_error(errno, std::generic_category(), "read native descriptors");
+			break;
+		}
+		char* end = nullptr;
+		long value = std::strtol(entry->d_name, &end, 10);
+		if (end && !*end && value >= 0 && value != dirfd(directory.get())) result.push_back(value);
+	}
+	if (closedir(directory.release()) != 0) throw std::runtime_error("close descriptor enumeration");
+	std::sort(result.begin(), result.end());
+	return result;
+}
+
+static void descriptorOwnership() {
+	const auto before = descriptors();
+	bool failed = false;
+	failNextAllocation = true;
+	try { Process child(getpid(), 2, Arch::x86_64); }
+	catch (const std::bad_alloc&) { failed = true; }
+	failNextAllocation = false;
+	const auto after = descriptors();
+	CHECK(failed && before == after, "pidfd shared-owner allocation failure closes the just-opened native descriptor");
+	// The historical constructor leaks this descriptor. Keep its regression
+	// failure isolated instead of carrying that resource into later controls.
+	for (int fd : after) if (std::find(before.begin(), before.end(), fd) == before.end()) close(fd);
+
+	int nativePipe[2];
+	if (pipe(nativePipe) != 0) throw std::runtime_error("native lifetime pipe");
+	FD reader(nativePipe[0]), writer(nativePipe[1]);
+	FD supplied(dup(reader.fd()));
+	int submitted = supplied.fd();
+	if (submitted < 0) throw std::runtime_error("duplicate lifetime input");
+	failed = false;
+	failNextAllocation = true;
+	try { Process child(getpid(), 2, Arch::x86_64, transfer(supplied)); }
+	catch (const std::bad_alloc&) { failed = true; }
+	failNextAllocation = false;
+	bool closed = fcntl(submitted, F_GETFD) < 0 && errno == EBADF;
+	CHECK(failed && supplied.fd() == -1 && closed, "supplied lifetime descriptor stays owned across shared-owner allocation failure");
+	CHECK(fcntl(reader.fd(), F_GETFD) >= 0, "failed lifetime adoption preserves the independent caller descriptor");
+	if (!closed) close(submitted);
+
+	supplied = FD(dup(reader.fd()));
+	submitted = supplied.fd();
+	if (submitted < 0) throw std::runtime_error("duplicate successful lifetime input");
+	{
+		Process child(getpid(), 2, Arch::x86_64, transfer(supplied));
+		CHECK(supplied.fd() == -1 && child._pidfd->fd() == submitted && fcntl(submitted, F_GETFD) >= 0,
+			"successful construction transfers the same native lifetime descriptor without duplicating it");
+	}
+	CHECK(fcntl(submitted, F_GETFD) < 0 && errno == EBADF, "destroying the constructed owner closes its lifetime descriptor");
+
+	supplied = FD(dup(reader.fd()));
+	submitted = supplied.fd();
+	if (submitted < 0) throw std::runtime_error("duplicate failing lifetime input");
+	beforeTaskCreate = [] { throw std::runtime_error("constructor failure after lifetime adoption"); };
+	failed = false;
+	try { Process child(getpid(), 2, Arch::x86_64, transfer(supplied)); }
+	catch (const std::runtime_error&) { failed = true; }
+	CHECK(failed && fcntl(submitted, F_GETFD) < 0 && errno == EBADF,
+		"a later constructor exception releases the adopted lifetime descriptor");
+}
+
 int main(int, char**) {
+	descriptorOwnership();
 	// this process stands in for the child, its parent for the parent the server already knows
 	{
 		Process orphan(getpid(), 2, Arch::x86_64, -1, true);

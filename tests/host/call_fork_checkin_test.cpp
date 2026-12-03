@@ -2,6 +2,18 @@
 // task keeps the parent's architecture whatever architecture the child reports in the call header.
 // Body of Call::callFromMessage is the real one (extracted from src/call.cpp); the types are stand-ins.
 #include "call_stubs.hpp"
+#include <cstdlib>
+#include <new>
+
+static bool failNextAllocation = false;
+void* operator new(std::size_t length) {
+	if (failNextAllocation) { failNextAllocation = false; throw std::bad_alloc(); }
+	if (void* memory = std::malloc(length ? length : 1)) return memory;
+	throw std::bad_alloc();
+}
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+
 #include CALL_FROM_MESSAGE_INC
 
 using namespace DarlingServer;
@@ -35,6 +47,49 @@ static void send(Message m) {
 	try { Call::callFromMessage(std::move(m)); } catch (const std::exception&) {}
 }
 
+static void lifetimeOwnership() {
+	procs.m.clear(); threads.m.clear();
+	int nativePipe[2];
+	if (pipe(nativePipe) != 0) throw std::runtime_error("native lifetime pipe");
+	FD reader(nativePipe[0]), writer(nativePipe[1]);
+	auto withLifetime = [&](pid_t pid, int& submitted) {
+		auto message = checkin(pid, true);
+		submitted = dup(reader.fd());
+		if (submitted < 0) throw std::runtime_error("duplicate caller lifetime descriptor");
+		message.fds.push_back(submitted);
+		reinterpret_cast<dserver_rpc_call_checkin_t*>(message.bytes.data())->body.lifetime_listener_pipe = 0;
+		return message;
+	};
+	int submitted = -1;
+	send(withLifetime(701, submitted));
+	CHECK(procs.m.count(701) && procs.m[701]->lifetime.fd() == submitted && fcntl(submitted, F_GETFD) >= 0,
+		"the actual Call factory transfers its extracted lifetime descriptor into the Process owner");
+	threads.m.clear(); procs.m.clear();
+	CHECK(fcntl(submitted, F_GETFD) < 0 && errno == EBADF,
+		"removing the constructed Process closes the transferred lifetime descriptor");
+
+	Message::afterDescriptorExtract = [](int) { failNextAllocation = true; };
+	send(withLifetime(702, submitted));
+	Message::afterDescriptorExtract = nullptr;
+	failNextAllocation = false;
+	bool closed = fcntl(submitted, F_GETFD) < 0 && errno == EBADF;
+	CHECK(!procs.m.count(702) && closed, "Process allocation failure after Message extraction closes the transferred descriptor");
+	if (!closed) close(submitted); // isolate the unchanged historical factory's leak
+
+	Process::failConstruction = true;
+	send(withLifetime(703, submitted));
+	Process::failConstruction = false;
+	CHECK(!procs.m.count(703) && fcntl(submitted, F_GETFD) < 0 && errno == EBADF,
+		"the existing constructor-error path releases the supplied lifetime owner");
+	Server::failMonitoring = true;
+	send(withLifetime(704, submitted));
+	Server::failMonitoring = false;
+	CHECK(!procs.m.count(704) && fcntl(submitted, F_GETFD) < 0 && errno == EBADF,
+		"monitor setup failure releases the completed lifetime owner");
+	CHECK(fcntl(reader.fd(), F_GETFD) >= 0 && fcntl(writer.fd(), F_GETFD) >= 0,
+		"all failure paths preserve the independent native pipe endpoints");
+}
+
 int main(int, char**) {
 	procs.m.clear(); threads.m.clear();
 
@@ -60,6 +115,7 @@ int main(int, char**) {
 		"managed exec registration does not interpret its tuple as a fork-parent request");
 	CHECK(threads.m.count(500) && threads.m[500]->observedStackHint == reinterpret_cast<void*>(0x12000),
 		"managed exec registration supplies its actual stack hint to thread discovery");
+	lifetimeOwnership();
 
 	std::printf("%s (%d failures)\n", fails ? "FAILED" : "OK", fails);
 	return fails != 0;
