@@ -89,7 +89,7 @@ static Log threadLog, processLog;
 namespace DarlingServer {
 struct FD {};
 struct Channel;
-namespace Filesystem { struct ReadableObject {}; }
+namespace Filesystem { struct ReadableObject {}; class ProcessState; }
 struct KernelAsyncRunner { std::unique_ptr<PreparedKernelWork> cleanup; };
 struct StackPool {
 	struct Stack { bool isValid() const { return false; } };
@@ -111,6 +111,7 @@ public:
 	std::unordered_map<uintptr_t, std::shared_ptr<Channel>> _kqchannels;
 	std::unordered_map<uint64_t, std::shared_ptr<Filesystem::ReadableObject>> _pendingExecAttempts;
 	std::shared_ptr<Filesystem::ReadableObject> _activeExecImage;
+	std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
 	LockProbe probe{&_rwlock};
 	class PendingRegistration {
 		friend class Process;
