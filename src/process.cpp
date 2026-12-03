@@ -53,6 +53,7 @@ static DarlingServer::Log processLog("process");
 DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int pipe, bool forkChild, NSID forkParentNSID):
 	_pid(id),
 	_nspid(nsid),
+	_forkCheckinState(forkChild ? ForkCheckinState::Pending : ForkCheckinState::NotForkChild),
 	_architecture(architecture)
 {
 	int pidfd = (pipe >= 0) ? pipe : syscall(SYS_pidfd_open, _pid, 0);
@@ -140,6 +141,10 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int
 		// different architecture than its parent's task has.
 		if (forkChild) {
 			_architecture = parentProcess->_architecture;
+			// Keep the image description from this same parent-state selection.
+			// Looking it up again at check-in could instead describe a later exec.
+			_executablePath = parentProcess->_executablePath;
+			_executableUuid = parentProcess->_executableUuid;
 		}
 	} else {
 		_resetCodeSigningState();
@@ -370,12 +375,19 @@ bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* lo
 
 int DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread) {
 	{
-		std::shared_lock lock(_rwlock);
+		std::unique_lock lock(_rwlock);
 		if (_dead) return -ESRCH;
 		// Initial/fork/thread registration cannot select a pending managed
 		// exec. A matched replacement must carry its exact attempt identity.
 		if ((isFork || fromMainThread) &&
 			(!_pendingExecAttempts.empty() || _activeExecAttempt != 0)) return -EPROTO;
+		if (isFork) {
+			if (!fromMainThread || _forkCheckinState == ForkCheckinState::NotForkChild) return -EPROTO;
+			if (_forkCheckinState == ForkCheckinState::Complete) return 0;
+			// Consume the constructor-bound transition before releasing the lock.
+			// Duplicate or concurrent requests must not wake a later fork waiter.
+			_forkCheckinState = ForkCheckinState::Complete;
+		}
 	}
 	if (isFork) {
 		// only a fork child's check-in: its parent waits in fork() for exactly this one. a check-in
@@ -383,10 +395,6 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFork
 		// parent's next fork() returns before that child has checked in and inherited its ports.
 		// notify the parent process (if we have one) that we've arrived
 		if (auto parent = _parentProcess.lock()) {
-			// a forked child runs the parent's image
-			setExecutablePath(parent->executablePath());
-			setExecutableUuid(parent->executableUuid());
-
 			// when the forking process was gone, the process above is only the reaper that inherited this child;
 			// it did not fork it and does not wait for it, so it must not be woken for it (its next fork() would
 			// return before that child has checked in and inherited its ports)
@@ -546,6 +554,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	publishSemaphore(mainThread->_s2cInterruptExitSemaphore, interruptExit);
 
 	_architecture = architecture;
+	_forkCheckinState = ForkCheckinState::NotForkChild;
 	_closeMapsDescriptor();
 	_closeSmapsDescriptor();
 	mainThread->_cancelMarkedAddress = 0;

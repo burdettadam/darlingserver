@@ -12,7 +12,8 @@ if [ "${GUEST_METADATA_SANITIZE:-0}" = 1 ]; then
 fi
 "$compiler" "$@" "$root/tests/host/guest_metadata_test.cpp" \
     "$root/src/guest-metadata.cpp" "$root/src/startup-directories.cpp" \
-    "$root/src/filesystem-object.cpp" "$root/src/utility.cpp" -o "$work/test"
+    "$root/src/protected-installation.cpp" "$root/src/filesystem-object.cpp" \
+    "$root/src/utility.cpp" -lcrypto -o "$work/test"
 mkdir "$work/fixture" "$work/producer"
 python3 -B - "$root/../../../cmake/darling_guest_metadata.cmake" "$work/producer/CMakeLists.txt" <<'PY'
 from pathlib import Path

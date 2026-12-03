@@ -3,12 +3,15 @@
 
 #include <darlingserver/filesystem-object.hpp>
 #include <darlingserver/startup-directories.hpp>
+#include <array>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace DarlingServer::Filesystem {
+
+using DeclarationGeneration = std::array<uint8_t, 32>;
 
 // Intended guest values supplied explicitly by installation. Native owner and
 // mode bits are deliberately not used to fill missing declaration fields.
@@ -31,6 +34,9 @@ class DeclaredObject {
 private:
 	Object _object;
 	GuestMetadataDeclaration _declaration;
+	DeclarationGeneration _generation{};
+	bool _hasGeneration = false;
+	bool _protectedInput = false;
 	friend class InstallationDeclarations;
 
 public:
@@ -41,26 +47,38 @@ public:
 	DeclaredObject& operator=(const DeclaredObject&) = delete;
 	const Object& object() const noexcept;
 	const GuestMetadataDeclaration& declaration() const noexcept;
+	// Declaration-content digest only, not immutable native payload identity.
+	const DeclarationGeneration* generation() const noexcept;
+	// Historical input checks at capture, never a current permission grant.
+	bool protectedInput() const noexcept;
 	int matches(int borrowedFd, bool& output) const;
 };
 
 // A bounded, immutable, process-local snapshot of partial declaration catalogs.
-// Loading verifies syntax and consistency; binding verifies a literal physical
-// lower name, object type and (for links) literal target. Authentication,
-// installation freshness/generation, aliases with conflicting declarations,
-// upper origin/migration and coherent operation authorization remain separate.
+// The untrusted reader verifies syntax and consistency. Snapshot loading also
+// verifies one exact digest manifest and retains every declared object. The
+// production path additionally authenticates host-root control of held inputs.
+// No state grants guest ownership/access, authenticates native payload bytes,
+// or supplies persistent prefix origin and coherent operation authorization.
 class InstallationDeclarations {
 public:
-	enum class State { Empty, StartupUnavailable, Unavailable, Loaded };
+	enum class State { Empty, StartupUnavailable, Unavailable, Loaded, Snapshot, ProtectedSnapshot };
 	static constexpr size_t maxEntries = 4096;
 	static constexpr size_t maxCatalogs = 128;
 	static constexpr size_t maxBytes = 64u * 1024u * 1024u;
+	static constexpr size_t maxManifestBytes = 32u * 1024u;
+	struct CatalogDigest {
+		std::string filename;
+		DeclarationGeneration digest;
+	};
 
 private:
 	struct Contents;
 	std::unique_ptr<const Contents> _contents;
 	State _state = State::Empty;
 	int _nativeError = 0;
+	static int loadImpl(int borrowedLower, int borrowedCatalogDirectory,
+		bool snapshot, bool protect, InstallationDeclarations& output);
 
 public:
 	InstallationDeclarations();
@@ -75,29 +93,41 @@ public:
 	// output is replaced only on complete success; errors are negative errno.
 	static int parse(std::string_view bytes, std::string& component,
 		std::vector<GuestMetadataDeclaration>& output);
+	static int parseManifest(std::string_view bytes, std::vector<CatalogDigest>& output);
 
 	// Production entry: only a captured startup lower is eligible. The catalog
 	// directory is the compiled ordinary-install path, never a guest/RPC path.
-	// No symlink is followed when opening it. Failure is retained explicitly and
-	// does not change ordinary startup or create a fallback metadata authority.
+	// Requires a complete identity-mapped native UID/GID namespace, an ordinary
+	// process, root-protected inputs and the manifest. Failure stays explicit;
+	// it neither changes ordinary startup nor falls back to untrusted authority.
 	static InstallationDeclarations load(const StartupDirectories& startup,
 		const char* catalogDirectory);
 
 	// Internal descriptor entry used by load and native component controls.
 	// Inputs stay borrowed. Each component file must be a regular non-symlink
-	// named <component>.json on the catalog directory's mount. Entire snapshots
+	// named <component>.json on the catalog directory's mount. The reserved name
+	// generation.manifest is ignored WITHOUT validating it. Entire declarations
 	// publish together; one malformed/unreadable/conflicting catalog rejects all.
 	static int loadAt(int borrowedLower, int borrowedCatalogDirectory,
+		InstallationDeclarations& output);
+
+	// Untrusted descriptor snapshot entry: requires the exact manifest/catalog
+	// set, eagerly pins all declared objects, and rejects conflicting held alias
+	// metadata. Returns Snapshot, never ProtectedSnapshot. Retains up to 4096
+	// object descriptors; EMFILE/ENFILE reject the entire candidate, no fallback.
+	static int snapshotAt(int borrowedLower, int borrowedCatalogDirectory,
 		InstallationDeclarations& output);
 
 	State state() const noexcept;
 	int nativeError() const noexcept;
 	size_t size() const noexcept;
 	size_t catalogCount() const noexcept;
+	const DeclarationGeneration* generation() const noexcept;
 
-	// Re-resolve a declared physical name below the retained lower with no
-	// intermediate symlinks or mount crossings; do not follow the final link.
-	// This deliberately does not implement guest vchroot path semantics.
+	// Loaded re-resolves a declared physical name below the retained lower.
+	// Snapshot/ProtectedSnapshot duplicate the eagerly held member instead;
+	// later pathname replacement cannot attach its old declaration to a new
+	// object. Neither form implements guest vchroot path semantics.
 	// Unknown names and unavailable snapshots fail; output survives all errors.
 	int bind(const std::string& physicalPath, DeclaredObject& output) const;
 };

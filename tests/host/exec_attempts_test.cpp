@@ -76,7 +76,7 @@ struct dtape_task_t {
     unsigned ordinaryExecCommits = 0, waits = 0, retains = 0, releases = 0;
 };
 struct dtape_thread_t { unsigned retains = 0, releases = 0; void* context = nullptr; };
-struct dtape_semaphore_t { unsigned wakes = 0, destroys = 0; };
+struct dtape_semaphore_t { std::atomic<unsigned> wakes{0}; unsigned destroys = 0; };
 using dserver_rpc_architecture_t = int;
 static std::vector<std::unique_ptr<dtape_task_t>> tasks;
 static std::vector<std::unique_ptr<dtape_thread_t>> threads;
@@ -237,6 +237,8 @@ struct Process: std::enable_shared_from_this<Process> {
     std::array<uint8_t, 16> _executableUuid{};
     struct { unsigned darling_flags = 0; } _csState;
     bool _csMayRegister = false, _forkParentGone = false, _dead = false;
+    enum class ForkCheckinState { NotForkChild, Pending, Complete };
+    ForkCheckinState _forkCheckinState = ForkCheckinState::NotForkChild;
     const EternalID _eid = nextIdentity++;
     std::weak_ptr<Process> _parentProcess;
     std::shared_ptr<Process> _selfReference;
@@ -252,7 +254,8 @@ struct Process: std::enable_shared_from_this<Process> {
 #endif
     std::vector<uint32_t> _groups = {1001, 20};
     unsigned int _execsInFlight = 0; // Historical body adapter only.
-    unsigned execNotifications = 0, exitNotifications = 0, forkNotifications = 0;
+    unsigned execNotifications = 0, exitNotifications = 0;
+    std::atomic<unsigned> forkNotifications{0};
 #if EXEC_PROTOCOL
     int notifyCheckin(Architecture, bool, bool);
 #if EXEC_IMAGE_PROTOCOL
@@ -387,7 +390,8 @@ static unsigned checks = 0, failures = 0;
 struct Fixture {
     std::shared_ptr<Process> process = std::make_shared<Process>();
     std::shared_ptr<Thread> main = std::make_shared<Thread>();
-    Fixture() {
+    explicit Fixture(bool forkChild = false) {
+        if (forkChild) process->_forkCheckinState = Process::ForkCheckinState::Pending;
         main->_process = process;
         main->_selfReference = main;
         main->_dtapeThread = dtape_thread_create(process->_dtapeTask, 7, main.get());
@@ -619,7 +623,8 @@ static void threadRetirementUnlockWindow() {
 }
 
 static void registrationAndForkClassification() {
-    Fixture parent, child;
+    Fixture parent;
+    Fixture child(true);
     child.process->_parentProcess = parent.process;
     parent.checkin();
     CHECK(parent.generation() == 0, "initial main-thread registration does not replace a task");
@@ -632,6 +637,84 @@ static void registrationAndForkClassification() {
     CHECK(child.generation() == 0 && pending(*child.process) == 0 && pending(*parent.process) == 1 &&
         parent.process->_dtapeForkWaitSemaphore->wakes == 1 && parent.process->forkNotifications == 1,
         "fork-child registration wakes its parent without consuming either process's exec state");
+}
+
+static void forkCheckinLifecycle() {
+#if EXEC_PROTOCOL
+    using State = Process::ForkCheckinState;
+    Fixture parent;
+    Fixture child(true);
+    child.process->_parentProcess = parent.process;
+    auto worker = std::make_shared<Thread>();
+    worker->_nstid = 8;
+    worker->_process = child.process;
+    Call::Checkin arrival;
+    arrival._thread = worker;
+    arrival._body.is_fork = true;
+    arrival.processCall();
+    CHECK(arrival.reply == -EPROTO && child.process->_forkCheckinState == State::Pending &&
+        parent.process->_dtapeForkWaitSemaphore->wakes == 0 && parent.process->forkNotifications == 0,
+        "the actual Checkin handler refuses a worker's fork announcement without consuming the transition");
+    arrival._body.is_fork = false;
+    arrival.processCall();
+    CHECK(arrival.reply == 0 && child.process->_forkCheckinState == State::Pending,
+        "ordinary worker registration leaves the child's main-thread transition available");
+    arrival._thread = child.main;
+    arrival._body.is_fork = true;
+    arrival.processCall();
+    CHECK(arrival.reply == 0 && child.process->_forkCheckinState == State::Complete &&
+        parent.process->_dtapeForkWaitSemaphore->wakes == 1 && parent.process->forkNotifications == 1,
+        "the actual main-thread Checkin handler completes the constructor-bound fork once");
+    arrival.processCall();
+    CHECK(arrival.reply == 0 && parent.process->_dtapeForkWaitSemaphore->wakes == 1 &&
+        parent.process->forkNotifications == 1,
+        "repeated main-thread acknowledgement cannot wake a future fork waiter or emit another NOTE_FORK");
+    arrival._thread = worker;
+    arrival.processCall();
+    CHECK(arrival.reply == -EPROTO && parent.process->forkNotifications == 1,
+        "a completed transition does not turn worker fork announcements into valid replays");
+
+    Fixture ordinary;
+    ordinary.process->_parentProcess = parent.process;
+    CHECK(ordinary.checkin(true) == -EPROTO && parent.process->forkNotifications == 1,
+        "a Process constructed through ordinary registration cannot invent a fork notification");
+
+    Fixture concurrent(true);
+    concurrent.process->_parentProcess = parent.process;
+    int first = 1, second = 1;
+    std::thread a([&] { first = concurrent.checkin(true); });
+    std::thread b([&] { second = concurrent.checkin(true); });
+    a.join(); b.join();
+    CHECK(first == 0 && second == 0 && parent.process->_dtapeForkWaitSemaphore->wakes == 2 &&
+        parent.process->forkNotifications == 2,
+        "concurrent duplicate arrivals acknowledge one transition and publish only one parent notification");
+
+    Fixture orphan(true);
+    orphan.process->_parentProcess = parent.process;
+    orphan.process->_forkParentGone = true;
+    CHECK(orphan.checkin(true) == 0 && orphan.process->_forkCheckinState == State::Complete &&
+        parent.process->_dtapeForkWaitSemaphore->wakes == 2 && parent.process->forkNotifications == 2,
+        "an orphan completes its transition without notifying the recorded reaper");
+
+    Fixture disappeared(true);
+    CHECK(disappeared.checkin(true) == 0 && disappeared.process->_forkCheckinState == State::Complete,
+        "a child whose parent is unavailable still consumes its own transition");
+    disappeared.process->_parentProcess = parent.process;
+    CHECK(disappeared.checkin(true) == 0 && parent.process->forkNotifications == 2,
+        "a duplicate after parent disappearance cannot manufacture a delayed parent notification");
+
+    Process::ExecAttemptID attempt = 0;
+    begin(*child.process, attempt);
+    CHECK(child.checkin(true) == -EPROTO && child.process->_forkCheckinState == State::Complete,
+        "pending managed exec takes precedence over a completed fork replay");
+    CHECK(replace(child, attempt) == 0 && child.process->_forkCheckinState == State::NotForkChild &&
+        child.checkin(true) == -EPROTO && parent.process->forkNotifications == 2,
+        "a registered replacement retires the old image's fork-check-in classification");
+
+    child.process->_dead = true;
+    CHECK(child.checkin(true) == -ESRCH && parent.process->forkNotifications == 2,
+        "death takes precedence over every fork-check-in phase");
+#endif
 }
 
 static void monitorSetupAndExit() {
@@ -1378,6 +1461,7 @@ int main() {
     replacementUnlockWindow();
     threadRetirementUnlockWindow();
     registrationAndForkClassification();
+    forkCheckinLifecycle();
     monitorSetupAndExit();
     allocationAndOverflow();
     exactReplacementSelection();

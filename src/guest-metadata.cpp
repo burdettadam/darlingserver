@@ -1,4 +1,7 @@
 #include <darlingserver/guest-metadata.hpp>
+#include <darlingserver/protected-installation.hpp>
+
+#include <openssl/evp.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -15,6 +18,7 @@
 #include <set>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <tuple>
 #include <unistd.h>
 #include <utility>
 
@@ -236,10 +240,14 @@ bool sameObservation(const struct stat& a, const struct stat& b) {
 		a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
 }
 
-int readCatalog(int directory, const std::string& name, size_t& budget, std::string& bytes) {
+int readCatalog(int directory, const std::string& name, size_t& budget, std::string& bytes, bool protect) {
 	int opened = openResolved(directory, name.c_str(), O_RDONLY | O_NONBLOCK, true);
 	if (opened < 0) return opened;
 	FD fd(opened);
+	if (protect) {
+		int error = ProtectedInstallation::object(fd.fd());
+		if (error < 0) return error;
+	}
 	struct stat before{}, after{};
 	if (fstat(fd.fd(), &before) < 0) return -errno;
 	if (!S_ISREG(before.st_mode)) return -EINVAL;
@@ -258,16 +266,91 @@ int readCatalog(int directory, const std::string& name, size_t& budget, std::str
 	return 0;
 }
 
+int catalogNames(int directory, std::vector<std::string>& names, bool& hasManifest) {
+	// Every enumeration gets its own open description; the borrowed directory's
+	// offset and the offset of any previous listing remain untouched.
+	int opened = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (opened < 0) return -errno;
+	DIR* raw = fdopendir(opened);
+	if (!raw) { int error = -errno; close(opened); return error; }
+	std::unique_ptr<DIR, int(*)(DIR*)> listing(raw, closedir);
+	for (;;) {
+		errno = 0;
+		dirent* item = readdir(listing.get());
+		if (!item) { if (errno) return -errno; break; }
+		std::string name(item->d_name);
+		if (name == "." || name == "..") continue;
+		if (name == "generation.manifest") { hasManifest = true; continue; }
+		if (names.size() == InstallationDeclarations::maxCatalogs) return -E2BIG;
+		if (name.size() <= 5 || name.compare(name.size() - 5, 5, ".json") ||
+			!componentValid(name.substr(0, name.size() - 5))) return -EINVAL;
+		names.push_back(std::move(name));
+	}
+	if (names.empty()) return -ENOENT;
+	std::sort(names.begin(), names.end());
+	return 0;
+}
+
+int digest(std::string_view bytes, DeclarationGeneration& output) {
+	DeclarationGeneration candidate{};
+	unsigned length = 0;
+	if (EVP_Digest(bytes.data(), bytes.size(), candidate.data(), &length, EVP_sha256(), nullptr) != 1 ||
+		length != candidate.size()) return -EIO;
+	output = candidate;
+	return 0;
+}
+
+int bindObject(int lower, const Declaration& declaration, bool protect, Object& output) {
+	Object candidate;
+	int error;
+	if (protect) {
+		error = ProtectedInstallation::openObject(lower, declaration.path, candidate);
+		if (error < 0) return error;
+	} else {
+		int opened = openResolved(lower, declaration.path.c_str(), O_PATH, true);
+		if (opened < 0) return opened;
+		FD fd(opened);
+		error = Object::pin(fd.fd(), candidate);
+		if (error < 0) return error;
+	}
+	NativeMetadata metadata{};
+	error = candidate.metadata(metadata);
+	if (error < 0) return error;
+	const auto kind = declaration.kind;
+	if ((kind == Declaration::Kind::File && !S_ISREG(metadata.mode)) ||
+		(kind == Declaration::Kind::Directory && !S_ISDIR(metadata.mode)) ||
+		(kind == Declaration::Kind::Symlink && !S_ISLNK(metadata.mode))) return -ESTALE;
+	if (kind == Declaration::Kind::Symlink) {
+		char target[4096];
+		ssize_t length = readlinkat(candidate.descriptor(), "", target, sizeof(target));
+		if (length < 0) return -errno;
+		if (static_cast<size_t>(length) != declaration.target.size() ||
+			std::memcmp(target, declaration.target.data(), length)) return -ESTALE;
+	}
+	output = std::move(candidate);
+	return 0;
+}
+
+bool sameDeclaration(const Declaration& a, const Declaration& b) {
+	// Aliases/components may have different literal names; the object must have
+	// one explicit intended metadata view while both native references live.
+	return a.kind == b.kind && a.uid == b.uid && a.gid == b.gid && a.mode == b.mode && a.target == b.target;
+}
+
 }
 
 struct InstallationDeclarations::Contents {
 	Object lower;
 	std::map<std::string, Declaration> entries;
+	std::map<std::string, Object> objects;
+	DeclarationGeneration generation{};
 	size_t catalogs = 0;
 };
 
 const Object& DeclaredObject::object() const noexcept { return _object; }
 const GuestMetadataDeclaration& DeclaredObject::declaration() const noexcept { return _declaration; }
+const DeclarationGeneration* DeclaredObject::generation() const noexcept { return _hasGeneration ? &_generation : nullptr; }
+bool DeclaredObject::protectedInput() const noexcept { return _protectedInput; }
 
 int DeclaredObject::matches(int borrowedFd, bool& output) const {
 	NativeMetadata ours{}, theirs{};
@@ -314,7 +397,44 @@ int InstallationDeclarations::parse(std::string_view bytes, std::string& compone
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
-int InstallationDeclarations::loadAt(int borrowedLower, int borrowedCatalogDirectory, InstallationDeclarations& output) {
+int InstallationDeclarations::parseManifest(std::string_view bytes, std::vector<CatalogDigest>& output) {
+	constexpr std::string_view header = "darling-guest-metadata-generation 1\n";
+	if (bytes.size() > maxManifestBytes) return -E2BIG;
+	if (bytes.substr(0, header.size()) != header) return -EINVAL;
+	try {
+		std::vector<CatalogDigest> entries;
+		for (size_t at = header.size(); at < bytes.size();) {
+			if (entries.size() == maxCatalogs) return -E2BIG;
+			size_t end = bytes.find('\n', at);
+			if (end == std::string_view::npos) return -EINVAL;
+			auto line = bytes.substr(at, end - at);
+			if (line.size() < 71 || line[64] != ' ') return -EINVAL;
+			CatalogDigest entry;
+			for (size_t index = 0; index < entry.digest.size(); ++index) {
+				unsigned value = 0;
+				for (unsigned half = 0; half < 2; ++half) {
+					char c = line[index * 2 + half];
+					if (c >= '0' && c <= '9') value = value * 16 + (c - '0');
+					else if (c >= 'a' && c <= 'f') value = value * 16 + (c - 'a') + 10;
+					else return -EINVAL;
+				}
+				entry.digest[index] = value;
+			}
+			entry.filename = std::string(line.substr(65));
+			if (entry.filename.size() <= 5 || entry.filename.compare(entry.filename.size() - 5, 5, ".json") ||
+				!componentValid(entry.filename.substr(0, entry.filename.size() - 5))) return -EINVAL;
+			if (!entries.empty() && !(entries.back().filename < entry.filename)) return -EINVAL;
+			entries.push_back(std::move(entry));
+			at = end + 1;
+		}
+		if (entries.empty()) return -EINVAL;
+		output = std::move(entries);
+		return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int InstallationDeclarations::loadImpl(int borrowedLower, int borrowedCatalogDirectory,
+	bool snapshot, bool protect, InstallationDeclarations& output) {
 	try {
 		auto candidate = std::make_unique<Contents>();
 		int error = pinDirectory(borrowedLower, candidate->lower);
@@ -323,33 +443,44 @@ int InstallationDeclarations::loadAt(int borrowedLower, int borrowedCatalogDirec
 		int opened = openat(borrowedCatalogDirectory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 		if (opened < 0) return -errno;
 		FD directory(opened);
-		// fdopendir owns its independent description, never the caller's fd.
-		int listingFd = fcntl(directory.fd(), F_DUPFD_CLOEXEC, 0);
-		if (listingFd < 0) return -errno;
-		DIR* raw = fdopendir(listingFd);
-		if (!raw) { error = -errno; close(listingFd); return error; }
-		std::unique_ptr<DIR, int(*)(DIR*)> listing(raw, closedir);
-		std::vector<std::string> names;
-		for (;;) {
-			errno = 0;
-			dirent* item = readdir(listing.get());
-			if (!item) { if (errno) return -errno; break; }
-			std::string name(item->d_name);
-			if (name == "." || name == "..") continue;
-			if (names.size() == maxCatalogs) return -E2BIG;
-			if (name.size() <= 5 || name.compare(name.size() - 5, 5, ".json") ||
-				!componentValid(name.substr(0, name.size() - 5))) return -EINVAL;
-			names.push_back(std::move(name));
+		if (protect) {
+			error = ProtectedInstallation::directoryHierarchy(candidate->lower.descriptor());
+			if (error < 0) return error;
+			error = ProtectedInstallation::directoryHierarchy(directory.fd());
+			if (error < 0) return error;
 		}
-		if (names.empty()) return -ENOENT;
-		std::sort(names.begin(), names.end());
+		std::vector<std::string> names;
+		bool hasManifest = false;
+		error = catalogNames(directory.fd(), names, hasManifest);
+		if (error < 0) return error;
+		std::vector<CatalogDigest> manifest;
+		if (snapshot) {
+			if (!hasManifest) return -ENOENT;
+			size_t budget = maxManifestBytes;
+			std::string bytes;
+			error = readCatalog(directory.fd(), "generation.manifest", budget, bytes, protect);
+			if (error < 0) return error;
+			error = parseManifest(bytes, manifest);
+			if (error < 0) return error;
+			if (manifest.size() != names.size()) return -ESTALE;
+			for (size_t i = 0; i < names.size(); ++i) if (names[i] != manifest[i].filename) return -ESTALE;
+			error = digest(bytes, candidate->generation);
+			if (error < 0) return error;
+		}
 		std::vector<Declaration> combined;
 		size_t budget = maxBytes;
-		for (const auto& name : names) {
+		for (size_t i = 0; i < names.size(); ++i) {
+			const auto& name = names[i];
 			std::string bytes, component;
 			std::vector<Declaration> entries;
-			error = readCatalog(directory.fd(), name, budget, bytes);
+			error = readCatalog(directory.fd(), name, budget, bytes, protect);
 			if (error < 0) return error;
+			if (snapshot) {
+				DeclarationGeneration actual{};
+				error = digest(bytes, actual);
+				if (error < 0) return error;
+				if (actual != manifest[i].digest) return -ESTALE;
+			}
 			error = parse(bytes, component, entries);
 			if (error < 0) return error;
 			if (component + ".json" != name) return -EINVAL;
@@ -362,13 +493,42 @@ int InstallationDeclarations::loadAt(int borrowedLower, int borrowedCatalogDirec
 			std::string path = entry.path;
 			candidate->entries.emplace(std::move(path), std::move(entry));
 		}
+		if (snapshot) {
+			using Identity = std::tuple<uint64_t, uint32_t, uint32_t, uint64_t>;
+			std::map<Identity, const Declaration*> aliases;
+			for (const auto& entry : candidate->entries) {
+				Object held;
+				error = bindObject(candidate->lower.descriptor(), entry.second, protect, held);
+				if (error < 0) return error;
+				NativeMetadata native{};
+				error = held.metadata(native);
+				if (error < 0) return error;
+				Identity identity{native.mountId, native.deviceMajor, native.deviceMinor, native.inode};
+				auto alias = aliases.emplace(identity, &entry.second);
+				if (!alias.second && !sameDeclaration(*alias.first->second, entry.second)) return -EINVAL;
+				candidate->objects.emplace(entry.first, std::move(held));
+			}
+			std::vector<std::string> finalNames;
+			bool finalManifest = false;
+			error = catalogNames(directory.fd(), finalNames, finalManifest);
+			if (error < 0) return error;
+			if (!finalManifest || finalNames != names) return -ESTALE;
+		}
 		candidate->catalogs = names.size();
 		InstallationDeclarations result;
 		result._contents = std::move(candidate);
-		result._state = State::Loaded;
+		result._state = protect ? State::ProtectedSnapshot : (snapshot ? State::Snapshot : State::Loaded);
 		output = std::move(result);
 		return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int InstallationDeclarations::loadAt(int borrowedLower, int borrowedCatalogDirectory, InstallationDeclarations& output) {
+	return loadImpl(borrowedLower, borrowedCatalogDirectory, false, false, output);
+}
+
+int InstallationDeclarations::snapshotAt(int borrowedLower, int borrowedCatalogDirectory, InstallationDeclarations& output) {
+	return loadImpl(borrowedLower, borrowedCatalogDirectory, true, false, output);
 }
 
 InstallationDeclarations InstallationDeclarations::load(const StartupDirectories& startup, const char* catalogDirectory) {
@@ -380,10 +540,12 @@ InstallationDeclarations InstallationDeclarations::load(const StartupDirectories
 	}
 	result._state = State::Unavailable;
 	if (!catalogDirectory || catalogDirectory[0] != '/') { result._nativeError = -EINVAL; return result; }
-	int opened = openResolved(AT_FDCWD, catalogDirectory, O_RDONLY | O_DIRECTORY, false);
-	if (opened < 0) { result._nativeError = opened; return result; }
-	FD directory(opened);
-	result._nativeError = loadAt(startup.installedLower()->descriptor(), directory.fd(), result);
+	result._nativeError = ProtectedInstallation::environment();
+	if (result._nativeError < 0) return result;
+	Object directory;
+	result._nativeError = ProtectedInstallation::openDirectory(catalogDirectory, directory);
+	if (result._nativeError < 0) return result;
+	result._nativeError = loadImpl(startup.installedLower()->descriptor(), directory.descriptor(), true, true, result);
 	return result;
 }
 
@@ -391,6 +553,9 @@ InstallationDeclarations::State InstallationDeclarations::state() const noexcept
 int InstallationDeclarations::nativeError() const noexcept { return _nativeError; }
 size_t InstallationDeclarations::size() const noexcept { return _contents ? _contents->entries.size() : 0; }
 size_t InstallationDeclarations::catalogCount() const noexcept { return _contents ? _contents->catalogs : 0; }
+const DeclarationGeneration* InstallationDeclarations::generation() const noexcept {
+	return _contents && (_state == State::Snapshot || _state == State::ProtectedSnapshot) ? &_contents->generation : nullptr;
+}
 
 int InstallationDeclarations::bind(const std::string& physicalPath, DeclaredObject& output) const {
 	if (!_contents) return -ENODATA;
@@ -399,24 +564,17 @@ int InstallationDeclarations::bind(const std::string& physicalPath, DeclaredObje
 	try {
 		DeclaredObject candidate;
 		candidate._declaration = found->second;
-		int opened = openResolved(_contents->lower.descriptor(), physicalPath.c_str(), O_PATH, true);
-		if (opened < 0) return opened;
-		FD fd(opened);
-		int error = Object::pin(fd.fd(), candidate._object);
-		if (error < 0) return error;
-		NativeMetadata metadata{};
-		error = candidate._object.metadata(metadata);
-		if (error < 0) return error;
-		const auto kind = candidate._declaration.kind;
-		if ((kind == Declaration::Kind::File && !S_ISREG(metadata.mode)) ||
-			(kind == Declaration::Kind::Directory && !S_ISDIR(metadata.mode)) ||
-			(kind == Declaration::Kind::Symlink && !S_ISLNK(metadata.mode))) return -ESTALE;
-		if (kind == Declaration::Kind::Symlink) {
-			char target[4096];
-			ssize_t length = readlinkat(candidate._object.descriptor(), "", target, sizeof(target));
-			if (length < 0) return -errno;
-			if (static_cast<size_t>(length) != candidate._declaration.target.size() ||
-				std::memcmp(target, candidate._declaration.target.data(), length)) return -ESTALE;
+		if (generation()) {
+			auto member = _contents->objects.find(physicalPath);
+			if (member == _contents->objects.end()) return -ENODATA;
+			int error = Object::pin(member->second.descriptor(), candidate._object);
+			if (error < 0) return error;
+			candidate._generation = _contents->generation;
+			candidate._hasGeneration = true;
+			candidate._protectedInput = _state == State::ProtectedSnapshot;
+		} else {
+			int error = bindObject(_contents->lower.descriptor(), found->second, false, candidate._object);
+			if (error < 0) return error;
 		}
 		output = std::move(candidate);
 		return 0;

@@ -160,6 +160,10 @@ namespace DarlingServer {
 		std::weak_ptr<Process> _parentProcess;
 		// a fork child whose forking process was gone when it checked in; no one waits for it in fork()
 		bool _forkParentGone = false;
+		// Bind the legacy fork notification to the constructor's classification,
+		// then consume it once. This is lifecycle state, not native birth proof.
+		enum class ForkCheckinState { NotForkChild, Pending, Complete };
+		ForkCheckinState _forkCheckinState = ForkCheckinState::NotForkChild;
 		bool _startSuspended = false;
 		bool _stoppedAtStart = false;
 		// Managed checkouts belonging to the current image. IDs are never reused
@@ -270,9 +274,10 @@ namespace DarlingServer {
 		bool writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode = nullptr) const;
 
 		/**
-		 * Handles a check-in from this process's image. `isFork` is set by a new child after fork();
-		 * only that check-in ends its parent's wait in fork(). `fromMainThread`: the checking-in thread is the process's
-		 * main thread; only such a check-in can be the one an exec'd image makes.
+		 * Handles an initial, fork or worker check-in. A Process constructed as a fork
+		 * child may notify its parent once, from its main thread. Repeating that
+		 * check-in is harmless; ordinary registration or a worker cannot claim it.
+		 * Managed image replacement uses beginExecReplacement instead.
 		 */
 		int notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread);
 		// Exact matched-runtime replacement entry. Invalid identities leave all

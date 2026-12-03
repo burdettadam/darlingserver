@@ -1,5 +1,8 @@
 // Actual native parser, startup reader and object bindings. No guest authority.
 #include <darlingserver/guest-metadata.hpp>
+#include <darlingserver/protected-installation.hpp>
+#include <openssl/evp.h>
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -7,8 +10,12 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iterator>
+#include <linux/magic.h>
 #include <string>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -40,6 +47,29 @@ static void writeFile(const std::string& path, const std::string& bytes) {
 	std::ofstream file(path, std::ios::binary | std::ios::trunc);
 	file.write(bytes.data(), bytes.size());
 	require(file.good(), "write private fixture");
+}
+static std::string readFile(const std::string& path) {
+	std::ifstream file(path, std::ios::binary);
+	require(file.good(), "read fixture");
+	return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+}
+static std::string hexDigest(const std::string& bytes) {
+	unsigned char hash[32];
+	unsigned length = 0;
+	require(EVP_Digest(bytes.data(), bytes.size(), hash, &length, EVP_sha256(), nullptr) == 1 && length == sizeof(hash), "fixture digest");
+	const char digits[] = "0123456789abcdef";
+	std::string result;
+	for (unsigned char value : hash) { result += digits[value >> 4]; result += digits[value & 15]; }
+	return result;
+}
+static std::string manifest(const std::vector<std::pair<std::string, std::string>>& catalogs) {
+	std::string result = "darling-guest-metadata-generation 1\n";
+	for (const auto& item : catalogs) result += hexDigest(item.second) + " " + item.first + "\n";
+	return result;
+}
+static void installCatalog(const std::string& directory, const std::string& bytes) {
+	writeFile(directory + "/core.json", bytes);
+	writeFile(directory + "/generation.manifest", manifest({{"core.json", bytes}}));
 }
 static void parseRejected(const std::string& text, const char* label, int wanted = -EINVAL) {
 	std::string component = "unchanged";
@@ -214,10 +244,15 @@ static void bindingControls(const std::string& base) {
 	CHECK(fcntl(lowerFd.fd(), F_GETFD) >= 0 && fcntl(catalogFd.fd(), F_GETFD) >= 0, "all caller descriptors remain borrowed");
 	auto startup = StartupDirectories::captureRootKernelOverlay(lowerFd.fd(), lowerFd.fd());
 	require(startup.available(), "ordinary startup references");
-	auto production = InstallationDeclarations::load(startup, catalogs.c_str());
-	CHECK(production.state() == InstallationDeclarations::State::Loaded && production.size() == 2, "production entry consumes retained startup lower");
+	auto rejectedProduction = InstallationDeclarations::load(startup, catalogs.c_str());
+	CHECK(rejectedProduction.state() == InstallationDeclarations::State::Unavailable && rejectedProduction.nativeError() < 0 &&
+		rejectedProduction.size() == 0 && !rejectedProduction.generation(), "production entry refuses user-controlled installation without fallback");
+	InstallationDeclarations production;
+	CHECK(InstallationDeclarations::loadAt(startup.installedLower()->descriptor(), catalogFd.fd(), production) == 0 && production.size() == 2,
+		"untrusted descriptor reader still consumes retained startup lower");
 	auto missing = InstallationDeclarations::load(startup, (base + "/absent").c_str());
-	CHECK(missing.state() == InstallationDeclarations::State::Unavailable && missing.nativeError() == -ENOENT, "absent catalog retains explicit error");
+	CHECK(missing.state() == InstallationDeclarations::State::Unavailable && missing.nativeError() < 0,
+		"unavailable protection or absent catalog retains explicit failure");
 	auto invalid = InstallationDeclarations::load(startup, "relative");
 	CHECK(invalid.state() == InstallationDeclarations::State::Unavailable && invalid.nativeError() == -EINVAL, "relative catalog path rejected");
 	auto noStartup = StartupDirectories::unregistered(RunMode::Mode::Rootless);
@@ -250,11 +285,258 @@ static void bindingControls(const std::string& base) {
 		crossing.bind("proc/version", rebound) == -EXDEV, "binding refuses actual native mount crossing");
 }
 
+static void manifestControls() {
+	std::vector<InstallationDeclarations::CatalogDigest> parsed;
+	const auto good = manifest({{"core.json", "abc"}});
+	CHECK(InstallationDeclarations::parseManifest(good, parsed) == 0 && parsed.size() == 1 && parsed[0].filename == "core.json" &&
+		parsed[0].digest[0] == 0xba && parsed[0].digest[31] == 0xad, "manifest parses exact SHA-256 record");
+	auto reject = [&](const std::string& bytes, const char* label, int wanted = -EINVAL) {
+		const auto old = parsed;
+		int error = InstallationDeclarations::parseManifest(bytes, parsed);
+		CHECK(error == wanted && parsed.size() == old.size() && parsed[0].filename == old[0].filename && parsed[0].digest == old[0].digest, label);
+	};
+	reject("", "missing manifest header rejected atomically");
+	reject("darling-guest-metadata-generation 1\n", "empty generation rejected");
+	reject(replace(good, "generation 1", "generation 2"), "unknown generation format rejected");
+	reject(good.substr(0, good.size() - 1), "manifest requires final newline");
+	reject(good + "\n", "manifest rejects blank record");
+	reject(good + "garbage\n", "manifest rejects trailing bytes");
+	reject(replace(good, " core.json", "  core.json"), "manifest requires exactly one digest separator");
+	reject(replace(good, "ba7816", "BA7816"), "manifest rejects uppercase digest");
+	reject(replace(good, "ba7816", "za7816"), "manifest rejects nonhex digest");
+	reject(replace(good, "ba7816", "a7816"), "manifest rejects short digest");
+	reject(replace(good, "core.json", "../core.json"), "manifest rejects path components");
+	reject(replace(good, "core.json", "OFF.json"), "manifest preserves component grammar");
+	reject(replace(good, "core.json", "core.json\r"), "manifest rejects CR record suffix");
+	reject(manifest({{"core.json", "a"}, {"core.json", "b"}}), "manifest rejects repeated catalog");
+	reject(manifest({{"z.json", "a"}, {"a.json", "b"}}), "manifest rejects unsorted catalog names");
+	reject(std::string(InstallationDeclarations::maxManifestBytes + 1, 'a'), "manifest size bound enforced", -E2BIG);
+	std::vector<std::pair<std::string, std::string>> maximum;
+	for (size_t i = 0; i < InstallationDeclarations::maxCatalogs; ++i) {
+		char name[32];
+		std::snprintf(name, sizeof(name), "c%03zu.json", i);
+		maximum.emplace_back(name, "");
+	}
+	CHECK(InstallationDeclarations::parseManifest(manifest(maximum), parsed) == 0 && parsed.size() == maximum.size(), "manifest catalog-count boundary accepted");
+	maximum.emplace_back("overflow.json", "");
+	reject(manifest(maximum), "manifest catalog-count overflow rejected", -E2BIG);
+}
+
+static void snapshotControls(const std::string& base, const std::string& producerCatalog) {
+	const std::string lower = base + "/snapshot-lower", catalogs = base + "/snapshot-catalogs";
+	require(mkdir(lower.c_str(), 0700) == 0 && mkdir(catalogs.c_str(), 0700) == 0 &&
+		mkdir((lower + "/private").c_str(), 0700) == 0, "snapshot fixture directories");
+	writeFile(lower + "/private/file", "original native payload");
+	require(symlink("private/file", (lower + "/link").c_str()) == 0, "snapshot literal symlink");
+	const auto bytes = readFile(producerCatalog);
+	const auto producerManifest = readFile(producerCatalog.substr(0, producerCatalog.find_last_of('/')) + "/generation.manifest");
+	writeFile(catalogs + "/core.json", bytes);
+	writeFile(catalogs + "/generation.manifest", producerManifest);
+	FD lowerFd(open(lower.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+	FD catalogsFd(open(catalogs.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+	require(lowerFd.fd() >= 0 && catalogsFd.fd() >= 0, "snapshot fixture descriptors");
+	InstallationDeclarations data, legacy;
+	CHECK(InstallationDeclarations::loadAt(lowerFd.fd(), catalogsFd.fd(), legacy) == 0 && legacy.state() == InstallationDeclarations::State::Loaded &&
+		!legacy.generation(), "legacy load ignores reserved manifest without claiming validation");
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), data) == 0 &&
+		data.state() == InstallationDeclarations::State::Snapshot && data.size() == 3 && data.generation(),
+		"actual CMake manifest and catalogs publish eager untrusted snapshot");
+	require(data.generation() != nullptr, "initial snapshot generation");
+	const auto generation = *data.generation();
+	DeclaredObject held;
+	CHECK(data.bind("private/file", held) == 0 && held.generation() && *held.generation() == generation && !held.protectedInput() &&
+		held.declaration().uid == 123 && held.declaration().gid == 456 && held.declaration().mode == 0600,
+		"held object carries explicit metadata and declaration generation without protection claim");
+	CHECK((fcntl(held.object().descriptor(), F_GETFL) & O_PATH) && (fcntl(held.object().descriptor(), F_GETFD) & FD_CLOEXEC),
+		"eager members remain path-only and close-on-exec");
+	writeFile(catalogs + "/core.json", replace(bytes, "123", "124"));
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), data) == -ESTALE && *data.generation() == generation && data.size() == 3,
+		"changed catalog digest rejects entire generation and preserves previous snapshot");
+	writeFile(catalogs + "/core.json", bytes);
+	writeFile(catalogs + "/extra.json", catalog("", "extra"));
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), data) == -ESTALE, "unlisted catalog rejects generation");
+	require(unlink((catalogs + "/extra.json").c_str()) == 0, "remove extra snapshot catalog");
+	writeFile(catalogs + "/generation.manifest", manifest({{"core.json", bytes}, {"extra.json", catalog("", "extra")}}));
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), data) == -ESTALE, "missing catalog rejects generation");
+	writeFile(catalogs + "/generation.manifest", "malformed");
+	CHECK(InstallationDeclarations::loadAt(lowerFd.fd(), catalogsFd.fd(), legacy) == 0 && !legacy.generation(),
+		"legacy loading never upgrades malformed manifest to authority");
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), data) == -EINVAL, "malformed manifest rejects snapshot");
+	require(unlink((catalogs + "/generation.manifest").c_str()) == 0, "remove snapshot manifest");
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), data) == -ENOENT, "missing manifest has no snapshot fallback");
+	require(symlink("core.json", (catalogs + "/generation.manifest").c_str()) == 0, "manifest symlink fixture");
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), data) == -ELOOP, "manifest symlink rejected");
+	require(unlink((catalogs + "/generation.manifest").c_str()) == 0 && mkfifo((catalogs + "/generation.manifest").c_str(), 0600) == 0,
+		"manifest FIFO fixture");
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), data) == -EINVAL, "manifest FIFO rejected without blocking");
+	require(unlink((catalogs + "/generation.manifest").c_str()) == 0, "remove manifest FIFO");
+	writeFile(catalogs + "/generation.manifest", producerManifest);
+	require(rename((lower + "/private/file").c_str(), (lower + "/private/old").c_str()) == 0, "replace eagerly held object name");
+	writeFile(lower + "/private/file", "new payload");
+	FD replacement(open((lower + "/private/file").c_str(), O_PATH | O_CLOEXEC));
+	DeclaredObject after;
+	bool same = false;
+	CHECK(data.bind("private/file", after) == 0 && after.matches(held.object().descriptor(), same) == 0 && same &&
+		after.matches(replacement.fd(), same) == 0 && !same, "snapshot bind cannot attach old declaration to replaced pathname");
+	InstallationDeclarations next;
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), next) == 0 && *next.generation() == generation &&
+		next.bind("private/file", after) == 0 && after.matches(replacement.fd(), same) == 0 && same,
+		"equal declaration generation can bind different payload objects on new capture");
+	require(unlink((lower + "/private/old").c_str()) == 0, "unlink original snapshot member");
+	CHECK(data.bind("private/file", after) == 0 && after.matches(held.object().descriptor(), same) == 0 && same,
+		"snapshot retains open-unlinked members");
+	require(unlink((lower + "/link").c_str()) == 0 && symlink("different", (lower + "/link").c_str()) == 0, "replace literal snapshot link");
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), next) == -ESTALE && next.size() == 3,
+		"literal symlink disagreement rejects new snapshot atomically");
+	CHECK(data.bind("link", after) == 0 && after.declaration().target == "private/file", "snapshot retains original symlink member");
+	require(unlink((lower + "/link").c_str()) == 0 && symlink("private/file", (lower + "/link").c_str()) == 0, "restore literal snapshot link");
+	require(link((lower + "/private/file").c_str(), (lower + "/alias").c_str()) == 0, "snapshot hardlink fixture");
+	const auto aliases = catalog(entry("private/file") + "," + entry("alias"));
+	installCatalog(catalogs, aliases);
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), next) == 0 && next.size() == 2,
+		"identical explicit hardlink metadata admits one consistent untrusted view");
+	for (const auto& changed : {replace(entry("alias"), "123", "124"), replace(entry("alias"), "456", "457"), replace(entry("alias"), "0600", "0644")}) {
+		installCatalog(catalogs, catalog(entry("private/file") + "," + changed));
+		CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), next) == -EINVAL && next.size() == 2,
+			"conflicting explicit hardlink metadata rejects complete snapshot");
+	}
+	installCatalog(catalogs, catalog(entry("missing")));
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), next) == -ENOENT && next.size() == 2,
+		"eager capture rejects a missing declared member");
+	installCatalog(catalogs, catalog(entry("private", "file")));
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), next) == -ESTALE,
+		"eager capture rejects native type disagreement");
+	require(symlink("private", (lower + "/via").c_str()) == 0, "snapshot intermediate symlink");
+	installCatalog(catalogs, catalog(entry("via/file")));
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), next) == -ELOOP,
+		"eager capture refuses undeclared intermediate symlink");
+	installCatalog(catalogs, catalog(entry("proc/version")));
+	FD root(open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
+	CHECK(InstallationDeclarations::snapshotAt(root.fd(), catalogsFd.fd(), next) == -EXDEV,
+		"eager capture refuses existing native mount crossing");
+	CHECK(InstallationDeclarations::snapshotAt(-1, catalogsFd.fd(), next) == -EBADF && next.size() == 2,
+		"invalid lower preserves previous eager snapshot");
+	CHECK(InstallationDeclarations::snapshotAt(lowerFd.fd(), -1, next) == -EBADF && next.size() == 2,
+		"invalid catalog descriptor preserves previous eager snapshot");
+	std::string many;
+	for (unsigned i = 0; i < 64; ++i) {
+		std::string name = "fd" + std::to_string(i);
+		require(link((lower + "/private/file").c_str(), (lower + "/" + name).c_str()) == 0, "descriptor-budget alias fixture");
+		if (i) many += ',';
+		many += entry(name);
+	}
+	installCatalog(catalogs, catalog(many));
+	std::fflush(nullptr);
+	pid_t child = fork();
+	require(child >= 0, "descriptor-budget child");
+	if (!child) {
+		struct rlimit limit{};
+		if (getrlimit(RLIMIT_NOFILE, &limit) < 0 || limit.rlim_max < 32) _exit(2);
+		limit.rlim_cur = 32;
+		if (setrlimit(RLIMIT_NOFILE, &limit) < 0) _exit(2);
+		int error = InstallationDeclarations::snapshotAt(lowerFd.fd(), catalogsFd.fd(), next);
+		_exit(error == -EMFILE && next.size() == 2 ? 0 : 1);
+	}
+	int status;
+	require(waitpid(child, &status, 0) == child, "wait descriptor-budget child");
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "descriptor exhaustion rejects entire snapshot without raising limits or replacing prior data");
+	CHECK(fcntl(lowerFd.fd(), F_GETFD) >= 0 && fcntl(catalogsFd.fd(), F_GETFD) >= 0, "snapshot inputs remain borrowed");
+	InstallationDeclarations moved(std::move(data));
+	CHECK(moved.generation() && *moved.generation() == generation && !data.generation() && data.state() == InstallationDeclarations::State::Empty,
+		"move transfers declaration generation and all held members");
+}
+
+static void protectionControls(const std::string& base) {
+	CHECK(ProtectedInstallation::identityMap("         0          0 4294967295\n"), "complete native identity map accepted");
+	for (const char* bytes : {"", "0 1000 1\n", "1000 0 1\n", "0 0 1\n", "0 0 4294967295\n0 0 1\n", "0 0 4294967296\n", "0 0 4294967295junk", "00 0 4294967295", "0\n0 4294967295\n", "0 0 4294967295\n\n"})
+		CHECK(!ProtectedInstallation::identityMap(bytes), "mapped or malformed native identity input rejected");
+	CHECK(ProtectedInstallation::object(-1) == -EBADF && ProtectedInstallation::directoryHierarchy(-1) == -EBADF,
+		"invalid protected descriptor has no provenance");
+	Object unchanged;
+	CHECK(ProtectedInstallation::openDirectory("relative", unchanged) == -EINVAL && unchanged.descriptor() < 0,
+		"configured native directory must be absolute");
+	const auto uidMap = readFile("/proc/self/uid_map"), gidMap = readFile("/proc/self/gid_map");
+	int environment = ProtectedInstallation::environment();
+	if (!ProtectedInstallation::identityMap(uidMap) || !ProtectedInstallation::identityMap(gidMap)) {
+		CHECK(environment < 0, "actual mapped native namespace cannot authenticate host-root installation");
+	} else if (geteuid() == 0) {
+		CHECK(environment == -EPERM, "native-root consumer is not an ordinary protected-input reader");
+	} else {
+		std::printf("NOTE: actual protected-input environment result=%d; full fixture admission is separate\n", environment);
+	}
+	FD root(open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
+	require(root.fd() >= 0, "native root observation");
+	struct statfs filesystem{};
+	require(fstatfs(root.fd(), &filesystem) == 0, "native filesystem observation");
+	if (filesystem.f_type != EXT4_SUPER_MAGIC) {
+		CHECK(ProtectedInstallation::object(root.fd()) == -ENOTSUP, "unknown native filesystem cannot authenticate visible root-owned fields");
+	}
+	int mount = ProtectedInstallation::unmappedMount(root.fd());
+	if (mount == 0) {
+		CHECK(ProtectedInstallation::unmappedMount(-1) == -EBADF, "held unique mount query works and refuses invalid descriptor");
+	} else {
+		std::printf("NOTE: held unique mount proof unavailable: %d; protection must remain unavailable\n", mount);
+	}
+	FD own(open(base.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+	CHECK(own.fd() >= 0 && ProtectedInstallation::directoryHierarchy(own.fd()) < 0,
+		"ordinary writable fixture ancestry cannot protect installation inputs");
+	const char* protectedLower = std::getenv("GUEST_METADATA_PROTECTED_LOWER");
+	const char* protectedCatalogs = std::getenv("GUEST_METADATA_PROTECTED_CATALOGS");
+	const char* protectedPrefix = std::getenv("GUEST_METADATA_PROTECTED_PREFIX");
+	if (protectedLower || protectedCatalogs || protectedPrefix) {
+		require(protectedLower && protectedCatalogs && protectedPrefix, "all external protected fixture paths required");
+		FD lower(open(protectedLower, O_PATH | O_DIRECTORY | O_CLOEXEC));
+		FD prefix(open(protectedPrefix, O_PATH | O_DIRECTORY | O_CLOEXEC));
+		struct statfs prefixFilesystem{};
+		require(lower.fd() >= 0 && prefix.fd() >= 0 && fstatfs(prefix.fd(), &prefixFilesystem) == 0 &&
+			prefixFilesystem.f_type == OVERLAYFS_SUPER_MAGIC, "externally supplied prefix is an actual kernel overlay");
+		// The external fixture must have mounted this exact lower into this prefix.
+		// A descriptor-only host fixture cannot manufacture that setup evidence.
+		auto startup = StartupDirectories::captureRootKernelOverlay(lower.fd(), prefix.fd());
+		auto data = InstallationDeclarations::load(startup, protectedCatalogs);
+		CHECK(data.state() == InstallationDeclarations::State::ProtectedSnapshot && data.nativeError() == 0 && data.size() == 3 && data.generation(),
+			"externally prepared host-root fixture reaches protected declaration snapshot");
+		DeclaredObject bound;
+		CHECK(data.bind("private/file", bound) == 0 && bound.protectedInput() && bound.generation() && bound.declaration().uid == 123 &&
+			bound.declaration().gid == 456 && bound.declaration().mode == 0600,
+			"protected production member preserves explicit guest values distinct from native root");
+		Object temporary;
+		CHECK(ProtectedInstallation::openObject(lower.fd(), "private/tmp", temporary) == 0 &&
+			ProtectedInstallation::declaredNode(temporary.descriptor()) == 0,
+			"root-owned final writable directory node can be retained without protecting its contents");
+		CHECK(ProtectedInstallation::object(temporary.descriptor()) == -EPERM &&
+			ProtectedInstallation::directoryHierarchy(temporary.descriptor()) == -EPERM,
+			"writable final directory cannot qualify as protected root or ancestor");
+		Object child;
+		CHECK(ProtectedInstallation::openObject(lower.fd(), "private/tmp/file", child) == -EPERM,
+			"resolution through undeclared writable directory cannot authenticate child");
+		auto writableCatalogs = InstallationDeclarations::load(startup, (std::string(protectedLower) + "/private/tmp").c_str());
+		CHECK(writableCatalogs.state() == InstallationDeclarations::State::Unavailable && writableCatalogs.nativeError() == -EPERM,
+			"writable catalog directory is refused by production loading");
+		if (const char* refused = std::getenv("GUEST_METADATA_REFUSED_LOWER")) {
+			const char* refusedPrefix = std::getenv("GUEST_METADATA_REFUSED_PREFIX");
+			require(refusedPrefix != nullptr, "refused external lower requires its actual overlay prefix");
+			FD input(open(refused, O_PATH | O_DIRECTORY | O_CLOEXEC));
+			FD merged(open(refusedPrefix, O_PATH | O_DIRECTORY | O_CLOEXEC));
+			require(input.fd() >= 0 && merged.fd() >= 0 && fstatfs(merged.fd(), &prefixFilesystem) == 0 &&
+				prefixFilesystem.f_type == OVERLAYFS_SUPER_MAGIC, "externally prepared refused lower/overlay pair");
+			auto untrusted = StartupDirectories::captureRootKernelOverlay(input.fd(), merged.fd());
+			auto rejected = InstallationDeclarations::load(untrusted, protectedCatalogs);
+			CHECK(rejected.state() == InstallationDeclarations::State::Unavailable && rejected.nativeError() < 0 && !rejected.generation(),
+				"externally prepared unsupported or idmapped lower is refused by production path");
+		}
+	} else {
+		std::printf("NOTE: full protected root-installed fixture NOT RUN; no such ordinary-reader fixture supplied\n");
+	}
+}
+
 int main(int argc, char** argv) {
 	require(argc == 2 || argc == 3, "private fixture argument");
 	alarm(20);
 	parserControls();
 	bindingControls(argv[1]);
+	manifestControls();
+	protectionControls(argv[1]);
 	if (argc == 3) {
 		std::ifstream input(argv[2], std::ios::binary);
 		require(input.good(), "actual producer catalog");
@@ -263,6 +545,7 @@ int main(int argc, char** argv) {
 		std::vector<GuestMetadataDeclaration> entries;
 		CHECK(InstallationDeclarations::parse(bytes, component, entries) == 0 && component == "core" && entries.size() == 3,
 			"actual CMake producer catalog consumed by actual server parser");
+		snapshotControls(argv[1], argv[2]);
 	}
 	std::printf("guest metadata: %u checks, %u failures\n", checks, failures);
 	return failures ? 1 : 0;

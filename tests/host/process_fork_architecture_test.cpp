@@ -3,6 +3,7 @@
 // into the file named by PROCESS_CTOR_INC; Process's other members, the registry and duct-tape are stand-ins.
 // The parent is found the way the server finds it: through the PPid line of /proc/<pid>/status.
 #include <cerrno>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -87,7 +88,6 @@ namespace DarlingServer {
 
 		ID _pid;
 		NSID _nspid;
-		Architecture _architecture;
 		std::shared_ptr<FD> _pidfd;
 		mutable std::shared_mutex _rwlock;
 		std::string _cachedVchrootPath;
@@ -96,7 +96,12 @@ namespace DarlingServer {
 		bool _dead = false;
 		std::weak_ptr<Process> _parentProcess;
 		bool _forkParentGone = false;
+		enum class ForkCheckinState { NotForkChild, Pending, Complete };
+		ForkCheckinState _forkCheckinState = ForkCheckinState::NotForkChild;
+		std::string _executablePath;
+		std::array<uint8_t, 16> _executableUuid{};
 		dtape_semaphore_t* _dtapeForkWaitSemaphore = nullptr;
+		Architecture _architecture;
 		std::vector<uint32_t> _groups;
 		dserver_cs_state_t _csState {};
 		std::shared_ptr<const CodeSigning::Image> _csImage;
@@ -143,9 +148,13 @@ int main(int, char**) {
 	Process child(getpid(), 2, Arch::x86_64, -1, true);
 	CHECK(child._parentProcess.lock() == registry.m[getppid()], "the parent is found through PPid");
 	CHECK(hasArchitecture(child, Arch::ARM64), "a fork child's task takes its parent's architecture, not the reported one");
+	CHECK(child._forkCheckinState == Process::ForkCheckinState::Pending,
+		"construction reserves one fork notification only for the fork child");
 
 	Process execd(getpid(), 2, Arch::x86_64, -1, false);
 	CHECK(hasArchitecture(execd, Arch::x86_64), "a process that is no fork child keeps the reported architecture");
+	CHECK(execd._forkCheckinState == Process::ForkCheckinState::NotForkChild,
+		"ordinary construction cannot later announce itself as a fork child");
 
 	// the process that called fork() died before the child checked in, so PPid names the reaper, not the forker
 	{
@@ -168,16 +177,23 @@ int main(int, char**) {
 	{
 		auto parent = registry.m[getppid()];
 		auto oldTask = parent->_dtapeTask;
+		parent->_executablePath = "/before-selection";
+		parent->_executableUuid.fill(0x24);
 		beforeTaskCreate = [parent, oldTask] {
 			// Model an exec after the constructor's parent snapshot. Replacing the
 			// Process's reference must not retire the task while inheritance uses it.
 			std::unique_lock parentLock(parent->_rwlock);
 			parent->_dtapeTask = dtape_task_create(nullptr, 1, nullptr, static_cast<int>(Arch::x86_64));
+			parent->_executablePath = "/after-selection";
+			parent->_executableUuid.fill(0x42);
 			dtape_task_release(oldTask);
 		};
 		Process overlappingExec(getpid(), 2, Arch::x86_64, -1, true);
 		CHECK(overlappingExec._dtapeTask->parent == oldTask && overlappingExec._dtapeTask->dyld_parent == oldTask,
 			"task and dyld inheritance use the same retained parent across a parent exec");
+		CHECK(overlappingExec._executablePath == "/before-selection" &&
+			overlappingExec._executableUuid.front() == 0x24 && overlappingExec._executableUuid.back() == 0x24,
+			"fork image path and UUID use the same parent-state selection before a later parent exec");
 		CHECK(oldTask->references == 1, "the inherited task stays live until kernel work releases it");
 		runKernelWork();
 		CHECK(oldTask->references == 0, "the inherited parent task is released in the queued kernel work");
