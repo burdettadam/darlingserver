@@ -9,6 +9,7 @@ mkdir -p "$work/include/darlingserver" "$work/fixture"
 python3 "$root/scripts/generate-rpc-wrappers.py" "$work/include/darlingserver/rpc.h" \
     "$work/rpc.internal.h" "$work/rpc.c" darlingserver/rpc.h
 python3 "$here/host/process-filesystem-declarations.py" "$root/internal-include/darlingserver/process.hpp" > "$work/declarations.inc"
+sh "$here/host/process-filesystem-lifecycle-inc.sh" "$root" "$work/lifecycle.inc"
 set -- -g -O1 -Wall -Wextra -Werror -Wno-attributes -pthread \
     -isystem "$work/include" -I"$here/host/process-filesystem-stubs" -I"$root/tests/host/credentials-stubs" \
     -I"$root/duct-tape/include" -I"$root/include" -I"$root/internal-include"
@@ -16,9 +17,12 @@ if [ "${PROCESS_FILESYSTEM_SANITIZE:-0}" = 1 ]; then
     set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
 fi
 "${CC:-cc}" "$@" -std=gnu11 -c "$root/duct-tape/src/task-credentials.c" -o "$work/task.o"
+"${CC:-cc}" "$@" -std=gnu11 -c "$root/duct-tape/src/task-fork-credentials.c" -o "$work/fork-task.o"
 "${CXX:-c++}" "$@" -std=c++17 -Wno-missing-field-initializers \
     -DPROCESS_FILESYSTEM_DECLARATIONS=\""$work/declarations.inc"\" \
+    -DPROCESS_FILESYSTEM_LIFECYCLE=\""$work/lifecycle.inc"\" \
     "$here/host/process_filesystem_test.cpp" "$root/src/process-filesystem.cpp" "$root/src/filesystem-process-state.cpp" \
+    "${PROCESS_FILESYSTEM_FORK_SOURCE:-$root/src/process-fork.cpp}" "$root/src/fork-reservation.cpp" "$work/fork-task.o" \
     "$root/src/filesystem-open-description.cpp" \
     "$root/src/filesystem-path-resolver.cpp" "$root/src/filesystem-path-context.cpp" \
     "$root/src/filesystem-authority.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" "$work/task.o" \

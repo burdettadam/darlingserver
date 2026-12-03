@@ -99,37 +99,69 @@ selection and another duplicate remain usable. Duplicate starts with its own
 clear close-on-exec flag. The subsequent [regular-file description unit](open-file-description.md)
 adds a shared cursor, append status, checked seeks and counted transfers to
 regular entries, with independent per-entry flags. These remain internal
-descriptor-ownership rules: guest descriptor-number allocation, `dup2` and
-actual exec flag consumption are not implemented.
+descriptor-ownership rules: guest descriptor-number allocation and `dup2`
+remain separate from the prepared lifecycle described below.
 
 Reference, context, task and native descriptor retirement takes place after the
 native locks have been released. Detach refuses while handles or selected
 operations remain, then retires the entire session outside the Process lock.
-Process destruction also owns its retained session. Poisoning the underlying
-authority withdraws fresh and captured operations alike.
+Process death withdraws its attachment under the Process lock and retires the
+reference afterward; a previously admitted operation retains its own session.
+Poisoning the underlying authority withdraws fresh and captured operations alike.
 
-## Lifecycle boundaries still open
+## Prepared fork and successful exec lifecycle
 
-Development entry points refuse both pending managed checkout and active
-replacement. A delayed publication also refuses after any intervening checkout,
-including a canceled one. These checks do not implement fork-boundary capture,
-successful exec inheritance, close-on-exec consumption or Process/Thread
-teardown qualification. The stored descriptor flag is preparation for that
-later coherent lifecycle work. No default startup or public syscall selects
-this state, and the existing native descriptor, fileport, shared-mapping and
-native-exec paths remain separate.
+`tryCaptureForkCredentials` now copies an explicit development attachment under
+its existing Process lock, before taking the nonblocking task-credential
+snapshot. Its cwd, mask, handle table, descriptor flags and selected credentials
+therefore have one coherent capture point. It copies table entries while sharing
+the existing open descriptions, their cursors and status flags. Later parent
+changes do not resample the child's cwd, mask or descriptor flags. Pending slot
+publication returns `EAGAIN`; a stored thread-specific cwd returns `EOPNOTSUPP`
+because this inactive protocol supplies no authenticated forking Thread.
+
+The reservation's private completion owns the captured table until the consumed
+child PID installs it once. Installation prepares a new table and returned handle
+list before locking the child, then assigns that child's Process identity and
+new attachment epoch. Serials preserve correspondence with the captured entries.
+Allocation failure, an occupied or dead child and attachment exhaustion leave
+output unchanged and cancel that completion. A foreign PID cannot consume the
+install step. An attached snapshot prevents an early successful completion;
+ordinary snapshots without an attachment retain their prior behavior. Full
+credential installation and authenticated native child registration remain the
+caller's separate prerequisites, and this helper activates neither.
+
+Development entry points continue to refuse pending checkout and active
+replacement. Failed or acknowledged-cancelled exec preserves the table and cwd.
+Only the exact ready `completeExecReplacement` moves close-on-exec and reserved
+entries into preallocated retirement storage, alongside the existing saved-ID
+completion. It also retires predecessor thread cwd overrides while retaining the
+process cwd, root, mask and surviving open descriptions. Storage allocation takes
+place outside native locks and failure leaves the attempt available for retry;
+completion revalidates its identity after preparation and credential contention.
+All retired references are destroyed after the native locks are released.
+
+A delayed publication refuses after any intervening checkout, including a
+cancelled one. Already admitted operations retain their own grants; this is not
+a guarantee that an arbitrary native operation can cross an exec boundary.
+Native callback/Thread teardown, fork-boundary admission and runtime integration
+remain unqualified. No default startup or public syscall selects this state;
+native descriptors, fileports and shared mappings remain separate.
 
 Full activation needs authenticated request admission, the selected protected
-backing generation, exact fork and exec boundaries, an open-file-description
-layer, all descriptor import/export/dup/close routes, shared writable mappings
-and coherent teardown. The ordinary native owner can still rewrite its own
-development files and records. Retaining an object is not native protection.
+backing generation, exact native fork and exec boundaries, all descriptor
+import/export/dup/close routes, shared writable mappings and coherent teardown.
+The ordinary native owner can still rewrite its development files and records.
+Retaining an object is not native protection.
 
 ## Controls
 
 `tests/run-process-filesystem.sh` compiles the actual
 `src/process-filesystem.cpp` and `src/filesystem-process-state.cpp`, the actual
 task credential implementation, and the actual path/authority/record layers.
+It also links `process-fork.cpp` and `fork-reservation.cpp` and compiles the
+unchanged production exec completion/cancellation bodies extracted by the shared
+`process-filesystem-lifecycle-inc.sh` helper.
 The small Process and Thread containers stand in for native task registration
 and scheduling; they reuse the production method declarations. The real
 credential mutex is exercised under contention. The separate production-header
@@ -188,7 +220,9 @@ and its explicit limits are:
 - [truncate/ftruncate](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/ftruncate.2.html) and [FileDescriptor resize](https://developer.apple.com/documentation/system/filedescriptor/resize(to:retryoninterrupt:)): writable grants, resizing and preservation of open-file offsets.
 - [access](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/access.2.html), [stat/lstat](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/stat.2.html) and [readlink](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/readlink.2.html): real-ID access and explicit final-symlink behavior. The existing resolver/authority contract remains the source of internal policy refusals.
 
+- [fork](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fork.2.html): copied process attributes and shared open-file descriptions.
+- [execve](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/execve.2.html): close-on-exec descriptors, surviving open files and retained cwd, root and mask. Clearing development Thread overrides follows replacement of their exact internal identities; no Darwin per-thread fork policy is inferred.
+
 No private or proprietary Apple source, disassembly, decompilation or restricted
-crypto implementation informed this change. No undocumented per-thread
-fork/exec semantics are inferred. AI assistance was used for implementation,
+crypto implementation informed this change. AI assistance was used for implementation,
 validation and review.

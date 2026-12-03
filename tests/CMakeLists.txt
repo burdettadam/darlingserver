@@ -577,12 +577,21 @@ add_custom_command(
 )
 add_executable(dserver_process_filesystem_test ${host}/process_filesystem_test.cpp
 	${root}/src/process-filesystem.cpp ${root}/src/filesystem-process-state.cpp
+	${root}/src/process-fork.cpp ${root}/src/fork-reservation.cpp
 	${root}/src/filesystem-open-description.cpp
 	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
 	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp
 	${root}/src/image-generation.cpp ${root}/src/guest-metadata.cpp ${root}/src/startup-directories.cpp
 	${root}/src/protected-installation.cpp ${root}/src/filesystem-object.cpp ${root}/src/readable-object.cpp
-	${root}/duct-tape/src/task-credentials.c ${gen}/process_filesystem_declarations.inc)
+	${root}/duct-tape/src/task-credentials.c ${root}/duct-tape/src/task-fork-credentials.c
+	${gen}/process_filesystem_declarations.inc ${gen}/process_filesystem_lifecycle.inc)
+add_custom_command(
+	OUTPUT ${gen}/process_filesystem_lifecycle.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh ${host}/process-filesystem-lifecycle-inc.sh ${root} ${gen}/process_filesystem_lifecycle.inc
+	DEPENDS ${host}/process-filesystem-lifecycle-inc.sh ${host}/extract-static.sh ${root}/src/process.cpp
+	VERBATIM
+)
 target_include_directories(dserver_process_filesystem_test BEFORE PRIVATE
 	${host}/process-filesystem-stubs ${host}/credentials-stubs
 	${root}/duct-tape/include ${root}/include ${root}/internal-include)
@@ -594,7 +603,8 @@ endif()
 target_compile_options(dserver_process_filesystem_test PRIVATE -pthread -Wall -Wextra -Werror -Wno-attributes
 	-Wno-missing-field-initializers $<$<COMPILE_LANGUAGE:CXX>:-std=c++17> $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
 target_compile_definitions(dserver_process_filesystem_test PRIVATE
-	PROCESS_FILESYSTEM_DECLARATIONS="${gen}/process_filesystem_declarations.inc")
+	PROCESS_FILESYSTEM_DECLARATIONS="${gen}/process_filesystem_declarations.inc"
+	PROCESS_FILESYSTEM_LIFECYCLE="${gen}/process_filesystem_lifecycle.inc")
 target_link_options(dserver_process_filesystem_test PRIVATE -pthread
 	-Wl,--wrap=dtape_task_try_lock_credentials,--wrap=dtape_task_unlock_credentials,--wrap=dtape_task_wait_for_credentials
 	-Wl,--wrap=name_to_handle_at,--wrap=close)
@@ -618,6 +628,7 @@ set_tests_properties(darlingserver_process_filesystem PROPERTIES TIMEOUT 75 FAIL
 # Regular-file descriptions, truthful counted progress and shared offsets.
 add_executable(dserver_open_file_description_test ${host}/open_file_description_test.cpp
 	${root}/src/process-filesystem.cpp ${root}/src/filesystem-process-state.cpp
+	${root}/src/fork-reservation.cpp
 	${root}/src/filesystem-open-description.cpp
 	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
 	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp

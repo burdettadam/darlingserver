@@ -29,9 +29,75 @@ int DarlingServer::Process::_filesystemAdmissionStatusLocked() const {
 	if (ready < 0) return -errno;
 	if (descriptor.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) return -ESRCH;
 	// A checkout may not have registered its replacement yet. Refuse both
-	// stages; this unit does not implement filesystem state across exec.
+	// stages until the exact successful completion publishes descriptor state.
 	if (!_pendingExecAttempts.empty() || _activeExecAttempt != 0) return -EBUSY;
 	return 0;
+}
+
+int DarlingServer::Process::_captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const ProcessState>& output) {
+	if (!_developmentFilesystem) return 0;
+	if (int error = _filesystemAdmissionStatusLocked(); error) return error;
+	for (const auto& entry : _developmentFilesystem->handles)
+		if (entry.reserved) return -EAGAIN;
+	// No authenticated forking Thread is supplied by this inactive protocol.
+	// Refuse that development-only state instead of guessing which cwd wins.
+	for (const auto& directory : _developmentFilesystem->threadDirectories)
+		if (directory.identity != 0) return -EOPNOTSUPP;
+	try {
+		// No credential lock is held. The Process lock freezes context, table,
+		// mask and groups until the following task credential snapshot is made.
+		output = std::make_shared<const ProcessState>(*_developmentFilesystem);
+		return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int DarlingServer::Process::installDevelopmentForkFilesystem(ForkReservation::Completion& completion,
+	std::vector<DevelopmentHandle>& inherited) {
+	std::shared_ptr<const ProcessState> captured;
+	if (int error = completion.takeFilesystem(id(), captured); error) return error;
+	struct CancelOnFailure {
+		ForkReservation::Completion* completion;
+		int error = ECANCELED;
+		~CancelOnFailure() { if (completion) completion->fail(error); }
+	} cancel{&completion};
+	std::shared_ptr<ProcessState> candidate;
+	std::vector<DevelopmentHandle> handles;
+	try {
+		if (captured) {
+			candidate = std::make_shared<ProcessState>(*captured);
+			handles.reserve(candidate->handleLimit);
+			for (const auto& entry : candidate->handles)
+				if (entry.serial) handles.push_back({eternalID(), 0, entry.serial});
+		}
+	} catch (const std::bad_alloc&) { cancel.error = ENOMEM; return -ENOMEM; }
+	{
+		std::unique_lock lock(_rwlock);
+		int error = _filesystemAdmissionStatusLocked();
+		if (!error && _developmentFilesystem) error = -EBUSY;
+		if (!error && candidate && _lastFilesystemAttachment == std::numeric_limits<uint64_t>::max()) error = -EOVERFLOW;
+		if (error) { cancel.error = -error; return error; }
+		if (candidate) {
+			candidate->attachment = ++_lastFilesystemAttachment;
+			for (auto& handle : handles) handle.attachment = candidate->attachment;
+			_developmentFilesystem = std::move(candidate);
+		}
+		inherited.swap(handles);
+	}
+	cancel.completion = nullptr;
+	return 0;
+}
+
+void DarlingServer::Process::_completeDevelopmentFilesystemExecLocked(ProcessState::RetiredEntries& retired) noexcept {
+	if (!_developmentFilesystem) return;
+	for (size_t index = 0; index < _developmentFilesystem->handles.size(); ++index) {
+		auto& entry = _developmentFilesystem->handles[index];
+		if (entry.closeOnExec || entry.reserved) {
+			std::swap(retired.handles[index], entry);
+		}
+	}
+	// An exec replaces the thread set. Do not keep cwd overrides bound to
+	// predecessor Thread identities, including entries whose owner has died.
+	retired.threadDirectories.swap(_developmentFilesystem->threadDirectories);
 }
 
 bool DarlingServer::Process::_filesystemThreadMatchesLocked(const std::shared_ptr<Thread>& thread,

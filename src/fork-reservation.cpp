@@ -37,23 +37,32 @@ struct ForkReservation::State {
 	}
 };
 
-ForkReservation::Completion::Completion(std::shared_ptr<State> state) noexcept: _state(std::move(state)) {}
+ForkReservation::Completion::Completion(std::shared_ptr<State> state,
+	std::shared_ptr<const Filesystem::ProcessState> filesystem) noexcept:
+	_state(std::move(state)), _filesystem(std::move(filesystem)) {}
 
 ForkReservation::Completion::~Completion() noexcept {
 	if (_state) fail(ECANCELED);
 }
 
-ForkReservation::Completion::Completion(Completion&& other) noexcept: _state(std::move(other._state)) {}
+ForkReservation::Completion::Completion(Completion&& other) noexcept:
+	_state(std::move(other._state)), _filesystem(std::move(other._filesystem)), _filesystemTaken(other._filesystemTaken) {}
 
 ForkReservation::Completion& ForkReservation::Completion::operator=(Completion&& other) noexcept {
 	if (this != &other) {
 		if (_state) fail(ECANCELED);
 		_state = std::move(other._state);
+		_filesystem = std::move(other._filesystem);
+		_filesystemTaken = other._filesystemTaken;
 	}
 	return *this;
 }
 
 int ForkReservation::Completion::finish(Phase phase, int error) noexcept {
+	// A caller cannot report complete installation while the captured managed
+	// table is still awaiting its Process-bound installation.
+	if (phase == Phase::Installed && _filesystem) return -EBUSY;
+	auto retiredFilesystem = std::move(_filesystem);
 	auto state = std::move(_state);
 	if (!state) return -EALREADY;
 	std::lock_guard lock(state->lock);
@@ -61,6 +70,17 @@ int ForkReservation::Completion::finish(Phase phase, int error) noexcept {
 	state->status.phase = phase;
 	state->status.error = error;
 	return state->notifyLocked();
+}
+
+int ForkReservation::Completion::takeFilesystem(pid_t child,
+	std::shared_ptr<const Filesystem::ProcessState>& output) {
+	if (!_state || _filesystemTaken) return -EALREADY;
+	std::lock_guard lock(_state->lock);
+	if (_state->status.phase != Phase::Installing) return -EALREADY;
+	if (child <= 0 || _state->status.child != child) return -ESRCH;
+	_filesystemTaken = true;
+	output = std::move(_filesystem);
+	return 0;
 }
 
 int ForkReservation::Completion::installed() noexcept {
@@ -121,7 +141,8 @@ ForkReservation::Consumption ForkReservation::consume(int descriptor, pid_t pid,
 	if (!_state->credentials->tainted.has_value()) return {ConsumeResult::IncompleteCredentials, {}, {}};
 	_state->status.phase = Phase::Installing;
 	_state->status.child = pid;
-	return {ConsumeResult::Success, std::move(_state->credentials), Completion(_state)};
+	Completion completion(_state, _state->credentials->filesystem);
+	return {ConsumeResult::Success, std::move(_state->credentials), std::move(completion)};
 }
 
 std::optional<ForkReservation::CompletionStatus> ForkReservation::completionStatus(const std::shared_ptr<Process>& issuer) const {

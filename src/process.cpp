@@ -686,6 +686,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 };
 
 int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt) {
+	std::unique_ptr<Filesystem::ProcessState::RetiredEntries> retiredFilesystem;
 	for (;;) {
 		std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)> task(nullptr, dtape_task_release);
 		std::shared_ptr<Filesystem::ReadableObject> retiredImage;
@@ -697,12 +698,19 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 			if (processIdentity != eternalID()) return -ESRCH;
 			if (_activeExecAttempt != attempt) return -ESTALE;
 			if (!_execReplacementReady) return -EBUSY;
+			if (_developmentFilesystem && !retiredFilesystem) {
+				lock.unlock();
+				try { retiredFilesystem = std::make_unique<Filesystem::ProcessState::RetiredEntries>(); }
+				catch (const std::bad_alloc&) { return -ENOMEM; }
+				continue; // Revalidate the exact attempt after preparation.
+			}
 			dtape_task_retain(_dtapeTask);
 			task.reset(_dtapeTask);
 			if (dtape_task_try_lock_credentials(task.get())) {
 				// Only the existing documented ordinary exec saved-ID effect.
 				// Trusted executable ownership and set-ID activation are separate.
 				dtape_task_credentials_on_exec_locked(task.get());
+				if (retiredFilesystem) _completeDevelopmentFilesystemExecLocked(*retiredFilesystem);
 				_activeExecAttempt = 0;
 				retiredImage = std::move(_activeExecImage);
 				_execReplacementReady = false;
@@ -1763,6 +1771,7 @@ void DarlingServer::Process::notifyDead() {
 	decltype(_kqchannels) retiredChannels;
 	decltype(_pendingExecAttempts) retiredAttempts;
 	std::shared_ptr<Filesystem::ReadableObject> retiredImage;
+	std::shared_ptr<Filesystem::ProcessState> retiredFilesystem;
 	struct ReleaseOnExit {
 		std::unique_ptr<PreparedKernelWork> work;
 		~ReleaseOnExit() { Thread::postKernelCleanup(std::move(work)); }
@@ -1785,6 +1794,7 @@ void DarlingServer::Process::notifyDead() {
 		_pendingExecAttempts.swap(retiredAttempts);
 		_activeExecAttempt = 0;
 		retiredImage = std::move(_activeExecImage);
+		retiredFilesystem = std::move(_developmentFilesystem);
 		_execReplacementReady = false;
 		// A dead Process cannot accept a new Thread. Transfer the weak map
 		// without allocating; delayed Thread destructors accept retired slots.

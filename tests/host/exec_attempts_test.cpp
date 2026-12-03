@@ -230,6 +230,11 @@ struct Thread {
 namespace CodeSigning {
 static unsigned darlingFlagsKeptAcrossExec(unsigned flags) { return flags; }
 }
+namespace Filesystem {
+// This fixture observes exec sequencing. Actual managed table retirement is
+// covered with the same extracted completion body in process_filesystem_test.
+struct ProcessState { struct RetiredEntries {}; };
+}
 struct IOSurfaceRegistry {
     static IOSurfaceRegistry& sharedInstance() { static IOSurfaceRegistry registry; return registry; }
     void forgetProcess(int) {}
@@ -256,6 +261,8 @@ struct Process: std::enable_shared_from_this<Process> {
     ExecAttemptID _lastExecAttempt = 0;
     ExecAttemptID _activeExecAttempt = 0;
     bool _execReplacementReady = false;
+    std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
+    void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries&) noexcept {}
 #if EXEC_IMAGE_PROTOCOL
     std::unordered_map<ExecAttemptID, std::shared_ptr<Filesystem::ReadableObject>> _pendingExecAttempts;
     std::shared_ptr<Filesystem::ReadableObject> _activeExecImage;
@@ -1318,9 +1325,20 @@ static void imageRetirementAndRPC() {
     auto active = secondLife.lock();
     watchImageClose(fixture, active ? active->descriptor() : -1, observed, outsideLocks);
     active.reset(); observed = false; outsideLocks = false;
+    auto filesystemRetirement = std::make_shared<std::pair<bool, bool>>(false, false);
+    auto watchedProcess = fixture.process.get();
+    fixture.process->_developmentFilesystem = std::shared_ptr<Filesystem::ProcessState>(
+        new Filesystem::ProcessState(), [filesystemRetirement, watchedProcess](Filesystem::ProcessState* state) {
+            filesystemRetirement->first = true;
+            filesystemRetirement->second = watchedProcess->_rwlock.try_lock();
+            if (filesystemRetirement->second) watchedProcess->_rwlock.unlock();
+            delete state;
+        });
     fixture.process->notifyDead();
     CHECK(secondLife.expired() && observed && outsideLocks && !activeImage(*fixture.process),
         "Process death retires the active source outside native locks");
+    CHECK(!fixture.process->_developmentFilesystem && filesystemRetirement->first && filesystemRetirement->second,
+        "Process death withdraws its managed filesystem attachment and retires it outside the Process lock");
 
     Fixture rpc;
     Attempt attempt(rpc, true, files.first.fd());

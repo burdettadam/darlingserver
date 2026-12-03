@@ -29,6 +29,12 @@ class ProcessState {
 		std::weak_ptr<Thread> thread;
 		PathContext context;
 	};
+	// Prepared outside native locks before successful exec publication. Moving
+	// references here cannot allocate; their final owners retire after unlock.
+	struct RetiredEntries {
+		std::array<Entry, maximumHandles> handles;
+		std::array<ThreadDirectory, maximumThreadDirectories> threadDirectories;
+	};
 	FilesystemAuthority authority;
 	PathContext context;
 	uint16_t mask = 0;

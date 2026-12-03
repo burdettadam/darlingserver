@@ -75,7 +75,9 @@ The intended internal/RPC responsibilities, without a selected wire ABI, are:
 | Parent completion | Query/wait against the exact issuer and operation; retry interruption for that operation, and report installation failure separately from transport failure. |
 | Termination | Close ordinary client authority, cancel uncreated work, preserve an established child's inherited state after parent death, and terminate the correct waiter on rejected construction or child death. |
 
-Only the reservation/installation-completion foundation below is implemented.
+The foundation also supports explicit [prepared development filesystem
+installation](process-filesystem.md#prepared-fork-and-successful-exec-lifecycle).
+Only that internal state installation and the completion foundation are implemented.
 The actual fork-boundary and full credential-transition runtime gates remain
 unchanged and unqualified by these host controls.
 

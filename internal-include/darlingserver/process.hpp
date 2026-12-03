@@ -40,6 +40,7 @@
 #include <darlingserver/rpc-supplement.h>
 #include <darlingserver/prepared-kernel-work.hpp>
 #include <darlingserver/filesystem-process-state.hpp>
+#include <darlingserver/fork-reservation.hpp>
 
 struct DTapeHooks;
 
@@ -196,9 +197,11 @@ namespace DarlingServer {
 		std::vector<uint32_t> _groups;
 
 		// Explicit internal development attachment only; absent at ordinary
-		// startup. No registration-time fork or exec inheritance is implied.
+		// startup. Prepared inheritance is separate from native fork activation.
 		std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
 		uint64_t _lastFilesystemAttachment = 0;
+		int _captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const Filesystem::ProcessState>& output);
+		void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries& retired) noexcept;
 		int _filesystemAdmissionStatusLocked() const;
 		bool _filesystemThreadMatchesLocked(const std::shared_ptr<Thread>& thread, uint64_t identity) const;
 		int _selectDevelopmentFilesystem(const std::shared_ptr<Thread>& thread,
@@ -499,8 +502,17 @@ namespace DarlingServer {
 		int developmentFilesystemDuplicate(const std::shared_ptr<Thread>& thread,
 			const Filesystem::DevelopmentHandle& handle, Filesystem::DevelopmentHandle& output);
 		int developmentFilesystemClose(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle);
+		// Server-private prepared-state installation, before child publication.
+		// Completion binds the exact consumed child PID and allows one install.
+		// Returned handles use the child's identity/attachment; serials identify
+		// their corresponding captured parent entries. Failure preserves output
+		// and cancels this completion. This does not activate native fork checkin.
+		int installDevelopmentForkFilesystem(ForkReservation::Completion& completion,
+			std::vector<Filesystem::DevelopmentHandle>& inherited);
 		// Capture the available fork credential state without suspending while
 		// holding a native Process lock. -EAGAIN means retry after dropping locks.
+		// An explicit filesystem attachment joins the snapshot. Reserved entries
+		// return -EAGAIN; thread-specific cwd inheritance returns -EOPNOTSUPP.
 		// Stored taint is captured; the child registration handshake remains inactive.
 		int tryCaptureForkCredentials(std::shared_ptr<const ForkCredentials>& output);
 

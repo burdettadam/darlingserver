@@ -10,12 +10,16 @@ void dtape_task_release(dtape_task_t* task);
 }
 
 namespace DarlingServer {
+	namespace Filesystem { class ProcessState; }
 	struct ForkCredentials;
 	struct Process: std::enable_shared_from_this<Process> {
 		mutable std::shared_mutex _rwlock;
 		bool _dead = false;
 		dtape_task_t* _dtapeTask = nullptr;
 		std::vector<uint32_t> _groups;
+		// Credential-only fixture. The composed Process filesystem suite links
+		// the actual capture helper and reservation installation instead.
+		int _captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const Filesystem::ProcessState>&) { return 0; }
 		int tryCaptureForkCredentials(std::shared_ptr<const ForkCredentials>& output);
 	};
 }

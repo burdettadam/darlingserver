@@ -5,6 +5,7 @@
 #include <csignal>
 #include <dirent.h>
 #include <thread>
+#include <poll.h>
 
 using namespace DarlingServer;
 using namespace ComponentTest;
@@ -84,6 +85,23 @@ extern "C" int __wrap_close(int descriptor) {
 	return __real_close(descriptor);
 }
 
+// Bounded scheduler seam for the real fork snapshot's prepared task release.
+// Posting performs no allocation and draining occurs after native locks exit.
+static std::array<std::unique_ptr<PreparedKernelWork>, 32> preparedCleanup;
+std::unique_ptr<PreparedKernelWork> Thread::prepareKernelCleanup(std::function<void()> work) {
+	return std::make_unique<PreparedKernelWork>(std::move(work));
+}
+void Thread::postKernelCleanup(std::unique_ptr<PreparedKernelWork> work) noexcept {
+	if (processLockDepth || threadLockDepth || credentialLockDepth) ++lockedReleases;
+	for (auto& slot : preparedCleanup) if (!slot) { slot = std::move(work); return; }
+	std::terminate();
+}
+static void drainPreparedCleanup() {
+	for (auto& slot : preparedCleanup) if (slot) Thread::runPrepared(std::move(slot));
+}
+static constexpr uint32_t NOTE_EXEC = 1;
+#include PROCESS_FILESYSTEM_LIFECYCLE
+
 namespace {
 struct Task {
 	dtape_task_t value{};
@@ -97,7 +115,7 @@ struct Task {
 		dtape_task_initialize_credentials(&value, nullptr);
 		value.credentials = {uid + 1, uid, uid + 2, gid + 1, gid, gid + 2};
 	}
-	~Task() { pthread_mutex_destroy(&value.xnu_task.lock); }
+	~Task() { drainPreparedCleanup(); pthread_mutex_destroy(&value.xnu_task.lock); }
 };
 PathContext context(FilesystemAuthority authority) {
 	PathContext output; okay(PathContext::create(authority, output), "retained context"); return output;
@@ -602,6 +620,245 @@ void retainedThreadLifetime(const std::string& base, ComponentVolume config) {
 	okay(authority.close(), "Thread lifetime authority close");
 }
 
+void preparedFork(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "process-prepared-fork"); fixture.dir("work"); fixture.dir("later");
+	fixture.file("work/data", "ABCDEFGH"); fixture.file("work/flagged", "FLAGGED");
+	fixture.file("later/data", "LATER");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "fork authority");
+	Task parentTask, childTask;
+	auto parent = std::make_shared<Process>(&parentTask.value), child = std::make_shared<Process>(&childTask.value);
+	child->identity = 8; child->nativeID = 1902;
+	auto thread = parent->addThread(), childThread = child->addThread(2, 12);
+	parent->_groups = {201, 202};
+	okay(parent->attachDevelopmentFilesystem(context(authority), 0027, 4), "fork parent attachment");
+	okay(parent->developmentFilesystemChdir(thread, "/work"), "fork parent cwd");
+	// Force distinct parent/child attachment epochs as well as Process IDs.
+	okay(child->attachDevelopmentFilesystem(context(authority), 0), "prior child attachment");
+	okay(child->detachDevelopmentFilesystem(), "retire prior child attachment");
+	DevelopmentHandle data, flagged;
+	okay(parent->developmentFilesystemOpen(thread, "data", DataAccess::ReadWrite, false, data), "fork data");
+	okay(parent->developmentFilesystemOpen(thread, "flagged", DataAccess::Read, true, flagged), "fork flagged");
+	std::vector<uint8_t> bytes;
+	okay(parent->developmentFilesystemReadSequential(thread, data, 2, bytes), "advance before fork");
+	std::shared_ptr<const ForkCredentials> captured;
+	check(parent->tryCaptureForkCredentials(captured) == 0 && captured && captured->filesystem &&
+		captured->values.ids.effective_uid == 101 && captured->groups == std::vector<uint32_t>({201, 202}),
+		"prepared fork captures managed state with current task IDs and groups");
+	require(captured && captured->filesystem, "prepared filesystem snapshot exists");
+	FD client; auto reservation = ForkReservation::create(captured, client);
+	auto consumed = reservation->consume(client.fd(), child->id(), false);
+	check(consumed.result == ForkReservation::ConsumeResult::Success && consumed.completion.installed() == -EBUSY,
+		"consumed reservation cannot report installation before its managed table is installed");
+	// Parent changes occur after preparation and before child installation.
+	okay(parent->developmentFilesystemChdir(thread, "/later"), "change parent after capture");
+	uint16_t previous = 0;
+	okay(parent->developmentFilesystemUmask(thread, 0077, previous), "change parent mask after capture");
+	okay(parent->developmentFilesystemSetCloseOnExec(thread, data, true), "change parent descriptor bit");
+	closeHandle(*parent, thread, flagged);
+	parent->_groups = {999}; parentTask.value.credentials.effective_uid = 707;
+	childTask.value.credentials = captured->values.ids; child->_groups = captured->groups;
+	Process stranger(&childTask.value); stranger.identity = 9; stranger.nativeID = 1999;
+	const DevelopmentHandle sentinel{99, 88, 77}; std::vector<DevelopmentHandle> inherited{sentinel};
+	check(stranger.installDevelopmentForkFilesystem(consumed.completion, inherited) == -ESRCH &&
+		inherited.size() == 1 && same(inherited[0], sentinel),
+		"an unbound child cannot take or consume the captured managed table");
+	check(child->installDevelopmentForkFilesystem(consumed.completion, inherited) == 0 && inherited.size() == 2,
+		"the bound child installs the captured table once without resampling its parent");
+	require(inherited.size() == 2, "two inherited entries");
+	auto inheritedFor = [&](const DevelopmentHandle& source) {
+		for (const auto& handle : inherited) if (handle.serial == source.serial) return handle;
+		throw std::runtime_error("missing inherited serial");
+	};
+	const auto childData = inheritedFor(data), childFlagged = inheritedFor(flagged);
+	bool closeOnExec = false;
+	check(childData.process == child->eternalID() && childData.attachment != data.attachment &&
+		childData.serial == data.serial &&
+		child->developmentFilesystemRead(childThread, data, 0, 1, bytes) == -EBADF &&
+		parent->developmentFilesystemRead(thread, childData, 0, 1, bytes) == -EBADF,
+		"inherited handles preserve serial correspondence and reject parent or foreign attachment tokens");
+	check(child->developmentFilesystemGetCloseOnExec(childThread, childData, closeOnExec) == 0 && !closeOnExec &&
+		child->developmentFilesystemGetCloseOnExec(childThread, childFlagged, closeOnExec) == 0 && closeOnExec &&
+		readHandle(*child, childThread, childFlagged) == "FLAGGED",
+		"captured descriptor flags and grants survive later parent flag changes and close");
+	check(child->developmentFilesystemReadSequential(childThread, childData, 2, bytes) == 0 &&
+		std::string(bytes.begin(), bytes.end()) == "CD" &&
+		parent->developmentFilesystemReadSequential(thread, data, 2, bytes) == 0 &&
+		std::string(bytes.begin(), bytes.end()) == "EF",
+		"forked entries share their existing open-description cursor across parent and child");
+	OpenDescriptionStatus description{};
+	check(child->developmentFilesystemSetStatusFlags(childThread, childData, DescriptionFlags::Append) == 0 &&
+		parent->developmentFilesystemDescriptionStatus(thread, data, description) == 0 && description.flags == DescriptionFlags::Append,
+		"forked entries share open-description status flags without sharing descriptor flags");
+	DevelopmentHandle created;
+	RecordedStatus status{};
+	check(child->developmentFilesystemCreate(childThread, "child-created", 0666, DataAccess::ReadWrite, false, created) == 0 &&
+		child->developmentFilesystemStatus(childThread, created, status) == 0 && status.metadata.mode == 0640 &&
+		status.metadata.uid == 101 && faccessat(fixture.root.fd(), "work/child-created", F_OK, 0) == 0 &&
+		faccessat(fixture.root.fd(), "later/child-created", F_OK, 0) < 0,
+		"child uses the prepared cwd and umask with captured credentials after its parent changes");
+	check(consumed.completion.installed() == 0 && consumed.completion.installed() == -EALREADY &&
+		child->installDevelopmentForkFilesystem(consumed.completion, inherited) == -EALREADY &&
+		reservation->consume(client.fd(), child->id(), false).result == ForkReservation::ConsumeResult::AlreadyConsumed &&
+		reservation->completionStatus(parent)->installedAndNotified(),
+		"installation and reservation completion are exact-once and remain recorded for the issuer");
+	closeHandle(*child, childThread, childData); closeHandle(*child, childThread, childFlagged);
+	closeHandle(*child, childThread, created); closeHandle(*parent, thread, data);
+	okay(child->detachDevelopmentFilesystem(), "fork child detach");
+	okay(parent->detachDevelopmentFilesystem(), "fork parent detach");
+	consumed.credentials.reset(); captured.reset(); reservation.reset();
+	drainPreparedCleanup();
+	check(parentTask.value.references == 1, "prepared fork task ownership retires through the existing outside-lock cleanup path");
+	okay(authority.close(), "fork authority close");
+}
+
+void forkRefusalAndCancellation(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "process-fork-refusal"); fixture.dir("work"); fixture.file("data", "DATA");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "fork refusal authority");
+	Task task; auto parent = std::make_shared<Process>(&task.value); auto thread = parent->addThread();
+	okay(parent->attachDevelopmentFilesystem(context(authority), 0022), "fork refusal attachment");
+	std::shared_ptr<const ForkCredentials> captured;
+	okay(parent->developmentFilesystemChdir(thread, "work", true), "unsupported thread cwd");
+	check(parent->tryCaptureForkCredentials(captured) == -EOPNOTSUPP && !captured,
+		"development fork preparation explicitly refuses unspecified thread-cwd inheritance");
+	okay(parent->developmentFilesystemClearThreadDirectory(thread), "clear unsupported cwd");
+	allocationFailureObserved = false; failNextAllocation = true;
+	const int captureFailure = parent->tryCaptureForkCredentials(captured);
+	failNextAllocation = false;
+	check(captureFailure == -ENOMEM && allocationFailureObserved && !captured && task.value.references == 1,
+		"filesystem snapshot allocation failure retains neither a partial output nor an extra task reference");
+	NativeGate gate; nativeGate = &gate; DevelopmentHandle opened; int openResult = 1;
+	std::thread opening([&] { openResult = parent->developmentFilesystemOpen(thread, "data", DataAccess::Read, false, opened); });
+	gate.wait();
+	check(parent->tryCaptureForkCredentials(captured) == -EAGAIN && !captured,
+		"a reserved unpublished handle prevents an incomplete fork snapshot");
+	gate.release(); opening.join(); okay(openResult, "finish pending open");
+	pthread_mutex_lock(&task.value.xnu_task.lock);
+	check(parent->tryCaptureForkCredentials(captured) == -EAGAIN && !captured,
+		"task credential contention refuses coherently without waiting inside the Process lock");
+	pthread_mutex_unlock(&task.value.xnu_task.lock);
+	parent->_pendingExecAttempts.emplace(1, 0);
+	check(parent->tryCaptureForkCredentials(captured) == -EBUSY && !captured,
+		"managed fork preparation refuses an unresolved exec checkout");
+	parent->_pendingExecAttempts.clear();
+	okay(parent->tryCaptureForkCredentials(captured), "captured state for failures");
+	for (int variant = 0; variant < 4; ++variant) {
+		Process child(&task.value); child.identity = 8; child.nativeID = 1902;
+		if (variant == 1) okay(child.attachDevelopmentFilesystem(context(authority), 0), "occupied child");
+		if (variant == 2) child._dead = true;
+		if (variant == 3) child._lastFilesystemAttachment = std::numeric_limits<uint64_t>::max();
+		FD client; auto reservation = ForkReservation::create(captured, client);
+		auto consumed = reservation->consume(client.fd(), child.id(), false);
+		DevelopmentHandle sentinel{9, 8, 7}; std::vector<DevelopmentHandle> output{sentinel};
+		if (variant == 0) failNextAllocation = true;
+		int result = child.installDevelopmentForkFilesystem(consumed.completion, output);
+		const int expected = variant == 0 ? -ENOMEM : variant == 1 ? -EBUSY : variant == 2 ? -ESRCH : -EOVERFLOW;
+		auto status = reservation->completionStatus(parent);
+		check(result == expected && output.size() == 1 && same(output[0], sentinel) && status &&
+			status->phase == ForkReservation::Phase::Failed && status->error == expected &&
+			consumed.completion.installed() == -EALREADY &&
+			child.installDevelopmentForkFilesystem(consumed.completion, output) == -EALREADY,
+			"allocation occupation death or epoch exhaustion cancels installation without output changes or replay");
+		if (variant == 1) okay(child.detachDevelopmentFilesystem(), "occupied child cleanup");
+	}
+	{
+		FD client; auto reservation = ForkReservation::create(captured, client);
+		{ auto consumed = reservation->consume(client.fd(), 1902, false); }
+		auto status = reservation->completionStatus(parent);
+		check(status && status->phase == ForkReservation::Phase::Failed && status->error == -ECANCELED,
+			"losing an unfinished completion cancels the prepared filesystem ownership");
+	}
+	{
+		FD client; auto reservation = ForkReservation::create(captured, client);
+		client = FD();
+		check(reservation->abandonIfUnreferenced() && reservation->completionStatus(parent)->phase == ForkReservation::Phase::Abandoned,
+			"closing the last reservation writer abandons its unconsumed managed snapshot");
+	}
+	captured.reset(); drainPreparedCleanup();
+	closeHandle(*parent, thread, opened); okay(parent->detachDevelopmentFilesystem(), "fork refusal detach");
+	okay(authority.close(), "fork refusal authority close");
+}
+
+void successfulExecFilesystem(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "process-exec-filesystem"); fixture.dir("work"); fixture.dir("override");
+	fixture.file("work/data", "WORK"); fixture.file("work/flagged", "FLAGGED");
+	fixture.file("override/data", "OVERRIDE");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "exec authority");
+	Task task; Process process(&task.value); auto thread = process.addThread();
+	okay(process.attachDevelopmentFilesystem(context(authority), 0027, 4), "exec filesystem attach");
+	okay(process.developmentFilesystemChdir(thread, "work"), "exec cwd");
+	DevelopmentHandle kept, flagged, directory;
+	okay(process.developmentFilesystemOpen(thread, "data", DataAccess::ReadWrite, false, kept), "exec kept descriptor");
+	okay(process.developmentFilesystemOpen(thread, "flagged", DataAccess::Read, true, flagged), "exec CLOEXEC descriptor");
+	okay(process.developmentFilesystemOpenDirectory(thread, ".", true, directory), "exec CLOEXEC directory");
+	ProcessOperation admitted;
+	okay(process._selectDevelopmentFilesystem(thread, &flagged, admitted), "admit before exec");
+	okay(process.developmentFilesystemChdir(thread, "/override", true), "exec old thread override");
+	std::vector<uint8_t> bytes;
+	RecordedStatus status{};
+	okay(process.developmentFilesystemReadSequential(thread, kept, 2, bytes), "exec cursor before checkout");
+	process._lastExecAttempt = 1; process._pendingExecAttempts.emplace(1, 0);
+	process.noteExecFailed(1);
+	check(process.closeOnExec(flagged) && readHandle(process, thread, flagged) == "FLAGGED",
+		"returning exec failure preserves the existing CLOEXEC entry");
+	process._lastExecAttempt = 2; process._pendingExecAttempts.emplace(2, 0);
+	DevelopmentHandle cancelledCwd;
+	check(process.cancelExecCheckout(process.eternalID(), 2) == 0 && process.closeOnExec(flagged) &&
+		process.developmentFilesystemOpen(thread, "data", DataAccess::Read, false, cancelledCwd) == 0 &&
+		readHandle(process, thread, cancelledCwd) == "OVERRIDE",
+		"acknowledged exec cancellation preserves managed descriptors and cwd selection");
+	closeHandle(process, thread, cancelledCwd);
+	// Exact completion preconditions, then a forced retirement allocation fault.
+	process._lastExecAttempt = 3; process._activeExecAttempt = 3;
+	check(process.completeExecReplacement(process.eternalID(), 3) == -EBUSY && process.closeOnExec(flagged),
+		"an unfinished replacement cannot consume close-on-exec state");
+	process._execReplacementReady = true;
+	check(process.completeExecReplacement(process.eternalID() + 1, 3) == -ESRCH &&
+		process.completeExecReplacement(process.eternalID(), 2) == -ESTALE && process.closeOnExec(flagged),
+		"foreign and stale exec completions leave the prepared descriptor table intact");
+	failNextAllocation = true; allocationFailureObserved = false;
+	int allocationResult = process.completeExecReplacement(process.eternalID(), 3);
+	const bool retirementAllocationFailed = allocationFailureObserved;
+	// A predecessor that does not prepare storage must reach the assertion;
+	// its still-armed injector must not escape into the diagnostic itself.
+	failNextAllocation = false;
+	check(allocationResult == -ENOMEM && retirementAllocationFailed && process._activeExecAttempt == 3 &&
+		process.closeOnExec(flagged) && process.execNotifications == 0,
+		"retirement storage failure preserves the active attempt and descriptor table for retry");
+	check(process.completeExecReplacement(process.eternalID(), 3) == 0 && process.execNotifications == 1 &&
+		process.developmentFilesystemRead(thread, flagged, 0, 1, bytes) == -EBADF &&
+		process.developmentFilesystemStatus(thread, directory, status) == -EBADF,
+		"the exact successful exec consumes both data and directory close-on-exec entries");
+	check(process.capturedRead(admitted, bytes) == 0 && std::string(bytes.begin(), bytes.end()) == "FLAGGED",
+		"an operation admitted before successful exec retains its own object grant");
+	admitted = ProcessOperation();
+	check(process.developmentFilesystemReadSequential(thread, kept, 2, bytes) == 0 &&
+		std::string(bytes.begin(), bytes.end()) == "RK",
+		"successful exec preserves non-CLOEXEC open descriptions and their cursor");
+	DevelopmentHandle relative;
+	check(process.developmentFilesystemOpen(thread, "data", DataAccess::Read, false, relative) == 0 &&
+		readHandle(process, thread, relative) == "WORK" && relative.serial > directory.serial,
+		"exec retires old thread cwd overrides while retaining process cwd and monotonic handle identity");
+	uint16_t previous = 0;
+	check(process.developmentFilesystemUmask(thread, 0022, previous) == 0 && previous == 0027 &&
+		process.completeExecReplacement(process.eternalID(), 3) == -ESTALE && process.execNotifications == 1,
+		"successful exec preserves umask and a replay cannot repeat completion");
+	closeHandle(process, thread, relative);
+	// An open admitted before checkout may finish, but cannot publish its slot
+	// after the exact exec commit has retired reserved predecessor entries.
+	NativeGate gate; nativeGate = &gate; int pendingResult = 1;
+	DevelopmentHandle pending{99, 88, 77}, sentinel = pending;
+	std::thread opening([&] { pendingResult = process.developmentFilesystemOpen(thread, "data", DataAccess::Read, false, pending); });
+	gate.wait(); process._lastExecAttempt = 4; process._activeExecAttempt = 4; process._execReplacementReady = true;
+	int completion = process.completeExecReplacement(process.eternalID(), 4);
+	gate.release(); opening.join();
+	check(completion == 0 && pendingResult == -ESTALE && same(pending, sentinel) &&
+		process.developmentFilesystemOpen(thread, "data", DataAccess::Read, false, relative) == 0,
+		"successful exec prevents delayed predecessor handle publication and releases its reserved slot");
+	closeHandle(process, thread, relative); closeHandle(process, thread, kept);
+	okay(process.detachDevelopmentFilesystem(), "exec filesystem detach");
+	okay(authority.close(), "exec authority close");
+}
+
 void typedReadonly(const std::string& base, const std::string& generationPath, const std::string& identifier,
 	NativeHandleProfile profile) {
 	Fixture fixture(base, "process-published-readonly");
@@ -652,6 +909,7 @@ int main(int argc, char** argv) {
 			ordinary(argv[1], config); pathnameOperations(argv[1], config); pairedAnchorAdmission(argv[1], config);
 			truncateDescriptions(argv[1], config); limitsAndIsolation(argv[1], config); coherentRetry(argv[1], config);
 			publicationAndFailures(argv[1], config); retainedThreadLifetime(argv[1], config);
+			preparedFork(argv[1], config); forkRefusalAndCancellation(argv[1], config); successfulExecFilesystem(argv[1], config);
 			typedReadonly(argv[1], argv[2], argv[3], profile);
 		}
 	} catch (const std::exception& error) {

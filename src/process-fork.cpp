@@ -5,8 +5,12 @@
 
 int DarlingServer::Process::tryCaptureForkCredentials(std::shared_ptr<const ForkCredentials>& output) {
 	output.reset();
+	// Declare retained filesystem ownership before the lock: capture failure
+	// and credential contention must retire it only after that lock releases.
+	std::shared_ptr<const Filesystem::ProcessState> filesystem;
 	std::shared_lock lock(_rwlock);
 	if (_dead || !_dtapeTask) return -ESRCH;
+	if (int error = _captureDevelopmentFilesystemForForkLocked(filesystem); error) return error;
 	// The native lock freezes both the selected task and the supplementary
 	// groups. Only a non-suspending task-lock attempt is allowed inside it.
 	auto groups = _groups;
@@ -30,7 +34,7 @@ int DarlingServer::Process::tryCaptureForkCredentials(std::shared_ptr<const Fork
 		Thread::postKernelCleanup(std::move(work));
 	});
 	output = std::make_shared<const ForkCredentials>(ForkCredentials{
-		values, std::move(groups), tainted, std::move(retained), std::move(parent)
+		values, std::move(groups), tainted, std::move(retained), std::move(parent), std::move(filesystem)
 	});
 	return 0;
 }

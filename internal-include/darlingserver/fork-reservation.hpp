@@ -11,6 +11,7 @@
 
 namespace DarlingServer {
 	class Process;
+	namespace Filesystem { class ProcessState; }
 
 	struct ForkCredentials {
 		const dtape_fork_credentials_t values;
@@ -24,6 +25,10 @@ namespace DarlingServer {
 		// that owned job, including control-block allocation failure unwinding.
 		const std::shared_ptr<dtape_task_t> parentTask;
 		const std::shared_ptr<Process> parentProcess;
+		// The explicit development attachment at capture time, if present.
+		// The table/context are immutable; open descriptions retain their shared
+		// cursors and status flags. No later parent lookup supplies this state.
+		const std::shared_ptr<const Filesystem::ProcessState> filesystem = {};
 	};
 
 	// A private, deliberately delegable authority to instantiate captured guest
@@ -80,9 +85,14 @@ namespace DarlingServer {
 
 		private:
 			friend class ForkReservation;
-			explicit Completion(std::shared_ptr<State> state) noexcept;
+			friend class Process;
+			explicit Completion(std::shared_ptr<State> state,
+				std::shared_ptr<const Filesystem::ProcessState> filesystem) noexcept;
+			int takeFilesystem(pid_t child, std::shared_ptr<const Filesystem::ProcessState>& output);
 			int finish(Phase phase, int error) noexcept;
 			std::shared_ptr<State> _state;
+			std::shared_ptr<const Filesystem::ProcessState> _filesystem;
+			bool _filesystemTaken = false;
 		};
 		struct Consumption {
 			ConsumeResult result;
