@@ -488,6 +488,26 @@ add_test(NAME darlingserver_filesystem_capabilities
 	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-filesystem-capabilities.sh" "${CMAKE_CXX_COMPILER}")
 set_tests_properties(darlingserver_filesystem_capabilities PROPERTIES TIMEOUT 30)
 
+# Development-only retained native objects, explicit records and bounded
+# namespace operations. These do not activate guest filesystem authority.
+dserver_host_test(filesystem_records TEMP_DIR SOURCES ${host}/filesystem_records_test.cpp
+	${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+# The accounting control includes the actual authority implementation body.
+dserver_host_test(filesystem_account SOURCES ${host}/filesystem_account_test.cpp
+	${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+foreach(topic filesystem_authority filesystem_path_bound)
+	dserver_host_test(${topic} TEMP_DIR SOURCES ${host}/${topic}_test.cpp
+		${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+endforeach()
+foreach(topic filesystem_records filesystem_account filesystem_authority filesystem_path_bound)
+	target_compile_options(dserver_${topic}_test PRIVATE -Wall -Wextra -Werror)
+	if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
+		target_include_directories(dserver_${topic}_test PRIVATE ${OPENSSL_INCLUDE_DIR})
+	endif()
+	target_link_libraries(dserver_${topic}_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+	set_tests_properties(darlingserver_${topic} PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+endforeach()
+
 # Current-Process credential snapshots and the basic process-info transport.
 add_custom_command(
 	OUTPUT ${gen}/process_info_snapshot.inc ${gen}/process_info_call.inc

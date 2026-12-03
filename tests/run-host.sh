@@ -46,6 +46,9 @@
 #              <source-root>/src/thread.cpp (tests/host/microthread-inc.sh) and migrates a microthread across OS threads.
 #   iosurface_registry  links <source-root>/src/iosurface.cpp, compiled unchanged.
 #   platform_identity  links <source-root>/src/platform-identity.cpp, compiled unchanged, and the host's libcrypto.
+#   filesystem_authority runs the single standalone aggregate covering actual records,
+#              accounting, native authority operations and accumulated path-bound controls.
+#              FILESYSTEM_AUTHORITY_SANITIZE=1 enables that runner's ASan/UBSan build.
 #   code_signing  links <source-root>/src/code-signing.cpp and trust-store.cpp with the parser and runs
 #              against tests/fixtures/codesign; also checks what tools/dc-trustcache.py writes.
 #   codesign   links <source-root>/src/codesign (the code signature parser), compiled unchanged, the host's
@@ -65,6 +68,11 @@ trap 'rm -rf "$work"' EXIT
 
 flags="-std=c++17 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined -I$root/internal-include"
 case $test in
+	filesystem_authority)
+		# Keep one aggregate standalone entry; CTest registers its four binaries.
+		sh "$here/run-filesystem-authority.sh" "$root"
+		exit $?
+		;;
 	registry)
 		registry_flags=
 		if grep -q 'BeforePublication' "$root/internal-include/darlingserver/registry.hpp"; then

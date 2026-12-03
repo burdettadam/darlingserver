@@ -1,0 +1,190 @@
+{
+  "schema": 2,
+  "scope": "Development-only managed native subtree component; no production activation, trusted-generation admission, guest/package/backend qualification or crash-recovery claim",
+  "source_stable_runs": {
+    "scope": "Corrected development-only component; ordinary actual-native operations and codec/accounting controls separately labeled; no guest/package/backend/production qualification",
+    "results": [
+      {
+        "variant": "ordinary",
+        "started_utc": "2026-12-03T12:31:17.772352+00:00",
+        "elapsed_seconds": 26.203,
+        "command": [
+          "sh",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/tests/run-filesystem-authority.sh"
+        ],
+        "environment_overrides": {
+          "TMPDIR": "/workspace/scratch/4f20db6481f9",
+          "FILESYSTEM_AUTHORITY_SANITIZE": "0"
+        },
+        "returncode": 0,
+        "source_stable": true,
+        "new_files_sha256": {
+          "internal-include/darlingserver/filesystem-authority.hpp": "348270179ea4229b1c99bdaaa248f586ea19a73e854aeca2d594207e3f3d70d8",
+          "internal-include/darlingserver/filesystem-records.hpp": "3e78e044b3e5c9b26a1c3fa5cd5ebd64e866225306ded6a94446ed4eb0f3f071",
+          "src/filesystem-authority.cpp": "bd27b04d46ab506548c0a9dc95135617e23721cea76e9680b94e79daf12041a5",
+          "src/filesystem-records.cpp": "583bb6e78b149ae26a7fcf23124e6bf43767a697486a39294b839f26ef915005",
+          "tests/filesystem-authority.md": "6abf7ee8929e94340c9c020954716bf335d0a99ac032bb15073e306f95f7cc0a",
+          "tests/host/filesystem_authority_support.hpp": "43552c20065de85f1395472c3320ac083837d049c4abf4b7732fe7e8e9fdf578",
+          "tests/host/filesystem_records_test.cpp": "7a7e9a144c33b05d885fdc64155617eedab1eed20ddfbfa809df707563e57b58",
+          "tests/host/filesystem_account_test.cpp": "afe698e30ccb335e4dde35861633b5f223b54a9f412cfcf7793111ffa5dad8df",
+          "tests/host/filesystem_authority_test.cpp": "b614a1a99a5112cf0653da89c7655434289c39df6a55f3540cb0442315e6f299",
+          "tests/run-filesystem-authority.sh": "3b63fda1800c693d27e251d33c93af8afa4eda2b83bb44075bbf25fb21514d5d",
+          "tests/host/filesystem_path_bound_test.cpp": "f75701f4ba9e3fb38a699c1771666aec46aba7d076b7263d2f57284d66015c45"
+        },
+        "dependency_sha256": {
+          "internal-include/darlingserver/utility.hpp": "3993e5d90df85686b639d40f99fd85686f474d1dc312d7dc9a4d24b12abc05a5",
+          "src/utility.cpp": "1c637278deb21834bef227412b6be2bab6a5bbb8003364673d0c04490442c095"
+        },
+        "counts": {
+          "records": 47,
+          "accounting_body": 2,
+          "native_authority": 124,
+          "fresh_exec_resume": 1,
+          "native_path_bounds": 30
+        },
+        "log_sha256": "7e3daf2e0a12322ae67d521ff2a690bafecc9d6bda614f93693d2d22a44067e8",
+        "native_handle_receipts": [
+          "NATIVE_HANDLE: subject=. type=1 bytes=8 live_mount=214",
+          "NATIVE_HANDLE: subject=regular type=1 bytes=8 live_mount=214",
+          "NATIVE_HANDLE: subject=symlink type=1 bytes=8 live_mount=214"
+        ]
+      },
+      {
+        "variant": "asan-ubsan",
+        "started_utc": "2026-12-03T12:31:43.976619+00:00",
+        "elapsed_seconds": 48.308,
+        "command": [
+          "sh",
+          "/workspace/scratch/8c7f57c41726/darling/src/external/darlingserver/tests/run-filesystem-authority.sh"
+        ],
+        "environment_overrides": {
+          "TMPDIR": "/workspace/scratch/4f20db6481f9",
+          "FILESYSTEM_AUTHORITY_SANITIZE": "1",
+          "ASAN_OPTIONS": "detect_leaks=0"
+        },
+        "returncode": 0,
+        "source_stable": true,
+        "new_files_sha256": {
+          "internal-include/darlingserver/filesystem-authority.hpp": "348270179ea4229b1c99bdaaa248f586ea19a73e854aeca2d594207e3f3d70d8",
+          "internal-include/darlingserver/filesystem-records.hpp": "3e78e044b3e5c9b26a1c3fa5cd5ebd64e866225306ded6a94446ed4eb0f3f071",
+          "src/filesystem-authority.cpp": "bd27b04d46ab506548c0a9dc95135617e23721cea76e9680b94e79daf12041a5",
+          "src/filesystem-records.cpp": "583bb6e78b149ae26a7fcf23124e6bf43767a697486a39294b839f26ef915005",
+          "tests/filesystem-authority.md": "6abf7ee8929e94340c9c020954716bf335d0a99ac032bb15073e306f95f7cc0a",
+          "tests/host/filesystem_authority_support.hpp": "43552c20065de85f1395472c3320ac083837d049c4abf4b7732fe7e8e9fdf578",
+          "tests/host/filesystem_records_test.cpp": "7a7e9a144c33b05d885fdc64155617eedab1eed20ddfbfa809df707563e57b58",
+          "tests/host/filesystem_account_test.cpp": "afe698e30ccb335e4dde35861633b5f223b54a9f412cfcf7793111ffa5dad8df",
+          "tests/host/filesystem_authority_test.cpp": "b614a1a99a5112cf0653da89c7655434289c39df6a55f3540cb0442315e6f299",
+          "tests/run-filesystem-authority.sh": "3b63fda1800c693d27e251d33c93af8afa4eda2b83bb44075bbf25fb21514d5d",
+          "tests/host/filesystem_path_bound_test.cpp": "f75701f4ba9e3fb38a699c1771666aec46aba7d076b7263d2f57284d66015c45"
+        },
+        "dependency_sha256": {
+          "internal-include/darlingserver/utility.hpp": "3993e5d90df85686b639d40f99fd85686f474d1dc312d7dc9a4d24b12abc05a5",
+          "src/utility.cpp": "1c637278deb21834bef227412b6be2bab6a5bbb8003364673d0c04490442c095"
+        },
+        "counts": {
+          "records": 47,
+          "accounting_body": 2,
+          "native_authority": 124,
+          "fresh_exec_resume": 1,
+          "native_path_bounds": 30
+        },
+        "log_sha256": "7e3daf2e0a12322ae67d521ff2a690bafecc9d6bda614f93693d2d22a44067e8",
+        "native_handle_receipts": [
+          "NATIVE_HANDLE: subject=. type=1 bytes=8 live_mount=214",
+          "NATIVE_HANDLE: subject=regular type=1 bytes=8 live_mount=214",
+          "NATIVE_HANDLE: subject=symlink type=1 bytes=8 live_mount=214"
+        ]
+      }
+    ],
+    "server_base_commit": "24af312792548551006c1666fb56f2e4a1174b6a",
+    "compiler": "c++ (Debian 14.2.0-19) 14.2.0"
+  },
+  "independent_review_correction": {
+    "finding": "Accumulated relative path bound was enforced by scan but not record validation or pre-native namespace mutation admission. Directory depth65 also reached staging before refusal.",
+    "shared_bound_bytes": 4096,
+    "preserved_unpublished_candidate": {
+      "manifest_sha256": "376820be07dd67850cde7254a36e3ecf00df264e9e5bdf4d095eb67f48e17ede",
+      "files": 11,
+      "original_controls_passed": 174,
+      "original_receipt_sha256": "908d8b5dbaab86539103652ceaf308d72f82932af6fa942da735e4628bbb062c"
+    },
+    "exact_candidate_replay": {
+      "receipt_sha256": "198aabab1113f84226c314b2650181f94ae5bda20515c67e21fae9de9a195ad2",
+      "before_passed": 9,
+      "before_failed": 21,
+      "before_exit_status": 1,
+      "after_passed": 30,
+      "after_failed": 0,
+      "after_exit_status": 0,
+      "source_bound": true
+    },
+    "contract": "4096-byte paths remain valid. 4097-byte aliases and moved descendants refuse before native effects. Directory depth65 refuses before staging. Reads/mutations remain available after valid refusal; confirmed close and explicit resume succeed."
+  },
+  "historical_supporting_evidence": {
+    "ordinary_log": {
+      "file": "final-controls.log",
+      "sha256": "2a2afdf5720240e649aa42a87eb2ed0593415c4f3beed29699b5353edaddbe30"
+    },
+    "asan_ubsan": {
+      "file": "asan-ubsan-controls.log",
+      "sha256": "611ea73fbc1e6a57c724cd2b1acf1685c5c683f6bbac94152ecd473453f18d50",
+      "exit_status": 0,
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=0",
+        "FILESYSTEM_AUTHORITY_SANITIZE": "1"
+      },
+      "controls_passed": 174,
+      "limit": "Actual ASan and UBSan only. LeakSanitizer unavailable under traced execution."
+    },
+    "leak_sanitizer_unavailable": {
+      "file": "sanitized-controls.log",
+      "sha256": "fce252a98471cc6ee028161c5a71c5be8b5846bb71e8c7127ad66b2241aae0b6",
+      "exit_status": 1,
+      "observation": "LeakSanitizer fatal: does not work under ptrace; no leak-pass claim."
+    },
+    "unpublished_draft_account": {
+      "receipt": "unpublished-account-draft/discriminating-control.json",
+      "sha256": "84a7abe57c34804f496efd692fe7e21dbae11918f03c772b8073c1267b804671",
+      "draft_source_sha256": "66262ff1f90e80d56d2c3de1f3d66d5ec2e481f9487411df6f478f5c71f4db83",
+      "draft_control_exit_status": 1,
+      "draft_controls_passed": 0,
+      "draft_controls_total": 2,
+      "corrected_control_exit_status": 0,
+      "corrected_controls_passed": 2,
+      "scope": "Exact production-body replay of an unpublished in-progress draft; synthetic opaque keys test ordering only, not native identity"
+    }
+  },
+  "hosted_native_contract_preserved": {
+    "source": "9729c2a19a191e4065b97828339d4b5dbf9f03db",
+    "run": "47093639026:1",
+    "job": "144208765685",
+    "required_features_passed": 25,
+    "required_features_total": 27,
+    "remaining_failures": [
+      "native_modes_and_owners_preserved_across_remount",
+      "native_object_metadata_matches_fixed_operations"
+    ],
+    "component_claim": "Logical accounting does not change or waive either existing native requirement."
+  },
+  "publication_state": "Development component and four actual CTest registrations prepared; one aggregate host entry. No production executable/startup registration and no publication by the author.",
+  "sanitizer_limit": "Corrected204-control ASan/UBSan run passed with detect_leaks=0; LeakSanitizer remains unavailable under traced execution, never counted as passing.",
+  "registration": {
+    "ctest_names": [
+      "darlingserver_filesystem_account",
+      "darlingserver_filesystem_authority",
+      "darlingserver_filesystem_path_bound",
+      "darlingserver_filesystem_records"
+    ],
+    "ctest_passed": 4,
+    "internal_controls_passed": 204,
+    "server_base_commit": "5fe02e1f8ee25f76b2b8cd4d40672e728da06459",
+    "registration_receipt_sha256": "8ac81335deec2b83fa20eb51a3e9665784589551dde4c3531a4a57f298bad100",
+    "registered_source_sha256": {
+      "tests/CMakeLists.txt": "c486bdffe450a81a8f99eb6ba28f1e9c2236b8642d3017e674946f8e234ff2c3",
+      "tests/run-host.sh": "bbc819ebc6919245cd0cb30701684d49650515d039ff018a6df873194b0242d2"
+    },
+    "evidence": "tools/upstream-sudo/local-evidence/filesystem-authority-2026-12-03/registration/receipt.json in the parent repository",
+    "aggregate_standalone_entry": "tests/run-host.sh filesystem_authority -> tests/run-filesystem-authority.sh",
+    "verification": "Four selected actual CTests executed once. Existing source-bound ordinary and ASan/UBSan aggregate results retained. No unrelated tests run."
+  }
+}

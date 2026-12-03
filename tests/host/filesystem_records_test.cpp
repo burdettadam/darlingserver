@@ -1,0 +1,134 @@
+// Real record publication controls. Opaque keys in codec-only controls are
+// explicitly synthetic byte strings, not claims about a mounted filesystem.
+#include "filesystem_authority_support.hpp"
+#include <openssl/evp.h>
+#include <sys/file.h>
+using namespace ComponentTest;
+
+static Key key(uint8_t value) {
+	auto config = volume(); return Key{config.volume, config.generation, 77, {0x00, value, 0xff}};
+}
+static Snapshot snapshot() {
+	auto config = volume(); Snapshot value;
+	value.volume = config.volume; value.generation = config.generation; value.root = key(3); value.sequence = 1; value.clean = true;
+	value.records = {{key(1), metadata(Kind::Directory), 3}, {key(2), metadata(Kind::Directory), 2},
+		{key(3), metadata(Kind::Directory), 3}, {key(4), metadata(Kind::Regular), 2}, {key(5), metadata(Kind::Symlink), 1}};
+	value.edges = {{key(1), "sub", key(2)}, {key(2), "file", key(4)}, {key(3), "alias", key(4)},
+		{key(3), "dir", key(1)}, {key(3), "symlink", key(5)}};
+	return value;
+}
+static void digest(std::vector<uint8_t>& bytes) {
+	unsigned size = 0; require(bytes.size() >= 32 && EVP_Digest(bytes.data(), bytes.size() - 32,
+		bytes.data() + bytes.size() - 32, &size, EVP_sha256(), nullptr) == 1 && size == 32, "fixture digest");
+}
+static void codec() {
+	auto original = snapshot(); std::vector<uint8_t> encoded;
+	check(validate(original) == 0 && encode(original, encoded) == 0, "bounded canonical record graph encodes");
+	Snapshot decoded; check(decode(encoded, decoded) == 0 && decoded.edges == original.edges && decoded.root == original.root &&
+		decoded.records[3].metadata == original.records[3].metadata && decoded.records[3].logicalLinks == 2,
+		"full opaque bytes and explicit metadata round-trip");
+	auto different = key(4); different.bytes.push_back(0); check(different != key(4), "opaque key length is part of identity");
+	different = key(4); different.type++; check(different != key(4), "opaque handle type is part of identity");
+	different = key(4); different.generation[31] ^= 1; check(different != key(4), "immutable generation is part of identity");
+	different = key(4); different.volume[15] ^= 1; check(different != key(4), "volume domain is part of identity");
+	different = key(4); different.bytes.back() ^= 1; check(different != key(4), "all opaque handle bytes are compared");
+	auto damaged = encoded; damaged[30] ^= 1;
+	decoded.sequence = 999; check(decode(damaged, decoded) == -EBADMSG && decoded.sequence == 999,
+		"digest failure preserves output snapshot");
+	damaged = encoded; damaged[16] = 2; digest(damaged);
+	check(decode(damaged, decoded) == -EINVAL, "noncanonical clean flag refuses even with valid digest");
+	damaged = encoded; damaged[17] = 2; digest(damaged);
+	check(decode(damaged, decoded) == -EINVAL, "noncanonical immutable read-only flag refuses");
+	damaged = encoded; damaged.insert(damaged.end() - 32, 0); digest(damaged);
+	check(decode(damaged, decoded) == -EINVAL, "trailing record bytes refuse");
+	damaged.assign(encoded.begin(), encoded.begin() + 127);
+	check(decode(damaged, decoded) == -EINVAL, "truncated record refuses");
+	auto value = original; value.records[3].metadata.uid = UINT32_MAX;
+	check(validate(value) == -EINVAL, "all-ones owner is not a persistent credential");
+	value = original; value.records[3].metadata.gid = UINT32_MAX;
+	check(validate(value) == -EINVAL, "all-ones group is not a persistent credential");
+	value = original; value.records[3].metadata.contentRevision = 0;
+	check(validate(value) == -EINVAL, "content revision zero refuses");
+	value = original; value.records[3].metadata.mode = 010000;
+	check(validate(value) == -EINVAL, "record mode outside public permission bits refuses");
+	value = original; value.records[3].logicalLinks = 88;
+	check(validate(value) == -EINVAL, "logical count must match managed namespace edges");
+	value = original; value.edges.push_back(value.edges.back());
+	check(validate(value) == -EINVAL, "duplicate parent/name edge refuses");
+	value = original; value.edges[0].name = "../escape";
+	check(validate(value) == -EINVAL, "edge is one component, not a guest path");
+	value = original; value.records[0].key.bytes.resize(maxHandleBytes + 1);
+	check(validate(value) == -EINVAL, "oversized key refuses");
+	value = original; value.records[0].key.generation[0] ^= 1;
+	check(validate(value) == -EINVAL, "mixed-generation records refuse");
+	value = original; value.edges[0].target = value.root;
+	check(validate(value) == -EINVAL, "root cannot acquire an incoming alias");
+	value = original; value.edges.erase(value.edges.begin() + 3); value.records[0].logicalLinks = 0; value.records[2].logicalLinks = 2; value.clean = false;
+	check(validate(value) != 0, "orphan directory cannot own live descendants");
+	value = original; value.records.push_back({key(6), metadata(Kind::Regular), 0});
+	check(validate(value) == -EINVAL, "clean checkpoint cannot retain an unreachable object");
+	value.clean = false; check(validate(value) == 0, "active checkpoint may retain open-unlinked objects");
+	std::vector<uint8_t> unchanged{1, 2, 3}; value.records[0].metadata.uid = UINT32_MAX;
+	check(encode(value, unchanged) == -EINVAL && unchanged == std::vector<uint8_t>({1, 2, 3}), "encode refusal preserves caller bytes");
+}
+static void publications(const std::string& base) {
+	Fixture fixture(base, "record-store"); Store store;
+	okay(Store::openAt(fixture.store.fd(), true, {}, store), "open fresh record store");
+	Store collision; int error = Store::openAt(fixture.store.fd(), false, {}, collision);
+	check(error == -EWOULDBLOCK || error == -EAGAIN, "second independent owner cannot lock the active record store");
+	auto value = snapshot(); okay(store.publish(value), "publish actual record file");
+	struct stat native = nativeStat(fixture.store.fd(), "records");
+	check(S_ISREG(native.st_mode) && (native.st_mode & 07777) == 0600 && native.st_uid == geteuid() && native.st_nlink == 1,
+		"record publication has bounded private regular-file backing");
+	Snapshot loaded; check(store.read(loaded) == 0 && loaded.sequence == 1, "actual record file reads complete snapshot");
+	value.sequence = 2; value.clean = false; okay(store.publish(value), "replace record file");
+	check(store.read(loaded) == 0 && loaded.sequence == 2 && !loaded.clean && store.publicationRenamed(),
+		"atomic replacement exposes the new complete active snapshot");
+	store = Store(); okay(Store::openAt(fixture.store.fd(), false, {}, store), "reopen actual store");
+	check(store.read(loaded) == 0 && loaded.sequence == 2, "record snapshot survives descriptor retirement");
+	store = Store();
+	require(linkat(fixture.store.fd(), "records", fixture.hidden.fd(), "record-alias", 0) == 0, "record hardlink negative");
+	okay(Store::openAt(fixture.store.fd(), false, {}, store), "open hardlinked store");
+	check(store.read(loaded) == -EPERM, "record file with another native name refuses");
+	store = Store();
+
+	Fixture residue(base, "record-pending");
+	FD pending(openat(residue.store.fd(), "records.pending", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+	require(pending.fd() >= 0, "pending residue negative");
+	check(Store::openAt(residue.store.fd(), false, {}, store) == -EUCLEAN, "pending publication residue is not repaired implicitly");
+	Fixture symlink(base, "record-symlink");
+	require(symlinkat("../hidden/target", symlink.store.fd(), "records") == 0, "record symlink negative");
+	okay(Store::openAt(symlink.store.fd(), false, {}, store), "open symlink store");
+	check(store.read(loaded) == -ELOOP, "record file name is never followed through a symlink");
+	store = Store();
+	Fixture corrupt(base, "record-corrupt");
+	okay(Store::openAt(corrupt.store.fd(), true, {}, store), "open corrupt-negative store");
+	okay(store.publish(value), "publish corruption negative"); store = Store();
+	FD fd(openat(corrupt.store.fd(), "records", O_WRONLY | O_NOFOLLOW | O_CLOEXEC)); require(fd.fd() >= 0, "open corruption negative");
+	uint8_t invalid = 0x7f; require(pwrite(fd.fd(), &invalid, 1, 30) == 1, "corrupt fixture byte");
+	okay(Store::openAt(corrupt.store.fd(), false, {}, store), "open damaged snapshot");
+	check(store.read(loaded) == -EBADMSG, "corrupt persisted bytes refuse instead of becoming defaults");
+}
+static void failedPublications(const std::string& base) {
+	const std::pair<FaultPoint, const char*> points[] = {{FaultPoint::RecordWrite, "write"}, {FaultPoint::RecordWritten, "written"},
+		{FaultPoint::RecordSync, "file-sync"}, {FaultPoint::RecordRename, "rename"}, {FaultPoint::RecordRenamed, "renamed"}, {FaultPoint::StoreSync, "directory-sync"}};
+	for (auto point : points) {
+		Fixture fixture(base, std::string("record-fault-") + point.second); auto fault = std::make_shared<OneFault>(); Store store;
+		okay(Store::openAt(fixture.store.fd(), true, fault, store), "fault record store");
+		auto old = snapshot(); okay(store.publish(old), "fault initial snapshot");
+		auto next = old; next.sequence++; next.clean = false; fault->arm(point.first);
+		int error = store.publish(next); bool renamed = store.publicationRenamed();
+		check(error == -EIO && fault->hits == 1, std::string("publication boundary reports failure: ") + point.second);
+		store = Store(); Store reopened;
+		int reopen = Store::openAt(fixture.store.fd(), false, {}, reopened); Snapshot visible;
+		if (renamed) check(reopen == 0 && reopened.read(visible) == 0 && visible.sequence == next.sequence,
+			std::string("after-rename failure retains complete new bytes: ") + point.second);
+		else check(reopen == -EUCLEAN, std::string("before-rename residue refuses implicit replay: ") + point.second);
+	}
+}
+int main(int argc, char** argv) {
+	require(argc == 2 && geteuid() != 0, "ordinary private-directory invocation"); alarm(30);
+	try { codec(); publications(argv[1]); failedPublications(argv[1]); }
+	catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
+	return finish("filesystem records");
+}

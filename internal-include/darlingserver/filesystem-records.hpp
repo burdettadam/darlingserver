@@ -1,0 +1,111 @@
+#ifndef _DARLINGSERVER_FILESYSTEM_RECORDS_HPP_
+#define _DARLINGSERVER_FILESYSTEM_RECORDS_HPP_
+
+#include <darlingserver/utility.hpp>
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace DarlingServer::Filesystem::Records {
+
+using VolumeId = std::array<uint8_t, 16>;
+using GenerationId = std::array<uint8_t, 32>;
+
+// Complete opaque identity. Names, native owners, inode numbers and a mount ID
+// never replace this key. The IDs are explicit component inputs, not proof of
+// trusted image admission. No production authority is created by this module.
+struct Key {
+	VolumeId volume{};
+	GenerationId generation{};
+	int32_t type = 0;
+	std::vector<uint8_t> bytes;
+	bool operator==(const Key& other) const;
+	bool operator!=(const Key& other) const { return !(*this == other); }
+	bool operator<(const Key& other) const;
+};
+
+enum class Kind : uint8_t { Regular = 1, Directory = 2, Symlink = 3 };
+struct Metadata {
+	Kind kind;
+	uint32_t uid;
+	uint32_t gid;
+	uint16_t mode;
+	uint64_t contentRevision;
+	bool operator==(const Metadata& other) const;
+};
+struct Record {
+	Key key;
+	Metadata metadata;
+	uint64_t logicalLinks;
+};
+struct Edge {
+	Key parent;
+	std::string name;
+	Key target;
+	bool operator==(const Edge& other) const;
+	bool operator<(const Edge& other) const;
+};
+struct Snapshot {
+	VolumeId volume{};
+	GenerationId generation{};
+	Key root;
+	uint64_t sequence = 0;
+	bool clean = false;
+	bool readOnly = false;
+	std::vector<Record> records;
+	std::vector<Edge> edges;
+};
+
+constexpr size_t maxObjects = 1024;
+constexpr size_t maxEdges = 4096;
+constexpr size_t maxBytes = 4 * 1024 * 1024;
+constexpr size_t maxHandleBytes = 256;
+constexpr unsigned maxDepth = 64;
+constexpr size_t maxRelativePathBytes = 4096;
+
+bool validName(const std::string& name);
+bool validKey(const Key& key);
+int captureKey(int borrowedFd, const VolumeId& volume, const GenerationId& generation,
+	Key& output, uint64_t& liveMountId);
+// Preflight one prospective edge against an existing valid graph, before an
+// object has a native key. Whole candidate-graph validation remains required.
+int validateChildPath(const Snapshot& snapshot, const Key& parent, const std::string& name, bool directory);
+int validate(const Snapshot& snapshot);
+int encode(const Snapshot& snapshot, std::vector<uint8_t>& output);
+int decode(const std::vector<uint8_t>& bytes, Snapshot& output);
+
+// Per-instance component control only; no process-global syscall replacement.
+// A failure is a negative native errno. Callbacks must not reenter the volume.
+enum class FaultPoint { RecordWrite, RecordWritten, RecordSync, RecordRename,
+	RecordRenamed, StoreSync, BeforeNativeMutation, AfterNativeMutation, NativeSync };
+class Faults {
+public:
+	virtual ~Faults() = default;
+	virtual int at(FaultPoint point) noexcept = 0;
+};
+
+// Bounded atomic snapshot publication, not a transaction over native data and
+// records and not a trusted metadata publisher. The ordinary owner can tamper
+// with its store. Production protection/admission remains unavailable.
+class Store {
+	FD _directory;
+	FD _current;
+	std::shared_ptr<Faults> _faults;
+	bool _publicationRenamed = false;
+public:
+	Store() = default;
+	Store(Store&&) = default;
+	Store& operator=(Store&&) = default;
+	Store(const Store&) = delete;
+	Store& operator=(const Store&) = delete;
+	static int openAt(int borrowedDirectory, bool fresh, std::shared_ptr<Faults> faults, Store& output);
+	int read(Snapshot& output);
+	int publish(const Snapshot& snapshot);
+	int fault(FaultPoint point) const noexcept;
+	bool publicationRenamed() const noexcept { return _publicationRenamed; }
+};
+
+}
+#endif
