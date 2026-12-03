@@ -144,6 +144,11 @@ add_executable(darlingserver
 	src/filesystem-object.cpp
 	src/startup-directories.cpp
 	src/guest-metadata.cpp
+	src/image-generation.cpp
+	src/filesystem-records.cpp
+	src/filesystem-authority.cpp
+	src/filesystem-path-context.cpp
+	src/filesystem-path-resolver.cpp
 	src/protected-installation.cpp
 	src/readable-object.cpp
 	src/run-mode.cpp

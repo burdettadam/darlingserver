@@ -2,12 +2,14 @@
 #define _DARLINGSERVER_FILESYSTEM_AUTHORITY_HPP_
 
 #include <darlingserver/filesystem-records.hpp>
+#include <functional>
 #include <memory>
 #include <optional>
 
 namespace DarlingServer::Filesystem {
 struct AuthorityState;
 struct AuthorityReference;
+class PublishedGeneration;
 
 // Internal inputs only. A later authenticated adapter must sample Process
 // credentials before acquiring the volume lock. No RPC accepts this struct.
@@ -57,6 +59,9 @@ public:
 // unsupported and detected mismatches withdraw reads as well as mutations.
 class FilesystemAuthority {
 	std::shared_ptr<AuthorityState> _state;
+	static int seedDevelopmentBound(int root, int stage, int store, const ComponentVolume& volume,
+		const std::vector<ExplicitSeed>& seeds, const std::vector<Records::Key>& expectedKeys,
+		std::function<int()> revalidate, std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output);
 	int createImpl(const RecordedReference& directory, const std::string& name,
 		const OperationCredentials& credentials, Records::Kind kind, uint16_t mode,
 		const std::string& symlinkTarget, DataAccess initialAccess, RecordedReference& output, bool retained);
@@ -77,6 +82,14 @@ public:
 		std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output);
 	static int resumeDevelopment(int borrowedRoot, int borrowedPrivateStage, int borrowedStore,
 		const ComponentVolume& volume, std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output);
+	// Fresh-only, read-only development join. The exact root and declarations
+	// come from one retained published input; no alternate root is accepted.
+	// A production generation cannot use this route. There is deliberately no
+	// typed generation resume until the exact manifest binding is persisted.
+	static int seedDevelopmentGeneration(const PublishedGeneration& generation,
+		int borrowedPrivateStage, int borrowedStore, const Records::VolumeId& volume,
+		Records::NativeHandleProfile profile, std::shared_ptr<Records::Faults> faults,
+		FilesystemAuthority& output);
 	static int productionActivationStatus() noexcept;
 	ComponentState state() const noexcept;
 	CloseStatus closeStatus() const noexcept;

@@ -166,6 +166,9 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 	FD rootDirectory, stagingDirectory;
 	uint64_t mountId = 0;
 	Nodes nodes;
+	// Nonempty only for the typed fresh published-generation constructor.
+	// Retains that input's read-only pins and exact content binding through close.
+	std::function<int()> revalidateImage;
 
 	template<class Function> int perform(Function function) {
 		std::lock_guard<std::mutex> lock(mutex);
@@ -341,11 +344,15 @@ AuthorityReference::~AuthorityReference() { --owner->issued; }
 
 namespace {
 int construct(int root, int stage, int store, const ComponentVolume& configuration,
-	const std::vector<ExplicitSeed>* seeds, std::shared_ptr<Faults> faults, std::shared_ptr<AuthorityState>& output) {
+	const std::vector<ExplicitSeed>* seeds, std::shared_ptr<Faults> faults, std::shared_ptr<AuthorityState>& output,
+	const std::vector<Key>* expectedKeys = nullptr, std::function<int()> revalidate = {}) {
 	try {
 		if (!validNativeHandleProfile(configuration.handleProfile)) return -EINVAL;
+		if (expectedKeys && (!seeds || !configuration.readOnly || expectedKeys->size() != seeds->size() || !revalidate)) return -EINVAL;
 		if (!getuid() || getuid() != geteuid() || !getgid() || getgid() != getegid()) return -EPERM;
 		auto state = std::make_shared<AuthorityState>(); state->configuration = configuration;
+		state->revalidateImage = std::move(revalidate);
+		if (state->revalidateImage) { int error = state->revalidateImage(); if (error) return error; }
 		int error = privateDirectory(root, state->rootDirectory); if (error) return error;
 		error = privateDirectory(stage, state->stagingDirectory); if (error) return error;
 		error = distinctDirectories(state->rootDirectory.fd(), state->stagingDirectory.fd(), store); if (error) return error;
@@ -373,9 +380,12 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 		if (seeds) {
 			if (seeds->size() != paths.size() || seeds->empty()) return -ENODATA;
 			std::set<std::string> declared; std::map<Key, Metadata> metadata;
+			size_t index = 0;
 			for (const auto& seed : *seeds) {
 				auto found = paths.find(seed.path);
 				if (found == paths.end() || !declared.insert(seed.path).second || seed.metadata.kind != state->nodes.at(found->second)->kind) return -EINVAL;
+				if (expectedKeys && (*expectedKeys)[index] != found->second) return -ESTALE;
+				++index;
 				auto inserted = metadata.emplace(found->second, seed.metadata);
 				if (!inserted.second && !(inserted.first->second == seed.metadata)) return -EINVAL;
 			}
@@ -398,10 +408,25 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 		}
 		// A persisted active session encloses every operation. Restart requires a
 		// later successful orderly-close checkpoint, even if no operation ran.
+		if (state->revalidateImage) { error = state->revalidateImage(); if (error) return error; }
 		error = state->store.publish(state->snapshot); if (error) return error;
+		// A change after publication must not expose authority. Leave the active
+		// checkpoint in place: generic resume refuses it, and no cleanup guesses
+		// remove a caller-owned record file after the publication boundary.
+		if (state->revalidateImage) { error = state->revalidateImage(); if (error) return error; }
 		output = std::move(state); return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }
+}
+
+int FilesystemAuthority::seedDevelopmentBound(int root, int stage, int store, const ComponentVolume& volume,
+	const std::vector<ExplicitSeed>& seeds, const std::vector<Records::Key>& expectedKeys,
+	std::function<int()> revalidate, std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output) {
+	if (output._state && output._state->phase != ComponentState::Closed) return -EBUSY;
+	std::shared_ptr<AuthorityState> state;
+	int error = construct(root, stage, store, volume, &seeds, std::move(faults), state, &expectedKeys, std::move(revalidate));
+	if (!error) output._state = std::move(state);
+	return error;
 }
 
 int FilesystemAuthority::seedDevelopment(int root, int stage, int store, const ComponentVolume& volume,
@@ -874,15 +899,24 @@ int FilesystemAuthority::close() {
 		}
 		std::vector<std::string> staged; error = names(_state->stagingDirectory.fd(), staged); if (error) return _state->poison(error);
 		if (!staged.empty()) return _state->poison(-EUCLEAN);
+		if (_state->revalidateImage) { error = _state->revalidateImage(); if (error) return _state->poison(error); }
 		next.clean = true; _state->mutating = true;
 		error = _state->store.publish(next);
 		if (error) {
 			if (_state->store.publicationRenamed()) _state->closeState = CloseStatus::IndeterminateAfterRename;
 			return error;
 		}
+		// Record replacement has happened even if the following verification
+		// throws (for example, while allocating its complete namespace scan).
+		_state->closeState = CloseStatus::IndeterminateAfterRename;
+		if (_state->revalidateImage) {
+			error = _state->revalidateImage();
+			if (error) return _state->poison(error);
+		}
 		_state->closeState = CloseStatus::Confirmed;
 		_state->snapshot = std::move(next); _state->phase = ComponentState::Closed;
 		_state->nodes.clear(); _state->rootDirectory = FD(); _state->stagingDirectory = FD(); _state->store = Store();
+		_state->revalidateImage = {};
 		return 0;
 	});
 }

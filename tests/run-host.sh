@@ -86,6 +86,10 @@ case $test in
 		sh "$here/run-filesystem-path-mutations.sh" "$root"
 		exit $?
 		;;
+	image_generation_authority)
+		sh "$here/run-image-generation-authority.sh" "$root"
+		exit $?
+		;;
 	registry)
 		registry_flags=
 		if grep -q 'BeforePublication' "$root/internal-include/darlingserver/registry.hpp"; then

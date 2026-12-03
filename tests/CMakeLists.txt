@@ -525,6 +525,24 @@ foreach(topic filesystem_records filesystem_account filesystem_authority filesys
 	set_tests_properties(darlingserver_${topic} PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 endforeach()
 
+# Complete Python publication consumed by the retained C++ reader and authority.
+# Requires the enclosing Darling checkout, whose actual publisher supplies input.
+add_executable(dserver_image_generation_authority_test ${host}/image_generation_authority_test.cpp
+	${root}/src/image-generation.cpp ${root}/src/guest-metadata.cpp ${root}/src/startup-directories.cpp
+	${root}/src/protected-installation.cpp ${root}/src/filesystem-object.cpp ${root}/src/readable-object.cpp
+	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp
+	${root}/src/filesystem-path-context.cpp ${root}/src/filesystem-path-resolver.cpp ${root}/src/utility.cpp)
+target_compile_options(dserver_image_generation_authority_test PRIVATE -std=c++17 -pthread -Wall -Wextra -Werror)
+target_link_options(dserver_image_generation_authority_test PRIVATE -pthread)
+target_include_directories(dserver_image_generation_authority_test PRIVATE ${root}/internal-include)
+if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
+	target_include_directories(dserver_image_generation_authority_test PRIVATE ${OPENSSL_INCLUDE_DIR})
+endif()
+target_link_libraries(dserver_image_generation_authority_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+add_test(NAME darlingserver_image_generation_authority
+	COMMAND python3 -B ${root}/../../../tests/image-generation-authority.py --consumer $<TARGET_FILE:dserver_image_generation_authority_test>)
+set_tests_properties(darlingserver_image_generation_authority PROPERTIES TIMEOUT 90 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
 # Current-Process credential snapshots and the basic process-info transport.
 add_custom_command(
 	OUTPUT ${gen}/process_info_snapshot.inc ${gen}/process_info_call.inc
