@@ -1,0 +1,71 @@
+#pragma once
+// The actual new translation unit uses this bounded Process/Thread container.
+// It retains production method declarations, state, resolver, authority and
+// credential implementation. Registry/native task lifetime are explicit seams.
+#include <darlingserver/duct-tape/task.h>
+#include <darlingserver/rpc.h>
+#include <darlingserver/rpc-supplement.h>
+#include <darlingserver/filesystem-process-state.hpp>
+#include <darlingserver/thread.hpp>
+#include <darlingserver/utility.hpp>
+#include <atomic>
+#include <limits>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
+#include <unistd.h>
+
+extern thread_local unsigned processLockDepth;
+extern thread_local unsigned credentialLockDepth;
+extern std::atomic<unsigned> lockedAllocations, lockedNativeCalls, lockedReleases, lockedWaits;
+void dtape_task_retain(dtape_task_t*);
+void dtape_task_release(dtape_task_t*);
+
+namespace DarlingServer {
+using EternalID = uint64_t;
+constexpr EternalID EternalIDInvalid = std::numeric_limits<EternalID>::max();
+struct Process {
+	mutable ObservedMutex _rwlock;
+	dtape_task_t* _dtapeTask = nullptr;
+	std::shared_ptr<FD> _pidfd, lifetimeWriter;
+	bool _dead = false;
+	uint64_t identity = 7, _lastExecAttempt = 0, _activeExecAttempt = 0;
+	std::unordered_map<uint64_t, unsigned> _pendingExecAttempts;
+	std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
+	std::vector<uint32_t> _groups;
+
+#include PROCESS_FILESYSTEM_DECLARATIONS
+
+	explicit Process(dtape_task_t* task = nullptr): _dtapeTask(task) {
+		int descriptors[2]; if (pipe(descriptors)) std::abort();
+		_pidfd = std::make_shared<FD>(descriptors[0]); lifetimeWriter = std::make_shared<FD>(descriptors[1]);
+	}
+	uint64_t eternalID() const { return identity; }
+	std::shared_ptr<Thread> addThread(uint64_t nsid = 1, uint64_t eid = 11) {
+		auto thread = std::make_shared<Thread>(); thread->nativeNamespaceID = nsid; thread->identity = eid;
+		std::unique_lock lock(_rwlock); _threads[nsid] = thread; return thread;
+	}
+	bool closeOnExec(const Filesystem::DevelopmentHandle& handle) {
+		std::shared_lock lock(_rwlock);
+		for (const auto& entry : _developmentFilesystem->handles)
+			if (entry.serial == handle.serial) return entry.closeOnExec;
+		return false;
+	}
+	void exhaustHandleIDs() {
+		std::unique_lock lock(_rwlock); _developmentFilesystem->lastHandle = std::numeric_limits<uint64_t>::max();
+	}
+	Filesystem::OperationCredentials sampled(const Filesystem::ProcessOperation& operation) { return operation.credentials; }
+	int capturedRead(Filesystem::ProcessOperation& operation, std::vector<uint8_t>& output) {
+		return operation.session->authority.read(operation.object, 0, 100, output);
+	}
+	int capturedStatus(Filesystem::ProcessOperation& operation, Filesystem::RecordedStatus& output) {
+		return operation.session->authority.status(operation.object, output);
+	}
+	int capturedPathRead(Filesystem::ProcessOperation& operation, const std::string& path, std::vector<uint8_t>& output) {
+		Filesystem::RecordedReference object;
+		int error = Filesystem::PathResolver(operation.context).open(path, operation.credentials,
+			Filesystem::DataAccess::Read, Filesystem::PathFinalSymlink::Follow, object);
+		return error ? error : operation.session->authority.read(object, 0, 100, output);
+	}
+};
+}

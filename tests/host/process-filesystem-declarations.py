@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""Share the real Process method declarations with the bounded host adapter."""
+import pathlib
+import sys
+
+source = pathlib.Path(sys.argv[1]).read_text()
+private_start = source.index("\t\tstd::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;")
+private_end = source.index("\n\n\t\t// code signing state", private_start)
+public_start = source.index("\t\tint attachDevelopmentFilesystem(")
+public_end = source.index("\n\t\t// Capture the available fork credential state", public_start)
+print(source[private_start:private_end])
+print(source[public_start:public_end])

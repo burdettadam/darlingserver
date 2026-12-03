@@ -564,6 +564,52 @@ target_compile_definitions(dserver_process_info_test PRIVATE
 add_dependencies(dserver_process_info_test dserver_test_rpc)
 set_tests_properties(darlingserver_process_info PROPERTIES TIMEOUT 25 FAIL_REGULAR_EXPRESSION "FAIL")
 
+# Process-owned development path/handle state with actual task credentials,
+# component I/O and an actual ordinary published generation. Native registry
+# lifetime is an explicit host adapter; no public syscall route is activated.
+add_custom_command(
+	OUTPUT ${gen}/process_filesystem_declarations.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_filesystem_declarations.inc
+		python3 ${host}/process-filesystem-declarations.py ${root}/internal-include/darlingserver/process.hpp
+	DEPENDS ${host}/process-filesystem-declarations.py ${root}/internal-include/darlingserver/process.hpp
+	VERBATIM
+)
+add_executable(dserver_process_filesystem_test ${host}/process_filesystem_test.cpp
+	${root}/src/process-filesystem.cpp ${root}/src/filesystem-process-state.cpp
+	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
+	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp
+	${root}/src/image-generation.cpp ${root}/src/guest-metadata.cpp ${root}/src/startup-directories.cpp
+	${root}/src/protected-installation.cpp ${root}/src/filesystem-object.cpp ${root}/src/readable-object.cpp
+	${root}/duct-tape/src/task-credentials.c ${gen}/process_filesystem_declarations.inc)
+target_include_directories(dserver_process_filesystem_test BEFORE PRIVATE
+	${host}/process-filesystem-stubs ${host}/credentials-stubs
+	${root}/duct-tape/include ${root}/include ${root}/internal-include)
+target_include_directories(dserver_process_filesystem_test SYSTEM PRIVATE ${gen}/rpc/include)
+target_compile_options(dserver_process_filesystem_test PRIVATE -pthread -Wall -Wextra -Werror -Wno-attributes
+	-Wno-missing-field-initializers $<$<COMPILE_LANGUAGE:CXX>:-std=c++17> $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
+target_compile_definitions(dserver_process_filesystem_test PRIVATE
+	PROCESS_FILESYSTEM_DECLARATIONS="${gen}/process_filesystem_declarations.inc")
+target_link_options(dserver_process_filesystem_test PRIVATE -pthread
+	-Wl,--wrap=dtape_task_try_lock_credentials,--wrap=dtape_task_unlock_credentials,--wrap=dtape_task_wait_for_credentials
+	-Wl,--wrap=name_to_handle_at,--wrap=close)
+if (NOT "${dserver_sanitizers}" STREQUAL "")
+	target_compile_options(dserver_process_filesystem_test PRIVATE -fsanitize=${dserver_sanitizers} -fno-omit-frame-pointer)
+	target_link_options(dserver_process_filesystem_test PRIVATE -fsanitize=${dserver_sanitizers})
+endif()
+if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
+	target_include_directories(dserver_process_filesystem_test PRIVATE ${OPENSSL_INCLUDE_DIR})
+endif()
+target_link_libraries(dserver_process_filesystem_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+add_dependencies(dserver_process_filesystem_test dserver_test_rpc)
+get_filename_component(dserver_image_publisher_root_default "${root}/../../.." ABSOLUTE)
+set(DSERVER_IMAGE_PUBLISHER_ROOT "${dserver_image_publisher_root_default}" CACHE PATH
+	"Darling source tree containing the actual image publisher for Process filesystem integration controls")
+add_test(NAME darlingserver_process_filesystem
+	COMMAND python3 -I -B ${root}/tests/process-filesystem-generation.py
+		--publisher-root ${DSERVER_IMAGE_PUBLISHER_ROOT} $<TARGET_FILE:dserver_process_filesystem_test>)
+set_tests_properties(darlingserver_process_filesystem PROPERTIES TIMEOUT 75 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
 # Managed exec attempt accounting; native pipes with controlled monitor dispatch.
 add_test(NAME darlingserver_exec_attempts
 	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-exec-attempts.sh" "${CMAKE_CXX_COMPILER}")

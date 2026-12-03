@@ -13,6 +13,7 @@ class PathContext {
 	FilesystemAuthority _authority;
 	RecordedReference _root, _currentDirectory;
 	friend class PathResolver;
+	friend class ProcessState;
 public:
 	PathContext() = default;
 	static int create(FilesystemAuthority authority, PathContext& output);

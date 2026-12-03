@@ -128,6 +128,7 @@ add_executable(darlingserver
 	src/registry.cpp
 	src/logging.cpp
 	src/process.cpp
+	src/process-filesystem.cpp
 	src/process-fork.cpp
 	src/fork-reservation.cpp
 	src/thread.cpp
@@ -149,6 +150,7 @@ add_executable(darlingserver
 	src/filesystem-authority.cpp
 	src/filesystem-path-context.cpp
 	src/filesystem-path-resolver.cpp
+	src/filesystem-process-state.cpp
 	src/protected-installation.cpp
 	src/readable-object.cpp
 	src/run-mode.cpp

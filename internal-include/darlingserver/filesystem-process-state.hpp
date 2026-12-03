@@ -1,0 +1,55 @@
+#ifndef _DARLINGSERVER_FILESYSTEM_PROCESS_STATE_HPP_
+#define _DARLINGSERVER_FILESYSTEM_PROCESS_STATE_HPP_
+
+#include <darlingserver/filesystem-path-resolver.hpp>
+#include <array>
+
+namespace DarlingServer { class Process; class Thread; }
+namespace DarlingServer::Filesystem {
+
+// Internal development names, never native descriptors or public guest FDs.
+// All three fields must match the Process attachment that issued the handle.
+struct DevelopmentHandle {
+	uint64_t process = 0, attachment = 0, serial = 0;
+};
+
+class ProcessState {
+	friend class DarlingServer::Process;
+	static constexpr size_t maximumHandles = 256;
+	static constexpr size_t maximumThreadDirectories = 64;
+	struct Entry {
+		uint64_t serial = 0;
+		bool reserved = false, closeOnExec = false;
+		RecordedReference object;
+	};
+	struct ThreadDirectory {
+		uint64_t identity = 0;
+		std::weak_ptr<Thread> thread;
+		PathContext context;
+	};
+	FilesystemAuthority authority;
+	PathContext context;
+	uint16_t mask = 0;
+	uint64_t attachment = 0, lastHandle = 0;
+	size_t handleLimit = 0, threadDirectoryLimit = 0;
+	std::array<Entry, maximumHandles> handles;
+	std::array<ThreadDirectory, maximumThreadDirectories> threadDirectories;
+	// These fields have no independent mutex. Only their owning Process may
+	// access them, under its existing lock. Reference retirement happens later.
+	static int prepare(PathContext context, uint16_t mask, size_t handles,
+		size_t threadDirectories, std::shared_ptr<ProcessState>& output);
+};
+
+// A retained selection, built only by Process using its actual current task.
+// No caller supplies OperationCredentials or imports a native descriptor.
+class ProcessOperation {
+	friend class DarlingServer::Process;
+	std::shared_ptr<ProcessState> session;
+	std::shared_ptr<Thread> thread;
+	PathContext context;
+	RecordedReference object;
+	OperationCredentials credentials{};
+	uint64_t threadIdentity = 0, execSequence = 0;
+};
+}
+#endif
