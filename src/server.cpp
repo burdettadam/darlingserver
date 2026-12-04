@@ -634,11 +634,12 @@ struct DTapeHooks {
 static thread_local bool runningInline = false;
 
 DarlingServer::Server::Server(std::string prefix, Filesystem::StartupDirectories startupDirectories,
-	StartupProtectedGeneration&& protectedGeneration):
+	StartupProtectedGeneration&& protectedGeneration, StartupComposefsGeneration&& composefsGeneration):
 	_prefix(prefix),
 	// Validate before WorkQueue starts threads or the constructor opens a
 	// client socket. Captured input does not register a mounted lower.
 	_protectedGeneration(StartupProtectedGeneration::checkedForServer(std::move(protectedGeneration))),
+	_composefsGeneration(StartupComposefsGeneration::checkedForServer(std::move(composefsGeneration))),
 	_startupDirectories(std::move(startupDirectories)),
 	_installationDeclarations(Filesystem::InstallationDeclarations::load(_startupDirectories, DARLING_GUEST_METADATA_PATH)),
 	_socketPath(_prefix + "/.darlingserver.sock"),
@@ -740,6 +741,10 @@ const DarlingServer::Filesystem::InstallationDeclarations& DarlingServer::Server
 
 int DarlingServer::Server::protectedGeneration(const Filesystem::ProtectedGeneration*& output) const {
 	return _protectedGeneration.get(output);
+}
+
+int DarlingServer::Server::composefsGeneration(const Filesystem::ComposefsGeneration*& output) const {
+	return _composefsGeneration.get(output);
 }
 
 void DarlingServer::Server::start() {

@@ -1368,15 +1368,22 @@ int main(int argc, char** argv) {
 	// any future root-granted descriptors captured here (clone lacks CLONE_FILES).
 	DarlingServer::Filesystem::ProtectedGeneration capturedGeneration;
 	DarlingServer::StartupProtectedGeneration preparedGeneration;
+	DarlingServer::StartupComposefsGeneration preparedComposefsGeneration;
 
-	// drop our privileges
-	perma_drop_privileges(originalUID, originalGID);
-	// Only this empty startup path keeps the legacy dumpability setting. The
-	// handoff requires existing confinement for a captured input and never
-	// repairs a native credential transition that made the process dumpable.
-	if (!capturedGeneration) prctl(PR_SET_DUMPABLE, 1UL, 0UL, 0UL, 0UL);
-	int generationError = DarlingServer::StartupProtectedGeneration::prepare(
-		std::move(capturedGeneration), originalUID, originalGID, preparedGeneration);
+	// The default selection remains empty. A future trusted Composefs selector
+	// must finish its fixed helper and complete capture/drop here; that owner
+	// already has final native IDs and must never enter the legacy drop or
+	// dumpability repair. No selector, helper execution or mount is added here.
+	int generationError = 0;
+	if (preparedComposefsGeneration) {
+		const DarlingServer::Filesystem::ComposefsGeneration* selected = nullptr;
+		generationError = capturedGeneration ? -EINVAL : preparedComposefsGeneration.get(selected);
+	} else {
+		perma_drop_privileges(originalUID, originalGID);
+		if (!capturedGeneration) prctl(PR_SET_DUMPABLE, 1UL, 0UL, 0UL, 0UL);
+		generationError = DarlingServer::StartupProtectedGeneration::prepare(
+			std::move(capturedGeneration), originalUID, originalGID, preparedGeneration);
+	}
 	if (generationError) {
 		fprintf(stderr, "Cannot retain protected generation after privilege drop: %s\n", strerror(-generationError));
 		exit(1);
@@ -1405,7 +1412,8 @@ int main(int argc, char** argv) {
 	DarlingServer::Message::initializeServerCredentials();
 
 	// create the server
-	auto server = new DarlingServer::Server(prefix, std::move(startupDirectories), std::move(preparedGeneration));
+	auto server = new DarlingServer::Server(prefix, std::move(startupDirectories),
+		std::move(preparedGeneration), std::move(preparedComposefsGeneration));
 
 	detachStdio();
 
