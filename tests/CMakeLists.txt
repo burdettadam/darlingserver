@@ -31,6 +31,10 @@ dserver_host_test(workqueue_inline SOURCES ${host}/workqueue_inline_test.cpp)
 dserver_host_test(workqueue_prepared SOURCES ${host}/workqueue_prepared_test.cpp)
 set_tests_properties(darlingserver_workqueue_prepared PROPERTIES TIMEOUT 15)
 dserver_host_test(stack_pool SOURCES ${host}/stack_pool_test.cpp ${root}/src/stack-pool.cpp)
+if (DSERVER_ASAN OR DSERVER_UBSAN)
+	target_compile_options(dserver_stack_pool_test PRIVATE -fsanitize=${dserver_sanitizers})
+	target_link_options(dserver_stack_pool_test PRIVATE -fsanitize=${dserver_sanitizers})
+endif()
 set_tests_properties(darlingserver_stack_pool PROPERTIES TIMEOUT 20)
 dserver_host_test(registry SOURCES ${host}/registry_test.cpp)
 target_include_directories(dserver_registry_test BEFORE PRIVATE ${host}/registry-stubs)
@@ -91,6 +95,7 @@ set_tests_properties(darlingserver_task_construction PROPERTIES TIMEOUT 20)
 dserver_host_test(logging TEMP_DIR SOURCES ${host}/logging_test.cpp ${root}/src/logging.cpp)
 # stand-in server, process and thread headers, ahead of the real ones
 target_include_directories(dserver_logging_test BEFORE PRIVATE ${host}/logging-stubs)
+set_tests_properties(darlingserver_logging PROPERTIES TIMEOUT 15)
 
 dserver_host_test(system_config SOURCES ${host}/system_config_test.cpp ${root}/src/system-config.cpp ${root}/duct-tape/src/csr.c)
 target_include_directories(dserver_system_config_test PRIVATE ${root}/duct-tape/include)
@@ -341,6 +346,13 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/blocking_offload.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh ${host}/blocking-offload-inc.sh ${root} ${gen}/blocking_offload.inc
+	DEPENDS ${host}/blocking-offload-inc.sh ${host}/microthread-inc.sh ${host}/extract-static.sh ${root}/src/thread.cpp
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/process_maps.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_maps.inc
@@ -456,6 +468,10 @@ target_compile_options(dserver_kernel_async_test PRIVATE -O2)
 target_compile_definitions(dserver_kernel_async_test PRIVATE KERNEL_ASYNC_INC="${gen}/kernel_async.inc"
 	KERNEL_SYNC_INC="${gen}/kernel_async.inc.sync" KERNEL_ASYNC_PREPARED=1 LIBSIMPLE_LINUX=1)
 set_tests_properties(darlingserver_kernel_async PROPERTIES TIMEOUT 95)
+
+dserver_host_test(blocking_offload SOURCES ${host}/blocking_offload_test.cpp ${gen}/blocking_offload.inc)
+target_compile_options(dserver_blocking_offload_test PRIVATE -O2)
+target_compile_definitions(dserver_blocking_offload_test PRIVATE MICROTHREAD_INC="${gen}/blocking_offload.inc")
 
 dserver_host_test(process_maps SOURCES ${host}/process_maps_test.cpp ${gen}/process_maps.inc)
 target_include_directories(dserver_process_maps_test PRIVATE ${root}/src)

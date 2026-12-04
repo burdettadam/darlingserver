@@ -2,6 +2,7 @@
 // No Process, task, guest, or fork-birth authority is modeled by these entries.
 #include <darlingserver/registry.hpp>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -46,6 +47,62 @@ static bool indexed(Registry& registry, const std::shared_ptr<Entry>& entry) {
 	return registry.lookupEntryByID(entry->id()) == entry &&
 		registry.lookupEntryByNSID(entry->nsid()) == entry &&
 		registry.lookupEntryByEternalID(entry->eternalID()) == entry;
+}
+
+static void registrationCompatibility() {
+	{
+		Registry registry{};
+		auto original = std::make_shared<Entry>(1, 11);
+		registry.registerEntry(original);
+		const auto identity = original->eternalID();
+		auto candidate = std::make_shared<Entry>(2, 11);
+		bool called = false;
+		auto returned = registry.registerIfAbsent(11, [&] {
+			called = true;
+			return candidate;
+		});
+		check(returned == original && !called && indexed(registry, original) &&
+			original->eternalID() == identity && registry.size() == 1 && registry.copyEntries().size() == 1 &&
+			!registry.lookupEntryByID(2) && !registry.lookupEntryByEternalID(identity + 1) &&
+			candidate->eternalID() == DarlingServer::EternalIDInvalid,
+			"an existing namespace ID returns its entry without invoking the factory or changing indexes");
+		auto next = std::make_shared<Entry>(2, 22);
+		check(registry.registerEntry(next) && indexed(registry, next) && next->eternalID() == identity + 1,
+			"an existing namespace ID lookup consumes no eternal identity");
+	}
+	for (unsigned collision = 0; collision < 2; ++collision) {
+		Registry registry{};
+		auto original = std::make_shared<Entry>(1, 11);
+		registry.registerEntry(original);
+		const auto identity = original->eternalID();
+		const bool nativeCollision = collision == 0;
+		auto candidate = std::make_shared<Entry>(nativeCollision ? 1 : 2, nativeCollision ? 22 : 11);
+		bool accepted = registry.registerEntry(candidate, false);
+		bool otherIndexAbsent = nativeCollision ? !registry.lookupEntryByNSID(22) : !registry.lookupEntryByID(2);
+		check(!accepted && indexed(registry, original) && original->eternalID() == identity &&
+			registry.size() == 1 && registry.copyEntries().size() == 1 && otherIndexAbsent &&
+			!registry.lookupEntryByEternalID(identity + 1) &&
+			candidate->eternalID() == DarlingServer::EternalIDInvalid,
+			nativeCollision ? "a native ID collision is rejected without changing indexes or candidate identity"
+				: "a namespace ID collision is rejected without changing indexes or candidate identity");
+		auto next = std::make_shared<Entry>(2, 22);
+		check(registry.registerEntry(next) && indexed(registry, next) && next->eternalID() == identity + 1,
+			nativeCollision ? "a rejected native ID collision consumes no eternal identity"
+				: "a rejected namespace ID collision consumes no eternal identity");
+	}
+	{
+		Registry registry{};
+		auto original = std::make_shared<Entry>(1, 11);
+		registry.registerEntry(original);
+		const auto identity = original->eternalID();
+		auto replacement = std::make_shared<Entry>(1, 11);
+		check(registry.registerEntry(replacement, true) && indexed(registry, replacement) &&
+			registry.size() == 1 && replacement->eternalID() == identity + 1,
+			"successful replacement updates both ordinary indexes and publishes a new eternal identity");
+		check(original->eternalID() == identity && registry.lookupEntryByEternalID(identity) == original &&
+			registry.copyEntries().size() == 2,
+			"successful replacement preserves the previous entry's eternal-ID mapping");
+	}
 }
 
 // The worker explicitly announces its lookup boundary before the main thread
@@ -163,6 +220,7 @@ static void nestedAndRelease() {
 
 static void publicationFaults(bool factory, bool populated, bool replace) {
 	unsigned rejected = 0;
+	bool reachedNonthrowingAttempt = false;
 	for (unsigned failure = 1; failure <= 20; ++failure) {
 		Registry registry{};
 		std::shared_ptr<Entry> original;
@@ -180,6 +238,7 @@ static void publicationFaults(bool factory, bool populated, bool replace) {
 		} catch (const std::bad_alloc&) { failed = true; }
 		failAllocation = 0;
 		if (!failed) {
+			reachedNonthrowingAttempt = true;
 			check(accepted && indexed(registry, candidate), "publication succeeds when no allocation is refused");
 			break;
 		}
@@ -195,6 +254,7 @@ static void publicationFaults(bool factory, bool populated, bool replace) {
 		check(retried && indexed(registry, candidate) && candidate->eternalID() == (populated ? original->eternalID() + 1 : 0),
 			"a failed publication consumes no identity and a clean retry publishes every index");
 	}
+	check(reachedNonthrowingAttempt, "allocation sweep reaches a nonthrowing publication attempt within its limit");
 	check(rejected >= (replace ? 1U : 3U), "allocation injection reached every relevant index publication");
 }
 
@@ -263,6 +323,7 @@ static void initializationBoundary() {
 
 int main() {
 	alarm(15);
+	registrationCompatibility();
 	scopedFactories();
 	nestedAndRelease();
 	publicationFaults(false, false, false);

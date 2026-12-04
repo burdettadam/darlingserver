@@ -313,6 +313,7 @@ struct Process: std::enable_shared_from_this<Process> {
     EternalID eternalID() const { return _eid; }
     void _closeMapsDescriptor() {}
     void _closeSmapsDescriptor() {}
+    std::atomic<bool> _smapsStale{false};
     void _resetCodeSigningState() { _csState.darling_flags = 0; }
     void _notifyListeningKqchannels(unsigned event, int) {
         if (event == NOTE_EXEC) ++execNotifications;

@@ -38,6 +38,7 @@
 #include <darlingserver/stack-pool.hpp>
 #include <darlingserver/registry.hpp>
 #include <darlingserver/prepared-kernel-work.hpp>
+#include <darlingserver/blocking-work.hpp>
 
 #include <ucontext.h>
 
@@ -88,6 +89,7 @@ namespace DarlingServer {
 		Address _address;
 		mutable std::shared_mutex _rwlock;
 		StackPool::Stack _stack;
+		BlockingWorkList _blockingWorks;
 		StackPool::Stack _preparedStartupStack;
 		// Set once before a prepared kernel worker is started. Its native
 		// work-queue slot and wakeup callable are already allocated.
@@ -416,6 +418,22 @@ namespace DarlingServer {
 		 * Native callers only. Callback exceptions are rethrown to the caller.
 		 */
 		static void kernelSync(std::function<void()> fn);
+
+		/**
+		 * Runs the given function on a host thread set aside for blocking work and returns once it has returned,
+		 * rethrowing what it throws.
+		 *
+		 * On a microthread, the microthread is suspended meanwhile, so the server goes on with other calls instead of
+		 * waiting for the function. Anywhere else (or with interrupts disabled), the function runs right here.
+		 *
+		 * The function runs alongside other calls: it may only use state that is safe to use from any thread
+		 * (e.g. guarded by a native lock), never duct-taped code. It must not refer to the caller's stack either
+		 * (capture by value, return results through the heap): a new call that replaces the suspended one discards
+		 * the microthread's stack while the function may still be running.
+		 */
+		// Move heap-result ownership into fn and keep the returned completion
+		// token until those results have been copied, without another suspension.
+		static BlockingCompletion runBlocking(std::function<void()> fn);
 
 		static void interruptDisable();
 		static void interruptEnable();

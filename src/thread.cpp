@@ -758,6 +758,7 @@ void DarlingServer::Thread::doWork() {
 			// we discard the old stack when either:
 			//   * we exit normally (i.e. without suspending); this includes syscall returns.
 			//   * or when we suspend with a continuation callback.
+			_blockingWorks.retireStack(_stack.base);
 			stackPool.free(_stack);
 		}
 
@@ -835,6 +836,7 @@ void DarlingServer::Thread::doWork() {
 
 			// we might've had a valid stack if we're overwriting a previous suspension, so handle that.
 			if (_stack.isValid()) {
+				_blockingWorks.discardStack(_stack.base, _rwlock);
 				stackPool.free(_stack);
 			}
 
@@ -887,7 +889,7 @@ doneWorking:
 	if (_terminating && !_dead) {
 		// this will not destroy our thread immediately;
 		// the worker thread invoker still holds a reference on us
-		_rwlock.unlock();
+		_blockingWorks.drainAndUnlock(_rwlock);
 		notifyDead();
 	} else {
 		// if we have any pending interrupts, schedule them to be processed now
@@ -903,7 +905,7 @@ doneWorking:
 			Server::sharedInstance().scheduleThread(shared_from_this());
 		}
 
-		_rwlock.unlock();
+		_blockingWorks.drainAndUnlock(_rwlock);
 	}
 	if (unlockMe) {
 		libsimple_lock_unlock(unlockMe);
@@ -1448,6 +1450,104 @@ void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
 		});
 	}
 	if (failure) std::rethrow_exception(failure);
+};
+
+struct DarlingServer::BlockingWork : BlockingWorkState {
+	std::weak_ptr<Thread> thread;
+	dtape_thread_t* native = nullptr;
+	std::function<void()> wake;
+	libsimple_lock_t gate = LIBSIMPLE_LOCK_INITIALIZER;
+	bool done = false;
+};
+
+static DarlingServer::WorkQueue<std::shared_ptr<std::function<void()>>>& blockingWorkQueue() {
+	static DarlingServer::WorkQueue<std::shared_ptr<std::function<void()>>> queue([](std::shared_ptr<std::function<void()>> work) {
+		(*work)();
+	});
+	return queue;
+};
+
+DarlingServer::BlockingCompletion DarlingServer::Thread::runBlocking(std::function<void()> fn) {
+	Thread* self = currentThread().get();
+	if (!self || interruptDisableCount > 0) {
+		fn();
+		return BlockingCompletion(std::move(fn));
+	}
+
+	// Prepare every allocating owner, queue entry and wake before accepting the
+	// operation or locking its completion gate. The prepared queue copies only
+	// shared_ptr values and never creates a temporary worker after admission.
+	auto& queue = blockingWorkQueue();
+	auto owned = std::make_shared<BlockingWork>();
+	owned->function = std::move(fn);
+	fn = nullptr;
+	owned->thread = self->weak_from_this();
+	owned->wake = [wake = Server::sharedInstance().prepareThreadWake(self->shared_from_this())] {
+		Server::sharedInstance().postThreadWake(wake);
+	};
+	auto accepted = std::make_shared<std::function<void()>>([work = owned]() {
+		try { work->function(); }
+		catch (...) { work->error = std::current_exception(); }
+
+		libsimple_lock_lock(&work->gate);
+		work->done = true;
+		auto thread = work->thread.lock();
+		auto wake = std::move(work->wake);
+		bool deliver = false;
+		if (thread) {
+			std::unique_lock lock(thread->_rwlock);
+			deliver = work->attached && !thread->_releaseScheduled && thread->_dtapeThread == work->native;
+			if (deliver) {
+				// Death can still leave an accepted active call to finish before
+				// native release. Attachment, not a later unrelated suspension,
+				// identifies the stack allowed to receive this completion.
+				wake();
+			} else {
+				thread->_blockingWorks.retire(work.get());
+			}
+		}
+		libsimple_lock_unlock(&work->gate);
+		if (!deliver) {
+			work->function = nullptr;
+			work->error = nullptr;
+		}
+		if (thread) thread->_blockingWorks.drain(thread->_rwlock);
+		// Release the prepared wake outside all native locks. It retains Thread
+		// only through acceptance/completion, never as a permanent owner cycle.
+	});
+	auto queued = queue.prepare(std::move(accepted));
+	auto* work = owned.get();
+	{
+		std::unique_lock lock(self->_rwlock);
+		if (self->_dead || self->_releaseScheduled || !self->_dtapeThread || !self->_running)
+			throw std::system_error(ESRCH, std::generic_category(), "Blocking work has no live originating thread");
+		owned->native = self->_dtapeThread;
+		owned->stack = self->_handlingInterruptedCall ? self->_interrupts.top().savedStack.base : self->_stack.base;
+		if (!owned->stack) throw std::logic_error("Blocking work has no originating stack");
+		libsimple_lock_lock(&work->gate);
+		self->_blockingWorks.attach(std::move(owned));
+	}
+	queue.pushPrepared(queued);
+	queued.reset();
+	// fn, owned, accepted and queued are now empty. Only raw pointers remain
+	// on the discardable stack; Thread and the accepted worker own the wait.
+	while (!work->done) {
+		self->suspend(nullptr, &work->gate);
+		libsimple_lock_lock(&work->gate);
+	}
+
+	BlockingCompletion completion(std::move(work->function));
+	auto error = std::move(work->error);
+	std::shared_ptr<BlockingWorkState> retired;
+	{
+		std::unique_lock lock(self->_rwlock);
+		retired = self->_blockingWorks.detach(work);
+		if (!retired) std::terminate();
+	}
+	libsimple_lock_unlock(&work->gate);
+	retired.reset();
+	if (error) std::rethrow_exception(error);
+	return completion;
 };
 
 std::shared_ptr<DarlingServer::Thread> DarlingServer::Thread::threadForPort(uint32_t thread_port) {
@@ -2457,6 +2557,7 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread(bool transpare
 		std::unique_lock lock(self->_rwlock);
 
 		if (interrupt.savedStack.isValid()) {
+			self->_blockingWorks.retireStack(interrupt.savedStack.base);
 			stackPool.free(interrupt.savedStack);
 		}
 		interrupt.savedContinuation = nullptr;
@@ -2464,6 +2565,7 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread(bool transpare
 		self->_interruptedForSignal = false;
 		interrupt.interruptedCall = nullptr;
 	}
+	self->_blockingWorks.drain(self->_rwlock);
 
 	dtape_thread_sigexc_enter2(self->_dtapeThread);
 };

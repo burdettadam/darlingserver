@@ -27,7 +27,11 @@
 #   identity_readers compiles the actual authorization consumers and existing policy rules.
 #   supplementary_groups exercises the real group RPC and current-task permission boundary.
 #   process_fork_architecture  includes the Process constructor cut out of <source-root>/src/process.cpp
-#              (tests/host/process-ctor-inc.sh) and checks which architecture a new process's task gets.
+#              (tests/host/process-ctor-inc.sh); checks architecture and native lifetime descriptor ownership.
+#   process_region_lookup  includes Process::_queryRegion(), memoryRegionInfo() and getNextRegion() cut out of
+#              <source-root>/src/process.cpp (tests/host/extract-static.sh) with the maps helpers they call, and checks
+#              that a lookup of an unmapped address is answered without reading the maps text, and that the maps
+#              text is read through Thread::runBlocking(). A Process stand-in looks up this process.
 #   process_state  includes closeInheritedFds() and sanitizeProcessState() cut out of
 #              <source-root>/src/darlingserver.cpp (tests/host/extract-static.sh).
 #   prefix_preinit  includes wipeDir() and darlingPreInit() cut out of <source-root>/src/darlingserver.cpp
@@ -44,6 +48,9 @@
 #              (tests/host/extract-static.sh) and runs it against the threads of a child process.
 #   microthread_migration  includes the scheduler, continuation, suspend and return functions cut out of
 #              <source-root>/src/thread.cpp (tests/host/microthread-inc.sh) and migrates a microthread across OS threads.
+#   blocking_offload  includes Thread::runBlocking() and the scheduler, suspend and resume functions cut out of
+#              <source-root>/src/thread.cpp with the real workers.hpp, and checks that calls go on while one call's
+#              blocking work runs; BENCH="<seconds> [calls]" also prints a latency benchmark.
 #   iosurface_registry  links <source-root>/src/iosurface.cpp, compiled unchanged.
 #   platform_identity  links <source-root>/src/platform-identity.cpp, compiled unchanged, and the host's libcrypto.
 #   filesystem_authority runs the single standalone aggregate covering actual records,
@@ -121,12 +128,15 @@ case $test in
 		echo "#define LIBEXEC_PATH \"/usr/local/libexec/darling\"" > "$work/darling-config.h" # config.hpp only needs these two names
 		$cxx $flags -I"$work" -pthread -DDSERVER_SINGLE_THREADED=${SINGLE_THREADED:-1} -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
+
+	stack_pool)
+		$cxx $flags -Wall -Wextra -Werror -pthread -o "$work/t" \
+			"$here/host/stack_pool_test.cpp" "$root/src/stack-pool.cpp"
+		;;
 	logging)
 		$cxx -I"$here/host/logging-stubs" $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/logging.cpp"
 		;;
-	stack_pool)
-		$cxx $flags -pthread -DDSERVER_ASAN=0 -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/stack-pool.cpp"
-		;;
+
 	call_*)
 		python3 "$here/host/extract-function.py" "$root/src/call.cpp" "$work/call.inc"
 		call_flags=
@@ -219,6 +229,15 @@ case $test in
 		$cxx $flags -I"$root/include" -DMACH_SQ_ATTACH_INC="\"$work/mach_sq_attach.inc\"" \
 			-o "$work/t" "$here/host/mach_sq_attach_test.cpp"
 		;;
+	process_region_lookup)
+		"$here/host/extract-static.sh" "$root/src/process.cpp" parseMapsLine procmapQuery procmapProtection > "$work/process_maps.inc"
+		"$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::_queryRegion DarlingServer::Process::memoryRegionInfo \
+			DarlingServer::Process::getNextRegion > "$work/region_lookup.inc"
+		grep -h '^static constexpr uintptr_t procmapGateAreaLowest' "$root/src/process.cpp" > "$work/region_consts.inc"
+		$cxx $flags -I"$root/src" -DPROCESS_MAPS_INC="\"$work/process_maps.inc\"" \
+			-DREGION_CONSTS_INC="\"$work/region_consts.inc\"" -DREGION_LOOKUP_INC="\"$work/region_lookup.inc\"" \
+			-o "$work/t" "$here/host/${test}_test.cpp"
+		;;
 	process_state)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" closeInheritedFds sanitizeProcessState > "$work/process_state.inc"
 		$cxx $flags -DPROCESS_STATE_INC="\"$work/process_state.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
@@ -305,6 +324,15 @@ case $test in
 			-I"$root/internal-include" -I"$libsimple_root/include" -I"$work" -DDSERVER_SINGLE_THREADED=${SINGLE_THREADED:-1} \
 			$kernel_control_flags \
 			-o "$work/t" "$here/host/${test}_test.cpp" $kernel_control_extra_source "$work/lock.o"
+		;;
+	blocking_offload)
+		sh "$here/host/blocking-offload-inc.sh" "$root" "$work/microthread.inc"
+		echo "#define LIBEXEC_PATH \"/usr/local/libexec/darling\"" > "$work/darling-config.h"
+		# no sanitizers, as for microthread_migration; BENCH="<seconds> [calls]" also runs the benchmark
+		$cxx -std=c++17 -O2 -g -pthread -I"$root/internal-include" -I"$work" -DDSERVER_SINGLE_THREADED=${SINGLE_THREADED:-1} \
+			-DMICROTHREAD_INC="\"$work/microthread.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		"$work/t" ${BENCH:+bench $BENCH}
+		exit
 		;;
 	iosurface_registry)
 		$cxx $flags -I"$root/include" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/iosurface.cpp"

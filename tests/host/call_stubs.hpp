@@ -1,6 +1,6 @@
 // Stand-in types for Call::callFromMessage (included by call_*_test.cpp before the extracted function).
-// Only the function body under test is real; Message, Process, Thread and the registries are stubs that
-// record what the function does to them.
+// Message, Process, Thread and the registries record what the real function does to them.
+// Descriptor ownership uses the production FD class.
 #pragma once
 #include <darlingserver/utility.hpp>
 #include <cerrno>
@@ -108,6 +108,7 @@ namespace DarlingServer {
 		pid_t _forkParentNSID;
 		FD lifetime;
 		inline static bool failConstruction = false;
+		inline static bool constructionFailureObserved = false;
 		inline static bool failInitialization = false;
 		inline static unsigned preparations = 0, initializations = 0, commits = 0, rollbacks = 0;
 		EternalID reservedIdentity = UINT64_MAX;
@@ -115,7 +116,7 @@ namespace DarlingServer {
 		using NSID = pid_t;
 		Process(pid_t id, pid_t nsid, Architecture, FD pipe, bool forkChild = false, pid_t forkParentNSID = 0):
 			_id(id), _nsid(nsid), _forkChild(forkChild), _forkParentNSID(forkParentNSID), lifetime(std::move(pipe)) {
-			if (failConstruction) throw std::system_error(ESRCH, std::generic_category());
+			if (failConstruction) { constructionFailureObserved = true; throw std::system_error(ESRCH, std::generic_category()); }
 		}
 		class PendingRegistration {
 			std::shared_ptr<Process> _process;
@@ -234,11 +235,12 @@ namespace DarlingServer {
 
 	struct Server {
 		inline static bool failMonitoring = false;
+		inline static bool monitoringFailureObserved = false;
 		inline static unsigned monitorCalls = 0;
 		static Server& sharedInstance() { static Server s; return s; }
 		void monitorProcess(std::shared_ptr<Process>) {
 			++monitorCalls;
-			if (failMonitoring) throw std::runtime_error("injected monitor registration failure");
+			if (failMonitoring) { monitoringFailureObserved = true; throw std::runtime_error("injected monitor registration failure"); }
 		}
 	};
 

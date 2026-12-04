@@ -7,6 +7,10 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstdint>
+#include <dirent.h>
+#include <fcntl.h>
+#include <functional>
+#include <new>
 #include <cstdio>
 #include <dirent.h>
 #include <fcntl.h>
@@ -28,8 +32,9 @@
 #include "../../internal-include/darlingserver/prepared-kernel-work.hpp"
 
 static bool failNextAllocation = false;
+static bool allocationFailureObserved = false;
 void* operator new(std::size_t length) {
-	if (failNextAllocation) { failNextAllocation = false; throw std::bad_alloc(); }
+	if (failNextAllocation) { failNextAllocation = false; allocationFailureObserved = true; throw std::bad_alloc(); }
 	if (void* memory = std::malloc(length ? length : 1)) return memory;
 	throw std::bad_alloc();
 }
@@ -297,12 +302,13 @@ static std::vector<int> descriptors() {
 static void descriptorOwnership() {
 	const auto before = descriptors();
 	bool failed = false;
+	allocationFailureObserved = false;
 	failNextAllocation = true;
 	try { Process child(getpid(), 2, Arch::x86_64); }
 	catch (const std::bad_alloc&) { failed = true; }
 	failNextAllocation = false;
 	const auto after = descriptors();
-	CHECK(failed && before == after, "pidfd shared-owner allocation failure closes the just-opened native descriptor");
+	CHECK(failed && allocationFailureObserved && before == after, "pidfd shared-owner allocation failure closes the just-opened native descriptor");
 	// The historical constructor leaks this descriptor. Keep its regression
 	// failure isolated instead of carrying that resource into later controls.
 	for (int fd : after) if (std::find(before.begin(), before.end(), fd) == before.end()) close(fd);
@@ -314,12 +320,13 @@ static void descriptorOwnership() {
 	int submitted = supplied.fd();
 	if (submitted < 0) throw std::runtime_error("duplicate lifetime input");
 	failed = false;
+	allocationFailureObserved = false;
 	failNextAllocation = true;
 	try { Process child(getpid(), 2, Arch::x86_64, transfer(supplied)); }
 	catch (const std::bad_alloc&) { failed = true; }
 	failNextAllocation = false;
 	bool closed = fcntl(submitted, F_GETFD) < 0 && errno == EBADF;
-	CHECK(failed && supplied.fd() == -1 && closed, "supplied lifetime descriptor stays owned across shared-owner allocation failure");
+	CHECK(failed && allocationFailureObserved && supplied.fd() == -1 && closed, "supplied lifetime descriptor stays owned across shared-owner allocation failure");
 	CHECK(fcntl(reader.fd(), F_GETFD) >= 0, "failed lifetime adoption preserves the independent caller descriptor");
 	if (!closed) close(submitted);
 
@@ -336,11 +343,13 @@ static void descriptorOwnership() {
 	supplied = FD(dup(reader.fd()));
 	submitted = supplied.fd();
 	if (submitted < 0) throw std::runtime_error("duplicate failing lifetime input");
-	beforeTaskCreate = [] { throw std::runtime_error("constructor failure after lifetime adoption"); };
+	bool reachedTaskCreate = false;
+	beforeTaskCreate = [&] { reachedTaskCreate = true; throw std::runtime_error("constructor failure after lifetime adoption"); };
 	failed = false;
 	try { auto child = create(getpid(), 2, Arch::x86_64, transfer(supplied)); }
 	catch (const std::runtime_error&) { failed = true; }
-	CHECK(failed && fcntl(submitted, F_GETFD) < 0 && errno == EBADF,
+	beforeTaskCreate = nullptr;
+	CHECK(failed && reachedTaskCreate && fcntl(submitted, F_GETFD) < 0 && errno == EBADF,
 		"a later constructor exception releases the adopted lifetime descriptor");
 }
 

@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -17,6 +18,7 @@
 #include <thread>
 #include <ucontext.h>
 #include <utility>
+#include "../../internal-include/darlingserver/blocking-work.hpp"
 #if KERNEL_CLEANUP_CONTROL
 #include <atomic>
 #include <unordered_map>
@@ -27,8 +29,10 @@
 constexpr uint64_t DTAPE_KERNEL_THREAD_ID_THRESHOLD = 65536;
 inline std::atomic<unsigned> liveFixtureStacks{0};
 #endif
-#if KERNEL_ASYNC_CONTROL
+#if KERNEL_ASYNC_CONTROL || BLOCKING_OFFLOAD_CONTROL
 using dtape_thread_t = void;
+#endif
+#if KERNEL_ASYNC_CONTROL
 struct dtape_semaphore_t;
 // Real Stream flush/destruction is tested by logging_test. This seam injects
 // constructor/formatting failures into the actual Thread lifecycle expressions.
@@ -47,10 +51,25 @@ struct libsimple_lock_t {
 	pthread_t owner{};
 	unsigned unlocks = 0;
 	std::function<void()> afterUnlock;
+	std::mutex mutex;
+	std::condition_variable cv;
+	bool held = false;
 };
+#define LIBSIMPLE_LOCK_INITIALIZER {}
+inline void libsimple_lock_lock(libsimple_lock_t* lock) {
+	std::unique_lock guard(lock->mutex);
+	lock->cv.wait(guard, [&] { return !lock->held; });
+	lock->held = true;
+	lock->owner = pthread_self();
+}
 inline void libsimple_lock_unlock(libsimple_lock_t* lock) {
 	check(pthread_equal(lock->owner, pthread_self()), "suspension lock is released by its host");
 	++lock->unlocks;
+	{
+		std::lock_guard guard(lock->mutex);
+		lock->held = false;
+	}
+	lock->cv.notify_one();
 	if (lock->afterUnlock)
 		lock->afterUnlock();
 }
@@ -113,14 +132,36 @@ struct StackPool {
 		size_t size = 0;
 		bool isValid() const { return base != nullptr; }
 	};
+#if BLOCKING_OFFLOAD_CONTROL
+	std::mutex cacheMutex;
+	Stack cached;
+	~StackPool() { delete[] cached.base; }
+#endif
 	void allocate(Stack& stack) {
+#if BLOCKING_OFFLOAD_CONTROL
+		{
+			std::lock_guard lock(cacheMutex);
+			if (cached.isValid()) { stack = std::exchange(cached, Stack{}); return; }
+		}
+#endif
 		stack = {new char[65536], 65536};
 #if KERNEL_CLEANUP_CONTROL
 		++liveFixtureStacks;
 #endif
 	}
 	void free(Stack& stack) {
+#if BLOCKING_OFFLOAD_CONTROL
+		// Poison and immediately reuse a returned stack, matching the native
+		// cache's address reuse without exposing stale frame contents.
+		std::memset(stack.base, 0xa5, stack.size);
+		{
+			std::lock_guard lock(cacheMutex);
+			std::swap(cached, stack);
+		}
 		delete[] stack.base; stack = {};
+#else
+		delete[] stack.base; stack = {};
+#endif
 #if KERNEL_CLEANUP_CONTROL
 		--liveFixtureStacks;
 #endif
@@ -162,6 +203,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	int _tid = 1, _nstid = 1;
 	mutable std::shared_mutex _rwlock;
 	StackPool::Stack _stack;
+	BlockingWorkList _blockingWorks;
 	StackPool::Stack _preparedStartupStack;
 #if KERNEL_CLEANUP_CONTROL
 	std::shared_ptr<Process> _process;
@@ -256,6 +298,10 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	void setupKernelThread(std::function<void()> continuation);
 	void jumpToResume(void*, size_t);
 	void makePendingCallActive() { _activeCall = std::move(_pendingCall); }
+	static BlockingCompletion runBlocking(std::function<void()> fn);
+#if !KERNEL_CLEANUP_CONTROL
+	void resume();
+#endif
 #if KERNEL_ASYNC_CONTROL
 	void notifyDead();
 	void _scheduleRelease();
@@ -287,6 +333,16 @@ struct Server {
 	std::shared_ptr<PreparedThread> prepareThread(std::shared_ptr<Thread>);
 	std::shared_ptr<PreparedThread> prepareThreadWake(std::shared_ptr<Thread>);
 	void postThreadWake(const std::shared_ptr<PreparedThread>&) noexcept;
+#elif BLOCKING_OFFLOAD_CONTROL
+	using PreparedThread = WorkQueue<std::shared_ptr<Thread>>::PreparedItem;
+	std::shared_ptr<PreparedThread> prepareThreadWake(std::shared_ptr<Thread>);
+	void postThreadWake(const std::shared_ptr<PreparedThread>&) noexcept;
+	std::function<void(std::shared_ptr<Thread>)> scheduler;
+	static Server& sharedInstance() { static Server server; return server; }
+	void scheduleThread(std::shared_ptr<Thread> thread) {
+		check(!!scheduler, "a thread is scheduled only where the test expects it");
+		scheduler(std::move(thread));
+	}
 #else
 	static Server& sharedInstance() { static Server server; return server; }
 	void scheduleThread(std::shared_ptr<Thread>) { std::abort(); }

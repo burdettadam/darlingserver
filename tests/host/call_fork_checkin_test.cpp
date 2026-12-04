@@ -6,8 +6,9 @@
 #include <new>
 
 static bool failNextAllocation = false;
+static bool allocationFailureObserved = false;
 void* operator new(std::size_t length) {
-	if (failNextAllocation) { failNextAllocation = false; throw std::bad_alloc(); }
+	if (failNextAllocation) { failNextAllocation = false; allocationFailureObserved = true; throw std::bad_alloc(); }
 	if (void* memory = std::malloc(length ? length : 1)) return memory;
 	throw std::bad_alloc();
 }
@@ -68,23 +69,26 @@ static void lifetimeOwnership() {
 	CHECK(fcntl(submitted, F_GETFD) < 0 && errno == EBADF,
 		"removing the constructed Process closes the transferred lifetime descriptor");
 
+	allocationFailureObserved = false;
 	Message::afterDescriptorExtract = [](int) { failNextAllocation = true; };
 	send(withLifetime(702, submitted));
 	Message::afterDescriptorExtract = nullptr;
 	failNextAllocation = false;
 	bool closed = fcntl(submitted, F_GETFD) < 0 && errno == EBADF;
-	CHECK(!procs.m.count(702) && closed, "Process allocation failure after Message extraction closes the transferred descriptor");
+	CHECK(allocationFailureObserved && !procs.m.count(702) && closed, "Process allocation failure after Message extraction closes the transferred descriptor");
 	if (!closed) close(submitted); // isolate the unchanged historical factory's leak
 
+	Process::constructionFailureObserved = false;
 	Process::failConstruction = true;
 	send(withLifetime(703, submitted));
 	Process::failConstruction = false;
-	CHECK(!procs.m.count(703) && fcntl(submitted, F_GETFD) < 0 && errno == EBADF,
+	CHECK(Process::constructionFailureObserved && !procs.m.count(703) && fcntl(submitted, F_GETFD) < 0 && errno == EBADF,
 		"the existing constructor-error path releases the supplied lifetime owner");
+	Server::monitoringFailureObserved = false;
 	Server::failMonitoring = true;
 	send(withLifetime(704, submitted));
 	Server::failMonitoring = false;
-	CHECK(!procs.m.count(704) && fcntl(submitted, F_GETFD) < 0 && errno == EBADF,
+	CHECK(Server::monitoringFailureObserved && !procs.m.count(704) && fcntl(submitted, F_GETFD) < 0 && errno == EBADF,
 		"monitor setup failure releases the completed lifetime owner");
 	CHECK(fcntl(reader.fd(), F_GETFD) >= 0 && fcntl(writer.fd(), F_GETFD) >= 0,
 		"all failure paths preserve the independent native pipe endpoints");
