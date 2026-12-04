@@ -4,9 +4,12 @@
 #include <darlingserver/startup-composefs-generation.hpp>
 #include <darlingserver/startup-composefs-coordinator.hpp>
 #include <darlingserver/startup-directories.hpp>
+#include <linux/magic.h>
 #include <sched.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <type_traits>
 
@@ -311,11 +314,30 @@ void startupRelease(char expected) {
 StartupDirectories startupDirectoryFixture(const char* lowerPath, const char* prefixPath) {
     FD lower(open(lowerPath, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     require(lower.fd() >= 0, "pin protected legacy fixture lower before assembly");
-    const std::string options = "lowerdir=/proc/self/fd/" + std::to_string(lower.fd());
+    FD unmountedPrefix(open(prefixPath, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    require(unmountedPrefix.fd() >= 0, "pin legacy fixture mountpoint before assembly");
+    FD fixtureRoot(openat(unmountedPrefix.fd(), "..", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    require(fixtureRoot.fd() >= 0 && mkdirat(fixtureRoot.fd(), "legacy-empty", 0700) == 0,
+        "create fresh empty legacy fixture lower beside the mountpoint");
+    FD empty(openat(fixtureRoot.fd(), "legacy-empty", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    struct stat emptyStatus{};
+    require(empty.fd() >= 0 && fstat(empty.fd(), &emptyStatus) == 0 && S_ISDIR(emptyStatus.st_mode) &&
+        emptyStatus.st_uid == 0 && emptyStatus.st_gid == 0 && !(emptyStatus.st_mode & 0077),
+        "pin private root-owned empty legacy fixture lower");
+    // Without an upper/work directory, OverlayFS needs at least two lower
+    // layers. Keep the authored tree first and add only an empty bottom layer:
+    // https://docs.kernel.org/filesystems/overlayfs.html#multiple-lower-layers
+    const std::string options = "lowerdir=/proc/self/fd/" + std::to_string(lower.fd()) +
+        ":/proc/self/fd/" + std::to_string(empty.fd());
     require(mount("overlay", prefixPath, "overlay", MS_RDONLY | MS_NOSUID | MS_NODEV, options.c_str()) == 0,
         "assemble minimal real legacy kernel overlay in existing instance namespace");
     FD prefix(open(prefixPath, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     require(prefix.fd() >= 0, "pin successfully assembled legacy fixture prefix");
+    struct statfs filesystem{};
+    constexpr auto mountFlags = ST_RDONLY | ST_NOSUID | ST_NODEV;
+    require(fstatfs(prefix.fd(), &filesystem) == 0 && filesystem.f_type == OVERLAYFS_SUPER_MAGIC &&
+        (filesystem.f_flags & mountFlags) == mountFlags,
+        "assembled legacy fixture is readonly nosuid nodev OverlayFS");
     auto retained = StartupDirectories::captureRootKernelOverlay(lower.fd(), prefix.fd());
     require(retained.available() && retained.state() == StartupDirectories::State::Captured,
         "real startup directory owner retains the actual kernel lower and prefix");
