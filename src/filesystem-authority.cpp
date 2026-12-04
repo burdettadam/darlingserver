@@ -179,7 +179,7 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 	// Retains that input's read-only pins and exact content binding through close.
 	std::function<int()> revalidateImage;
 	std::map<Key, std::shared_ptr<const Object>> imagePins;
-	// Only the closed typed EROFS join supplies these. Nodes in this branch
+	// Only the closed typed immutable-image joins supply these. Nodes here
 	// contain identity and metadata only. An operation-local descriptor is
 	// reopened through the captured root and verified before it is used.
 	std::function<int(const Key&, bool, FD&)> openImmutableObject;
@@ -502,7 +502,7 @@ int FilesystemAuthority::constructDevelopmentBound(int root, int stage, int stor
 	return error;
 }
 
-int FilesystemAuthority::constructErofsBound(const Snapshot& snapshot, uint64_t mountId,
+int FilesystemAuthority::constructImmutableBound(const Snapshot& snapshot, uint64_t mountId,
 	std::function<int(const Key&, bool, FD&)> openObject,
 	std::function<int()> confinement, FilesystemAuthority& output) {
 	if (output._state && output._state->phase != ComponentState::Closed) return -EBUSY;

@@ -12,8 +12,9 @@ namespace DarlingServer::Filesystem {
 class FilesystemAuthority;
 
 // The publisher's explicit random 128-bit identifier, in its canonical textual
-// representation. The 32 ASCII bytes map exactly to Records::GenerationId;
-// neither a payload digest nor a host identity supplies this identifier.
+// representation. Development and plain-EROFS records retain these 32 ASCII
+// bytes directly. Composefs additionally scopes its internal key domain to the
+// selected image and policy; neither digest supplies this publisher identifier.
 using PublishedGenerationId = std::string;
 
 // Complete bounded input, never a native protection or production admission
@@ -158,6 +159,58 @@ public:
 	// real/effective/saved/filesystem IDs and groups, no active/ambient native
 	// capabilities, no_new_privileges=1 and dumpability zero. The caller owns
 	// the uninterrupted transition; these observations do not establish it.
+	int confinementStatus() const;
+};
+
+// The digest is the kernel fs-verity SHA-256 file digest, not a raw image hash.
+// The supported descriptor has version 1, 4096-byte blocks and no salt. All
+// selection inputs come from the trusted investigation owner, independently
+// of the native projected UID/GID/mode and repository pathname.
+struct ComposefsGenerationSelection {
+	ProtectedGenerationSelection generation;
+	DeclarationGeneration imageVerityDigest{};
+	Records::VolumeId volume{};
+	uid_t finalUid = 0;
+	gid_t finalGid = 0;
+	std::vector<gid_t> finalGroups;
+};
+
+// Distinct dormant Composefs binding. It shares policy/object capture with the
+// plain-EROFS reader without accepting OverlayFS through ErofsGeneration.
+// The image must be a protected, unmapped native ext4 fs-verity file; the view
+// must be unmapped OverlayFS with readonly/nosuid/nodev, redirect_dir=on,
+// metacopy=on and verity=require. Only one root FD remains after capture.
+//
+// Native FIDs are image-local. Keys bind the explicit volume and a SHA-256
+// namespace over the publisher ID, manifest digest, selected image digest and
+// volume.
+// This internal namespace has no new persistent record format.
+//
+// The trusted caller owns upstream image-format verification, source-FD mount
+// composition, private exposure and attached-mount/GC lifetime. The borrowed
+// image/root FDs do not attest their kernel source relationship. The caller
+// also owns uninterrupted capture/drop confinement; this factory remains a
+// root-only investigation, not a production startup or guest syscall route.
+class ComposefsGeneration {
+	struct Contents;
+	std::shared_ptr<const Contents> _contents;
+	friend class FilesystemAuthority;
+public:
+	ComposefsGeneration() = default;
+	ComposefsGeneration(ComposefsGeneration&&) noexcept = default;
+	ComposefsGeneration& operator=(ComposefsGeneration&&) noexcept = default;
+	ComposefsGeneration(const ComposefsGeneration&) = delete;
+	ComposefsGeneration& operator=(const ComposefsGeneration&) = delete;
+
+	static int captureInvestigationAt(int borrowedMountedRoot, int borrowedProtectedImage,
+		int borrowedProtectedGenerationDirectory, const ComposefsGenerationSelection& expected,
+		ComposefsGeneration& output);
+	explicit operator bool() const noexcept { return bool(_contents); }
+	PublishedGenerationId identifier() const;
+	DeclarationGeneration manifestDigest() const noexcept;
+	DeclarationGeneration imageVerityDigest() const noexcept;
+	size_t entryCount() const noexcept;
+	static int activationStatus() noexcept;
 	int confinementStatus() const;
 };
 }

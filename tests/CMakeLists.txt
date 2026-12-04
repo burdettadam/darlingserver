@@ -705,6 +705,38 @@ add_test(NAME darlingserver_open_file_description
 		--publisher-root ${DSERVER_IMAGE_PUBLISHER_ROOT} $<TARGET_FILE:dserver_open_file_description_test>)
 set_tests_properties(darlingserver_open_file_description PROPERTIES TIMEOUT 75 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
+# Real typed Composefs capture and shared authority consumer. Ordinary CTest
+# covers refusal before protected input observation; positive cases require the
+# parent repository's separately owned Linux VM/mount/credential fixture.
+add_executable(dserver_composefs_authority_test ${host}/composefs_authority_test.cpp
+	${root}/src/process-filesystem.cpp ${root}/src/filesystem-process-state.cpp
+	${root}/src/fork-reservation.cpp ${root}/src/filesystem-open-description.cpp
+	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
+	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp
+	${root}/src/image-generation.cpp ${root}/src/guest-metadata.cpp ${root}/src/startup-directories.cpp
+	${root}/src/protected-installation.cpp ${root}/src/filesystem-object.cpp ${root}/src/readable-object.cpp
+	${root}/duct-tape/src/task-credentials.c ${gen}/process_filesystem_declarations.inc)
+target_include_directories(dserver_composefs_authority_test BEFORE PRIVATE
+	${host}/process-filesystem-stubs ${host}/credentials-stubs
+	${root}/duct-tape/include ${root}/include ${root}/internal-include)
+target_include_directories(dserver_composefs_authority_test SYSTEM PRIVATE ${gen}/rpc/include)
+if (TARGET generate_dserver_rpc_wrappers)
+	target_include_directories(dserver_composefs_authority_test SYSTEM PRIVATE ${darlingserver_BINARY_DIR}/include)
+endif()
+target_compile_options(dserver_composefs_authority_test PRIVATE -pthread -Wall -Wextra -Werror -Wno-attributes
+	-Wno-missing-field-initializers $<$<COMPILE_LANGUAGE:CXX>:-std=c++17> $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
+target_compile_definitions(dserver_composefs_authority_test PRIVATE
+	PROCESS_FILESYSTEM_DECLARATIONS="${gen}/process_filesystem_declarations.inc")
+target_link_options(dserver_composefs_authority_test PRIVATE -pthread)
+if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
+	target_include_directories(dserver_composefs_authority_test PRIVATE ${OPENSSL_INCLUDE_DIR})
+endif()
+target_link_libraries(dserver_composefs_authority_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+add_dependencies(dserver_composefs_authority_test dserver_test_rpc)
+add_test(NAME darlingserver_composefs_authority_refusal
+	COMMAND dserver_composefs_authority_test --ordinary-refusal)
+set_tests_properties(darlingserver_composefs_authority_refusal PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
 # Managed exec attempt accounting; native pipes with controlled monitor dispatch.
 add_test(NAME darlingserver_exec_attempts
 	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-exec-attempts.sh" "${CMAKE_CXX_COMPILER}")

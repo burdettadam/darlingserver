@@ -11,6 +11,7 @@ struct AuthorityState;
 struct AuthorityReference;
 class PublishedGeneration;
 class ErofsGeneration;
+class ComposefsGeneration;
 class Object;
 
 // Internal inputs only. A later authenticated adapter must sample Process
@@ -84,10 +85,10 @@ class FilesystemAuthority {
 	static int constructDevelopmentGeneration(const PublishedGeneration& generation,
 		int stage, int store, const Records::VolumeId& volume, Records::NativeHandleProfile profile,
 		bool fresh, std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output);
-	// Closed implementation seam used only by the consuming typed image join.
+	// Closed implementation seam used only by the consuming typed image joins.
 	// Callbacks share the captured root; neither a raw root nor caller-authored
 	// snapshots can enter this path through the public interface.
-	static int constructErofsBound(const Records::Snapshot& snapshot, uint64_t mountId,
+	static int constructImmutableBound(const Records::Snapshot& snapshot, uint64_t mountId,
 		std::function<int(const Records::Key&, bool, FD&)> openObject,
 		std::function<int()> confinement, FilesystemAuthority& output);
 	int createImpl(const RecordedReference& directory, const std::string& name,
@@ -129,6 +130,7 @@ public:
 	// production activation is created. Object and path references retain the
 	// single captured root; each live data open retains its own read descriptor.
 	static int constructErofsInvestigation(ErofsGeneration&& generation, FilesystemAuthority& output);
+	static int constructComposefsInvestigation(ComposefsGeneration&& generation, FilesystemAuthority& output);
 	static int productionActivationStatus() noexcept;
 	ComponentState state() const noexcept;
 	CloseStatus closeStatus() const noexcept;

@@ -12,18 +12,24 @@
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <endian.h>
 #include <fcntl.h>
 #include <grp.h>
 #include <map>
 #include <linux/capability.h>
 #include <linux/magic.h>
+#include <linux/mount.h>
 #if defined(__has_include)
+#if __has_include(<linux/fsverity.h>)
+#include <linux/fsverity.h>
+#endif
 #if __has_include(<linux/openat2.h>)
 #include <linux/openat2.h>
 #endif
 #endif
 #include <set>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
@@ -1074,7 +1080,18 @@ int ProtectedGeneration::readRegular(std::string_view path, uint64_t offset, siz
 }
 
 namespace {
-struct ErofsObjectObservation {
+enum class ImmutableImageProfile { Erofs, Composefs };
+
+struct ImmutableImageSelection {
+	ProtectedGenerationSelection generation;
+	Hash imageDigest{};
+	Records::VolumeId volume{};
+	uid_t finalUid = 0;
+	gid_t finalGid = 0;
+	std::vector<gid_t> finalGroups;
+};
+
+struct ImmutableObjectObservation {
 	std::string path;
 	Records::Kind kind;
 	struct stat native{};
@@ -1093,7 +1110,105 @@ int erofsMount(int descriptor) {
 #endif
 }
 
-int erofsProjection(const struct stat& observed, Declaration::Kind kind) {
+int immutableMount(int descriptor, ImmutableImageProfile profile) {
+	if (profile == ImmutableImageProfile::Erofs) return erofsMount(descriptor);
+#if !defined(OVERLAYFS_SUPER_MAGIC)
+	(void)descriptor;
+	return -ENOTSUP;
+#else
+	struct statfs filesystem{};
+	if (fstatfs(descriptor, &filesystem) < 0) return -errno;
+	constexpr unsigned long required = ST_RDONLY | ST_NOSUID | ST_NODEV;
+	return filesystem.f_type == OVERLAYFS_SUPER_MAGIC &&
+		(static_cast<unsigned long>(filesystem.f_flags) & required) == required ? 0 : -ENOTSUP;
+#endif
+}
+
+// Capture-time profile observation. statmount requires native privilege;
+// post-drop reads use the retained root, fixed namespace and exact object FIDs.
+// The trusted mount owner must keep the attached view and its configuration
+// alive for those reads, as required by upstream Composefs collection.
+int composefsMountProfile(int descriptor) {
+#if !defined(SYS_statx) || !defined(SYS_statmount) || !defined(STATX_MNT_ID_UNIQUE) || !defined(STATMOUNT_MNT_BASIC) || !defined(STATMOUNT_SB_BASIC) || !defined(STATMOUNT_MNT_OPTS) || !defined(MNT_ID_REQ_SIZE_VER0) || !defined(MOUNT_ATTR_IDMAP) || !defined(OVERLAYFS_SUPER_MAGIC)
+	(void)descriptor;
+	return -ENOTSUP;
+#else
+	struct statx inode{};
+	if (syscall(SYS_statx, descriptor, "", AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW,
+		STATX_MNT_ID_UNIQUE, &inode) < 0) return -errno;
+	if (!(inode.stx_mask & STATX_MNT_ID_UNIQUE)) return -ENOTSUP;
+	struct mnt_id_req request{};
+	request.size = MNT_ID_REQ_SIZE_VER0;
+	request.mnt_id = inode.stx_mnt_id;
+	request.param = STATMOUNT_MNT_BASIC | STATMOUNT_SB_BASIC | STATMOUNT_MNT_OPTS;
+	// The public variable-length ABI needs aligned storage beyond statmount.
+	// Bound both the kernel write and all string reads to this 64-KiB buffer.
+	std::vector<uint64_t> storage(8192);
+	auto* mount = reinterpret_cast<struct statmount*>(storage.data());
+	const size_t capacity = storage.size() * sizeof(uint64_t);
+	if (syscall(SYS_statmount, &request, mount, capacity, 0) < 0) return -errno;
+	if ((mount->mask & request.param) != request.param) return -ENOTSUP;
+	if (mount->mnt_id != inode.stx_mnt_id) return -ESTALE;
+	constexpr uint64_t required = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV;
+	if (mount->sb_magic != OVERLAYFS_SUPER_MAGIC || (mount->mnt_attr & required) != required ||
+		(mount->mnt_attr & MOUNT_ATTR_IDMAP)) return -ENOTSUP;
+	const size_t stringsAt = offsetof(struct statmount, str);
+	if (mount->size <= stringsAt || mount->size > capacity || mount->mnt_opts >= mount->size - stringsAt) return -EIO;
+	const char* options = reinterpret_cast<const char*>(mount) + stringsAt + mount->mnt_opts;
+	const size_t available = mount->size - stringsAt - mount->mnt_opts;
+	const char* end = static_cast<const char*>(memchr(options, '\0', available));
+	if (!end) return -EIO;
+	std::string_view remaining(options, end - options);
+	bool redirects = false, metacopy = false, verity = false;
+	while (!remaining.empty()) {
+		const auto comma = remaining.find(',');
+		const auto option = remaining.substr(0, comma);
+		auto selected = [&](std::string_view name, std::string_view value, bool& seen) {
+			if (option.substr(0, name.size()) != name) return true;
+			if (seen || option.substr(name.size()) != value) return false;
+			seen = true; return true;
+		};
+		if (!selected("redirect_dir=", "on", redirects) || !selected("metacopy=", "on", metacopy) ||
+			!selected("verity=", "require", verity) || option.substr(0, 9) == "upperdir=" ||
+			option.substr(0, 8) == "workdir=") return -ENOTSUP;
+		if (comma == std::string_view::npos) break;
+		remaining.remove_prefix(comma + 1);
+	}
+	return redirects && metacopy && verity ? 0 : -ENOTSUP;
+#endif
+}
+
+int verityImageDigest(const Held& image, Hash& output) {
+#if !defined(FS_IOC_MEASURE_VERITY) || !defined(FS_IOC_READ_VERITY_METADATA) || !defined(FS_VERITY_METADATA_TYPE_DESCRIPTOR) || !defined(FS_VERITY_HASH_ALG_SHA256)
+	(void)image; (void)output;
+	return -ENOTSUP;
+#else
+	// This is a kernel-defined flexible-array ABI, bounded to one SHA-256.
+	alignas(struct fsverity_digest) uint8_t bytes[sizeof(struct fsverity_digest) + 32]{};
+	auto* digest = reinterpret_cast<struct fsverity_digest*>(bytes);
+	digest->digest_size = 32;
+	if (ioctl(image.object->descriptor(), FS_IOC_MEASURE_VERITY, digest) < 0) return -errno;
+	if (digest->digest_algorithm != FS_VERITY_HASH_ALG_SHA256 || digest->digest_size != 32) return -ENOTSUP;
+	struct fsverity_descriptor descriptor{};
+	struct fsverity_read_metadata_arg request{};
+	request.metadata_type = FS_VERITY_METADATA_TYPE_DESCRIPTOR;
+	request.length = sizeof(descriptor);
+	request.buf_ptr = reinterpret_cast<uintptr_t>(&descriptor);
+	int length = ioctl(image.object->descriptor(), FS_IOC_READ_VERITY_METADATA, &request);
+	if (length < 0) return -errno;
+	if (static_cast<size_t>(length) != sizeof(descriptor)) return -EIO;
+	if (descriptor.version != 1 || descriptor.hash_algorithm != FS_VERITY_HASH_ALG_SHA256 ||
+		descriptor.log_blocksize != 12 || descriptor.salt_size ||
+		le64toh(descriptor.data_size) != static_cast<uint64_t>(image.observed.st_size)) return -ENOTSUP;
+	struct stat after{};
+	if (fstat(image.object->descriptor(), &after) < 0) return -errno;
+	if (!sameObservation(image.observed, after)) return -ESTALE;
+	std::copy(digest->digest, digest->digest + output.size(), output.begin());
+	return 0;
+#endif
+}
+
+int immutableProjection(const struct stat& observed, Declaration::Kind kind) {
 	if (observed.st_uid || observed.st_gid || observed.st_size < 0) return -EPERM;
 	mode_t mode = observed.st_mode & 07777;
 	if (kind == Declaration::Kind::Directory)
@@ -1132,14 +1247,14 @@ int heldRegular(int borrowed, Held& output) {
 	if (!S_ISREG(candidate.observed.st_mode) || candidate.observed.st_size < 0) return -EINVAL;
 	output = std::move(candidate); return 0;
 }
-}
 
-struct ErofsGeneration::Contents : private ProtectedCaptureLifetime {
+struct ImmutableGenerationContents : private ProtectedCaptureLifetime {
 	FD root;
 	Records::Snapshot snapshot;
-	std::map<Records::Key, ErofsObjectObservation> objects;
+	std::map<Records::Key, ImmutableObjectObservation> objects;
 	uint64_t mount = 0;
-	ErofsGenerationSelection selected;
+	ImmutableImageSelection selected;
+	ImmutableImageProfile profile = ImmutableImageProfile::Erofs;
 	struct stat imageObservation{};
 	pid_t process = -1;
 	std::array<struct stat, 3> namespaces{};
@@ -1170,7 +1285,7 @@ struct ErofsGeneration::Contents : private ProtectedCaptureLifetime {
 		FD candidate(opened); struct stat current{};
 		if (fstat(candidate.fd(), &current) < 0) return -errno;
 		if (!sameObservation(observed.native, current)) return -ESTALE;
-		error = erofsMount(candidate.fd()); if (error) return error;
+		error = immutableMount(candidate.fd(), profile); if (error) return error;
 		Records::Key actual; uint64_t actualMount = 0;
 		error = Records::captureKey(candidate.fd(), snapshot.volume, snapshot.generation,
 			Records::NativeHandleProfile::IdentityOnly, actual, actualMount);
@@ -1181,8 +1296,10 @@ struct ErofsGeneration::Contents : private ProtectedCaptureLifetime {
 	}
 };
 
-int ErofsGeneration::captureInvestigationAt(int borrowedRoot, int borrowedImage, int borrowedGeneration,
-	const ErofsGenerationSelection& expected, ErofsGeneration& output) {
+template<class Contents>
+int captureImmutableGeneration(int borrowedRoot, int borrowedImage, int borrowedGeneration,
+	const ImmutableImageSelection& expected, ImmutableImageProfile profile,
+	std::shared_ptr<const Contents>& output) {
 	// Observe native privilege before any caller-selected object. This public
 	// investigation entry point cannot initiate or recover an ID transition.
 	int error = nativeIdentity(true); if (error) return error;
@@ -1198,16 +1315,21 @@ int ErofsGeneration::captureInvestigationAt(int borrowedRoot, int borrowedImage,
 	try {
 		error = singleNativeThread(); if (error) return error;
 		auto candidate = std::make_shared<Contents>();
-		candidate->process = getpid(); candidate->selected = expected;
+		candidate->process = getpid(); candidate->selected = expected; candidate->profile = profile;
 		NamespaceObservation initial;
 		error = observeNamespaces(true, initial); if (error) return error;
 		candidate->namespaces = initial.objects;
 
 		Held image; error = heldRegular(borrowedImage, image); if (error) return error;
 		error = protectedObject(image.object->descriptor(), false); if (error) return error;
-		if ((image.observed.st_mode & 07777) != 0600 || image.observed.st_nlink != 1 ||
-			!image.observed.st_size || static_cast<uint64_t>(image.observed.st_size) > maxTotal) return -EPERM;
-		Hash imageHash{}; error = hashBytes(image, imageHash); if (error) return error;
+		if (!image.observed.st_nlink || !image.observed.st_size ||
+			static_cast<uint64_t>(image.observed.st_size) > maxTotal) return -EPERM;
+		if (profile == ImmutableImageProfile::Erofs &&
+			((image.observed.st_mode & 07777) != 0600 || image.observed.st_nlink != 1)) return -EPERM;
+		auto measureImage = [&](Hash& digest) {
+			return profile == ImmutableImageProfile::Erofs ? hashBytes(image, digest) : verityImageDigest(image, digest);
+		};
+		Hash imageHash{}; error = measureImage(imageHash); if (error) return error;
 		if (imageHash != expected.imageDigest) return -ESTALE;
 		candidate->imageObservation = image.observed;
 
@@ -1218,7 +1340,20 @@ int ErofsGeneration::captureInvestigationAt(int borrowedRoot, int borrowedImage,
 		const auto& manifest = policyInput.manifest;
 		candidate->entries = manifest.entries.size();
 		candidate->snapshot.volume = expected.volume;
-		std::copy(manifest.generation.begin(), manifest.generation.end(), candidate->snapshot.generation.begin());
+		if (profile == ImmutableImageProfile::Erofs) {
+			std::copy(manifest.generation.begin(), manifest.generation.end(), candidate->snapshot.generation.begin());
+		} else {
+			// Fixed byte encoding: ASCII domain (without NUL), 32 publisher-ID
+			// ASCII bytes, then 32 raw manifest, 32 raw verity and 16 raw volume
+			// bytes. Equal image-local FIDs in another image or guest policy
+			// cannot acquire the same complete key by reusing publisher IDs.
+			std::string binding = "darling.composefs.key.v1:";
+			binding += manifest.generation;
+			for (const auto& digest : {expected.generation.manifestDigest, expected.imageDigest})
+				binding.append(reinterpret_cast<const char*>(digest.data()), digest.size());
+			binding.append(reinterpret_cast<const char*>(expected.volume.data()), expected.volume.size());
+			error = MetadataParsing::digest(binding, candidate->snapshot.generation); if (error) return error;
+		}
 		candidate->snapshot.sequence = 1; candidate->snapshot.readOnly = true;
 		candidate->snapshot.handleProfile = Records::NativeHandleProfile::IdentityOnly;
 
@@ -1227,8 +1362,11 @@ int ErofsGeneration::captureInvestigationAt(int borrowedRoot, int borrowedImage,
 		int opened = procOpen(borrowedRoot, ".", O_PATH | O_DIRECTORY);
 		if (opened < 0) return opened;
 		candidate->root = FD(opened);
-		error = erofsMount(candidate->root.fd()); if (error) return error;
+		error = immutableMount(candidate->root.fd(), profile); if (error) return error;
 		error = ProtectedInstallation::unmappedMount(candidate->root.fd()); if (error) return error;
+		if (profile == ImmutableImageProfile::Composefs) {
+			error = composefsMountProfile(candidate->root.fd()); if (error) return error;
+		}
 		struct stat heldRoot{};
 		if (fstat(candidate->root.fd(), &heldRoot) < 0) return -errno;
 		if (!sameObservation(borrowedObservation, heldRoot)) return -ESTALE;
@@ -1250,7 +1388,7 @@ int ErofsGeneration::captureInvestigationAt(int borrowedRoot, int borrowedImage,
 			if (value < 0) return value;
 			FD descriptor(value); struct stat native{};
 			if (fstat(descriptor.fd(), &native) < 0) return -errno;
-			int status = erofsProjection(native, declaration.kind); if (status) return status;
+			int status = immutableProjection(native, declaration.kind); if (status) return status;
 			Records::Key key; uint64_t mount = 0;
 			status = Records::captureKey(descriptor.fd(), candidate->snapshot.volume, candidate->snapshot.generation,
 				Records::NativeHandleProfile::IdentityOnly, key, mount); if (status) return status;
@@ -1259,7 +1397,7 @@ int ErofsGeneration::captureInvestigationAt(int borrowedRoot, int borrowedImage,
 			Records::Metadata guest{recordKind(declaration.kind), declaration.uid, declaration.gid, declaration.mode, 1};
 			auto previous = metadata.emplace(key, guest);
 			if (!previous.second && (!(previous.first->second == guest) || guest.kind != Records::Kind::Regular)) return -ESTALE;
-			auto retained = candidate->objects.emplace(key, ErofsObjectObservation{declaration.path, guest.kind, native});
+			auto retained = candidate->objects.emplace(key, ImmutableObjectObservation{declaration.path, guest.kind, native});
 			if (!retained.second && !sameObservation(retained.first->second.native, native)) return -ESTALE;
 			if (!paths.emplace(declaration.path, key).second) return -EINVAL;
 			if (!declaration.path.empty()) {
@@ -1304,15 +1442,45 @@ int ErofsGeneration::captureInvestigationAt(int borrowedRoot, int borrowedImage,
 		error = Records::validate(candidate->snapshot); if (error) return error;
 		// Recheck only the retained policy inputs, not the publisher's old tree.
 		error = policyInput.verify(false); if (error) return error;
-		error = hashBytes(image, imageHash); if (error) return error;
+		error = measureImage(imageHash); if (error) return error;
 		if (imageHash != expected.imageDigest) return -ESTALE;
-		error = erofsMount(candidate->root.fd()); if (error) return error;
+		error = immutableMount(candidate->root.fd(), profile); if (error) return error;
+		if (profile == ImmutableImageProfile::Composefs) {
+			error = composefsMountProfile(candidate->root.fd()); if (error) return error;
+		}
 		error = nativeIdentity(true); if (error) return error;
 		error = singleNativeThread(); if (error) return error;
 		NamespaceObservation final;
 		error = observeNamespaces(true, final); if (error) return error;
 		if (getpid() != candidate->process || !sameNamespaceObjects(candidate->namespaces, final)) return -ESTALE;
-		output._contents = std::move(candidate); return 0;
+		output = std::move(candidate); return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+}
+
+struct ErofsGeneration::Contents : ImmutableGenerationContents {};
+struct ComposefsGeneration::Contents : ImmutableGenerationContents {};
+
+int ErofsGeneration::captureInvestigationAt(int borrowedRoot, int borrowedImage, int borrowedGeneration,
+	const ErofsGenerationSelection& expected, ErofsGeneration& output) {
+	// The root check precedes even selection copies or allocations.
+	int error = nativeIdentity(true); if (error) return error;
+	try {
+		ImmutableImageSelection selected{expected.generation, expected.imageDigest, expected.volume,
+			expected.finalUid, expected.finalGid, expected.finalGroups};
+		return captureImmutableGeneration(borrowedRoot, borrowedImage, borrowedGeneration, selected,
+			ImmutableImageProfile::Erofs, output._contents);
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int ComposefsGeneration::captureInvestigationAt(int borrowedRoot, int borrowedImage, int borrowedGeneration,
+	const ComposefsGenerationSelection& expected, ComposefsGeneration& output) {
+	int error = nativeIdentity(true); if (error) return error;
+	try {
+		ImmutableImageSelection selected{expected.generation, expected.imageVerityDigest, expected.volume,
+			expected.finalUid, expected.finalGid, expected.finalGroups};
+		return captureImmutableGeneration(borrowedRoot, borrowedImage, borrowedGeneration, selected,
+			ImmutableImageProfile::Composefs, output._contents);
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
@@ -1331,7 +1499,30 @@ int FilesystemAuthority::constructErofsInvestigation(ErofsGeneration&& generatio
 	if (!generation._contents) return -EBADF;
 	try {
 		auto input = generation._contents;
-		int error = constructErofsBound(input->snapshot, input->mount,
+		int error = constructImmutableBound(input->snapshot, input->mount,
+			[input](const Records::Key& key, bool data, FD& descriptor) { return input->openObject(key, data, descriptor); },
+			[input]() { return input->confinement(); }, output);
+		if (!error) generation._contents.reset();
+		return error;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+PublishedGenerationId ComposefsGeneration::identifier() const { return _contents ? _contents->selected.generation.identifier : std::string(); }
+DeclarationGeneration ComposefsGeneration::manifestDigest() const noexcept { return _contents ? _contents->selected.generation.manifestDigest : Hash{}; }
+DeclarationGeneration ComposefsGeneration::imageVerityDigest() const noexcept { return _contents ? _contents->selected.imageDigest : Hash{}; }
+size_t ComposefsGeneration::entryCount() const noexcept { return _contents ? _contents->entries : 0; }
+int ComposefsGeneration::activationStatus() noexcept { return -EOPNOTSUPP; }
+int ComposefsGeneration::confinementStatus() const {
+	if (!_contents) return -EBADF;
+	try { return _contents->confinement(); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int FilesystemAuthority::constructComposefsInvestigation(ComposefsGeneration&& generation, FilesystemAuthority& output) {
+	if (!generation._contents) return -EBADF;
+	try {
+		auto input = generation._contents;
+		int error = constructImmutableBound(input->snapshot, input->mount,
 			[input](const Records::Key& key, bool data, FD& descriptor) { return input->openObject(key, data, descriptor); },
 			[input]() { return input->confinement(); }, output);
 		if (!error) generation._contents.reset();
