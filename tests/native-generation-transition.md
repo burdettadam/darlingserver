@@ -161,3 +161,58 @@ restricted Apple material or application-specific behavior.
 - [pthread_join](https://man7.org/linux/man-pages/man3/pthread_join.3.html) and
   [proc task entries](https://man7.org/linux/man-pages/man5/proc_pid_task.5.html):
   thread termination and the separate observable native task inventory.
+
+## Actual native factory fixture
+
+`tests/host/native_generation_native.cpp` links the production implementation
+through its public `StartupProtectedGeneration` and `ProtectedGeneration`
+interfaces. Build only this fixture and its production dependencies:
+
+```sh
+CXX=/absolute/path/to/clang++ sh tests/build-native-generation-transition.sh /absolute/output/consumer
+/absolute/output/consumer --ordinary-refusal
+```
+
+The ordinary mode calls the real factory and requires `EPERM` without an owner,
+identity change, signal-mask change or descriptor leak. It does not simulate
+root, identity maps, capabilities or successful protected input. Clang is the
+selected compiler, matching the normal server build.
+
+The native mode takes one exact published generation path, its independently
+bound identifier and manifest SHA-256, and final ordinary UID/GID. The enclosing
+Darling repository's `image-generation-native/transition.py` creates the fixed
+six-entry fixture using the actual production publisher, provides the selection
+from its trusted root controller, and runs the consumer in a disposable child.
+No boot selector or running guest is introduced.
+
+The consumer starts with real native-root IDs and an empty protected owner. It
+blocks SIGUSR1 in its initial signal mask and calls the actual capture/drop
+factory. Success requires final real/effective/saved/filesystem IDs, the exact
+supplementary group, empty effective/permitted/inheritable and ambient
+capabilities, securebits zero, non-dumpability, and restoration of that original
+nonempty mask. It checks the admitted identifier/digest and entry count, reads
+both a payload and its hard-link alias plus a private configuration through the
+retained capsule, and verifies the bounded-read refusal preserves its output.
+The same ordinary process must be unable to reopen the root-owned generation or
+regain native root IDs.
+
+While the capsule is held, the consumer pauses so its root parent can separately
+observe its actual native identities, filesystem IDs, groups and capability
+sets through procfs. The consumer then rechecks confinement, destroys the
+capsule, and requires its native descriptor set to match the pre-capture set.
+All added descriptors must have close-on-exec set while retained. The child
+never forks or exports a protected descriptor. A separate real mismatched-digest
+child must exit with `EX_OSERR` after mutation; a returned refusal or successful
+skip does not pass that control.
+
+An independent root-owned timeout bounds the complete native run, including the
+UID transition that clears the child parent-death signal. The fixture rearms the
+same-parent signal after the completed factory. Parent-owned cleanup waits for
+each child and removes only its pinned private fixture. It records the actual
+host `suid_dumpable` policy before and after and does not change that policy.
+
+**Native-root execution is NOT RUN at this source checkpoint.** Compilation and
+ordinary refusal are local component checks. A successful future hosted result
+would qualify only this actual protected-input capture and identity transition;
+complete image selection, runtime backing, authority activation, guest
+fork/exec, credentials, sudo and package behavior remain separate gates.
