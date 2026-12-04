@@ -103,5 +103,62 @@ public:
 	int readRegular(std::string_view relativePath, uint64_t offset, size_t count,
 		std::vector<uint8_t>& output) const;
 };
+
+// Independent investigation inputs, never values inferred from the mounted
+// image's native ownership or mode. The selected publisher manifest supplies
+// guest policy; imageDigest selects the separately constructed EROFS bytes.
+struct ErofsGenerationSelection {
+	ProtectedGenerationSelection generation;
+	DeclarationGeneration imageDigest{};
+	Records::VolumeId volume{};
+	uid_t finalUid = 0;
+	gid_t finalGid = 0;
+	std::vector<gid_t> finalGroups;
+};
+
+// Dormant, read-only EROFS investigation binding. Capture validates the exact
+// publisher policy, payloads and alias partition against newly captured EROFS
+// objects. Publisher inode identities never become image object identities.
+// Only one mounted-root capability remains; metadata, image and namespace
+// descriptors are temporary, and later object opens are operation-local.
+//
+// The trusted investigation caller must own mounting from the selected image
+// FD and the mount's lifetime, private pathname ancestry and protection of the
+// image against later writers. Two borrowed FDs do not attest that kernel
+// source relationship or exclude another mount exposing the same backing.
+// Capture observes a protected source and EROFS with readonly/nosuid/nodev;
+// it is not authenticated delivery, continuous image integrity, a production
+// selector, writable-upper qualification or a guest syscall attachment.
+class ErofsGeneration {
+	struct Contents;
+	std::shared_ptr<const Contents> _contents;
+	friend class FilesystemAuthority;
+public:
+	ErofsGeneration() = default;
+	ErofsGeneration(ErofsGeneration&&) noexcept = default;
+	ErofsGeneration& operator=(ErofsGeneration&&) noexcept = default;
+	ErofsGeneration(const ErofsGeneration&) = delete;
+	ErofsGeneration& operator=(const ErofsGeneration&) = delete;
+
+	// Capture in the single-threaded native-root actor with dumpability zero,
+	// before its permanent ordinary-ID transition. Failure preserves output.
+	// The private publisher directory is read only for its selected manifest
+	// and metadata; its native tree is not reused or retained.
+	static int captureInvestigationAt(int borrowedMountedRoot, int borrowedProtectedImage,
+		int borrowedProtectedGenerationDirectory, const ErofsGenerationSelection& expected,
+		ErofsGeneration& output);
+	explicit operator bool() const noexcept { return bool(_contents); }
+	PublishedGenerationId identifier() const;
+	DeclarationGeneration manifestDigest() const noexcept;
+	DeclarationGeneration imageDigest() const noexcept;
+	size_t entryCount() const noexcept;
+	static int activationStatus() noexcept;
+
+	// Observe the same capture process and namespaces, exactly selected final
+	// real/effective/saved/filesystem IDs and groups, no active/ambient native
+	// capabilities, no_new_privileges=1 and dumpability zero. The caller owns
+	// the uninterrupted transition; these observations do not establish it.
+	int confinementStatus() const;
+};
 }
 #endif

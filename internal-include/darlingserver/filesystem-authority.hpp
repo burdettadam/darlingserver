@@ -10,6 +10,7 @@ namespace DarlingServer::Filesystem {
 struct AuthorityState;
 struct AuthorityReference;
 class PublishedGeneration;
+class ErofsGeneration;
 class Object;
 
 // Internal inputs only. A later authenticated adapter must sample Process
@@ -69,8 +70,8 @@ public:
 	explicit operator bool() const noexcept { return bool(_reference); }
 };
 
-// A complete bounded *component* for a caller-owned subtree. Every constructor
-// is explicitly developmental. No startup registration, trusted-generation
+// A complete bounded *component* for a caller-owned subtree or a typed immutable
+// image investigation. No startup registration, trusted-generation
 // admission, guest syscall adapter, FD adoption or activation exists.
 // Component-name operations are serialized; out-of-band native mutations are
 // unsupported and detected mismatches withdraw reads as well as mutations.
@@ -83,6 +84,12 @@ class FilesystemAuthority {
 	static int constructDevelopmentGeneration(const PublishedGeneration& generation,
 		int stage, int store, const Records::VolumeId& volume, Records::NativeHandleProfile profile,
 		bool fresh, std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output);
+	// Closed implementation seam used only by the consuming typed image join.
+	// Callbacks share the captured root; neither a raw root nor caller-authored
+	// snapshots can enter this path through the public interface.
+	static int constructErofsBound(const Records::Snapshot& snapshot, uint64_t mountId,
+		std::function<int(const Records::Key&, bool, FD&)> openObject,
+		std::function<int()> confinement, FilesystemAuthority& output);
 	int createImpl(const RecordedReference& directory, const std::string& name,
 		const OperationCredentials& credentials, Records::Kind kind, uint16_t mode,
 		const std::string& symlinkTarget, DataAccess initialAccess, RecordedReference& output, bool retained);
@@ -116,6 +123,12 @@ public:
 		int borrowedPrivateStage, int borrowedStore, const Records::VolumeId& volume,
 		Records::NativeHandleProfile profile, std::shared_ptr<Records::Faults> faults,
 		FilesystemAuthority& output);
+	// Dormant, read-only component join after the capture process has completed
+	// its selected permanent native privilege drop. Success consumes generation;
+	// any refusal leaves both inputs unchanged. No persistent record Store or
+	// production activation is created. Object and path references retain the
+	// single captured root; each live data open retains its own read descriptor.
+	static int constructErofsInvestigation(ErofsGeneration&& generation, FilesystemAuthority& output);
 	static int productionActivationStatus() noexcept;
 	ComponentState state() const noexcept;
 	CloseStatus closeStatus() const noexcept;
@@ -188,8 +201,10 @@ public:
 	int removeRetained(const RecordedReference& directory, const std::string& name,
 		const RecordedReference& expectedObject, const OperationCredentials& credentials,
 		bool removeDirectory);
-	// Requires all issued references to have been released. Destruction alone
-	// leaves an active snapshot, which resumeDevelopment must refuse.
+	// Requires all issued references to have been released. Immutable image
+	// investigation close retires its root without publishing a record Store.
+	// Development destruction alone leaves an active snapshot, which
+	// resumeDevelopment must refuse.
 	// A post-rename error poisons this instance but can leave a coherent clean
 	// checkpoint. Explicit development resume revalidates that checkpoint; it
 	// cannot prove the previous close returned success. Inspect closeStatus().
