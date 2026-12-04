@@ -37,7 +37,7 @@ def main():
             command = [os.environ.get('CXX', 'c++'), '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                        '-pthread', '-I' + str(server / 'internal-include'), str(server / 'tests/host/protected_generation_test.cpp')]
             command += [str(server / ('src/' + name + '.cpp')) for name in sources]
-            command += ['-lcrypto', '-Wl,--wrap=openat', '-o', str(consumer)]
+            command += ['-lcrypto', '-Wl,--wrap=openat,--wrap=open', '-o', str(consumer)]
             if not args.consumer:
                 subprocess.run(command, check=True, timeout=120)
             subprocess.run([str(consumer), str(generation), receipt['generation_id']], check=True, timeout=30)

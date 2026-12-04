@@ -6,17 +6,30 @@
 #include <darlingserver/startup-protected-generation.hpp>
 
 #include <cstdarg>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <stdexcept>
 #include <sys/wait.h>
+#include <thread>
 #include <type_traits>
 
 using namespace DarlingServer;
 using namespace DarlingServer::Filesystem;
 
 static bool denyNamedOpens;
-static unsigned namedOpens, failures;
+static unsigned namedOpens, absoluteOpens, failures;
+extern "C" int __real_open(const char*, int, ...);
+extern "C" int __wrap_open(const char* path, int flags, ...) {
+	++absoluteOpens;
+	mode_t mode = 0;
+	if (flags & O_CREAT) {
+		va_list arguments; va_start(arguments, flags);
+		mode = static_cast<mode_t>(va_arg(arguments, int)); va_end(arguments);
+	}
+	return __real_open(path, flags, mode);
+}
 extern "C" int __real_openat(int, const char*, int, ...);
 extern "C" int __wrap_openat(int directory, const char* path, int flags, ...) {
 	++namedOpens;
@@ -74,6 +87,38 @@ static void publicContracts(int generation, const PublishedGeneration& developme
 		"empty production handoff exposes no capsule and does not change dumpability");
 	check(FilesystemAuthority::productionActivationStatus() == -EOPNOTSUPP,
 		"protected input plumbing leaves production filesystem activation unavailable");
+	uid_t real{}, effective{}, saved{}; gid_t realGroup{}, effectiveGroup{}, savedGroup{};
+	require(getresuid(&real, &effective, &saved) == 0 && getresgid(&realGroup, &effectiveGroup, &savedGroup) == 0,
+		"snapshot actual ordinary native identities");
+	sigset_t signals, afterSignals;
+	require(sigprocmask(SIG_SETMASK, nullptr, &signals) == 0, "snapshot actual signal mask");
+	unsigned opens = absoluteOpens;
+	check(StartupProtectedGeneration::captureAndDrop("/nonexistent-protected-generation", selected,
+		real, realGroup, {}, startup) == -EPERM && !startup && absoluteOpens == opens && namedOpens == before,
+		"ordinary native bootstrap refuses before observing any selected source or proc path");
+	uid_t afterReal{}, afterEffective{}, afterSaved{}; gid_t afterGroup{}, afterEffectiveGroup{}, afterSavedGroup{};
+	require(getresuid(&afterReal, &afterEffective, &afterSaved) == 0 &&
+		getresgid(&afterGroup, &afterEffectiveGroup, &afterSavedGroup) == 0 &&
+		sigprocmask(SIG_SETMASK, nullptr, &afterSignals) == 0, "observe refused bootstrap identities and signal mask");
+	bool sameSignals = true;
+	for (int number = 1; number < NSIG; ++number)
+		if (sigismember(&signals, number) != sigismember(&afterSignals, number)) sameSignals = false;
+	check(real == afterReal && effective == afterEffective && saved == afterSaved && realGroup == afterGroup &&
+		effectiveGroup == afterEffectiveGroup && savedGroup == afterSavedGroup && sameSignals &&
+		prctl(PR_GET_DUMPABLE) == dumpable && protectedCaptures.load() == 0,
+		"ordinary bootstrap preflight leaves IDs, dumpability, signals and protected ownership unchanged");
+	check(StartupProtectedGeneration::captureAndDrop("relative", selected, real, realGroup, {}, startup) == -EINVAL &&
+		StartupProtectedGeneration::captureAndDrop("/a/../b", selected, real, realGroup, {}, startup) == -EINVAL &&
+		StartupProtectedGeneration::captureAndDrop("/a//b", selected, real, realGroup, {}, startup) == -EINVAL &&
+		StartupProtectedGeneration::captureAndDrop("/a/", selected, real, realGroup, {}, startup) == -EINVAL &&
+		absoluteOpens == opens && !startup,
+		"bootstrap rejects noncanonical native paths without opening them");
+	check(StartupProtectedGeneration::captureAndDrop("/a", selected, 0, realGroup, {}, startup) == -EINVAL &&
+		StartupProtectedGeneration::captureAndDrop("/a", selected, real, 0, {}, startup) == -EINVAL &&
+		StartupProtectedGeneration::captureAndDrop("/a", selected, real, realGroup, {2, 1}, startup) == -EINVAL &&
+		StartupProtectedGeneration::captureAndDrop("/a", selected, real, realGroup, {1, 1}, startup) == -EINVAL &&
+		StartupProtectedGeneration::captureAndDrop("/a", selected, real, realGroup, {static_cast<gid_t>(-1)}, startup) == -EINVAL,
+		"bootstrap rejects root final IDs and invalid supplementary-group plans");
 }
 
 static void actualConfinementPredicates() {
@@ -90,6 +135,35 @@ static void actualConfinementPredicates() {
 	int status = 0; require(waitpid(child, &status, 0) == child, "wait for native confinement control");
 	check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
 		"actual ordinary identities, zero capabilities, namespaces and nondumpability are observed without root impersonation");
+	child = fork(); require(child >= 0, "fork unchanged-effective-ID control");
+	if (!child) {
+		if (prctl(PR_SET_DUMPABLE, 0UL, 0UL, 0UL, 0UL) < 0 ||
+			setresgid(getgid(), getgid(), getgid()) < 0 || setresuid(getuid(), getuid(), getuid()) < 0 ||
+			setNativeCapabilities(0) != 0 || nativeIdentity(false) != 0) _exit(1);
+		_exit(0);
+	}
+	require(waitpid(child, &status, 0) == child, "wait for unchanged-effective-ID control");
+	check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		"real ordinary same-ID syscalls and empty capability set preserve nondumpability without a root-transition claim");
+	check(singleNativeThread() == 0, "actual procfs observes one native startup thread");
+	std::promise<void> ready, release;
+	auto readySignal = ready.get_future(); auto releaseSignal = release.get_future();
+	std::thread peer([&] { ready.set_value(); releaseSignal.wait(); });
+	readySignal.wait();
+	int threadError = singleNativeThread();
+	release.set_value(); peer.join();
+	check(threadError == -EPERM, "actual live additional native thread refuses startup without retry");
+	// pthread_join completes userspace thread termination, not a documented
+	// synchronization point for procfs directory retirement. Keep the live
+	// rejection above immediate; wait only for the exited fixture's cleanup.
+	auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+	int joinedError = singleNativeThread();
+	while (joinedError == -EPERM && std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		joinedError = singleNativeThread();
+	}
+	if (joinedError) std::fprintf(stderr, "native thread control after join: %d\n", joinedError);
+	check(joinedError == 0, "actual startup thread is admitted after the exited fixture retires from procfs");
 }
 
 static void heldModel(int generation, const PublishedGeneration& development) {

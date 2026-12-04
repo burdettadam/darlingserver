@@ -7,6 +7,7 @@
 #include <system_error>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace DarlingServer {
 class Server;
@@ -47,6 +48,21 @@ public:
 	StartupProtectedGeneration& operator=(const StartupProtectedGeneration&) = delete;
 	StartupProtectedGeneration(StartupProtectedGeneration&&) noexcept = default;
 	StartupProtectedGeneration& operator=(StartupProtectedGeneration&&) noexcept = default;
+
+	// Dormant native-root bootstrap, separate from selecting an installed image.
+	// Trusted startup supplies an absolute native source path and independently
+	// bound generation identity/digest. No source descriptor is opened until
+	// all effective/filesystem ID changes are complete and the still-empty
+	// process is non-dumpable. Capture is private to this complete transaction.
+	//
+	// Preflight failure returns a negative errno without native ID changes.
+	// Any failure after the first attempted native mutation retires captured
+	// input and terminates the process; it cannot fall back to legacy startup.
+	// Call only in the parent after the guest clone, before workers exist.
+	// There is intentionally no production selector or live caller yet.
+	static int captureAndDrop(const char* absolutePath,
+		const Filesystem::ProtectedGenerationSelection& expected, uid_t uid, gid_t gid,
+		const std::vector<gid_t>& groups, StartupProtectedGeneration& output);
 
 	// Call after the permanent native privilege drop and before workers exist.
 	// Require existing confinement; never repair a dumpable process, which

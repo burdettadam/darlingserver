@@ -7,6 +7,13 @@ authority constructor, or used to activate the production filesystem. Current
 startup has no active production selector. The existing production activation
 result remains `EOPNOTSUPP`.
 
+The separate dormant [native transition factory](native-generation-transition.md)
+now supplies a private capture path after effective/filesystem ID preparation
+and before the final real/saved UID commit. It retains the same strict input
+checks and does not expose an intermediate capsule. The all-root `captureAt`
+API described below remains unchanged; its direct caller still owns the
+responsibility for any later native transition.
+
 ## Capture and retained access
 
 Trusted startup supplies both the publisher's canonical generation ID and the

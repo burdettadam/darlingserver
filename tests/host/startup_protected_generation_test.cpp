@@ -59,6 +59,8 @@ extern "C" int __wrap_prctl(int option, ...) {
 // injected into the production reader.
 #define _DARLINGSERVER_IMAGE_GENERATION_HPP_
 namespace DarlingServer::Filesystem {
+// The new factory is declared but never invoked or modeled by this fixture.
+struct ProtectedGenerationSelection;
 class ProtectedGeneration {
 	int _descriptor = -1;
 	pid_t _capturePid = 0;

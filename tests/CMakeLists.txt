@@ -567,7 +567,7 @@ add_executable(dserver_protected_generation_test ${host}/protected_generation_te
 	${root}/src/filesystem-records.cpp ${root}/src/filesystem-path-context.cpp
 	${root}/src/filesystem-path-resolver.cpp ${root}/src/utility.cpp)
 target_compile_options(dserver_protected_generation_test PRIVATE -std=c++17 -pthread -Wall -Wextra -Werror)
-target_link_options(dserver_protected_generation_test PRIVATE -pthread -Wl,--wrap=openat)
+target_link_options(dserver_protected_generation_test PRIVATE -pthread -Wl,--wrap=openat,--wrap=open)
 target_include_directories(dserver_protected_generation_test PRIVATE ${root}/internal-include)
 if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
 	target_include_directories(dserver_protected_generation_test PRIVATE ${OPENSSL_INCLUDE_DIR})
@@ -580,6 +580,9 @@ set_tests_properties(darlingserver_protected_generation PROPERTIES TIMEOUT 60 FA
 add_test(NAME darlingserver_startup_protected_generation
 	COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/run-startup-protected-generation.sh ${CMAKE_CXX_COMPILER})
 set_tests_properties(darlingserver_startup_protected_generation PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+add_test(NAME darlingserver_native_generation_transition
+	COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/run-native-generation-transition.sh ${CMAKE_CXX_COMPILER})
+set_tests_properties(darlingserver_native_generation_transition PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
 # Current-Process credential snapshots and the basic process-info transport.
 add_custom_command(

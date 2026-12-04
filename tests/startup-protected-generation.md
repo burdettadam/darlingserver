@@ -5,6 +5,15 @@ of `StartupDirectories`, the legacy `SYSTEM_ROOT` lower, and filesystem authorit
 The actual startup still prepares an empty slot. There is no new selector,
 environment variable, CLI option, mounted lower claim, or runtime activation.
 
+A separate dormant `captureAndDrop` factory now owns native preparation,
+capture and final drop in one fail-closed transaction. It completes all
+effective/filesystem ID changes before source open, confines the empty process,
+then captures under a narrow capability set and commits only real/saved UID
+changes. See [native transition contract](native-generation-transition.md) for
+the exact ordering, trusted-caller requirements, terminal failure behavior and
+local test limits. The `prepare` helper described below still provides only
+current-state handoff checks when called independently.
+
 The slot is created only in the parent, after launchd's clone and readiness
 handshake, before the permanent native privilege drop. Any future capture placed
 there cannot be inherited by the already-created launchd process: the clone does

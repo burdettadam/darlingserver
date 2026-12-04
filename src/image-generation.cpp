@@ -2,13 +2,18 @@
 #include <darlingserver/filesystem-authority.hpp>
 #include <darlingserver/metadata-parser.hpp>
 #include <darlingserver/protected-installation.hpp>
+#include <darlingserver/startup-protected-generation.hpp>
+#include <darlingserver/native-generation-transition.hpp>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <map>
 #include <linux/capability.h>
 #include <linux/magic.h>
@@ -18,12 +23,14 @@
 #endif
 #endif
 #include <set>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/fsuid.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <tuple>
+#include <sysexits.h>
 #include <unistd.h>
 
 namespace DarlingServer::Filesystem {
@@ -291,6 +298,16 @@ Records::Kind recordKind(Declaration::Kind kind) {
 }
 
 namespace {
+// Count complete and in-progress protected captures, not development input.
+// Startup may change dumpability only while this process owns none of them.
+std::atomic<size_t> protectedCaptures{0};
+struct ProtectedCaptureLifetime {
+	ProtectedCaptureLifetime() { protectedCaptures.fetch_add(1, std::memory_order_relaxed); }
+	~ProtectedCaptureLifetime() { protectedCaptures.fetch_sub(1, std::memory_order_relaxed); }
+	ProtectedCaptureLifetime(const ProtectedCaptureLifetime&) = delete;
+	ProtectedCaptureLifetime& operator=(const ProtectedCaptureLifetime&) = delete;
+};
+
 int nativeIdentity(bool root) {
 	uid_t real, effective, saved; gid_t realGroup, effectiveGroup, savedGroup;
 	if (getresuid(&real, &effective, &saved) < 0 || getresgid(&realGroup, &effectiveGroup, &savedGroup) < 0) return -errno;
@@ -405,6 +422,120 @@ int observeNamespaces(bool captureRoot, NamespaceObservation& output) {
 		if (!sameIdentity(candidate.objects[0], identity)) return -ENOTSUP;
 	}
 	output = std::move(candidate); return 0;
+}
+
+// Native startup needs these two capabilities only during the confined read:
+// DAC_READ_SEARCH for private root-owned input, SYS_ADMIN for statmount's
+// unmapped-mount observation. Neither survives the final native UID commit.
+constexpr uint64_t captureCapabilities = (uint64_t{1} << CAP_DAC_READ_SEARCH) |
+	(uint64_t{1} << CAP_SYS_ADMIN);
+using NativeCapabilities = std::array<struct __user_cap_data_struct, 2>;
+
+int readNativeCapabilities(NativeCapabilities& output) {
+#if !defined(SYS_capget)
+	(void)output;
+	return -ENOSYS;
+#else
+	struct __user_cap_header_struct header{_LINUX_CAPABILITY_VERSION_3, 0};
+	return syscall(SYS_capget, &header, output.data()) < 0 ? -errno : 0;
+#endif
+}
+int setNativeCapabilities(uint64_t wanted) {
+#if !defined(SYS_capset)
+	(void)wanted;
+	return -ENOSYS;
+#else
+	NativeCapabilities capabilities{};
+	for (size_t index = 0; index < capabilities.size(); ++index)
+		capabilities[index].effective = capabilities[index].permitted = static_cast<uint32_t>(wanted >> (32 * index));
+	struct __user_cap_header_struct header{_LINUX_CAPABILITY_VERSION_3, 0};
+	return syscall(SYS_capset, &header, capabilities.data()) < 0 ? -errno : 0;
+#endif
+}
+int requireCaptureCapabilities(bool initial) {
+	NativeCapabilities capabilities{};
+	int error = readNativeCapabilities(capabilities); if (error) return error;
+	const uint64_t wanted = captureCapabilities | (initial ?
+		(uint64_t{1} << CAP_SETUID) | (uint64_t{1} << CAP_SETGID) : 0);
+	for (size_t index = 0; index < capabilities.size(); ++index) {
+		uint32_t mask = static_cast<uint32_t>(wanted >> (32 * index));
+		const auto& part = capabilities[index];
+		if (part.inheritable || (initial ?
+			(part.effective & mask) != mask || (part.permitted & mask) != mask :
+			part.effective != mask || part.permitted != mask)) return -EPERM;
+	}
+	// Reject inherited KEEP_CAPS/NO_SETUID_FIXUP policies rather than guessing
+	// which capabilities the final zero-to-nonzero real/saved UID change drops.
+	int bits = prctl(PR_GET_SECUREBITS);
+	return bits < 0 ? -errno : (bits ? -ENOTSUP : 0);
+}
+int preparedNativeIdentity(uid_t uid, gid_t gid) {
+	uid_t real, effective, saved; gid_t realGroup, effectiveGroup, savedGroup;
+	if (getresuid(&real, &effective, &saved) < 0 || getresgid(&realGroup, &effectiveGroup, &savedGroup) < 0) return -errno;
+	if (real || saved || effective != uid || realGroup != gid || effectiveGroup != gid || savedGroup != gid ||
+		static_cast<uid_t>(setfsuid(static_cast<uid_t>(-1))) != uid ||
+		static_cast<gid_t>(setfsgid(static_cast<gid_t>(-1))) != gid) return -EPERM;
+	int dumpable = prctl(PR_GET_DUMPABLE);
+	if (dumpable < 0) return -errno;
+	if (dumpable) return -EPERM;
+	return requireCaptureCapabilities(false);
+}
+int sameNativeGroups(const std::vector<gid_t>& expected) {
+	int count = getgroups(0, nullptr); if (count < 0) return -errno;
+	if (static_cast<size_t>(count) != expected.size()) return -EPERM;
+	std::vector<gid_t> actual(count);
+	if (count) {
+		int read = getgroups(count, actual.data());
+		if (read < 0) return -errno;
+		if (read != count) return -ESTALE;
+	}
+	std::sort(actual.begin(), actual.end());
+	return actual == expected ? 0 : -EPERM;
+}
+int singleNativeThread() {
+#if !defined(SYS_gettid)
+	return -ENOSYS;
+#else
+	if (syscall(SYS_gettid) != getpid()) return -EPERM;
+	FD proc(open("/proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+	if (proc.fd() < 0) return -errno;
+	struct statfs filesystem{};
+	if (fstatfs(proc.fd(), &filesystem) < 0) return -errno;
+	if (filesystem.f_type != PROC_SUPER_MAGIC) return -ENOTSUP;
+	int opened = procOpen(proc.fd(), "thread-self", O_PATH); if (opened < 0) return opened;
+	FD self(opened); std::string task;
+	int error = linkText(self.fd(), task); if (error) return error;
+	const auto process = std::to_string(getpid());
+	if (task != process + "/task/" + process) return -ENOTSUP;
+	opened = procOpen(proc.fd(), (process + "/task").c_str(), O_RDONLY | O_DIRECTORY);
+	if (opened < 0) return opened;
+	FD descriptor(opened);
+	std::unique_ptr<DIR, decltype(&closedir)> directory(fdopendir(descriptor.fd()), closedir);
+	if (!directory) return -errno;
+	descriptor.extract();
+	size_t count = 0;
+	for (;;) {
+		errno = 0; auto entry = readdir(directory.get());
+		if (!entry) return errno ? -errno : (count == 1 ? 0 : -EPERM);
+		if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+		if (process != entry->d_name || ++count != 1) return -EPERM;
+	}
+#endif
+}
+
+bool validNativeSourcePath(const char* path) {
+	if (!path || path[0] != '/') return false;
+	size_t length = strnlen(path, 4096);
+	if (length < 2 || length == 4096 || path[length - 1] == '/') return false;
+	std::string_view value(path, length);
+	for (size_t start = 1; start < length;) {
+		size_t end = value.find('/', start);
+		if (end == std::string_view::npos) end = length;
+		auto part = value.substr(start, end - start);
+		if (part.empty() || part == "." || part == "..") return false;
+		start = end + 1;
+	}
+	return true;
 }
 
 int protectedObject(int descriptor, bool ancestor) {
@@ -737,11 +868,138 @@ int PublishedGeneration::revalidate() const {
 	try { return _contents->verify(); } catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
-struct ProtectedGeneration::Contents : GenerationContents {
+// The first base is destroyed last, after every source descriptor and parsed
+// input owned by GenerationContents and the derived members has been retired.
+struct ProtectedGeneration::Contents : private ProtectedCaptureLifetime, GenerationContents {
 	pid_t process = -1;
 	NamespaceObservation namespaces;
 	std::vector<ProtectedAncestor> ancestors;
+	Contents() = default;
+	Contents(const Contents&) = delete;
+	Contents& operator=(const Contents&) = delete;
 };
+
+int ProtectedGeneration::captureWithNativeTransition(const char* path,
+	const ProtectedGenerationSelection& expected, uid_t uid, gid_t gid,
+	const std::vector<gid_t>& groups, ProtectedGeneration& output) {
+	if (output || protectedCaptures.load(std::memory_order_relaxed)) return -EBUSY;
+	if (!validNativeSourcePath(path) || !validId(expected.identifier) || !uid || !gid ||
+		uid == static_cast<uid_t>(-1) || gid == static_cast<gid_t>(-1) ||
+		std::none_of(expected.manifestDigest.begin(), expected.manifestDigest.end(), [](uint8_t byte) { return byte != 0; }) ||
+		groups.size() > 65536 || !std::is_sorted(groups.begin(), groups.end()) ||
+		std::adjacent_find(groups.begin(), groups.end()) != groups.end() ||
+		std::find(groups.begin(), groups.end(), static_cast<gid_t>(-1)) != groups.end()) return -EINVAL;
+
+	// This adapter is private and cannot be supplied by a caller. In particular,
+	// capture is never a user callback between native credential transitions.
+	struct Bootstrap {
+		const char* path;
+		const ProtectedGenerationSelection& expected;
+		uid_t uid;
+		gid_t gid;
+		const std::vector<gid_t>& groups;
+		pid_t process = -1;
+		NamespaceObservation originalNamespaces;
+		sigset_t originalSignals{};
+		ProtectedGeneration candidate;
+		Bootstrap(const char* source, const ProtectedGenerationSelection& selection,
+			uid_t user, gid_t group, const std::vector<gid_t>& supplementary):
+			path(source), expected(selection), uid(user), gid(group), groups(supplementary) {}
+
+		int preflight() {
+			int error = nativeIdentity(true); if (error) return error;
+			error = requireCaptureCapabilities(true); if (error) return error;
+			error = singleNativeThread(); if (error) return error;
+			// Observe PID 1 while still native root. This retains only namespace
+			// witnesses, never source/image descriptors or generation contents.
+			error = observeNamespaces(true, originalNamespaces); if (error) return error;
+			process = getpid(); return 0;
+		}
+		int blockSignals() {
+			sigset_t all; if (sigfillset(&all) < 0) return -errno;
+			if (sigprocmask(SIG_SETMASK, &all, &originalSignals) < 0) return -errno;
+			// A preinstalled handler could have run since preflight. Rebind the
+			// empty/single-threaded root state before attempting any ID change.
+			int error = 0;
+			try {
+				if (getpid() != process || protectedCaptures.load(std::memory_order_relaxed)) error = -EBUSY;
+				if (!error) error = nativeIdentity(true);
+				if (!error) error = requireCaptureCapabilities(true);
+				if (!error) error = singleNativeThread();
+				NamespaceObservation current;
+				if (!error) error = observeNamespaces(false, current);
+				if (!error && !sameNamespaces(originalNamespaces, current)) error = -ESTALE;
+				if (!error && protectedCaptures.load(std::memory_order_relaxed)) error = -EBUSY;
+			} catch (...) {
+				if (sigprocmask(SIG_SETMASK, &originalSignals, nullptr) < 0) terminate(-errno);
+				throw;
+			}
+			if (error && sigprocmask(SIG_SETMASK, &originalSignals, nullptr) < 0) terminate(-errno);
+			return error;
+		}
+		int setSupplementaryGroups() {
+			return setgroups(groups.size(), groups.data()) < 0 ? -errno : 0;
+		}
+		int setGroupIds() { return setresgid(gid, gid, gid) < 0 ? -errno : 0; }
+		int setEffectiveUser() { return setresuid(0, uid, 0) < 0 ? -errno : 0; }
+		int restrictCapabilities() { return setNativeCapabilities(captureCapabilities); }
+		int confineEmptyProcess() {
+			if (candidate || protectedCaptures.load(std::memory_order_relaxed)) return -EBUSY;
+			// Every effective/filesystem ID transition is finished. No protected
+			// source has been opened, so this cannot conceal exposure of one.
+			return prctl(PR_SET_DUMPABLE, 0UL, 0UL, 0UL, 0UL) < 0 ? -errno : 0;
+		}
+		int verifyPrepared() {
+			if (getpid() != process) return -EPERM;
+			int error = preparedNativeIdentity(uid, gid); if (error) return error;
+			error = sameNativeGroups(groups); if (error) return error;
+			error = singleNativeThread(); if (error) return error;
+			NamespaceObservation current;
+			error = observeNamespaces(false, current); if (error) return error;
+			return sameNamespaces(originalNamespaces, current) ? 0 : -ESTALE;
+		}
+		int capture() {
+			auto contents = std::make_shared<Contents>();
+			contents->protectedInput = true; contents->process = process;
+			FD source(open(path, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+			if (source.fd() < 0) return -errno;
+			int error = captureAncestors(source.fd(), contents->ancestors); if (error) return error;
+			error = readGenerationAt(source.fd(), expected.identifier, contents.get(), &expected.manifestDigest); if (error) return error;
+			error = verifyAncestors(contents->ancestors, true); if (error) return error;
+			error = contents->verify(); if (error) return error;
+			error = observeNamespaces(false, contents->namespaces); if (error) return error;
+			if (!sameNamespaces(originalNamespaces, contents->namespaces)) return -ESTALE;
+			candidate._contents = std::move(contents); return 0;
+		}
+		int commitUserIds() {
+			// Prepared checks bind the already-current effective and filesystem
+			// UID. Only real/saved IDs change; Linux does not reset dumpability
+			// for those changes. No post-capture PR_SET_DUMPABLE is permitted.
+			return setresuid(uid, uid, uid) < 0 ? -errno : 0;
+		}
+		int clearCapabilities() { return setNativeCapabilities(0); }
+		int verifyFinal() {
+			if (getpid() != process) return -EPERM;
+			int error = nativeIdentity(false); if (error) return error;
+			if (getuid() != uid || getgid() != gid) return -EPERM;
+			int bits = prctl(PR_GET_SECUREBITS);
+			if (bits < 0) return -errno;
+			if (bits) return -ENOTSUP;
+			error = sameNativeGroups(groups); if (error) return error;
+			error = singleNativeThread(); if (error) return error;
+			return candidate.confinementStatus();
+		}
+		int restoreSignals() { return sigprocmask(SIG_SETMASK, &originalSignals, nullptr) < 0 ? -errno : 0; }
+		void retire() noexcept { candidate = ProtectedGeneration(); }
+		[[noreturn]] void terminate(int error) {
+			fprintf(stderr, "Cannot complete protected generation startup: %s\n", strerror(-error));
+			_exit(EX_OSERR);
+		}
+	} bootstrap{path, expected, uid, gid, groups};
+	int error = Detail::captureWithNativeTransition(bootstrap);
+	if (error) return error;
+	output = std::move(bootstrap.candidate); return 0;
+}
 
 int ProtectedGeneration::captureAt(int borrowed, const ProtectedGenerationSelection& expected, ProtectedGeneration& output) {
 	if (!validId(expected.identifier) || std::none_of(expected.manifestDigest.begin(), expected.manifestDigest.end(),
@@ -846,4 +1104,25 @@ int FilesystemAuthority::resumeDevelopmentGeneration(const PublishedGeneration& 
 	std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output) {
 	return constructDevelopmentGeneration(image, stage, store, volume, profile, false, std::move(faults), output);
 }
+}
+
+int DarlingServer::StartupProtectedGeneration::captureAndDrop(const char* path,
+	const Filesystem::ProtectedGenerationSelection& expected, uid_t uid, gid_t gid,
+	const std::vector<gid_t>& groups, StartupProtectedGeneration& output) {
+	if (output) return -EBUSY;
+	Filesystem::ProtectedGeneration captured;
+	int error = Filesystem::ProtectedGeneration::captureWithNativeTransition(path, expected, uid, gid, groups, captured);
+	if (error) return error;
+	// Native mutation has completed: a later confinement/ownership failure is
+	// still terminal. In particular, never retry through the legacy drop path.
+	try { error = prepare(std::move(captured), uid, gid, output); }
+	catch (const std::bad_alloc&) { error = -ENOMEM; }
+	catch (...) { error = -EIO; }
+	if (error) {
+		captured = Filesystem::ProtectedGeneration();
+		output = StartupProtectedGeneration();
+		fprintf(stderr, "Cannot transfer protected generation into startup: %s\n", strerror(-error));
+		_exit(EX_OSERR);
+	}
+	return 0;
 }

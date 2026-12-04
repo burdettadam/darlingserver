@@ -4,6 +4,9 @@
 #include <darlingserver/guest-metadata.hpp>
 #include <darlingserver/filesystem-records.hpp>
 #include <string_view>
+#include <sys/types.h>
+
+namespace DarlingServer { class StartupProtectedGeneration; }
 
 namespace DarlingServer::Filesystem {
 class FilesystemAuthority;
@@ -58,6 +61,13 @@ struct ProtectedGenerationSelection {
 class ProtectedGeneration {
 	struct Contents;
 	std::shared_ptr<const Contents> _contents;
+	// The only transitional-identity capture path belongs to the startup
+	// factory. It owns preparation, capture, permanent drop and retirement;
+	// a caller cannot construct or export an intermediate capture permit.
+	static int captureWithNativeTransition(const char* absolutePath,
+		const ProtectedGenerationSelection& expected, uid_t uid, gid_t gid,
+		const std::vector<gid_t>& groups, ProtectedGeneration& output);
+	friend class ::DarlingServer::StartupProtectedGeneration;
 public:
 	static constexpr size_t maxReadBytes = 64 * 1024;
 	ProtectedGeneration() = default;
@@ -79,7 +89,8 @@ public:
 	// and filesystem IDs, no effective/permitted/inheritable native capability,
 	// and PR_GET_DUMPABLE == 0. Startup also binds the intended final UID/GID.
 	// These are current observations, not proof of uninterrupted confinement
-	// since capture. The future active startup protocol must establish that.
+	// since an arbitrary captureAt call. The separate dormant startup factory
+	// owns its complete native transition; direct callers still owe that proof.
 	int confinementStatus() const;
 	// Post-drop held-object evidence only: fstat/statx, content hashes, and
 	// literal symlink text. No parent, child name or directory membership is
