@@ -1081,14 +1081,14 @@ struct ErofsObjectObservation {
 };
 
 int erofsMount(int descriptor) {
-#if !defined(EROFS_SUPER_MAGIC)
+#if !defined(EROFS_SUPER_MAGIC_V1)
 	(void)descriptor;
 	return -ENOTSUP;
 #else
 	struct statfs filesystem{};
 	if (fstatfs(descriptor, &filesystem) < 0) return -errno;
 	constexpr unsigned long required = ST_RDONLY | ST_NOSUID | ST_NODEV;
-	return filesystem.f_type == EROFS_SUPER_MAGIC &&
+	return filesystem.f_type == EROFS_SUPER_MAGIC_V1 &&
 		(static_cast<unsigned long>(filesystem.f_flags) & required) == required ? 0 : -ENOTSUP;
 #endif
 }
