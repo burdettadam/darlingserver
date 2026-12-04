@@ -189,8 +189,10 @@ struct ComposefsGenerationSelection {
 // The trusted caller owns upstream image-format verification, source-FD mount
 // composition, private exposure and attached-mount/GC lifetime. The borrowed
 // image/root FDs do not attest their kernel source relationship. The caller
-// also owns uninterrupted capture/drop confinement; this factory remains a
-// root-only investigation, not a production startup or guest syscall route.
+// also owns uninterrupted capture/drop confinement for the borrowed-FD factory.
+// The separate path-based factory completes that native transition while mount
+// ownership stays external. Neither factory supplies production startup or a
+// guest syscall route.
 class ComposefsGeneration {
 	struct Contents;
 	std::shared_ptr<const Contents> _contents;
@@ -205,6 +207,20 @@ public:
 	static int captureInvestigationAt(int borrowedMountedRoot, int borrowedProtectedImage,
 		int borrowedProtectedGenerationDirectory, const ComposefsGenerationSelection& expected,
 		ComposefsGeneration& output);
+
+	// Dormant native capture/drop component with an externally owned attached
+	// mount. The trusted caller owns upstream source-FD mounting, private path
+	// exposure and attached-mount/GC lifetime; these paths do not attest that
+	// relationship. No production selector or startup mount owner is supplied.
+	//
+	// No source is opened before all effective/filesystem ID changes finish
+	// and the empty process is non-dumpable. Preflight errors preserve native
+	// state; every failure after a native mutation attempt retires the candidate
+	// and terminates the process. Call only in trusted single-threaded native-root
+	// startup, after any guest clone and before workers or protected inputs exist.
+	static int captureAndDrop(const char* absoluteGenerationPath,
+		const char* absoluteImagePath, const char* absoluteMountedRootPath,
+		const ComposefsGenerationSelection& expected, ComposefsGeneration& output);
 	explicit operator bool() const noexcept { return bool(_contents); }
 	PublishedGenerationId identifier() const;
 	DeclarationGeneration manifestDigest() const noexcept;

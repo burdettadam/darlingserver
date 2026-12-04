@@ -21,6 +21,12 @@ bool sameNativeFid(const Key& first, const Key& second) {
     return first.handleProfile == second.handleProfile && first.type == second.type && first.bytes == second.bytes;
 }
 
+bool sameSignalMask(const sigset_t& first, const sigset_t& second) {
+    for (int value = 1; value < NSIG; ++value)
+        if (sigismember(&first, value) != sigismember(&second, value)) return false;
+    return true;
+}
+
 int ordinaryRefusal() {
     require(getuid() && geteuid() && getgid() && getegid(), "ordinary refusal requires actual nonzero native IDs");
     const auto before = descriptors();
@@ -32,7 +38,31 @@ int ordinaryRefusal() {
         "ordinary caller refused before observing supplied descriptors");
     require(descriptors() == before && prctl(PR_GET_DUMPABLE) == dumpable,
         "ordinary refusal preserves descriptors and dumpability");
-    puts("{\"passed\":true,\"ordinary_capture_refused\":true,\"runtime_admitted\":false}");
+    std::array<uid_t, 3> usersBefore{}, usersAfter{};
+    std::array<gid_t, 3> groupsBefore{}, groupsAfter{};
+    sigset_t maskBefore{}, maskAfter{};
+    const int noNewPrivileges = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
+    require(getresuid(&usersBefore[0], &usersBefore[1], &usersBefore[2]) == 0 &&
+        getresgid(&groupsBefore[0], &groupsBefore[1], &groupsBefore[2]) == 0 &&
+        sigprocmask(SIG_SETMASK, nullptr, &maskBefore) == 0, "ordinary transition pre-observations");
+    require(ComposefsGeneration::captureAndDrop("/nonexistent-composefs-policy", "/nonexistent-composefs-image",
+        "/nonexistent-composefs-mount", selection, output) == -EPERM && !output,
+        "ordinary caller cannot enter path-based capture/drop");
+    require(getresuid(&usersAfter[0], &usersAfter[1], &usersAfter[2]) == 0 &&
+        getresgid(&groupsAfter[0], &groupsAfter[1], &groupsAfter[2]) == 0 &&
+        sigprocmask(SIG_SETMASK, nullptr, &maskAfter) == 0 && usersBefore == usersAfter && groupsBefore == groupsAfter &&
+        sameSignalMask(maskBefore, maskAfter) && descriptors() == before && prctl(PR_GET_DUMPABLE) == dumpable &&
+        prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == noNewPrivileges,
+        "ordinary transition refusal preserves all observed native state");
+    for (const char* path : {"relative", "/a/../b", "/a//b", "/a/"}) {
+        require(ComposefsGeneration::captureAndDrop(path, "/image", "/mounted", selection, output) == -EINVAL &&
+            !output && descriptors() == before, "invalid source path refuses before native transition");
+    }
+    auto invalid = selection;
+    invalid.finalGroups = {2, 1};
+    require(ComposefsGeneration::captureAndDrop("/policy", "/image", "/mounted", invalid, output) == -EINVAL && !output,
+        "unordered native group policy refuses before native transition");
+    puts("{\"passed\":true,\"ordinary_capture_refused\":true,\"native_transition_refused\":true,\"runtime_admitted\":false}");
     return 0;
 }
 
@@ -161,6 +191,79 @@ bool generationIsolation(FilesystemAuthority& a, FilesystemAuthority& b, size_t 
     return nativeCollision;
 }
 
+// A separate one-image consumer exercises the actual fixed native transaction.
+// The outer fixture still owns upstream source-FD mounting and attached lifetime.
+int nativeTransition(int argc, char** argv) {
+    require(argc == 10 || (argc == 11 && !strcmp(argv[10], "--wrong-image-digest")),
+        "single-generation native transition arguments");
+    const bool wrongDigest = argc == 11;
+    const auto uid = ordinaryId(argv[8]), gid = ordinaryId(argv[9]);
+    auto selection = selected(argv[3], argv[4], argv[6], uid, gid);
+    if (wrongDigest) selection.imageVerityDigest[0] ^= 1;
+    require(!getuid() && !geteuid() && !getgid() && !getegid(), "native transition starts as root");
+    const pid_t parent = getppid();
+    require(prctl(PR_SET_PDEATHSIG, SIGKILL) == 0 && getppid() == parent && prctl(PR_SET_DUMPABLE, 0) == 0,
+        "empty native transition process confinement");
+    const auto initial = descriptors();
+    require(initial == std::vector<int>({0, 1, 2}), "transition inherits only protocol streams");
+    sigset_t block{}, beforeMask{}, afterMask{};
+    require(sigemptyset(&block) == 0 && sigaddset(&block, SIGUSR1) == 0 &&
+        sigprocmask(SIG_BLOCK, &block, nullptr) == 0 && sigprocmask(SIG_SETMASK, nullptr, &beforeMask) == 0,
+        "transition starts with a nonempty signal mask");
+    ComposefsGeneration captured;
+    okay(ComposefsGeneration::captureAndDrop(argv[2], argv[5], argv[7], selection, captured),
+        "actual Composefs capture/drop factory");
+    require(!wrongDigest, "wrong selected digest must terminate instead of returning");
+    // Native ID changes clear the parent-death signal. The parent timeout owns
+    // the complete transition; rearm the same parent after the factory returns.
+    require(prctl(PR_SET_PDEATHSIG, SIGKILL) == 0 && getppid() == parent, "transition parent lifetime");
+    ordinaryIdentity(uid, gid);
+    require(sigprocmask(SIG_SETMASK, nullptr, &afterMask) == 0 && sameSignalMask(beforeMask, afterMask),
+        "transition restores the original signal mask");
+    require(captured && captured.identifier() == selection.generation.identifier &&
+        captured.manifestDigest() == selection.generation.manifestDigest &&
+        captured.imageVerityDigest() == selection.imageVerityDigest, "transition binds the selected generation");
+    const size_t entries = captured.entryCount();
+    require(entries >= 11 && entries <= maxEdges, "transition captured the complete bounded fixture");
+    okay(captured.confinementStatus(), "transition capsule final confinement");
+    const auto held = descriptors();
+    std::vector<int> added;
+    std::set_difference(held.begin(), held.end(), initial.begin(), initial.end(), std::back_inserter(added));
+    require(held.size() == initial.size() + 1 && added.size() == 1, "transition retains one idle mounted root");
+    const int root = added.front();
+    require(fcntl(root, F_GETFD) & FD_CLOEXEC, "transition root is close-on-exec");
+    for (const char* path : {argv[2], argv[5], argv[7]}) {
+        int reopened = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (reopened >= 0) { close(reopened); throw std::runtime_error("ordinary transition actor reopened private source"); }
+        require(errno == EACCES, "ordinary transition actor cannot reopen a private source");
+    }
+    require(setresuid(0, 0, 0) == -1 && errno == EPERM && setresgid(0, 0, 0) == -1 && errno == EPERM,
+        "transition actor cannot reacquire native root");
+    FilesystemAuthority authority;
+    okay(FilesystemAuthority::constructComposefsInvestigation(std::move(captured), authority),
+        "transition capsule joins shared authority");
+    require(!captured && descriptors() == held, "transition authority consumes exact capsule without added idle FDs");
+    printf("{\"ready\":true,\"host_pid\":%d,\"root_fd\":%d,\"root_fds\":[%d],\"retained_descriptors\":1,\"dumpable\":0,\"native_transition\":true}\n",
+        hostPid(), root, root);
+    fflush(stdout);
+    struct pollfd request{STDIN_FILENO, POLLIN, 0};
+    require(poll(&request, 1, 15000) == 1 && (request.revents & POLLIN), "bounded transition parent release wait");
+    char release = 0;
+    require(read(STDIN_FILENO, &release, 1) == 1 && release == 'G', "transition independent parent observation finished");
+    ordinaryIdentity(uid, gid);
+    policyAndPaths(authority, held.size(), 999, 888);
+    descriptions(authority, held.size());
+    require(descriptors() == held, "transition authority preserves one idle root after operations");
+    require(FilesystemAuthority::productionActivationStatus() == -EOPNOTSUPP &&
+        ComposefsGeneration::activationStatus() == -EOPNOTSUPP, "transition remains dormant");
+    okay(authority.close(), "retire transition authority");
+    require(descriptors() == initial, "transition root and granted descriptors retire");
+    ordinaryIdentity(uid, gid);
+    printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"entry_count\":%zu,\"descriptors_retired\":true,\"idle_backing_descriptors\":1,\"explicit_guest_policy_enforced\":true,\"shared_paths_and_descriptions\":true,\"native_transition_completed\":true,\"signal_mask_restored\":true,\"runtime_admitted\":false,\"production_startup\":false}}\n",
+        checks, entries);
+    return 0;
+}
+
 int native(int argc, char** argv) {
     require(argc >= 15, "two-image native argument count");
     bool withdrawal = false;
@@ -268,6 +371,7 @@ int main(int argc, char** argv) {
     alarm(60);
     try {
         if (argc == 2 && !strcmp(argv[1], "--ordinary-refusal")) return ordinaryRefusal();
+        if (argc > 1 && !strcmp(argv[1], "--native-transition")) return nativeTransition(argc, argv);
         return native(argc, argv);
     } catch (const std::exception& error) {
         fprintf(stderr, "FAIL Composefs authority component: %s (errno=%d)\n", error.what(), errno);

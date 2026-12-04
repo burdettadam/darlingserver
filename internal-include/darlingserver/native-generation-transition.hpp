@@ -8,8 +8,8 @@
 namespace DarlingServer::Detail {
 
 // Internal ordering shared with the explicit native-state model in the tests.
-// The production adapter is local to ProtectedGeneration's private factory;
-// this template cannot create a capture permit or a protected generation.
+// The fixed native adapters are local to the directory and Composefs factories;
+// this template cannot create a capture permit or a captured generation.
 // Once a mutating operation has been attempted, failure is terminal. In
 // particular, it must never return to startup's legacy privilege-drop path.
 template<class Operations>

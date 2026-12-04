@@ -109,10 +109,67 @@ changes. The later observation does not qualify uninterrupted confinement
 through that transition. The production startup owner and authenticated guest
 route remain separate work.
 
+## Path-based native capture/drop component
+
+The same executable has a separate one-generation mode:
+
+```text
+composefs-authority-consumer --native-transition GENERATION_DIRECTORY GENERATION_ID MANIFEST_SHA256 IMAGE_PATH IMAGE_VERITY_SHA256 MOUNTED_ROOT FINAL_UID FINAL_GID [--wrong-image-digest]
+```
+
+It calls the actual dormant `ComposefsGeneration::captureAndDrop` factory. The
+outer fixture still owns upstream source-FD mounting, the protected repository
+and private attached view, and their complete lifetime. The factory does not
+mount, unmount, collect, select a production image or install a guest route.
+
+The directory-backed and Composefs factories share one fixed private native
+adapter and the existing terminal transition orchestration. Every effective and
+filesystem ID change occurs before a source is opened. The prepared process has
+the selected ordinary effective/filesystem IDs, exactly the existing capture
+capabilities, `no_new_privs=1`, zero dumpability, one thread and its original
+namespace witnesses. Only then does the Composefs adapter open the three
+canonical native paths. It verifies their root-owned ext-family parents
+separately from the mounted OverlayFS root, captures the existing image/policy/
+FID binding, rechecks the native names and retires all temporary references.
+
+The private prepared capture uses the namespace witnesses observed as root;
+it never reopens PID 1's namespace under the prepared ordinary effective UID.
+The public borrowed-FD investigation factory keeps its existing root-only
+admission. No intermediate permit, source descriptor or caller-supplied
+callback is exposed. Any failure after the first native mutation attempt
+retires the candidate and terminates. Final real/saved UID changes leave the
+already selected effective/filesystem IDs unchanged; there is no
+`PR_SET_DUMPABLE` after capture.
+
+The new consumer inherits only its protocol streams and starts with SIGUSR1
+blocked. Successful return must preserve that mask and establish the exact
+ordinary IDs/groups, empty capabilities, securebits zero, `no_new_privs=1` and
+non-dumpability. It verifies the selected identity/digests and joins the same
+shared authority. Its readiness JSON has `native_transition: true`,
+`root_fds: [root_fd]` and `retained_descriptors: 1`. The parent independently
+observes credentials, root ownership and same-UID sibling denials before
+releasing it. The consumer then exercises the shared guest policy, path and
+description controls, retires the authority and checks complete descriptor
+retirement. The final observation includes `native_transition_completed: true`
+and `signal_mask_restored: true`; `runtime_admitted` and `production_startup`
+remain false.
+
+`--wrong-image-digest` changes only the expected image digest before calling the
+same factory. The actor must terminate with `EX_OSERR` before emitting readiness;
+a returned refusal, skipped check or accepted image fails this control.
+
+The ordinary-refusal mode also exercises the new factory with nonexistent
+canonical paths and confirms that refused preflight preserves IDs, signal mask,
+dumpability, `no_new_privs`, descriptors and empty output. Invalid canonical
+paths and unordered final-group policy refuse before native mutation. These
+ordinary checks and the existing transition model do not supply native-root
+success. Native results are recorded by the enclosing source-bound VM harness.
+
 ## Provenance
 
 Behavior comes from the existing shared authority/path/description contracts
 and explicit repository fixtures. The cross-generation case follows the actual
 Composefs investigation's repeated native FIDs and mount IDs. No Apple binary,
 restricted source, application-specific behavior or new cryptographic algorithm
-is used by this fixture.
+is used by this fixture. The path-based transaction uses the same public Linux
+contracts listed in [the native transition documentation](native-generation-transition.md).
