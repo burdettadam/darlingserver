@@ -12,15 +12,16 @@ namespace Filesystem { class FilesystemAuthority; }
 // There is no promotion from a borrowed-FD investigation capture. The trusted
 // startup caller must first reap its fixed upstream mount helper and establish
 // the source-FD relationship, private exposure and image protection. The
-// current upstream helper needs an external source-FD observation; this type
-// does not turn helper success or caller-supplied paths into that proof.
+// separate StartupComposefsCoordinator enforces that fixed protected helper
+// contract. This owner itself does not attest helper provenance or turn
+// caller-supplied paths into proof of their mounted source relationship.
 //
 // Keep the selected view attached in the existing instance mount namespace.
 // Destroying this capability closes its root reference; it never unmounts.
 // The mount and its upstream repository/image lock can outlive this owner,
 // the server and launchd through another process or namespace reference. The
 // fixed instance must retire all of those before expecting upstream GC.
-// No production selector, helper launcher or guest admission is provided.
+// This owner provides no production selector or guest admission.
 class StartupComposefsGeneration {
 	Filesystem::ComposefsGenerationSelection _selection;
 	Filesystem::ComposefsGeneration _generation;

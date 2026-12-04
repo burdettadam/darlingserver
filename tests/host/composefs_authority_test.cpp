@@ -2,7 +2,10 @@
 // behavior. This fixture supplies no guest syscall attachment or admission.
 #include "immutable_authority_test_support.hpp"
 #include <darlingserver/startup-composefs-generation.hpp>
+#include <darlingserver/startup-composefs-coordinator.hpp>
+#include <darlingserver/startup-directories.hpp>
 #include <sched.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <type_traits>
@@ -305,6 +308,32 @@ void startupRelease(char expected) {
     require(read(STDIN_FILENO, &command, 1) == 1 && command == expected, "ordered startup supervisor release");
 }
 
+StartupDirectories startupDirectoryFixture(const char* lowerPath, const char* prefixPath) {
+    FD lower(open(lowerPath, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    require(lower.fd() >= 0, "pin protected legacy fixture lower before assembly");
+    const std::string options = "lowerdir=/proc/self/fd/" + std::to_string(lower.fd());
+    require(mount("overlay", prefixPath, "overlay", MS_RDONLY | MS_NOSUID | MS_NODEV, options.c_str()) == 0,
+        "assemble minimal real legacy kernel overlay in existing instance namespace");
+    FD prefix(open(prefixPath, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    require(prefix.fd() >= 0, "pin successfully assembled legacy fixture prefix");
+    auto retained = StartupDirectories::captureRootKernelOverlay(lower.fd(), prefix.fd());
+    require(retained.available() && retained.state() == StartupDirectories::State::Captured,
+        "real startup directory owner retains the actual kernel lower and prefix");
+    return retained;
+}
+
+std::vector<int> startupDirectoryDescriptors(const StartupDirectories& retained) {
+    require(retained.available() && retained.installedLower() && retained.assembledPrefix(),
+        "legacy startup directory owner remains populated");
+    std::vector<int> result{retained.installedLower()->descriptor(), retained.assembledPrefix()->descriptor()};
+    require(result[0] > 2 && result[1] > 2 && result[0] != result[1], "distinct retained legacy startup directories");
+    for (int descriptor : result) {
+        require((fcntl(descriptor, F_GETFD) & FD_CLOEXEC) && (fcntl(descriptor, F_GETFL) & O_PATH),
+            "legacy startup references remain close-on-exec path capabilities");
+    }
+    return result;
+}
+
 struct StartupChild {
     pid_t pid = -1;
     int control = -1;
@@ -315,8 +344,8 @@ struct StartupChild {
             while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
         }
     }
-    int finish(char command, int root = -1) {
-        struct { char operation; int root; } message{command, root};
+    int finish(char command, int root = -1, int lower = -1, int prefix = -1) {
+        struct { char operation; int roots[3]; } message{command, {root, lower, prefix}};
         require(send(control, &message, sizeof(message), MSG_NOSIGNAL) == sizeof(message), "release launchd-like child");
         struct pollfd request{control, POLLIN, 0};
         require(poll(&request, 1, 15000) == 1 && (request.revents & POLLIN), "bounded launchd-like child result wait");
@@ -348,8 +377,11 @@ struct StartupChild {
         require(descriptors() == std::vector<int>({0, 1, 2, control}), "launchd-like child inherits only its protocol socket");
         char ready = 'R';
         require(send(control, &ready, 1, MSG_NOSIGNAL) == 1, "launchd-like child readiness");
-        struct { char operation; int root; } message{};
-        require(recv(control, &message, sizeof(message), 0) == sizeof(message), "launchd-like child waits for parent");
+        char admitted = 0;
+        require(recv(control, &admitted, 1, 0) == 1 && admitted == '.',
+            "actual coordinator child guard sends the final readiness byte");
+        struct { char operation; int roots[3]; } message{};
+        require(recv(control, &message, sizeof(message), MSG_WAITALL) == sizeof(message), "launchd-like child waits for fixture checks");
         require(message.operation == 'G' || message.operation == 'X', "fixed child release or cancellation");
         if (message.operation == 'G') {
             for (size_t index = 0; index < 3; ++index) {
@@ -357,10 +389,13 @@ struct StartupChild {
                 if (reopened >= 0) close(reopened);
                 require(reopened < 0 && errno == EACCES, "launchd-like child cannot open protected source or mount");
             }
-            const auto rootPath = std::string("/proc/") + std::to_string(nativeParent) + "/fd/" + std::to_string(message.root);
-            const int reopened = open(rootPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            if (reopened >= 0) close(reopened);
-            require(reopened < 0 && errno == EACCES, "launchd-like child cannot recover parent root capability");
+            for (int descriptor : message.roots) {
+                require(descriptor > 2, "parent identifies protected generation and retained legacy roots");
+                const auto rootPath = std::string("/proc/") + std::to_string(nativeParent) + "/fd/" + std::to_string(descriptor);
+                const int reopened = open(rootPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (reopened >= 0) close(reopened);
+                require(reopened < 0 && errno == EACCES, "launchd-like child cannot recover any parent root capability");
+            }
         }
         char done = 'D';
         require(send(control, &done, 1, MSG_NOSIGNAL) == 1, "launchd-like child result");
@@ -372,62 +407,15 @@ struct StartupChild {
     }
 }
 
-struct StartupHelperResult { int status; std::string json; };
-
-StartupHelperResult startupHelper(const char* helper, const char* repository, const char* selectedDigest,
-    const char* target, const char* trace, int childControl) {
-    int streams[2];
-    require(pipe2(streams, O_CLOEXEC) == 0, "mount helper result pipe");
-    const pid_t parent = getpid();
-    const pid_t child = fork();
-    require(child >= 0, "fork fixed mount helper before capture");
-    if (!child) {
-        close(streams[0]); close(childControl);
-        if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent || dup2(streams[1], STDOUT_FILENO) < 0) _exit(127);
-        close(streams[1]);
-        // Diagnostic tracing is confined to this test-only fixed helper.
-        // PTRACE_O_EXITKILL prevents an abruptly retired tracer from leaving a
-        // privileged mount helper alive. Parent capture/drop is never traced.
-        const char* arguments[]{"/usr/bin/strace", "--kill-on-exit", "-qq", "-f", "-s", "256", "-e",
-            "trace=fsopen,fsconfig,fsmount,move_mount,open_tree,mount_setattr,flock,close", "-o", trace,
-            "/opt/composefs-runtime/ld-linux-x86-64.so.2", "--library-path", "/opt/composefs-runtime",
-            helper, "mount", repository, selectedDigest, target, nullptr};
-        const char* environment[]{"PATH=/usr/bin:/bin", "LC_ALL=C", "LANG=C", nullptr};
-        execve(arguments[0], const_cast<char* const*>(arguments), const_cast<char* const*>(environment));
-        _exit(127);
-    }
-    close(streams[1]);
-    StartupChild lifetime;
-    lifetime.pid = child; lifetime.control = streams[0];
-    std::string output;
-    for (;;) {
-        struct pollfd request{streams[0], POLLIN, 0};
-        require(poll(&request, 1, 20000) == 1 && (request.revents & (POLLIN | POLLHUP)), "bounded fixed mount helper result wait");
-        char buffer[4096];
-        const ssize_t length = read(streams[0], buffer, sizeof(buffer));
-        if (length < 0 && errno == EINTR) continue;
-        require(length >= 0, "fixed mount helper result read");
-        if (!length) break;
-        require(output.size() + static_cast<size_t>(length) <= 65536, "bounded fixed mount helper JSON");
-        output.append(buffer, static_cast<size_t>(length));
-    }
-    int status = 0;
-    pid_t waited;
-    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
-    if (waited == child) lifetime.pid = -1;
-    require(waited == child && WIFEXITED(status), "reap fixed mount helper and tracer");
-    require(!output.empty() && output.back() == '\n', "mount helper emits one complete JSON event");
-    output.pop_back();
-    require(!output.empty() && output.front() == '{' && output.back() == '}' && output.find('\n') == std::string::npos,
-        "mount helper emits one bounded JSON object for independent validation");
-    return {WEXITSTATUS(status), std::move(output)};
-}
-
 int startupOwner(int argc, char** argv) {
-    require(argc == 13 || (argc == 14 && (!strcmp(argv[13], "--helper-failure") || !strcmp(argv[13], "--wrong-image-digest"))),
-        "fixed startup owner argument count");
-    const bool helperFailure = argc == 14 && !strcmp(argv[13], "--helper-failure");
-    const bool wrongDigest = argc == 14 && !strcmp(argv[13], "--wrong-image-digest");
+    const std::vector<std::string> modes{"--helper-failure", "--capture-failure", "--parent-kill",
+        "--namespace-pin", "--unprotected-helper", "--unprotected-ancestry", "--runtime-mismatch",
+        "--selection-mismatch", "--helper-timeout", "--helper-parent-kill"};
+    require(argc == 13 || (argc == 14 && std::find(modes.begin(), modes.end(), argv[13]) != modes.end()),
+        "fixed coordinator startup fixture argument count");
+    const std::string mode = argc == 14 ? argv[13] : "normal";
+    const bool factoryRefusal = mode == "--unprotected-helper" || mode == "--unprotected-ancestry" ||
+        mode == "--runtime-mismatch" || mode == "--selection-mismatch";
     const auto uid = ordinaryId(argv[8]), gid = ordinaryId(argv[9]);
     auto selection = selected(argv[3], argv[4], argv[6], uid, gid);
     for (int index : {2, 5, 7, 10, 11, 12}) require(argv[index][0] == '/', "absolute fixed startup fixture input");
@@ -439,14 +427,17 @@ int startupOwner(int argc, char** argv) {
     require(streams == std::vector<int>({0, 1, 2}), "startup owner inherits only supervisor streams");
     struct stat instanceNamespace{};
     require(stat("/proc/self/ns/mnt", &instanceNamespace) == 0, "observe existing instance mount namespace without retaining it");
+    auto startupDirectories = startupDirectoryFixture(argv[11], argv[12]);
+    const auto legacy = startupDirectoryDescriptors(startupDirectories);
     int sockets[2];
-    require(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) == 0, "launchd-like startup handshake");
+    require(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0, "launchd-like startup handshake");
     StartupChild child;
     child.control = sockets[0];
     const pid_t cloned = syscall(SYS_clone, CLONE_NEWPID | SIGCHLD, nullptr, nullptr, nullptr, 0);
     require(cloned >= 0, "clone launchd-like PID namespace without new mount namespace");
     if (!cloned) {
         close(sockets[0]);
+        startupDirectories.reset(); // Match main: launchd never inherits these references.
         const char* paths[]{argv[2], argv[5], argv[7]};
         startupChild(sockets[1], nativeParent, uid, gid, instanceNamespace, paths);
     }
@@ -457,35 +448,50 @@ int startupOwner(int argc, char** argv) {
     require(poll(&childReady, 1, 15000) == 1 && (childReady.revents & POLLIN) &&
         recv(child.control, &ready, 1, 0) == 1 && ready == 'R', "ordinary launchd-like child is waiting before mount");
     const auto initial = descriptors();
-    require(initial == std::vector<int>({0, 1, 2, child.control}), "parent retains only child handshake before mount");
-    printf("{\"phase\":\"instance\",\"host_pid\":%d,\"launchd_pid\":%d,\"launchd_waiting\":true,\"protocol_fds\":[%d],\"child_control_fd\":%d}\n",
-        nativeParent, child.pid, child.control, sockets[1]);
+    auto expectedInitial = streams;
+    expectedInitial.insert(expectedInitial.end(), legacy.begin(), legacy.end());
+    expectedInitial.push_back(child.control);
+    std::sort(expectedInitial.begin(), expectedInitial.end());
+    require(initial == expectedInitial, "parent retains only child handshake and real startup directory owners before mount");
+    printf("{\"phase\":\"instance\",\"host_pid\":%d,\"launchd_pid\":%d,\"launchd_waiting\":true,\"protocol_fds\":[%d],\"child_control_fd\":%d,\"startup_directory_fds\":[%d,%d],\"real_startup_directories\":true}\n",
+        nativeParent, cloned, child.control, sockets[1], legacy[0], legacy[1]);
     fflush(stdout);
     startupRelease('M');
-    const std::string absentDigest(64, '0');
-    auto helper = startupHelper(argv[10], argv[11], helperFailure ? absentDigest.c_str() : argv[6], argv[7], argv[12], child.control);
-    require(descriptors() == initial, "all helper transport and source descriptors are retired before capture");
-    if (helperFailure) {
-        require(helper.status == 2, "fixed helper refuses the deliberately absent image");
-        const int childStatus = child.finish('X');
-        require(childStatus == 0 && descriptors() == streams, "helper refusal cancels and reaps waiting launchd-like child");
-        printf("{\"phase\":\"helper-refused\",\"helper_reaped\":true,\"helper_returncode\":2,\"helper\":%s,\"child_reaped\":true,\"child_status\":0}\n", helper.json.c_str());
+    StartupComposefsChild childGuard;
+    okay(StartupComposefsChild::adopt(cloned, child.control, childGuard), "actual startup child lifetime adoption");
+    child.pid = -1; // The real guard is now the sole pre-readiness child owner.
+    const auto guarded = descriptors();
+    std::vector<int> childGuardDescriptors;
+    std::set_difference(guarded.begin(), guarded.end(), initial.begin(), initial.end(), std::back_inserter(childGuardDescriptors));
+    require(childGuardDescriptors.size() == 1 && (fcntl(childGuardDescriptors.front(), F_GETFD) & FD_CLOEXEC),
+        "actual child lifetime guard owns one close-on-exec pidfd");
+    if (mode == "--selection-mismatch") selection.volume.fill(0);
+    StartupComposefsRequest request;
+    const int requestError = StartupComposefsRequest::protectedInstallation(argv[10], selection, request);
+    if (factoryRefusal) {
+        require(requestError < 0 && !request, "protected installed request refuses the selected malformed boundary");
+        childGuard.retire();
+        errno = 0;
+        require(waitpid(cloned, nullptr, WNOHANG) < 0 && errno == ECHILD, "refused installation's waiting child is already reaped");
+        close(child.control); child.control = -1;
+        startupDirectories.reset();
+        require(descriptors() == streams && !getuid() && !geteuid() && prctl(PR_GET_DUMPABLE) == 0,
+            "installation refusal retires sources without entering capture");
+        printf("{\"phase\":\"installation-refused\",\"error\":%d,\"child_reaped\":true,\"capture_entered\":false,\"helper_started\":false,\"startup_coordinator_joined\":true}\n", requestError);
         return 72;
     }
-    require(helper.status == 0, "fixed upstream mount helper succeeds");
-    printf("{\"phase\":\"mounted\",\"helper\":%s,\"helper_reaped\":true}\n", helper.json.c_str());
-    fflush(stdout);
-    // Only the independent supervisor checks source-FD-only mount transport.
-    // The production owner has no caller-supplied callback or tracing permit.
-    startupRelease('C');
+    okay(requestError, "actual protected installation request");
     sigset_t block{}, beforeMask{}, afterMask{};
     require(sigemptyset(&block) == 0 && sigaddset(&block, SIGUSR1) == 0 &&
         sigprocmask(SIG_BLOCK, &block, nullptr) == 0 && sigprocmask(SIG_SETMASK, nullptr, &beforeMask) == 0,
         "startup begins native transition with nonempty signal mask");
-    if (wrongDigest) selection.imageVerityDigest[0] ^= 1;
     StartupComposefsGeneration prepared;
-    okay(StartupComposefsGeneration::captureAndDrop(argv[2], argv[5], argv[7], selection, prepared), "actual typed startup capture/drop");
-    require(!wrongDigest, "wrong startup image digest terminates before readiness");
+    okay(StartupComposefsCoordinator::prepare(std::move(request), childGuard, prepared),
+        "actual protected helper coordinator and typed capture/drop");
+    require(mode != "--capture-failure" && mode != "--helper-failure" && mode != "--helper-timeout" &&
+        mode != "--helper-parent-kill", "deliberate startup failure cannot publish a completed owner");
+    require(!request && startupDirectoryDescriptors(startupDirectories) == legacy,
+        "coordinator consumes installation pins and preserves real startup directory references");
     require(prctl(PR_SET_PDEATHSIG, SIGKILL) == 0 && getppid() == supervisor, "ordinary startup parent lifetime");
     ordinaryIdentity(uid, gid);
     require(sigprocmask(SIG_SETMASK, nullptr, &afterMask) == 0 && sameSignalMask(beforeMask, afterMask), "startup signal mask restored");
@@ -500,8 +506,8 @@ int startupOwner(int argc, char** argv) {
     const size_t entries = visible->entryCount();
     const auto held = descriptors();
     std::vector<int> added;
-    std::set_difference(held.begin(), held.end(), initial.begin(), initial.end(), std::back_inserter(added));
-    require(held.size() == initial.size() + 1 && added.size() == 1 && (fcntl(added.front(), F_GETFD) & FD_CLOEXEC),
+    std::set_difference(held.begin(), held.end(), guarded.begin(), guarded.end(), std::back_inserter(added));
+    require(held.size() == guarded.size() + 1 && added.size() == 1 && (fcntl(added.front(), F_GETFD) & FD_CLOEXEC),
         "startup retains one close-on-exec root beyond its child handshake");
     const int root = added.front();
     auto checked = Server::take(std::move(prepared));
@@ -509,14 +515,16 @@ int startupOwner(int argc, char** argv) {
     FilesystemAuthority authority;
     okay(std::move(checked).consumeForInvestigation(authority), "completed startup owner joins shared immutable authority");
     require(!checked && descriptors() == held, "startup owner consumed without opening additional backing descriptors");
-    printf("{\"ready\":true,\"host_pid\":%d,\"root_fd\":%d,\"root_fds\":[%d],\"retained_descriptors\":1,\"dumpable\":0,\"native_transition\":true,\"startup_owner\":true,\"typed_handoff_completed\":true,\"startup_owner_consumed\":true,\"launchd_pid\":%d,\"launchd_waiting\":true,\"protocol_fds\":[%d]}\n",
-        nativeParent, root, root, child.pid, child.control);
+    printf("{\"ready\":true,\"host_pid\":%d,\"root_fd\":%d,\"root_fds\":[%d],\"retained_descriptors\":1,\"dumpable\":0,\"native_transition\":true,\"startup_owner\":true,\"typed_handoff_completed\":true,\"startup_owner_consumed\":true,\"startup_coordinator_joined\":true,\"strict_helper_policy_enforced\":true,\"launchd_pid\":%d,\"launchd_waiting\":true,\"protocol_fds\":[%d],\"startup_directory_fds\":[%d,%d],\"child_guard_fds\":[%d]}\n",
+        nativeParent, root, root, cloned, child.control, legacy[0], legacy[1], childGuardDescriptors.front());
     fflush(stdout);
     startupRelease('G');
-    const int childStatus = child.finish('G', root);
+    okay(childGuard.allowReady(), "actual coordinator child guard final readiness release");
+    child.pid = cloned; // Readiness transferred ownership; the fixture now waits for its checks.
+    const int childStatus = child.finish('G', root, legacy[0], legacy[1]);
     require(childStatus == 0, "released launchd-like child is denied protected paths and parent descriptor");
     const auto active = descriptors();
-    require(active.size() == streams.size() + 1, "only selected root remains after child retirement");
+    require(active.size() == streams.size() + 3, "only selected root and real startup directories remain after child retirement");
     policyAndPaths(authority, active.size(), 999, 888);
     descriptions(authority, active.size());
     {
@@ -537,9 +545,10 @@ int startupOwner(int argc, char** argv) {
     require(descriptors() == active && FilesystemAuthority::productionActivationStatus() == -EOPNOTSUPP &&
         ComposefsGeneration::activationStatus() == -EOPNOTSUPP, "startup owner remains dormant with one idle root");
     okay(authority.close(), "retire startup capability while mount remains instance-owned");
+    startupDirectories.reset();
     require(descriptors() == streams, "startup capability and child protocol descriptors retire");
     ordinaryIdentity(uid, gid);
-    printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"entry_count\":%zu,\"descriptors_retired\":true,\"idle_backing_descriptors\":1,\"explicit_guest_policy_enforced\":true,\"shared_paths_and_descriptions\":true,\"native_transition_completed\":true,\"signal_mask_restored\":true,\"typed_handoff_completed\":true,\"startup_owner_consumed\":true,\"child_reaped\":true,\"child_status\":0,\"launchd_access_denied\":true,\"instance_mount_namespace_preserved\":true,\"runtime_admitted\":false,\"production_startup\":false}}\n", checks, entries);
+    printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"entry_count\":%zu,\"descriptors_retired\":true,\"idle_backing_descriptors\":1,\"explicit_guest_policy_enforced\":true,\"shared_paths_and_descriptions\":true,\"native_transition_completed\":true,\"signal_mask_restored\":true,\"typed_handoff_completed\":true,\"startup_owner_consumed\":true,\"child_reaped\":true,\"child_status\":0,\"launchd_access_denied\":true,\"instance_mount_namespace_preserved\":true,\"startup_coordinator_joined\":true,\"real_startup_directories_preserved\":true,\"coordinator_ready_guard_completed\":true,\"runtime_admitted\":false,\"production_startup\":false}}\n", checks, entries);
     return 0;
 }
 

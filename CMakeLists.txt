@@ -147,6 +147,7 @@ add_executable(darlingserver
 	src/guest-metadata.cpp
 	src/image-generation.cpp
 	src/startup-composefs-generation.cpp
+	src/startup-composefs-coordinator.cpp
 	src/filesystem-records.cpp
 	src/filesystem-authority.cpp
 	src/filesystem-path-context.cpp

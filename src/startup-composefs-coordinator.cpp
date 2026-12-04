@@ -1,0 +1,777 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include <darlingserver/startup-composefs-coordinator.hpp>
+#include <darlingserver/protected-installation.hpp>
+#include <darlingserver/utility.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <charconv>
+#include <climits>
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <elf.h>
+#include <fcntl.h>
+#include <linux/capability.h>
+#include <linux/close_range.h>
+#include <linux/magic.h>
+#include <linux/openat2.h>
+#include <new>
+#include <poll.h>
+#include <signal.h>
+#include <string>
+#include <string_view>
+#include <sys/fsuid.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
+#include <sysexits.h>
+#include <time.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace DarlingServer {
+namespace {
+
+constexpr int helperDeadlineMilliseconds = 15000;
+constexpr size_t helperReceiptLimit = 128;
+constexpr size_t helperDiagnosticsLimit = 4096;
+constexpr off_t helperSizeLimit = 128 * 1024 * 1024;
+
+bool absoluteInstallationPath(const char* path) {
+	if (!path || path[0] != '/') return false;
+	size_t size = strnlen(path, 4096);
+	if (size < 2 || size == 4096 || path[size - 1] == '/') return false;
+	std::string_view value(path, size);
+	for (size_t at = 1; at < size;) {
+		size_t end = value.find('/', at);
+		if (end == std::string_view::npos) end = size;
+		auto part = value.substr(at, end - at);
+		if (part.empty() || part == "." || part == "..") return false;
+		at = end + 1;
+	}
+	return true;
+}
+
+bool validSelection(const Filesystem::ComposefsGenerationSelection& selected) {
+	auto nonzero = [](const auto& bytes) {
+		return std::any_of(bytes.begin(), bytes.end(), [](uint8_t byte) { return byte != 0; });
+	};
+	const auto& identifier = selected.generation.identifier;
+	return identifier.size() == 32 && std::all_of(identifier.begin(), identifier.end(), [](char byte) {
+		return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f');
+	}) && nonzero(selected.generation.manifestDigest) && nonzero(selected.imageVerityDigest) &&
+		nonzero(selected.volume) && selected.finalUid && selected.finalGid &&
+		selected.finalUid != static_cast<uid_t>(-1) && selected.finalGid != static_cast<gid_t>(-1) &&
+		selected.finalGroups.size() <= 65536 &&
+		std::is_sorted(selected.finalGroups.begin(), selected.finalGroups.end()) &&
+		std::adjacent_find(selected.finalGroups.begin(), selected.finalGroups.end()) == selected.finalGroups.end() &&
+		std::find(selected.finalGroups.begin(), selected.finalGroups.end(), static_cast<gid_t>(-1)) == selected.finalGroups.end();
+}
+
+std::string digestText(const Filesystem::DeclarationGeneration& digest) {
+	static constexpr char digits[] = "0123456789abcdef";
+	std::string text; text.reserve(64);
+	for (uint8_t byte : digest) { text.push_back(digits[byte >> 4]); text.push_back(digits[byte & 15]); }
+	return text;
+}
+
+int beneath(int parent, const char* name, int flags, bool sameMount = true) {
+#if !defined(SYS_openat2)
+	(void)parent; (void)name; (void)flags; (void)sameMount; return -ENOSYS;
+#else
+	struct open_how how{};
+	how.flags = flags | O_NOFOLLOW | O_CLOEXEC;
+	how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+	if (sameMount) how.resolve |= RESOLVE_NO_XDEV;
+	int fd = syscall(SYS_openat2, parent, name, &how, sizeof(how));
+	return fd < 0 ? -errno : fd;
+#endif
+}
+
+bool sameObject(const struct stat& left, const struct stat& right) {
+	return left.st_dev == right.st_dev && left.st_ino == right.st_ino;
+}
+
+int rootEnvironment(std::array<struct stat, 3>* identities = nullptr) {
+	uid_t real, effective, saved; gid_t group, effectiveGroup, savedGroup;
+	if (getresuid(&real, &effective, &saved) < 0 || getresgid(&group, &effectiveGroup, &savedGroup) < 0) return -errno;
+	if (real || effective || saved || group || effectiveGroup || savedGroup ||
+		setfsuid(static_cast<uid_t>(-1)) != 0 || setfsgid(static_cast<gid_t>(-1)) != 0) return -EPERM;
+	int dumpable = prctl(PR_GET_DUMPABLE);
+	if (dumpable < 0) return -errno;
+	if (dumpable) return -EPERM;
+	if (syscall(SYS_gettid) != getpid()) return -EPERM;
+	struct sigaction childSignal{};
+	if (sigaction(SIGCHLD, nullptr, &childSignal) < 0) return -errno;
+	if (childSignal.sa_handler != SIG_DFL || (childSignal.sa_flags & SA_NOCLDWAIT)) return -ENOTSUP;
+	int bits = prctl(PR_GET_SECUREBITS);
+	if (bits < 0) return -errno;
+	if (bits) return -ENOTSUP;
+	struct __user_cap_header_struct header{_LINUX_CAPABILITY_VERSION_3, 0};
+	struct __user_cap_data_struct capabilities[2]{};
+	if (syscall(SYS_capget, &header, capabilities) < 0) return -errno;
+	const uint64_t required = (uint64_t{1} << CAP_SYS_ADMIN) | (uint64_t{1} << CAP_DAC_READ_SEARCH) |
+		(uint64_t{1} << CAP_SETUID) | (uint64_t{1} << CAP_SETGID) | (uint64_t{1} << CAP_KILL);
+	for (size_t index = 0; index < 2; ++index) {
+		uint32_t mask = static_cast<uint32_t>(required >> (32 * index));
+		if ((capabilities[index].effective & mask) != mask || (capabilities[index].permitted & mask) != mask ||
+			capabilities[index].inheritable) return -EPERM;
+	}
+	FD proc(open("/proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+	if (proc.fd() < 0) return -errno;
+	struct statfs filesystem{};
+	if (fstatfs(proc.fd(), &filesystem) < 0) return -errno;
+	if (filesystem.f_type != PROC_SUPER_MAGIC) return -ENOTSUP;
+	const auto process = std::to_string(getpid());
+	int opened = beneath(proc.fd(), process.c_str(), O_PATH | O_DIRECTORY);
+	if (opened < 0) return opened;
+	FD self(opened);
+	for (const char* name : {"uid_map", "gid_map"}) {
+		opened = beneath(self.fd(), name, O_RDONLY | O_NONBLOCK);
+		if (opened < 0) return opened;
+		FD map(opened); char bytes[256]; size_t used = 0;
+		for (;;) {
+			if (used == sizeof(bytes)) return -E2BIG;
+			ssize_t count = read(map.fd(), bytes + used, sizeof(bytes) - used);
+			if (count < 0) { if (errno == EINTR) continue; return -errno; }
+			if (!count) break;
+			used += count;
+		}
+		if (!Filesystem::ProtectedInstallation::identityMap(std::string_view(bytes, used))) return -ENOTSUP;
+	}
+	opened = beneath(self.fd(), "task", O_RDONLY | O_DIRECTORY);
+	if (opened < 0) return opened;
+	std::unique_ptr<DIR, int(*)(DIR*)> directory(fdopendir(opened), closedir);
+	if (!directory) { int error = errno; close(opened); return -error; }
+	size_t count = 0;
+	for (;;) {
+		errno = 0; auto entry = readdir(directory.get());
+		if (!entry) { if (errno) return -errno; break; }
+		if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+		if (process != entry->d_name || ++count != 1) return -EPERM;
+	}
+	if (count != 1) return -EPERM;
+	// Deliberate kernel namespace magic-link traversals. Match the user
+	// namespace of PID 1 in this visible procfs and require full native ID
+	// maps. This excludes ordinary delegated mappings; it does not attest an
+	// arbitrary namespace created by already-privileged native root.
+	FD ownUser(openat(self.fd(), "ns/user", O_RDONLY | O_CLOEXEC));
+	FD initialUser(openat(proc.fd(), "1/ns/user", O_RDONLY | O_CLOEXEC));
+	if (ownUser.fd() < 0 || initialUser.fd() < 0) return -errno;
+	struct stat own{}, initial{};
+	if (fstat(ownUser.fd(), &own) < 0 || fstat(initialUser.fd(), &initial) < 0 ||
+		fstatfs(ownUser.fd(), &filesystem) < 0) return -errno;
+	if (filesystem.f_type != NSFS_MAGIC || !sameObject(own, initial)) return -ENOTSUP;
+	if (identities) {
+		(*identities)[0] = own;
+		const char* names[] = {"ns/mnt", "ns/pid"};
+		for (size_t index = 0; index < 2; ++index) {
+			FD descriptor(openat(self.fd(), names[index], O_RDONLY | O_CLOEXEC));
+			if (descriptor.fd() < 0 || fstat(descriptor.fd(), &(*identities)[index + 1]) < 0 ||
+				fstatfs(descriptor.fd(), &filesystem) < 0) return -errno;
+			if (filesystem.f_type != NSFS_MAGIC) return -ENOTSUP;
+		}
+	}
+	return 0;
+}
+
+}
+namespace StartupComposefsDetail {
+struct ProtectedNode {
+	FD descriptor;
+	struct stat observed{};
+	Filesystem::NativeMetadata native{};
+	std::string name;
+	std::string linkTarget;
+	size_t parent = 0;
+	bool directory = false;
+	bool symbolic = false;
+};
+}
+namespace {
+using StartupComposefsDetail::ProtectedNode;
+
+int protectedNode(int fd, bool directory, struct stat& observed, Filesystem::NativeMetadata& native, bool symbolic = false) {
+	struct statfs filesystem{};
+	if (fstat(fd, &observed) < 0 || fstatfs(fd, &filesystem) < 0) return -errno;
+	if (filesystem.f_type != EXT4_SUPER_MAGIC) return -ENOTSUP;
+	int error = Filesystem::ProtectedInstallation::unmappedMount(fd);
+	if (error) return error;
+	if (observed.st_uid || observed.st_gid || (!symbolic && (observed.st_mode & 0022))) return -EPERM;
+	if (directory ? !S_ISDIR(observed.st_mode) : symbolic ? !S_ISLNK(observed.st_mode) : !S_ISREG(observed.st_mode)) return -EINVAL;
+	// POSIX access ACL write permissions for any non-owner are bounded by the
+	// group-class mask represented in st_mode. The root owner is trusted.
+	Filesystem::Object held;
+	error = Filesystem::Object::pin(fd, held);
+	return error ? error : held.metadata(native);
+}
+
+bool sameNativeObject(const Filesystem::NativeMetadata& a, const Filesystem::NativeMetadata& b) {
+	return a.mountId == b.mountId && a.deviceMajor == b.deviceMajor && a.deviceMinor == b.deviceMinor && a.inode == b.inode;
+}
+
+int addNode(std::vector<ProtectedNode>& nodes, size_t parent, const std::string& name,
+	bool directory, bool sameMount, size_t& index) {
+	int opened = beneath(nodes[parent].descriptor.fd(), name.c_str(),
+		directory ? O_RDONLY | O_DIRECTORY : O_RDONLY | O_NONBLOCK, sameMount);
+	if (opened < 0) return opened;
+	ProtectedNode node; node.descriptor = FD(opened); node.name = name; node.parent = parent; node.directory = directory;
+	int error = protectedNode(node.descriptor.fd(), directory, node.observed, node.native);
+	if (error) return error;
+	index = nodes.size(); nodes.push_back(std::move(node)); return 0;
+}
+
+int verifyNodes(const std::vector<ProtectedNode>& nodes) {
+	for (size_t index = 0; index < nodes.size(); ++index) {
+		const auto& node = nodes[index]; struct stat current{}; Filesystem::NativeMetadata native{};
+		int error = protectedNode(node.descriptor.fd(), node.directory, current, native, node.symbolic);
+		if (error) return error;
+		if (!sameNativeObject(node.native, native) || current.st_mode != node.observed.st_mode ||
+			current.st_nlink != node.observed.st_nlink || (!node.directory &&
+			(current.st_size != node.observed.st_size || current.st_mtim.tv_sec != node.observed.st_mtim.tv_sec ||
+			current.st_mtim.tv_nsec != node.observed.st_mtim.tv_nsec || current.st_ctim.tv_sec != node.observed.st_ctim.tv_sec ||
+			current.st_ctim.tv_nsec != node.observed.st_ctim.tv_nsec))) return -ESTALE;
+		int opened = index ? beneath(nodes[node.parent].descriptor.fd(), node.name.c_str(), O_PATH, false) :
+			open("/", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (opened < 0) return index ? opened : -errno;
+		FD named(opened); Filesystem::Object held;
+		error = Filesystem::Object::pin(named.fd(), held); if (error) return error;
+		error = held.metadata(native); if (error) return error;
+		if (!sameNativeObject(node.native, native)) return -ESTALE;
+		if (node.symbolic) {
+			char target[128]; ssize_t count = readlinkat(node.descriptor.fd(), "", target, sizeof(target));
+			if (count < 0) return -errno;
+			if (std::string_view(target, count) != node.linkTarget) return -ESTALE;
+		}
+	}
+	return 0;
+}
+
+int imageRegistration(std::vector<ProtectedNode>& nodes, size_t images, const std::string& digest) {
+	int opened = beneath(nodes[images].descriptor.fd(), digest.c_str(), O_PATH);
+	if (opened < 0) return opened;
+	ProtectedNode node; node.descriptor = FD(opened); node.name = digest; node.parent = images; node.symbolic = true;
+	int error = protectedNode(node.descriptor.fd(), false, node.observed, node.native, true); if (error) return error;
+	node.linkTarget = "../objects/" + digest.substr(0, 2) + "/" + digest.substr(2);
+	char target[128]; ssize_t count = readlinkat(node.descriptor.fd(), "", target, sizeof(target));
+	if (count < 0) return -errno;
+	if (std::string_view(target, count) != node.linkTarget) return -ESTALE;
+	nodes.push_back(std::move(node)); return 0;
+}
+
+int readAt(int fd, void* bytes, size_t size, off_t offset) {
+	auto* cursor = static_cast<unsigned char*>(bytes);
+	while (size) {
+		ssize_t count = pread(fd, cursor, size, offset);
+		if (count < 0) { if (errno == EINTR) continue; return -errno; }
+		if (!count) return -ENOEXEC;
+		cursor += count; size -= count; offset += count;
+	}
+	return 0;
+}
+
+int staticExecutable(int fd) {
+	struct stat metadata{};
+	if (fstat(fd, &metadata) < 0) return -errno;
+	if (!S_ISREG(metadata.st_mode) || metadata.st_nlink != 1 || !(metadata.st_mode & S_IXUSR) ||
+		(metadata.st_mode & (S_ISUID | S_ISGID)) || metadata.st_size < static_cast<off_t>(sizeof(Elf64_Ehdr)) ||
+		metadata.st_size > helperSizeLimit) return -ENOEXEC;
+	// Executing file capabilities or a set-ID file may clear PDEATHSIG.
+	errno = 0;
+	if (fgetxattr(fd, "security.capability", nullptr, 0) >= 0) return -EPERM;
+	if (errno != ENODATA) return -errno;
+	Elf64_Ehdr header{};
+	int error = readAt(fd, &header, sizeof(header), 0); if (error) return error;
+	if (memcmp(header.e_ident, ELFMAG, SELFMAG) || header.e_ident[EI_CLASS] != ELFCLASS64 ||
+		header.e_ident[EI_DATA] != ELFDATA2LSB || header.e_ident[EI_VERSION] != EV_CURRENT ||
+		header.e_version != EV_CURRENT || header.e_machine != EM_X86_64 ||
+		(header.e_type != ET_EXEC && header.e_type != ET_DYN) || header.e_ehsize != sizeof(header) ||
+		header.e_phentsize != sizeof(Elf64_Phdr) || !header.e_phnum || header.e_phnum > 128 ||
+		header.e_phoff > static_cast<uint64_t>(metadata.st_size) ||
+		uint64_t(header.e_phnum) * sizeof(Elf64_Phdr) > static_cast<uint64_t>(metadata.st_size) - header.e_phoff) return -ENOEXEC;
+	bool load = false, dynamic = false;
+	for (size_t index = 0; index < header.e_phnum; ++index) {
+		Elf64_Phdr segment{};
+		error = readAt(fd, &segment, sizeof(segment), header.e_phoff + index * sizeof(segment)); if (error) return error;
+		if (segment.p_type == PT_INTERP || segment.p_type == PT_SHLIB) return -ENOEXEC;
+		if (segment.p_offset > static_cast<uint64_t>(metadata.st_size) ||
+			segment.p_filesz > static_cast<uint64_t>(metadata.st_size) - segment.p_offset) return -ENOEXEC;
+		if (segment.p_type == PT_LOAD && segment.p_filesz && (segment.p_flags & PF_X)) load = true;
+		if (segment.p_type != PT_DYNAMIC) continue;
+		if (dynamic || segment.p_filesz % sizeof(Elf64_Dyn) || segment.p_filesz / sizeof(Elf64_Dyn) > 4096) return -ENOEXEC;
+		dynamic = true; bool terminated = false;
+		for (size_t at = 0; at < segment.p_filesz; at += sizeof(Elf64_Dyn)) {
+			Elf64_Dyn entry{};
+			error = readAt(fd, &entry, sizeof(entry), segment.p_offset + at); if (error) return error;
+			if (entry.d_tag == DT_NULL) { terminated = true; break; }
+			if (entry.d_tag == DT_NEEDED || entry.d_tag == DT_FILTER || entry.d_tag == DT_AUXILIARY ||
+				entry.d_tag == DT_AUDIT || entry.d_tag == DT_DEPAUDIT) return -ENOEXEC;
+		}
+		if (!terminated) return -ENOEXEC;
+	}
+	return load ? 0 : -ENOEXEC;
+}
+
+int emptyDirectory(int fd) {
+	int copy = fcntl(fd, F_DUPFD_CLOEXEC, 5);
+	if (copy < 0) return -errno;
+	std::unique_ptr<DIR, int(*)(DIR*)> directory(fdopendir(copy), closedir);
+	if (!directory) { int error = errno; close(copy); return -error; }
+	rewinddir(directory.get());
+	for (;;) {
+		errno = 0; auto entry = readdir(directory.get());
+		if (!entry) return errno ? -errno : 0;
+		if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..")) return -ENOTEMPTY;
+	}
+}
+
+int addPolicyFiles(std::vector<ProtectedNode>& nodes, size_t generation) {
+	size_t file, metadata;
+	int error = addNode(nodes, generation, "generation.json", false, true, file); if (error) return error;
+	error = addNode(nodes, generation, "input.json", false, true, file); if (error) return error;
+	error = addNode(nodes, generation, "metadata", true, true, metadata); if (error) return error;
+	int copy = fcntl(nodes[metadata].descriptor.fd(), F_DUPFD_CLOEXEC, 5);
+	if (copy < 0) return -errno;
+	std::unique_ptr<DIR, int(*)(DIR*)> directory(fdopendir(copy), closedir);
+	if (!directory) { int saved = errno; close(copy); return -saved; }
+	// The existing policy parser remains the only semantic reader. This walk
+	// protects the declared catalog inputs without introducing a second parser.
+	size_t count = 0;
+	for (;;) {
+		errno = 0; auto entry = readdir(directory.get());
+		if (!entry) return errno ? -errno : 0;
+		if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+		if (++count > 256) return -E2BIG;
+		error = addNode(nodes, metadata, entry->d_name, false, true, file); if (error) return error;
+	}
+}
+
+int64_t milliseconds() {
+	struct timespec now{};
+	if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) return -1;
+	return int64_t(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
+}
+
+void killAndReap(pid_t process, int pidfd) noexcept {
+	if (process <= 0) return;
+#if defined(SYS_pidfd_send_signal)
+	int killed = pidfd >= 0 ? syscall(SYS_pidfd_send_signal, pidfd, SIGKILL, nullptr, 0) : kill(process, SIGKILL);
+#else
+	(void)pidfd; int killed = kill(process, SIGKILL);
+#endif
+	if (killed < 0 && errno != ESRCH) {
+		// Never wait indefinitely for a process we could not signal. The
+		// caller's fatal exit also delivers the armed parent-death signal.
+		fprintf(stderr, "Cannot retire protected startup process: %s\n", strerror(errno));
+		_exit(EX_OSERR);
+	}
+	int64_t start = milliseconds();
+	if (start < 0) _exit(EX_OSERR);
+	for (;;) {
+		int status = 0;
+		pid_t result = waitpid(process, &status, WNOHANG);
+		if (result == process || (result < 0 && errno == ECHILD)) return;
+		if (result < 0 && errno != EINTR) _exit(EX_OSERR);
+		int64_t now = milliseconds();
+		if (now < 0 || now - start >= 5000) _exit(EX_OSERR);
+		struct pollfd wait{pidfd, POLLIN, 0};
+		int ready = poll(pidfd < 0 ? nullptr : &wait, pidfd < 0 ? 0 : 1,
+			pidfd < 0 ? 10 : static_cast<int>(5000 - (now - start)));
+		if (ready < 0 && errno != EINTR) _exit(EX_OSERR);
+	}
+}
+
+int statusNumbers(std::string_view text, std::vector<uint64_t>& output, int base) {
+	while (!text.empty()) {
+		while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
+		if (text.empty()) break;
+		uint64_t value = 0;
+		auto parsed = std::from_chars(text.data(), text.data() + text.size(), value, base);
+		if (parsed.ec != std::errc() || parsed.ptr == text.data() ||
+			(parsed.ptr != text.data() + text.size() && *parsed.ptr != ' ' && *parsed.ptr != '\t')) return -EPROTO;
+		text.remove_prefix(parsed.ptr - text.data());
+		if (output.size() == 65536) return -E2BIG;
+		output.push_back(value);
+	}
+	return 0;
+}
+
+int waitingChildIdentity(pid_t process, const Filesystem::ComposefsGenerationSelection& selected,
+	const std::array<struct stat, 3>& namespaces) {
+	siginfo_t observation{};
+	if (waitid(P_PID, process, &observation, WEXITED | WNOHANG | WNOWAIT) < 0) return -errno;
+	if (observation.si_pid) return -ECHILD;
+	FD proc(open("/proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+	if (proc.fd() < 0) return -errno;
+	struct statfs filesystem{};
+	if (fstatfs(proc.fd(), &filesystem) < 0) return -errno;
+	if (filesystem.f_type != PROC_SUPER_MAGIC) return -ENOTSUP;
+	int opened = beneath(proc.fd(), std::to_string(process).c_str(), O_PATH | O_DIRECTORY);
+	if (opened < 0) return opened;
+	FD task(opened);
+	opened = beneath(task.fd(), "status", O_RDONLY | O_NONBLOCK);
+	if (opened < 0) return opened;
+	FD status(opened); std::string bytes; bytes.reserve(4096);
+	for (;;) {
+		char block[4096]; ssize_t count = read(status.fd(), block, sizeof(block));
+		if (count < 0) { if (errno == EINTR) continue; return -errno; }
+		if (!count) break;
+		if (size_t(count) > 1024 * 1024 - bytes.size()) return -E2BIG;
+		bytes.append(block, count);
+	}
+	const std::string_view keys[] = {"Uid:", "Gid:", "Groups:", "CapInh:", "CapPrm:", "CapEff:", "CapAmb:"};
+	std::array<bool, 7> found{};
+	std::string_view remaining(bytes);
+	while (!remaining.empty()) {
+		size_t end = remaining.find('\n');
+		if (end == std::string_view::npos) return -EPROTO;
+		auto line = remaining.substr(0, end); remaining.remove_prefix(end + 1);
+		for (size_t index = 0; index < found.size(); ++index) {
+			if (line.substr(0, keys[index].size()) != keys[index]) continue;
+			if (found[index]) return -EPROTO;
+			found[index] = true; std::vector<uint64_t> numbers;
+			int error = statusNumbers(line.substr(keys[index].size()), numbers, index < 3 ? 10 : 16);
+			if (error) return error;
+			if (index < 2) {
+				uint64_t expected = index ? selected.finalGid : selected.finalUid;
+				if (numbers.size() != 4 || !std::all_of(numbers.begin(), numbers.end(),
+					[expected](uint64_t actual) { return actual == expected; })) return -EPERM;
+			} else if (index == 2) {
+				if (numbers.size() != selected.finalGroups.size() ||
+					!std::equal(numbers.begin(), numbers.end(), selected.finalGroups.begin())) return -EPERM;
+			} else if (numbers.size() != 1 || numbers[0]) return -EPERM;
+		}
+	}
+	if (!std::all_of(found.begin(), found.end(), [](bool value) { return value; })) return -EPROTO;
+	const char* names[] = {"ns/user", "ns/mnt"};
+	for (size_t index = 0; index < 2; ++index) {
+		FD descriptor(openat(task.fd(), names[index], O_RDONLY | O_CLOEXEC)); struct stat current{};
+		if (descriptor.fd() < 0 || fstat(descriptor.fd(), &current) < 0 || fstatfs(descriptor.fd(), &filesystem) < 0) return -errno;
+		if (filesystem.f_type != NSFS_MAGIC || !sameObject(current, namespaces[index])) return -ESTALE;
+	}
+	observation = {};
+	if (waitid(P_PID, process, &observation, WEXITED | WNOHANG | WNOWAIT) < 0) return -errno;
+	return observation.si_pid ? -ECHILD : 0;
+}
+
+// The caller has already allocated all strings and pinned all inputs. Only
+// fixed, async-signal-safe setup occurs in this fork child. Exec receives no
+// ambient environment, loader search, inherited cwd or server descriptors.
+[[noreturn]] void executeHelper(pid_t parent, int executable, int repository, int target,
+	int output, int diagnostics, const char* digest) {
+	if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent) _exit(126);
+	int descriptors[] = {executable, repository, target, output, diagnostics};
+	for (int& fd : descriptors) {
+		fd = fcntl(fd, F_DUPFD_CLOEXEC, 5);
+		if (fd < 0) _exit(126);
+	}
+	int null = open("/dev/null", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	struct stat metadata{};
+	if (null < 0 || fstat(null, &metadata) < 0 || !S_ISCHR(metadata.st_mode) || major(metadata.st_rdev) != 1 || minor(metadata.st_rdev) != 3 ||
+		dup2(null, STDIN_FILENO) < 0 || fcntl(STDIN_FILENO, F_SETFD, 0) < 0 || dup2(descriptors[3], STDOUT_FILENO) < 0 ||
+		dup2(descriptors[4], STDERR_FILENO) < 0 || dup2(descriptors[1], 3) < 0 || dup2(descriptors[2], 4) < 0 ||
+		chdir("/") < 0) _exit(126);
+#if !defined(SYS_close_range) || !defined(SYS_execveat)
+	_exit(126);
+#else
+	if (syscall(SYS_close_range, 5U, UINT_MAX, CLOSE_RANGE_CLOEXEC) < 0) _exit(126);
+	struct rlimit core{0, 0};
+	if (setrlimit(RLIMIT_CORE, &core) < 0) _exit(126);
+	umask(077);
+	for (int number = 1; number < NSIG; ++number) {
+		if (number == SIGKILL || number == SIGSTOP) continue;
+		struct sigaction action{}; action.sa_handler = SIG_DFL; sigemptyset(&action.sa_mask);
+		if (sigaction(number, &action, nullptr) < 0 && errno != EINVAL) _exit(126);
+	}
+	sigset_t empty; sigemptyset(&empty);
+	if (sigprocmask(SIG_SETMASK, &empty, nullptr) < 0) _exit(126);
+	char name[] = "darling-composefs-mount";
+	char locale[] = "LC_ALL=C";
+	char openssl[] = "OPENSSL_CONF=/dev/null";
+	char* arguments[] = {name, const_cast<char*>(digest), nullptr};
+	char* environment[] = {locale, openssl, nullptr};
+	syscall(SYS_execveat, descriptors[0], "", arguments, environment, AT_EMPTY_PATH);
+	_exit(126);
+#endif
+}
+
+int drain(int fd, std::string& text, size_t limit, bool& eof) {
+	char bytes[512];
+	for (;;) {
+		ssize_t count = read(fd, bytes, sizeof(bytes));
+		if (count < 0) { if (errno == EINTR) continue; return errno == EAGAIN ? 0 : -errno; }
+		if (!count) { eof = true; return 0; }
+		if (size_t(count) > limit - text.size()) return -E2BIG;
+		text.append(bytes, count);
+	}
+}
+
+int helperReceipt(std::string_view receipt, std::string_view digest, int status) {
+	if (!WIFEXITED(status)) return -ECHILD;
+	if (WEXITSTATUS(status) == 0) return receipt == std::string("DSCM1 OK ") + std::string(digest) + "\n" ? 0 : -EPROTO;
+	constexpr std::string_view prefix = "DSCM1 ERR ";
+	if (WEXITSTATUS(status) != 2 || receipt.substr(0, prefix.size()) != prefix || receipt.empty() || receipt.back() != '\n') return -EPROTO;
+	auto number = receipt.substr(prefix.size(), receipt.size() - prefix.size() - 1);
+	if (number.empty() || number.size() > 4 || number.front() == '0') return -EPROTO;
+	int error = 0;
+	for (char byte : number) { if (byte < '0' || byte > '9') return -EPROTO; error = error * 10 + byte - '0'; }
+	return error > 0 && error <= 4095 ? -error : -EPROTO;
+}
+
+int runHelper(int executable, int repository, int target, const std::string& digest, bool& started) {
+	int outputs[2], diagnostics[2];
+	if (pipe2(outputs, O_CLOEXEC | O_NONBLOCK) < 0) return -errno;
+	FD outputRead(outputs[0]), outputWrite(outputs[1]);
+	if (pipe2(diagnostics, O_CLOEXEC | O_NONBLOCK) < 0) return -errno;
+	FD diagnosticRead(diagnostics[0]), diagnosticWrite(diagnostics[1]);
+	// Fixed bounds are allocated before fork and before any mount mutation.
+	std::string receipt, diagnostic; receipt.reserve(helperReceiptLimit); diagnostic.reserve(helperDiagnosticsLimit);
+	int64_t start = milliseconds(); if (start < 0) return -errno;
+	const pid_t parent = getpid();
+	pid_t helper = fork();
+	if (helper < 0) return -errno;
+	if (!helper) executeHelper(parent, executable, repository, target, outputWrite.fd(), diagnosticWrite.fd(), digest.c_str());
+	started = true;
+	outputWrite = FD(); diagnosticWrite = FD();
+	FD pidfd;
+#if defined(SYS_pidfd_open)
+	pidfd = FD(syscall(SYS_pidfd_open, helper, 0));
+	if (pidfd.fd() < 0) { int error = -errno; killAndReap(helper, -1); return error; }
+#else
+	killAndReap(helper, -1); return -ENOSYS;
+#endif
+	bool outputDone = false, diagnosticDone = false, exited = false;
+	int status = 0, error = 0;
+	for (;;) {
+		error = drain(outputRead.fd(), receipt, helperReceiptLimit, outputDone); if (error) break;
+		error = drain(diagnosticRead.fd(), diagnostic, helperDiagnosticsLimit, diagnosticDone); if (error) break;
+		if (!exited) {
+			pid_t observed;
+			do { observed = waitpid(helper, &status, WNOHANG); } while (observed < 0 && errno == EINTR);
+			if (observed < 0) { error = -errno; break; }
+			if (observed == helper) exited = true;
+		}
+		if (exited && outputDone && diagnosticDone) break;
+		int64_t now = milliseconds();
+		if (now < 0) { error = -errno; break; }
+		int64_t remaining = helperDeadlineMilliseconds - (now - start);
+		if (remaining <= 0) { error = -ETIMEDOUT; break; }
+		struct pollfd watched[] = {{outputDone ? -1 : outputRead.fd(), POLLIN, 0},
+			{diagnosticDone ? -1 : diagnosticRead.fd(), POLLIN, 0}, {exited ? -1 : pidfd.fd(), POLLIN, 0}};
+		int ready = poll(watched, 3, static_cast<int>(remaining));
+		if (ready < 0 && errno != EINTR) { error = -errno; break; }
+	}
+	if (error) { if (!exited) killAndReap(helper, pidfd.fd()); return error; }
+	return helperReceipt(receipt, digest, status);
+}
+
+[[noreturn]] void terminateStartup(const char* stage, int error, StartupComposefsChild& child) {
+	child.retire();
+	fprintf(stderr, "Cannot complete protected Composefs startup: %s: %s (errno=%d)\n", stage, strerror(-error), -error);
+	_exit(EX_OSERR);
+}
+
+}
+
+struct StartupComposefsRequest::Contents {
+	Filesystem::ComposefsGenerationSelection selected;
+	std::string generationPath, imagePath, mountPath, digest;
+	std::vector<ProtectedNode> nodes;
+	size_t executable = 0, repository = 0, target = 0;
+	pid_t process = -1;
+	std::array<struct stat, 3> namespaces{};
+};
+
+StartupComposefsRequest::StartupComposefsRequest() noexcept = default;
+StartupComposefsRequest::~StartupComposefsRequest() = default;
+StartupComposefsRequest::StartupComposefsRequest(StartupComposefsRequest&&) noexcept = default;
+StartupComposefsRequest& StartupComposefsRequest::operator=(StartupComposefsRequest&&) noexcept = default;
+StartupComposefsRequest::operator bool() const noexcept { return bool(_contents); }
+bool StartupComposefsRequest::matchesNativeIdentity(uid_t uid, gid_t gid) const noexcept {
+	return _contents && _contents->selected.finalUid == uid && _contents->selected.finalGid == gid;
+}
+
+int StartupComposefsRequest::protectedInstallation(const char* path,
+	const Filesystem::ComposefsGenerationSelection& selected, StartupComposefsRequest& output) {
+	if (output) return -EBUSY;
+	if (!absoluteInstallationPath(path) || !validSelection(selected)) return -EINVAL;
+	try {
+		std::array<struct stat, 3> namespaces{};
+		int error = rootEnvironment(&namespaces); if (error) return error;
+		auto candidate = std::make_unique<Contents>();
+		candidate->namespaces = namespaces;
+		candidate->selected = selected; candidate->process = getpid(); candidate->digest = digestText(selected.imageVerityDigest);
+		const std::string installation(path);
+		candidate->generationPath = installation + "/generation";
+		candidate->imagePath = installation + "/repo/objects/" + candidate->digest.substr(0, 2) + "/" + candidate->digest.substr(2);
+		candidate->mountPath = installation + "/mount";
+		if (candidate->imagePath.size() >= 4096) return -ENAMETOOLONG;
+		auto& nodes = candidate->nodes;
+		ProtectedNode root; root.descriptor = FD(open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)); root.directory = true;
+		if (root.descriptor.fd() < 0) return -errno;
+		error = protectedNode(root.descriptor.fd(), true, root.observed, root.native); if (error) return error;
+		nodes.push_back(std::move(root)); size_t installationNode = 0;
+		for (size_t at = 1; at < installation.size();) {
+			size_t end = installation.find('/', at); if (end == std::string::npos) end = installation.size();
+			if (nodes.size() == 256) return -ELOOP;
+			error = addNode(nodes, installationNode, installation.substr(at, end - at), true, false, installationNode);
+			if (error) return error;
+			at = end + 1;
+		}
+		size_t code, generation, objects, prefix, image, images, repositoryMetadata;
+		error = addNode(nodes, installationNode, "code", true, true, code); if (error) return error;
+		error = addNode(nodes, code, "darling-composefs-mount", false, true, candidate->executable); if (error) return error;
+		error = staticExecutable(nodes[candidate->executable].descriptor.fd()); if (error) return error;
+		error = addNode(nodes, installationNode, "repo", true, true, candidate->repository); if (error) return error;
+		error = addNode(nodes, candidate->repository, "meta.json", false, true, repositoryMetadata); if (error) return error;
+		error = addNode(nodes, candidate->repository, "images", true, true, images); if (error) return error;
+		error = imageRegistration(nodes, images, candidate->digest); if (error) return error;
+		error = addNode(nodes, candidate->repository, "objects", true, true, objects); if (error) return error;
+		error = addNode(nodes, objects, candidate->digest.substr(0, 2), true, true, prefix); if (error) return error;
+		error = addNode(nodes, prefix, candidate->digest.substr(2), false, true, image); if (error) return error;
+		error = addNode(nodes, installationNode, "generation", true, true, generation); if (error) return error;
+		error = addPolicyFiles(nodes, generation); if (error) return error;
+		error = addNode(nodes, installationNode, "mount", true, true, candidate->target); if (error) return error;
+		error = emptyDirectory(nodes[candidate->target].descriptor.fd()); if (error) return error;
+		// A private exposure directory cannot become guest-reachable before
+		// capsule capture, even if the selected image contains searchable roots.
+		if (nodes[installationNode].observed.st_mode & 0077) return -EPERM;
+		error = verifyNodes(nodes); if (error) return error;
+		output._contents = std::move(candidate); return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+StartupComposefsChild::~StartupComposefsChild() { retire(); }
+
+int StartupComposefsChild::adopt(pid_t process, int readiness, StartupComposefsChild& output) {
+	if (output) return -EBUSY;
+	if (process <= 0 || process == getpid() || readiness < 0) return -EINVAL;
+	int type = 0; socklen_t length = sizeof(type);
+	if (getsockopt(readiness, SOL_SOCKET, SO_TYPE, &type, &length) < 0) return -errno;
+	if (type != SOCK_STREAM) return -EINVAL;
+	int domain = 0; length = sizeof(domain);
+	if (getsockopt(readiness, SOL_SOCKET, SO_DOMAIN, &domain, &length) < 0) return -errno;
+	if (domain != AF_UNIX) return -EINVAL;
+	int flags = fcntl(readiness, F_GETFD);
+	if (flags < 0) return -errno;
+	if (!(flags & FD_CLOEXEC)) return -EINVAL;
+	siginfo_t observation{};
+	if (waitid(P_PID, process, &observation, WEXITED | WNOHANG | WNOWAIT) < 0) return -errno;
+	if (observation.si_pid) {
+		int status;
+		while (waitpid(process, &status, WNOHANG) < 0 && errno == EINTR) {}
+		return -ECHILD;
+	}
+#if !defined(SYS_pidfd_open)
+	shutdown(readiness, SHUT_RDWR); killAndReap(process, -1);
+	return -ENOSYS;
+#else
+	int pidfd = syscall(SYS_pidfd_open, process, 0);
+	if (pidfd < 0) {
+		int error = -errno;
+		shutdown(readiness, SHUT_RDWR); killAndReap(process, -1);
+		return error;
+	}
+	output._process = process; output._readiness = readiness; output._pidfd = pidfd; return 0;
+#endif
+}
+
+void StartupComposefsChild::retire() noexcept {
+	if (_pidfd < 0) return;
+	shutdown(_readiness, SHUT_RDWR);
+	killAndReap(_process, _pidfd);
+	close(_pidfd); _pidfd = -1; _process = -1; _readiness = -1;
+}
+
+int StartupComposefsChild::allowReady() {
+	if (_pidfd < 0) return -ENOENT;
+	ssize_t sent;
+	do { sent = send(_readiness, ".", 1, MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
+	if (sent != 1) { int error = sent < 0 ? -errno : -EIO; retire(); return error; }
+	close(_pidfd); _pidfd = -1; _process = -1; _readiness = -1; return 0;
+}
+
+int StartupComposefsCoordinator::prepare(StartupComposefsRequest&& request, StartupComposefsChild& child,
+	StartupComposefsGeneration& output) {
+	if (!request) return 0;
+	auto selected = std::move(request._contents);
+	bool started = false;
+	bool signalsBlocked = false; sigset_t originalSignals{};
+	auto refuse = [&](int error) {
+		// Retire all protected inputs before an originally unblocked handler
+		// could run again. Child retirement also occurs under the same mask.
+		selected.reset();
+		child.retire();
+		if (signalsBlocked && sigprocmask(SIG_SETMASK, &originalSignals, nullptr) < 0)
+			terminateStartup("signals", -errno, child);
+		signalsBlocked = false;
+		return error;
+	};
+	if (output) return refuse(-EBUSY);
+	if (!child || selected->process != getpid()) return refuse(-EPERM);
+	try {
+		std::array<struct stat, 3> namespaces{};
+		int error = rootEnvironment(&namespaces); if (error) return refuse(error);
+		sigset_t all;
+		if (sigfillset(&all) < 0 || sigprocmask(SIG_SETMASK, &all, &originalSignals) < 0) return refuse(-errno);
+		signalsBlocked = true;
+		// Rebind after blocking: a previously installed handler could have run
+		// between the first root preflight and this single-threaded boundary.
+		error = rootEnvironment(&namespaces); if (error) return refuse(error);
+		for (size_t index = 0; index < namespaces.size(); ++index)
+			if (!sameObject(namespaces[index], selected->namespaces[index])) return refuse(-ESTALE);
+		error = waitingChildIdentity(child._process, selected->selected, selected->namespaces);
+		if (error) return refuse(error);
+		error = verifyNodes(selected->nodes); if (error) return refuse(error);
+		error = staticExecutable(selected->nodes[selected->executable].descriptor.fd()); if (error) return refuse(error);
+		error = emptyDirectory(selected->nodes[selected->target].descriptor.fd()); if (error) return refuse(error);
+		error = runHelper(selected->nodes[selected->executable].descriptor.fd(), selected->nodes[selected->repository].descriptor.fd(),
+			selected->nodes[selected->target].descriptor.fd(), selected->digest, started);
+		if (error) { if (started) terminateStartup("helper", error, child); return refuse(error); }
+		// Mount attachment changes the named target, while the held directory
+		// remains the original protected underlying node. Verify every other
+		// path and its ancestry after the helper has exited and been reaped.
+		struct stat target{}; Filesystem::NativeMetadata targetIdentity{};
+		error = protectedNode(selected->nodes[selected->target].descriptor.fd(), true, target, targetIdentity);
+		if (error || !sameNativeObject(targetIdentity, selected->nodes[selected->target].native) ||
+			target.st_mode != selected->nodes[selected->target].observed.st_mode)
+			terminateStartup("target", error ? error : -ESTALE, child);
+		selected->nodes.pop_back();
+		error = verifyNodes(selected->nodes); if (error) terminateStartup("installation", error, child);
+		error = rootEnvironment(&namespaces); if (error) terminateStartup("parent", error, child);
+		for (size_t index = 0; index < namespaces.size(); ++index)
+			if (!sameObject(namespaces[index], selected->namespaces[index])) terminateStartup("namespace", -ESTALE, child);
+		error = waitingChildIdentity(child._process, selected->selected, selected->namespaces);
+		if (error) terminateStartup("child", error, child);
+		selected->nodes.clear();
+		// No root-granted source descriptor crosses a credential transition.
+		// The complete existing factory independently checks the fixed selected
+		// identities, protected ancestry, fs-verity and native mount profile.
+		error = StartupComposefsGeneration::captureAndDrop(selected->generationPath.c_str(), selected->imagePath.c_str(),
+			selected->mountPath.c_str(), selected->selected, output);
+		if (error) terminateStartup("capture", error, child);
+		// The nested capture transaction restored our blocked mask. Publish
+		// only after restoring the caller's original mask under final native
+		// confinement; no privilege or dumpability repair occurs here.
+		if (sigprocmask(SIG_SETMASK, &originalSignals, nullptr) < 0) terminateStartup("signals", -errno, child);
+		signalsBlocked = false;
+		return 0;
+	} catch (const std::bad_alloc&) {
+		if (started) terminateStartup("allocation", -ENOMEM, child);
+		return refuse(-ENOMEM);
+	} catch (...) {
+		if (started) terminateStartup("exception", -EIO, child);
+		return refuse(-EIO);
+	}
+}
+
+}

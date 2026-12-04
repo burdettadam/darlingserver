@@ -54,6 +54,7 @@
 #include <darlingserver/config.hpp>
 #include <darlingserver/prefix-setup.hpp>
 #include <darlingserver/run-mode.hpp>
+#include <darlingserver/startup-composefs-coordinator.hpp>
 
 #ifndef DARLINGSERVER_INIT_PROCESS
 	#define DARLINGSERVER_INIT_PROCESS "/sbin/launchd"
@@ -1369,15 +1370,24 @@ int main(int argc, char** argv) {
 	DarlingServer::Filesystem::ProtectedGeneration capturedGeneration;
 	DarlingServer::StartupProtectedGeneration preparedGeneration;
 	DarlingServer::StartupComposefsGeneration preparedComposefsGeneration;
+	DarlingServer::StartupComposefsRequest composefsRequest;
+	DarlingServer::StartupComposefsChild protectedStartupChild;
 
-	// The default selection remains empty. A future trusted Composefs selector
-	// must finish its fixed helper and complete capture/drop here; that owner
-	// already has final native IDs and must never enter the legacy drop or
-	// dumpability repair. No selector, helper execution or mount is added here.
+	// The production installation selector remains absent and this request
+	// therefore remains empty. A future trusted selector must establish native
+	// root non-dumpability before opening the fixed protected installation;
+	// neither SYSTEM_ROOT nor an arbitrary caller pathname supplies selection.
+	// A populated request follows the actual coordinator here after launchd's
+	// ready byte, and can never enter the legacy drop/dumpability-one branch.
+	const bool composefsSelected = bool(composefsRequest);
 	int generationError = 0;
-	if (preparedComposefsGeneration) {
-		const DarlingServer::Filesystem::ComposefsGeneration* selected = nullptr;
-		generationError = capturedGeneration ? -EINVAL : preparedComposefsGeneration.get(selected);
+	if (composefsSelected) {
+		generationError = DarlingServer::StartupComposefsChild::adopt(
+			launchdGlobalPID, childWaitFDs[1], protectedStartupChild);
+		if (!generationError && (capturedGeneration || !composefsRequest.matchesNativeIdentity(originalUID, originalGID)))
+			generationError = -EINVAL;
+		if (!generationError) generationError = DarlingServer::StartupComposefsCoordinator::prepare(
+			std::move(composefsRequest), protectedStartupChild, preparedComposefsGeneration);
 	} else {
 		perma_drop_privileges(originalUID, originalGID);
 		if (!capturedGeneration) prctl(PR_SET_DUMPABLE, 1UL, 0UL, 0UL, 0UL);
@@ -1385,6 +1395,7 @@ int main(int argc, char** argv) {
 			std::move(capturedGeneration), originalUID, originalGID, preparedGeneration);
 	}
 	if (generationError) {
+		protectedStartupChild.retire();
 		fprintf(stderr, "Cannot retain protected generation after privilege drop: %s\n", strerror(-generationError));
 		exit(1);
 	}
@@ -1409,16 +1420,28 @@ int main(int argc, char** argv) {
 #endif
 
 	// our IDs no longer change, so the credentials sent with every message can be cached
-	DarlingServer::Message::initializeServerCredentials();
-
-	// create the server
-	auto server = new DarlingServer::Server(prefix, std::move(startupDirectories),
-		std::move(preparedGeneration), std::move(preparedComposefsGeneration));
+	DarlingServer::Server* server = nullptr;
+	try {
+		DarlingServer::Message::initializeServerCredentials();
+		server = new DarlingServer::Server(prefix, std::move(startupDirectories),
+			std::move(preparedGeneration), std::move(preparedComposefsGeneration));
+	} catch (...) {
+		protectedStartupChild.retire();
+		throw;
+	}
 
 	detachStdio();
 
 	// tell the child to go ahead; the socket has been created
-	sendReadyByte(childWaitFDs[1]);
+	if (composefsSelected) {
+		int readyError = protectedStartupChild.allowReady();
+		if (readyError) {
+			fprintf(stderr, "Cannot release protected startup child: %s\n", strerror(-readyError));
+			exit(EX_OSERR);
+		}
+	} else {
+		sendReadyByte(childWaitFDs[1]);
+	}
 	close(childWaitFDs[1]);
 
 	// start the main loop

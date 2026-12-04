@@ -37,7 +37,7 @@ set -- -g -O1 -Wall -Wextra -Werror -Wno-attributes -pthread \
     -I"$root/duct-tape/include" -I"$root/include" -I"$root/internal-include"
 "${CC:-cc}" "$@" -std=gnu11 -c "$root/duct-tape/src/task-credentials.c" -o "$work/task.o"
 if [ "$profile" = composefs ]; then
-    set -- "$@" "$root/src/startup-composefs-generation.cpp"
+    set -- "$@" "$root/src/startup-composefs-generation.cpp" "$root/src/startup-composefs-coordinator.cpp"
 fi
 "${CXX:-c++}" "$@" -std=c++17 -Wno-missing-field-initializers \
     -DPROCESS_FILESYSTEM_DECLARATIONS=\""$work/declarations.inc"\" \
