@@ -25,3 +25,9 @@ if grep -q '^void DarlingServer::Thread::_releasePrimaryResources(' "$root/src/t
 	sh "$here/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::_releasePrimaryResources >> "$out"
 fi
 sh "$here/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::kernelSync > "$out.sync"
+if grep -q '^std::shared_ptr<DarlingServer::Server::PreparedThread> DarlingServer::Server::prepareThreadWake(' "$root/src/server.cpp"; then
+	# The async source range includes runBlocking and its scoped wake path.
+	# Use the production scheduler bodies, as for the permanent runner slots.
+	sh "$here/extract-static.sh" "$root/src/server.cpp" \
+		DarlingServer::Server::prepareThreadWake DarlingServer::Server::postThreadWake >> "$out"
+fi
