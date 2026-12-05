@@ -1110,6 +1110,21 @@ calls = [
 		('reader', '@fd'),
 		('writer', '@fd'),
 	], BOUNDED_CALL),
+	# Additive private final-component policy; the original open stays Follow.
+	('readonly_filesystem_open_policy', [
+		('path_length', 'uint32_t'),
+		('path', '@bytes[4096]', 'path_length'),
+		('final_symlink', 'uint32_t'),
+	], [
+		('writer', '@fd'),
+		('kind', 'uint32_t'),
+		('uid', 'uint32_t'),
+		('gid', 'uint32_t'),
+		('mode', 'uint32_t'),
+		('size', 'uint64_t'),
+		('links', 'uint64_t'),
+		('content_revision', 'uint64_t'),
+	], BOUNDED_CALL),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

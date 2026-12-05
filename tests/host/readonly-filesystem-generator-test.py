@@ -24,7 +24,7 @@ header = (generated / 'include/darlingserver/rpc.h').read_text()
 internal = (generated / 'internal-include/darlingserver/rpc.internal.h').read_text()
 library = (generated / 'src/rpc.c').read_text()
 readonly_names = ('status', 'open', 'read_at', 'classify', 'read', 'seek', 'describe', 'set_flags')
-readonly_classes = ('Status', 'Open', 'ReadAt', 'Classify', 'Read', 'Seek', 'Describe', 'SetFlags')
+readonly_classes = ('Status', 'Open', 'ReadAt', 'Classify', 'Read', 'Seek', 'Describe', 'SetFlags', 'OpenPolicy')
 
 
 def digest(value):
@@ -40,7 +40,7 @@ class GeneratorControls(unittest.TestCase):
     def test_previous_schemas_and_call_numbers_unchanged(self):
         # Frozen from server 6cea720693d667e5ec55ab7be7a8c2b06beb0db1.
         calls = scope['calls']
-        self.assertEqual(len(calls), 132)
+        self.assertEqual(len(calls), 133)
         self.assertEqual(digest(json.dumps(calls[:123], separators=(',', ':'))),
             '1565a4a4ee280adfe22600b0d714ce82d1f61a1fca4929a1d67cd988184162f3')
         selections = [
@@ -62,7 +62,8 @@ class GeneratorControls(unittest.TestCase):
         # prototypes and complete field order as this slice appends operations.
         self.assertEqual(digest(json.dumps(scope['calls'][:126], separators=(',', ':'))),
             '30b336051d10a65b5f642904f69745efdd9902f22bed2ab345c98bf7f06b4879')
-        new_names = ['readonly_filesystem_' + name for name in readonly_names[3:]] + ['native_pipe_create']
+        new_names = ['readonly_filesystem_' + name for name in readonly_names[3:]] + [
+            'native_pipe_create', 'readonly_filesystem_open_policy']
         selections = [
             (r'^struct dserver_(?:rpc_)?(?:call|reply)_\w+ \{\n.*?^\};', re.M | re.S, 410,
              '260c673a4dec32c89422f1d5f1acd335ad30f482da3e9326ceac52cf3506751e'),
@@ -80,18 +81,23 @@ class GeneratorControls(unittest.TestCase):
             self.assertEqual(digest('\n'.join(actual)), expected)
 
     def test_appended_calls_are_managed_atomic_and_pointer_free(self):
-        self.assertEqual([call[0] for call in scope['calls'][-9:]],
-            ['readonly_filesystem_' + name for name in readonly_names] + ['native_pipe_create'])
-        for call in scope['calls'][-9:]:
+        self.assertEqual([call[0] for call in scope['calls'][-10:]],
+            ['readonly_filesystem_' + name for name in readonly_names] + [
+                'native_pipe_create', 'readonly_filesystem_open_policy'])
+        for call in scope['calls'][-10:]:
             self.assertEqual(call[3], scope['BOUNDED_CALL'])
             self.assertFalse(any('*' in parameter[1] for group in call[1:3] for parameter in group))
         self.assertIn('uint8_t path[4096];', header)
         self.assertIn('uint8_t data[4096];', header)
+        self.assertEqual(scope['calls'][-1][2], scope['calls'][124][2])
 
     def test_all_prior_131_schemas_and_layouts_are_unchanged(self):
         # Frozen from aeda684071f268654ea6877ef01f32ea3acfc3e0.
         self.assertEqual(digest(json.dumps(scope['calls'][:131], separators=(',', ':'))),
             'dc0aa006e53759999eed0d73103791d7e360cbecbbb17a9d294665e3e7d17365')
+        # The owned-pipe extension at 79cd8ba is also unchanged.
+        self.assertEqual(digest(json.dumps(scope['calls'][:132], separators=(',', ':'))),
+            '6fed6cdbd212dfc856c24e1716db6f423594bcdc326ea3eca99e0d7daabc2085')
         selections = [
             (r'^struct dserver_(?:rpc_)?(?:call|reply)_\w+ \{\n.*?^\};', re.M | re.S, 429,
              'e1a99a3390aa6a856907f3a59851b4a86f26b068e0361434abd4f62babc31e6a'),
@@ -101,7 +107,8 @@ class GeneratorControls(unittest.TestCase):
              'fc990ca75093fa2a21cb387f42491884d791c1c085ba0ed8fb9ffa92ab60a5c6'),
         ]
         for expression, flags, count, expected in selections:
-            actual = [line for line in re.findall(expression, header, flags) if 'native_pipe_create' not in line]
+            actual = [line for line in re.findall(expression, header, flags)
+                      if 'native_pipe_create' not in line and 'readonly_filesystem_open_policy' not in line]
             self.assertEqual(len(actual), count)
             self.assertEqual(digest('\n'.join(actual)), expected)
 
@@ -150,18 +157,19 @@ class GeneratorControls(unittest.TestCase):
             for field in ('path=', 'data=', 'writer=', 'uid=', 'size=', 'actual_count='):
                 self.assertNotIn(field, logs[0])
             self.assertIn('void sendBasicReply(int resultCode) override', block)
-        open_block = internal.split('class Call::ReadonlyFilesystemOpen:', 1)[1].split('class Call::ReadonlyFilesystemReadAt:', 1)[0]
-        self.assertIn('_sendReply(int resultCode, FD writer,', open_block)
-        self.assertLess(open_block.index('reply.pushDescriptor(writer.fd())'), open_block.index('writer.extract()'))
+        for suffix in ('Open', 'OpenPolicy'):
+            open_block = internal.split('class Call::ReadonlyFilesystem' + suffix + ':', 1)[1].split('\n\tclass Call::', 1)[0]
+            self.assertIn('_sendReply(int resultCode, FD writer,', open_block)
+            self.assertLess(open_block.index('reply.pushDescriptor(writer.fd())'), open_block.index('writer.extract()'))
 
     def test_atomic_descriptor_receive_is_scoped_to_bounded_descriptor_outputs(self):
-        for name in ('readonly_filesystem_open', 'native_pipe_create'):
+        for name in ('readonly_filesystem_open', 'native_pipe_create', 'readonly_filesystem_open_policy'):
             block = library.split('int dserver_rpc_explicit_' + name + '(', 1)[1].split('\n};', 1)[0]
             self.assertIn('#ifdef dserver_rpc_hooks_receive_message_cloexec', block)
             self.assertIn('dserver_rpc_hooks_receive_message_cloexec(server_socket,', block)
             self.assertIn('return dserver_rpc_hooks_get_unsupported_status();', block)
         # No legacy wrapper silently adopts a different descriptor flag policy.
-        self.assertEqual(library.count('dserver_rpc_hooks_receive_message_cloexec(server_socket,'), 2)
+        self.assertEqual(library.count('dserver_rpc_hooks_receive_message_cloexec(server_socket,'), 3)
 
     def test_native_pipe_reply_owns_both_descriptors_before_allocation(self):
         block = internal.split('class Call::NativePipeCreate:', 1)[1].split('\n\tclass Call::', 1)[0]

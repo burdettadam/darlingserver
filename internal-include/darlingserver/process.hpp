@@ -232,7 +232,8 @@ namespace DarlingServer {
 		void _retireReadonlyFilesystemLease(const std::shared_ptr<Filesystem::ReadonlyDescriptorLease>& lease);
 		int _prepareFilesystemOpen(const Filesystem::ProcessOperation& operation, const std::string& path,
 			Filesystem::DataAccess access, const Filesystem::RecordedReference* directory,
-			Filesystem::RecordedReference& object, std::shared_ptr<Filesystem::RegularOpenDescription>& description);
+			Filesystem::RecordedReference& object, std::shared_ptr<Filesystem::RegularOpenDescription>& description,
+			Filesystem::PathFinalSymlink finalSymlink = Filesystem::PathFinalSymlink::Follow);
 		int _reserveDevelopmentHandle(const Filesystem::ProcessOperation& operation, size_t& slot, uint64_t& serial);
 		int _completeDevelopmentHandle(const Filesystem::ProcessOperation& operation, size_t slot, uint64_t serial,
 			Filesystem::RecordedReference object, std::shared_ptr<Filesystem::RegularOpenDescription> description,
@@ -457,7 +458,8 @@ namespace DarlingServer {
 		// Outputs are unchanged on failure; native errors are returned negative.
 		int readonlyFilesystemStatus(const std::shared_ptr<Thread>& thread);
 		int readonlyFilesystemOpen(const std::shared_ptr<Thread>& thread, const std::string& absolutePath,
-			FD& writer, Filesystem::ReadonlyDescriptorMetadata& metadata);
+			FD& writer, Filesystem::ReadonlyDescriptorMetadata& metadata,
+			Filesystem::PathFinalSymlink finalSymlink = Filesystem::PathFinalSymlink::Follow);
 		int readonlyFilesystemReadAt(const std::shared_ptr<Thread>& thread, int capturedWriter,
 			uint64_t offset, size_t requested, std::vector<uint8_t>& output);
 		int readonlyFilesystemClassify(const std::shared_ptr<Thread>& thread, int descriptor,

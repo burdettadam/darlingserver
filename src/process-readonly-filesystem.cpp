@@ -162,7 +162,8 @@ int Process::createNativePipe(const std::shared_ptr<Thread>& thread, FD& reader,
 }
 
 int Process::readonlyFilesystemOpen(const std::shared_ptr<Thread>& thread, const std::string& absolutePath,
-	FD& writer, ReadonlyDescriptorMetadata& metadata) {
+	FD& writer, ReadonlyDescriptorMetadata& metadata, PathFinalSymlink finalSymlink) {
+	if (finalSymlink != PathFinalSymlink::Follow && finalSymlink != PathFinalSymlink::Reject) return -EINVAL;
 	if (absolutePath.size() >= readonlyDescriptorPathCapacity) return -ENAMETOOLONG;
 	if (absolutePath.empty() || absolutePath.front() != '/' || absolutePath.find('\0') != std::string::npos) return -EINVAL;
 	ProcessOperation operation;
@@ -175,7 +176,7 @@ int Process::readonlyFilesystemOpen(const std::shared_ptr<Thread>& thread, const
 	RecordedStatus recorded;
 	std::shared_ptr<RegularOpenDescription> description;
 	std::shared_ptr<ReadonlyDescriptorLease> lease;
-	int status = _prepareFilesystemOpen(operation, absolutePath, DataAccess::Read, nullptr, opened, description);
+	int status = _prepareFilesystemOpen(operation, absolutePath, DataAccess::Read, nullptr, opened, description, finalSymlink);
 	try {
 		if (!status) status = operation.session->authority.status(opened, recorded);
 		if (!status && recorded.metadata.kind != Records::Kind::Regular) status = -EOPNOTSUPP;

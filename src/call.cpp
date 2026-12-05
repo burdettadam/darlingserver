@@ -650,22 +650,29 @@ void DarlingServer::Call::ReadonlyFilesystemStatus::processCall() {
 		DSERVER_READONLY_FILESYSTEM_CAPABILITIES);
 };
 
-void DarlingServer::Call::ReadonlyFilesystemOpen::processCall() {
+static int openReadonlyFilesystem(const std::weak_ptr<DarlingServer::Thread>& threadReference,
+	uint32_t pathLength, const uint8_t* pathBytes, uint32_t finalSymlink,
+	DarlingServer::FD& writer, DarlingServer::Filesystem::ReadonlyDescriptorMetadata& metadata) {
+	using DarlingServer::Filesystem::PathFinalSymlink;
+	PathFinalSymlink policy;
+	switch (finalSymlink) {
+		case DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW: policy = PathFinalSymlink::Follow; break;
+		case DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT: policy = PathFinalSymlink::Reject; break;
+		default: return -EINVAL;
+	}
 	int code = -ESRCH;
-	FD writer;
-	Filesystem::ReadonlyDescriptorMetadata metadata{};
 	try {
-		if (_body.path_length >= DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY) {
+		if (pathLength >= DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY) {
 			code = -ENAMETOOLONG;
-		} else if (_body.path_length == 0 || _body.path[0] != '/' ||
-			std::memchr(_body.path, 0, _body.path_length)) {
+		} else if (pathLength == 0 || pathBytes[0] != '/' ||
+			std::memchr(pathBytes, 0, pathLength)) {
 			code = -EINVAL;
-		} else if (auto thread = _thread.lock()) {
+		} else if (auto thread = threadReference.lock()) {
 			if (auto process = thread->process()) {
 				// These bytes already belong to the bounded request. There is no
 				// remote pathname pointer or caller-selected credential tuple.
-				std::string path(reinterpret_cast<const char*>(_body.path), _body.path_length);
-				code = process->readonlyFilesystemOpen(thread, path, writer, metadata);
+				std::string path(reinterpret_cast<const char*>(pathBytes), pathLength);
+				code = process->readonlyFilesystemOpen(thread, path, writer, metadata, policy);
 			}
 		}
 		if (code == 0 && (!writer || metadata.kind != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR)) code = -EIO;
@@ -676,10 +683,27 @@ void DarlingServer::Call::ReadonlyFilesystemOpen::processCall() {
 	} catch (...) {
 		code = -EIO;
 	}
+	return code > 0 ? -EIO : code;
+}
+
+void DarlingServer::Call::ReadonlyFilesystemOpen::processCall() {
+	FD writer;
+	Filesystem::ReadonlyDescriptorMetadata metadata{};
+	int code = openReadonlyFilesystem(_thread, _body.path_length, _body.path,
+		DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, writer, metadata);
 	// The generated method owns writer before its first allocation. Message
 	// takes ownership only after pushDescriptor succeeds; every failure closes
 	// the inert reference, so an unpublished open cannot pin its lease forever.
-	_sendReply(code > 0 ? -EIO : code, std::move(writer), metadata.kind, metadata.uid,
+	_sendReply(code, std::move(writer), metadata.kind, metadata.uid,
+		metadata.gid, metadata.mode, metadata.size, metadata.links, metadata.contentRevision);
+};
+
+void DarlingServer::Call::ReadonlyFilesystemOpenPolicy::processCall() {
+	FD writer;
+	Filesystem::ReadonlyDescriptorMetadata metadata{};
+	int code = openReadonlyFilesystem(_thread, _body.path_length, _body.path,
+		_body.final_symlink, writer, metadata);
+	_sendReply(code, std::move(writer), metadata.kind, metadata.uid,
 		metadata.gid, metadata.mode, metadata.size, metadata.links, metadata.contentRevision);
 };
 

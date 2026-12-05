@@ -172,6 +172,11 @@ int readonlyOpen(const std::string& path, int& writer, ClientMetadata& metadata)
         reinterpret_cast<const uint8_t*>(path.data()), &writer, &metadata.kind, &metadata.uid,
         &metadata.gid, &metadata.mode, &metadata.size, &metadata.links, &metadata.revision);
 }
+int readonlyOpenPolicy(const std::string& path, uint32_t finalSymlink, int& writer, ClientMetadata& metadata) {
+    return dserver_rpc_readonly_filesystem_open_policy(static_cast<uint32_t>(path.size()),
+        reinterpret_cast<const uint8_t*>(path.data()), finalSymlink, &writer, &metadata.kind, &metadata.uid,
+        &metadata.gid, &metadata.mode, &metadata.size, &metadata.links, &metadata.revision);
+}
 FD readonlyOpenConfiguration() {
     int writer = -1; ClientMetadata metadata;
     okay(readonlyOpen("/private/config", writer, metadata), "actual generated read-only open RPC");
@@ -217,6 +222,16 @@ void readonlyOpenRefused(const std::string& path, int expected) {
         metadata.kind == 41 && metadata.uid == 42 && metadata.gid == 43 && metadata.mode == 44 &&
         metadata.size == 45 && metadata.links == 46 && metadata.revision == 47,
         "refused open preserves every caller output");
+}
+void readonlyOpenPolicyRefused(const std::string& path, uint32_t finalSymlink, int expected) {
+    int writer = 7123;
+    ClientMetadata metadata{41, 42, 43, 44, 45, 46, 47};
+    require(readonlyOpenPolicy(path, finalSymlink, writer, metadata) == -expected,
+        "explicit open policy returns its terminal refusal");
+    require(writer == 7123 &&
+        metadata.kind == 41 && metadata.uid == 42 && metadata.gid == 43 && metadata.mode == 44 &&
+        metadata.size == 45 && metadata.links == 46 && metadata.revision == 47,
+        "refused explicit open policy preserves every caller output");
 }
 struct ClientDescription {
     ClientMetadata metadata;
@@ -279,6 +294,64 @@ struct AdapterOperand {
     darling_readonly_operand value = DARLING_READONLY_OPERAND_INITIALIZER;
     ~AdapterOperand() { darling_readonly_release(&value); }
 };
+void readonlyOpenPolicyControls() {
+    struct Case { const char* path; uint32_t policy; };
+    const Case cases[] = {
+        {"/config-link", DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW},
+        {"/private/config", DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT},
+        {"/private-link/config", DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT},
+    };
+    for (const auto& test : cases) {
+        int writer = -1; ClientMetadata metadata;
+        okay(readonlyOpenPolicy(test.path, test.policy, writer, metadata),
+            "actual generated explicit open policy resolves the selected object");
+        FD opened(writer);
+        require(metadata.kind == 1 && metadata.uid == 999 && metadata.gid == 888 && metadata.mode == 0 &&
+            metadata.size == strlen(configurationBytes) && metadata.links == 1 && metadata.revision == 1,
+            "explicit policy publishes the resolved target's recorded guest metadata");
+        struct stat native{};
+        require(fstat(writer, &native) == 0 && S_ISFIFO(native.st_mode) &&
+            (fcntl(writer, F_GETFL) & O_ACCMODE) == O_WRONLY && (fcntl(writer, F_GETFD) & FD_CLOEXEC),
+            "explicit policy preserves inert owned-writer publication");
+        readonlyRead(writer, 0, 4096, configurationBytes);
+
+        AdapterOperand operand;
+        darling_readonly_metadata adapterMetadata{};
+        okay(darling_readonly_open_absolute_policy(test.path, strlen(test.path), test.policy,
+            &operand.value, &adapterMetadata), "actual dormant adapter forwards explicit final-symlink policy");
+        require(operand.value.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED &&
+            (fcntl(operand.value.fd, F_GETFD) & FD_CLOEXEC) && adapterMetadata.kind == 1 &&
+            adapterMetadata.uid == 999 && adapterMetadata.gid == 888 && adapterMetadata.mode == 0 &&
+            adapterMetadata.size == strlen(configurationBytes) && adapterMetadata.links == 1 &&
+            adapterMetadata.content_revision == 1, "policy adapter adopts only the authenticated target description");
+        std::array<char, 64> output{};
+        require(darling_readonly_read_at(&operand.value, output.data(), output.size(), 0) ==
+            static_cast<long>(strlen(configurationBytes)) && std::equal(configurationBytes,
+            configurationBytes + strlen(configurationBytes), output.begin()),
+            "policy adapter reads the same selected bytes after final-follow or prefix traversal");
+    }
+    // The legacy RPC remains a distinct, final-follow operation.
+    int writer = -1; ClientMetadata metadata;
+    okay(readonlyOpen("/config-link", writer, metadata), "legacy generated open retains final-follow behavior");
+    FD legacy(writer);
+    readonlyRead(writer, 0, 4096, configurationBytes);
+    for (const char* path : {"/config-link", "/link", "/absolute-link", "/bin/up-link"})
+        readonlyOpenPolicyRefused(path, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT, ELOOP);
+    readonlyOpenPolicyRefused("/private/config", UINT32_MAX, EINVAL);
+    readonlyOpenPolicyRefused("/private/missing", DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT, ENOENT);
+
+    for (const auto& test : {Case{"/config-link", DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT},
+                             Case{"/private/config", UINT32_MAX}}) {
+        AdapterOperand refused;
+        darling_readonly_metadata output{41, 42, 43, 44, 45, 46, 47};
+        const int expected = test.policy == UINT32_MAX ? EINVAL : ELOOP;
+        require(darling_readonly_open_absolute_policy(test.path, strlen(test.path), test.policy,
+            &refused.value, &output) == -expected && refused.value.fd == -1 && refused.value.route == UINT32_MAX &&
+            output.kind == 41 && output.uid == 42 && output.gid == 43 && output.mode == 44 &&
+            output.size == 45 && output.links == 46 && output.content_revision == 47,
+            "policy adapter preserves every refused output and never takes native fallback");
+    }
+}
 struct MappedOutput {
     void* address;
     size_t length;
@@ -481,8 +554,9 @@ FD readonlyClientControls() {
     uint32_t version = 0, path = 0, count = 0, capabilities = 0;
     okay(dserver_rpc_readonly_filesystem_status(&version, &path, &count, &capabilities),
         "actual generated selected transport status");
-    require(version == 1 && path == 4096 && count == 4096 && capabilities == 511,
+    require(version == 1 && path == 4096 && count == 4096 && capabilities == 1023,
         "selected read-only protocol advertises only implemented bounded operations");
+    readonlyOpenPolicyControls();
     auto lease = readonlyOpenConfiguration();
     readonlyRead(lease.fd(), 0, 4096, configurationBytes);
     readonlyRead(lease.fd(), 7, 5, std::string(configurationBytes).substr(7, 5));
@@ -744,6 +818,7 @@ int reap(pid_t pid) {
             rpcCredentials(dserver_credential_get) == std::array<uint32_t, 6>{0, 999, 0, 0, 888, 0},
             "denied generated credential RPC preserves actual task state");
         readonlyOpenRefused("/private/config", EACCES);
+        readonlyOpenPolicyRefused("/private-link/config", DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT, EACCES);
         readonlyRead(transportLease.fd(), 0, 4096, configurationBytes);
         readonlySequential(transportLease.fd(), 7, std::string(configurationBytes).substr(0, 7));
         readonlyDescription(transportLease.fd(), 7, 0);
@@ -947,7 +1022,7 @@ void observer(Server* server, pid_t clientPid, int control) {
             require(std::chrono::steady_clock::now() < deadline, "real process/thread death retirement is bounded");
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"actual_server_constructor\":true,\"actual_server_loop\":true,\"actual_dtape_runtime\":true,\"generated_rpc_checkin\":true,\"kernel_authenticated_client\":true,\"actual_process_thread\":true,\"generated_rpc_credentials\":true,\"private_mode_denial\":true,\"retained_description_read\":true,\"repeat_checkin_preserved_state\":true,\"foreign_native_process_refused\":true,\"saved_id_restore\":true,\"native_backing_access_denied\":true,\"internal_filesystem_observer\":true,\"client_reaped\":true,\"client_status\":0,\"registries_retired\":true,\"server_teardown_by_supervisor\":true,\"production_startup\":false,\"runtime_admitted\":false,\"darwin_guest_qualified\":false,\"launchd_qualified\":false,\"readonly_transport\":{\"format\":3,\"protocol_version\":1,\"path_maximum\":4095,\"read_limit\":4096,\"capabilities\":511,\"generated_status_open_read_at\":true,\"recorded_metadata\":true,\"inert_writer_only\":true,\"bounded_positional_bytes\":true,\"failure_outputs_preserved\":true,\"native_dup_close_lifetime\":true,\"descriptor_reuse_refused\":true,\"wrong_kernel_objects_refused\":true,\"queued_writer_retained\":true,\"last_close_reader_retired\":true,\"foreign_process_refused\":true,\"credential_drop_retained_read\":true,\"repeat_checkin_retained_lease\":true,\"saved_id_fresh_open\":true,\"native_and_macho_exec_refused\":true,\"exec_refusal_preserved_lease\":true,\"process_death_revoked\":true,\"generated_read_seek_describe_set_flags\":true,\"sequential_bytes_and_shared_cursor\":true,\"positional_read_preserved_cursor\":true,\"seek_bounds_and_output_preserved\":true,\"recorded_description_metadata\":true,\"shared_status_flags\":true,\"native_descriptor_classification\":true,\"unknown_fifo_terminal_refusal\":true,\"classification_reuse_and_alias\":true,\"rejected_operations_preserve_state\":true,\"native_dormant_adapter_chain\":true,\"adapter_pinned_native_fallback\":true,\"adapter_terminal_refusal\":true,\"native_counted_positional_delivery\":true,\"native_partial_delivery_preserves_cursor\":true,\"native_guest_memory_refusals\":true,\"generated_native_pipe_create\":true,\"owned_native_pipe_classification\":true,\"native_pipe_alias_and_reuse\":true,\"native_pipe_endpoint_semantics\":true,\"native_pipe_foreign_refused\":true,\"native_pipe_process_retirement\":true,\"public_native_pipe_abi\":false,\"public_darwin_fd_abi\":false,\"public_sequential_read_qualified\":false,\"public_guest_memory_delivery\":false,\"fork_exec_inheritance\":false}}}\n", checks.load());
+        printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"actual_server_constructor\":true,\"actual_server_loop\":true,\"actual_dtape_runtime\":true,\"generated_rpc_checkin\":true,\"kernel_authenticated_client\":true,\"actual_process_thread\":true,\"generated_rpc_credentials\":true,\"private_mode_denial\":true,\"retained_description_read\":true,\"repeat_checkin_preserved_state\":true,\"foreign_native_process_refused\":true,\"saved_id_restore\":true,\"native_backing_access_denied\":true,\"internal_filesystem_observer\":true,\"client_reaped\":true,\"client_status\":0,\"registries_retired\":true,\"server_teardown_by_supervisor\":true,\"production_startup\":false,\"runtime_admitted\":false,\"darwin_guest_qualified\":false,\"launchd_qualified\":false,\"readonly_transport\":{\"format\":3,\"protocol_version\":1,\"path_maximum\":4095,\"read_limit\":4096,\"capabilities\":1023,\"generated_status_open_read_at\":true,\"generated_explicit_open_policy\":true,\"final_symlink_refusal\":true,\"prefix_symlink_traversal\":true,\"open_policy_failure_outputs_preserved\":true,\"native_adapter_open_policy\":true,\"recorded_metadata\":true,\"inert_writer_only\":true,\"bounded_positional_bytes\":true,\"failure_outputs_preserved\":true,\"native_dup_close_lifetime\":true,\"descriptor_reuse_refused\":true,\"wrong_kernel_objects_refused\":true,\"queued_writer_retained\":true,\"last_close_reader_retired\":true,\"foreign_process_refused\":true,\"credential_drop_retained_read\":true,\"repeat_checkin_retained_lease\":true,\"saved_id_fresh_open\":true,\"native_and_macho_exec_refused\":true,\"exec_refusal_preserved_lease\":true,\"process_death_revoked\":true,\"generated_read_seek_describe_set_flags\":true,\"sequential_bytes_and_shared_cursor\":true,\"positional_read_preserved_cursor\":true,\"seek_bounds_and_output_preserved\":true,\"recorded_description_metadata\":true,\"shared_status_flags\":true,\"native_descriptor_classification\":true,\"unknown_fifo_terminal_refusal\":true,\"classification_reuse_and_alias\":true,\"rejected_operations_preserve_state\":true,\"native_dormant_adapter_chain\":true,\"adapter_pinned_native_fallback\":true,\"adapter_terminal_refusal\":true,\"native_counted_positional_delivery\":true,\"native_partial_delivery_preserves_cursor\":true,\"native_guest_memory_refusals\":true,\"generated_native_pipe_create\":true,\"owned_native_pipe_classification\":true,\"native_pipe_alias_and_reuse\":true,\"native_pipe_endpoint_semantics\":true,\"native_pipe_foreign_refused\":true,\"native_pipe_process_retirement\":true,\"public_native_pipe_abi\":false,\"public_darwin_fd_abi\":false,\"public_sequential_read_qualified\":false,\"public_guest_memory_delivery\":false,\"fork_exec_inheritance\":false}}}\n", checks.load());
         fflush(stdout);
         // Main continues the real Server loop. The external VM supervisor owns
         // its pidfd, bounded termination, process reap, namespace and GC checks.

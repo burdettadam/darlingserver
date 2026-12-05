@@ -30,7 +30,8 @@ source = Path(sys.argv[1]).read_text().replace('\\\n', '\n')
 classes = []
 for name in ('ReadonlyFilesystemStatus', 'ReadonlyFilesystemOpen', 'ReadonlyFilesystemReadAt',
              'ReadonlyFilesystemClassify', 'ReadonlyFilesystemRead', 'ReadonlyFilesystemSeek',
-             'ReadonlyFilesystemDescribe', 'ReadonlyFilesystemSetFlags', 'NativePipeCreate'):
+             'ReadonlyFilesystemDescribe', 'ReadonlyFilesystemSetFlags', 'NativePipeCreate',
+             'ReadonlyFilesystemOpenPolicy'):
     first = source.index('class Call::' + name + ':')
     opening = source.index('{', first)
     depth, end = 1, opening + 1
@@ -43,8 +44,10 @@ for name in ('ReadonlyFilesystemStatus', 'ReadonlyFilesystemOpen', 'ReadonlyFile
 Path(sys.argv[2]).write_text('\n'.join(classes) + '\n')
 PY
 sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
+    openReadonlyFilesystem \
     DarlingServer::Call::ReadonlyFilesystemStatus::processCall \
     DarlingServer::Call::ReadonlyFilesystemOpen::processCall \
+    DarlingServer::Call::ReadonlyFilesystemOpenPolicy::processCall \
     DarlingServer::Call::ReadonlyFilesystemReadAt::processCall \
     DarlingServer::Call::ReadonlyFilesystemClassify::processCall \
     DarlingServer::Call::ReadonlyFilesystemRead::processCall \

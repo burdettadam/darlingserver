@@ -17,6 +17,7 @@
 #define DSERVER_READONLY_FILESYSTEM_CAP_STATUS_FLAGS UINT32_C(64)
 #define DSERVER_READONLY_FILESYSTEM_CAP_CLASSIFY UINT32_C(128)
 #define DSERVER_READONLY_FILESYSTEM_CAP_NATIVE_PIPE_CREATE UINT32_C(256)
+#define DSERVER_READONLY_FILESYSTEM_CAP_OPEN_POLICY UINT32_C(512)
 #define DSERVER_READONLY_FILESYSTEM_CAPABILITIES \
     (DSERVER_READONLY_FILESYSTEM_CAP_INERT_WRITER | \
      DSERVER_READONLY_FILESYSTEM_CAP_READ_AT | \
@@ -26,7 +27,8 @@
      DSERVER_READONLY_FILESYSTEM_CAP_DESCRIPTION_STATUS | \
      DSERVER_READONLY_FILESYSTEM_CAP_STATUS_FLAGS | \
      DSERVER_READONLY_FILESYSTEM_CAP_CLASSIFY | \
-     DSERVER_READONLY_FILESYSTEM_CAP_NATIVE_PIPE_CREATE)
+     DSERVER_READONLY_FILESYSTEM_CAP_NATIVE_PIPE_CREATE | \
+     DSERVER_READONLY_FILESYSTEM_CAP_OPEN_POLICY)
 #define DSERVER_READONLY_FILESYSTEM_KIND_REGULAR UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE UINT32_C(0)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED UINT32_C(1)
@@ -35,9 +37,16 @@
 #define DSERVER_READONLY_FILESYSTEM_SEEK_END UINT32_C(2)
 #define DSERVER_READONLY_FILESYSTEM_ACCESS_READ UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_FLAG_APPEND UINT32_C(1)
+#define DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW UINT32_C(0)
+#define DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT UINT32_C(1)
 
 /* Path bytes exclude a terminator: 1..4095, absolute and without embedded NUL.
  * Every unused inline byte and every alignment byte must be zero on the wire.
+ * Legacy open follows the final symlink. Open-policy accepts only Follow or
+ * Reject; Reject returns -ELOOP for a final symlink and still traverses prefix
+ * symlinks through the same recorded resolver. Other policy values return
+ * -EINVAL before opening or reserving a lease. These are private values, not
+ * Darwin open flags; this call grants only the existing read-only access.
  * Reads request 0..4096 bytes; read-at uses an explicit uint64_t offset. Replies
  * carry exactly actual_count initialized bytes, then a zero tail. The client
  * destination must hold requested_count bytes; only actual_count are copied.

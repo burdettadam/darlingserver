@@ -382,10 +382,10 @@ int DarlingServer::Process::developmentFilesystemClearThreadDirectory(const std:
 
 int DarlingServer::Process::_prepareFilesystemOpen(const ProcessOperation& operation, const std::string& path,
 	DataAccess access, const RecordedReference* directory, RecordedReference& opened,
-	std::shared_ptr<RegularOpenDescription>& description) {
+	std::shared_ptr<RegularOpenDescription>& description, PathFinalSymlink finalSymlink) {
 	int status = RegularOpenDescription::prepare(operation.session->authority, access, description);
 	try {
-		if (!status) status = PathResolver(operation.context).open(path, operation.credentials, access, PathFinalSymlink::Follow,
+		if (!status) status = PathResolver(operation.context).open(path, operation.credentials, access, finalSymlink,
 			opened, directory);
 	} catch (const std::bad_alloc&) { status = -ENOMEM; }
 	if (!status) description->bind(opened);

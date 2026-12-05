@@ -72,7 +72,7 @@ static void queue_bytes(struct peer* peer, const void* bytes, size_t size,
 }
 static void drain_request(struct peer* peer, dserver_callnum_t number,
         uint64_t offset, uint32_t requested) {
-    unsigned char bytes[sizeof(dserver_rpc_call_readonly_filesystem_open_t)];
+    unsigned char bytes[sizeof(dserver_rpc_call_readonly_filesystem_open_policy_t)];
     unsigned char control[CMSG_SPACE(2 * sizeof(int))];
     struct iovec vector = {bytes, sizeof(bytes)};
     struct msghdr message = {0};
@@ -93,6 +93,12 @@ static void drain_request(struct peer* peer, dserver_callnum_t number,
         memcpy(&request, bytes, sizeof(request));
         CHECK(request.body.path_length == 2 && !memcmp(request.body.path, "/x", 2) && count == 0,
             "open carries only its bounded inline path and no native descriptor");
+    } else if (number == dserver_callnum_readonly_filesystem_open_policy) {
+        dserver_rpc_call_readonly_filesystem_open_policy_t request;
+        memcpy(&request, bytes, sizeof(request));
+        CHECK(request.body.path_length == 2 && !memcmp(request.body.path, "/x", 2) && count == 0 &&
+            request.body.final_symlink == requested,
+            "policy open carries a bounded path and explicit final-component policy without descriptor import");
     } else if (number == dserver_callnum_readonly_filesystem_read_at) {
         dserver_rpc_call_readonly_filesystem_read_at_t request;
         memcpy(&request, bytes, sizeof(request));
@@ -132,6 +138,10 @@ static int open_call(int* writer, uint32_t* kind, uint64_t* size) {
     return dserver_rpc_readonly_filesystem_open(2, (const uint8_t*)"/x", writer,
         kind, NULL, NULL, NULL, size, NULL, NULL);
 }
+static int open_policy_call(uint32_t policy, int* writer, uint32_t* kind, uint64_t* size) {
+    return dserver_rpc_readonly_filesystem_open_policy(2, (const uint8_t*)"/x", policy, writer,
+        kind, NULL, NULL, NULL, size, NULL, NULL);
+}
 static dserver_rpc_reply_readonly_filesystem_open_t open_reply(int code) {
     dserver_rpc_reply_readonly_filesystem_open_t reply;
     memset(&reply, 0, sizeof(reply));
@@ -164,18 +174,18 @@ static void status_controls(void) {
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
     uint32_t version = 91, path = 92, read = 93, capabilities = 94;
     CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == 0 &&
-        version == 1 && path == 4096 && read == 4096 && capabilities == 511,
+        version == 1 && path == 4096 && read == 4096 && capabilities == 1023,
         "status publishes the version and bounded transport capabilities");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     memset(&reply.body, 0, sizeof(reply.body)); reply.header.code = -ENXIO;
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
     CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == -ENXIO &&
-        version == 1 && path == 4096 && read == 4096 && capabilities == 511,
+        version == 1 && path == 4096 && read == 4096 && capabilities == 1023,
         "an operation refusal preserves all status output fields");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     reply.body.capabilities = 1;
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
-    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 511,
+    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 1023,
         "a status error carrying nonzero capability data is malformed and unpublished");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     peer_close(&peer);
@@ -237,6 +247,40 @@ static void malformed_open_controls(void) {
         drain_request(&peer, dserver_callnum_readonly_filesystem_open, 0, 0);
         peer_close(&peer);
     }
+}
+static void open_policy_controls(void) {
+    /* The appended call deliberately reuses the complete owned reply tuple. */
+    _Static_assert(sizeof(dserver_rpc_reply_readonly_filesystem_open_policy_t) ==
+        sizeof(dserver_rpc_reply_readonly_filesystem_open_t), "open reply layout");
+    struct peer peer = peer_create(); const unsigned before = fd_count();
+    for (uint32_t policy = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW;
+            policy <= DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT; ++policy) {
+        dserver_rpc_reply_readonly_filesystem_open_t reply = open_reply(0);
+        reply.header.number = dserver_callnum_readonly_filesystem_open_policy;
+        queue_bytes(&peer, &reply, sizeof(reply), &peer.pipe[1], 1);
+        int writer = -71; uint32_t kind = 72; uint64_t size = 76;
+        CHECK(open_policy_call(policy, &writer, &kind, &size) == 0 && kind == 1 && size == 77 &&
+            same_object(writer, peer.pipe[1]) && (fcntl(writer, F_GETFD) & FD_CLOEXEC),
+            "each policy open adopts one atomically CLOEXEC writer and the validated recorded tuple");
+        drain_request(&peer, dserver_callnum_readonly_filesystem_open_policy, 0, policy);
+        close(writer);
+    }
+    dserver_rpc_reply_readonly_filesystem_open_t reply = open_reply(-ELOOP);
+    reply.header.number = dserver_callnum_readonly_filesystem_open_policy;
+    queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    int writer = -71; uint32_t kind = 72; uint64_t size = 76;
+    CHECK(open_policy_call(DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT, &writer, &kind, &size) == -ELOOP &&
+        writer == -71 && kind == 72 && size == 76 && fd_count() == before,
+        "a final-link refusal preserves every caller output and owns no received descriptor");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_open_policy, 0, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT);
+    reply = open_reply(0); reply.header.number = dserver_callnum_readonly_filesystem_open_policy;
+    reply.body.writer = 1;
+    queue_bytes(&peer, &reply, sizeof(reply), &peer.pipe[1], 1);
+    CHECK(open_policy_call(DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT, &writer, &kind, &size) == HOOK_BAD_MESSAGE &&
+        writer == -71 && kind == 72 && size == 76 && fd_count() == before,
+        "a malformed policy reply closes its received writer without publishing metadata or ownership");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_open_policy, 0, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT);
+    peer_close(&peer);
 }
 static dserver_rpc_reply_native_pipe_create_t pipe_reply(int code) {
     dserver_rpc_reply_native_pipe_create_t reply = {0};
@@ -624,6 +668,10 @@ int main(void) {
         "a missing atomic receive provider refuses before reading any pathname bytes");
     CHECK(sent_calls == 0 && rpc_test_atomic_depth == 0 && fd_count() == opened,
         "unsupported open performs no send, descriptor transfer or atomic transition");
+    CHECK(dserver_rpc_readonly_filesystem_open_policy(UINT32_MAX, (const uint8_t*)1,
+        DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT, &writer, &kind, NULL, NULL, NULL, &size, NULL, NULL) == HOOK_BAD_MESSAGE &&
+        writer == -71 && kind == 72 && size == 73 && sent_calls == 0,
+        "policy open without atomic receive refuses before reading the path or transferring ownership");
     int reader = -74;
     CHECK(dserver_rpc_native_pipe_create(&reader, &writer) == HOOK_BAD_MESSAGE && reader == -74 && writer == -71,
         "a provider without atomic CLOEXEC receive refuses pipe creation and preserves both outputs");
@@ -631,7 +679,7 @@ int main(void) {
         "unsupported pipe creation performs no send or descriptor transfer");
     rpc_test_send = NULL; peer_close(&peer);
 #else
-    status_controls(); open_controls(); malformed_open_controls(); read_controls();
+    status_controls(); open_controls(); malformed_open_controls(); open_policy_controls(); read_controls();
     malformed_read_controls(); local_bounds(); request_validation(); interrupted_reply_controls();
     sequential_read_controls(); route_and_seek_controls(); description_and_flags_controls();
     native_pipe_controls(); malformed_native_pipe_controls();

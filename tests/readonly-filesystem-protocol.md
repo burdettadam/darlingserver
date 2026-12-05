@@ -12,8 +12,8 @@ The protocol is defined in
 [`readonly-filesystem-protocol.h`](../include/darlingserver/readonly-filesystem-protocol.h)
 and the bounded schemas in
 [`generate-rpc-wrappers.py`](../scripts/generate-rpc-wrappers.py).
-Version remains **1**. The initial 126 call schemas, numbers, wire layouts and
-public generated C prototypes remain unchanged. Five new calls are appended.
+Version remains **1**. All 132 prior call schemas, numbers, field ordering and
+generated C prototypes remain unchanged. The private policy call is appended.
 Capabilities are additive; a caller must negotiate supported operations through
 the existing status call before using appended call numbers.
 
@@ -27,8 +27,10 @@ the existing status call before using appended call numbers.
 | 129 | `readonly_filesystem_seek` | Borrowed writer, signed displacement, origin | Committed shared offset |
 | 130 | `readonly_filesystem_describe` | Borrowed writer | Recorded metadata, shared offset, access and flags |
 | 131 | `readonly_filesystem_set_flags` | Borrowed writer, private flags | Operation status |
+| 132 | `native_pipe_create` | No body or imported descriptor | Two owned blocking pipe endpoints with CLOEXEC |
+| 133 | `readonly_filesystem_open_policy` | Inline absolute path, byte count, final-symlink policy | Owned inert writer and recorded metadata |
 
-The capability mask is **255**, the sum of these independent bits:
+The capability mask is **1023**, the sum of these independent bits:
 
 | Bit value | Capability |
 | --- | --- |
@@ -40,6 +42,8 @@ The capability mask is **255**, the sum of these independent bits:
 | 32 | Description status |
 | 64 | Shared status flags |
 | 128 | Explicit classification |
+| 256 | Owned native pipe creation |
+| 512 | Explicit final-symlink policy |
 
 The path capacity is 4096 bytes; an accepted path contains 1..4095 absolute
 non-NUL bytes, excluding a terminator. Each read requests 0..4096 bytes. The
@@ -54,6 +58,15 @@ also 1. The handler maps internal enums explicitly. In particular the internal
 `DataAccess::Read` ordinal is not its wire encoding. Unknown seek origins or
 status bits reach the server as structurally valid requests and return
 `-EINVAL`. Local malformed envelopes use the provider's bad-message status.
+
+The original open continues to follow final symlinks. The appended policy call
+accepts only private Follow=0 and Reject=1. Reject refuses a final symbolic link
+with `-ELOOP`; prefix links still traverse the existing recorded resolver.
+Invalid values return `-EINVAL` before Process selection, lease reservation or
+opening. Both entries share path validation, typed resolution and lease
+publication. The new policy requires capability 512; it does not change the
+legacy adapter's existing capability requirement of 511. Public open flags,
+relative paths and directory descriptors remain outside this private entry.
 
 Recorded metadata contains regular-file kind, UID, GID, mode, size, logical
 links and content revision. Description status appends the shared offset,
@@ -79,10 +92,10 @@ current owned lease. Native aliases and queued messages therefore retain the
 same description without per-alias close RPCs or numeric-FD caches.
 
 Classification succeeds as Managed only for a valid owned writer admitted by
-the selected Process. A non-FIFO object can return Native explicitly. Every
-other FIFO object is refused, including unknown ordinary readers/writers,
+the selected Process. A non-FIFO object or positively retained server-created
+ordinary pipe can return Native explicitly. Unknown ordinary readers/writers,
 reopened read/read-write/path-only endpoints, foreign leases and retired
-leases. An absent table entry or different access mode never authorizes native
+leases remain refused. An absent table entry or different access mode never authorizes native
 fallback. This conservative boundary avoids a global identity registry in this
 slice; public routing of ordinary pipes remains a required future decision.
 The caller must retain the same descriptor across classification and its next
@@ -102,8 +115,9 @@ contract.
 ## Atomic close-on-exec receive
 
 A bounded RPC that returns a descriptor requires a provider macro named
-`dserver_rpc_hooks_receive_message_cloexec`. Currently this applies only to
-read-only open. The provider must install received rights atomically with
+`dserver_rpc_hooks_receive_message_cloexec`. This applies to both read-only open
+entries and owned native pipe creation. The provider must install received
+rights atomically with
 close-on-exec already set. The XNU provider opts in through a scoped native
 receive mode; legacy RPC receive flags and the S2C processing body are retained.
 The push-reply acknowledgment implementation is not changed by this slice.
@@ -134,10 +148,10 @@ READONLY_PROTOCOL_SANITIZE=1 sh tests/run-readonly-filesystem-protocol.sh
 
 | Control | Production code exercised | Boundary covered |
 | --- | --- | --- |
-| Generator | Real generator and generated headers | Frozen prior 126 schemas/layouts/prototypes, bounded pointer-free schemas, owned replies, scoped receive hook |
+| Generator | Real generator and generated headers | Frozen prior 132 schemas and prior 131 layouts/prototypes, bounded pointer-free schemas, owned replies, scoped receive hook |
 | Native client | Real generated C wrappers and validators | Exact envelopes, scalar/byte output preservation, negative statuses, bounds, malformed tails/padding/rights, atomic CLOEXEC receipt |
 | Old provider | Same generated source without the new hook | Compiles, refuses open before send/atomic/input access, preserves outputs |
-| Handler dispatch | Generated classes, actual eight handlers, production Message and FD | Selected Thread forwarding, enum/flag mapping, initialized replies, descriptor ownership, delivery failures without replay |
+| Handler dispatch | Generated classes, actual handlers, production Message and FD | Selected Thread forwarding, enum/flag mapping, initialized replies, descriptor ownership, delivery failures without replay |
 | Queue | Production MessageQueue with native datagrams and credentials | Full inline envelope sizing, five-operation batches, queued descriptor lifetime, truncation and cleanup |
 | Registration | Actual dispatcher against registry seams | Structural validation precedes registration, reply-address changes and descriptor extraction |
 
@@ -164,3 +178,9 @@ descriptor milestone at `09a4e608`. New tests derive from the bounds, ownership,
 admission, output-publication and shared-state requirements above, not an
 application-specific trace. No undocumented Apple behavior, restricted source,
 third-party implementation copying or new dependency is introduced.
+
+The final-component policy follows the public
+[Apple open contract](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/open.2.html):
+`O_NOFOLLOW` refuses a symbolic-link target with `ELOOP`. The private policy
+passes through the existing recorded resolver; it does not activate that
+public flag or claim a complete public open implementation.

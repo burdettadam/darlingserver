@@ -5,6 +5,7 @@
 #include <darlingserver/utility.hpp>
 #include <darlingserver/filesystem-descriptor-lease.hpp>
 #include <darlingserver/filesystem-open-description.hpp>
+#include <darlingserver/filesystem-path-resolver.hpp>
 #include <darlingserver/readonly-filesystem-protocol.h>
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wattributes"
@@ -69,6 +70,7 @@ struct Process {
     uint64_t sharedOffset = 12, soughtOffset = 31;
     int64_t observedDisplacement = 0;
     Filesystem::SeekOrigin observedOrigin{};
+    Filesystem::PathFinalSymlink observedPolicy{};
     Filesystem::ReadonlyDescriptorDisposition route = Filesystem::ReadonlyDescriptorDisposition::Managed;
     Filesystem::DescriptionFlags sharedFlags = Filesystem::DescriptionFlags::Append;
     Filesystem::DataAccess access = Filesystem::DataAccess::Read;
@@ -86,8 +88,8 @@ struct Process {
         ++statusCalls; observedThread = thread; throwRequested(); return statusCode;
     }
     int readonlyFilesystemOpen(const std::shared_ptr<Thread>& thread, const std::string& path,
-            FD& writer, Filesystem::ReadonlyDescriptorMetadata& metadata) {
-        ++openCalls; observedThread = thread; observedPath = path;
+            FD& writer, Filesystem::ReadonlyDescriptorMetadata& metadata, Filesystem::PathFinalSymlink finalSymlink) {
+        ++openCalls; observedThread = thread; observedPath = path; observedPolicy = finalSymlink;
         if (sourceWriter >= 0) {
             int duplicate = fcntl(sourceWriter, F_DUPFD_CLOEXEC, 0);
             if (duplicate < 0) throw std::system_error(errno, std::generic_category());
@@ -171,7 +173,7 @@ struct NullLog {
 struct Call {
     enum class Number { ReadonlyFilesystemStatus, ReadonlyFilesystemOpen, ReadonlyFilesystemReadAt,
         ReadonlyFilesystemClassify, ReadonlyFilesystemRead, ReadonlyFilesystemSeek,
-        ReadonlyFilesystemDescribe, ReadonlyFilesystemSetFlags, NativePipeCreate };
+        ReadonlyFilesystemDescribe, ReadonlyFilesystemSetFlags, NativePipeCreate, ReadonlyFilesystemOpenPolicy };
     std::weak_ptr<Thread> _thread;
     Address _replyAddress;
     dserver_rpc_callhdr_t _header;
@@ -185,6 +187,7 @@ struct Call {
     static void sendReply(Message&& message) { delivered.emplace(std::move(message)); }
     class ReadonlyFilesystemStatus;
     class ReadonlyFilesystemOpen;
+    class ReadonlyFilesystemOpenPolicy;
     class ReadonlyFilesystemReadAt;
     class ReadonlyFilesystemClassify;
     class ReadonlyFilesystemRead;
@@ -256,12 +259,20 @@ static std::shared_ptr<Call::ReadonlyFilesystemReadAt> readCall(Fixture& fixture
     watchedWriter = duplicate; writerCloses = 0;
     return construct<Call::ReadonlyFilesystemReadAt>(fixture.thread, wire, duplicate);
 }
+static std::shared_ptr<Call::ReadonlyFilesystemOpenPolicy> openPolicyCall(Fixture& fixture, uint32_t policy) {
+    dserver_rpc_call_readonly_filesystem_open_policy_t wire{};
+    wire.header.number = dserver_callnum_readonly_filesystem_open_policy;
+    wire.body.path_length = 2; std::memcpy(wire.body.path, "/x", 2);
+    wire.body.final_symlink = policy;
+    return construct<Call::ReadonlyFilesystemOpenPolicy>(fixture.thread, wire);
+}
 template<class Wire> static Wire reply() {
     require(delivered && delivered->data().size() == sizeof(Wire), "capture actual generated reply");
     Wire wire; std::memcpy(&wire, delivered->data().data(), sizeof(wire)); return wire;
 }
+template<class Wire = dserver_rpc_reply_readonly_filesystem_open_t>
 static void expectOpenError(int code, const char* label) {
-    auto wire = reply<dserver_rpc_reply_readonly_filesystem_open_t>();
+    auto wire = reply<Wire>();
     CHECK(wire.header.code == code && wire.body.writer == -1 && delivered->descriptors().empty(), label);
     wire.body.writer = 0;
     CHECK(allZero(&wire.body, sizeof(wire.body)), "an open error clears all recorded fields and wire padding");
@@ -277,7 +288,8 @@ static void openDispatch() {
     CHECK(wire.header.code == 0 && wire.body.writer == 0 && wire.body.kind == 1 &&
         wire.body.uid == 31 && wire.body.gid == 47 && wire.body.mode == 04750 &&
         wire.body.size == 77 && wire.body.links == 3 && wire.body.content_revision == 99 &&
-        fixture.process->observedPath == "/x" && fixture.process->observedThread == fixture.thread,
+        fixture.process->observedPath == "/x" && fixture.process->observedThread == fixture.thread &&
+        fixture.process->observedPolicy == Filesystem::PathFinalSymlink::Follow,
         "the actual handler passes the selected Thread and inline path and serializes the recorded tuple");
     CHECK(delivered->descriptors().size() == 1 && delivered->descriptors()[0] == watchedWriter && writerCloses == 0,
         "the actual generated reply owns exactly the inert writer returned by Process");
@@ -299,6 +311,34 @@ static void openDispatch() {
         CHECK(writerCloses == 1, "exception paths retain exactly one owner of a created inert writer");
         delivered.reset();
     }
+}
+static void openPolicyDispatch() {
+    Fixture fixture;
+    for (uint32_t policy : {DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW,
+                           DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT}) {
+        auto call = openPolicyCall(fixture, policy); call->processCall();
+        auto wire = reply<dserver_rpc_reply_readonly_filesystem_open_policy_t>();
+        CHECK(wire.header.code == 0 && wire.body.kind == 1 && wire.body.size == 77 &&
+            wire.body.writer == 0 && delivered->descriptors().size() == 1 &&
+            fixture.process->observedPolicy == (policy == 0 ? Filesystem::PathFinalSymlink::Follow : Filesystem::PathFinalSymlink::Reject) &&
+            fixture.process->observedPath == "/x" && fixture.process->observedThread == fixture.thread,
+            "the policy handler maps each wire value to the existing resolver policy and preserves owned metadata");
+        delivered.reset();
+    }
+    const unsigned admitted = fixture.process->openCalls;
+    for (uint32_t invalid : {UINT32_C(2), UINT32_MAX}) {
+        auto call = openPolicyCall(fixture, invalid); call->processCall();
+        expectOpenError<dserver_rpc_reply_readonly_filesystem_open_policy_t>(-EINVAL,
+            "invalid final-symlink policy returns a canonical empty refusal");
+    }
+    CHECK(fixture.process->openCalls == admitted,
+        "invalid final-symlink policy never reaches the Process or creates a writer");
+    auto call = openPolicyCall(fixture, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT);
+    fixture.process->openCode = -ELOOP; call->processCall();
+    expectOpenError<dserver_rpc_reply_readonly_filesystem_open_policy_t>(-ELOOP,
+        "the final-symlink refusal passes through without retry or fallback");
+    CHECK(writerCloses == 1 && fixture.process->openCalls == admitted + 1,
+        "a refused policy open closes any backend writer exactly once");
 }
 static void malformedPaths() {
     Fixture fixture;
@@ -351,7 +391,7 @@ static void basicAndMissingThread() {
         "a pending-call status refusal publishes no successful capability values");
     status->processCall(); auto available = reply<dserver_rpc_reply_readonly_filesystem_status_t>();
     CHECK(available.header.code == 0 && available.body.protocol_version == 1 && available.body.path_capacity == 4096 &&
-        available.body.read_limit == 4096 && available.body.capabilities == 511,
+        available.body.read_limit == 4096 && available.body.capabilities == 1023,
         "the actual status handler publishes transport availability only after the Process operation succeeds");
     fixture.process->observedThread.reset(); fixture.thread.reset();
     open->processCall(); expectOpenError(-ESRCH, "a vanished managed Thread cannot perform an open");
@@ -360,18 +400,18 @@ static void basicAndMissingThread() {
     CHECK(gone.header.code == -ESRCH && allZero(&gone.body, sizeof(gone.body)),
         "a vanished managed Thread cannot advertise transport availability");
 }
-static void replyFailureOwnership() {
-    for (int failure : {1, 2, 3}) {
-        Fixture fixture;
-        auto call = openCall(fixture);
-        fixture.process->allocationFailure = failure;
-        fixture.thread->failDelivery = failure == 3;
-        const unsigned before = fdCount(); bool threw = false;
-        try { call->processCall(); } catch (const std::exception&) { threw = true; }
-        failNextAllocation = false; failRightsAllocation = false;
-        CHECK(threw && !delivered && writerCloses == 1 && fcntl(watchedWriter, F_GETFD) < 0 && fdCount() == before,
-            "reply-buffer, ancillary-allocation and delivery failures close the generated reply's owned writer exactly once");
-    }
+static void replyFailureOwnership(bool policy, int failure) {
+    Fixture fixture;
+    std::shared_ptr<Call> call;
+    if (policy) call = openPolicyCall(fixture, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT);
+    else call = openCall(fixture);
+    fixture.process->allocationFailure = failure;
+    fixture.thread->failDelivery = failure == 3;
+    const unsigned before = fdCount(); bool threw = false;
+    try { call->processCall(); } catch (const std::exception&) { threw = true; }
+    failNextAllocation = false; failRightsAllocation = false;
+    CHECK(threw && !delivered && writerCloses == 1 && fcntl(watchedWriter, F_GETFD) < 0 && fdCount() == before,
+        "reply-buffer, ancillary-allocation and delivery failures close the generated reply's owned writer exactly once");
 }
 template<class Class, class Wire>
 static std::shared_ptr<Class> capturedCall(Fixture& fixture, Wire& wire) {
@@ -618,7 +658,9 @@ static void nativePipeReplyFailures() {
 }
 int main() {
     alarm(30); const unsigned before = fdCount();
-    openDispatch(); malformedPaths(); readDispatch(); basicAndMissingThread(); replyFailureOwnership();
+    openDispatch(); openPolicyDispatch(); malformedPaths(); readDispatch(); basicAndMissingThread();
+    for (int failure : {1, 2, 3}) replyFailureOwnership(false, failure);
+    for (int failure : {1, 3}) replyFailureOwnership(true, failure);
     sequentialDispatch(); classificationDispatch(); seekDispatch(); descriptionAndFlagsDispatch();
     committedReplyFailure(); nextBasicAndMissingThread();
     nativePipeDispatch(); nativePipeReplyFailures();

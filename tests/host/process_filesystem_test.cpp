@@ -168,6 +168,10 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 		process.readonlyFilesystemOpen(thread, std::string("/a\0b", 4), output, info) == -EINVAL &&
 		process.readonlyFilesystemOpen(thread, std::string(readonlyDescriptorPathCapacity, '/'), output, info) == -ENAMETOOLONG,
 		"readonly path shape is bounded absolute text before any native resolution");
+	check(process.readonlyFilesystemOpen(thread, "/data", output, info, PathFinalSymlink::Retain) == -EINVAL &&
+		process.readonlyFilesystemOpen(thread, "/data", output, info, static_cast<PathFinalSymlink>(99)) == -EINVAL &&
+		output.fd() == originalOutput && info.kind == 7 && info.contentRevision == 13,
+		"readonly open rejects unsupported final-symlink policy before admission and preserves outputs");
 	check(process.readonlyFilesystemReadAt(thread, writer.fd(), 0, readonlyDescriptorReadLimit + 1, bytes) == -EINVAL &&
 		process.readonlyFilesystemRead(thread, writer.fd(), readonlyDescriptorReadLimit + 1, bytes) == -EINVAL &&
 		process.readonlyFilesystemReadAt(thread, writer.fd(), UINT64_MAX, 1, bytes) == -EOVERFLOW &&
