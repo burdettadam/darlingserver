@@ -100,6 +100,22 @@ changes likewise affect only the in-memory description. Data and seek operations
 continue through the authority and cannot use this diagnostic access to bypass
 poison. Closing entries remains possible.
 
+### Staged read delivery count
+
+`PreparedOperation::commitRead` accepts the delivered byte count for one staged
+read. The original offset and available bytes remain fixed while the shared
+description lock is held. Zero delivery preserves that offset; a positive
+short count advances by that count. An overcount, a repeated count commit, or a
+count without a successful staged read returns `EINVAL` without publication.
+A pending read refuses another read, seek or flag change with `EBUSY`.
+Abandoning the stage leaves cursor and flags unchanged.
+
+The existing complete-vector description read uses this count commit with its
+returned vector length. Existing private RPC reads retain their full-vector
+commit semantics. This primitive performs no guest copy, pins no remote mm,
+and introduces no completion acknowledgment. Authenticated guest delivery,
+its lifetime guard, cancellation and restart remain separate unfinished work.
+
 ## Append and seek
 
 Managed append selects native EOF, checks the selected range, performs the
@@ -160,6 +176,14 @@ allocation failure before create and after native write, concurrent duplicate
 reads, independent alias appenders, managed truncate ordering, close during
 I/O, retained Thread death, delayed creation publication and exec refusal.
 Native data and record state are inspected separately from method results.
+
+The counted-read controls normally supply explicit component delivery counts
+and a bounded local copy, exercising the real authority and shared cursor.
+Set `OPEN_DESCRIPTION_COUNTED_NATIVE=1` to instead obtain those counts from
+actual `process_vm_writev` into a mapping with an inaccessible page. This mode
+refuses with `BLOCKED` when even a valid self-copy is unavailable; it never
+substitutes a component copy. Neither mode executes a Darwin guest or
+establishes a remote mm lifetime contract.
 
 Link wrappers that shorten a transfer forward an actual smaller native syscall
 and verify its resulting bytes. Injected negative errors and zero returns are

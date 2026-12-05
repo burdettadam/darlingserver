@@ -43,8 +43,16 @@ class RegularOpenDescription {
 		std::unique_lock<std::mutex> _lock;
 		uint64_t _offset;
 		DescriptionFlags _flags;
+		uint64_t _readOffset = 0;
+		size_t _readAvailable = 0;
+		bool _readPending = false;
 		explicit PreparedOperation(RegularOpenDescription& description);
 		int read(size_t size, std::vector<uint8_t>& output);
+		// A staged read retains its original offset and available byte count.
+		// Accept only the bytes actually delivered, once, while still holding
+		// this description lock. Abandoning the stage preserves the cursor.
+		// This does not perform delivery or establish Process/mm admission.
+		int commitRead(size_t delivered) noexcept;
 		int seek(int64_t offset, SeekOrigin origin, uint64_t& output);
 		int status(OpenDescriptionStatus& output) const;
 		int setFlags(DescriptionFlags flags);

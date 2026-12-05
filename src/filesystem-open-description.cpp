@@ -23,7 +23,7 @@ void RegularOpenDescription::bind(const RecordedReference& object) noexcept { _o
 int RegularOpenDescription::read(size_t size, std::vector<uint8_t>& output) {
 	PreparedOperation operation(*this);
 	int error = operation.read(size, output);
-	if (!error) operation.commit();
+	if (!error) error = operation.commitRead(output.size());
 	return error;
 }
 
@@ -32,14 +32,28 @@ RegularOpenDescription::PreparedOperation::PreparedOperation(RegularOpenDescript
 	_offset(description._offset), _flags(description._flags) {}
 
 int RegularOpenDescription::PreparedOperation::read(size_t size, std::vector<uint8_t>& output) {
+	if (_readPending) return -EBUSY;
 	int error = _description._authority.read(_description._object, _offset, size, output);
-	if (!error) _offset += output.size(); // Authority checked the full requested range.
+	if (!error) {
+		_readOffset = _offset;
+		_readAvailable = output.size();
+		_readPending = true;
+		_offset += _readAvailable; // Authority checked the full requested range.
+	}
 	return error;
+}
+
+int RegularOpenDescription::PreparedOperation::commitRead(size_t delivered) noexcept {
+	if (!_readPending || delivered > _readAvailable) return -EINVAL;
+	_offset = _readOffset + delivered; // Never exceeds the range validated by read.
+	commit();
+	return 0;
 }
 
 void RegularOpenDescription::PreparedOperation::commit() noexcept {
 	_description._offset = _offset;
 	_description._flags = _flags;
+	_readPending = false;
 }
 
 CountedWriteOutcome RegularOpenDescription::write(const OperationCredentials& credentials, const std::vector<uint8_t>& bytes) {
@@ -67,6 +81,7 @@ int RegularOpenDescription::seek(int64_t offset, SeekOrigin origin, uint64_t& ou
 }
 
 int RegularOpenDescription::PreparedOperation::seek(int64_t offset, SeekOrigin origin, uint64_t& output) {
+	if (_readPending) return -EBUSY;
 	if (origin != SeekOrigin::Begin && origin != SeekOrigin::Current && origin != SeekOrigin::End) return -EINVAL;
 	RecordedStatus status;
 	int error = _description._authority.status(_description._object, status); if (error) return error;
@@ -110,6 +125,7 @@ int RegularOpenDescription::PreparedOperation::status(OpenDescriptionStatus& out
 }
 
 int RegularOpenDescription::PreparedOperation::setFlags(DescriptionFlags flags) {
+	if (_readPending) return -EBUSY;
 	if (flags != DescriptionFlags::None && flags != DescriptionFlags::Append) return -EINVAL;
 	if (!_description._object) return -EBADF;
 	_flags = flags;

@@ -153,6 +153,41 @@ public:
 		if (action == 1) offset = next;
 		return 0;
 	}
+	// Description-only delivery seam. The actual authority and staged cursor
+	// execute unchanged; the test supplies an explicit copy/count. This does
+	// not model selected transport admission or a remote guest mm lifetime.
+	long stagedCountedRead(const std::shared_ptr<Thread>& thread,
+		const Filesystem::DevelopmentHandle& handle, size_t requested,
+		const std::function<long(const std::vector<uint8_t>&)>& deliver,
+		int* repeatedCommit = nullptr) {
+		Filesystem::ProcessOperation operation;
+		if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
+		if (!operation.description) return -EBADF;
+		Filesystem::RegularOpenDescription::PreparedOperation prepared(*operation.description);
+		std::vector<uint8_t> bytes;
+		if (int error = prepared.read(requested, bytes); error) return error;
+		long delivered = deliver(bytes);
+		if (delivered < 0) return delivered;
+		if (int error = prepared.commitRead(static_cast<size_t>(delivered)); error) return error;
+		if (repeatedCommit) *repeatedCommit = prepared.commitRead(static_cast<size_t>(delivered));
+		return delivered;
+	}
+	int stagedReadMutationRefusal(const std::shared_ptr<Thread>& thread,
+		const Filesystem::DevelopmentHandle& handle) {
+		Filesystem::ProcessOperation operation;
+		if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
+		Filesystem::RegularOpenDescription::PreparedOperation prepared(*operation.description);
+		if (prepared.commitRead(0) != -EINVAL) return -EIO;
+		std::vector<uint8_t> bytes;
+		if (int error = prepared.read(2, bytes); error) return error;
+		std::vector<uint8_t> unchanged{0x5a};
+		uint64_t offset = 77;
+		if (prepared.read(1, unchanged) != -EBUSY || unchanged != std::vector<uint8_t>{0x5a} ||
+			prepared.seek(4, Filesystem::SeekOrigin::Begin, offset) != -EBUSY || offset != 77 ||
+			prepared.setFlags(Filesystem::DescriptionFlags::Append) != -EBUSY) return -EIO;
+		// A refusal before delivery abandons the original stage completely.
+		return 0;
+	}
 	void exhaustHandleIDs() {
 		std::unique_lock lock(_rwlock); _developmentFilesystem->lastHandle = std::numeric_limits<uint64_t>::max();
 	}

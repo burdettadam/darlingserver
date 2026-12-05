@@ -6,6 +6,8 @@
 #include <limits>
 #include <csignal>
 #include <dirent.h>
+#include <sys/mman.h>
+#include <sys/uio.h>
 #include <thread>
 
 using namespace DarlingServer;
@@ -253,6 +255,79 @@ void descriptionSemantics(const std::string& base, ComponentVolume config) {
 		process.developmentFilesystemSetCloseOnExec(thread, first, false) == -EBADF,
 		"closed handle flag operations refuse without publishing output");
 	okay(process.detachDevelopmentFilesystem(), "description detach"); okay(authority.close(), "description close");
+}
+
+void countedReadCommit(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "counted-read-commit"); fixture.file("file", "abcdefgh");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "counted read authority");
+	Task task; Process process(&task.value); auto thread = process.addThread();
+	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "counted read attachment");
+	DevelopmentHandle first, duplicate;
+	okay(process.developmentFilesystemOpen(thread, "file", DataAccess::Read, true, first), "counted read description");
+	okay(process.developmentFilesystemDuplicate(thread, first, duplicate), "counted read alias");
+	const long page = sysconf(_SC_PAGESIZE);
+	require(page > 0 && page <= 1024 * 1024, "bounded native delivery page");
+	auto* destination = static_cast<uint8_t*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+	require(destination != MAP_FAILED && mprotect(destination + page, page, PROT_NONE) == 0,
+		"native inaccessible delivery page");
+	const bool nativeDelivery = std::getenv("OPEN_DESCRIPTION_COUNTED_NATIVE") != nullptr;
+	std::printf("Counted read delivery source: %s\n", nativeDelivery ?
+		"native process_vm_writev" : "explicit component counts and bounded local copy");
+	if (nativeDelivery) {
+		uint8_t source = 0x5a;
+		struct iovec local{&source, 1}, remote{destination, 1};
+		if (process_vm_writev(getpid(), &local, 1, &remote, 1, 0) != 1) {
+			std::fprintf(stderr, "BLOCKED: native counted delivery requires process_vm_writev: %s\n", strerror(errno));
+			std::exit(2);
+		}
+	}
+	auto copy = [&](uint8_t* target, size_t available, const std::vector<uint8_t>& data) -> long {
+		if (data.empty()) return 0;
+		// Default controls provide explicit component delivery counts. The
+		// opt-in run uses the actual native copy and page fault boundary.
+		if (!nativeDelivery) {
+			if (!available) return -EFAULT;
+			size_t copied = std::min(available, data.size());
+			memcpy(target, data.data(), copied);
+			return static_cast<long>(copied);
+		}
+		struct iovec local{const_cast<uint8_t*>(data.data()), data.size()}, remote{target, data.size()};
+		ssize_t copied = process_vm_writev(getpid(), &local, 1, &remote, 1, 0);
+		return copied < 0 ? -errno : copied;
+	};
+	check(process.stagedCountedRead(thread, first, 8, [&](const auto& data) { return copy(destination + page, 0, data); }) == -EFAULT &&
+		process.stagedCountedRead(thread, first, 8, [](const auto&) { return 0; }) == 0 &&
+		description(process, thread, duplicate).offset == 0,
+		"zero delivery abandons the staged read without moving an alias cursor");
+	int repeated = 0;
+	check(process.stagedCountedRead(thread, first, 8, [&](const auto& data) { return copy(destination + page - 3, 3, data); }, &repeated) == 3 &&
+		std::string(reinterpret_cast<char*>(destination + page - 3), 3) == "abc" &&
+		description(process, thread, duplicate).offset == 3 && repeated == -EINVAL,
+		"positive short delivery commits exactly its prefix once to the shared cursor");
+	check(process.stagedCountedRead(thread, duplicate, 8, [&](const auto& data) { return copy(destination, page, data); }) == 5 &&
+		std::string(reinterpret_cast<char*>(destination), 5) == "defgh" && description(process, thread, first).offset == 8,
+		"the next alias reads the remaining bytes from the committed short offset");
+	check(process.stagedCountedRead(thread, first, 8, [&](const auto& data) { return copy(destination + page, 0, data); }) == 0 &&
+		description(process, thread, duplicate).offset == 8,
+		"EOF commits zero without accessing an invalid destination");
+	seek(process, thread, first, 2);
+	check(process.stagedCountedRead(thread, first, 0, [&](const auto& data) { return copy(destination + page, 0, data); }) == 0 &&
+		description(process, thread, duplicate).offset == 2,
+		"zero requested bytes commit zero without changing the selected offset");
+	check(process.stagedCountedRead(thread, first, 2, [](const auto& data) { return static_cast<long>(data.size() + 1); }) == -EINVAL &&
+		description(process, thread, duplicate).offset == 2,
+		"an overcount is refused against the staged byte count without publishing a cursor");
+	okay(process.stagedReadMutationRefusal(thread, first), "staged read rejects replacement or unprepared commit");
+	check(description(process, thread, duplicate).offset == 2 && description(process, thread, first).flags == DescriptionFlags::None,
+		"abandoned immutable read staging preserves both cursor and status flags");
+	bool called = false;
+	check(process.stagedCountedRead(thread, first, 1024 * 1024 + 1, [&](const auto&) { called = true; return 0; }) == -EFBIG &&
+		!called && description(process, thread, first).offset == 2,
+		"source refusal precedes delivery and preserves the original cursor");
+	require(munmap(destination, 2 * page) == 0, "retire native delivery mapping");
+	closeHandle(process, thread, duplicate); closeHandle(process, thread, first);
+	okay(process.detachDevelopmentFilesystem(), "counted read detach"); okay(authority.close(), "counted read close");
 }
 
 void seekBounds(const std::string& base, ComponentVolume config) {
@@ -667,7 +742,8 @@ int main(int argc, char** argv) {
 			"unavailable authority reports a complete no-operation counted outcome");
 		for (auto profile : {NativeHandleProfile::Export, NativeHandleProfile::IdentityOnly}) {
 			auto config = volume(); config.handleProfile = profile;
-			descriptionSemantics(argv[1], config); seekBounds(argv[1], config); shortTransfers(argv[1], config);
+			descriptionSemantics(argv[1], config); countedReadCommit(argv[1], config);
+			seekBounds(argv[1], config); shortTransfers(argv[1], config);
 			revisionOverflow(argv[1], config); writeFailures(argv[1], config); placementFailureCursors(argv[1], config);
 			currentWriterAndBounds(argv[1], config); concurrency(argv[1], config);
 			ownershipAndAdmission(argv[1], config); typedReadonly(argv[1], argv[2], argv[3], profile);
