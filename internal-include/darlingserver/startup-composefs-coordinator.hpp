@@ -58,6 +58,7 @@ class StartupComposefsChild {
 	int _readiness = -1;
 	int _pidfd = -1;
 	friend class StartupComposefsCoordinator;
+	friend class StartupFilesystem;
 public:
 	StartupComposefsChild() noexcept = default;
 	~StartupComposefsChild();

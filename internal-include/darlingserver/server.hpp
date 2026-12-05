@@ -32,8 +32,7 @@
 #include <darlingserver/monitor.hpp>
 #include <darlingserver/startup-directories.hpp>
 #include <darlingserver/guest-metadata.hpp>
-#include <darlingserver/startup-protected-generation.hpp>
-#include <darlingserver/startup-composefs-generation.hpp>
+#include <darlingserver/startup-filesystem.hpp>
 
 namespace DarlingServer {
 	// NOTE: server instances MUST be created with `new` rather than as a normal local/stack variable
@@ -43,10 +42,7 @@ namespace DarlingServer {
 	private:
 		int _listenerSocket;
 		std::string _prefix;
-		StartupProtectedGeneration _protectedGeneration;
-		StartupComposefsGeneration _composefsGeneration;
-		Filesystem::StartupDirectories _startupDirectories;
-		Filesystem::InstallationDeclarations _installationDeclarations;
+		StartupFilesystem _startupFilesystem;
 		std::string _socketPath;
 		int _epollFD;
 		MessageQueue _inbox;
@@ -69,7 +65,8 @@ namespace DarlingServer {
 
 	public:
 		Server(std::string prefix, Filesystem::StartupDirectories startupDirectories,
-			StartupProtectedGeneration&& protectedGeneration = {}, StartupComposefsGeneration&& composefsGeneration = {});
+			StartupProtectedGeneration&& protectedGeneration = {}, StartupComposefsGeneration&& composefsGeneration = {},
+			const StartupComposefsChild* startupChild = nullptr);
 		~Server();
 
 		Server(const Server&) = delete;
@@ -85,7 +82,8 @@ namespace DarlingServer {
 		const Filesystem::StartupDirectories& startupDirectories() const;
 		const Filesystem::InstallationDeclarations& installationDeclarations() const;
 		int protectedGeneration(const Filesystem::ProtectedGeneration*& output) const;
-		int composefsGeneration(const Filesystem::ComposefsGeneration*& output) const;
+		const StartupFilesystem& startupFilesystem() const noexcept;
+		int attachStartupFilesystem(const std::shared_ptr<Thread>& thread);
 
 		static Server& sharedInstance();
 

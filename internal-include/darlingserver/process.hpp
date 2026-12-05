@@ -54,6 +54,7 @@ namespace DarlingServer {
 		class ReadableObject;
 	};
 	class Server;
+	class StartupFilesystem;
 	class Call;
 	struct ForkCredentials;
 
@@ -204,10 +205,12 @@ namespace DarlingServer {
 		std::unique_ptr<PreparedKernelWork> _primaryRelease;
 		std::vector<uint32_t> _groups;
 
-		// Explicit internal development attachment only; absent at ordinary
-		// startup. Prepared inheritance is separate from native fork activation.
+		// Existing internal operation state, also used by the closed selected
+		// startup join. Legacy startup remains unattached. Prepared development
+		// inheritance is separate from native fork activation.
 		std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
 		uint64_t _lastFilesystemAttachment = 0;
+		int _attachStartupFilesystem(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup);
 		int _captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const Filesystem::ProcessState>& output);
 		void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries& retired) noexcept;
 		int _filesystemAdmissionStatusLocked() const;

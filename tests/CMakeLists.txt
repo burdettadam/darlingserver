@@ -709,6 +709,7 @@ set_tests_properties(darlingserver_open_file_description PROPERTIES TIMEOUT 75 F
 # covers refusal before protected input observation; positive cases require the
 # parent repository's separately owned Linux VM/mount/credential fixture.
 add_executable(dserver_composefs_authority_test ${host}/composefs_authority_test.cpp
+	${root}/src/startup-filesystem.cpp ${root}/src/process-startup-filesystem.cpp
 	${root}/src/startup-composefs-generation.cpp
 	${root}/src/startup-composefs-coordinator.cpp
 	${root}/src/startup-composefs-selection.cpp
@@ -757,6 +758,10 @@ set_tests_properties(darlingserver_startup_composefs_coordinator PROPERTIES TIME
 add_test(NAME darlingserver_startup_composefs_selection
 	COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/run-startup-composefs-selection.sh ${CMAKE_CXX_COMPILER})
 set_tests_properties(darlingserver_startup_composefs_selection PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
+add_test(NAME darlingserver_startup_filesystem
+	COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/run-startup-filesystem.sh ${CMAKE_CXX_COMPILER})
+set_tests_properties(darlingserver_startup_filesystem PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
 # Managed exec attempt accounting; native pipes with controlled monitor dispatch.
 add_test(NAME darlingserver_exec_attempts

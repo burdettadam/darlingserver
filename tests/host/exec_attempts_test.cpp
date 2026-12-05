@@ -340,8 +340,16 @@ struct Monitor {
 };
 struct Server {
     bool failRegistration = false;
+    int startupFilesystemError = 0;
+    unsigned startupFilesystemCalls = 0;
+    std::weak_ptr<Thread> startupFilesystemThread;
     std::vector<std::shared_ptr<Monitor>> monitors;
     static Server& sharedInstance() { static Server server; return server; }
+    int attachStartupFilesystem(const std::shared_ptr<Thread>& thread) {
+        ++startupFilesystemCalls;
+        startupFilesystemThread = thread;
+        return startupFilesystemError;
+    }
     void addMonitor(std::shared_ptr<Monitor> monitor) {
         if (failRegistration) throw std::system_error(EPERM, std::generic_category());
         monitors.push_back(std::move(monitor));
@@ -675,6 +683,22 @@ static void forkCheckinLifecycle() {
     worker->_nstid = 8;
     worker->_process = child.process;
     Call::Checkin arrival;
+    arrival._thread = child.main;
+    arrival._body.is_fork = true;
+    auto& server = Server::sharedInstance();
+    const auto startupCalls = server.startupFilesystemCalls;
+    server.startupFilesystemError = -EOPNOTSUPP;
+    arrival.processCall();
+    CHECK(arrival.reply == -EOPNOTSUPP && child.process->_forkCheckinState == State::Pending &&
+        parent.process->_dtapeForkWaitSemaphore->wakes == 0 && parent.process->forkNotifications == 0,
+        "startup filesystem refusal precedes consuming fork check-in and waking its parent");
+    CHECK(server.startupFilesystemCalls == startupCalls + 1 && server.startupFilesystemThread.lock() == child.main,
+        "the actual Checkin handler supplies its registered Thread to the Server-owned selection");
+    arrival._thread.reset();
+    arrival.processCall();
+    CHECK(arrival.reply == -ESRCH && server.startupFilesystemCalls == startupCalls + 1,
+        "an expired Checkin caller never reaches startup filesystem selection");
+    server.startupFilesystemError = 0;
     arrival._thread = worker;
     arrival._body.is_fork = true;
     arrival.processCall();

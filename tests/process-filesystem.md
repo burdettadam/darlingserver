@@ -1,8 +1,10 @@
 # Process-owned development filesystem operations
 
 This unit joins an actual `Process`'s task credentials to the existing retained
-filesystem component. It is an internal development API. Ordinary startup does
-not attach it, no RPC accepts its handles, and
+filesystem component. It is an internal operation API. Legacy startup does
+not attach it. The [selected startup join](startup-process-filesystem.md) can
+bind the parent's retained initial native child to the Server-owned immutable
+context through the existing check-in handler. No RPC accepts its handles, and
 `FilesystemAuthority::productionActivationStatus()` still returns
 `EOPNOTSUPP`.
 
@@ -51,8 +53,10 @@ readlink, real-ID access checks, chmod/chown/truncate, mkdir, symlink, link,
 rename and removal. Retained handles provide chmod/chown/truncate. They reuse
 `PathResolver`, `PathContext` and `FilesystemAuthority`. They neither construct
 guest ownership from native stat nor recreate a separate permissions engine.
-Current guest credentials and the process mask reach the shared authority on
-each operation. Existing content revision, set-ID clearing, read-only and
+Current guest credentials and an explicitly supplied development mask reach the
+shared authority on each operation. The selected startup context has no guest
+creation-mask import and refuses umask and creation entry points. Existing
+content revision, set-ID clearing, read-only and
 poison-withdrawal behavior remain authoritative.
 
 Absolute paths ignore a supplied relative-directory handle. Relative paths
@@ -105,6 +109,7 @@ remain separate from the prepared lifecycle described below.
 Reference, context, task and native descriptor retirement takes place after the
 native locks have been released. Detach refuses while handles or selected
 operations remain, then retires the entire session outside the Process lock.
+Startup-bound state cannot be detached through the development API.
 Process death withdraws its attachment under the Process lock and retires the
 reference afterward; a previously admitted operation retains its own session.
 Poisoning the underlying authority withdraws fresh and captured operations alike.
@@ -119,6 +124,9 @@ the existing open descriptions, their cursors and status flags. Later parent
 changes do not resample the child's cwd, mask or descriptor flags. Pending slot
 publication returns `EAGAIN`; a stored thread-specific cwd returns `EOPNOTSUPP`
 because this inactive protocol supplies no authenticated forking Thread.
+It also refuses a selected startup attachment: this reservation is not joined
+to the actual native fork protocol and cannot establish that origin's child
+inheritance.
 
 The reservation's private completion owns the captured table until the consumed
 child PID installs it once. Installation prepares a new table and returned handle
@@ -145,8 +153,9 @@ A delayed publication refuses after any intervening checkout, including a
 cancelled one. Already admitted operations retain their own grants; this is not
 a guarantee that an arbitrary native operation can cross an exec boundary.
 Native callback/Thread teardown, fork-boundary admission and runtime integration
-remain unqualified. No default startup or public syscall selects this state;
-native descriptors, fileports and shared mappings remain separate.
+remain unqualified. Selected startup binds only its retained initial child;
+legacy startup and public file syscalls do not select this state. Native
+descriptors, fileports and shared mappings remain separate.
 
 Full activation needs authenticated request admission, the selected protected
 backing generation, exact native fork and exec boundaries, all descriptor

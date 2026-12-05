@@ -634,14 +634,14 @@ struct DTapeHooks {
 static thread_local bool runningInline = false;
 
 DarlingServer::Server::Server(std::string prefix, Filesystem::StartupDirectories startupDirectories,
-	StartupProtectedGeneration&& protectedGeneration, StartupComposefsGeneration&& composefsGeneration):
+	StartupProtectedGeneration&& protectedGeneration, StartupComposefsGeneration&& composefsGeneration,
+	const StartupComposefsChild* startupChild):
 	_prefix(prefix),
-	// Validate before WorkQueue starts threads or the constructor opens a
-	// client socket. Captured input does not register a mounted lower.
-	_protectedGeneration(StartupProtectedGeneration::checkedForServer(std::move(protectedGeneration))),
-	_composefsGeneration(StartupComposefsGeneration::checkedForServer(std::move(composefsGeneration))),
-	_startupDirectories(std::move(startupDirectories)),
-	_installationDeclarations(Filesystem::InstallationDeclarations::load(_startupDirectories, DARLING_GUEST_METADATA_PATH)),
+	// Bind the selected private policy/object view before WorkQueue starts
+	// threads or this constructor opens a client socket. Legacy declarations
+	// are loaded only when no selected image was supplied.
+	_startupFilesystem(std::move(startupDirectories), std::move(protectedGeneration),
+		std::move(composefsGeneration), DARLING_GUEST_METADATA_PATH, startupChild),
 	_socketPath(_prefix + "/.darlingserver.sock"),
 	_workQueue(std::bind(&Server::_worker, this, std::placeholders::_1))
 {
@@ -732,19 +732,27 @@ DarlingServer::Server::~Server() {
 };
 
 const DarlingServer::Filesystem::StartupDirectories& DarlingServer::Server::startupDirectories() const {
-	return _startupDirectories;
+	return _startupFilesystem.directories();
 }
 
 const DarlingServer::Filesystem::InstallationDeclarations& DarlingServer::Server::installationDeclarations() const {
-	return _installationDeclarations;
+	return _startupFilesystem.legacyDeclarations();
 }
 
 int DarlingServer::Server::protectedGeneration(const Filesystem::ProtectedGeneration*& output) const {
-	return _protectedGeneration.get(output);
+	return _startupFilesystem.protectedGeneration(output);
 }
 
-int DarlingServer::Server::composefsGeneration(const Filesystem::ComposefsGeneration*& output) const {
-	return _composefsGeneration.get(output);
+const DarlingServer::StartupFilesystem& DarlingServer::Server::startupFilesystem() const noexcept {
+	return _startupFilesystem;
+}
+
+int DarlingServer::Server::attachStartupFilesystem(const std::shared_ptr<Thread>& thread) {
+	if (_startupFilesystem.source() == StartupFilesystem::Source::Legacy) return 0;
+	if (!thread) return -ESRCH;
+	auto process = thread->process();
+	if (!process) return -ESRCH;
+	return process->_attachStartupFilesystem(thread, _startupFilesystem);
 }
 
 void DarlingServer::Server::start() {

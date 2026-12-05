@@ -3,7 +3,9 @@
 #include "immutable_authority_test_support.hpp"
 #include <darlingserver/startup-composefs-generation.hpp>
 #include <darlingserver/startup-composefs-coordinator.hpp>
+#include <darlingserver/startup-filesystem.hpp>
 #include <darlingserver/startup-directories.hpp>
+#include <optional>
 #include <linux/magic.h>
 #include <sched.h>
 #include <sys/mount.h>
@@ -21,6 +23,15 @@ class Server {
 public:
     static StartupComposefsGeneration take(StartupComposefsGeneration&& prepared) {
         return StartupComposefsGeneration::checkedForServer(std::move(prepared));
+    }
+    static Filesystem::FilesystemAuthority authority(const StartupFilesystem& filesystem) {
+        return filesystem._composefsAuthority;
+    }
+    static int initialProcessDescriptor(const StartupFilesystem& filesystem) {
+        return filesystem._initialProcessFD.fd();
+    }
+    static int initialProcessStatus(const StartupFilesystem& filesystem, pid_t process) {
+        return filesystem.initialProcessStatus(process);
     }
 };
 }
@@ -556,13 +567,27 @@ int startupOwner(int argc, char** argv) {
     require(held.size() == guarded.size() + 1 && added.size() == 1 && (fcntl(added.front(), F_GETFD) & FD_CLOEXEC),
         "startup retains one close-on-exec root beyond its child handshake");
     const int root = added.front();
-    auto checked = Server::take(std::move(prepared));
-    require(!prepared && checked && checked.get(visible) == 0 && visible, "exact pre-worker typed owner transfer");
-    FilesystemAuthority authority;
-    okay(std::move(checked).consumeForInvestigation(authority), "completed startup owner joins shared immutable authority");
-    require(!checked && descriptors() == held, "startup owner consumed without opening additional backing descriptors");
-    printf("{\"ready\":true,\"host_pid\":%d,\"root_fd\":%d,\"root_fds\":[%d],\"retained_descriptors\":1,\"dumpable\":0,\"native_transition\":true,\"startup_owner\":true,\"typed_handoff_completed\":true,\"startup_owner_consumed\":true,\"startup_coordinator_joined\":true,\"installed_selector_joined\":true,\"selector_invoked\":true,\"strict_helper_policy_enforced\":true,\"launchd_pid\":%d,\"launchd_waiting\":true,\"protocol_fds\":[%d],\"startup_directory_fds\":[%d,%d],\"child_guard_fds\":[%d]}\n",
-        nativeParent, root, root, cloned, child.control, legacy[0], legacy[1], childGuardDescriptors.front());
+    std::optional<StartupFilesystem> filesystem(std::in_place, std::move(startupDirectories),
+        StartupProtectedGeneration(), std::move(prepared), "/nonexistent-legacy-catalog-must-not-be-opened", &childGuard);
+    require(!prepared && filesystem->source() == StartupFilesystem::Source::Composefs &&
+        filesystem->legacyDeclarations().state() == InstallationDeclarations::State::Empty,
+        "actual pre-worker owner consumes selected policy without opening legacy declarations");
+    okay(filesystem->status(), "selected startup filesystem validates shared confinement");
+    require(startupDirectoryDescriptors(filesystem->directories()) == legacy,
+        "selected owner preserves exact separate legacy directory references");
+    const int initialProcessDescriptor = Server::initialProcessDescriptor(*filesystem);
+    auto expectedOwned = held;
+    expectedOwned.push_back(initialProcessDescriptor);
+    std::sort(expectedOwned.begin(), expectedOwned.end());
+    require(initialProcessDescriptor > 2 && descriptors() == expectedOwned &&
+        (fcntl(initialProcessDescriptor, F_GETFD) & FD_CLOEXEC),
+        "selected owner adds only the retained original child pidfd beyond the one backing root");
+    okay(Server::initialProcessStatus(*filesystem, cloned), "exact original waiting child remains admissible");
+    require(Server::initialProcessStatus(*filesystem, getpid()) == -EPERM,
+        "server process cannot substitute for the retained initial child");
+    FilesystemAuthority authority = Server::authority(*filesystem);
+    printf("{\"ready\":true,\"host_pid\":%d,\"root_fd\":%d,\"root_fds\":[%d],\"retained_descriptors\":1,\"dumpable\":0,\"native_transition\":true,\"startup_owner\":true,\"typed_handoff_completed\":true,\"startup_owner_consumed\":true,\"startup_coordinator_joined\":true,\"installed_selector_joined\":true,\"selector_invoked\":true,\"strict_helper_policy_enforced\":true,\"startup_filesystem_prepared\":true,\"legacy_declarations_unused\":true,\"launchd_pid\":%d,\"launchd_waiting\":true,\"protocol_fds\":[%d],\"startup_directory_fds\":[%d,%d],\"child_guard_fds\":[%d],\"startup_process_fds\":[%d]}\n",
+        nativeParent, root, root, cloned, child.control, legacy[0], legacy[1], childGuardDescriptors.front(), initialProcessDescriptor);
     fflush(stdout);
     startupRelease('G');
     okay(childGuard.allowReady(), "actual coordinator child guard final readiness release");
@@ -570,7 +595,11 @@ int startupOwner(int argc, char** argv) {
     const int childStatus = child.finish('G', root, legacy[0], legacy[1]);
     require(childStatus == 0, "released launchd-like child is denied protected paths and parent descriptor");
     const auto active = descriptors();
-    require(active.size() == streams.size() + 3, "only selected root and real startup directories remain after child retirement");
+    require(active.size() == streams.size() + 4,
+        "selected root, original child pidfd and real startup directories remain after child retirement");
+    require(Server::initialProcessStatus(*filesystem, cloned) == -ESRCH,
+        "retired original child cannot authorize a new process attachment");
+    okay(filesystem->status(), "child retirement does not invalidate retained image authority");
     policyAndPaths(authority, active.size(), 999, 888);
     descriptions(authority, active.size());
     {
@@ -590,11 +619,12 @@ int startupOwner(int argc, char** argv) {
     }
     require(descriptors() == active && FilesystemAuthority::productionActivationStatus() == -EOPNOTSUPP &&
         ComposefsGeneration::activationStatus() == -EOPNOTSUPP, "startup owner remains dormant with one idle root");
+    require(authority.close() == -EBUSY, "selected owner keeps its exact path context alive");
+    filesystem.reset();
     okay(authority.close(), "retire startup capability while mount remains instance-owned");
-    startupDirectories.reset();
     require(descriptors() == streams, "startup capability and child protocol descriptors retire");
     ordinaryIdentity(uid, gid);
-    printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"entry_count\":%zu,\"descriptors_retired\":true,\"idle_backing_descriptors\":1,\"explicit_guest_policy_enforced\":true,\"shared_paths_and_descriptions\":true,\"native_transition_completed\":true,\"signal_mask_restored\":true,\"typed_handoff_completed\":true,\"startup_owner_consumed\":true,\"child_reaped\":true,\"child_status\":0,\"launchd_access_denied\":true,\"instance_mount_namespace_preserved\":true,\"startup_coordinator_joined\":true,\"installed_selector_joined\":true,\"selector_invoked\":true,\"real_startup_directories_preserved\":true,\"coordinator_ready_guard_completed\":true,\"runtime_admitted\":false,\"production_startup\":false}}\n", checks, entries);
+    printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"entry_count\":%zu,\"descriptors_retired\":true,\"idle_backing_descriptors\":1,\"explicit_guest_policy_enforced\":true,\"shared_paths_and_descriptions\":true,\"native_transition_completed\":true,\"signal_mask_restored\":true,\"typed_handoff_completed\":true,\"startup_owner_consumed\":true,\"startup_filesystem_prepared\":true,\"legacy_declarations_unused\":true,\"initial_process_lifetime_verified\":true,\"child_reaped\":true,\"child_status\":0,\"launchd_access_denied\":true,\"instance_mount_namespace_preserved\":true,\"startup_coordinator_joined\":true,\"installed_selector_joined\":true,\"selector_invoked\":true,\"real_startup_directories_preserved\":true,\"coordinator_ready_guard_completed\":true,\"runtime_admitted\":false,\"production_startup\":false}}\n", checks, entries);
     return 0;
 }
 

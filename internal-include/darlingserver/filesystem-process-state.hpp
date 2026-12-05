@@ -5,7 +5,7 @@
 #include <darlingserver/filesystem-open-description.hpp>
 #include <array>
 
-namespace DarlingServer { class Process; class Thread; }
+namespace DarlingServer { class Process; class Thread; class StartupFilesystemIdentity; }
 namespace DarlingServer::Filesystem {
 
 // Internal development names, never native descriptors or public guest FDs.
@@ -37,6 +37,10 @@ class ProcessState {
 	};
 	FilesystemAuthority authority;
 	PathContext context;
+	// Only the closed Server startup join supplies this identity. It preserves
+	// one selected immutable origin through repeated check-in and exact exec
+	// completion; a development context cannot manufacture that provenance.
+	std::shared_ptr<const DarlingServer::StartupFilesystemIdentity> startupIdentity;
 	uint16_t mask = 0;
 	uint64_t attachment = 0, lastHandle = 0;
 	size_t handleLimit = 0, threadDirectoryLimit = 0;

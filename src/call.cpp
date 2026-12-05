@@ -418,9 +418,14 @@ void DarlingServer::Call::Checkin::processCall() {
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
+			// The selected startup image may bind only the parent's retained
+			// initial native child, using this already registered Process and
+			// Thread. Legacy startup is inert. Refusal must precede consuming a
+			// fork check-in or waking its parent; no inheritance is fabricated.
+			code = Server::sharedInstance().attachStartupFilesystem(thread);
 			// the process needs to know when the checkin occurs, in case it has a pending replacement
 			// and also to notify its parent about when the fork is complete
-			code = process->notifyCheckin(static_cast<Process::Architecture>(_header.architecture), _body.is_fork, thread->nsid() == process->nsid());
+			if (code == 0) code = process->notifyCheckin(static_cast<Process::Architecture>(_header.architecture), _body.is_fork, thread->nsid() == process->nsid());
 		} else {
 			code = -ESRCH;
 		}

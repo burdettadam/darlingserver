@@ -1445,7 +1445,8 @@ int main(int argc, char** argv) {
 	try {
 		DarlingServer::Message::initializeServerCredentials();
 		server = new DarlingServer::Server(prefix, std::move(startupDirectories),
-			std::move(preparedGeneration), std::move(preparedComposefsGeneration));
+			std::move(preparedGeneration), std::move(preparedComposefsGeneration),
+			composefsSelected ? &protectedStartupChild : nullptr);
 	} catch (...) {
 		protectedStartupChild.retire();
 		throw;

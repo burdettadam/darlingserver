@@ -37,6 +37,10 @@ int DarlingServer::Process::_filesystemAdmissionStatusLocked() const {
 int DarlingServer::Process::_captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const ProcessState>& output) {
 	if (!_developmentFilesystem) return 0;
 	if (int error = _filesystemAdmissionStatusLocked(); error) return error;
+	// The existing dormant reservation does not authenticate a native fork
+	// boundary for the selected startup child. Never turn a later check-in
+	// into fresh root/cwd/descriptor inheritance for that protected origin.
+	if (_developmentFilesystem->startupIdentity) return -EOPNOTSUPP;
 	for (const auto& entry : _developmentFilesystem->handles)
 		if (entry.reserved) return -EAGAIN;
 	// No authenticated forking Thread is supplied by this inactive protocol.
@@ -129,6 +133,9 @@ int DarlingServer::Process::detachDevelopmentFilesystem() {
 	{
 		std::unique_lock lock(_rwlock);
 		if (!_developmentFilesystem) return -ENXIO;
+		// Startup owns this binding for the Process lifetime. Development
+		// detach/rebind must not discard or replace the selected origin.
+		if (_developmentFilesystem->startupIdentity) return -EOPNOTSUPP;
 		// A selected operation may still use this exact session. Never replace
 		// its table/context while it is outside the Process lock.
 		if (_developmentFilesystem.use_count() != 1) return -EBUSY;
@@ -275,6 +282,10 @@ int DarlingServer::Process::developmentFilesystemUmask(const std::shared_ptr<Thr
 	std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
 	std::lock(lock, threadLock);
 	if (int error = _filesystemPublicationStatusLocked(operation); error) return error;
+	// Guest umask is still a native syscall. The readonly startup context has
+	// no imported guest creation mask and must not report its neutral field as
+	// the caller's umask. Output and retained state remain unchanged.
+	if (operation.session->startupIdentity) return -EOPNOTSUPP;
 	previous = operation.session->mask;
 	operation.session->mask = mask & 0777;
 	return 0;
@@ -378,6 +389,7 @@ int DarlingServer::Process::developmentFilesystemCreate(const std::shared_ptr<Th
 	ProcessOperation operation;
 	const bool relativeDirectory = directory && (path.empty() || path.front() != '/');
 	if (int error = _selectDevelopmentFilesystem(thread, relativeDirectory ? directory : nullptr, operation); error) return error;
+	if (operation.session->startupIdentity) return -EROFS;
 	size_t slot; uint64_t serial;
 	if (int error = _reserveDevelopmentHandle(operation, slot, serial); error) return error;
 	RecordedReference opened;
@@ -507,6 +519,7 @@ int DarlingServer::Process::developmentFilesystemMkdir(const std::shared_ptr<Thr
 	directory = relativeAnchor(path, directory);
 	ProcessOperation operation;
 	if (int error = _selectDevelopmentFilesystem(thread, directory, operation); error) return error;
+	if (operation.session->startupIdentity) return -EROFS;
 	RecordedReference created;
 	try { return PathResolver(operation.context).create(path, operation.credentials, Records::Kind::Directory, mode, "",
 		DataAccess::Read, created, directory ? &operation.object : nullptr); }
@@ -518,6 +531,7 @@ int DarlingServer::Process::developmentFilesystemSymlink(const std::shared_ptr<T
 	directory = relativeAnchor(path, directory);
 	ProcessOperation operation;
 	if (int error = _selectDevelopmentFilesystem(thread, directory, operation); error) return error;
+	if (operation.session->startupIdentity) return -EROFS;
 	RecordedReference created;
 	// Keep the authority's documented literal-link mode and target policy.
 	try { return PathResolver(operation.context).create(path, operation.credentials, Records::Kind::Symlink, 0777, target,

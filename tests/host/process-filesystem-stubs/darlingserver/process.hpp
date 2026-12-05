@@ -24,6 +24,7 @@ void dtape_task_retain(dtape_task_t*);
 void dtape_task_release(dtape_task_t*);
 
 namespace DarlingServer {
+class StartupFilesystem;
 using EternalID = uint64_t;
 constexpr EternalID EternalIDInvalid = std::numeric_limits<EternalID>::max();
 class Process: public std::enable_shared_from_this<Process> {
@@ -35,6 +36,9 @@ public:
 	bool _dead = false;
 	uint64_t identity = 7, _lastExecAttempt = 0, _activeExecAttempt = 0;
 	pid_t nativeID = 1901;
+	uint64_t namespaceID = 1;
+	enum class ForkCheckinState { NotForkChild, Pending, Complete };
+	ForkCheckinState _forkCheckinState = ForkCheckinState::NotForkChild;
 	bool _execReplacementReady = false;
 	unsigned execNotifications = 0;
 	std::shared_ptr<Filesystem::ReadableObject> _activeExecImage;
@@ -50,6 +54,7 @@ public:
 	}
 	uint64_t eternalID() const { return identity; }
 	pid_t id() const { return nativeID; }
+	uint64_t nsid() const { return namespaceID; }
 	void _notifyListeningKqchannels(uint32_t, int64_t) { ++execNotifications; }
 	int completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt);
 	int cancelExecCheckout(uint64_t processIdentity, ExecAttemptID attempt);
@@ -57,6 +62,7 @@ public:
 	int tryCaptureForkCredentials(std::shared_ptr<const ForkCredentials>& output);
 	std::shared_ptr<Thread> addThread(uint64_t nsid = 1, uint64_t eid = 11) {
 		auto thread = std::make_shared<Thread>(); thread->nativeNamespaceID = nsid; thread->identity = eid;
+		thread->nativeID = nativeID;
 		std::unique_lock lock(_rwlock); _threads[nsid] = thread; return thread;
 	}
 	bool closeOnExec(const Filesystem::DevelopmentHandle& handle) {

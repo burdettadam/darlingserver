@@ -1,0 +1,104 @@
+# Selected startup attachment to Process
+
+`process-startup-filesystem.cpp` connects the Server's already selected immutable
+context to the existing Process operation core. It adds no filesystem RPC,
+credential authority, descriptor transport or permission implementation.
+`DevelopmentHandle` remains an internal tuple, with no correspondence to a
+native or Darwin descriptor. Production activation continues to be unsupported.
+
+## Closed origin and registration
+
+The parent startup code has already cloned the initial native child and adopted
+its waiting pidfd before it opens the protected installation. `StartupFilesystem`
+duplicates that exact pidfd while the child is still waiting. It retains the
+original native PID, the actual captured immutable authority and a private shared
+identity. Neither a request field nor a caller-supplied `PathContext` can substitute
+another initial process or filesystem origin.
+
+The existing `Call::callFromMessage` validates the managed message envelope and
+SCM UID, registers the Process with the native PID reported by SCM credentials,
+initializes its task credentials, installs its lifetime monitor, and registers
+the Thread. An existing Process's native PID must match the message's native PID
+before Thread registration. The registered Thread must belong to that Process.
+`Call::Checkin` then invokes `Server::attachStartupFilesystem(thread)` before
+`notifyCheckin`. A refused selected attachment therefore cannot consume a pending
+fork check-in or wake its parent. Legacy startup returns success without creating
+an attachment and keeps the existing check-in behavior.
+
+The private Process join requires the same live task, Process lifetime descriptor
+and exact registered Thread used by ordinary filesystem admission. It locks the
+Process and Thread together with the existing deferred-lock pattern. First
+attachment requires both the native main-thread ID and the namespace main-thread
+ID, no constructor-bound fork state, no prior managed exec attempt and no prior
+attachment epoch. Outside these locks, the retained original child's pidfd must
+still be live and its native PID must equal this Process's native PID. Thus a
+reused numeric PID, a descendant or a guessed namespace PID is insufficient.
+
+This authenticates the Process through the existing managed transport and binds
+its initial main Thread through native discovery and exact registry membership.
+It does not establish independent per-message kernel caller-thread credentials.
+That remains a separate boundary for future public operations.
+
+## Preparation, repetition and lifecycle
+
+The shared authority revalidates its selected root and current confinement before
+returning the private context. `ProcessState::prepare` validates root and cwd and
+allocates the existing bounded table outside Process and Thread locks. The new
+join imports no host descriptor and performs no root lookup from a supplied path.
+Publication rechecks Process/Thread lifetime, the exact registered Thread identity,
+the managed exec sequence and attachment sequence under the paired locks.
+
+A repeated check-in with the same private startup identity preserves the entire
+current session. It does not reset cwd, per-thread cwd, serials, open descriptions,
+cursor positions or descriptor flags. Concurrent initial check-ins can acknowledge
+the one session already published for that same origin. An unrelated development
+attachment or a different startup owner is never silently replaced. A delayed
+candidate after an intervening checkout, including a cancelled one, is refused.
+
+The selected context is read-only. Its zero mask field is an unused internal
+value, not an imported guest umask. Guest umask still uses its existing native
+route; the internal startup-bound umask method returns `EOPNOTSUPP` without
+writing its previous-value output. Regular-file creation, mkdir and symlink
+return `EROFS` before using a creation mask. Other metadata and data mutations
+remain subject to the shared immutable authority. Task real/effective IDs and
+Process supplementary groups are sampled by the existing operation selector on
+each read/open/path operation, so attachment does not freeze credentials.
+
+The development detach method refuses startup-bound state. Process death and
+the existing exact successful exec completion retain their normal retirement
+rules. Successful exec preserves the Process context and surviving open
+descriptions while retiring close-on-exec entries and predecessor Thread cwd
+overrides. Repeated post-completion check-in can preserve that same origin;
+pending checkout or active replacement still refuses admission.
+
+The current native fork protocol does not carry the coherent Process filesystem
+snapshot. The new join refuses fork-child attachment and the dormant development
+fork reservation refuses startup-bound captures. It does not fabricate a fresh
+child cwd, mask or descriptor table. Enabling descendants requires an actual
+authenticated fork-boundary join and complete descriptor inheritance.
+
+## Verification boundaries
+
+The existing Process component tests still compile `process-filesystem.cpp` and
+the shared credential/path/authority implementation. The startup join lives in
+a separate translation unit so those ordinary development controls do not need
+to link a protected startup owner or manufacture one from a development context.
+
+`tests/run-exec-attempts.sh` compiles the actual `Call::Checkin` body with a bounded
+Server selection seam. Its controls verify that a selection error is returned
+before a pending fork transition changes or wakes its parent, that the exact
+registered Thread reaches the Server, and that an expired caller never reaches
+selection. The existing legacy fork/exec controls continue through an inert
+Server selection. These controls prove handler ordering, not protected capture
+or a linked Server runtime.
+
+The native selected-image fixture must construct `StartupFilesystem` from the
+actual capture and waiting-child guard, exercise the actual new Process method,
+and retain the existing real backing/confinement controls. A linked Server test
+must separately exercise the generated check-in and credential protocol with
+actual registry, Thread and task initialization. An internal observer's successful
+open/read through that Process is still not a Darwin `open`/`read` syscall result.
+The guest wrappers continue to use native descriptors. Public activation needs
+coherent descriptor allocation/classification, origin selection, dup/close,
+fork/exec, import/export and mappings; the internal tuple must never be exported
+as if it were a guest descriptor or an unrestricted native file descriptor.
