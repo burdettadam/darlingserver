@@ -56,6 +56,11 @@ struct RecordedStatus {
 	// always supplies the actual backing observation. No birth-time or
 	// guest flags/device/inode value is inferred from it.
 	std::optional<BackingStatObservations> backing = std::nullopt;
+	// One-based ordinal in the validated, strictly key-ordered read-only
+	// record set. Hard-link aliases share it. Meaningful only with this exact
+	// key set and volume/generation domain; not a public inode or a promise of
+	// stability across remounts. Mutable records cannot use a shifting rank.
+	std::optional<uint64_t> readOnlyObjectOrdinal = std::nullopt;
 };
 enum class ComponentState { ActiveDevelopment, Poisoned, Closed };
 enum class CloseStatus { NotAttempted, ReferencesOutstanding, FailedBeforeRename,

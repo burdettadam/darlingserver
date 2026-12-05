@@ -150,6 +150,8 @@ static void dataAndLinks(const std::string& base) {
 	okay(a.lookup(root, "alias", owner, alias), "lookup real alias"); okay(a.lookup(root, "symbol", owner, symlink), "lookup symbol");
 	auto initial = status(a, data); auto sym = status(a, symlink);
 	check(initial.key == status(a, alias).key && initial.logicalLinks == 2, "actual aliases share complete native key and one explicit record");
+	check(!initial.readOnlyObjectOrdinal && !status(a, alias).readOnlyObjectOrdinal,
+		"mutable records do not expose shifting rank as identity");
 	struct stat observed{};
 	require(fstat(nativeHeld.fd(), &observed) == 0, "observe admitted file");
 	check(backingMatches(initial, observed) && backingMatches(status(a, alias), observed) &&
@@ -255,6 +257,41 @@ static void creationAndNamespace(const std::string& base) {
 	root.reset(); directory.reset(); child.reset(); file.reset(); symbol.reset(); target.reset(); empty.reset(); owned.reset(); reopened.reset();
 	okay(a.close(), "namespace close");
 }
+static void readonlyOrdinals(const std::string& base) {
+	Fixture f(base, "readonly-ordinals");
+	f.file("first", "one"); f.alias("first", "alias"); f.file("second", "two");
+	f.dir("directory"); f.symlink("literal", "first");
+	FilesystemAuthority a; okay(f.admit(a, {}, volume(true)), "readonly ordinal authority");
+	RecordedReference root; okay(a.root(root), "ordinal root");
+	std::vector<RecordedStatus> distinct{status(a, root)};
+	for (const char* name : {"first", "second", "directory", "literal"}) {
+		RecordedReference object; okay(a.lookup(root, name, credentials(), object), "ordinal member");
+		distinct.push_back(status(a, object));
+	}
+	RecordedReference alias; okay(a.lookup(root, "alias", credentials(), alias), "ordinal hard alias");
+	auto aliasStatus = status(a, alias);
+	check(aliasStatus.key == distinct[1].key && aliasStatus.readOnlyObjectOrdinal &&
+		aliasStatus.readOnlyObjectOrdinal == distinct[1].readOnlyObjectOrdinal,
+		"hard aliases share one ordinal and complete key");
+	std::sort(distinct.begin(), distinct.end(), [](const auto& left, const auto& right) {
+		return left.key < right.key;
+	});
+	bool ordered = true;
+	for (size_t i = 0; i < distinct.size(); ++i)
+		ordered = ordered && distinct[i].readOnlyObjectOrdinal == std::optional<uint64_t>(i + 1);
+	check(ordered, "read-only ordinal is the nonzero rank in the complete canonical key set");
+	check(a.remove(root, "first", credentials(), false) == -EROFS &&
+		status(a, alias).readOnlyObjectOrdinal == aliasStatus.readOnlyObjectOrdinal,
+		"refused mutation leaves read-only identity unchanged");
+	root.reset(); alias.reset(); okay(a.close(), "ordinal close");
+	FilesystemAuthority resumed; okay(f.resume(resumed, {}, volume(true)), "resume exact ordinal set");
+	okay(resumed.root(root), "resumed ordinal root");
+	okay(resumed.lookup(root, "alias", credentials(), alias), "resumed alias");
+	auto again = status(resumed, alias);
+	check(again.key == aliasStatus.key && again.readOnlyObjectOrdinal == aliasStatus.readOnlyObjectOrdinal,
+		"exact resumed canonical record set preserves hard-alias ordinal");
+	root.reset(); alias.reset(); okay(resumed.close(), "resumed ordinal close");
+}
 static void readonlyAndForeign(const std::string& base) {
 	Fixture f(base, "readonly"); f.file("file", "native"); FilesystemAuthority a; okay(f.admit(a, {}, volume(true)), "read-only component");
 	RecordedReference root, file, output; okay(a.root(root), "read-only root"); okay(a.lookup(root, "file", credentials(), file), "read-only file");
@@ -269,7 +306,8 @@ static void readonlyAndForeign(const std::string& base) {
 	const auto prior = unchanged;
 	const auto native = nativeStat(f.root.fd(), "file");
 	check(a.status(foreign, unchanged) == -EBADF && unchanged.logicalLinks == 777 &&
-		unchanged.key == prior.key && unchanged.metadata == prior.metadata && backingMatches(unchanged, native) &&
+		unchanged.key == prior.key && unchanged.metadata == prior.metadata &&
+		unchanged.readOnlyObjectOrdinal == prior.readOnlyObjectOrdinal && backingMatches(unchanged, native) &&
 		a.lookup(foreign, "file", credentials(), output) == -EBADF,
 		"references cannot cross component authority despite equal configured volume IDs");
 	root.reset(); file.reset(); okay(a.close(), "read-only close");
@@ -396,7 +434,7 @@ int main(int argc, char** argv) {
 	try {
 		if (argc == 3) return resumeChild(argv[2]);
 		nativeCapability(argv[1]); admission(argv[1]); permissions(argv[1]); dataAndLinks(argv[1]); creationAndNamespace(argv[1]);
-		readonlyAndForeign(argv[1]); mutationFailures(argv[1]); closeFailures(argv[1]); restartAndExternalMismatch(argv[1]); serialWrites(argv[1]);
+		readonlyOrdinals(argv[1]); readonlyAndForeign(argv[1]); mutationFailures(argv[1]); closeFailures(argv[1]); restartAndExternalMismatch(argv[1]); serialWrites(argv[1]);
 	} catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
 	return finish("filesystem authority actual-native component");
 }

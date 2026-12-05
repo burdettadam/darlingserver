@@ -588,6 +588,12 @@ int FilesystemAuthority::status(const RecordedReference& object, RecordedStatus&
 			native.st_blocks, native.st_blksize};
 		RecordedStatus candidate{node->key, value.metadata, value.logicalLinks,
 			static_cast<uint64_t>(native.st_size), backing};
+		// Reuse the index in the validated, unchanged canonical read-only
+		// vector under the existing authority lock. No separate identity table
+		// or truncated hash of the opaque key.
+		if (_state->configuration.readOnly)
+			candidate.readOnlyObjectOrdinal =
+				static_cast<uint64_t>(&value - _state->snapshot.records.data()) + 1;
 		output = std::move(candidate); return 0;
 	});
 }
