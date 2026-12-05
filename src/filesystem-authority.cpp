@@ -173,6 +173,7 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 	// Process-local reporting identity, deliberately not serialized as part
 	// of the authority record store. Shared by copies of the authority.
 	std::optional<int32_t> readOnlyGuestDevice;
+	bool issuedReference = false;
 	Snapshot snapshot;
 	Store store;
 	FD rootDirectory, stagingDirectory;
@@ -223,7 +224,9 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 		output = value._reference->node; return 0;
 	}
 	std::shared_ptr<AuthorityReference> makeReference(const std::shared_ptr<Node>& node, FD data = FD(), DataAccess access = DataAccess::Read) {
-		return std::make_shared<AuthorityReference>(shared_from_this(), node, std::move(data), access);
+		auto reference = std::make_shared<AuthorityReference>(shared_from_this(), node, std::move(data), access);
+		issuedReference = true;
+		return reference;
 	}
 	int capture(int borrowed, std::shared_ptr<Node>& output) {
 		FD owned(fcntl(borrowed, F_DUPFD_CLOEXEC, 0)); if (owned.fd() < 0) return -errno;
@@ -564,7 +567,7 @@ int FilesystemAuthority::bindReadonlyGuestDevice(int32_t device) {
 			return *_state->readOnlyGuestDevice == device ? 0 : -EBUSY;
 		// Do not change the reporting identity while an object or path
 		// context from this authority can already be observed.
-		if (_state->issued.load()) return -EBUSY;
+		if (_state->issuedReference) return -EBUSY;
 		_state->readOnlyGuestDevice = device;
 		return 0;
 	});

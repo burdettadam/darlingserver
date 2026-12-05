@@ -307,7 +307,12 @@ static void readonlyOrdinals(const std::string& base) {
 	check(!status(resumed, root).readOnlyGuestIdentity &&
 		resumed.bindReadonlyGuestDevice(-87) == -EBUSY,
 		"resume does not persist the device or allow assignment with a live reference");
-	root.reset(); okay(resumed.bindReadonlyGuestDevice(-87), "explicit resumed assignment");
+	root.reset();
+	check(resumed.bindReadonlyGuestDevice(-87) == -EBUSY,
+		"retiring references does not reopen the initial device-assignment boundary");
+	okay(resumed.close(), "close observed unassigned authority");
+	okay(f.resume(resumed, {}, volume(true)), "new exact authority for explicit device assignment");
+	okay(resumed.bindReadonlyGuestDevice(-87), "explicit resumed assignment");
 	okay(resumed.root(root), "resumed ordinal root");
 	okay(resumed.lookup(root, "alias", credentials(), alias), "resumed alias");
 	auto again = status(resumed, alias);
