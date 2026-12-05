@@ -318,6 +318,107 @@ void readonlyLeaseEntryRetirement(const std::string& base, ComponentVolume confi
 	okay(authority.close(), "retirement authority close");
 }
 
+void nativePipePublicationAndRetirement(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "native-pipe-publication"); fixture.file("data", "DATA");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "native pipe authority");
+	Task task;
+	FD reader(open("/dev/null", O_RDONLY | O_CLOEXEC)), writer(open("/dev/null", O_WRONLY | O_CLOEXEC));
+	require(reader.fd() >= 0 && writer.fd() >= 0, "native pipe output sentinels");
+	const int oldReader = reader.fd(), oldWriter = writer.fd();
+	{
+		Process process(&task.value); auto thread = process.addThread();
+		check(process.createNativePipe(thread, reader, writer) == -ENXIO && reader.fd() == oldReader && writer.fd() == oldWriter,
+			"native pipe creation requires a selected attachment and preserves both endpoint outputs");
+		check(process.createNativePipe(thread, reader, reader) == -EINVAL && reader.fd() == oldReader,
+			"Process pipe creation rejects overlapping ownership destinations");
+		okay(process.attachDevelopmentFilesystem(context(authority), 0022, 1), "native pipe refusal context");
+		check(process.createNativePipe(thread, reader, writer) == -EOPNOTSUPP && reader.fd() == oldReader && writer.fd() == oldWriter,
+			"development attachment alone cannot activate server-created ordinary pipe routing");
+		check(process.createNativePipe({}, reader, writer) == -ESRCH,
+			"native pipe creation requires its exact live Thread");
+		process._pendingExecAttempts.emplace(1, 0);
+		check(process.createNativePipe(thread, reader, writer) == -EBUSY,
+			"a pending image replacement prevents new ordinary pipe publication");
+		process._pendingExecAttempts.clear(); process.lifetimeWriter.reset();
+		check(process.createNativePipe(thread, reader, writer) == -ESRCH,
+			"native Process lifetime termination prevents pipe creation before registry cleanup");
+	}
+	for (int scenario = 0; scenario < 4; ++scenario) {
+		Process process(&task.value); auto thread = process.addThread();
+		okay(process.attachDevelopmentFilesystem(context(authority), 0022, 1), "native pipe staged refusal context");
+		const size_t before = descriptors();
+		int result = process.stagedNativePipeRefusal(thread, [&] {
+			if (scenario == 1) { std::unique_lock lock(process._rwlock); ++process._lastExecAttempt; }
+			if (scenario == 2) { std::unique_lock lock(thread->_rwlock); thread->_dead = true; }
+			if (scenario == 3) { std::unique_lock lock(process._rwlock); process._dead = true; }
+		}, reader, writer);
+		check(result == (scenario == 0 ? -EOPNOTSUPP : scenario == 1 ? -ESTALE : -ESRCH) &&
+			reader.fd() == oldReader && writer.fd() == oldWriter && descriptors() == before,
+			"a final publication refusal retires both prepared endpoints and pin while preserving both caller owners");
+		okay(process.detachDevelopmentFilesystem(), "a failed pipe publication releases its reserved slot and session reference");
+	}
+	{
+		Process process(&task.value); auto thread = process.addThread();
+		okay(process.attachDevelopmentFilesystem(context(authority), 0022, 1), "native pipe retirement context");
+		DevelopmentHandle handle;
+		okay(process.developmentFilesystemOpen(thread, "/data", DataAccess::Read, false, handle), "native pipe retirement reservation");
+		FD endpointReader, endpointWriter;
+		auto provenance = process.retirementOnlyNativePipe(handle, endpointReader, endpointWriter);
+		ReadonlyDescriptorDisposition route = ReadonlyDescriptorDisposition::Managed;
+		check(process.readonlyFilesystemClassify(thread, endpointReader.fd(), route) == -EOPNOTSUPP &&
+			process.readonlyFilesystemClassify(thread, endpointWriter.fd(), route) == -EOPNOTSUPP &&
+			route == ReadonlyDescriptorDisposition::Managed,
+			"a retirement-only positive origin cannot manufacture selected startup admission");
+		check(process.developmentFilesystemClose(thread, handle) == -EBADF &&
+			process.developmentFilesystemSetCloseOnExec(thread, handle, true) == -EBADF,
+			"native provenance is neither a guessed development handle nor a mutable descriptor-table flag");
+		std::shared_ptr<const ProcessState> inherited;
+		int inheritance;
+		{ std::unique_lock lock(process._rwlock); inheritance = process._captureDevelopmentFilesystemForForkLocked(inherited); }
+		check(inheritance == -EOPNOTSUPP && !inherited,
+			"native pipe provenance cannot acquire an unauthenticated fork inheritance route");
+		Process foreign(&task.value); auto foreignThread = foreign.addThread();
+		check(foreign.readonlyFilesystemClassify(foreignThread, endpointReader.fd(), route) == -EBADF &&
+			foreign.readonlyFilesystemClassify(foreignThread, endpointWriter.fd(), route) == -EBADF,
+			"native endpoint possession does not import another Process's positive provenance");
+		FD alias(dup(endpointWriter.fd())); require(alias.fd() >= 0, "native provenance retirement alias");
+		endpointWriter = FD{};
+		DevelopmentHandle replacement{9, 8, 7};
+		check(process.developmentFilesystemOpen(thread, "/data", DataAccess::Read, false, replacement) == -EMFILE,
+			"a native pipe consumes one of the existing bounded Process slots");
+		alias = FD{}; char byte;
+		check(read(endpointReader.fd(), &byte, 1) == 0 && !provenance.expired(),
+			"ordinary EOF does not imply or trigger provenance retirement");
+		endpointReader = FD{};
+		check(process.developmentFilesystemOpen(thread, "/data", DataAccess::Read, false, replacement) == -EMFILE &&
+			!provenance.expired(), "final endpoint close retains the explicitly bounded identity slot");
+		check(!process.closeOnExec(handle), "retirement control deliberately leaves its entry close-on-exec flag clear");
+		process._lastExecAttempt = 1; process._activeExecAttempt = 1; process._execReplacementReady = true;
+		check(process.completeExecReplacement(process.eternalID(), 1) == 0 && provenance.expired(),
+			"exact image retirement releases native provenance independently of endpoint descriptor flags");
+		check(process.developmentFilesystemOpen(thread, "/data", DataAccess::Read, false, replacement) == 0 &&
+			replacement.serial > handle.serial, "retired native provenance frees capacity without reusing its serial");
+		closeHandle(process, thread, replacement); okay(process.detachDevelopmentFilesystem(), "retire native pipe context");
+	}
+	std::weak_ptr<NativePipe> retired;
+	FD remainingReader, remainingWriter;
+	{
+		Process process(&task.value); auto thread = process.addThread();
+		okay(process.attachDevelopmentFilesystem(context(authority), 0022, 1), "native pipe Process lifetime context");
+		DevelopmentHandle handle;
+		okay(process.developmentFilesystemOpen(thread, "/data", DataAccess::Read, false, handle), "native pipe Process lifetime reservation");
+		retired = process.retirementOnlyNativePipe(handle, remainingReader, remainingWriter);
+		process._dead = true;
+		ReadonlyDescriptorDisposition route = ReadonlyDescriptorDisposition::Managed;
+		check(process.readonlyFilesystemClassify(thread, remainingReader.fd(), route) == -ESRCH &&
+			route == ReadonlyDescriptorDisposition::Managed, "Process death withdraws ordinary pipe routing before table disposal");
+	}
+	check(retired.expired() && write(remainingWriter.fd(), "x", 1) == 1,
+		"Process disposal releases its identity pin without owning the surviving endpoint references");
+	char byte;
+	check(read(remainingReader.fd(), &byte, 1) == 1 && byte == 'x', "native pipe I/O survives provenance owner retirement");
+}
+
 void ordinary(const std::string& base, ComponentVolume config) {
 	Fixture fixture(base, "process-ordinary"); fixture.dir("work");
 	fixture.file("work/data", "DATA", metadata(Kind::Regular, 101, 201, 06755));
@@ -1090,6 +1191,7 @@ int main(int argc, char** argv) {
 			readonlyClassification(argv[1], config);
 			readonlyPreparedPublication(argv[1], config);
 			readonlyLeaseEntryRetirement(argv[1], config);
+			nativePipePublicationAndRetirement(argv[1], config);
 			ordinary(argv[1], config); pathnameOperations(argv[1], config); pairedAnchorAdmission(argv[1], config);
 			truncateDescriptions(argv[1], config); limitsAndIsolation(argv[1], config); coherentRetry(argv[1], config);
 			publicationAndFailures(argv[1], config); retainedThreadLifetime(argv[1], config);

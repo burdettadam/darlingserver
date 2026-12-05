@@ -1105,6 +1105,11 @@ calls = [
 		('writer', '@fd'),
 		('flags', 'uint32_t'),
 	], [], BOUNDED_CALL),
+	# Owned native origin only: no descriptor import or client identity claim.
+	('native_pipe_create', [], [
+		('reader', '@fd'),
+		('writer', '@fd'),
+	], BOUNDED_CALL),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
@@ -2007,6 +2012,12 @@ for call in calls:
 
 	# define the RPC call wrapper function
 	if bounded:
+		# Publishing two descriptors into one storage location would lose an
+		# owner. Refuse before sending; null outputs still explicitly discard.
+		reply_fds = [param for param in reply_parameters if is_fd(param)]
+		for first_index, first in enumerate(reply_fds):
+			for second in reply_fds[first_index + 1:]:
+				library_source.write("\tif (out_" + first[0] + " && out_" + first[0] + " == out_" + second[0] + ") return dserver_rpc_hooks_get_bad_message_status();\n")
 		for param in call_parameters:
 			if is_inline_bytes(param):
 				library_source.write("\tif (" + param[2] + " > " + str(inline_bytes_capacity(param)) + "U || (" + param[2] + " != 0 && !" + param[0] + ")) return dserver_rpc_hooks_get_bad_message_status();\n")

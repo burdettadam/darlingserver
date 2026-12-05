@@ -30,7 +30,7 @@ source = Path(sys.argv[1]).read_text().replace('\\\n', '\n')
 classes = []
 for name in ('ReadonlyFilesystemStatus', 'ReadonlyFilesystemOpen', 'ReadonlyFilesystemReadAt',
              'ReadonlyFilesystemClassify', 'ReadonlyFilesystemRead', 'ReadonlyFilesystemSeek',
-             'ReadonlyFilesystemDescribe', 'ReadonlyFilesystemSetFlags'):
+             'ReadonlyFilesystemDescribe', 'ReadonlyFilesystemSetFlags', 'NativePipeCreate'):
     first = source.index('class Call::' + name + ':')
     opening = source.index('{', first)
     depth, end = 1, opening + 1
@@ -50,7 +50,8 @@ sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
     DarlingServer::Call::ReadonlyFilesystemRead::processCall \
     DarlingServer::Call::ReadonlyFilesystemSeek::processCall \
     DarlingServer::Call::ReadonlyFilesystemDescribe::processCall \
-    DarlingServer::Call::ReadonlyFilesystemSetFlags::processCall > "$work/readonly-methods.inc"
+    DarlingServer::Call::ReadonlyFilesystemSetFlags::processCall \
+    DarlingServer::Call::NativePipeCreate::processCall > "$work/readonly-methods.inc"
 python3 -I "$root/tests/host/extract-function.py" "$source_root/src/call.cpp" "$work/call.inc"
 set -- -std=c++17 -g -O1 -Wall -Wextra -Werror -pthread \
     -I"$work/include" -I"$source_root/include" -I"$source_root/internal-include" -I"$root/tests/host"

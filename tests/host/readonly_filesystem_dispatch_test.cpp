@@ -29,11 +29,16 @@
 
 static bool failNextAllocation = false;
 static bool failRightsAllocation = false;
+static unsigned failRightsCountdown = 0;
 static int watchedWriter = -1;
 static unsigned writerCloses = 0;
+static int watchedReader = -1;
+static unsigned readerCloses = 0;
 extern "C" void* __real_malloc(size_t);
 extern "C" int __real_close(int);
 extern "C" void* __wrap_malloc(size_t size) {
+    if (failRightsCountdown && size == CMSG_SPACE(sizeof(ucred)) + CMSG_SPACE(sizeof(int)) &&
+        --failRightsCountdown == 0) { errno = ENOMEM; return nullptr; }
     if (failRightsAllocation && size == CMSG_SPACE(sizeof(ucred)) + CMSG_SPACE(sizeof(int))) {
         failRightsAllocation = false; errno = ENOMEM; return nullptr;
     }
@@ -41,6 +46,7 @@ extern "C" void* __wrap_malloc(size_t size) {
 }
 extern "C" int __wrap_close(int descriptor) {
     if (descriptor >= 0 && descriptor == watchedWriter) ++writerCloses;
+    if (descriptor >= 0 && descriptor == watchedReader) ++readerCloses;
     return __real_close(descriptor);
 }
 __attribute__((noinline)) void* operator new(size_t size) {
@@ -55,10 +61,10 @@ namespace DarlingServer {
 struct Thread;
 struct Process {
     int statusCode = 0, openCode = 0, readCode = 0;
-    int classifyCode = 0, seekCode = 0, describeCode = 0, flagsCode = 0;
+    int classifyCode = 0, seekCode = 0, describeCode = 0, flagsCode = 0, pipeCode = 0;
     int exception = 0, allocationFailure = 0, sourceWriter = -1;
     unsigned statusCalls = 0, openCalls = 0, readCalls = 0;
-    unsigned classifyCalls = 0, sequentialCalls = 0, seekCalls = 0, describeCalls = 0, flagsCalls = 0;
+    unsigned classifyCalls = 0, sequentialCalls = 0, seekCalls = 0, describeCalls = 0, flagsCalls = 0, pipeCalls = 0;
     uint64_t observedOffset = 0;
     uint64_t sharedOffset = 12, soughtOffset = 31;
     int64_t observedDisplacement = 0;
@@ -133,6 +139,18 @@ struct Process {
         if (!flagsCode) sharedFlags = flags;
         return flagsCode;
     }
+    int createNativePipe(const std::shared_ptr<Thread>& thread, FD& reader, FD& writer) {
+        ++pipeCalls; observedThread = thread;
+        int descriptors[2];
+        if (pipe2(descriptors, O_CLOEXEC)) throw std::system_error(errno, std::generic_category());
+        reader = FD(descriptors[0]); writer = FD(descriptors[1]);
+        watchedReader = reader.fd(); watchedWriter = writer.fd(); readerCloses = writerCloses = 0;
+        throwRequested();
+        if (allocationFailure == 1) failNextAllocation = true;
+        if (allocationFailure == 2) failRightsAllocation = true;
+        if (allocationFailure == 4) failRightsCountdown = 2;
+        return pipeCode;
+    }
 };
 struct Call;
 static std::optional<Message> delivered;
@@ -153,7 +171,7 @@ struct NullLog {
 struct Call {
     enum class Number { ReadonlyFilesystemStatus, ReadonlyFilesystemOpen, ReadonlyFilesystemReadAt,
         ReadonlyFilesystemClassify, ReadonlyFilesystemRead, ReadonlyFilesystemSeek,
-        ReadonlyFilesystemDescribe, ReadonlyFilesystemSetFlags };
+        ReadonlyFilesystemDescribe, ReadonlyFilesystemSetFlags, NativePipeCreate };
     std::weak_ptr<Thread> _thread;
     Address _replyAddress;
     dserver_rpc_callhdr_t _header;
@@ -173,6 +191,7 @@ struct Call {
     class ReadonlyFilesystemSeek;
     class ReadonlyFilesystemDescribe;
     class ReadonlyFilesystemSetFlags;
+    class NativePipeCreate;
 };
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
@@ -206,7 +225,7 @@ struct Fixture {
         thread->owner = process; process->sourceWriter = pipe[1];
     }
     ~Fixture() {
-        delivered.reset(); process->observedThread.reset(); watchedWriter = -1;
+        delivered.reset(); process->observedThread.reset(); watchedWriter = watchedReader = -1;
         close(pipe[0]); close(pipe[1]);
     }
 };
@@ -332,7 +351,7 @@ static void basicAndMissingThread() {
         "a pending-call status refusal publishes no successful capability values");
     status->processCall(); auto available = reply<dserver_rpc_reply_readonly_filesystem_status_t>();
     CHECK(available.header.code == 0 && available.body.protocol_version == 1 && available.body.path_capacity == 4096 &&
-        available.body.read_limit == 4096 && available.body.capabilities == 255,
+        available.body.read_limit == 4096 && available.body.capabilities == 511,
         "the actual status handler publishes transport availability only after the Process operation succeeds");
     fixture.process->observedThread.reset(); fixture.thread.reset();
     open->processCall(); expectOpenError(-ESRCH, "a vanished managed Thread cannot perform an open");
@@ -541,11 +560,68 @@ static void nextBasicAndMissingThread() {
         fixture.process->describeCalls == 0 && fixture.process->flagsCalls == 0,
         "no next-slice operation can enter the Process without its selected Thread");
 }
+static void nativePipeDispatch() {
+    Fixture fixture;
+    dserver_rpc_call_native_pipe_create_t request{}; request.header.number = dserver_callnum_native_pipe_create;
+    auto call = construct<Call::NativePipeCreate>(fixture.thread, request);
+    const unsigned before = fdCount();
+    call->processCall(); auto wire = reply<dserver_rpc_reply_native_pipe_create_t>();
+    auto descriptors = delivered->descriptors();
+    CHECK(wire.header.code == 0 && wire.body.reader == 0 && wire.body.writer == 1 && descriptors.size() == 2 &&
+        (fcntl(descriptors[0], F_GETFL) & O_ACCMODE) == O_RDONLY &&
+        (fcntl(descriptors[1], F_GETFL) & O_ACCMODE) == O_WRONLY &&
+        (fcntl(descriptors[0], F_GETFD) & FD_CLOEXEC) && (fcntl(descriptors[1], F_GETFD) & FD_CLOEXEC),
+        "the real creation handler transfers both endpoint owners in canonical reader/writer order");
+    CHECK(fixture.process->pipeCalls == 1 && fixture.process->observedThread == fixture.thread &&
+        readerCloses == 0 && writerCloses == 0, "native creation uses the authenticated selected Process exactly once");
+    delivered.reset();
+    CHECK(readerCloses == 1 && writerCloses == 1 && fdCount() == before,
+        "retiring the generated reply releases both transferred endpoint owners exactly once");
+    for (int code : {-EMFILE, -EOPNOTSUPP, 1}) {
+        fixture.process->pipeCode = code; call->processCall(); wire = reply<dserver_rpc_reply_native_pipe_create_t>();
+        CHECK(wire.header.code == (code > 0 ? -EIO : code) && wire.body.reader == -1 && wire.body.writer == -1 &&
+            delivered->descriptors().empty() && readerCloses == 1 && writerCloses == 1 && fdCount() == before,
+            "creation refusals close any prepared endpoints and publish only a canonical two-index error");
+        delivered.reset();
+    }
+    fixture.process->pipeCode = 0;
+    for (int exception : {1, 2, 3}) {
+        fixture.process->exception = exception; call->processCall(); wire = reply<dserver_rpc_reply_native_pipe_create_t>();
+        CHECK(wire.header.code == (exception == 1 ? -ENOMEM : exception == 2 ? -EPERM : -EIO) &&
+            wire.body.reader == -1 && wire.body.writer == -1 && delivered->descriptors().empty() &&
+            readerCloses == 1 && writerCloses == 1 && fdCount() == before,
+            "every backend exception retires both prepared pipe owners without publishing a partial result");
+        delivered.reset();
+    }
+    fixture.process->exception = 0; call->sendBasicReply(-EAGAIN); wire = reply<dserver_rpc_reply_native_pipe_create_t>();
+    CHECK(wire.header.code == -EAGAIN && wire.body.reader == -1 && wire.body.writer == -1 && delivered->descriptors().empty(),
+        "pending creation refusal carries neither endpoint");
+    fixture.process->observedThread.reset(); fixture.thread.reset(); call->processCall();
+    wire = reply<dserver_rpc_reply_native_pipe_create_t>();
+    CHECK(wire.header.code == -ESRCH && wire.body.reader == -1 && wire.body.writer == -1 && delivered->descriptors().empty(),
+        "vanished authenticated Thread cannot enter native pipe creation");
+}
+static void nativePipeReplyFailures() {
+    for (int failure : {1, 2, 4, 3}) {
+        Fixture fixture;
+        dserver_rpc_call_native_pipe_create_t request{}; request.header.number = dserver_callnum_native_pipe_create;
+        auto call = construct<Call::NativePipeCreate>(fixture.thread, request);
+        fixture.process->allocationFailure = failure; fixture.thread->failDelivery = failure == 3;
+        const unsigned before = fdCount(); bool threw = false;
+        try { call->processCall(); } catch (const std::exception&) { threw = true; }
+        failNextAllocation = false; failRightsAllocation = false; failRightsCountdown = 0;
+        CHECK(threw && !delivered && readerCloses == 1 && writerCloses == 1 &&
+            fcntl(watchedReader, F_GETFD) < 0 && fcntl(watchedWriter, F_GETFD) < 0 && fdCount() == before &&
+            fixture.process->pipeCalls == 1,
+            "buffer first-right second-right and delivery failures close both owners exactly once without replay");
+    }
+}
 int main() {
     alarm(30); const unsigned before = fdCount();
     openDispatch(); malformedPaths(); readDispatch(); basicAndMissingThread(); replyFailureOwnership();
     sequentialDispatch(); classificationDispatch(); seekDispatch(); descriptionAndFlagsDispatch();
     committedReplyFailure(); nextBasicAndMissingThread();
+    nativePipeDispatch(); nativePipeReplyFailures();
     CHECK(fdCount() == before, "all actual Message/generated dispatch controls restore their descriptor count");
     std::printf("readonly filesystem dispatch controls: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

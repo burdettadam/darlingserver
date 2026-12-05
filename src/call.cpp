@@ -804,6 +804,23 @@ void DarlingServer::Call::ReadonlyFilesystemSetFlags::processCall() {
 	_sendReply(code > 0 ? -EIO : code);
 };
 
+void DarlingServer::Call::NativePipeCreate::processCall() {
+	int code = -ESRCH;
+	FD reader, writer;
+	try {
+		if (auto thread = _thread.lock()) {
+			if (auto process = thread->process()) code = process->createNativePipe(thread, reader, writer);
+		}
+		if (code == 0 && (!reader || !writer || reader.fd() == writer.fd())) code = -EIO;
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { code = -EIO; }
+	// Generated FD owners precede reply allocation. Both endpoint references
+	// close on failed serialization/queue delivery; the bounded O_PATH record
+	// may remain committed until Process retirement, without retaining I/O.
+	_sendReply(code > 0 ? -EIO : code, std::move(reader), std::move(writer));
+};
+
 void DarlingServer::Call::VchrootPath::processCall() {
 	int code = 0;
 	size_t fullLength = 0;

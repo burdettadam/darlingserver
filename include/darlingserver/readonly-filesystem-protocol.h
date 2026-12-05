@@ -16,6 +16,7 @@
 #define DSERVER_READONLY_FILESYSTEM_CAP_DESCRIPTION_STATUS UINT32_C(32)
 #define DSERVER_READONLY_FILESYSTEM_CAP_STATUS_FLAGS UINT32_C(64)
 #define DSERVER_READONLY_FILESYSTEM_CAP_CLASSIFY UINT32_C(128)
+#define DSERVER_READONLY_FILESYSTEM_CAP_NATIVE_PIPE_CREATE UINT32_C(256)
 #define DSERVER_READONLY_FILESYSTEM_CAPABILITIES \
     (DSERVER_READONLY_FILESYSTEM_CAP_INERT_WRITER | \
      DSERVER_READONLY_FILESYSTEM_CAP_READ_AT | \
@@ -24,7 +25,8 @@
      DSERVER_READONLY_FILESYSTEM_CAP_SEEK | \
      DSERVER_READONLY_FILESYSTEM_CAP_DESCRIPTION_STATUS | \
      DSERVER_READONLY_FILESYSTEM_CAP_STATUS_FLAGS | \
-     DSERVER_READONLY_FILESYSTEM_CAP_CLASSIFY)
+     DSERVER_READONLY_FILESYSTEM_CAP_CLASSIFY | \
+     DSERVER_READONLY_FILESYSTEM_CAP_NATIVE_PIPE_CREATE)
 #define DSERVER_READONLY_FILESYSTEM_KIND_REGULAR UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE UINT32_C(0)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED UINT32_C(1)
@@ -64,12 +66,20 @@
  *
  * Classification borrows the same captured descriptor that the caller uses
  * next. Native is an explicit successful result; an error never authorizes
- * native fallback. Every unknown FIFO object is refused because a foreign or
- * retired lease, including a reopened endpoint, cannot be distinguished from
- * an ordinary pipe in this slice. Only a valid owned writer is managed;
- * non-FIFO objects can be explicitly native. Public FIFO routing is absent.
- * An open requires an explicitly supported atomic close-on-exec receive
- * hook. Providers without it refuse locally, before sending an open request.
+ * native fallback. A server-created ordinary pipe has a Process-owned O_PATH
+ * identity pin and can classify native through either endpoint or its aliases.
+ * Unknown FIFO objects, foreign records and reopened managed endpoints remain
+ * refused. Only a valid owned lease writer is managed. Public FIFO routing is
+ * absent; native_pipe_create is an internal selected-session operation.
+ *
+ * Native pipe creation returns two blocking endpoints with atomic CLOEXEC
+ * ownership. One existing descriptor-table slot retains their positive origin
+ * until Process/image retirement, including after all endpoints close. There
+ * are 256 shared selected-session slots; exhaustion returns -EMFILE. No import,
+ * fork inheritance or automatic final-alias reclamation is admitted. A lost
+ * reply may leave the bounded identity record committed; do not retry it.
+ * Open and native pipe creation require an explicitly supported atomic
+ * close-on-exec receive hook. Providers without it refuse before sending.
  */
 
 #endif

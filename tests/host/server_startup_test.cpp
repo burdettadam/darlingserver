@@ -32,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/fsuid.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -278,6 +279,53 @@ struct AdapterOperand {
     darling_readonly_operand value = DARLING_READONLY_OPERAND_INITIALIZER;
     ~AdapterOperand() { darling_readonly_release(&value); }
 };
+struct MappedOutput {
+    void* address;
+    size_t length;
+    ~MappedOutput() { if (address != MAP_FAILED) munmap(address, length); }
+};
+void readonlyGuestMemoryControls(const darling_readonly_operand& operand) {
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    require(pageSize > 0 && pageSize <= 1024 * 1024, "bounded native page size for counted delivery");
+    const auto page = static_cast<size_t>(pageSize);
+    MappedOutput mapping{mmap(nullptr, page * 2, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), page * 2};
+    require(mapping.address != MAP_FAILED, "actual native guest-output mapping");
+    auto* memory = static_cast<uint8_t*>(mapping.address);
+    require(mprotect(memory + page, page, PROT_NONE) == 0, "actual inaccessible output guard page");
+
+    std::fill(memory, memory + page, 0xa7);
+    require(darling_readonly_read_at_guest(&operand, memory, 9, 1) == 9 &&
+        std::equal(configurationBytes + 1, configurationBytes + 10, memory) &&
+        std::all_of(memory + 9, memory + page, [](uint8_t value) { return value == 0xa7; }),
+        "actual adapter delivers only returned positional bytes through counted copyout");
+
+    std::fill(memory, memory + page, 0xa7);
+    require(darling_readonly_read_at_guest(&operand, memory + page - 7, 12, 0) == 7 &&
+        std::equal(configurationBytes, configurationBytes + 7, memory + page - 7) &&
+        std::all_of(memory, memory + page - 7, [](uint8_t value) { return value == 0xa7; }),
+        "guard-page short copy reports the exact delivered prefix without retry");
+    require(darling_readonly_read_at_guest(&operand, memory + page, 1, 0) == -EFAULT,
+        "inaccessible guest output returns a native fault instead of touching trusted memory");
+
+    std::fill(memory, memory + page, 0xa7);
+    require(mprotect(memory, page, PROT_READ) == 0, "make actual output page read-only");
+    require(darling_readonly_read_at_guest(&operand, memory, 5, 1) == -EFAULT &&
+        std::all_of(memory, memory + page, [](uint8_t value) { return value == 0xa7; }),
+        "read-only output refuses without changing destination bytes");
+    require(mprotect(memory, page, PROT_READ | PROT_WRITE) == 0, "restore output page for refusal controls");
+    require(darling_readonly_read_at_guest(&operand, memory, 1, -1) == -EINVAL &&
+        darling_readonly_read_at_guest(&operand, memory, 4097, 0) == -EINVAL &&
+        std::all_of(memory, memory + page, [](uint8_t value) { return value == 0xa7; }),
+        "invalid positional delivery requests preserve output before transport");
+    require(darling_readonly_read_at_guest(&operand, nullptr, 0, 0) == 0 &&
+        darling_readonly_read_at_guest(&operand, memory + page, 1, strlen(configurationBytes)) == 0,
+        "zero-length and EOF results do not access the guest destination");
+    darling_readonly_description description{};
+    okay(darling_readonly_describe(&operand, &description), "description after counted positional delivery");
+    require(description.offset == 12 && description.flags == 0,
+        "successful, partial and refused guest delivery leave the shared positional-read cursor unchanged");
+}
 void readonlyAdapterControls() {
     AdapterOperand opened, alias;
     darling_readonly_metadata metadata{};
@@ -301,6 +349,7 @@ void readonlyAdapterControls() {
     require(description.offset == 12 && description.access == DSERVER_READONLY_FILESYSTEM_ACCESS_READ &&
         description.flags == 0 && description.metadata.uid == 999 && description.metadata.content_revision == 1,
         "adapter positional read preserves shared offset and recorded policy");
+    readonlyGuestMemoryControls(alias.value);
     uint64_t next = UINT64_MAX;
     okay(darling_readonly_seek(&opened.value, -5, DSERVER_READONLY_FILESYSTEM_SEEK_CURRENT, &next),
         "actual adapter shared seek");
@@ -343,11 +392,96 @@ void readonlyAdapterControls() {
         refused.value.fd == -1 && refused.value.route == UINT32_MAX && fcntl(writer.fd(), F_GETFD) >= 0,
         "adapter propagates terminal classifier refusal and preserves caller descriptor ownership");
 }
+struct NativePipeEndpoints {
+    FD reader;
+    FD writer;
+};
+NativePipeEndpoints createNativePipe() {
+    int reader = -1, writer = -1;
+    okay(dserver_rpc_native_pipe_create(&reader, &writer), "actual generated owned native-pipe creation");
+    NativePipeEndpoints endpoints{FD(reader), FD(writer)};
+    struct stat readIdentity{}, writeIdentity{};
+    require(reader >= 0 && writer >= 0 && reader != writer &&
+        (fcntl(reader, F_GETFD) & FD_CLOEXEC) && (fcntl(writer, F_GETFD) & FD_CLOEXEC) &&
+        fstat(reader, &readIdentity) == 0 && fstat(writer, &writeIdentity) == 0 &&
+        S_ISFIFO(readIdentity.st_mode) && S_ISFIFO(writeIdentity.st_mode) &&
+        readIdentity.st_dev == writeIdentity.st_dev && readIdentity.st_ino == writeIdentity.st_ino &&
+        (fcntl(reader, F_GETFL) & (O_ACCMODE | O_NONBLOCK)) == O_RDONLY &&
+        (fcntl(writer, F_GETFL) & (O_ACCMODE | O_NONBLOCK)) == O_WRONLY,
+        "owned pipe publishes both blocking endpoints with atomic close-on-exec receipt");
+    return endpoints;
+}
+FD nativePipeControls() {
+    auto endpoints = createNativePipe();
+    readonlyClassify(endpoints.reader.fd(), DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE);
+    readonlyClassify(endpoints.writer.fd(), DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE);
+    AdapterOperand reader, writer;
+    okay(darling_readonly_acquire(endpoints.reader.fd(), &reader.value), "adapter captures positively owned native pipe reader");
+    okay(darling_readonly_acquire(endpoints.writer.fd(), &writer.value), "adapter captures positively owned native pipe writer");
+    require(reader.value.route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE &&
+        writer.value.route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE,
+        "both owned pipe endpoints have explicit native routes");
+    FD alias(dup(endpoints.reader.fd()));
+    require(alias.fd() >= 0, "duplicate owned native reader");
+    readonlyClassify(alias.fd(), DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE);
+    const auto path = "/proc/self/fd/" + std::to_string(alias.fd());
+    FD reopenedReader(open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    FD reopenedBoth(open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC));
+    require(reopenedReader.fd() >= 0 && reopenedBoth.fd() >= 0, "reopen native endpoints of a positively owned pipe");
+    readonlyClassify(reopenedReader.fd(), DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE);
+    readonlyClassify(reopenedBoth.fd(), DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE);
+
+    int unknown[2];
+    require(pipe2(unknown, O_CLOEXEC) == 0, "unregistered native pipe remains a separate routing object");
+    FD unknownReader(unknown[0]), unknownWriter(unknown[1]);
+    readonlyClassifyRefused(unknownReader.fd(), EBADF);
+    readonlyClassifyRefused(unknownWriter.fd(), EBADF);
+    require(dup2(unknownReader.fd(), endpoints.reader.fd()) == endpoints.reader.fd(),
+        "replace positively owned descriptor number with an unknown pipe");
+    readonlyClassifyRefused(endpoints.reader.fd(), EBADF);
+    require(dup2(endpoints.writer.fd(), unknownReader.fd()) == unknownReader.fd(),
+        "replace unknown descriptor number with a positively owned alias");
+    readonlyClassify(unknownReader.fd(), DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE);
+    std::array<uint8_t, 4> data{};
+    require(darling_readonly_read(&reader.value, data.data(), data.size()) == -EOPNOTSUPP,
+        "managed file methods do not consume native pipe data");
+    require(write(writer.value.fd, "pipe", 4) == 4, "write through the adapter's retained native writer");
+    pollfd readable{reader.value.fd, POLLIN, 0};
+    require(poll(&readable, 1, 1000) == 1 && (readable.revents & POLLIN) &&
+        read(reader.value.fd, data.data(), data.size()) == 4 && std::equal(data.begin(), data.end(), "pipe"),
+        "captured native reader keeps the owned object after original-number replacement");
+
+    auto eof = createNativePipe();
+    FD lastWriter(dup(eof.writer.fd()));
+    require(lastWriter.fd() >= 0, "owned pipe final-writer alias control");
+    eof.writer = FD();
+    pollfd hangup{eof.reader.fd(), POLLIN, 0};
+    require(poll(&hangup, 1, 0) == 0, "live writer alias preserves ordinary empty-pipe behavior");
+    lastWriter = FD();
+    require(poll(&hangup, 1, 1000) == 1 && (hangup.revents & POLLHUP) &&
+        read(eof.reader.fd(), data.data(), 1) == 0,
+        "identity-only Server pin cannot postpone native EOF or HUP");
+
+    darling_readonly_release(&reader.value);
+    alias = FD(); reopenedReader = FD(); reopenedBoth = FD(); endpoints.reader = FD(); unknownWriter = FD();
+    struct sigaction ignored{}, previous{};
+    ignored.sa_handler = SIG_IGN; sigemptyset(&ignored.sa_mask);
+    require(sigaction(SIGPIPE, &ignored, &previous) == 0, "bound broken-pipe signal observation");
+    errno = 0;
+    const auto written = write(writer.value.fd, "x", 1);
+    const auto writeError = errno;
+    require(sigaction(SIGPIPE, &previous, nullptr) == 0, "restore native broken-pipe signal disposition");
+    require(written == -1 && writeError == EPIPE,
+        "identity-only Server pin cannot suppress native EPIPE after final reader close");
+    unknownReader = FD();
+    darling_readonly_release(&writer.value);
+    return std::move(endpoints.writer);
+}
 FD readonlyClientControls() {
     uint32_t version = 0, path = 0, count = 0, capabilities = 0;
     okay(dserver_rpc_readonly_filesystem_status(&version, &path, &count, &capabilities),
         "actual generated selected transport status");
-    require(version == 1 && path == 4096 && count == 4096 && capabilities == 255,
+    require(version == 1 && path == 4096 && count == 4096 && capabilities == 511,
         "selected read-only protocol advertises only implemented bounded operations");
     auto lease = readonlyOpenConfiguration();
     readonlyRead(lease.fd(), 0, 4096, configurationBytes);
@@ -477,6 +611,16 @@ bool hasPipeReader(const struct stat& identity) {
     }
     return false;
 }
+bool hasPipeIdentityPin(const struct stat& identity) {
+    for (int descriptor : descriptors()) {
+        struct stat candidate{};
+        const int flags = fcntl(descriptor, F_GETFL);
+        if (flags >= 0 && (flags & O_PATH) && fstat(descriptor, &candidate) == 0 &&
+            candidate.st_dev == identity.st_dev && candidate.st_ino == identity.st_ino &&
+            S_ISFIFO(candidate.st_mode)) return true;
+    }
+    return false;
+}
 void ordinaryIdentity(uid_t uid, gid_t gid, bool dumpable) {
     std::array<uid_t, 3> users{}; std::array<gid_t, 3> groups{};
     require(getresuid(&users[0], &users[1], &users[2]) == 0 && users == std::array<uid_t, 3>{uid, uid, uid} &&
@@ -583,10 +727,12 @@ int reap(pid_t pid) {
         require(rpcCredentials(dserver_credential_get) == std::array<uint32_t, 6>{0, 0, 0, 0, 0, 0},
             "server-authored initial guest root snapshot");
         auto transportLease = readonlyClientControls();
+        auto nativePipeWriter = nativePipeControls();
         auto lastCloseLease = readonlyOpenConfiguration();
         sendByte(control, 'C');
         sendDescriptor(control, 'L', transportLease.fd());
         sendDescriptor(control, 'H', lastCloseLease.fd());
+        sendDescriptor(control, 'P', nativePipeWriter.fd());
         lastCloseLease = FD();
         expectByte(control, 'd');
         rpcCredentials(dserver_credential_setegid, 888);
@@ -641,6 +787,11 @@ int reap(pid_t pid) {
             readonlyReadRefused(transportLease.fd(), 0, 1, ENXIO);
             readonlySequentialRefused(transportLease.fd(), 1, ENXIO);
             readonlyClassifyRefused(transportLease.fd(), EBADF);
+            readonlyClassifyRefused(nativePipeWriter.fd(), EBADF);
+            int foreignReader = 71, foreignWriter = 72;
+            require(dserver_rpc_native_pipe_create(&foreignReader, &foreignWriter) == -ENXIO &&
+                foreignReader == 71 && foreignWriter == 72,
+                "foreign native Process cannot acquire ordinary-pipe provenance or publish endpoints");
             readonlySeekRefused(transportLease.fd(), 0, DSERVER_READONLY_FILESYSTEM_SEEK_BEGIN, ENXIO);
             require(dserver_rpc_readonly_filesystem_set_flags(transportLease.fd(), 0) == -ENXIO,
                 "foreign native process cannot alter the original description flags");
@@ -678,6 +829,10 @@ void observer(Server* server, pid_t clientPid, int control) {
         expectByte(control, 'C');
         auto deathWriter = receiveDescriptor(control, 'L');
         auto lastWriter = receiveDescriptor(control, 'H');
+        auto nativePipeWriter = receiveDescriptor(control, 'P');
+        struct stat pipeIdentity{};
+        require(fstat(nativePipeWriter.fd(), &pipeIdentity) == 0 && hasPipeIdentityPin(pipeIdentity),
+            "actual Server retains only an identity pin for its owned native pipe");
         struct stat lastIdentity{};
         require(fstat(lastWriter.fd(), &lastIdentity) == 0 && hasPipeReader(lastIdentity),
             "actual Server retains reader while a real writer alias exists");
@@ -761,7 +916,17 @@ void observer(Server* server, pid_t clientPid, int control) {
         pollfd retired{deathWriter.fd(), POLLERR, 0};
         require(poll(&retired, 1, 5000) == 1 && (retired.revents & POLLERR),
             "Process death releases the lease reader despite another process retaining a writer");
+        const auto pipeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (hasPipeIdentityPin(pipeIdentity)) {
+            require(std::chrono::steady_clock::now() < pipeDeadline,
+                "actual Process death retires native-pipe provenance despite surviving foreign writer");
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
         ReadonlyDescriptorDisposition route = ReadonlyDescriptorDisposition::Native;
+        require(process->readonlyFilesystemClassify(thread, nativePipeWriter.fd(), route) == -ESRCH &&
+            route == ReadonlyDescriptorDisposition::Native,
+            "dead Process cannot revive ordinary-pipe routing from a retained native descriptor");
+        nativePipeWriter = FD();
         std::vector<uint8_t> refusedBytes{0x5a};
         uint64_t refusedOffset = 71;
         ReadonlyDescriptorMetadata refusedMetadata{41, 42, 43, 44, 45, 46, 47};
@@ -782,7 +947,7 @@ void observer(Server* server, pid_t clientPid, int control) {
             require(std::chrono::steady_clock::now() < deadline, "real process/thread death retirement is bounded");
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"actual_server_constructor\":true,\"actual_server_loop\":true,\"actual_dtape_runtime\":true,\"generated_rpc_checkin\":true,\"kernel_authenticated_client\":true,\"actual_process_thread\":true,\"generated_rpc_credentials\":true,\"private_mode_denial\":true,\"retained_description_read\":true,\"repeat_checkin_preserved_state\":true,\"foreign_native_process_refused\":true,\"saved_id_restore\":true,\"native_backing_access_denied\":true,\"internal_filesystem_observer\":true,\"client_reaped\":true,\"client_status\":0,\"registries_retired\":true,\"server_teardown_by_supervisor\":true,\"production_startup\":false,\"runtime_admitted\":false,\"darwin_guest_qualified\":false,\"launchd_qualified\":false,\"readonly_transport\":{\"format\":2,\"protocol_version\":1,\"path_maximum\":4095,\"read_limit\":4096,\"capabilities\":255,\"generated_status_open_read_at\":true,\"recorded_metadata\":true,\"inert_writer_only\":true,\"bounded_positional_bytes\":true,\"failure_outputs_preserved\":true,\"native_dup_close_lifetime\":true,\"descriptor_reuse_refused\":true,\"wrong_kernel_objects_refused\":true,\"queued_writer_retained\":true,\"last_close_reader_retired\":true,\"foreign_process_refused\":true,\"credential_drop_retained_read\":true,\"repeat_checkin_retained_lease\":true,\"saved_id_fresh_open\":true,\"native_and_macho_exec_refused\":true,\"exec_refusal_preserved_lease\":true,\"process_death_revoked\":true,\"generated_read_seek_describe_set_flags\":true,\"sequential_bytes_and_shared_cursor\":true,\"positional_read_preserved_cursor\":true,\"seek_bounds_and_output_preserved\":true,\"recorded_description_metadata\":true,\"shared_status_flags\":true,\"native_descriptor_classification\":true,\"unknown_fifo_terminal_refusal\":true,\"classification_reuse_and_alias\":true,\"rejected_operations_preserve_state\":true,\"native_dormant_adapter_chain\":true,\"adapter_pinned_native_fallback\":true,\"adapter_terminal_refusal\":true,\"public_darwin_fd_abi\":false,\"public_sequential_read_qualified\":false,\"public_guest_memory_delivery\":false,\"fork_exec_inheritance\":false}}}\n", checks.load());
+        printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"actual_server_constructor\":true,\"actual_server_loop\":true,\"actual_dtape_runtime\":true,\"generated_rpc_checkin\":true,\"kernel_authenticated_client\":true,\"actual_process_thread\":true,\"generated_rpc_credentials\":true,\"private_mode_denial\":true,\"retained_description_read\":true,\"repeat_checkin_preserved_state\":true,\"foreign_native_process_refused\":true,\"saved_id_restore\":true,\"native_backing_access_denied\":true,\"internal_filesystem_observer\":true,\"client_reaped\":true,\"client_status\":0,\"registries_retired\":true,\"server_teardown_by_supervisor\":true,\"production_startup\":false,\"runtime_admitted\":false,\"darwin_guest_qualified\":false,\"launchd_qualified\":false,\"readonly_transport\":{\"format\":3,\"protocol_version\":1,\"path_maximum\":4095,\"read_limit\":4096,\"capabilities\":511,\"generated_status_open_read_at\":true,\"recorded_metadata\":true,\"inert_writer_only\":true,\"bounded_positional_bytes\":true,\"failure_outputs_preserved\":true,\"native_dup_close_lifetime\":true,\"descriptor_reuse_refused\":true,\"wrong_kernel_objects_refused\":true,\"queued_writer_retained\":true,\"last_close_reader_retired\":true,\"foreign_process_refused\":true,\"credential_drop_retained_read\":true,\"repeat_checkin_retained_lease\":true,\"saved_id_fresh_open\":true,\"native_and_macho_exec_refused\":true,\"exec_refusal_preserved_lease\":true,\"process_death_revoked\":true,\"generated_read_seek_describe_set_flags\":true,\"sequential_bytes_and_shared_cursor\":true,\"positional_read_preserved_cursor\":true,\"seek_bounds_and_output_preserved\":true,\"recorded_description_metadata\":true,\"shared_status_flags\":true,\"native_descriptor_classification\":true,\"unknown_fifo_terminal_refusal\":true,\"classification_reuse_and_alias\":true,\"rejected_operations_preserve_state\":true,\"native_dormant_adapter_chain\":true,\"adapter_pinned_native_fallback\":true,\"adapter_terminal_refusal\":true,\"native_counted_positional_delivery\":true,\"native_partial_delivery_preserves_cursor\":true,\"native_guest_memory_refusals\":true,\"generated_native_pipe_create\":true,\"owned_native_pipe_classification\":true,\"native_pipe_alias_and_reuse\":true,\"native_pipe_endpoint_semantics\":true,\"native_pipe_foreign_refused\":true,\"native_pipe_process_retirement\":true,\"public_native_pipe_abi\":false,\"public_darwin_fd_abi\":false,\"public_sequential_read_qualified\":false,\"public_guest_memory_delivery\":false,\"fork_exec_inheritance\":false}}}\n", checks.load());
         fflush(stdout);
         // Main continues the real Server loop. The external VM supervisor owns
         // its pidfd, bounded termination, process reap, namespace and GC checks.

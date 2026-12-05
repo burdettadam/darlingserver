@@ -47,6 +47,7 @@ int DarlingServer::Process::_captureDevelopmentFilesystemForForkLocked(std::shar
 	if (_developmentFilesystem->startupIdentity) return -EOPNOTSUPP;
 	for (const auto& entry : _developmentFilesystem->handles)
 		if (entry.reserved) return -EAGAIN;
+		else if (entry.nativePipe) return -EOPNOTSUPP;
 	// No authenticated forking Thread is supplied by this inactive protocol.
 	// Refuse that development-only state instead of guessing which cwd wins.
 	for (const auto& directory : _developmentFilesystem->threadDirectories)
@@ -99,7 +100,7 @@ void DarlingServer::Process::_completeDevelopmentFilesystemExecLocked(ProcessSta
 	if (!_developmentFilesystem) return;
 	for (size_t index = 0; index < _developmentFilesystem->handles.size(); ++index) {
 		auto& entry = _developmentFilesystem->handles[index];
-		if (entry.closeOnExec || entry.reserved || entry.lease) {
+		if (entry.closeOnExec || entry.reserved || entry.lease || entry.nativePipe) {
 			std::swap(retired.handles[index], entry);
 		}
 	}
@@ -209,9 +210,9 @@ int DarlingServer::Process::_selectDevelopmentFilesystemAnchors(const std::share
 					auto& object = index == 0 ? selected.object : selected.secondObject;
 					for (const auto& entry : selected.session->handles) {
 						if (entry.serial == handle->serial && !entry.reserved) {
-							// RPC leases can only be selected by their captured
-							// kernel writer, never by a guessed internal serial.
-							if (entry.lease) return -EBADF;
+							// Transport-owned entries require their captured
+							// kernel identity, never a guessed internal serial.
+							if (entry.lease || entry.nativePipe) return -EBADF;
 							object = entry.object;
 							if (index == 0) selected.description = entry.description;
 							break;
@@ -253,6 +254,11 @@ int DarlingServer::Process::_readonlyFilesystemPublicationStatusLocked(const Pro
 			if (!entry.reserved && entry.lease == operation.lease && entry.object && entry.description) return 0;
 		return -EBADF;
 	}
+	if (operation.nativePipe) {
+		for (const auto& entry : operation.session->handles)
+			if (!entry.reserved && entry.nativePipe == operation.nativePipe) return 0;
+		return -EBADF;
+	}
 	return 0;
 }
 
@@ -276,15 +282,16 @@ int DarlingServer::Process::_reserveDevelopmentHandle(const ProcessOperation& op
 
 int DarlingServer::Process::_completeDevelopmentHandle(const ProcessOperation& operation, size_t slot, uint64_t serial,
 	RecordedReference object, std::shared_ptr<RegularOpenDescription> description, bool closeOnExec, int status,
-	DevelopmentHandle& output, std::shared_ptr<ReadonlyDescriptorLease> lease) {
+	DevelopmentHandle& output, std::shared_ptr<ReadonlyDescriptorLease> lease,
+	std::shared_ptr<DarlingServer::NativePipe> nativePipe) {
 	std::unique_lock lock(_rwlock, std::defer_lock);
 	std::shared_lock threadLock(operation.thread->_rwlock, std::defer_lock);
 	std::lock(lock, threadLock);
 	auto& entry = operation.session->handles[slot];
 	if (entry.serial != serial || !entry.reserved) return -ESTALE;
-	if (!status) status = lease ? _readonlyFilesystemPublicationStatusLocked(operation) :
+	if (!status) status = (lease || nativePipe) ? _readonlyFilesystemPublicationStatusLocked(operation) :
 		_filesystemPublicationStatusLocked(operation);
-	if (!status && !object) status = -EBADF;
+	if (!status && ((!object && !nativePipe) || (nativePipe && (object || description || lease)))) status = -EBADF;
 	if (status) {
 		entry.serial = 0; entry.reserved = false;
 		return status;
@@ -292,6 +299,7 @@ int DarlingServer::Process::_completeDevelopmentHandle(const ProcessOperation& o
 	entry.object = std::move(object); // Reserved entries own no prior reference.
 	entry.description = std::move(description);
 	entry.lease = std::move(lease);
+	entry.nativePipe = std::move(nativePipe);
 	entry.closeOnExec = closeOnExec;
 	entry.reserved = false;
 	output = {eternalID(), operation.session->attachment, serial};

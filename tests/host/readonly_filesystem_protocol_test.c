@@ -56,12 +56,12 @@ static void peer_close(struct peer* peer) {
 }
 static void queue_bytes(struct peer* peer, const void* bytes, size_t size,
         const int* descriptors, unsigned count) {
-    unsigned char control[CMSG_SPACE(2 * sizeof(int))] = {0};
+    unsigned char control[CMSG_SPACE(4 * sizeof(int))] = {0};
     struct iovec vector = {(void*)bytes, size};
     struct msghdr message = {0};
     message.msg_iov = &vector; message.msg_iovlen = 1;
     if (count) {
-        require(count <= 2, "bounded fixture ancillary count");
+        require(count <= 4, "bounded fixture ancillary count");
         message.msg_control = control; message.msg_controllen = CMSG_SPACE(count * sizeof(int));
         struct cmsghdr* ancillary = CMSG_FIRSTHDR(&message);
         ancillary->cmsg_level = SOL_SOCKET; ancillary->cmsg_type = SCM_RIGHTS;
@@ -102,6 +102,9 @@ static void drain_request(struct peer* peer, dserver_callnum_t number,
             "read transfers the actual borrowed writer and preserves its explicit offset and count");
         CHECK(fcntl(peer->pipe[1], F_GETFD) >= 0,
             "the generated client retains ownership of its borrowed input writer");
+    } else if (number == dserver_callnum_native_pipe_create) {
+        CHECK(count == 0 && size == sizeof(dserver_rpc_call_native_pipe_create_t),
+            "native pipe creation carries no descriptor import or claimed pipe identity");
     } else if (number != dserver_callnum_readonly_filesystem_status) {
         CHECK(count == 1 && same_object(descriptors[0], peer->pipe[1]) &&
             fcntl(peer->pipe[1], F_GETFD) >= 0,
@@ -161,18 +164,18 @@ static void status_controls(void) {
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
     uint32_t version = 91, path = 92, read = 93, capabilities = 94;
     CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == 0 &&
-        version == 1 && path == 4096 && read == 4096 && capabilities == 255,
+        version == 1 && path == 4096 && read == 4096 && capabilities == 511,
         "status publishes the version and bounded transport capabilities");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     memset(&reply.body, 0, sizeof(reply.body)); reply.header.code = -ENXIO;
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
     CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == -ENXIO &&
-        version == 1 && path == 4096 && read == 4096 && capabilities == 255,
+        version == 1 && path == 4096 && read == 4096 && capabilities == 511,
         "an operation refusal preserves all status output fields");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     reply.body.capabilities = 1;
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
-    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 255,
+    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 511,
         "a status error carrying nonzero capability data is malformed and unpublished");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     peer_close(&peer);
@@ -232,6 +235,72 @@ static void malformed_open_controls(void) {
             writer == -71 && kind == 72 && size == 76 && fd_count() == before,
             "malformed open shape, padding, status or rights closes every received FD without publishing outputs");
         drain_request(&peer, dserver_callnum_readonly_filesystem_open, 0, 0);
+        peer_close(&peer);
+    }
+}
+static dserver_rpc_reply_native_pipe_create_t pipe_reply(int code) {
+    dserver_rpc_reply_native_pipe_create_t reply = {0};
+    reply.header.number = dserver_callnum_native_pipe_create; reply.header.code = code;
+    reply.body.reader = code ? -1 : 0; reply.body.writer = code ? -1 : 1;
+    return reply;
+}
+static void native_pipe_controls(void) {
+    struct peer peer = peer_create(); const unsigned before = fd_count();
+    dserver_rpc_reply_native_pipe_create_t reply = pipe_reply(0);
+    queue_bytes(&peer, &reply, sizeof(reply), peer.pipe, 2);
+    int reader = -71, writer = -72;
+    CHECK(dserver_rpc_native_pipe_create(&reader, &writer) == 0 && reader != writer &&
+        same_object(reader, peer.pipe[0]) && same_object(writer, peer.pipe[1]) &&
+        (fcntl(reader, F_GETFD) & FD_CLOEXEC) && (fcntl(writer, F_GETFD) & FD_CLOEXEC) &&
+        (fcntl(reader, F_GETFL) & O_ACCMODE) == O_RDONLY && (fcntl(writer, F_GETFL) & O_ACCMODE) == O_WRONLY,
+        "pipe creation publishes both validated atomically CLOEXEC endpoint owners together");
+    drain_request(&peer, dserver_callnum_native_pipe_create, 0, 0); close(reader); close(writer);
+    for (unsigned keep = 0; keep < 3; ++keep) {
+        queue_bytes(&peer, &reply, sizeof(reply), peer.pipe, 2); reader = writer = -71;
+        CHECK(dserver_rpc_native_pipe_create(keep == 1 ? &reader : NULL, keep == 2 ? &writer : NULL) == 0 &&
+            fd_count() == before + (keep != 0), "ignored pipe endpoint outputs close their received owners");
+        drain_request(&peer, dserver_callnum_native_pipe_create, 0, 0);
+        if (keep == 1) close(reader);
+        if (keep == 2) close(writer);
+    }
+    reply = pipe_reply(-EMFILE); queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    reader = -71; writer = -72;
+    CHECK(dserver_rpc_native_pipe_create(&reader, &writer) == -EMFILE && reader == -71 && writer == -72 && fd_count() == before,
+        "capacity refusal publishes neither endpoint and preserves both existing output values");
+    drain_request(&peer, dserver_callnum_native_pipe_create, 0, 0);
+    CHECK(dserver_rpc_native_pipe_create(&reader, &reader) == HOOK_BAD_MESSAGE && reader == -71 && fd_count() == before,
+        "overlapping descriptor outputs are refused locally without losing an owner");
+    char byte;
+    CHECK(recv(peer.sockets[1], &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN,
+        "overlapping descriptor output refusal sends no request");
+    peer_close(&peer);
+}
+static void malformed_native_pipe_controls(void) {
+    for (unsigned scenario = 0; scenario < 12; ++scenario) {
+        struct peer peer = peer_create(); const unsigned before = fd_count();
+        dserver_rpc_reply_native_pipe_create_t reply = pipe_reply(0);
+        unsigned count = 2; size_t length = sizeof(reply);
+        switch (scenario) {
+        case 0: count = 0; break;
+        case 1: count = 1; break;
+        case 2: count = 3; break;
+        case 3: reply.body.writer = 0; break;
+        case 4: reply.body.reader = -1; break;
+        case 5: reply.body.writer = 2; break;
+        case 6: reply.body.reader = 1; reply.body.writer = 0; break;
+        case 7: reply.header.code = -EPERM; break;
+        case 8: reply.header.code = 1; break;
+        case 9: --length; break;
+        case 10: reply.header.number = dserver_callnum_readonly_filesystem_status; break;
+        case 11: reply = pipe_reply(-EMFILE); reply.body.reader = 0; count = 0; break;
+        }
+        const int inputs[] = {peer.pipe[0], peer.pipe[1], peer.pipe[1]};
+        queue_bytes(&peer, &reply, length, inputs, count);
+        int reader = -71, writer = -72;
+        int code = dserver_rpc_native_pipe_create(&reader, &writer);
+        CHECK((code == HOOK_BAD_MESSAGE || code == HOOK_COMM_ERROR) && reader == -71 && writer == -72 && fd_count() == before,
+            "missing extra duplicate-index malformed or refused rights preserve both pipe outputs and close all received FDs");
+        drain_request(&peer, dserver_callnum_native_pipe_create, 0, 0);
         peer_close(&peer);
     }
 }
@@ -413,6 +482,27 @@ static void description_and_flags_controls(void) {
 static long rejected_send(int socket, const struct msghdr* message) {
     (void)socket; (void)message; ++sent_calls; return -EPIPE;
 }
+static unsigned failed_receives;
+static long rejected_receive(int socket, struct msghdr* message) {
+    (void)socket; (void)message; ++failed_receives; return -EIO;
+}
+static void native_pipe_transport_failures(void) {
+    struct peer peer = peer_create(); const unsigned before = fd_count();
+    int reader = -71, writer = -72;
+    rpc_test_send = rejected_send; sent_calls = 0;
+    CHECK(dserver_rpc_native_pipe_create(&reader, &writer) == -EPIPE && sent_calls == 1 &&
+        reader == -71 && writer == -72 && fd_count() == before && rpc_test_atomic_depth == 0,
+        "a failed pipe request send preserves both outputs and is not retried");
+    rpc_test_send = NULL; rpc_test_receive = rejected_receive; failed_receives = 0;
+    CHECK(dserver_rpc_native_pipe_create(&reader, &writer) == -EIO && failed_receives == 1 &&
+        reader == -71 && writer == -72 && fd_count() == before && rpc_test_atomic_depth == 0,
+        "an uncertain pipe reply preserves caller ownership without resending creation");
+    rpc_test_receive = NULL; drain_request(&peer, dserver_callnum_native_pipe_create, 0, 0);
+    char byte;
+    CHECK(recv(peer.sockets[1], &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN,
+        "lost-reply handling issues exactly one native pipe creation request");
+    peer_close(&peer);
+}
 static void local_bounds(void) {
     struct peer peer = peer_create(); rpc_test_send = rejected_send; sent_calls = 0;
     uint8_t data = 7; uint32_t count = 71; int writer = -71;
@@ -534,11 +624,18 @@ int main(void) {
         "a missing atomic receive provider refuses before reading any pathname bytes");
     CHECK(sent_calls == 0 && rpc_test_atomic_depth == 0 && fd_count() == opened,
         "unsupported open performs no send, descriptor transfer or atomic transition");
+    int reader = -74;
+    CHECK(dserver_rpc_native_pipe_create(&reader, &writer) == HOOK_BAD_MESSAGE && reader == -74 && writer == -71,
+        "a provider without atomic CLOEXEC receive refuses pipe creation and preserves both outputs");
+    CHECK(sent_calls == 0 && rpc_test_atomic_depth == 0 && fd_count() == opened,
+        "unsupported pipe creation performs no send or descriptor transfer");
     rpc_test_send = NULL; peer_close(&peer);
 #else
     status_controls(); open_controls(); malformed_open_controls(); read_controls();
     malformed_read_controls(); local_bounds(); request_validation(); interrupted_reply_controls();
     sequential_read_controls(); route_and_seek_controls(); description_and_flags_controls();
+    native_pipe_controls(); malformed_native_pipe_controls();
+    native_pipe_transport_failures();
 #endif
     CHECK(fd_count() == before, "all bounded generated transport controls restore their original descriptor count");
     printf("readonly filesystem protocol controls: %u checks, %u failures\n", checks, failures);

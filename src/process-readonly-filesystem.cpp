@@ -95,6 +95,7 @@ int Process::readonlyFilesystemClassify(const std::shared_ptr<Thread>& thread, i
 	if (!thread) return -ESRCH;
 	const bool fifo = S_ISFIFO(status.st_mode);
 	const InertPipe::WriterIdentity writer{status.st_dev, status.st_ino};
+	std::shared_ptr<NativePipe> nativePipe;
 	{
 		std::shared_lock lock(_rwlock, std::defer_lock);
 		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
@@ -105,30 +106,58 @@ int Process::readonlyFilesystemClassify(const std::shared_ptr<Thread>& thread, i
 			output = ReadonlyDescriptorDisposition::Native;
 			return 0;
 		}
-		if ((flags & O_ACCMODE) != O_WRONLY || (flags & O_PATH)) return -EBADF;
 		bool owned = false;
 		if (_developmentFilesystem) {
 			for (const auto& entry : _developmentFilesystem->handles) {
+				if (!entry.reserved && entry.nativePipe && entry.nativePipe->matches(status.st_dev, status.st_ino)) {
+					nativePipe = entry.nativePipe;
+					break;
+				}
 				if (!entry.reserved && entry.lease && entry.lease->_pipe->matches(writer)) {
 					owned = true;
 					break;
 				}
 			}
 		}
-		// FIFOs carry no separate kernel marker distinguishing ordinary pipes
-		// from foreign/retired leases or reopened endpoints. This bounded route
-		// refuses unknown FIFOs; absence never authorizes a native fallback.
-		if (!owned) return -EBADF;
+		// Only server-created ordinary pipes have positive native provenance.
+		// An absent record, foreign lease or reopened managed endpoint never
+		// authorizes native fallback. A managed lease still requires its writer.
+		if (!nativePipe && (!owned || (flags & O_ACCMODE) != O_WRONLY || (flags & O_PATH))) return -EBADF;
 	}
 	ProcessOperation operation;
-	if (int error = _selectReadonlyFilesystem(thread, &writer, operation); error) return error;
+	if (int error = _selectReadonlyFilesystem(thread, nativePipe ? nullptr : &writer, operation); error) return error;
+	operation.nativePipe = std::move(nativePipe);
 	{
 		std::shared_lock lock(_rwlock, std::defer_lock);
 		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
 		std::lock(lock, threadLock);
 		if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
-		output = ReadonlyDescriptorDisposition::Managed;
+		output = operation.nativePipe ? ReadonlyDescriptorDisposition::Native : ReadonlyDescriptorDisposition::Managed;
 	}
+	return 0;
+}
+
+int Process::createNativePipe(const std::shared_ptr<Thread>& thread, FD& reader, FD& writer) {
+	if (&reader == &writer) return -EINVAL;
+	ProcessOperation operation;
+	if (int error = _selectReadonlyFilesystem(thread, nullptr, operation); error) return error;
+	size_t slot; uint64_t serial;
+	if (int error = _reserveDevelopmentHandle(operation, slot, serial); error) return error;
+	FD pendingReader, pendingWriter;
+	std::shared_ptr<NativePipe> nativePipe;
+	int status = 0;
+	try { nativePipe = NativePipe::create(pendingReader, pendingWriter); }
+	catch (const std::bad_alloc&) { status = -ENOMEM; }
+	catch (const std::system_error& error) { status = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { status = -EIO; }
+	DevelopmentHandle internal;
+	status = _completeDevelopmentHandle(operation, slot, serial, {}, {}, true, status, internal, {}, std::move(nativePipe));
+	if (status) return status;
+	// Only the O_PATH identity remains in the Process table. There is no
+	// reader/writer monitor and no claim that HUP identifies the last inode
+	// reference. This bounded slot is retired with the Process/image.
+	reader = std::move(pendingReader);
+	writer = std::move(pendingWriter);
 	return 0;
 }
 

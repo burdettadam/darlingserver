@@ -4,6 +4,7 @@
 #include <darlingserver/filesystem-path-resolver.hpp>
 #include <darlingserver/filesystem-open-description.hpp>
 #include <darlingserver/filesystem-descriptor-lease.hpp>
+#include <darlingserver/native-pipe.hpp>
 #include <array>
 
 namespace DarlingServer { class Process; class Thread; class StartupFilesystemIdentity; }
@@ -29,6 +30,10 @@ class ProcessState {
 		// Present only for a selected readonly RPC lease. Its kernel aliases
 		// share this single entry; it is never named by DevelopmentHandle.
 		std::shared_ptr<ReadonlyDescriptorLease> lease;
+		// Server-created native pipes share the bounded reservation table, but
+		// carry no filesystem grant or development handle. One identity pin is
+		// retained until Process/image retirement, even after endpoint close.
+		std::shared_ptr<NativePipe> nativePipe;
 	};
 	struct ThreadDirectory {
 		uint64_t identity = 0;
@@ -71,6 +76,7 @@ class ProcessOperation {
 	RecordedReference secondObject;
 	std::shared_ptr<RegularOpenDescription> description;
 	std::shared_ptr<ReadonlyDescriptorLease> lease;
+	std::shared_ptr<NativePipe> nativePipe;
 	OperationCredentials credentials{};
 	uint64_t threadIdentity = 0, execSequence = 0;
 };

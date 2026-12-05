@@ -237,7 +237,8 @@ namespace DarlingServer {
 		int _completeDevelopmentHandle(const Filesystem::ProcessOperation& operation, size_t slot, uint64_t serial,
 			Filesystem::RecordedReference object, std::shared_ptr<Filesystem::RegularOpenDescription> description,
 			bool closeOnExec, int status, Filesystem::DevelopmentHandle& output,
-			std::shared_ptr<Filesystem::ReadonlyDescriptorLease> lease = {});
+			std::shared_ptr<Filesystem::ReadonlyDescriptorLease> lease = {},
+			std::shared_ptr<NativePipe> nativePipe = {});
 
 		// code signing state; see `dserver_cs_state_t`
 		dserver_cs_state_t _csState;
@@ -469,6 +470,11 @@ namespace DarlingServer {
 			Filesystem::ReadonlyDescriptorMetadata& metadata, Filesystem::OpenDescriptionStatus& status);
 		int readonlyFilesystemSetStatusFlags(const std::shared_ptr<Thread>& thread, int capturedWriter,
 			Filesystem::DescriptionFlags flags);
+		// Server-created blocking native pipe, with CLOEXEC endpoint ownership
+		// published together. One existing bounded table slot retains an O_PATH
+		// identity until Process/image retirement; endpoint close does not reclaim
+		// that slot. No client-supplied import or fork inheritance is admitted.
+		int createNativePipe(const std::shared_ptr<Thread>& thread, FD& reader, FD& writer);
 		int developmentFilesystemUmask(const std::shared_ptr<Thread>& thread, uint16_t mask, uint16_t& previous);
 		int developmentFilesystemChdir(const std::shared_ptr<Thread>& thread, const std::string& path,
 			bool threadOnly = false, const Filesystem::DevelopmentHandle* directory = nullptr);

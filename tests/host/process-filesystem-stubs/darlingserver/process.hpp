@@ -97,6 +97,41 @@ public:
 		}
 		if (lease) _retireReadonlyFilesystemLease(lease);
 	}
+	// Retirement-only seam, parallel to the lease seam above. The real native
+	// component is created by the Server-side owner; no startup identity is
+	// supplied and successful selected-session routing is not modeled here.
+	std::weak_ptr<NativePipe> retirementOnlyNativePipe(const Filesystem::DevelopmentHandle& handle,
+		FD& reader, FD& writer) {
+		auto pipe = NativePipe::create(reader, writer);
+		std::weak_ptr<NativePipe> weak = pipe;
+		Filesystem::RecordedReference retiredObject;
+		std::shared_ptr<Filesystem::RegularOpenDescription> retiredDescription;
+		{
+			std::unique_lock lock(_rwlock);
+			for (auto& entry : _developmentFilesystem->handles) {
+				if (entry.serial != handle.serial || entry.reserved || entry.lease || entry.nativePipe) continue;
+				std::swap(retiredObject, entry.object); retiredDescription.swap(entry.description);
+				entry.nativePipe = std::move(pipe);
+				return weak;
+			}
+		}
+		std::abort();
+	}
+	int stagedNativePipeRefusal(const std::shared_ptr<Thread>& thread, const std::function<void()>& between,
+		FD& reader, FD& writer) {
+		Filesystem::ProcessOperation operation;
+		if (int error = _selectDevelopmentFilesystem(thread, nullptr, operation); error) return error;
+		size_t slot; uint64_t serial;
+		if (int error = _reserveDevelopmentHandle(operation, slot, serial); error) return error;
+		FD preparedReader, preparedWriter;
+		auto pipe = NativePipe::create(preparedReader, preparedWriter);
+		between();
+		Filesystem::DevelopmentHandle internal;
+		int status = _completeDevelopmentHandle(operation, slot, serial, {}, {}, true, 0, internal, {}, std::move(pipe));
+		if (status) return status;
+		reader = std::move(preparedReader); writer = std::move(preparedWriter);
+		return 0;
+	}
 	// Stage a real shared-description operation, then exercise the production
 	// publication refusal. This deliberately does not supply a startup identity
 	// or test successful transport admission; the actual Server fixture does.
