@@ -22,7 +22,8 @@ void RegularOpenDescription::bind(const RecordedReference& object) noexcept { _o
 
 int RegularOpenDescription::read(size_t size, std::vector<uint8_t>& output) {
 	PreparedOperation operation(*this);
-	int error = operation.read(size, output);
+	int error = operation.prepareRead(size, output);
+	if (!error) error = operation.acceptRead(output.size());
 	if (!error) operation.commit();
 	return error;
 }
@@ -31,10 +32,22 @@ RegularOpenDescription::PreparedOperation::PreparedOperation(RegularOpenDescript
 	_description(description), _lock(description._mutex),
 	_offset(description._offset), _flags(description._flags) {}
 
-int RegularOpenDescription::PreparedOperation::read(size_t size, std::vector<uint8_t>& output) {
+int RegularOpenDescription::PreparedOperation::prepareRead(size_t size, std::vector<uint8_t>& output) {
+	if (_kind != Kind::Empty) return -EBUSY;
 	int error = _description._authority.read(_description._object, _offset, size, output);
-	if (!error) _offset += output.size(); // Authority checked the full requested range.
+	if (!error) {
+		_availableRead = output.size();
+		_kind = Kind::ReadPending;
+	}
 	return error;
+}
+
+int RegularOpenDescription::PreparedOperation::acceptRead(size_t transferred) noexcept {
+	if (_kind != Kind::ReadPending || transferred > _availableRead) return -EINVAL;
+	// Authority checked the full requested range before publishing these bytes.
+	_offset += transferred;
+	_kind = Kind::ReadAccepted;
+	return 0;
 }
 
 void RegularOpenDescription::PreparedOperation::commit() noexcept {
@@ -67,6 +80,7 @@ int RegularOpenDescription::seek(int64_t offset, SeekOrigin origin, uint64_t& ou
 }
 
 int RegularOpenDescription::PreparedOperation::seek(int64_t offset, SeekOrigin origin, uint64_t& output) {
+	if (_kind == Kind::ReadPending || _kind == Kind::ReadAccepted) return -EBUSY;
 	if (origin != SeekOrigin::Begin && origin != SeekOrigin::Current && origin != SeekOrigin::End) return -EINVAL;
 	RecordedStatus status;
 	int error = _description._authority.status(_description._object, status); if (error) return error;
@@ -85,6 +99,7 @@ int RegularOpenDescription::PreparedOperation::seek(int64_t offset, SeekOrigin o
 	}
 	if (next > maximum) return -EOVERFLOW;
 	_offset = next;
+	_kind = Kind::OtherMutation;
 	output = next;
 	return 0;
 }
@@ -110,8 +125,10 @@ int RegularOpenDescription::PreparedOperation::status(OpenDescriptionStatus& out
 }
 
 int RegularOpenDescription::PreparedOperation::setFlags(DescriptionFlags flags) {
+	if (_kind == Kind::ReadPending || _kind == Kind::ReadAccepted) return -EBUSY;
 	if (flags != DescriptionFlags::None && flags != DescriptionFlags::Append) return -EINVAL;
 	if (!_description._object) return -EBADF;
 	_flags = flags;
+	_kind = Kind::OtherMutation;
 	return 0;
 }

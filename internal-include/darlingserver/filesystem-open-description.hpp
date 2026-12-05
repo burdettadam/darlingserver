@@ -39,12 +39,20 @@ class RegularOpenDescription {
 	class PreparedOperation {
 		friend class RegularOpenDescription;
 		friend class DarlingServer::Process;
+		enum class Kind { Empty, ReadPending, ReadAccepted, OtherMutation };
 		RegularOpenDescription& _description;
 		std::unique_lock<std::mutex> _lock;
 		uint64_t _offset;
 		DescriptionFlags _flags;
+		Kind _kind = Kind::Empty;
+		size_t _availableRead = 0;
 		explicit PreparedOperation(RegularOpenDescription& description);
-		int read(size_t size, std::vector<uint8_t>& output);
+		// Preparation fetches trusted bytes without selecting cursor progress.
+		// A trusted owner may accept at most that vector's size, exactly once.
+		// This count is not a guest acknowledgment or proof of memory delivery.
+		// Invalid acceptance preserves the pending read for a valid correction.
+		int prepareRead(size_t size, std::vector<uint8_t>& output);
+		int acceptRead(size_t transferred) noexcept;
 		int seek(int64_t offset, SeekOrigin origin, uint64_t& output);
 		int status(OpenDescriptionStatus& output) const;
 		int setFlags(DescriptionFlags flags);

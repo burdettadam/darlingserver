@@ -247,8 +247,11 @@ int Process::readonlyFilesystemRead(const std::shared_ptr<Thread>& thread, int c
 	constexpr uint64_t maximum = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
 	if (before.offset > maximum || requested > maximum - before.offset) return -EOVERFLOW;
 	try {
-		if (int error = prepared.read(requested, bytes); error) return error;
+		if (int error = prepared.prepareRead(requested, bytes); error) return error;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
+	// This existing trusted-vector path accepts the complete prepared result.
+	// Guest memory delivery and its lifetime boundary remain a separate join.
+	if (int error = prepared.acceptRead(bytes.size()); error) return error;
 	if (int error = _commitReadonlyFilesystemDescription(operation, prepared); error) return error;
 	output.swap(bytes);
 	// This is the server's operation commit, not confirmation of client memory

@@ -143,14 +143,47 @@ public:
 		Filesystem::RegularOpenDescription::PreparedOperation prepared(*operation.description);
 		std::vector<uint8_t> bytes;
 		uint64_t next = 0;
-		int error = action == 0 ? prepared.read(2, bytes) : action == 1 ?
+		int error = action == 0 ? prepared.prepareRead(2, bytes) : action == 1 ?
 			prepared.seek(7, Filesystem::SeekOrigin::Begin, next) :
 			prepared.setFlags(Filesystem::DescriptionFlags::Append);
 		if (error) return error;
+		if (action == 0 && (error = prepared.acceptRead(bytes.size()))) return error;
 		between();
 		if (int error = _commitReadonlyFilesystemDescription(operation, prepared); error) return error;
 		if (action == 0) output.swap(bytes);
 		if (action == 1) offset = next;
+		return 0;
+	}
+	// Test-only access to the private production operation on an actually
+	// admitted description. Source reads are native; accepted counts are
+	// injected by controls and supply no guest-memory or transport evidence.
+	class PreparedDescriptionControl {
+		Filesystem::RegularOpenDescription::PreparedOperation _prepared;
+	public:
+		explicit PreparedDescriptionControl(Filesystem::RegularOpenDescription& description): _prepared(description) {}
+		int prepareRead(size_t size, std::vector<uint8_t>& output) { return _prepared.prepareRead(size, output); }
+		int acceptRead(size_t size) noexcept { return _prepared.acceptRead(size); }
+		int seek(int64_t offset, Filesystem::SeekOrigin origin, uint64_t& output) { return _prepared.seek(offset, origin, output); }
+		int status(Filesystem::OpenDescriptionStatus& output) const { return _prepared.status(output); }
+		int setFlags(Filesystem::DescriptionFlags flags) { return _prepared.setFlags(flags); }
+		void commit() noexcept { _prepared.commit(); }
+	};
+	int withPreparedDescription(const std::shared_ptr<Thread>& thread,
+		const Filesystem::DevelopmentHandle& handle, const std::function<void(PreparedDescriptionControl&)>& control) {
+		Filesystem::ProcessOperation operation;
+		if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
+		if (!operation.description) return -EBADF;
+		PreparedDescriptionControl prepared(*operation.description);
+		control(prepared);
+		return 0;
+	}
+	int tryDescriptionLock(const std::shared_ptr<Thread>& thread,
+		const Filesystem::DevelopmentHandle& handle, bool& acquired) {
+		Filesystem::ProcessOperation operation;
+		if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
+		if (!operation.description) return -EBADF;
+		std::unique_lock lock(operation.description->_mutex, std::try_to_lock);
+		acquired = lock.owns_lock();
 		return 0;
 	}
 	void exhaustHandleIDs() {

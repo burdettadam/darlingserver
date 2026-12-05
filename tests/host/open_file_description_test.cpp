@@ -85,9 +85,9 @@ extern "C" int __wrap_close(int descriptor) {
 static std::atomic<NativeGate*> writeGate{nullptr}, readGate{nullptr};
 static std::atomic<unsigned> nativeAppendFlags{0};
 static thread_local ssize_t writeCap = -1, readCap = -1;
-static thread_local int writeError, writeInterruptions;
+static thread_local int writeError, writeInterruptions, readError;
 static thread_local bool zeroWrite, allocateAfterWrite;
-static thread_local unsigned writeCalls, forwardedWrites;
+static thread_local unsigned writeCalls, forwardedWrites, readCalls;
 extern "C" ssize_t __real_pwrite(int, const void*, size_t, off_t);
 extern "C" ssize_t __wrap_pwrite(int descriptor, const void* data, size_t size, off_t offset) {
 	if (processLockDepth || threadLockDepth || credentialLockDepth) ++lockedNativeCalls;
@@ -106,7 +106,9 @@ extern "C" ssize_t __wrap_pwrite(int descriptor, const void* data, size_t size, 
 extern "C" ssize_t __real_pread(int, void*, size_t, off_t);
 extern "C" ssize_t __wrap_pread(int descriptor, void* data, size_t size, off_t offset) {
 	if (processLockDepth || threadLockDepth || credentialLockDepth) ++lockedNativeCalls;
+	++readCalls;
 	if (auto gate = readGate.exchange(nullptr)) gate->enter();
+	if (readError) { errno = readError; return -1; }
 	if (readCap >= 0) size = std::min(size, static_cast<size_t>(readCap));
 	return __real_pread(descriptor, data, size, offset);
 }
@@ -151,6 +153,11 @@ void closeHandle(Process& process, const std::shared_ptr<Thread>& thread, const 
 OpenDescriptionStatus description(Process& process, const std::shared_ptr<Thread>& thread, const DevelopmentHandle& handle) {
 	OpenDescriptionStatus result;
 	okay(process.developmentFilesystemDescriptionStatus(thread, handle, result), "description status");
+	return result;
+}
+OpenDescriptionStatus preparedStatus(Process::PreparedDescriptionControl& prepared) {
+	OpenDescriptionStatus result;
+	okay(prepared.status(result), "prepared description status");
 	return result;
 }
 uint64_t seek(Process& process, const std::shared_ptr<Thread>& thread, const DevelopmentHandle& handle,
@@ -345,6 +352,185 @@ void shortTransfers(const std::string& base, ComponentVolume config) {
 		result.authorityState == ComponentState::ActiveDevelopment && description(process, thread, handle).offset == 1 &&
 		nativeRead(fixture.root.fd(), "file") == "Z2345NAL", "record preparation allocation refusal preserves active authority data and cursor");
 	closeHandle(process, thread, handle); okay(process.detachDevelopmentFilesystem(), "short detach"); okay(authority.close(), "short close");
+}
+
+// These controls read real native source bytes but inject accepted counts.
+// They exercise cursor accounting only, not guest-memory delivery or RPC.
+void preparedReads(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "prepared-read-counts"); fixture.file("file", "abcdefghijklmnop");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "prepared read authority");
+	Task task; Process process(&task.value); auto thread = process.addThread();
+	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "prepared read attachment");
+	DevelopmentHandle handle, duplicate, independent;
+	okay(process.developmentFilesystemOpen(thread, "file", DataAccess::Read, false, handle), "prepared read open");
+	okay(process.developmentFilesystemDuplicate(thread, handle, duplicate), "prepared read duplicate");
+	okay(process.developmentFilesystemOpen(thread, "file", DataAccess::Read, false, independent), "prepared independent open");
+	std::vector<uint8_t> output;
+	readCalls = 0;
+	okay(process.withPreparedDescription(thread, handle, [&](auto& prepared) {
+		check(prepared.acceptRead(0) == -EINVAL && preparedStatus(prepared).offset == 0,
+			"acceptance without a prepared read refuses without changing the cursor");
+		okay(prepared.prepareRead(4, output), "prepare actual source prefix");
+		check(output == bytes("abcd") && readCalls == 1 && preparedStatus(prepared).offset == 0,
+			"real source pread stages bytes while the prepared cursor stays unchanged");
+		std::vector<uint8_t> untouched = bytes("sentinel"); uint64_t offset = 71;
+		check(prepared.prepareRead(1, untouched) == -EBUSY && untouched == bytes("sentinel") && readCalls == 1,
+			"a second preparation refuses before native I/O and preserves its output");
+		check(prepared.seek(7, SeekOrigin::Begin, offset) == -EBUSY && offset == 71 &&
+			prepared.setFlags(DescriptionFlags::Append) == -EBUSY && preparedStatus(prepared).flags == DescriptionFlags::None,
+			"pending read refuses seek and flag mixing without changing staged state");
+		check(prepared.acceptRead(5) == -EINVAL && preparedStatus(prepared).offset == 0,
+			"an injected count beyond available source bytes leaves the pending read recoverable");
+		okay(prepared.acceptRead(2), "accept injected partial count");
+		check(preparedStatus(prepared).offset == 2 && prepared.acceptRead(1) == -EINVAL && preparedStatus(prepared).offset == 2,
+			"a valid injected prefix stages its exact count once and refuses double acceptance");
+		check(prepared.prepareRead(1, untouched) == -EBUSY && prepared.seek(7, SeekOrigin::Begin, offset) == -EBUSY &&
+			prepared.setFlags(DescriptionFlags::Append) == -EBUSY && untouched == bytes("sentinel") && offset == 71 && readCalls == 1,
+			"an accepted read still excludes further reads seek and flag mutations");
+		prepared.commit();
+	}), "partial prepared read control");
+	check(description(process, thread, duplicate).offset == 2 && description(process, thread, independent).offset == 0,
+		"committed injected partial progress updates the alias cursor while an independent open stays unchanged");
+	okay(process.withPreparedDescription(thread, duplicate, [&](auto& prepared) {
+		okay(prepared.prepareRead(3, output), "prepare alias remainder");
+		check(output == bytes("cde"), "alias source begins at the first unaccepted byte of the previous read");
+		okay(prepared.acceptRead(output.size()), "accept injected full count"); prepared.commit();
+	}), "full prepared read control");
+	check(description(process, thread, handle).offset == 5, "full accepted source count advances the shared cursor by exactly three bytes");
+	okay(process.withPreparedDescription(thread, handle, [&](auto& prepared) {
+		okay(prepared.prepareRead(4, output), "prepare zero-progress source");
+		okay(prepared.acceptRead(0), "accept injected zero count"); prepared.commit();
+	}), "zero-progress prepared read control");
+	check(output == bytes("fghi") && description(process, thread, duplicate).offset == 5,
+		"zero accepted progress preserves the cursor despite a nonempty real source read");
+	for (int action : {0, 1, 2}) {
+		okay(process.withPreparedDescription(thread, handle, [&](auto& prepared) {
+			okay(prepared.prepareRead(3, output), "prepare abandoned source");
+			if (action == 1) okay(prepared.acceptRead(2), "accept count before abandonment");
+			if (action == 2) prepared.commit();
+		}), "unpublished prepared read control");
+		check(output == bytes("fgh") && description(process, thread, duplicate).offset == 5,
+			action == 0 ? "abandoning prepared source bytes preserves the shared cursor" : action == 1 ?
+			"abandoning an accepted but uncommitted count preserves the shared cursor" :
+			"committing without acceptance preserves the shared cursor");
+	}
+	readCalls = 0;
+	okay(process.withPreparedDescription(thread, duplicate, [&](auto& prepared) {
+		readCap = 2; int result = prepared.prepareRead(6, output); readCap = -1;
+		okay(result, "prepare actual shortened native source");
+		check(output == bytes("fg") && readCalls == 1 && prepared.acceptRead(3) == -EINVAL && preparedStatus(prepared).offset == 5,
+			"real shortened pread bounds acceptance by available bytes rather than requested size");
+		okay(prepared.acceptRead(2), "accept shortened native source"); prepared.commit();
+	}), "short-source prepared read control");
+	check(description(process, thread, handle).offset == 7, "short source advances the shared cursor only by its accepted native prefix");
+	for (bool eof : {false, true}) {
+		const uint64_t initial = eof ? 16 : 4;
+		seek(process, thread, handle, initial);
+		okay(process.withPreparedDescription(thread, handle, [&](auto& prepared) {
+			okay(prepared.prepareRead(eof ? 4 : 0, output), "prepare empty native result");
+			check(output.empty() && prepared.acceptRead(1) == -EINVAL && preparedStatus(prepared).offset == initial,
+				eof ? "native EOF supplies no acceptable positive count" : "zero requested bytes supply no acceptable positive count");
+			okay(prepared.acceptRead(0), "accept empty result"); prepared.commit();
+		}), "empty prepared read control");
+		check(description(process, thread, duplicate).offset == initial,
+			eof ? "accepted EOF preserves the shared cursor" : "accepted zero-length source preserves the shared cursor");
+	}
+	seek(process, thread, handle, 4);
+	okay(process.withPreparedDescription(thread, handle, [&](auto& prepared) {
+		output = bytes("sentinel"); readError = EIO;
+		int result = prepared.prepareRead(3, output); readError = 0;
+		check(result == -EIO && output == bytes("sentinel") && prepared.acceptRead(0) == -EINVAL && preparedStatus(prepared).offset == 4,
+			"injected source errno publishes no bytes count or cursor change");
+		okay(prepared.prepareRead(3, output), "prepare after source refusal");
+		check(output == bytes("efg"), "source refusal leaves the operation available for a later real preparation");
+		okay(prepared.acceptRead(1), "accept source retry prefix"); prepared.commit();
+	}), "source-refusal prepared read control");
+	check(description(process, thread, duplicate).offset == 5, "a later successful source preparation commits only its accepted count");
+	for (bool flagsFirst : {false, true}) {
+		okay(process.withPreparedDescription(thread, handle, [&](auto& prepared) {
+			uint64_t offset = 71;
+			if (flagsFirst) okay(prepared.setFlags(DescriptionFlags::None), "stage flags before read refusal");
+			else okay(prepared.seek(2, SeekOrigin::Begin, offset), "stage seek before read refusal");
+			output = bytes("sentinel"); const auto before = readCalls;
+			check(prepared.prepareRead(1, output) == -EBUSY && output == bytes("sentinel") && readCalls == before,
+				flagsFirst ? "staged flags exclude later read preparation before native I/O" :
+				"staged seek excludes later read preparation before native I/O");
+			if (flagsFirst) okay(prepared.seek(3, SeekOrigin::Begin, offset), "combine flags with seek");
+			else okay(prepared.setFlags(DescriptionFlags::Append), "combine seek with flags");
+			prepared.commit();
+		}), "nonread mutation mixing control");
+		const auto state = description(process, thread, duplicate);
+		check(state.offset == (flagsFirst ? 3 : 2) && state.flags == (flagsFirst ? DescriptionFlags::None : DescriptionFlags::Append),
+			"existing seek and flag combinations still commit without a staged read");
+	}
+	okay(process.withPreparedDescription(thread, handle, [&](auto& prepared) {
+		uint64_t offset = 71;
+		check(prepared.seek(-1, SeekOrigin::Begin, offset) == -EINVAL && offset == 71 &&
+			prepared.setFlags(static_cast<DescriptionFlags>(2)) == -EINVAL,
+			"invalid nonread mutations preserve their output and leave no staged mutation");
+		okay(prepared.prepareRead(2, output), "prepare after invalid nonread mutation");
+		okay(prepared.acceptRead(2), "accept after invalid nonread mutation"); prepared.commit();
+	}), "invalid mutation recovery control");
+	check(output == bytes("de") && description(process, thread, duplicate).offset == 5,
+		"read preparation remains usable after refused seek and flag values");
+	for (const auto& current : {handle, duplicate, independent}) closeHandle(process, thread, current);
+	okay(process.detachDevelopmentFilesystem(), "prepared read detach"); okay(authority.close(), "prepared read close");
+}
+
+void preparedReadConcurrency(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "prepared-read-concurrency"); std::string all(128, '\0');
+	for (size_t index = 0; index < all.size(); ++index) all[index] = static_cast<char>(index);
+	fixture.file("file", all);
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "prepared concurrent authority");
+	Task task; Process process(&task.value); auto firstThread = process.addThread(), secondThread = process.addThread(2, 12);
+	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "prepared concurrent attachment");
+	DevelopmentHandle first, duplicate, independent;
+	okay(process.developmentFilesystemOpen(firstThread, "file", DataAccess::Read, false, first), "prepared concurrent open");
+	okay(process.developmentFilesystemDuplicate(firstThread, first, duplicate), "prepared concurrent duplicate");
+	okay(process.developmentFilesystemOpen(firstThread, "file", DataAccess::Read, false, independent), "prepared concurrent independent");
+	NativeGate pending; std::vector<uint8_t> firstBytes, secondBytes;
+	int firstResult = 99, firstPrepare = 99, firstAccept = 99, secondResult = 99, secondPrepare = 99, secondAccept = 99;
+	std::thread held([&] {
+		firstResult = process.withPreparedDescription(firstThread, first, [&](auto& prepared) {
+			firstPrepare = prepared.prepareRead(6, firstBytes); pending.enter();
+			if (!firstPrepare) { firstAccept = prepared.acceptRead(2); if (!firstAccept) prepared.commit(); }
+		});
+	});
+	pending.wait();
+	bool aliasAvailable = true, independentAvailable = false;
+	const int aliasLock = process.tryDescriptionLock(secondThread, duplicate, aliasAvailable);
+	const int independentLock = process.tryDescriptionLock(secondThread, independent, independentAvailable);
+	std::thread sibling([&] {
+		secondResult = process.withPreparedDescription(secondThread, duplicate, [&](auto& prepared) {
+			secondPrepare = prepared.prepareRead(3, secondBytes);
+			if (!secondPrepare) { secondAccept = prepared.acceptRead(secondBytes.size()); if (!secondAccept) prepared.commit(); }
+		});
+	});
+	pending.release(); held.join(); sibling.join();
+	check(aliasLock == 0 && !aliasAvailable && independentLock == 0 && independentAvailable,
+		"pending source read retains the shared alias lock while an independent description remains available");
+	check(firstResult == 0 && firstPrepare == 0 && firstAccept == 0 && secondResult == 0 && secondPrepare == 0 && secondAccept == 0 &&
+		firstBytes == bytes(all.substr(0, 6)) && secondBytes == bytes(all.substr(2, 3)) && description(process, firstThread, first).offset == 5,
+		"a concurrent alias starts after the exact injected partial count is committed");
+	seek(process, firstThread, first, 0);
+	std::vector<uint8_t> left, right; left.reserve(64); right.reserve(64); bool leftOkay = true, rightOkay = true;
+	auto consume = [&](const std::shared_ptr<Thread>& thread, const DevelopmentHandle& handle, std::vector<uint8_t>& output, bool& success) {
+		for (unsigned index = 0; index < 64; ++index) {
+			int result = process.withPreparedDescription(thread, handle, [&](auto& prepared) {
+				std::vector<uint8_t> source;
+				if (prepared.prepareRead(4, source) || source.empty() || prepared.acceptRead(1)) { success = false; return; }
+				output.push_back(source[0]); prepared.commit();
+			});
+			if (result) success = false;
+		}
+	};
+	together([&] { consume(firstThread, first, left, leftOkay); }, [&] { consume(secondThread, duplicate, right, rightOkay); });
+	left.insert(left.end(), right.begin(), right.end()); std::sort(left.begin(), left.end());
+	check(leftOkay && rightOkay && left == bytes(all) && description(process, firstThread, first).offset == 128 &&
+		description(process, secondThread, duplicate).offset == 128 && description(process, firstThread, independent).offset == 0,
+		"concurrent injected prefixes consume every real source byte once through the shared cursor");
+	for (const auto& current : {first, duplicate, independent}) closeHandle(process, firstThread, current);
+	okay(process.detachDevelopmentFilesystem(), "prepared concurrent detach"); okay(authority.close(), "prepared concurrent close");
 }
 
 void revisionOverflow(const std::string& base, ComponentVolume config) {
@@ -668,6 +854,7 @@ int main(int argc, char** argv) {
 		for (auto profile : {NativeHandleProfile::Export, NativeHandleProfile::IdentityOnly}) {
 			auto config = volume(); config.handleProfile = profile;
 			descriptionSemantics(argv[1], config); seekBounds(argv[1], config); shortTransfers(argv[1], config);
+			preparedReads(argv[1], config); preparedReadConcurrency(argv[1], config);
 			revisionOverflow(argv[1], config); writeFailures(argv[1], config); placementFailureCursors(argv[1], config);
 			currentWriterAndBounds(argv[1], config); concurrency(argv[1], config);
 			ownershipAndAdmission(argv[1], config); typedReadonly(argv[1], argv[2], argv[3], profile);
