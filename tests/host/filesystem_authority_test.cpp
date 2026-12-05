@@ -124,15 +124,40 @@ static void permissions(const std::string& base) {
 	std::string literal; check(a.readlink(value, literal) == 0 && literal == "directory/child", "readlink returns actual retained literal bytes");
 	root.reset(); value.reset(); directory.reset(); created.reset(); okay(a.close(), "permission close");
 }
+static bool backingMatches(const RecordedStatus& recorded, const struct stat& native) {
+	if (!recorded.backing || native.st_size < 0) return false;
+	const auto& backing = *recorded.backing;
+	return recorded.nativeSize == static_cast<uint64_t>(native.st_size) &&
+		backing.accessTime.seconds == native.st_atim.tv_sec &&
+		backing.accessTime.nanoseconds == native.st_atim.tv_nsec &&
+		backing.modificationTime.seconds == native.st_mtim.tv_sec &&
+		backing.modificationTime.nanoseconds == native.st_mtim.tv_nsec &&
+		backing.changeTime.seconds == native.st_ctim.tv_sec &&
+		backing.changeTime.nanoseconds == native.st_ctim.tv_nsec &&
+		backing.allocatedBlocks512 == native.st_blocks &&
+		backing.preferredBlockSize == native.st_blksize;
+}
 static void dataAndLinks(const std::string& base) {
 	Fixture f(base, "data-links"); auto owner = credentials(); auto super = credentials(0, 0);
 	auto seed = metadata(Kind::Regular, 101, 201, 06766); f.file("file", "original-data", seed); f.alias("file", "alias", seed);
 	f.symlink("symbol", "file"); require(linkat(f.root.fd(), "symbol", f.hidden.fd(), "outside-managed-name", 0) == 0, "pre-seed hidden symlink alias");
+	const struct timespec times[] = {{1600000000, 123456789}, {1600000100, 987654321}};
+	require(utimensat(f.root.fd(), "file", times, 0) == 0, "set backing fixture timestamps");
+	FD nativeHeld(openat(f.root.fd(), "file", O_PATH | O_NOFOLLOW | O_CLOEXEC));
+	require(nativeHeld.fd() >= 0, "retain native observation subject independently");
 	FilesystemAuthority a; okay(f.admit(a), "data component"); RecordedReference root, data, alias, symlink;
 	okay(a.root(root), "data root"); okay(a.open(root, "file", owner, DataAccess::ReadWrite, data), "open original actual bytes");
 	okay(a.lookup(root, "alias", owner, alias), "lookup real alias"); okay(a.lookup(root, "symbol", owner, symlink), "lookup symbol");
 	auto initial = status(a, data); auto sym = status(a, symlink);
 	check(initial.key == status(a, alias).key && initial.logicalLinks == 2, "actual aliases share complete native key and one explicit record");
+	struct stat observed{};
+	require(fstat(nativeHeld.fd(), &observed) == 0, "observe admitted file");
+	check(backingMatches(initial, observed) && backingMatches(status(a, alias), observed) &&
+		initial.metadata == seed && (observed.st_mode & 07777) == 0600,
+		"backing times and blocks come from the same real object across aliases without replacing declared mode");
+	check(backingMatches(sym, nativeStat(f.root.fd(), "symbol")) &&
+		backingMatches(status(a, root), nativeStat(f.root.fd(), ".")),
+		"backing observations describe the literal symlink and directory, not a followed target");
 	check(nativeStat(f.root.fd(), "symbol").st_nlink == 2 && sym.logicalLinks == 1,
 		"logical symlink count uses only managed edges despite actual native nlink divergence");
 	okay(a.write(data, owner, 0, bytes("changed")), "nonroot write"); auto written = status(a, alias);
@@ -168,6 +193,13 @@ static void dataAndLinks(const std::string& base) {
 	RecordedReference replacement; okay(a.create(root, "alias", owner, Kind::Regular, 0600, "", DataAccess::ReadWrite, replacement), "reuse old name");
 	check(status(a, replacement).key != initial.key && status(a, replacement).logicalLinks == 1 && read(a, data) == "ROOT-held",
 		"name reuse creates a distinct native object while the retired object remains readable");
+	require(fstat(nativeHeld.fd(), &observed) == 0, "observe retained unlinked file");
+	auto retiredStatus = status(a, data);
+	auto replacementStatus = status(a, replacement);
+	check(backingMatches(retiredStatus, observed) && backingMatches(replacementStatus, nativeStat(f.root.fd(), "alias")) &&
+		retiredStatus.key != replacementStatus.key && retiredStatus.nativeSize != replacementStatus.nativeSize &&
+		retiredStatus.logicalLinks == 0 && replacementStatus.logicalLinks == 1,
+		"backing observations follow retained identity across rename, unlink and name reuse");
 	RecordedReference kept = data; data.reset();
 	check(a.close() == -EBUSY && read(a, kept) == "ROOT-held", "copied internal reference retains the same open object");
 	root.reset(); alias.reset(); symlink.reset(); symbolAlias.reset(); replacement.reset(); kept.reset();
@@ -233,8 +265,12 @@ static void readonlyAndForeign(const std::string& base) {
 		a.link(root, "file", root, "alias", credentials()) == -EROFS && a.rename(root, "file", root, "renamed", credentials()) == -EROFS &&
 		a.remove(root, "file", credentials(), false) == -EROFS, "read-only component refuses every record/namespace mutation class");
 	Fixture other(base, "foreign"); FilesystemAuthority b; okay(other.admit(b), "foreign component"); RecordedReference foreign; okay(b.root(foreign), "foreign root");
-	RecordedStatus unchanged{}; unchanged.logicalLinks = 777;
-	check(a.status(foreign, unchanged) == -EBADF && unchanged.logicalLinks == 777 && a.lookup(foreign, "file", credentials(), output) == -EBADF,
+	RecordedStatus unchanged = status(a, file); unchanged.logicalLinks = 777;
+	const auto prior = unchanged;
+	const auto native = nativeStat(f.root.fd(), "file");
+	check(a.status(foreign, unchanged) == -EBADF && unchanged.logicalLinks == 777 &&
+		unchanged.key == prior.key && unchanged.metadata == prior.metadata && backingMatches(unchanged, native) &&
+		a.lookup(foreign, "file", credentials(), output) == -EBADF,
 		"references cannot cross component authority despite equal configured volume IDs");
 	root.reset(); file.reset(); okay(a.close(), "read-only close");
 	FilesystemAuthority wrong; check(f.resume(wrong, {}, volume(false)) == -ESTALE, "restart cannot change immutable read-only mount-generation policy");
@@ -251,7 +287,7 @@ static void mutationFailures(const std::string& base) {
 		fault->arm(point.first); int error = a.write(file, credentials(), 0, bytes("changed!"));
 		check(error == -EIO && fault->hits == 1 && a.state() == ComponentState::Poisoned, std::string("actual write failure withdraws authority: ") + point.second);
 		RecordedStatus old{}; old.logicalLinks = 777; std::vector<uint8_t> oldBytes{99}; std::string oldLink = "unchanged";
-		check(a.status(file, old) == -EUCLEAN && old.logicalLinks == 777 && a.read(file, 0, 10, oldBytes) == -EUCLEAN && oldBytes == std::vector<uint8_t>({99}) &&
+		check(a.status(file, old) == -EUCLEAN && old.logicalLinks == 777 && !old.backing && a.read(file, 0, 10, oldBytes) == -EUCLEAN && oldBytes == std::vector<uint8_t>({99}) &&
 			a.lookup(root, "file", credentials(), absent) == -EUCLEAN && a.readlink(file, oldLink) == -EUCLEAN && oldLink == "unchanged" &&
 			a.access(root, "file", credentials(), R_OK) == -EUCLEAN && a.write(file, credentials(), 0, bytes("more")) == -EUCLEAN && a.close() == -EUCLEAN,
 			std::string("poisoned instance refuses reads, mutations and clean close: ") + point.second);

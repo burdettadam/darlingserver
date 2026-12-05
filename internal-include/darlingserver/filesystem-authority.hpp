@@ -31,11 +31,31 @@ struct ExplicitSeed {
 	std::string path; // Empty is the required root declaration; otherwise exact relative names.
 	Records::Metadata metadata;
 };
+// Native backing observations from the same fstat used for nativeSize.
+// These are neither installation-authored guest timestamps nor guest stat
+// layout values. In particular a record-only chmod/chown need not change
+// the backing ctime, and compressed backing allocation need not match a
+// guest filesystem's allocation policy. No native owner or inode is used.
+struct BackingTimestamp {
+	int64_t seconds;
+	int64_t nanoseconds;
+};
+struct BackingStatObservations {
+	BackingTimestamp accessTime;
+	BackingTimestamp modificationTime;
+	BackingTimestamp changeTime;
+	int64_t allocatedBlocks512;
+	int64_t preferredBlockSize;
+};
 struct RecordedStatus {
 	Records::Key key;
 	Records::Metadata metadata;
 	uint64_t logicalLinks;
 	uint64_t nativeSize;
+	// Absent for a default/synthetic status; successful authority status
+	// always supplies the actual backing observation. No birth-time or
+	// guest flags/device/inode value is inferred from it.
+	std::optional<BackingStatObservations> backing = std::nullopt;
 };
 enum class ComponentState { ActiveDevelopment, Poisoned, Closed };
 enum class CloseStatus { NotAttempted, ReferencesOutstanding, FailedBeforeRename,

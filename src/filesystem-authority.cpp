@@ -579,7 +579,15 @@ int FilesystemAuthority::status(const RecordedReference& object, RecordedStatus&
 		Kind kind; error = nativeKind(native.st_mode, kind);
 		if (error || kind != node->kind || native.st_size < 0) return _state->poison();
 		const auto& value = *record(_state->snapshot, node->key);
-		RecordedStatus candidate{node->key, value.metadata, value.logicalLinks, static_cast<uint64_t>(native.st_size)};
+		// Preserve the observation we already made on this verified object.
+		// Keep its timestamps/allocation separate from the guest record.
+		BackingStatObservations backing{
+			{native.st_atim.tv_sec, native.st_atim.tv_nsec},
+			{native.st_mtim.tv_sec, native.st_mtim.tv_nsec},
+			{native.st_ctim.tv_sec, native.st_ctim.tv_nsec},
+			native.st_blocks, native.st_blksize};
+		RecordedStatus candidate{node->key, value.metadata, value.logicalLinks,
+			static_cast<uint64_t>(native.st_size), backing};
 		output = std::move(candidate); return 0;
 	});
 }
