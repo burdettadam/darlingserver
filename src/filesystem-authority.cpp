@@ -170,6 +170,9 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 	std::atomic<size_t> issued{0};
 	bool mutating = false;
 	ComponentVolume configuration;
+	// Process-local reporting identity, deliberately not serialized as part
+	// of the authority record store. Shared by copies of the authority.
+	std::optional<int32_t> readOnlyGuestDevice;
 	Snapshot snapshot;
 	Store store;
 	FD rootDirectory, stagingDirectory;
@@ -552,6 +555,21 @@ int FilesystemAuthority::productionActivationStatus() noexcept { return -EOPNOTS
 ComponentState FilesystemAuthority::state() const noexcept { return _state ? _state->phase.load() : ComponentState::Closed; }
 CloseStatus FilesystemAuthority::closeStatus() const noexcept { return _state ? _state->closeState.load() : CloseStatus::NotAttempted; }
 
+int FilesystemAuthority::bindReadonlyGuestDevice(int32_t device) {
+	if (!_state) return -EBADF;
+	return _state->perform([&] {
+		if (!_state->configuration.readOnly) return -EOPNOTSUPP;
+		if (!device) return -EINVAL;
+		if (_state->readOnlyGuestDevice)
+			return *_state->readOnlyGuestDevice == device ? 0 : -EBUSY;
+		// Do not change the reporting identity while an object or path
+		// context from this authority can already be observed.
+		if (_state->issued.load()) return -EBUSY;
+		_state->readOnlyGuestDevice = device;
+		return 0;
+	});
+}
+
 int FilesystemAuthority::root(RecordedReference& output) {
 	if (!_state) return -EBADF;
 	return _state->perform([&] {
@@ -591,9 +609,13 @@ int FilesystemAuthority::status(const RecordedReference& object, RecordedStatus&
 		// Reuse the index in the validated, unchanged canonical read-only
 		// vector under the existing authority lock. No separate identity table
 		// or truncated hash of the opaque key.
-		if (_state->configuration.readOnly)
+		if (_state->configuration.readOnly) {
 			candidate.readOnlyObjectOrdinal =
 				static_cast<uint64_t>(&value - _state->snapshot.records.data()) + 1;
+			if (_state->readOnlyGuestDevice)
+				candidate.readOnlyGuestIdentity = ReadonlyGuestObjectIdentity{
+					*_state->readOnlyGuestDevice, *candidate.readOnlyObjectOrdinal};
+		}
 		output = std::move(candidate); return 0;
 	});
 }

@@ -47,6 +47,14 @@ struct BackingStatObservations {
 	int64_t allocatedBlocks512;
 	int64_t preferredBlockSize;
 };
+// A reporting identity within one explicitly assigned, read-only authority.
+// Use device for the future st_dev / volume fsid device component and fileId
+// for stat/getattrlist object identity. Never use these in place of Records::Key
+// for admission or as proof of a persistent or cross-generation identity.
+struct ReadonlyGuestObjectIdentity {
+	int32_t device;
+	uint64_t fileId;
+};
 struct RecordedStatus {
 	Records::Key key;
 	Records::Metadata metadata;
@@ -61,6 +69,9 @@ struct RecordedStatus {
 	// key set and volume/generation domain; not a public inode or a promise of
 	// stability across remounts. Mutable records cannot use a shifting rank.
 	std::optional<uint64_t> readOnlyObjectOrdinal = std::nullopt;
+	// Absent until a trusted internal caller assigns the device before the
+	// first retained reference is issued. No guest-supplied assignment.
+	std::optional<ReadonlyGuestObjectIdentity> readOnlyGuestIdentity = std::nullopt;
 };
 enum class ComponentState { ActiveDevelopment, Poisoned, Closed };
 enum class CloseStatus { NotAttempted, ReferencesOutstanding, FailedBeforeRename,
@@ -159,6 +170,13 @@ public:
 	static int productionActivationStatus() noexcept;
 	ComponentState state() const noexcept;
 	CloseStatus closeStatus() const noexcept;
+	// Assign one reporting device to this exact read-only authority before
+	// issuing any retained objects or PathContexts. The caller owns namespace
+	// uniqueness (including native devices). No automatic allocation or
+	// persistent registry, native device substitution, RPC, or activation.
+	// Same assignment is idempotent; a different one is always refused.
+	// A resumed/new authority must be explicitly bound again.
+	int bindReadonlyGuestDevice(int32_t device);
 	int root(RecordedReference& output);
 	int lookup(const RecordedReference& directory, const std::string& name,
 		const OperationCredentials& credentials, RecordedReference& output);

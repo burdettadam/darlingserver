@@ -819,9 +819,25 @@ void typedReadonly(const std::string& base, const std::string& generationPath, c
 	PublishedGeneration image; okay(PublishedGeneration::readDevelopmentAt(generation.fd(), identifier, image), "typed readonly input");
 	FilesystemAuthority authority; auto config = volume(true); config.handleProfile = profile;
 	okay(FilesystemAuthority::seedDevelopmentGeneration(image, fixture.stage.fd(), fixture.store.fd(), config.volume, profile, {}, authority), "typed readonly authority");
+	okay(authority.bindReadonlyGuestDevice(301), "typed readonly reporting device");
 	Task task(124, 457); Process process(&task.value); auto thread = process.addThread();
 	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "typed readonly attachment");
 	DevelopmentHandle handle; okay(process.developmentFilesystemOpen(thread, "/bin/tool", DataAccess::Read, false, handle), "typed readonly open");
+	RecordedStatus pathStatus{}, descriptorStatus{}, rootStatus{};
+	okay(process.developmentFilesystemPathStatus(thread, "/bin/tool", PathFinalSymlink::Follow, pathStatus), "typed path metadata");
+	okay(process.developmentFilesystemStatus(thread, handle, descriptorStatus), "typed descriptor metadata");
+	okay(process.developmentFilesystemPathStatus(thread, "/", PathFinalSymlink::Follow, rootStatus), "typed volume root metadata");
+	check(pathStatus.key == descriptorStatus.key && pathStatus.readOnlyGuestIdentity &&
+		descriptorStatus.readOnlyGuestIdentity && rootStatus.readOnlyGuestIdentity &&
+		pathStatus.readOnlyGuestIdentity->device == 301 &&
+		descriptorStatus.readOnlyGuestIdentity->device == rootStatus.readOnlyGuestIdentity->device &&
+		pathStatus.readOnlyGuestIdentity->fileId == descriptorStatus.readOnlyGuestIdentity->fileId &&
+		pathStatus.readOnlyGuestIdentity->fileId != rootStatus.readOnlyGuestIdentity->fileId,
+		"typed installed generation joins path, open descriptor and volume root through one device identity");
+	check(authority.bindReadonlyGuestDevice(302) == -EBUSY &&
+		process.developmentFilesystemPathStatus(thread, "/bin/tool", PathFinalSymlink::Follow, pathStatus) == 0 &&
+		pathStatus.readOnlyGuestIdentity && pathStatus.readOnlyGuestIdentity->device == 301,
+		"attached path and descriptor identity cannot be reassigned");
 	std::vector<uint8_t> data;
 	okay(process.developmentFilesystemReadSequential(thread, handle, 5, data), "typed sequential read");
 	check(data == bytes("fixed") && description(process, thread, handle).offset == 5, "typed readonly generation supplies actual bytes through a regular description");

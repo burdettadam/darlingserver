@@ -150,8 +150,9 @@ static void dataAndLinks(const std::string& base) {
 	okay(a.lookup(root, "alias", owner, alias), "lookup real alias"); okay(a.lookup(root, "symbol", owner, symlink), "lookup symbol");
 	auto initial = status(a, data); auto sym = status(a, symlink);
 	check(initial.key == status(a, alias).key && initial.logicalLinks == 2, "actual aliases share complete native key and one explicit record");
-	check(!initial.readOnlyObjectOrdinal && !status(a, alias).readOnlyObjectOrdinal,
-		"mutable records do not expose shifting rank as identity");
+	check(!initial.readOnlyObjectOrdinal && !status(a, alias).readOnlyObjectOrdinal &&
+		!initial.readOnlyGuestIdentity && a.bindReadonlyGuestDevice(87) == -EOPNOTSUPP,
+		"mutable records cannot bind a device or expose shifting rank as identity");
 	struct stat observed{};
 	require(fstat(nativeHeld.fd(), &observed) == 0, "observe admitted file");
 	check(backingMatches(initial, observed) && backingMatches(status(a, alias), observed) &&
@@ -262,6 +263,10 @@ static void readonlyOrdinals(const std::string& base) {
 	f.file("first", "one"); f.alias("first", "alias"); f.file("second", "two");
 	f.dir("directory"); f.symlink("literal", "first");
 	FilesystemAuthority a; okay(f.admit(a, {}, volume(true)), "readonly ordinal authority");
+	auto shared = a;
+	check(a.bindReadonlyGuestDevice(0) == -EINVAL && FilesystemAuthority().bindReadonlyGuestDevice(87) == -EBADF,
+		"invalid assignment and empty authority are refused");
+	okay(shared.bindReadonlyGuestDevice(-87), "explicit device assignment shared by authority copies");
 	RecordedReference root; okay(a.root(root), "ordinal root");
 	std::vector<RecordedStatus> distinct{status(a, root)};
 	for (const char* name : {"first", "second", "directory", "literal"}) {
@@ -280,20 +285,41 @@ static void readonlyOrdinals(const std::string& base) {
 	for (size_t i = 0; i < distinct.size(); ++i)
 		ordered = ordered && distinct[i].readOnlyObjectOrdinal == std::optional<uint64_t>(i + 1);
 	check(ordered, "read-only ordinal is the nonzero rank in the complete canonical key set");
+	bool sharedDevice = true;
+	for (const auto& observed : distinct)
+		sharedDevice = sharedDevice && observed.readOnlyGuestIdentity &&
+			observed.readOnlyGuestIdentity->device == -87 &&
+			observed.readOnlyGuestIdentity->fileId == *observed.readOnlyObjectOrdinal;
+	check(sharedDevice && aliasStatus.readOnlyGuestIdentity &&
+		aliasStatus.readOnlyGuestIdentity->device == -87 &&
+		aliasStatus.readOnlyGuestIdentity->fileId == *aliasStatus.readOnlyObjectOrdinal,
+		"one explicitly bound device covers every object; alias file ID comes from the canonical ordinal");
+	check(a.bindReadonlyGuestDevice(-87) == 0 && shared.bindReadonlyGuestDevice(88) == -EBUSY &&
+		status(a, root).readOnlyGuestIdentity->device == -87,
+		"shared authority assignment is idempotent and cannot be replaced");
 	check(a.remove(root, "first", credentials(), false) == -EROFS &&
 		status(a, alias).readOnlyObjectOrdinal == aliasStatus.readOnlyObjectOrdinal,
 		"refused mutation leaves read-only identity unchanged");
 	root.reset(); alias.reset(); okay(a.close(), "ordinal close");
+	check(shared.bindReadonlyGuestDevice(-87) == -EBADF, "closed authority cannot assign a device");
 	FilesystemAuthority resumed; okay(f.resume(resumed, {}, volume(true)), "resume exact ordinal set");
+	okay(resumed.root(root), "unassigned resumed root");
+	check(!status(resumed, root).readOnlyGuestIdentity &&
+		resumed.bindReadonlyGuestDevice(-87) == -EBUSY,
+		"resume does not persist the device or allow assignment with a live reference");
+	root.reset(); okay(resumed.bindReadonlyGuestDevice(-87), "explicit resumed assignment");
 	okay(resumed.root(root), "resumed ordinal root");
 	okay(resumed.lookup(root, "alias", credentials(), alias), "resumed alias");
 	auto again = status(resumed, alias);
-	check(again.key == aliasStatus.key && again.readOnlyObjectOrdinal == aliasStatus.readOnlyObjectOrdinal,
-		"exact resumed canonical record set preserves hard-alias ordinal");
+	check(again.key == aliasStatus.key && again.readOnlyObjectOrdinal == aliasStatus.readOnlyObjectOrdinal &&
+		again.readOnlyGuestIdentity && again.readOnlyGuestIdentity->device == -87 &&
+		again.readOnlyGuestIdentity->fileId == aliasStatus.readOnlyGuestIdentity->fileId,
+		"exact resumed set with explicitly reassigned device preserves the alias reporting identity");
 	root.reset(); alias.reset(); okay(resumed.close(), "resumed ordinal close");
 }
 static void readonlyAndForeign(const std::string& base) {
 	Fixture f(base, "readonly"); f.file("file", "native"); FilesystemAuthority a; okay(f.admit(a, {}, volume(true)), "read-only component");
+	okay(a.bindReadonlyGuestDevice(91), "foreign refusal fixture device");
 	RecordedReference root, file, output; okay(a.root(root), "read-only root"); okay(a.lookup(root, "file", credentials(), file), "read-only file");
 	check(a.open(root, "file", credentials(), DataAccess::Write, output) == -EROFS && a.access(root, "file", credentials(), W_OK) == -EROFS,
 		"immutable read-only configuration bounds access and data opening");
@@ -307,7 +333,11 @@ static void readonlyAndForeign(const std::string& base) {
 	const auto native = nativeStat(f.root.fd(), "file");
 	check(a.status(foreign, unchanged) == -EBADF && unchanged.logicalLinks == 777 &&
 		unchanged.key == prior.key && unchanged.metadata == prior.metadata &&
-		unchanged.readOnlyObjectOrdinal == prior.readOnlyObjectOrdinal && backingMatches(unchanged, native) &&
+		unchanged.readOnlyObjectOrdinal == prior.readOnlyObjectOrdinal &&
+		unchanged.readOnlyGuestIdentity && prior.readOnlyGuestIdentity &&
+		unchanged.readOnlyGuestIdentity->device == prior.readOnlyGuestIdentity->device &&
+		unchanged.readOnlyGuestIdentity->fileId == prior.readOnlyGuestIdentity->fileId &&
+		backingMatches(unchanged, native) &&
 		a.lookup(foreign, "file", credentials(), output) == -EBADF,
 		"references cannot cross component authority despite equal configured volume IDs");
 	root.reset(); file.reset(); okay(a.close(), "read-only close");
