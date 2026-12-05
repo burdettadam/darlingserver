@@ -32,6 +32,24 @@ class RegularOpenDescription {
 	// Called once before publication, with storage already prepared before a
 	// possible create. No allocation or native operation occurs while binding.
 	void bind(const RecordedReference& object) noexcept;
+	// Hold the shared description while preparing a possible cursor/flag
+	// change. Process can recheck its admission after native I/O, then commit
+	// without allocation or native work under its publication locks. Dropping
+	// an uncommitted operation preserves the description's previous state.
+	class PreparedOperation {
+		friend class RegularOpenDescription;
+		friend class DarlingServer::Process;
+		RegularOpenDescription& _description;
+		std::unique_lock<std::mutex> _lock;
+		uint64_t _offset;
+		DescriptionFlags _flags;
+		explicit PreparedOperation(RegularOpenDescription& description);
+		int read(size_t size, std::vector<uint8_t>& output);
+		int seek(int64_t offset, SeekOrigin origin, uint64_t& output);
+		int status(OpenDescriptionStatus& output) const;
+		int setFlags(DescriptionFlags flags);
+		void commit() noexcept;
+	};
 public:
 	int read(size_t size, std::vector<uint8_t>& output);
 	CountedWriteOutcome write(const OperationCredentials& credentials, const std::vector<uint8_t>& bytes);

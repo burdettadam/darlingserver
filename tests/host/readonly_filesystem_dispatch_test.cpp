@@ -1,9 +1,10 @@
-// Actual generated classes, the three actual call.cpp handlers, and production
+// Actual generated classes, the read-only call.cpp handlers, and production
 // Message/FD implementations. Process and Thread are explicit transport seams;
 // this executable does not establish startup admission or filesystem authority.
 #include <darlingserver/message.hpp>
 #include <darlingserver/utility.hpp>
 #include <darlingserver/filesystem-descriptor-lease.hpp>
+#include <darlingserver/filesystem-open-description.hpp>
 #include <darlingserver/readonly-filesystem-protocol.h>
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wattributes"
@@ -54,9 +55,18 @@ namespace DarlingServer {
 struct Thread;
 struct Process {
     int statusCode = 0, openCode = 0, readCode = 0;
+    int classifyCode = 0, seekCode = 0, describeCode = 0, flagsCode = 0;
     int exception = 0, allocationFailure = 0, sourceWriter = -1;
     unsigned statusCalls = 0, openCalls = 0, readCalls = 0;
+    unsigned classifyCalls = 0, sequentialCalls = 0, seekCalls = 0, describeCalls = 0, flagsCalls = 0;
     uint64_t observedOffset = 0;
+    uint64_t sharedOffset = 12, soughtOffset = 31;
+    int64_t observedDisplacement = 0;
+    Filesystem::SeekOrigin observedOrigin{};
+    Filesystem::ReadonlyDescriptorDisposition route = Filesystem::ReadonlyDescriptorDisposition::Managed;
+    Filesystem::DescriptionFlags sharedFlags = Filesystem::DescriptionFlags::Append;
+    Filesystem::DataAccess access = Filesystem::DataAccess::Read;
+    uint32_t kind = 1;
     size_t requested = 0, produced = 3;
     int observedWriter = -1;
     std::shared_ptr<Thread> observedThread;
@@ -91,6 +101,38 @@ struct Process {
         observedOffset = offset; requested = count;
         output.assign(produced, 0x73); throwRequested(); return readCode;
     }
+    int readonlyFilesystemClassify(const std::shared_ptr<Thread>& thread, int descriptor,
+            Filesystem::ReadonlyDescriptorDisposition& result) {
+        ++classifyCalls; observedThread = thread; observedWriter = descriptor;
+        throwRequested(); result = route; return classifyCode;
+    }
+    int readonlyFilesystemRead(const std::shared_ptr<Thread>& thread, int writer,
+            size_t count, std::vector<uint8_t>& output) {
+        ++sequentialCalls; observedThread = thread; observedWriter = writer; requested = count;
+        output.assign(produced, 0x73); throwRequested();
+        if (!readCode) sharedOffset += produced;
+        return readCode;
+    }
+    int readonlyFilesystemSeek(const std::shared_ptr<Thread>& thread, int writer,
+            int64_t displacement, Filesystem::SeekOrigin origin, uint64_t& output) {
+        ++seekCalls; observedThread = thread; observedWriter = writer;
+        observedDisplacement = displacement; observedOrigin = origin; throwRequested();
+        output = soughtOffset;
+        if (!seekCode) sharedOffset = soughtOffset;
+        return seekCode;
+    }
+    int readonlyFilesystemDescriptionStatus(const std::shared_ptr<Thread>& thread, int writer,
+            Filesystem::ReadonlyDescriptorMetadata& metadata, Filesystem::OpenDescriptionStatus& status) {
+        ++describeCalls; observedThread = thread; observedWriter = writer; throwRequested();
+        metadata = {kind, 31, 47, 04750, 77, 3, 99}; status = {sharedOffset, access, sharedFlags};
+        return describeCode;
+    }
+    int readonlyFilesystemSetStatusFlags(const std::shared_ptr<Thread>& thread, int writer,
+            Filesystem::DescriptionFlags flags) {
+        ++flagsCalls; observedThread = thread; observedWriter = writer; throwRequested();
+        if (!flagsCode) sharedFlags = flags;
+        return flagsCode;
+    }
 };
 struct Call;
 static std::optional<Message> delivered;
@@ -109,7 +151,9 @@ struct NullLog {
     template<class T> NullLog& operator<<(const T&) { return *this; }
 };
 struct Call {
-    enum class Number { ReadonlyFilesystemStatus, ReadonlyFilesystemOpen, ReadonlyFilesystemReadAt };
+    enum class Number { ReadonlyFilesystemStatus, ReadonlyFilesystemOpen, ReadonlyFilesystemReadAt,
+        ReadonlyFilesystemClassify, ReadonlyFilesystemRead, ReadonlyFilesystemSeek,
+        ReadonlyFilesystemDescribe, ReadonlyFilesystemSetFlags };
     std::weak_ptr<Thread> _thread;
     Address _replyAddress;
     dserver_rpc_callhdr_t _header;
@@ -124,6 +168,11 @@ struct Call {
     class ReadonlyFilesystemStatus;
     class ReadonlyFilesystemOpen;
     class ReadonlyFilesystemReadAt;
+    class ReadonlyFilesystemClassify;
+    class ReadonlyFilesystemRead;
+    class ReadonlyFilesystemSeek;
+    class ReadonlyFilesystemDescribe;
+    class ReadonlyFilesystemSetFlags;
 };
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
@@ -283,7 +332,7 @@ static void basicAndMissingThread() {
         "a pending-call status refusal publishes no successful capability values");
     status->processCall(); auto available = reply<dserver_rpc_reply_readonly_filesystem_status_t>();
     CHECK(available.header.code == 0 && available.body.protocol_version == 1 && available.body.path_capacity == 4096 &&
-        available.body.read_limit == 4096 && available.body.capabilities == 7,
+        available.body.read_limit == 4096 && available.body.capabilities == 255,
         "the actual status handler publishes transport availability only after the Process operation succeeds");
     fixture.process->observedThread.reset(); fixture.thread.reset();
     open->processCall(); expectOpenError(-ESRCH, "a vanished managed Thread cannot perform an open");
@@ -305,9 +354,198 @@ static void replyFailureOwnership() {
             "reply-buffer, ancillary-allocation and delivery failures close the generated reply's owned writer exactly once");
     }
 }
+template<class Class, class Wire>
+static std::shared_ptr<Class> capturedCall(Fixture& fixture, Wire& wire) {
+    int duplicate = fcntl(fixture.pipe[1], F_DUPFD_CLOEXEC, 0);
+    require(duplicate >= 0, "prepare captured operation descriptor");
+    return construct<Class>(fixture.thread, wire, duplicate);
+}
+template<class Wire> static void expectEmptyError(int code, const char* label) {
+    auto wire = reply<Wire>();
+    CHECK(wire.header.code == code && allZero(&wire.body, sizeof(wire.body)) && delivered->descriptors().empty(), label);
+}
+static void sequentialDispatch() {
+    Fixture fixture;
+    dserver_rpc_call_readonly_filesystem_read_t request{};
+    request.header.number = dserver_callnum_readonly_filesystem_read;
+    request.body.requested_count = 7;
+    auto call = capturedCall<Call::ReadonlyFilesystemRead>(fixture, request);
+    call->processCall(); auto wire = reply<dserver_rpc_reply_readonly_filesystem_read_t>();
+    CHECK(wire.header.code == 0 && wire.body.actual_count == 3 && wire.body.data[0] == 0x73 &&
+        allZero(wire.body.data + 3, sizeof(wire.body.data) - 3) &&
+        fixture.process->requested == 7 && fixture.process->observedThread == fixture.thread &&
+        fixture.process->sequentialCalls == 1 && fixture.process->readCalls == 0,
+        "sequential dispatch selects the authenticated Process read once with no client offset");
+    int captured = fixture.process->observedWriter;
+    CHECK(fcntl(captured, F_GETFD) >= 0 && fixture.process->sharedOffset == 15,
+        "the generated sequential Call retains its captured writer through result commit");
+    fixture.process->readCode = -ESTALE; call->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_read_t>(-ESTALE,
+        "sequential admission refusal serializes no private backend bytes");
+    fixture.process->readCode = 0; fixture.process->produced = 8; call->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_read_t>(-EIO,
+        "sequential backend overrun cannot escape the requested capacity");
+    fixture.process->produced = 3; fixture.process->exception = 1; call->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_read_t>(-ENOMEM,
+        "a sequential backend exception receives the canonical empty failure envelope");
+    call.reset();
+    CHECK(fcntl(captured, F_GETFD) < 0 && errno == EBADF && fcntl(fixture.pipe[1], F_GETFD) >= 0,
+        "sequential Call destruction retires only the captured duplicate");
+    request.body.requested_count = 4097;
+    auto oversized = capturedCall<Call::ReadonlyFilesystemRead>(fixture, request);
+    unsigned before = fixture.process->sequentialCalls;
+    oversized->processCall(); expectEmptyError<dserver_rpc_reply_readonly_filesystem_read_t>(-EINVAL,
+        "an oversized sequential read is refused even if it reaches the handler");
+    CHECK(fixture.process->sequentialCalls == before, "oversized read never enters the Process operation");
+}
+static void classificationDispatch() {
+    Fixture fixture;
+    dserver_rpc_call_readonly_filesystem_classify_t request{};
+    request.header.number = dserver_callnum_readonly_filesystem_classify;
+    auto call = capturedCall<Call::ReadonlyFilesystemClassify>(fixture, request);
+    for (auto route : {Filesystem::ReadonlyDescriptorDisposition::Managed, Filesystem::ReadonlyDescriptorDisposition::Native}) {
+        fixture.process->route = route; call->processCall();
+        auto wire = reply<dserver_rpc_reply_readonly_filesystem_classify_t>();
+        CHECK(wire.header.code == 0 && wire.body.route == (route == Filesystem::ReadonlyDescriptorDisposition::Managed ? 1U : 0U) &&
+            fixture.process->observedThread == fixture.thread && fcntl(fixture.process->observedWriter, F_GETFD) >= 0,
+            "classification returns an explicit route from the authenticated Process for the captured object");
+    }
+    fixture.process->classifyCode = -EBADF; call->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_classify_t>(-EBADF,
+        "a foreign or unknown writer classification error stays terminal");
+    fixture.process->classifyCode = 0;
+    fixture.process->route = static_cast<Filesystem::ReadonlyDescriptorDisposition>(2); call->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_classify_t>(-EIO,
+        "an unrecognized backend disposition cannot become successful native fallback");
+}
+static void seekDispatch() {
+    Fixture fixture;
+    const Filesystem::SeekOrigin origins[] = {Filesystem::SeekOrigin::Begin, Filesystem::SeekOrigin::Current, Filesystem::SeekOrigin::End};
+    for (uint32_t origin = 0; origin < 3; ++origin) {
+        dserver_rpc_call_readonly_filesystem_seek_t request{};
+        request.header.number = dserver_callnum_readonly_filesystem_seek;
+        request.body.offset = -23; request.body.origin = origin;
+        auto call = capturedCall<Call::ReadonlyFilesystemSeek>(fixture, request); call->processCall();
+        auto wire = reply<dserver_rpc_reply_readonly_filesystem_seek_t>();
+        CHECK(wire.header.code == 0 && wire.body.new_offset == 31 && fixture.process->observedDisplacement == -23 &&
+            fixture.process->observedOrigin == origins[origin] && fixture.process->observedThread == fixture.thread,
+            "seek dispatch maps every private origin and signed displacement to one Process operation");
+    }
+    dserver_rpc_call_readonly_filesystem_seek_t request{};
+    request.header.number = dserver_callnum_readonly_filesystem_seek; request.body.origin = 3;
+    auto invalid = capturedCall<Call::ReadonlyFilesystemSeek>(fixture, request); invalid->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_seek_t>(-EINVAL,
+        "an unknown seek origin returns an initialized error before the Process operation");
+    CHECK(fixture.process->seekCalls == 3, "invalid seek origins cannot mutate the shared cursor");
+    request.body.origin = 0; auto call = capturedCall<Call::ReadonlyFilesystemSeek>(fixture, request);
+    fixture.process->seekCode = -EOVERFLOW; call->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_seek_t>(-EOVERFLOW,
+        "a refused seek cannot expose a backend offset left in its output slot");
+    fixture.process->seekCode = 0; fixture.process->exception = 2; call->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_seek_t>(-EPERM,
+        "a seek backend exception preserves its native operation status");
+}
+static void descriptionAndFlagsDispatch() {
+    Fixture fixture;
+    dserver_rpc_call_readonly_filesystem_describe_t request{};
+    request.header.number = dserver_callnum_readonly_filesystem_describe;
+    auto describe = capturedCall<Call::ReadonlyFilesystemDescribe>(fixture, request); describe->processCall();
+    auto wire = reply<dserver_rpc_reply_readonly_filesystem_describe_t>();
+    CHECK(wire.header.code == 0 && wire.body.kind == 1 && wire.body.uid == 31 && wire.body.gid == 47 &&
+        wire.body.mode == 04750 && wire.body.size == 77 && wire.body.links == 3 && wire.body.content_revision == 99 &&
+        wire.body.offset == 12 && wire.body.access == 1 && wire.body.flags == 1,
+        "description maps recorded metadata and the shared status to the private wire values");
+    dserver_rpc_call_readonly_filesystem_set_flags_t setRequest{};
+    setRequest.header.number = dserver_callnum_readonly_filesystem_set_flags;
+    for (uint32_t flags : {0U, 1U, 2U}) {
+        setRequest.body.flags = flags;
+        auto set = capturedCall<Call::ReadonlyFilesystemSetFlags>(fixture, setRequest); set->processCall();
+        auto changed = reply<dserver_rpc_reply_readonly_filesystem_set_flags_t>();
+        CHECK(changed.header.code == (flags > 1 ? -EINVAL : 0) && delivered->descriptors().empty(),
+            "set-flags accepts only the implemented private shared flag subset");
+        describe->processCall(); wire = reply<dserver_rpc_reply_readonly_filesystem_describe_t>();
+        CHECK(wire.header.code == 0 && wire.body.flags == (flags ? 1U : 0U) && wire.body.access == 1,
+            "status observes accepted flag changes without granting write access");
+    }
+    CHECK(fixture.process->flagsCalls == 2, "unknown shared flags never enter the Process mutation");
+    for (int scenario : {0, 1, 2}) {
+        fixture.process->kind = scenario == 0 ? 2 : 1;
+        fixture.process->access = scenario == 1 ? Filesystem::DataAccess::Write : Filesystem::DataAccess::Read;
+        fixture.process->sharedFlags = scenario == 2 ? static_cast<Filesystem::DescriptionFlags>(2) : Filesystem::DescriptionFlags::None;
+        describe->processCall();
+        expectEmptyError<dserver_rpc_reply_readonly_filesystem_describe_t>(-EIO,
+            "description refuses backend metadata or flags outside this negotiated slice");
+    }
+    fixture.process->describeCode = -ESTALE; describe->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_describe_t>(-ESTALE,
+        "a description refusal returns no stale metadata or shared status fields");
+}
+static void committedReplyFailure() {
+    Fixture fixture;
+    dserver_rpc_call_readonly_filesystem_read_t request{};
+    request.header.number = dserver_callnum_readonly_filesystem_read; request.body.requested_count = 7;
+    auto read = capturedCall<Call::ReadonlyFilesystemRead>(fixture, request);
+    fixture.thread->failDelivery = true;
+    bool threw = false;
+    try { read->processCall(); } catch (const std::runtime_error&) { threw = true; }
+    CHECK(threw && !delivered && fixture.process->sequentialCalls == 1 && fixture.process->sharedOffset == 15,
+        "lost sequential delivery preserves the single committed operation without replay or cursor rollback");
+    dserver_rpc_call_readonly_filesystem_seek_t seekRequest{};
+    seekRequest.header.number = dserver_callnum_readonly_filesystem_seek;
+    auto seek = capturedCall<Call::ReadonlyFilesystemSeek>(fixture, seekRequest);
+    threw = false;
+    try { seek->processCall(); } catch (const std::runtime_error&) { threw = true; }
+    CHECK(threw && !delivered && fixture.process->seekCalls == 1 && fixture.process->sharedOffset == 31,
+        "lost seek delivery does not execute or undo the mutation a second time");
+    dserver_rpc_call_readonly_filesystem_set_flags_t flagsRequest{};
+    flagsRequest.header.number = dserver_callnum_readonly_filesystem_set_flags;
+    auto flags = capturedCall<Call::ReadonlyFilesystemSetFlags>(fixture, flagsRequest);
+    threw = false;
+    try { flags->processCall(); } catch (const std::runtime_error&) { threw = true; }
+    CHECK(threw && !delivered && fixture.process->flagsCalls == 1 && fixture.process->sharedFlags == Filesystem::DescriptionFlags::None,
+        "lost flag delivery leaves exactly the committed server status change");
+}
+static void nextBasicAndMissingThread() {
+    Fixture fixture;
+    dserver_rpc_call_readonly_filesystem_classify_t classifyWire{};
+    dserver_rpc_call_readonly_filesystem_read_t readWire{};
+    dserver_rpc_call_readonly_filesystem_seek_t seekWire{};
+    dserver_rpc_call_readonly_filesystem_describe_t describeWire{};
+    dserver_rpc_call_readonly_filesystem_set_flags_t flagsWire{};
+    classifyWire.header.number = dserver_callnum_readonly_filesystem_classify;
+    readWire.header.number = dserver_callnum_readonly_filesystem_read;
+    seekWire.header.number = dserver_callnum_readonly_filesystem_seek;
+    describeWire.header.number = dserver_callnum_readonly_filesystem_describe;
+    flagsWire.header.number = dserver_callnum_readonly_filesystem_set_flags;
+    auto classify = capturedCall<Call::ReadonlyFilesystemClassify>(fixture, classifyWire);
+    auto read = capturedCall<Call::ReadonlyFilesystemRead>(fixture, readWire);
+    auto seek = capturedCall<Call::ReadonlyFilesystemSeek>(fixture, seekWire);
+    auto describe = capturedCall<Call::ReadonlyFilesystemDescribe>(fixture, describeWire);
+    auto flags = capturedCall<Call::ReadonlyFilesystemSetFlags>(fixture, flagsWire);
+    fixture.thread.reset();
+    for (bool basic : {true, false}) {
+        int code = basic ? -EAGAIN : -ESRCH;
+        if (basic) classify->sendBasicReply(code); else classify->processCall();
+        expectEmptyError<dserver_rpc_reply_readonly_filesystem_classify_t>(code, "pending or vanished-thread classification stays terminal");
+        if (basic) read->sendBasicReply(code); else read->processCall();
+        expectEmptyError<dserver_rpc_reply_readonly_filesystem_read_t>(code, "pending or vanished-thread sequential read has an empty error body");
+        if (basic) seek->sendBasicReply(code); else seek->processCall();
+        expectEmptyError<dserver_rpc_reply_readonly_filesystem_seek_t>(code, "pending or vanished-thread seek publishes no offset");
+        if (basic) describe->sendBasicReply(code); else describe->processCall();
+        expectEmptyError<dserver_rpc_reply_readonly_filesystem_describe_t>(code, "pending or vanished-thread describe publishes no status");
+        if (basic) flags->sendBasicReply(code); else flags->processCall();
+        auto wire = reply<dserver_rpc_reply_readonly_filesystem_set_flags_t>();
+        CHECK(wire.header.code == code && delivered->descriptors().empty(), "pending or vanished-thread set-flags returns a terminal error");
+    }
+    CHECK(fixture.process->classifyCalls == 0 && fixture.process->sequentialCalls == 0 && fixture.process->seekCalls == 0 &&
+        fixture.process->describeCalls == 0 && fixture.process->flagsCalls == 0,
+        "no next-slice operation can enter the Process without its selected Thread");
+}
 int main() {
     alarm(30); const unsigned before = fdCount();
     openDispatch(); malformedPaths(); readDispatch(); basicAndMissingThread(); replyFailureOwnership();
+    sequentialDispatch(); classificationDispatch(); seekDispatch(); descriptionAndFlagsDispatch();
+    committedReplyFailure(); nextBasicAndMissingThread();
     CHECK(fdCount() == before, "all actual Message/generated dispatch controls restore their descriptor count");
     std::printf("readonly filesystem dispatch controls: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

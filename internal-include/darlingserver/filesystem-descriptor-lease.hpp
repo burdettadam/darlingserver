@@ -12,6 +12,12 @@ namespace DarlingServer::Filesystem {
 constexpr size_t readonlyDescriptorPathCapacity = 4096;
 constexpr size_t readonlyDescriptorReadLimit = 4096;
 
+// An explicit routing result, never inferred from an operation's errno.
+// Unrecognized FIFO objects are refused because their kernel type does not
+// distinguish an ordinary pipe from a foreign or retired lease, including
+// endpoints reopened through a native descriptor path.
+enum class ReadonlyDescriptorDisposition : uint32_t { Native = 0, Managed = 1 };
+
 // Explicit recorded fields, not a Darwin stat structure. In particular no
 // native owner, native inode, timestamp or device value is projected here.
 struct ReadonlyDescriptorMetadata {

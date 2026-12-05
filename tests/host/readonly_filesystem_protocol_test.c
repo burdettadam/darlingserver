@@ -11,6 +11,14 @@
 #pragma GCC diagnostic ignored "-Wattributes"
 #pragma GCC diagnostic ignored "-Wunused-variable"
 #include "rpc_hooks.h"
+#ifndef READONLY_TEST_NO_CLOEXEC
+static long readonly_test_receive_cloexec(int socket, struct msghdr* message) {
+    if (rpc_test_receive) return rpc_test_receive(socket, message);
+    long result = recvmsg(socket, message, MSG_CMSG_CLOEXEC);
+    return result < 0 ? -errno : result;
+}
+#define dserver_rpc_hooks_receive_message_cloexec readonly_test_receive_cloexec
+#endif
 #include RPC_GENERATED_SOURCE
 #pragma GCC diagnostic pop
 
@@ -94,6 +102,25 @@ static void drain_request(struct peer* peer, dserver_callnum_t number,
             "read transfers the actual borrowed writer and preserves its explicit offset and count");
         CHECK(fcntl(peer->pipe[1], F_GETFD) >= 0,
             "the generated client retains ownership of its borrowed input writer");
+    } else if (number != dserver_callnum_readonly_filesystem_status) {
+        CHECK(count == 1 && same_object(descriptors[0], peer->pipe[1]) &&
+            fcntl(peer->pipe[1], F_GETFD) >= 0,
+            "the next-slice request borrows the same captured object without closing the input alias");
+        if (number == dserver_callnum_readonly_filesystem_read) {
+            dserver_rpc_call_readonly_filesystem_read_t request;
+            memcpy(&request, bytes, sizeof(request));
+            CHECK(request.body.requested_count == requested,
+                "sequential read carries a bounded count without a client-owned cursor");
+        } else if (number == dserver_callnum_readonly_filesystem_seek) {
+            dserver_rpc_call_readonly_filesystem_seek_t request;
+            memcpy(&request, bytes, sizeof(request));
+            CHECK((uint64_t)request.body.offset == offset && request.body.origin == requested,
+                "seek preserves its signed displacement and explicit origin");
+        } else if (number == dserver_callnum_readonly_filesystem_set_flags) {
+            dserver_rpc_call_readonly_filesystem_set_flags_t request;
+            memcpy(&request, bytes, sizeof(request));
+            CHECK(request.body.flags == requested, "set-flags carries its private status mask unchanged");
+        }
     }
     dserver_rpc_close_received_fds(descriptors, count);
     CHECK(rpc_test_atomic_depth == 0, "every completed wrapper restores its atomic scope");
@@ -134,18 +161,18 @@ static void status_controls(void) {
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
     uint32_t version = 91, path = 92, read = 93, capabilities = 94;
     CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == 0 &&
-        version == 1 && path == 4096 && read == 4096 && capabilities == 7,
+        version == 1 && path == 4096 && read == 4096 && capabilities == 255,
         "status publishes the version and bounded transport capabilities");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     memset(&reply.body, 0, sizeof(reply.body)); reply.header.code = -ENXIO;
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
     CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == -ENXIO &&
-        version == 1 && path == 4096 && read == 4096 && capabilities == 7,
+        version == 1 && path == 4096 && read == 4096 && capabilities == 255,
         "an operation refusal preserves all status output fields");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     reply.body.capabilities = 1;
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
-    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 7,
+    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 255,
         "a status error carrying nonzero capability data is malformed and unpublished");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     peer_close(&peer);
@@ -160,8 +187,9 @@ static void open_controls(void) {
     CHECK(dserver_rpc_readonly_filesystem_open(2, (const uint8_t*)"/x", &writer,
         &kind, &uid, &gid, &mode, &size, &links, &revision) == 0 &&
         same_object(writer, peer.pipe[1]) && (fcntl(writer, F_GETFL) & O_ACCMODE) == O_WRONLY &&
+        (fcntl(writer, F_GETFD) & FD_CLOEXEC) != 0 &&
         kind == 1 && uid == 31 && gid == 47 && mode == 04750 && size == 77 && links == 3 && revision == 99,
-        "a successful open publishes one received inert writer and exact recorded metadata");
+        "a successful open publishes one atomically CLOEXEC inert writer and exact recorded metadata");
     drain_request(&peer, dserver_callnum_readonly_filesystem_open, 0, 0);
     close(writer);
     queue_bytes(&peer, &reply, sizeof(reply), &peer.pipe[1], 1);
@@ -267,6 +295,121 @@ static void malformed_read_controls(void) {
         peer_close(&peer);
     }
 }
+static void sequential_read_controls(void) {
+    struct peer peer = peer_create();
+    const unsigned before = fd_count();
+    for (unsigned scenario = 0; scenario < 9; ++scenario) {
+        dserver_rpc_reply_readonly_filesystem_read_t reply = {0};
+        reply.header.number = dserver_callnum_readonly_filesystem_read;
+        reply.body.actual_count = 3; memcpy(reply.body.data, "abc", 3);
+        unsigned descriptors = 0; size_t bytes = sizeof(reply);
+        int expected = HOOK_BAD_MESSAGE;
+        switch (scenario) {
+        case 0: expected = 0; break;
+        case 1: reply.body.actual_count = 0; memset(reply.body.data, 0, sizeof(reply.body.data)); expected = 0; break;
+        case 2: reply.header.code = -EBADF; memset(&reply.body, 0, sizeof(reply.body)); expected = -EBADF; break;
+        case 3: reply.body.actual_count = 8; break;
+        case 4: reply.body.data[3] = 1; break;
+        case 5: reply.header.code = -EIO; break;
+        case 6: descriptors = 1; break;
+        case 7: --bytes; expected = HOOK_COMM_ERROR; break;
+        case 8: reply.header.number = dserver_callnum_readonly_filesystem_read_at; expected = HOOK_COMM_ERROR; break;
+        }
+        queue_bytes(&peer, &reply, bytes, &peer.pipe[1], descriptors);
+        uint8_t output[9]; memset(output, 0xa5, sizeof(output)); uint32_t count = 71;
+        int code = dserver_rpc_readonly_filesystem_read(peer.pipe[1], 7, &count, output + 1);
+        CHECK(code == expected && (code ? count == 71 : count == reply.body.actual_count),
+            "sequential-read replies validate shape and operation status before publishing the count");
+        unsigned preserved = output[0] == 0xa5 && output[8] == 0xa5;
+        for (unsigned index = 1; index <= 7; ++index)
+            preserved &= output[index] == ((!code && index <= reply.body.actual_count) ? reply.body.data[index - 1] : 0xa5);
+        CHECK(preserved, "sequential-read delivery touches only fully validated returned bytes");
+        drain_request(&peer, dserver_callnum_readonly_filesystem_read, 0, 7);
+        CHECK(fd_count() == before, "sequential reply errors retire all unexpected received descriptors");
+    }
+    peer_close(&peer);
+}
+static void route_and_seek_controls(void) {
+    struct peer peer = peer_create();
+    dserver_rpc_reply_readonly_filesystem_classify_t classification = {0};
+    classification.header.number = dserver_callnum_readonly_filesystem_classify;
+    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+        classification.header.code = scenario == 2 ? -EBADF : 0;
+        classification.body.route = scenario == 1 ? DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED : DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
+        queue_bytes(&peer, &classification, sizeof(classification), NULL, 0);
+        uint32_t route = 73;
+        int code = dserver_rpc_readonly_filesystem_classify(peer.pipe[1], &route);
+        CHECK(code == classification.header.code && route == (code ? 73 : classification.body.route),
+            "native routing is an explicit successful result; a classification error leaves the route unpublished");
+        drain_request(&peer, dserver_callnum_readonly_filesystem_classify, 0, 0);
+    }
+    classification.header.code = -EBADF; classification.body.route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+    queue_bytes(&peer, &classification, sizeof(classification), NULL, 0);
+    uint32_t route = 73;
+    CHECK(dserver_rpc_readonly_filesystem_classify(peer.pipe[1], &route) == HOOK_BAD_MESSAGE && route == 73,
+        "a classification refusal cannot carry a contradictory successful route");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_classify, 0, 0);
+    dserver_rpc_reply_readonly_filesystem_seek_t seek = {0};
+    seek.header.number = dserver_callnum_readonly_filesystem_seek;
+    seek.body.new_offset = UINT64_C(0x123456789);
+    queue_bytes(&peer, &seek, sizeof(seek), NULL, 0);
+    uint64_t offset = 71;
+    CHECK(dserver_rpc_readonly_filesystem_seek(peer.pipe[1], -23, DSERVER_READONLY_FILESYSTEM_SEEK_END, &offset) == 0 &&
+        offset == seek.body.new_offset, "seek returns the server's committed shared offset without client arithmetic");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_seek, (uint64_t)-23, DSERVER_READONLY_FILESYSTEM_SEEK_END);
+    seek.header.code = -EINVAL; seek.body.new_offset = 0;
+    queue_bytes(&peer, &seek, sizeof(seek), NULL, 0);
+    offset = 71;
+    CHECK(dserver_rpc_readonly_filesystem_seek(peer.pipe[1], INT64_MIN, UINT32_MAX, &offset) == -EINVAL && offset == 71,
+        "a seek operation refusal preserves the previous caller offset");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_seek, (uint64_t)INT64_MIN, UINT32_MAX);
+    seek.body.new_offset = 19;
+    queue_bytes(&peer, &seek, sizeof(seek), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_seek(peer.pipe[1], 0, DSERVER_READONLY_FILESYSTEM_SEEK_CURRENT, &offset) == HOOK_BAD_MESSAGE && offset == 71,
+        "a malformed seek error cannot publish an uncommitted offset");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_seek, 0, DSERVER_READONLY_FILESYSTEM_SEEK_CURRENT);
+    peer_close(&peer);
+}
+static void description_and_flags_controls(void) {
+    struct peer peer = peer_create();
+    dserver_rpc_reply_readonly_filesystem_describe_t reply = {0};
+    reply.header.number = dserver_callnum_readonly_filesystem_describe;
+    reply.body.kind = 1; reply.body.uid = 31; reply.body.gid = 47; reply.body.mode = 04750;
+    reply.body.size = 77; reply.body.links = 3; reply.body.content_revision = 99;
+    reply.body.offset = 12; reply.body.access = DSERVER_READONLY_FILESYSTEM_ACCESS_READ;
+    reply.body.flags = DSERVER_READONLY_FILESYSTEM_FLAG_APPEND;
+    uint32_t kind = 71, uid = 72, gid = 73, mode = 74, access = 75, flags = 76;
+    uint64_t size = 81, links = 82, revision = 83, offset = 84;
+    queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_describe(peer.pipe[1], &kind, &uid, &gid, &mode,
+        &size, &links, &revision, &offset, &access, &flags) == 0 && kind == 1 && uid == 31 && gid == 47 &&
+        mode == 04750 && size == 77 && links == 3 && revision == 99 && offset == 12 && access == 1 && flags == 1,
+        "description status publishes the recorded tuple, shared cursor and private access/flag values together");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_describe, 0, 0);
+    reply.header.code = -ESTALE; memset(&reply.body, 0, sizeof(reply.body));
+    queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_describe(peer.pipe[1], &kind, &uid, &gid, &mode,
+        &size, &links, &revision, &offset, &access, &flags) == -ESTALE && kind == 1 && uid == 31 && gid == 47 &&
+        mode == 04750 && size == 77 && links == 3 && revision == 99 && offset == 12 && access == 1 && flags == 1,
+        "a description refusal preserves the entire prior caller tuple");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_describe, 0, 0);
+    reply.body.flags = 1; queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_describe(peer.pipe[1], NULL, NULL, NULL, NULL,
+        NULL, NULL, NULL, NULL, NULL, &flags) == HOOK_BAD_MESSAGE && flags == 1,
+        "nonzero description data in an error is rejected before output publication");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_describe, 0, 0);
+    dserver_rpc_reply_readonly_filesystem_set_flags_t set = {0};
+    set.header.number = dserver_callnum_readonly_filesystem_set_flags;
+    queue_bytes(&peer, &set, sizeof(set), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_set_flags(peer.pipe[1], DSERVER_READONLY_FILESYSTEM_FLAG_APPEND) == 0,
+        "set-flags confirms one server operation without reporting per-descriptor CLOEXEC");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_set_flags, 0, DSERVER_READONLY_FILESYSTEM_FLAG_APPEND);
+    set.header.code = -EINVAL; queue_bytes(&peer, &set, sizeof(set), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_set_flags(peer.pipe[1], UINT32_MAX) == -EINVAL,
+        "unimplemented shared flag masks retain their terminal operation error");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_set_flags, 0, UINT32_MAX);
+    peer_close(&peer);
+}
 static long rejected_send(int socket, const struct msghdr* message) {
     (void)socket; (void)message; ++sent_calls; return -EPIPE;
 }
@@ -285,6 +428,14 @@ static void local_bounds(void) {
         "a nonzero read capacity requires a local byte destination");
     CHECK(dserver_rpc_readonly_filesystem_read_at(-1, 0, 1, &count, &data) == HOOK_BAD_MESSAGE,
         "a missing mandatory writer is rejected locally");
+    CHECK(dserver_rpc_readonly_filesystem_read(peer.pipe[1], UINT32_MAX, &count, &data) == HOOK_BAD_MESSAGE &&
+        dserver_rpc_readonly_filesystem_read(peer.pipe[1], 1, &count, NULL) == HOOK_BAD_MESSAGE,
+        "sequential read applies the same local bounded-output contract");
+    CHECK(dserver_rpc_readonly_filesystem_classify(-1, &count) == HOOK_BAD_MESSAGE &&
+        dserver_rpc_readonly_filesystem_seek(-1, 0, 0, NULL) == HOOK_BAD_MESSAGE &&
+        dserver_rpc_readonly_filesystem_describe(-1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == HOOK_BAD_MESSAGE &&
+        dserver_rpc_readonly_filesystem_set_flags(-1, 0) == HOOK_BAD_MESSAGE,
+        "every captured-descriptor operation rejects a missing local operand before send");
     CHECK(sent_calls == 0 && rpc_test_atomic_depth == 0 && data == 7 && count == 71 && writer == -71,
         "local shape failures perform no send or atomic transition and preserve caller outputs");
     rpc_test_send = NULL; peer_close(&peer);
@@ -330,6 +481,24 @@ static void request_validation(void) {
     unsigned char unaligned[sizeof(read) + 1]; memcpy(unaligned + 1, &read, sizeof(read));
     CHECK(dserver_rpc_bounded_request_valid(read.header.number, unaligned + 1, sizeof(read), 1),
         "bounded request validation safely decodes an unaligned byte envelope");
+    dserver_rpc_call_readonly_filesystem_read_t sequential = {0};
+    sequential.header.number = dserver_callnum_readonly_filesystem_read;
+    sequential.body.writer = 0; sequential.body.requested_count = 4096;
+    CHECK(dserver_rpc_bounded_request_valid(sequential.header.number, &sequential, sizeof(sequential), 1),
+        "sequential read has its own exact initialized envelope");
+    sequential.body.requested_count = 4097;
+    CHECK(!dserver_rpc_bounded_request_valid(sequential.header.number, &sequential, sizeof(sequential), 1),
+        "sequential read count is bounded before Process selection");
+    dserver_rpc_call_readonly_filesystem_seek_t seek = {0};
+    seek.header.number = dserver_callnum_readonly_filesystem_seek;
+    seek.body.offset = INT64_MIN;
+    CHECK(dserver_rpc_bounded_request_valid(seek.header.number, &seek, sizeof(seek), 1) &&
+        !dserver_rpc_bounded_request_valid(seek.header.number, &seek, sizeof(seek) - 1, 1) &&
+        !dserver_rpc_bounded_request_valid(seek.header.number, &seek, sizeof(seek), 0),
+        "seek framing preserves signed values and requires exactly one captured descriptor");
+    ((unsigned char*)&seek.body)[offsetof(dserver_call_readonly_filesystem_seek_t, offset) - 1] = 1;
+    CHECK(!dserver_rpc_bounded_request_valid(seek.header.number, &seek, sizeof(seek), 1),
+        "seek alignment padding must remain canonical");
 }
 static void push_reply(int socket, const struct msghdr* message, size_t size) {
     (void)socket;
@@ -353,8 +522,24 @@ static void interrupted_reply_controls(void) {
 int main(void) {
     alarm(30);
     const unsigned before = fd_count();
+#ifdef READONLY_TEST_NO_CLOEXEC
+    struct peer peer = peer_create();
+    const unsigned opened = fd_count();
+    rpc_test_send = rejected_send; sent_calls = 0;
+    int writer = -71; uint32_t kind = 72; uint64_t size = 73;
+    CHECK(open_call(&writer, &kind, &size) == HOOK_BAD_MESSAGE && writer == -71 && kind == 72 && size == 73,
+        "a provider without atomic CLOEXEC receive refuses open and preserves every output");
+    CHECK(dserver_rpc_readonly_filesystem_open(UINT32_MAX, (const uint8_t*)1, &writer,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL) == HOOK_BAD_MESSAGE,
+        "a missing atomic receive provider refuses before reading any pathname bytes");
+    CHECK(sent_calls == 0 && rpc_test_atomic_depth == 0 && fd_count() == opened,
+        "unsupported open performs no send, descriptor transfer or atomic transition");
+    rpc_test_send = NULL; peer_close(&peer);
+#else
     status_controls(); open_controls(); malformed_open_controls(); read_controls();
     malformed_read_controls(); local_bounds(); request_validation(); interrupted_reply_controls();
+    sequential_read_controls(); route_and_seek_controls(); description_and_flags_controls();
+#endif
     CHECK(fd_count() == before, "all bounded generated transport controls restore their original descriptor count");
     printf("readonly filesystem protocol controls: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

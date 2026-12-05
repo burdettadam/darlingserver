@@ -1,0 +1,166 @@
+# Authenticated read-only descriptor transport
+
+This is an internal native transport for the selected startup filesystem. It
+does not activate public Darwin descriptor routing, production filesystem
+selection, or guest fork/exec inheritance. The dormant XNU adapter can consume
+it through trusted internal memory; public syscall copyin/copyout, cancellation,
+partial-transfer and descriptor-table integration remain separate work.
+
+## Wire contract
+
+The protocol is defined in
+[`readonly-filesystem-protocol.h`](../include/darlingserver/readonly-filesystem-protocol.h)
+and the bounded schemas in
+[`generate-rpc-wrappers.py`](../scripts/generate-rpc-wrappers.py).
+Version remains **1**. The initial 126 call schemas, numbers, wire layouts and
+public generated C prototypes remain unchanged. Five new calls are appended.
+Capabilities are additive; a caller must negotiate supported operations through
+the existing status call before using appended call numbers.
+
+| Number | Call suffix | Request | Successful result |
+| --- | --- | --- | --- |
+| 124 | `readonly_filesystem_status` | No body | Version, path capacity, read limit, capabilities |
+| 125 | `readonly_filesystem_open` | Inline absolute path and byte count | Owned inert writer and recorded metadata |
+| 126 | `readonly_filesystem_read_at` | Borrowed writer, unsigned offset, count | Bounded bytes; shared cursor unchanged |
+| 127 | `readonly_filesystem_classify` | Borrowed captured descriptor | Explicit Native or Managed route |
+| 128 | `readonly_filesystem_read` | Borrowed writer, count | Bounded bytes; shared cursor advanced once |
+| 129 | `readonly_filesystem_seek` | Borrowed writer, signed displacement, origin | Committed shared offset |
+| 130 | `readonly_filesystem_describe` | Borrowed writer | Recorded metadata, shared offset, access and flags |
+| 131 | `readonly_filesystem_set_flags` | Borrowed writer, private flags | Operation status |
+
+The capability mask is **255**, the sum of these independent bits:
+
+| Bit value | Capability |
+| --- | --- |
+| 1 | Inert writer |
+| 2 | Positional read |
+| 4 | Recorded metadata |
+| 8 | Sequential read |
+| 16 | Seek |
+| 32 | Description status |
+| 64 | Shared status flags |
+| 128 | Explicit classification |
+
+The path capacity is 4096 bytes; an accepted path contains 1..4095 absolute
+non-NUL bytes, excluding a terminator. Each read requests 0..4096 bytes. The
+generated wire envelopes have fixed inline arrays and initialized alignment
+padding. Unused array tails must be zero. They contain no remote memory
+pointers. Every envelope must have its exact byte length, descriptor count and
+canonical descriptor indices before registration or descriptor extraction.
+
+Wire values are private: Native is 0, Managed is 1; seek origins Begin, Current
+and End are 0, 1 and 2; read access is 1; APPEND is the only shared status bit,
+also 1. The handler maps internal enums explicitly. In particular the internal
+`DataAccess::Read` ordinal is not its wire encoding. Unknown seek origins or
+status bits reach the server as structurally valid requests and return
+`-EINVAL`. Local malformed envelopes use the provider's bad-message status.
+
+Recorded metadata contains regular-file kind, UID, GID, mode, size, logical
+links and content revision. Description status appends the shared offset,
+access and flags. It is not native pipe stat and is not a complete public Darwin
+stat layout. Setting APPEND changes shared description state without granting
+write access or changing the inert writer's native file flags. Native CLOEXEC
+belongs to each alias independently.
+
+## Admission, classification and ownership
+
+The existing dispatcher authenticates the native Process through its message
+credentials and selects its registered Thread. Call handlers use that selected
+Thread and its Process. No request carries a caller-selected credential tuple
+or a server development handle. These controls do not independently establish
+native caller-thread identity beyond the existing registered-thread selection.
+
+An open transfers an inert pipe writer. The server alone retains the data
+authority and the shared open description. An operation sends its captured
+native descriptor through SCM_RIGHTS; the generated Call owns the received
+reference until destruction. Process duplicates before inspecting it, retains
+the duplicate through selection and work, and matches its kernel object to a
+current owned lease. Native aliases and queued messages therefore retain the
+same description without per-alias close RPCs or numeric-FD caches.
+
+Classification succeeds as Managed only for a valid owned writer admitted by
+the selected Process. A non-FIFO object can return Native explicitly. Every
+other FIFO object is refused, including unknown ordinary readers/writers,
+reopened read/read-write/path-only endpoints, foreign leases and retired
+leases. An absent table entry or different access mode never authorizes native
+fallback. This conservative boundary avoids a global identity registry in this
+slice; public routing of ordinary pipes remains a required future decision.
+The caller must retain the same descriptor across classification and its next
+operation; a Native result does not authorize reuse of the original numeric
+descriptor after another thread replaces it. All errors remain terminal.
+
+Sequential read, seek and flags serialize through the shared description lock.
+The Process prepares a result outside its publication locks, rechecks Thread,
+Process, attachment, exec epoch and live lease membership, and commits the
+description while the final admission remains held. A rejected staged result
+does not advance the cursor or change flags. Positional reads never change the
+cursor. A successful commit precedes reply allocation and delivery: **a lost
+reply does not undo that operation and must not be retried as a new read, seek
+or flag change**. This is not a qualified public memory-fault or cancellation
+contract.
+
+## Atomic close-on-exec receive
+
+A bounded RPC that returns a descriptor requires a provider macro named
+`dserver_rpc_hooks_receive_message_cloexec`. Currently this applies only to
+read-only open. The provider must install received rights atomically with
+close-on-exec already set. The XNU provider opts in through a scoped native
+receive mode; legacy RPC receive flags and the S2C processing body are retained.
+The push-reply acknowledgment implementation is not changed by this slice.
+
+An old provider without that macro still compiles. The explicit open wrapper
+returns `dserver_rpc_hooks_get_unsupported_status()` before copying input,
+entering its atomic scope or sending a request. That optional status hook
+defaults to the existing bad-message hook; XNU supplies `-EOPNOTSUPP`. A plain
+function without the receive macro does not opt in. Other wrappers continue
+using their existing receive provider. No post-receive `F_SETFD` repair is used
+to claim atomic receipt.
+
+Successful outputs are published after complete reply validation. Any operation
+failure or malformed reply preserves caller outputs. Open errors contain index
+`-1`, no rights, and otherwise zero fields. Generated reply ownership begins
+before the first allocation; failed reply allocation, queueing or delivery
+releases its inert writer. Unexpected received rights are closed before an
+error returns. An ignored successful output descriptor is also closed.
+
+## Focused controls
+
+Run the actual generated transport and extracted real handlers with:
+
+```sh
+sh tests/run-readonly-filesystem-protocol.sh
+READONLY_PROTOCOL_SANITIZE=1 sh tests/run-readonly-filesystem-protocol.sh
+```
+
+| Control | Production code exercised | Boundary covered |
+| --- | --- | --- |
+| Generator | Real generator and generated headers | Frozen prior 126 schemas/layouts/prototypes, bounded pointer-free schemas, owned replies, scoped receive hook |
+| Native client | Real generated C wrappers and validators | Exact envelopes, scalar/byte output preservation, negative statuses, bounds, malformed tails/padding/rights, atomic CLOEXEC receipt |
+| Old provider | Same generated source without the new hook | Compiles, refuses open before send/atomic/input access, preserves outputs |
+| Handler dispatch | Generated classes, actual eight handlers, production Message and FD | Selected Thread forwarding, enum/flag mapping, initialized replies, descriptor ownership, delivery failures without replay |
+| Queue | Production MessageQueue with native datagrams and credentials | Full inline envelope sizing, five-operation batches, queued descriptor lifetime, truncation and cleanup |
+| Registration | Actual dispatcher against registry seams | Structural validation precedes registration, reply-address changes and descriptor extraction |
+
+The client peer is a transport fixture. The handler tests use explicit
+Process/Thread seams; they do not prove filesystem admission. Separate Process
+tests exercise the production staging and lease selection. The actual Server
+fixture links the real generated transport and dormant adapter and must be
+built/run separately; focused results alone are not that runtime evidence.
+
+The existing legacy reply ownership suite remains available through
+`sh tests/run-rpc-reply-fd.sh`. In a ptraced executor LeakSanitizer may terminate
+before reporting; preserve that failure and, when applicable, rerun with
+`ASAN_OPTIONS=detect_leaks=0` to obtain address/undefined-behavior checks. That
+rerun is not leak-sanitizer evidence; native descriptor-count controls remain
+separate.
+
+## Provenance
+
+The wire behavior is a new private contract specified by this header and its
+schemas, built on the repository's existing generator, Message/FD ownership,
+Process filesystem admission and regular open-description implementation. ABI
+preservation controls freeze the original pre-transport schemas and the first
+descriptor milestone at `09a4e608`. New tests derive from the bounds, ownership,
+admission, output-publication and shared-state requirements above, not an
+application-specific trace. No undocumented Apple behavior, restricted source,
+third-party implementation copying or new dependency is introduced.

@@ -21,12 +21,16 @@ if [ "${READONLY_PROTOCOL_SANITIZE:-0}" = 1 ]; then
 fi
 "$compiler" "$@" "$root/tests/host/readonly_filesystem_protocol_test.c" -o "$work/client-test"
 "$work/client-test"
+"$compiler" "$@" -DREADONLY_TEST_NO_CLOEXEC "$root/tests/host/readonly_filesystem_protocol_test.c" -o "$work/no-cloexec-test"
+"$work/no-cloexec-test"
 python3 -I - "$work/internal-include/darlingserver/rpc.internal.h" "$work/readonly-classes.inc" <<'PY'
 from pathlib import Path
 import sys
 source = Path(sys.argv[1]).read_text().replace('\\\n', '\n')
 classes = []
-for name in ('ReadonlyFilesystemStatus', 'ReadonlyFilesystemOpen', 'ReadonlyFilesystemReadAt'):
+for name in ('ReadonlyFilesystemStatus', 'ReadonlyFilesystemOpen', 'ReadonlyFilesystemReadAt',
+             'ReadonlyFilesystemClassify', 'ReadonlyFilesystemRead', 'ReadonlyFilesystemSeek',
+             'ReadonlyFilesystemDescribe', 'ReadonlyFilesystemSetFlags'):
     first = source.index('class Call::' + name + ':')
     opening = source.index('{', first)
     depth, end = 1, opening + 1
@@ -41,7 +45,12 @@ PY
 sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
     DarlingServer::Call::ReadonlyFilesystemStatus::processCall \
     DarlingServer::Call::ReadonlyFilesystemOpen::processCall \
-    DarlingServer::Call::ReadonlyFilesystemReadAt::processCall > "$work/readonly-methods.inc"
+    DarlingServer::Call::ReadonlyFilesystemReadAt::processCall \
+    DarlingServer::Call::ReadonlyFilesystemClassify::processCall \
+    DarlingServer::Call::ReadonlyFilesystemRead::processCall \
+    DarlingServer::Call::ReadonlyFilesystemSeek::processCall \
+    DarlingServer::Call::ReadonlyFilesystemDescribe::processCall \
+    DarlingServer::Call::ReadonlyFilesystemSetFlags::processCall > "$work/readonly-methods.inc"
 python3 -I "$root/tests/host/extract-function.py" "$source_root/src/call.cpp" "$work/call.inc"
 set -- -std=c++17 -g -O1 -Wall -Wextra -Werror -pthread \
     -I"$work/include" -I"$source_root/include" -I"$source_root/internal-include" -I"$root/tests/host"

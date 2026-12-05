@@ -23,6 +23,8 @@ exec(compile(ast.Module(body=prefix, type_ignores=[]), str(script), 'exec'), sco
 header = (generated / 'include/darlingserver/rpc.h').read_text()
 internal = (generated / 'internal-include/darlingserver/rpc.internal.h').read_text()
 library = (generated / 'src/rpc.c').read_text()
+readonly_names = ('status', 'open', 'read_at', 'classify', 'read', 'seek', 'describe', 'set_flags')
+readonly_classes = ('Status', 'Open', 'ReadAt', 'Classify', 'Read', 'Seek', 'Describe', 'SetFlags')
 
 
 def digest(value):
@@ -38,8 +40,8 @@ class GeneratorControls(unittest.TestCase):
     def test_previous_schemas_and_call_numbers_unchanged(self):
         # Frozen from server 6cea720693d667e5ec55ab7be7a8c2b06beb0db1.
         calls = scope['calls']
-        self.assertEqual(len(calls), 126)
-        self.assertEqual(digest(json.dumps(calls[:-3], separators=(',', ':'))),
+        self.assertEqual(len(calls), 131)
+        self.assertEqual(digest(json.dumps(calls[:123], separators=(',', ':'))),
             '1565a4a4ee280adfe22600b0d714ce82d1f61a1fca4929a1d67cd988184162f3')
         selections = [
             (r'^struct dserver_(?:rpc_)?(?:call|reply)_\w+ \{\n.*?^\};', re.M | re.S, 399,
@@ -55,10 +57,32 @@ class GeneratorControls(unittest.TestCase):
             self.assertEqual(len(actual), count)
             self.assertEqual(digest('\n'.join(actual)), expected)
 
+    def test_initial_readonly_transport_remains_wire_compatible(self):
+        # Frozen from 09a4e608: status/open/read-at retain their numbers,
+        # prototypes and complete field order as this slice appends operations.
+        self.assertEqual(digest(json.dumps(scope['calls'][:126], separators=(',', ':'))),
+            '30b336051d10a65b5f642904f69745efdd9902f22bed2ab345c98bf7f06b4879')
+        new_names = ['readonly_filesystem_' + name for name in readonly_names[3:]]
+        selections = [
+            (r'^struct dserver_(?:rpc_)?(?:call|reply)_\w+ \{\n.*?^\};', re.M | re.S, 410,
+             '260c673a4dec32c89422f1d5f1acd335ad30f482da3e9326ceac52cf3506751e'),
+            (r'^int dserver_rpc_.*;$', re.M, 252,
+             '64abf79c31a52519d59752c9e390c56bdbd13423e5572101e9d0c493f84a7521'),
+            (r'^\tdserver_callnum_.*,$', re.M, 129,
+             '563335389abad6d2f6eece1a305c1d714845e8f6b95195376cb21fd30fcae227'),
+        ]
+        for expression, flags, count, expected in selections:
+            actual = [line for line in re.findall(expression, header, flags)
+                      if not any(re.search(r'\b' + name + r'\b', line) or
+                                 re.search(r'\b\w*_' + name + r'(?:_t)?\b', line)
+                                 for name in new_names)]
+            self.assertEqual(len(actual), count)
+            self.assertEqual(digest('\n'.join(actual)), expected)
+
     def test_appended_calls_are_managed_atomic_and_pointer_free(self):
-        self.assertEqual([call[0] for call in scope['calls'][-3:]],
-            ['readonly_filesystem_status', 'readonly_filesystem_open', 'readonly_filesystem_read_at'])
-        for call in scope['calls'][-3:]:
+        self.assertEqual([call[0] for call in scope['calls'][-8:]],
+            ['readonly_filesystem_' + name for name in readonly_names])
+        for call in scope['calls'][-8:]:
             self.assertEqual(call[3], scope['BOUNDED_CALL'])
             self.assertFalse(any('*' in parameter[1] for group in call[1:3] for parameter in group))
         self.assertIn('uint8_t path[4096];', header)
@@ -101,7 +125,7 @@ class GeneratorControls(unittest.TestCase):
                 self.validate([parameter])
 
     def test_payloads_are_not_logged_and_basic_errors_own_reply_descriptors(self):
-        for name in ('ReadonlyFilesystemStatus', 'ReadonlyFilesystemOpen', 'ReadonlyFilesystemReadAt'):
+        for name in ('ReadonlyFilesystem' + suffix for suffix in readonly_classes):
             block = internal.split('class Call::' + name + ':', 1)[1].split('\n\tclass Call::', 1)[0]
             logs = [line for line in block.splitlines() if 'rpcReplyLog.debug()' in line]
             self.assertEqual(len(logs), 1)
@@ -112,6 +136,14 @@ class GeneratorControls(unittest.TestCase):
         open_block = internal.split('class Call::ReadonlyFilesystemOpen:', 1)[1].split('class Call::ReadonlyFilesystemReadAt:', 1)[0]
         self.assertIn('_sendReply(int resultCode, FD writer,', open_block)
         self.assertLess(open_block.index('reply.pushDescriptor(writer.fd())'), open_block.index('writer.extract()'))
+
+    def test_atomic_descriptor_receive_is_scoped_to_bounded_open(self):
+        open_block = library.split('int dserver_rpc_explicit_readonly_filesystem_open(', 1)[1].split('\n};', 1)[0]
+        self.assertIn('#ifdef dserver_rpc_hooks_receive_message_cloexec', open_block)
+        self.assertIn('dserver_rpc_hooks_receive_message_cloexec(server_socket,', open_block)
+        self.assertIn('return dserver_rpc_hooks_get_unsupported_status();', open_block)
+        # No legacy wrapper silently adopts a different descriptor flag policy.
+        self.assertEqual(library.count('dserver_rpc_hooks_receive_message_cloexec(server_socket,'), 1)
 
     def test_server_inbox_uses_the_generated_envelope_and_descriptor_bounds(self):
         server = (root / 'src/server.cpp').read_text()

@@ -1072,6 +1072,39 @@ calls = [
 		('actual_count', 'uint32_t'),
 		('data', '@bytes[4096]', 'actual_count', 'requested_count'),
 	], BOUNDED_CALL),
+	('readonly_filesystem_classify', [
+		('descriptor', '@fd'),
+	], [('route', 'uint32_t')], BOUNDED_CALL),
+	('readonly_filesystem_read', [
+		('writer', '@fd'),
+		('requested_count', 'uint32_t'),
+	], [
+		('actual_count', 'uint32_t'),
+		('data', '@bytes[4096]', 'actual_count', 'requested_count'),
+	], BOUNDED_CALL),
+	('readonly_filesystem_seek', [
+		('writer', '@fd'),
+		('offset', 'int64_t'),
+		('origin', 'uint32_t'),
+	], [('new_offset', 'uint64_t')], BOUNDED_CALL),
+	('readonly_filesystem_describe', [
+		('writer', '@fd'),
+	], [
+		('kind', 'uint32_t'),
+		('uid', 'uint32_t'),
+		('gid', 'uint32_t'),
+		('mode', 'uint32_t'),
+		('size', 'uint64_t'),
+		('links', 'uint64_t'),
+		('content_revision', 'uint64_t'),
+		('offset', 'uint64_t'),
+		('access', 'uint32_t'),
+		('flags', 'uint32_t'),
+	], BOUNDED_CALL),
+	('readonly_filesystem_set_flags', [
+		('writer', '@fd'),
+		('flags', 'uint32_t'),
+	], [], BOUNDED_CALL),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
@@ -1357,6 +1390,12 @@ DSERVER_RPC_HOOKS_ATTRIBUTE long int dserver_rpc_hooks_receive_message(int socke
 
 #ifndef dserver_rpc_hooks_get_bad_message_status
 DSERVER_RPC_HOOKS_ATTRIBUTE int dserver_rpc_hooks_get_bad_message_status(void);
+#endif
+
+// Old providers still compile, but cannot receive a new bounded descriptor
+// without explicitly supplying an atomic close-on-exec receive operation.
+#ifndef dserver_rpc_hooks_get_unsupported_status
+#define dserver_rpc_hooks_get_unsupported_status dserver_rpc_hooks_get_bad_message_status
 #endif
 
 #ifndef dserver_rpc_hooks_get_communication_error_status
@@ -1962,6 +2001,9 @@ for call in calls:
 		library_source.write(tmp)
 	public_header.write(");\n\n")
 	library_source.write(") {\n")
+	requires_cloexec = bounded and fd_count_in_reply > 0
+	if requires_cloexec:
+		library_source.write("#ifdef dserver_rpc_hooks_receive_message_cloexec\n")
 
 	# define the RPC call wrapper function
 	if bounded:
@@ -2135,7 +2177,8 @@ for call in calls:
 	# Darling: a pushed unknown reply's recvmsg shrank msg_controllen; restore it before receiving again
 	library_source.write("\treplymsg.msg_controllen = sizeof(controlbuf);\n")
 	library_source.write("\treplymsg.msg_flags = 0;\n")
-	library_source.write("\tlong_status = dserver_rpc_hooks_receive_message(server_socket, &replymsg);\n\n")
+	receive_hook = 'dserver_rpc_hooks_receive_message_cloexec' if requires_cloexec else 'dserver_rpc_hooks_receive_message'
+	library_source.write("\tlong_status = " + receive_hook + "(server_socket, &replymsg);\n\n")
 
 	library_source.write("\tif (long_status == dserver_rpc_hooks_get_interrupt_status()) {\n")
 	library_source.write("\t\tgoto retry_receive;\n")
@@ -2237,6 +2280,13 @@ for call in calls:
 	if (flags & ALLOW_INTERRUPTIONS) == 0:
 		library_source.write("\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
 	library_source.write("\treturn reply_msg.reply.header.code;\n")
+	if requires_cloexec:
+		library_source.write("#else\n\t(void)server_socket;\n")
+		for param in call_parameters:
+			library_source.write("\t(void)" + param[0] + ";\n")
+		for param in reply_parameters:
+			library_source.write("\t(void)out_" + param[0] + ";\n")
+		library_source.write("\treturn dserver_rpc_hooks_get_unsupported_status();\n#endif\n")
 
 	library_source.write("};\n\n")
 

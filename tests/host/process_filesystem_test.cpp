@@ -149,12 +149,19 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 	require(output.fd() >= 0, "readonly refusal output sentinel");
 	const int originalOutput = output.fd();
 	ReadonlyDescriptorMetadata info{7, 8, 9, 10, 11, 12, 13};
+	OpenDescriptionStatus description{71, DataAccess::Write, DescriptionFlags::Append};
+	uint64_t offset = 72;
 	std::vector<uint8_t> bytes{0x5a};
 	check(process.readonlyFilesystemStatus(thread) == -ENXIO &&
 		process.readonlyFilesystemOpen(thread, "/data", output, info) == -ENXIO &&
-		process.readonlyFilesystemReadAt(thread, writer.fd(), 0, 4, bytes) == -ENXIO,
+		process.readonlyFilesystemReadAt(thread, writer.fd(), 0, 4, bytes) == -ENXIO &&
+		process.readonlyFilesystemRead(thread, writer.fd(), 4, bytes) == -ENXIO &&
+		process.readonlyFilesystemSeek(thread, writer.fd(), 0, SeekOrigin::Begin, offset) == -ENXIO &&
+		process.readonlyFilesystemDescriptionStatus(thread, writer.fd(), info, description) == -ENXIO &&
+		process.readonlyFilesystemSetStatusFlags(thread, writer.fd(), DescriptionFlags::Append) == -ENXIO,
 		"unattached Process cannot gain selected transport from a real writer or pathname");
-	check(output.fd() == originalOutput && info.kind == 7 && info.contentRevision == 13 && bytes == std::vector<uint8_t>{0x5a},
+	check(output.fd() == originalOutput && info.kind == 7 && info.contentRevision == 13 && bytes == std::vector<uint8_t>{0x5a} &&
+		description.offset == 71 && description.access == DataAccess::Write && description.flags == DescriptionFlags::Append && offset == 72,
 		"unattached readonly transport preserves all output owners and values");
 	check(process.readonlyFilesystemOpen(thread, "", output, info) == -EINVAL &&
 		process.readonlyFilesystemOpen(thread, "relative", output, info) == -EINVAL &&
@@ -162,6 +169,7 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 		process.readonlyFilesystemOpen(thread, std::string(readonlyDescriptorPathCapacity, '/'), output, info) == -ENAMETOOLONG,
 		"readonly path shape is bounded absolute text before any native resolution");
 	check(process.readonlyFilesystemReadAt(thread, writer.fd(), 0, readonlyDescriptorReadLimit + 1, bytes) == -EINVAL &&
+		process.readonlyFilesystemRead(thread, writer.fd(), readonlyDescriptorReadLimit + 1, bytes) == -EINVAL &&
 		process.readonlyFilesystemReadAt(thread, writer.fd(), UINT64_MAX, 1, bytes) == -EOVERFLOW &&
 		process.readonlyFilesystemReadAt(thread, writer.fd(), INT64_MAX, 1, bytes) == -EOVERFLOW,
 		"readonly positional read refuses excessive size and signed offset overflow");
@@ -172,7 +180,11 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "attach explicit refusal context");
 	check(process.readonlyFilesystemStatus(thread) == -EOPNOTSUPP &&
 		process.readonlyFilesystemOpen(thread, "/data", output, info) == -EOPNOTSUPP &&
-		process.readonlyFilesystemReadAt(thread, writer.fd(), 0, 4, bytes) == -EOPNOTSUPP,
+		process.readonlyFilesystemReadAt(thread, writer.fd(), 0, 4, bytes) == -EOPNOTSUPP &&
+		process.readonlyFilesystemRead(thread, writer.fd(), 4, bytes) == -EOPNOTSUPP &&
+		process.readonlyFilesystemSeek(thread, writer.fd(), 0, SeekOrigin::Begin, offset) == -EOPNOTSUPP &&
+		process.readonlyFilesystemDescriptionStatus(thread, writer.fd(), info, description) == -EOPNOTSUPP &&
+		process.readonlyFilesystemSetStatusFlags(thread, writer.fd(), DescriptionFlags::Append) == -EOPNOTSUPP,
 		"a valid development authority cannot manufacture the closed startup identity");
 	check(process.readonlyFilesystemStatus({}) == -ESRCH,
 		"readonly status requires the actual registered Thread");
@@ -189,6 +201,86 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 		"native Process death refuses transport even before delayed registry cleanup");
 	check(output.fd() == originalOutput && info.kind == 7 && info.contentRevision == 13 && bytes == std::vector<uint8_t>{0x5a},
 		"all transport refusals preserve outputs without constructing a Server monitor");
+}
+
+void readonlyClassification(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "readonly-classification"); fixture.file("data", "DATA");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "classification authority");
+	Task task; Process process(&task.value); auto thread = process.addThread();
+	FD file(openat(fixture.root.fd(), "data", O_RDONLY | O_CLOEXEC));
+	FD device(open("/dev/null", O_RDONLY | O_CLOEXEC));
+	require(file.fd() >= 0 && device.fd() >= 0, "native classification regular and character file");
+	FD writer; auto pipe = InertPipe::create(writer);
+	ReadonlyDescriptorDisposition route = ReadonlyDescriptorDisposition::Managed;
+	check(process.readonlyFilesystemClassify(thread, file.fd(), route) == 0 &&
+		route == ReadonlyDescriptorDisposition::Native &&
+		process.readonlyFilesystemClassify(thread, device.fd(), route) == 0 &&
+		route == ReadonlyDescriptorDisposition::Native,
+		"ordinary non-FIFO files have an explicit native disposition without selected attachment");
+	route = ReadonlyDescriptorDisposition::Managed;
+	check(process.readonlyFilesystemClassify(thread, writer.fd(), route) == -EBADF &&
+		route == ReadonlyDescriptorDisposition::Managed &&
+		process.readonlyFilesystemClassify(thread, pipe->reader()->fd(), route) == -EBADF &&
+		route == ReadonlyDescriptorDisposition::Managed &&
+		process.readonlyFilesystemClassify(thread, -1, route) == -EBADF &&
+		route == ReadonlyDescriptorDisposition::Managed,
+		"unknown FIFO endpoints and closed descriptors never become native fallback by refusal");
+	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "classification development attachment");
+	DevelopmentHandle handle;
+	okay(process.developmentFilesystemOpen(thread, "/data", DataAccess::Read, false, handle), "classification data grant");
+	auto lease = process.retirementOnlyLease(handle);
+	check(process.readonlyFilesystemClassify(thread, lease.fd(), route) == -EOPNOTSUPP &&
+		route == ReadonlyDescriptorDisposition::Managed,
+		"a known lease in an unselected context remains a terminal admission refusal");
+	const std::string leasePath = "/proc/self/fd/" + std::to_string(lease.fd());
+	FD reopenedReader(open(leasePath.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+	FD reopenedBoth(open(leasePath.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC));
+	require(reopenedReader.fd() >= 0 && reopenedBoth.fd() >= 0, "native reopened endpoint controls");
+	check(process.readonlyFilesystemClassify(thread, reopenedReader.fd(), route) == -EBADF &&
+		process.readonlyFilesystemClassify(thread, reopenedBoth.fd(), route) == -EBADF &&
+		route == ReadonlyDescriptorDisposition::Managed,
+		"reopened read and read-write endpoints of a managed pipe never become native fallback");
+	auto stranger = std::make_shared<Thread>();
+	check(process.readonlyFilesystemClassify(stranger, file.fd(), route) == -ESRCH &&
+		process.readonlyFilesystemClassify({}, file.fd(), route) == -ESRCH,
+		"native classification still requires the actual registered live Thread");
+	process._pendingExecAttempts.emplace(1, 0);
+	check(process.readonlyFilesystemClassify(thread, file.fd(), route) == -EBUSY,
+		"native classification does not override pending image admission");
+	process._pendingExecAttempts.clear();
+	process.lifetimeWriter.reset();
+	check(process.readonlyFilesystemClassify(thread, file.fd(), route) == -ESRCH &&
+		process.readonlyFilesystemClassify(thread, lease.fd(), route) == -ESRCH,
+		"native Process retirement refuses classification for both descriptor routes");
+}
+
+void readonlyPreparedPublication(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "readonly-prepared-publication"); fixture.file("data", "0123456789");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "prepared publication authority");
+	Task task; Process process(&task.value); auto thread = process.addThread();
+	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "prepared publication development context");
+	DevelopmentHandle handle;
+	okay(process.developmentFilesystemOpen(thread, "/data", DataAccess::Read, false, handle), "prepared publication grant");
+	uint64_t initial = 0;
+	okay(process.developmentFilesystemSeek(thread, handle, 2, SeekOrigin::Begin, initial), "prepared initial cursor");
+	for (int action : {0, 1, 2}) {
+		for (int revocation : {0, 1, 2}) {
+			std::vector<uint8_t> output{0x5a}; uint64_t offset = 73;
+			int error = process.stagedReadonlyRefusal(thread, handle, action, [&] {
+				if (revocation == 0) { std::unique_lock lock(process._rwlock); ++process._lastExecAttempt; }
+				if (revocation == 1) { std::unique_lock lock(thread->_rwlock); thread->_dead = true; }
+				if (revocation == 2) { std::unique_lock lock(process._rwlock); process._dead = true; }
+			}, output, offset);
+			if (revocation == 1) { std::unique_lock lock(thread->_rwlock); thread->_dead = false; }
+			if (revocation == 2) { std::unique_lock lock(process._rwlock); process._dead = false; }
+			OpenDescriptionStatus description;
+			okay(process.developmentFilesystemDescriptionStatus(thread, handle, description), "inspect refused prepared description");
+			check(error == (revocation == 0 ? -ESTALE : -ESRCH) && output == std::vector<uint8_t>{0x5a} &&
+				offset == 73 && description.offset == 2 && description.flags == DescriptionFlags::None,
+				"staged read seek and flags preserve shared state and outputs after epoch Thread or Process revocation");
+		}
+	}
+	closeHandle(process, thread, handle);
 }
 
 void readonlyLeaseEntryRetirement(const std::string& base, ComponentVolume config) {
@@ -995,6 +1087,8 @@ int main(int argc, char** argv) {
 		for (auto profile : {NativeHandleProfile::Export, NativeHandleProfile::IdentityOnly}) {
 			auto config = volume(); config.handleProfile = profile;
 			readonlyTransportRefusals(argv[1], config);
+			readonlyClassification(argv[1], config);
+			readonlyPreparedPublication(argv[1], config);
 			readonlyLeaseEntryRetirement(argv[1], config);
 			ordinary(argv[1], config); pathnameOperations(argv[1], config); pairedAnchorAdmission(argv[1], config);
 			truncateDescriptions(argv[1], config); limitsAndIsolation(argv[1], config); coherentRetry(argv[1], config);

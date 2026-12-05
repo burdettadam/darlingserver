@@ -10,6 +10,22 @@
 using namespace DarlingServer;
 using namespace DarlingServer::Filesystem;
 
+namespace {
+int captureDescriptor(int descriptor, FD& output) {
+	int retained;
+	do { retained = fcntl(descriptor, F_DUPFD_CLOEXEC, 0); } while (retained < 0 && errno == EINTR);
+	if (retained < 0) return -errno;
+	output = FD(retained);
+	return 0;
+}
+
+ReadonlyDescriptorMetadata descriptorMetadata(const RecordedStatus& recorded) {
+	return {static_cast<uint32_t>(recorded.metadata.kind), recorded.metadata.uid,
+		recorded.metadata.gid, recorded.metadata.mode, recorded.nativeSize, recorded.logicalLinks,
+		recorded.metadata.contentRevision};
+}
+}
+
 ReadonlyDescriptorLease::~ReadonlyDescriptorLease() noexcept {
 	// Process entry retirement and failed-publication unwinding happen after
 	// native locks are released. The Server outlives its Processes/monitors.
@@ -45,6 +61,75 @@ int Process::_selectReadonlyFilesystem(const std::shared_ptr<Thread>& thread,
 int Process::readonlyFilesystemStatus(const std::shared_ptr<Thread>& thread) {
 	ProcessOperation operation;
 	return _selectReadonlyFilesystem(thread, nullptr, operation);
+}
+
+int Process::_selectReadonlyFilesystemDescriptor(const std::shared_ptr<Thread>& thread, int descriptor,
+	FD& captured, ProcessOperation& output) {
+	if (int error = captureDescriptor(descriptor, captured); error) return error;
+	InertPipe::WriterIdentity writer;
+	if (int error = InertPipe::inspectWriter(captured.fd(), writer); error) return error;
+	return _selectReadonlyFilesystem(thread, &writer, output);
+}
+
+int Process::_commitReadonlyFilesystemDescription(const ProcessOperation& operation,
+	RegularOpenDescription::PreparedOperation& prepared) {
+	if (operation.description.get() != &prepared._description) return -EBADF;
+	// The description lock is acquired first, outside Process/Thread locks.
+	// No other Process path waits for that lock while retaining these locks.
+	std::shared_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(operation.thread->_rwlock, std::defer_lock);
+	std::lock(lock, threadLock);
+	if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
+	prepared.commit();
+	return 0;
+}
+
+int Process::readonlyFilesystemClassify(const std::shared_ptr<Thread>& thread, int descriptor,
+	ReadonlyDescriptorDisposition& output) {
+	FD captured;
+	if (int error = captureDescriptor(descriptor, captured); error) return error;
+	const int flags = fcntl(captured.fd(), F_GETFL);
+	if (flags < 0) return -errno;
+	struct stat status{};
+	if (fstat(captured.fd(), &status) != 0) return -errno;
+	if (!thread) return -ESRCH;
+	const bool fifo = S_ISFIFO(status.st_mode);
+	const InertPipe::WriterIdentity writer{status.st_dev, status.st_ino};
+	{
+		std::shared_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+		std::lock(lock, threadLock);
+		if (int error = _filesystemAdmissionStatusLocked(); error) return error;
+		if (!_filesystemThreadMatchesLocked(thread, thread->eternalID())) return -ESRCH;
+		if (!fifo) {
+			output = ReadonlyDescriptorDisposition::Native;
+			return 0;
+		}
+		if ((flags & O_ACCMODE) != O_WRONLY || (flags & O_PATH)) return -EBADF;
+		bool owned = false;
+		if (_developmentFilesystem) {
+			for (const auto& entry : _developmentFilesystem->handles) {
+				if (!entry.reserved && entry.lease && entry.lease->_pipe->matches(writer)) {
+					owned = true;
+					break;
+				}
+			}
+		}
+		// FIFOs carry no separate kernel marker distinguishing ordinary pipes
+		// from foreign/retired leases or reopened endpoints. This bounded route
+		// refuses unknown FIFOs; absence never authorizes a native fallback.
+		if (!owned) return -EBADF;
+	}
+	ProcessOperation operation;
+	if (int error = _selectReadonlyFilesystem(thread, &writer, operation); error) return error;
+	{
+		std::shared_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+		std::lock(lock, threadLock);
+		if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
+		output = ReadonlyDescriptorDisposition::Managed;
+	}
+	return 0;
 }
 
 int Process::readonlyFilesystemOpen(const std::shared_ptr<Thread>& thread, const std::string& absolutePath,
@@ -90,11 +175,8 @@ int Process::readonlyFilesystemOpen(const std::shared_ptr<Thread>& thread, const
 	status = _completeDevelopmentHandle(operation, slot, serial, std::move(opened), std::move(description),
 		true, status, internal, lease);
 	if (status) return status;
-	ReadonlyDescriptorMetadata result{static_cast<uint32_t>(recorded.metadata.kind), recorded.metadata.uid,
-		recorded.metadata.gid, recorded.metadata.mode, recorded.nativeSize, recorded.logicalLinks,
-		recorded.metadata.contentRevision};
 	writer = std::move(pendingWriter);
-	metadata = result;
+	metadata = descriptorMetadata(recorded);
 	return 0;
 }
 
@@ -103,10 +185,9 @@ int Process::readonlyFilesystemReadAt(const std::shared_ptr<Thread>& thread, int
 	if (requested > readonlyDescriptorReadLimit) return -EINVAL;
 	constexpr uint64_t maximum = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
 	if (offset > maximum || requested > maximum - offset) return -EOVERFLOW;
-	InertPipe::WriterIdentity writer;
-	if (int error = InertPipe::inspectWriter(capturedWriter, writer); error) return error;
+	FD captured;
 	ProcessOperation operation;
-	if (int error = _selectReadonlyFilesystem(thread, &writer, operation); error) return error;
+	if (int error = _selectReadonlyFilesystemDescriptor(thread, capturedWriter, captured, operation); error) return error;
 	std::vector<uint8_t> bytes;
 	try {
 		if (int error = operation.session->authority.read(operation.object, offset, requested, bytes); error) return error;
@@ -121,6 +202,71 @@ int Process::readonlyFilesystemReadAt(const std::shared_ptr<Thread>& thread, int
 		output.swap(bytes);
 	}
 	return 0;
+}
+
+int Process::readonlyFilesystemRead(const std::shared_ptr<Thread>& thread, int capturedWriter,
+	size_t requested, std::vector<uint8_t>& output) {
+	if (requested > readonlyDescriptorReadLimit) return -EINVAL;
+	FD captured;
+	ProcessOperation operation;
+	if (int error = _selectReadonlyFilesystemDescriptor(thread, capturedWriter, captured, operation); error) return error;
+	std::vector<uint8_t> bytes;
+	RegularOpenDescription::PreparedOperation prepared(*operation.description);
+	OpenDescriptionStatus before;
+	if (int error = prepared.status(before); error) return error;
+	constexpr uint64_t maximum = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+	if (before.offset > maximum || requested > maximum - before.offset) return -EOVERFLOW;
+	try {
+		if (int error = prepared.read(requested, bytes); error) return error;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+	if (int error = _commitReadonlyFilesystemDescription(operation, prepared); error) return error;
+	output.swap(bytes);
+	// This is the server's operation commit, not confirmation of client memory
+	// delivery. A lost reply does not roll back or permit automatic retry.
+	return 0;
+}
+
+int Process::readonlyFilesystemSeek(const std::shared_ptr<Thread>& thread, int capturedWriter,
+	int64_t offset, SeekOrigin origin, uint64_t& output) {
+	FD captured;
+	ProcessOperation operation;
+	if (int error = _selectReadonlyFilesystemDescriptor(thread, capturedWriter, captured, operation); error) return error;
+	RegularOpenDescription::PreparedOperation prepared(*operation.description);
+	uint64_t next = 0;
+	try {
+		if (int error = prepared.seek(offset, origin, next); error) return error;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+	if (int error = _commitReadonlyFilesystemDescription(operation, prepared); error) return error;
+	output = next;
+	return 0;
+}
+
+int Process::readonlyFilesystemDescriptionStatus(const std::shared_ptr<Thread>& thread, int capturedWriter,
+	ReadonlyDescriptorMetadata& metadata, OpenDescriptionStatus& status) {
+	FD captured;
+	ProcessOperation operation;
+	if (int error = _selectReadonlyFilesystemDescriptor(thread, capturedWriter, captured, operation); error) return error;
+	RegularOpenDescription::PreparedOperation prepared(*operation.description);
+	RecordedStatus recorded;
+	OpenDescriptionStatus description;
+	try {
+		if (int error = operation.session->authority.status(operation.object, recorded); error) return error;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+	if (int error = prepared.status(description); error) return error;
+	if (int error = _commitReadonlyFilesystemDescription(operation, prepared); error) return error;
+	metadata = descriptorMetadata(recorded);
+	status = description;
+	return 0;
+}
+
+int Process::readonlyFilesystemSetStatusFlags(const std::shared_ptr<Thread>& thread, int capturedWriter,
+	DescriptionFlags flags) {
+	FD captured;
+	ProcessOperation operation;
+	if (int error = _selectReadonlyFilesystemDescriptor(thread, capturedWriter, captured, operation); error) return error;
+	RegularOpenDescription::PreparedOperation prepared(*operation.description);
+	if (int error = prepared.setFlags(flags); error) return error;
+	return _commitReadonlyFilesystemDescription(operation, prepared);
 }
 
 void Process::_retireReadonlyFilesystemLease(const std::shared_ptr<ReadonlyDescriptorLease>& lease) {

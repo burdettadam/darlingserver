@@ -97,6 +97,27 @@ public:
 		}
 		if (lease) _retireReadonlyFilesystemLease(lease);
 	}
+	// Stage a real shared-description operation, then exercise the production
+	// publication refusal. This deliberately does not supply a startup identity
+	// or test successful transport admission; the actual Server fixture does.
+	int stagedReadonlyRefusal(const std::shared_ptr<Thread>& thread,
+		const Filesystem::DevelopmentHandle& handle, int action,
+		const std::function<void()>& between, std::vector<uint8_t>& output, uint64_t& offset) {
+		Filesystem::ProcessOperation operation;
+		if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
+		Filesystem::RegularOpenDescription::PreparedOperation prepared(*operation.description);
+		std::vector<uint8_t> bytes;
+		uint64_t next = 0;
+		int error = action == 0 ? prepared.read(2, bytes) : action == 1 ?
+			prepared.seek(7, Filesystem::SeekOrigin::Begin, next) :
+			prepared.setFlags(Filesystem::DescriptionFlags::Append);
+		if (error) return error;
+		between();
+		if (int error = _commitReadonlyFilesystemDescription(operation, prepared); error) return error;
+		if (action == 0) output.swap(bytes);
+		if (action == 1) offset = next;
+		return 0;
+	}
 	void exhaustHandleIDs() {
 		std::unique_lock lock(_rwlock); _developmentFilesystem->lastHandle = std::numeric_limits<uint64_t>::max();
 	}

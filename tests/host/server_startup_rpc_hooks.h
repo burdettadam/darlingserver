@@ -42,6 +42,7 @@ static long dserver_rpc_hooks_receive_message(int socket, struct msghdr* message
     long result = recvmsg(socket, message, MSG_CMSG_CLOEXEC);
     return result < 0 ? -errno : result;
 }
+#define dserver_rpc_hooks_receive_message_cloexec dserver_rpc_hooks_receive_message
 static int dserver_rpc_hooks_get_bad_message_status(void) { return -EBADMSG; }
 static int dserver_rpc_hooks_get_communication_error_status(void) { return -ECOMM; }
 static int dserver_rpc_hooks_get_broken_pipe_status(void) { return -EPIPE; }

@@ -225,6 +225,10 @@ namespace DarlingServer {
 		int _readonlyFilesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
 		int _selectReadonlyFilesystem(const std::shared_ptr<Thread>& thread,
 			const InertPipe::WriterIdentity* writer, Filesystem::ProcessOperation& output);
+		int _selectReadonlyFilesystemDescriptor(const std::shared_ptr<Thread>& thread, int descriptor,
+			FD& captured, Filesystem::ProcessOperation& output);
+		int _commitReadonlyFilesystemDescription(const Filesystem::ProcessOperation& operation,
+			Filesystem::RegularOpenDescription::PreparedOperation& prepared);
 		void _retireReadonlyFilesystemLease(const std::shared_ptr<Filesystem::ReadonlyDescriptorLease>& lease);
 		int _prepareFilesystemOpen(const Filesystem::ProcessOperation& operation, const std::string& path,
 			Filesystem::DataAccess access, const Filesystem::RecordedReference* directory,
@@ -455,6 +459,16 @@ namespace DarlingServer {
 			FD& writer, Filesystem::ReadonlyDescriptorMetadata& metadata);
 		int readonlyFilesystemReadAt(const std::shared_ptr<Thread>& thread, int capturedWriter,
 			uint64_t offset, size_t requested, std::vector<uint8_t>& output);
+		int readonlyFilesystemClassify(const std::shared_ptr<Thread>& thread, int descriptor,
+			Filesystem::ReadonlyDescriptorDisposition& output);
+		int readonlyFilesystemRead(const std::shared_ptr<Thread>& thread, int capturedWriter,
+			size_t requested, std::vector<uint8_t>& output);
+		int readonlyFilesystemSeek(const std::shared_ptr<Thread>& thread, int capturedWriter,
+			int64_t offset, Filesystem::SeekOrigin origin, uint64_t& output);
+		int readonlyFilesystemDescriptionStatus(const std::shared_ptr<Thread>& thread, int capturedWriter,
+			Filesystem::ReadonlyDescriptorMetadata& metadata, Filesystem::OpenDescriptionStatus& status);
+		int readonlyFilesystemSetStatusFlags(const std::shared_ptr<Thread>& thread, int capturedWriter,
+			Filesystem::DescriptionFlags flags);
 		int developmentFilesystemUmask(const std::shared_ptr<Thread>& thread, uint16_t mask, uint16_t& previous);
 		int developmentFilesystemChdir(const std::shared_ptr<Thread>& thread, const std::string& path,
 			bool threadOnly = false, const Filesystem::DevelopmentHandle* directory = nullptr);

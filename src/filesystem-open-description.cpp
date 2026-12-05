@@ -21,10 +21,25 @@ int RegularOpenDescription::prepare(FilesystemAuthority authority, DataAccess ac
 void RegularOpenDescription::bind(const RecordedReference& object) noexcept { _object = object; }
 
 int RegularOpenDescription::read(size_t size, std::vector<uint8_t>& output) {
-	std::lock_guard lock(_mutex);
-	int error = _authority.read(_object, _offset, size, output);
+	PreparedOperation operation(*this);
+	int error = operation.read(size, output);
+	if (!error) operation.commit();
+	return error;
+}
+
+RegularOpenDescription::PreparedOperation::PreparedOperation(RegularOpenDescription& description):
+	_description(description), _lock(description._mutex),
+	_offset(description._offset), _flags(description._flags) {}
+
+int RegularOpenDescription::PreparedOperation::read(size_t size, std::vector<uint8_t>& output) {
+	int error = _description._authority.read(_description._object, _offset, size, output);
 	if (!error) _offset += output.size(); // Authority checked the full requested range.
 	return error;
+}
+
+void RegularOpenDescription::PreparedOperation::commit() noexcept {
+	_description._offset = _offset;
+	_description._flags = _flags;
 }
 
 CountedWriteOutcome RegularOpenDescription::write(const OperationCredentials& credentials, const std::vector<uint8_t>& bytes) {
@@ -45,10 +60,16 @@ CountedWriteOutcome RegularOpenDescription::writeAt(const OperationCredentials& 
 }
 
 int RegularOpenDescription::seek(int64_t offset, SeekOrigin origin, uint64_t& output) {
+	PreparedOperation operation(*this);
+	int error = operation.seek(offset, origin, output);
+	if (!error) operation.commit();
+	return error;
+}
+
+int RegularOpenDescription::PreparedOperation::seek(int64_t offset, SeekOrigin origin, uint64_t& output) {
 	if (origin != SeekOrigin::Begin && origin != SeekOrigin::Current && origin != SeekOrigin::End) return -EINVAL;
-	std::lock_guard lock(_mutex);
 	RecordedStatus status;
-	int error = _authority.status(_object, status); if (error) return error;
+	int error = _description._authority.status(_description._object, status); if (error) return error;
 	uint64_t base = origin == SeekOrigin::Begin ? 0 : origin == SeekOrigin::Current ? _offset : status.nativeSize;
 	constexpr uint64_t maximum = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
 	uint64_t next;
@@ -76,9 +97,21 @@ int RegularOpenDescription::status(OpenDescriptionStatus& output) const {
 }
 
 int RegularOpenDescription::setFlags(DescriptionFlags flags) {
+	PreparedOperation operation(*this);
+	int error = operation.setFlags(flags);
+	if (!error) operation.commit();
+	return error;
+}
+
+int RegularOpenDescription::PreparedOperation::status(OpenDescriptionStatus& output) const {
+	if (!_description._object) return -EBADF;
+	output = {_offset, _description._access, _flags};
+	return 0;
+}
+
+int RegularOpenDescription::PreparedOperation::setFlags(DescriptionFlags flags) {
 	if (flags != DescriptionFlags::None && flags != DescriptionFlags::Append) return -EINVAL;
-	std::lock_guard lock(_mutex);
-	if (!_object) return -EBADF;
+	if (!_description._object) return -EBADF;
 	_flags = flags;
 	return 0;
 }

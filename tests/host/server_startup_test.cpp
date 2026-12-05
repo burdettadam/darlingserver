@@ -10,6 +10,7 @@
 #include <darlingserver/startup-filesystem.hpp>
 #include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -45,6 +46,12 @@
 #include <vector>
 
 extern "C" { int server_startup_rpc_socket = -1; }
+// Bridge only the actual dormant adapter's raw Linux primitives. Its source
+// and generated RPC implementation are compiled unchanged into this client.
+extern "C" long linux_syscall(long a, long b, long c, long d, long e, long f, int number) {
+    long result = syscall(number, a, b, c, d, e, f);
+    return result < 0 ? -errno : result;
+}
 using namespace DarlingServer;
 using namespace DarlingServer::Filesystem;
 
@@ -210,11 +217,137 @@ void readonlyOpenRefused(const std::string& path, int expected) {
         metadata.size == 45 && metadata.links == 46 && metadata.revision == 47,
         "refused open preserves every caller output");
 }
+struct ClientDescription {
+    ClientMetadata metadata;
+    uint64_t offset = 0;
+    uint32_t access = 0, flags = 0;
+};
+int readonlyDescribe(int writer, ClientDescription& result) {
+    return dserver_rpc_readonly_filesystem_describe(writer, &result.metadata.kind, &result.metadata.uid,
+        &result.metadata.gid, &result.metadata.mode, &result.metadata.size, &result.metadata.links,
+        &result.metadata.revision, &result.offset, &result.access, &result.flags);
+}
+void readonlyDescription(int writer, uint64_t offset, uint32_t flags) {
+    ClientDescription result;
+    okay(readonlyDescribe(writer, result), "actual generated description RPC");
+    require(result.metadata.kind == 1 && result.metadata.uid == 999 && result.metadata.gid == 888 &&
+        result.metadata.mode == 0 && result.metadata.size == strlen(configurationBytes) &&
+        result.metadata.links == 1 && result.metadata.revision == 1 &&
+        result.offset == offset && result.access == DSERVER_READONLY_FILESYSTEM_ACCESS_READ && result.flags == flags,
+        "description returns recorded guest metadata and the shared cursor/access/flags");
+}
+void readonlySequential(int writer, uint32_t requested, const std::string& expected) {
+    std::array<uint8_t, 4096> output; output.fill(0xa7);
+    uint32_t actual = 0x6f6f6f6f;
+    okay(dserver_rpc_readonly_filesystem_read(writer, requested, &actual, output.data()),
+        "actual generated sequential read RPC");
+    require(actual == expected.size() && actual <= requested &&
+        std::equal(expected.begin(), expected.end(), output.begin()) &&
+        std::all_of(output.begin() + actual, output.end(), [](uint8_t value) { return value == 0xa7; }),
+        "sequential read returns exact bytes and preserves unused output");
+}
+void readonlySequentialRefused(int writer, uint32_t requested, int expected) {
+    std::array<uint8_t, 4096> output; output.fill(0xa7);
+    uint32_t actual = 0x6f6f6f6f;
+    require(dserver_rpc_readonly_filesystem_read(writer, requested, &actual, output.data()) == -expected &&
+        actual == 0x6f6f6f6f && std::all_of(output.begin(), output.end(), [](uint8_t value) { return value == 0xa7; }),
+        "refused sequential read preserves every caller output");
+}
+void readonlySeek(int writer, int64_t displacement, uint32_t origin, uint64_t expected) {
+    uint64_t output = UINT64_MAX;
+    okay(dserver_rpc_readonly_filesystem_seek(writer, displacement, origin, &output), "actual generated seek RPC");
+    require(output == expected, "seek returns the committed shared cursor");
+}
+void readonlySeekRefused(int writer, int64_t displacement, uint32_t origin, int expected) {
+    uint64_t output = UINT64_MAX;
+    require(dserver_rpc_readonly_filesystem_seek(writer, displacement, origin, &output) == -expected &&
+        output == UINT64_MAX, "refused seek preserves caller output");
+}
+void readonlyClassify(int descriptor, uint32_t expected) {
+    uint32_t route = UINT32_MAX;
+    okay(dserver_rpc_readonly_filesystem_classify(descriptor, &route), "actual generated descriptor classification");
+    require(route == expected, "native and managed routes are explicit successful results");
+}
+void readonlyClassifyRefused(int descriptor, int expected) {
+    uint32_t route = UINT32_MAX;
+    require(dserver_rpc_readonly_filesystem_classify(descriptor, &route) == -expected && route == UINT32_MAX,
+        "descriptor classification refusal never publishes a native fallback");
+}
+
+struct AdapterOperand {
+    darling_readonly_operand value = DARLING_READONLY_OPERAND_INITIALIZER;
+    ~AdapterOperand() { darling_readonly_release(&value); }
+};
+void readonlyAdapterControls() {
+    AdapterOperand opened, alias;
+    darling_readonly_metadata metadata{};
+    okay(darling_readonly_open_absolute("/private/config", strlen("/private/config"), &opened.value, &metadata),
+        "actual dormant adapter opens through generated RPC and real Server");
+    require(opened.value.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED &&
+        (fcntl(opened.value.fd, F_GETFD) & FD_CLOEXEC) && metadata.uid == 999 && metadata.gid == 888 &&
+        metadata.mode == 0 && metadata.size == strlen(configurationBytes), "adapter adopts recorded metadata and CLOEXEC lease");
+    okay(darling_readonly_acquire(opened.value.fd, &alias.value), "adapter captures and classifies a real managed alias");
+    require(alias.value.fd != opened.value.fd && alias.value.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED &&
+        (fcntl(alias.value.fd, F_GETFD) & FD_CLOEXEC), "adapter alias has independent native ownership");
+    std::array<uint8_t, 32> output; output.fill(0xa7);
+    require(darling_readonly_read(&opened.value, output.data(), 7) == 7 &&
+        std::equal(configurationBytes, configurationBytes + 7, output.begin()), "actual adapter sequential bytes");
+    require(darling_readonly_read(&alias.value, output.data(), 5) == 5 &&
+        std::equal(configurationBytes + 7, configurationBytes + 12, output.begin()), "adapter aliases use one server cursor");
+    require(darling_readonly_read_at(&opened.value, output.data(), 3, 1) == 3 &&
+        std::equal(configurationBytes + 1, configurationBytes + 4, output.begin()), "actual adapter positional bytes");
+    darling_readonly_description description{};
+    okay(darling_readonly_describe(&alias.value, &description), "actual adapter recorded description");
+    require(description.offset == 12 && description.access == DSERVER_READONLY_FILESYSTEM_ACCESS_READ &&
+        description.flags == 0 && description.metadata.uid == 999 && description.metadata.content_revision == 1,
+        "adapter positional read preserves shared offset and recorded policy");
+    uint64_t next = UINT64_MAX;
+    okay(darling_readonly_seek(&opened.value, -5, DSERVER_READONLY_FILESYSTEM_SEEK_CURRENT, &next),
+        "actual adapter shared seek");
+    require(next == 7, "adapter seek uses server description");
+    int flags = -1;
+    okay(darling_readonly_get_status_flags(&alias.value, &flags), "adapter converts recorded read flags");
+    require(flags == 0, "adapter does not expose native writer flags");
+    okay(darling_readonly_set_status_flags(&opened.value, 8), "adapter sets BSD append through shared description");
+    okay(darling_readonly_get_status_flags(&alias.value, &flags), "adapter alias observes shared append");
+    require(flags == 8 && darling_readonly_set_status_flags(&opened.value, 4) == -EOPNOTSUPP,
+        "adapter accepts only its declared BSD status flag set");
+    output.fill(0xa7);
+    require(darling_readonly_read_at(&opened.value, output.data(), 1, -1) == -EINVAL &&
+        darling_readonly_read(&opened.value, output.data(), 4097) == -EINVAL &&
+        std::all_of(output.begin(), output.end(), [](uint8_t value) { return value == 0xa7; }),
+        "adapter rejects unrepresentable read requests without changing memory");
+    darling_readonly_release(&opened.value);
+    require(opened.value.fd == -1 && opened.value.route == UINT32_MAX &&
+        darling_readonly_read(&alias.value, output.data(), 5) == 5 &&
+        std::equal(configurationBytes + 7, configurationBytes + 12, output.begin()),
+        "adapter release retires one owner while retained alias remains usable");
+
+    FD native(static_cast<int>(syscall(SYS_memfd_create, "adapter-native-route", MFD_CLOEXEC)));
+    FD replacement(static_cast<int>(syscall(SYS_memfd_create, "adapter-replacement", MFD_CLOEXEC)));
+    require(native.fd() >= 0 && replacement.fd() >= 0 && write(native.fd(), "native", 6) == 6 &&
+        write(replacement.fd(), "other!", 6) == 6, "distinct real native descriptor contents");
+    AdapterOperand retained;
+    okay(darling_readonly_acquire(native.fd(), &retained.value), "adapter positively classifies a native operand");
+    require(retained.value.route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE &&
+        dup2(replacement.fd(), native.fd()) == native.fd(), "reuse original descriptor number after adapter capture");
+    output.fill(0xa7);
+    require(pread(retained.value.fd, output.data(), 6, 0) == 6 &&
+        std::equal(output.begin(), output.begin() + 6, "native"), "explicit native fallback uses the pinned original kernel object");
+    require(darling_readonly_read(&retained.value, output.data(), 1) == -EOPNOTSUPP,
+        "managed adapter method does not silently dispatch a native operand");
+    int ordinary[2]; require(pipe2(ordinary, O_CLOEXEC) == 0, "adapter unknown writer control");
+    FD reader(ordinary[0]), writer(ordinary[1]); AdapterOperand refused;
+    require(darling_readonly_acquire(writer.fd(), &refused.value) == -EBADF &&
+        darling_readonly_acquire(reader.fd(), &refused.value) == -EBADF &&
+        refused.value.fd == -1 && refused.value.route == UINT32_MAX && fcntl(writer.fd(), F_GETFD) >= 0,
+        "adapter propagates terminal classifier refusal and preserves caller descriptor ownership");
+}
 FD readonlyClientControls() {
     uint32_t version = 0, path = 0, count = 0, capabilities = 0;
     okay(dserver_rpc_readonly_filesystem_status(&version, &path, &count, &capabilities),
         "actual generated selected transport status");
-    require(version == 1 && path == 4096 && count == 4096 && capabilities == 7,
+    require(version == 1 && path == 4096 && count == 4096 && capabilities == 255,
         "selected read-only protocol advertises only implemented bounded operations");
     auto lease = readonlyOpenConfiguration();
     readonlyRead(lease.fd(), 0, 4096, configurationBytes);
@@ -222,6 +355,9 @@ FD readonlyClientControls() {
     readonlyRead(lease.fd(), 0, 7, std::string(configurationBytes).substr(0, 7));
     readonlyRead(lease.fd(), strlen(configurationBytes), 16, "");
     readonlyRead(lease.fd(), 0, 0, "");
+    readonlyDescription(lease.fd(), 0, 0);
+    readonlySequential(lease.fd(), 7, std::string(configurationBytes).substr(0, 7));
+    readonlyDescription(lease.fd(), 7, 0);
     // The generated private wrapper rejects an unrepresentable wire count
     // locally with this native provider's bad-message result.
     readonlyReadRefused(lease.fd(), 0, 4097, EBADMSG);
@@ -253,12 +389,57 @@ FD readonlyClientControls() {
     require(ordinaryDuplicate.fd() >= 0 && closeOnExecDuplicate.fd() >= 0 &&
         !(fcntl(ordinaryDuplicate.fd(), F_GETFD) & FD_CLOEXEC) &&
         (fcntl(closeOnExecDuplicate.fd(), F_GETFD) & FD_CLOEXEC), "native alias close-on-exec flags stay per descriptor");
+    readonlyClassify(lease.fd(), DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED);
+    readonlyClassify(ordinaryDuplicate.fd(), DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED);
+    readonlyClassify(closeOnExecDuplicate.fd(), DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED);
+    const std::string leasePath = "/proc/self/fd/" + std::to_string(lease.fd());
+    FD reopenedReader(open(leasePath.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    FD reopenedBoth(open(leasePath.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC));
+    require(reopenedReader.fd() >= 0 && reopenedBoth.fd() >= 0, "reopen actual inert endpoints for wrong-access controls");
+    readonlyClassifyRefused(reopenedReader.fd(), EBADF);
+    readonlyClassifyRefused(reopenedBoth.fd(), EBADF);
+    readonlyReadRefused(reopenedReader.fd(), 0, 1, EBADF);
+    readonlyReadRefused(reopenedBoth.fd(), 0, 1, EBADF);
+    readonlySequential(ordinaryDuplicate.fd(), 5, std::string(configurationBytes).substr(7, 5));
+    readonlyDescription(closeOnExecDuplicate.fd(), 12, 0);
+    readonlyRead(lease.fd(), 1, 3, std::string(configurationBytes).substr(1, 3));
+    readonlyDescription(lease.fd(), 12, 0);
+    { auto independent = readonlyOpenConfiguration(); readonlyDescription(independent.fd(), 0, 0); }
+    const int nativeFlags = fcntl(lease.fd(), F_GETFL);
+    okay(dserver_rpc_readonly_filesystem_set_flags(ordinaryDuplicate.fd(), DSERVER_READONLY_FILESYSTEM_FLAG_APPEND),
+        "actual generated shared file-status flag update");
+    readonlyDescription(closeOnExecDuplicate.fd(), 12, DSERVER_READONLY_FILESYSTEM_FLAG_APPEND);
+    require(fcntl(lease.fd(), F_GETFL) == nativeFlags &&
+        dserver_rpc_readonly_filesystem_set_flags(lease.fd(), 2) == -EINVAL,
+        "shared recorded flags do not mutate native pipe status and unsupported flags refuse");
+    readonlyDescription(lease.fd(), 12, DSERVER_READONLY_FILESYSTEM_FLAG_APPEND);
+    readonlySeek(ordinaryDuplicate.fd(), -5, DSERVER_READONLY_FILESYSTEM_SEEK_CURRENT, 7);
+    readonlySequential(closeOnExecDuplicate.fd(), 5, std::string(configurationBytes).substr(7, 5));
+    readonlySeek(lease.fd(), -2, DSERVER_READONLY_FILESYSTEM_SEEK_END, strlen(configurationBytes) - 2);
+    readonlySequential(ordinaryDuplicate.fd(), 4096, std::string(configurationBytes).substr(strlen(configurationBytes) - 2));
+    readonlySequential(lease.fd(), 1, "");
+    readonlySequential(lease.fd(), 0, "");
+    readonlyDescription(lease.fd(), strlen(configurationBytes), DSERVER_READONLY_FILESYSTEM_FLAG_APPEND);
+    readonlySeek(lease.fd(), INT64_MAX, DSERVER_READONLY_FILESYSTEM_SEEK_BEGIN, INT64_MAX);
+    readonlySequentialRefused(lease.fd(), 1, EOVERFLOW);
+    readonlySeekRefused(lease.fd(), 1, DSERVER_READONLY_FILESYSTEM_SEEK_CURRENT, EOVERFLOW);
+    readonlySeekRefused(lease.fd(), -1, DSERVER_READONLY_FILESYSTEM_SEEK_BEGIN, EINVAL);
+    readonlySeekRefused(lease.fd(), INT64_MIN, DSERVER_READONLY_FILESYSTEM_SEEK_CURRENT, EINVAL);
+    readonlySeekRefused(lease.fd(), 0, 3, EINVAL);
+    readonlySequentialRefused(lease.fd(), 4097, EBADMSG);
+    readonlyDescription(lease.fd(), INT64_MAX, DSERVER_READONLY_FILESYSTEM_FLAG_APPEND);
+    readonlySeek(lease.fd(), 0, DSERVER_READONLY_FILESYSTEM_SEEK_BEGIN, 0);
+    okay(dserver_rpc_readonly_filesystem_set_flags(lease.fd(), 0), "clear shared recorded flags");
     int other[2]; require(pipe2(other, O_CLOEXEC) == 0, "independent wrong-object control pipe");
     FD otherReader(other[0]), otherWriter(other[1]);
+    readonlyClassifyRefused(otherReader.fd(), EBADF);
+    readonlyClassifyRefused(otherWriter.fd(), EBADF);
+    readonlyClassify(server_startup_rpc_socket, DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE);
     readonlyReadRefused(otherReader.fd(), 0, 1, EBADF);
     readonlyReadRefused(otherWriter.fd(), 0, 1, EBADF);
     FD regular(static_cast<int>(syscall(SYS_memfd_create, "readonly-lease-control", MFD_CLOEXEC)));
     require(regular.fd() >= 0, "regular native descriptor control");
+    readonlyClassify(regular.fd(), DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE);
     readonlyReadRefused(regular.fd(), 0, 1, EBADF);
     readonlyRead(ordinaryDuplicate.fd(), 1, 6, std::string(configurationBytes).substr(1, 6));
     readonlyRead(closeOnExecDuplicate.fd(), 2, 6, std::string(configurationBytes).substr(2, 6));
@@ -267,6 +448,9 @@ FD readonlyClientControls() {
     require(dup2(otherWriter.fd(), originalNumber) == originalNumber, "reuse closed lease number for a different kernel object");
     FD reused(originalNumber);
     readonlyReadRefused(reused.fd(), 0, 1, EBADF);
+    readonlyClassifyRefused(reused.fd(), EBADF);
+    require(dup2(regular.fd(), reused.fd()) == reused.fd(), "reuse prior lease number for an ordinary native file");
+    readonlyClassify(reused.fd(), DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE);
     require(dup2(ordinaryDuplicate.fd(), otherWriter.fd()) == otherWriter.fd(), "dup2 replaces a native destination with the real lease");
     readonlyRead(otherWriter.fd(), 0, 4096, configurationBytes);
     ordinaryDuplicate = FD();
@@ -281,6 +465,7 @@ FD readonlyClientControls() {
     queuedLease = FD();
     auto received = receiveDescriptor(queueReceiver.fd(), 'K');
     readonlyRead(received.fd(), 0, 4096, configurationBytes);
+    readonlyAdapterControls();
     return closeOnExecDuplicate;
 }
 bool hasPipeReader(const struct stat& identity) {
@@ -414,10 +599,20 @@ int reap(pid_t pid) {
             "denied generated credential RPC preserves actual task state");
         readonlyOpenRefused("/private/config", EACCES);
         readonlyRead(transportLease.fd(), 0, 4096, configurationBytes);
+        readonlySequential(transportLease.fd(), 7, std::string(configurationBytes).substr(0, 7));
+        readonlyDescription(transportLease.fd(), 7, 0);
+        AdapterOperand deniedOpen;
+        darling_readonly_metadata deniedMetadata{41, 42, 43, 44, 45, 46, 47};
+        require(darling_readonly_open_absolute("/private/config", strlen("/private/config"),
+            &deniedOpen.value, &deniedMetadata) == -EACCES && deniedOpen.value.fd == -1 &&
+            deniedOpen.value.route == UINT32_MAX && deniedMetadata.uid == 42 && deniedMetadata.content_revision == 47,
+            "actual adapter preserves permission denial without native fallback or output publication");
         ordinaryIdentity(uid, gid, true);
         sendByte(control, 'D'); expectByte(control, 'c');
         okay(dserver_rpc_checkin(false, 0, nullptr, -1), "actual generated repeated initial check-in");
         readonlyRead(transportLease.fd(), 7, 5, std::string(configurationBytes).substr(7, 5));
+        readonlySequential(transportLease.fd(), 5, std::string(configurationBytes).substr(7, 5));
+        readonlyDescription(transportLease.fd(), 12, 0);
         sendByte(control, 'E'); expectByte(control, 'r');
         rpcCredentials(dserver_credential_seteuid, 0);
         require(rpcCredentials(dserver_credential_setegid, 0) == std::array<uint32_t, 6>{0, 0, 0, 0, 0, 0},
@@ -444,6 +639,19 @@ int reap(pid_t pid) {
             // Native fork inheritance preserves the inert writer. It does not
             // transfer this Process's selected private-image authority.
             readonlyReadRefused(transportLease.fd(), 0, 1, ENXIO);
+            readonlySequentialRefused(transportLease.fd(), 1, ENXIO);
+            readonlyClassifyRefused(transportLease.fd(), EBADF);
+            readonlySeekRefused(transportLease.fd(), 0, DSERVER_READONLY_FILESYSTEM_SEEK_BEGIN, ENXIO);
+            require(dserver_rpc_readonly_filesystem_set_flags(transportLease.fd(), 0) == -ENXIO,
+                "foreign native process cannot alter the original description flags");
+            ClientDescription foreign{{41, 42, 43, 44, 45, 46, 47}, 48, 49, 50};
+            require(readonlyDescribe(transportLease.fd(), foreign) == -ENXIO && foreign.metadata.uid == 42 &&
+                foreign.metadata.revision == 47 && foreign.offset == 48 && foreign.access == 49 && foreign.flags == 50,
+                "foreign descriptor status refuses with outputs preserved");
+            AdapterOperand refused;
+            require(darling_readonly_acquire(transportLease.fd(), &refused.value) == -ENXIO &&
+                refused.value.fd == -1 && refused.value.route == UINT32_MAX,
+                "foreign adapter admission never turns a retained lease into native fallback");
             uint32_t version = 97, path = 98, count = 99, capabilities = 100;
             require(dserver_rpc_readonly_filesystem_status(&version, &path, &count, &capabilities) == -ENXIO &&
                 version == 97 && path == 98 && count == 99 && capabilities == 100,
@@ -553,6 +761,20 @@ void observer(Server* server, pid_t clientPid, int control) {
         pollfd retired{deathWriter.fd(), POLLERR, 0};
         require(poll(&retired, 1, 5000) == 1 && (retired.revents & POLLERR),
             "Process death releases the lease reader despite another process retaining a writer");
+        ReadonlyDescriptorDisposition route = ReadonlyDescriptorDisposition::Native;
+        std::vector<uint8_t> refusedBytes{0x5a};
+        uint64_t refusedOffset = 71;
+        ReadonlyDescriptorMetadata refusedMetadata{41, 42, 43, 44, 45, 46, 47};
+        OpenDescriptionStatus refusedDescription{48, DataAccess::Write, DescriptionFlags::Append};
+        require(process->readonlyFilesystemClassify(thread, deathWriter.fd(), route) == -ESRCH &&
+            route == ReadonlyDescriptorDisposition::Native &&
+            process->readonlyFilesystemRead(thread, deathWriter.fd(), 1, refusedBytes) == -ESRCH &&
+            process->readonlyFilesystemSeek(thread, deathWriter.fd(), 0, SeekOrigin::Begin, refusedOffset) == -ESRCH &&
+            process->readonlyFilesystemDescriptionStatus(thread, deathWriter.fd(), refusedMetadata, refusedDescription) == -ESRCH &&
+            process->readonlyFilesystemSetStatusFlags(thread, deathWriter.fd(), DescriptionFlags::None) == -ESRCH &&
+            refusedBytes == std::vector<uint8_t>{0x5a} && refusedOffset == 71 && refusedMetadata.uid == 42 &&
+            refusedDescription.offset == 48 && refusedDescription.flags == DescriptionFlags::Append,
+            "actual Process death refuses every shared-description operation without publishing fallback or outputs");
         deathWriter = FD();
         process.reset(); thread.reset(); selectedProcess.reset(); selectedThread.reset();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -560,7 +782,7 @@ void observer(Server* server, pid_t clientPid, int control) {
             require(std::chrono::steady_clock::now() < deadline, "real process/thread death retirement is bounded");
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"actual_server_constructor\":true,\"actual_server_loop\":true,\"actual_dtape_runtime\":true,\"generated_rpc_checkin\":true,\"kernel_authenticated_client\":true,\"actual_process_thread\":true,\"generated_rpc_credentials\":true,\"private_mode_denial\":true,\"retained_description_read\":true,\"repeat_checkin_preserved_state\":true,\"foreign_native_process_refused\":true,\"saved_id_restore\":true,\"native_backing_access_denied\":true,\"internal_filesystem_observer\":true,\"client_reaped\":true,\"client_status\":0,\"registries_retired\":true,\"server_teardown_by_supervisor\":true,\"production_startup\":false,\"runtime_admitted\":false,\"darwin_guest_qualified\":false,\"launchd_qualified\":false,\"readonly_transport\":{\"format\":1,\"protocol_version\":1,\"path_maximum\":4095,\"read_limit\":4096,\"capabilities\":7,\"generated_status_open_read_at\":true,\"recorded_metadata\":true,\"inert_writer_only\":true,\"bounded_positional_bytes\":true,\"failure_outputs_preserved\":true,\"native_dup_close_lifetime\":true,\"descriptor_reuse_refused\":true,\"wrong_kernel_objects_refused\":true,\"queued_writer_retained\":true,\"last_close_reader_retired\":true,\"foreign_process_refused\":true,\"credential_drop_retained_read\":true,\"repeat_checkin_retained_lease\":true,\"saved_id_fresh_open\":true,\"native_and_macho_exec_refused\":true,\"exec_refusal_preserved_lease\":true,\"process_death_revoked\":true,\"public_darwin_fd_abi\":false,\"sequential_read_qualified\":false,\"fork_exec_inheritance\":false}}}\n", checks.load());
+        printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"actual_server_constructor\":true,\"actual_server_loop\":true,\"actual_dtape_runtime\":true,\"generated_rpc_checkin\":true,\"kernel_authenticated_client\":true,\"actual_process_thread\":true,\"generated_rpc_credentials\":true,\"private_mode_denial\":true,\"retained_description_read\":true,\"repeat_checkin_preserved_state\":true,\"foreign_native_process_refused\":true,\"saved_id_restore\":true,\"native_backing_access_denied\":true,\"internal_filesystem_observer\":true,\"client_reaped\":true,\"client_status\":0,\"registries_retired\":true,\"server_teardown_by_supervisor\":true,\"production_startup\":false,\"runtime_admitted\":false,\"darwin_guest_qualified\":false,\"launchd_qualified\":false,\"readonly_transport\":{\"format\":2,\"protocol_version\":1,\"path_maximum\":4095,\"read_limit\":4096,\"capabilities\":255,\"generated_status_open_read_at\":true,\"recorded_metadata\":true,\"inert_writer_only\":true,\"bounded_positional_bytes\":true,\"failure_outputs_preserved\":true,\"native_dup_close_lifetime\":true,\"descriptor_reuse_refused\":true,\"wrong_kernel_objects_refused\":true,\"queued_writer_retained\":true,\"last_close_reader_retired\":true,\"foreign_process_refused\":true,\"credential_drop_retained_read\":true,\"repeat_checkin_retained_lease\":true,\"saved_id_fresh_open\":true,\"native_and_macho_exec_refused\":true,\"exec_refusal_preserved_lease\":true,\"process_death_revoked\":true,\"generated_read_seek_describe_set_flags\":true,\"sequential_bytes_and_shared_cursor\":true,\"positional_read_preserved_cursor\":true,\"seek_bounds_and_output_preserved\":true,\"recorded_description_metadata\":true,\"shared_status_flags\":true,\"native_descriptor_classification\":true,\"unknown_fifo_terminal_refusal\":true,\"classification_reuse_and_alias\":true,\"rejected_operations_preserve_state\":true,\"native_dormant_adapter_chain\":true,\"adapter_pinned_native_fallback\":true,\"adapter_terminal_refusal\":true,\"public_darwin_fd_abi\":false,\"public_sequential_read_qualified\":false,\"public_guest_memory_delivery\":false,\"fork_exec_inheritance\":false}}}\n", checks.load());
         fflush(stdout);
         // Main continues the real Server loop. The external VM supervisor owns
         // its pidfd, bounded termination, process reap, namespace and GC checks.

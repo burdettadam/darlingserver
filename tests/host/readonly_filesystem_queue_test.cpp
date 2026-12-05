@@ -108,6 +108,45 @@ static void refusedEnvelopes(int sender, int receiver) {
         close(pipe[0]);
     }
 }
+static void nextOperationEnvelopes(int sender, int receiver) {
+    MessageQueue inbox(DSERVER_RPC_CALL_MAX_LENGTH, DSERVER_RPC_CALL_MAX_FD_COUNT);
+    int pipe[2]; require(!pipe2(pipe, O_CLOEXEC | O_NONBLOCK), "create shared queued operation operand");
+    struct stat expected{}; require(!fstat(pipe[1], &expected), "record shared queued object");
+    auto enqueue = [&](auto& wire, dserver_callnum_t number) {
+        wire.header.number = number; wire.header.pid = wire.header.tid = getpid();
+        sendEnvelope(sender, &wire, sizeof(wire), {pipe[1]});
+    };
+    dserver_rpc_call_readonly_filesystem_classify_t classify{};
+    dserver_rpc_call_readonly_filesystem_read_t read{};
+    dserver_rpc_call_readonly_filesystem_seek_t seek{};
+    dserver_rpc_call_readonly_filesystem_describe_t describe{};
+    dserver_rpc_call_readonly_filesystem_set_flags_t flags{};
+    enqueue(classify, dserver_callnum_readonly_filesystem_classify);
+    enqueue(read, dserver_callnum_readonly_filesystem_read);
+    enqueue(seek, dserver_callnum_readonly_filesystem_seek);
+    enqueue(describe, dserver_callnum_readonly_filesystem_describe);
+    enqueue(flags, dserver_callnum_readonly_filesystem_set_flags);
+    close(pipe[1]);
+    inbox.receiveMany(receiver);
+    const dserver_callnum_t numbers[] = {dserver_callnum_readonly_filesystem_classify, dserver_callnum_readonly_filesystem_read,
+        dserver_callnum_readonly_filesystem_seek, dserver_callnum_readonly_filesystem_describe, dserver_callnum_readonly_filesystem_set_flags};
+    for (size_t index = 0; index < 5; ++index) {
+        auto message = inbox.pop(); require(message.has_value(), "receive next-slice envelope batch");
+        dserver_rpc_callhdr_t header{}; std::memcpy(&header, message->data().data(), sizeof(header));
+        auto descriptors = message->descriptors(); struct stat actual{};
+        CHECK(header.number == numbers[index] && message->pid() == getpid() && message->uid() == getuid() &&
+            descriptors.size() == 1 && !fstat(descriptors[0], &actual) && actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino &&
+            (fcntl(descriptors[0], F_GETFD) & FD_CLOEXEC) &&
+            dserver_rpc_bounded_request_valid(header.number, message->data().data(), message->data().size(), 1),
+            "each next-slice queued envelope preserves exact framing, sender credentials and captured object ownership");
+        message.reset(); char byte;
+        ssize_t result = ::read(pipe[0], &byte, 1);
+        CHECK(index == 4 ? result == 0 : result < 0 && errno == EAGAIN,
+            "queued operations independently retain the object until the last Message releases it");
+    }
+    CHECK(inbox.empty(), "the full next-slice batch retires without a leftover message");
+    close(pipe[0]);
+}
 int main() {
     alarm(30); const unsigned before = fdCount();
     int sockets[2]; require(!socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sockets),
@@ -115,6 +154,7 @@ int main() {
     int pass = 1; require(!setsockopt(sockets[1], SOL_SOCKET, SO_PASSCRED, &pass, sizeof(pass)),
         "require actual SCM credentials");
     completeEnvelopes(sockets[0], sockets[1]); refusedEnvelopes(sockets[0], sockets[1]);
+    nextOperationEnvelopes(sockets[0], sockets[1]);
     close(sockets[0]); close(sockets[1]);
     CHECK(fdCount() == before, "all production queue controls retire their sockets, slots and descriptor references");
     std::printf("readonly filesystem queue controls: %u checks, %u failures\n", checks, failures);
