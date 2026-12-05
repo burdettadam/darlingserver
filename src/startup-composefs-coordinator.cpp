@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/startup-composefs-coordinator.hpp>
+#include <darlingserver/startup-composefs-selection.hpp>
 #include <darlingserver/protected-installation.hpp>
 #include <darlingserver/utility.hpp>
 
@@ -18,6 +19,7 @@
 #include <linux/magic.h>
 #include <linux/openat2.h>
 #include <new>
+#include <openssl/evp.h>
 #include <poll.h>
 #include <signal.h>
 #include <string>
@@ -277,6 +279,29 @@ int readAt(int fd, void* bytes, size_t size, off_t offset) {
 		cursor += count; size -= count; offset += count;
 	}
 	return 0;
+}
+
+int helperDigestMatches(int fd, const Filesystem::DeclarationGeneration& expected) {
+	struct stat before{}, after{};
+	if (fstat(fd, &before) < 0) return -errno;
+	if (!S_ISREG(before.st_mode) || before.st_size <= 0 || before.st_size > helperSizeLimit) return -ENOEXEC;
+	std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+	if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1) return -EIO;
+	char bytes[65536];
+	for (off_t offset = 0; offset < before.st_size;) {
+		size_t wanted = std::min<off_t>(sizeof(bytes), before.st_size - offset);
+		int error = readAt(fd, bytes, wanted, offset);
+		if (error) return error == -ENOEXEC ? -ESTALE : error;
+		if (EVP_DigestUpdate(digest.get(), bytes, wanted) != 1) return -EIO;
+		offset += wanted;
+	}
+	Filesystem::DeclarationGeneration actual{}; unsigned length = 0;
+	if (EVP_DigestFinal_ex(digest.get(), actual.data(), &length) != 1 || length != actual.size()) return -EIO;
+	if (fstat(fd, &after) < 0) return -errno;
+	if (!sameObject(before, after) || before.st_size != after.st_size || before.st_mode != after.st_mode ||
+		before.st_mtim.tv_sec != after.st_mtim.tv_sec || before.st_mtim.tv_nsec != after.st_mtim.tv_nsec ||
+		before.st_ctim.tv_sec != after.st_ctim.tv_sec || before.st_ctim.tv_nsec != after.st_ctim.tv_nsec) return -ESTALE;
+	return actual == expected ? 0 : -ESTALE;
 }
 
 int staticExecutable(int fd) {
@@ -584,11 +609,63 @@ int runHelper(int executable, int repository, int target, const std::string& dig
 
 struct StartupComposefsRequest::Contents {
 	Filesystem::ComposefsGenerationSelection selected;
-	std::string generationPath, imagePath, mountPath, digest;
+	Filesystem::DeclarationGeneration helperDigest{};
+	std::string installationPath, generationPath, imagePath, mountPath, digest;
 	std::vector<ProtectedNode> nodes;
-	size_t executable = 0, repository = 0, target = 0;
+	size_t installationNode = 0, executable = 0, repository = 0, target = 0;
 	pid_t process = -1;
 	std::array<struct stat, 3> namespaces{};
+	bool selectedFromInstallation = false;
+
+	int openRoot(const char* path) {
+		int error = rootEnvironment(&namespaces); if (error) return error;
+		process = getpid(); installationPath = path;
+		generationPath = installationPath + "/generation";
+		mountPath = installationPath + "/mount";
+		ProtectedNode root; root.descriptor = FD(open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)); root.directory = true;
+		if (root.descriptor.fd() < 0) return -errno;
+		error = protectedNode(root.descriptor.fd(), true, root.observed, root.native); if (error) return error;
+		nodes.push_back(std::move(root));
+		for (size_t at = 1; at < installationPath.size();) {
+			size_t end = installationPath.find('/', at); if (end == std::string::npos) end = installationPath.size();
+			if (nodes.size() == 256) return -ELOOP;
+			error = addNode(nodes, installationNode, installationPath.substr(at, end - at), true, false, installationNode);
+			if (error) return error;
+			at = end + 1;
+		}
+		// A private exposure directory cannot become guest-reachable before
+		// capture, even if the selected image contains searchable roots.
+		return nodes[installationNode].observed.st_mode & 0077 ? -EPERM : 0;
+	}
+
+	int checkHelper() const {
+		int error = staticExecutable(nodes[executable].descriptor.fd());
+		return error || !selectedFromInstallation ? error : helperDigestMatches(nodes[executable].descriptor.fd(), helperDigest);
+	}
+
+	int complete() {
+		digest = digestText(selected.imageVerityDigest);
+		imagePath = installationPath + "/repo/objects/" + digest.substr(0, 2) + "/" + digest.substr(2);
+		if (imagePath.size() >= 4096) return -ENAMETOOLONG;
+		size_t code, generation, objects, prefix, image, images, repositoryMetadata;
+		int error = addNode(nodes, installationNode, "code", true, true, code); if (error) return error;
+		error = addNode(nodes, code, "darling-composefs-mount", false, true, executable); if (error) return error;
+		error = checkHelper(); if (error) return error;
+		error = addNode(nodes, installationNode, "repo", true, true, repository); if (error) return error;
+		error = addNode(nodes, repository, "meta.json", false, true, repositoryMetadata); if (error) return error;
+		error = addNode(nodes, repository, "images", true, true, images); if (error) return error;
+		error = imageRegistration(nodes, images, digest); if (error) return error;
+		error = addNode(nodes, repository, "objects", true, true, objects); if (error) return error;
+		error = addNode(nodes, objects, digest.substr(0, 2), true, true, prefix); if (error) return error;
+		error = addNode(nodes, prefix, digest.substr(2), false, true, image); if (error) return error;
+		error = addNode(nodes, installationNode, "generation", true, true, generation); if (error) return error;
+		error = addPolicyFiles(nodes, generation); if (error) return error;
+		// Target is deliberately last: prepare retires only its path check after
+		// helper attachment, then revalidates every other node including selection.
+		error = addNode(nodes, installationNode, "mount", true, true, target); if (error) return error;
+		error = emptyDirectory(nodes[target].descriptor.fd()); if (error) return error;
+		return verifyNodes(nodes);
+	}
 };
 
 StartupComposefsRequest::StartupComposefsRequest() noexcept = default;
@@ -605,47 +682,48 @@ int StartupComposefsRequest::protectedInstallation(const char* path,
 	if (output) return -EBUSY;
 	if (!absoluteInstallationPath(path) || !validSelection(selected)) return -EINVAL;
 	try {
-		std::array<struct stat, 3> namespaces{};
-		int error = rootEnvironment(&namespaces); if (error) return error;
 		auto candidate = std::make_unique<Contents>();
-		candidate->namespaces = namespaces;
-		candidate->selected = selected; candidate->process = getpid(); candidate->digest = digestText(selected.imageVerityDigest);
-		const std::string installation(path);
-		candidate->generationPath = installation + "/generation";
-		candidate->imagePath = installation + "/repo/objects/" + candidate->digest.substr(0, 2) + "/" + candidate->digest.substr(2);
-		candidate->mountPath = installation + "/mount";
-		if (candidate->imagePath.size() >= 4096) return -ENAMETOOLONG;
-		auto& nodes = candidate->nodes;
-		ProtectedNode root; root.descriptor = FD(open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)); root.directory = true;
-		if (root.descriptor.fd() < 0) return -errno;
-		error = protectedNode(root.descriptor.fd(), true, root.observed, root.native); if (error) return error;
-		nodes.push_back(std::move(root)); size_t installationNode = 0;
-		for (size_t at = 1; at < installation.size();) {
-			size_t end = installation.find('/', at); if (end == std::string::npos) end = installation.size();
-			if (nodes.size() == 256) return -ELOOP;
-			error = addNode(nodes, installationNode, installation.substr(at, end - at), true, false, installationNode);
-			if (error) return error;
-			at = end + 1;
-		}
-		size_t code, generation, objects, prefix, image, images, repositoryMetadata;
-		error = addNode(nodes, installationNode, "code", true, true, code); if (error) return error;
-		error = addNode(nodes, code, "darling-composefs-mount", false, true, candidate->executable); if (error) return error;
-		error = staticExecutable(nodes[candidate->executable].descriptor.fd()); if (error) return error;
-		error = addNode(nodes, installationNode, "repo", true, true, candidate->repository); if (error) return error;
-		error = addNode(nodes, candidate->repository, "meta.json", false, true, repositoryMetadata); if (error) return error;
-		error = addNode(nodes, candidate->repository, "images", true, true, images); if (error) return error;
-		error = imageRegistration(nodes, images, candidate->digest); if (error) return error;
-		error = addNode(nodes, candidate->repository, "objects", true, true, objects); if (error) return error;
-		error = addNode(nodes, objects, candidate->digest.substr(0, 2), true, true, prefix); if (error) return error;
-		error = addNode(nodes, prefix, candidate->digest.substr(2), false, true, image); if (error) return error;
-		error = addNode(nodes, installationNode, "generation", true, true, generation); if (error) return error;
-		error = addPolicyFiles(nodes, generation); if (error) return error;
-		error = addNode(nodes, installationNode, "mount", true, true, candidate->target); if (error) return error;
-		error = emptyDirectory(nodes[candidate->target].descriptor.fd()); if (error) return error;
-		// A private exposure directory cannot become guest-reachable before
-		// capsule capture, even if the selected image contains searchable roots.
-		if (nodes[installationNode].observed.st_mode & 0077) return -EPERM;
-		error = verifyNodes(nodes); if (error) return error;
+		int error = candidate->openRoot(path); if (error) return error;
+		candidate->selected = selected;
+		error = candidate->complete(); if (error) return error;
+		output._contents = std::move(candidate); return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int StartupComposefsRequest::installedSelection(const char* path, uid_t launcherUid, gid_t launcherGid,
+	const std::vector<gid_t>& launcherGroups, StartupComposefsRequest& output) {
+	if (output) return -EBUSY;
+	if (!absoluteInstallationPath(path) || !launcherUid || !launcherGid ||
+		launcherUid == static_cast<uid_t>(-1) || launcherGid == static_cast<gid_t>(-1) || launcherGroups.size() > 65536 ||
+		!std::is_sorted(launcherGroups.begin(), launcherGroups.end()) ||
+		std::adjacent_find(launcherGroups.begin(), launcherGroups.end()) != launcherGroups.end() ||
+		std::find(launcherGroups.begin(), launcherGroups.end(), static_cast<gid_t>(-1)) != launcherGroups.end()) return -EINVAL;
+	try {
+		auto candidate = std::make_unique<Contents>();
+		int error = candidate->openRoot(path); if (error) return error;
+		size_t record;
+		error = addNode(candidate->nodes, candidate->installationNode, "selection.json", false, true, record);
+		if (error) return error;
+		const auto& input = candidate->nodes[record];
+		if (input.observed.st_nlink != 1 || (input.observed.st_mode & (S_ISUID | S_ISGID | S_ISVTX | 0111))) return -EPERM;
+		if (input.observed.st_size <= 0) return -EINVAL;
+		if (input.observed.st_size > static_cast<off_t>(StartupComposefsSelection::maxBytes)) return -E2BIG;
+		std::string bytes(input.observed.st_size, '\0');
+		error = readAt(input.descriptor.fd(), bytes.data(), bytes.size(), 0);
+		if (error) return error == -ENOEXEC ? -ESTALE : error;
+		StartupComposefsSelection authored;
+		error = StartupComposefsSelection::parse(bytes, authored); if (error) return error;
+		if (authored.launcherUid != launcherUid || authored.launcherGid != launcherGid) return -EPERM;
+		candidate->selected.generation = std::move(authored.generation);
+		candidate->selected.imageVerityDigest = authored.imageVerityDigest;
+		candidate->selected.volume = authored.volume;
+		candidate->selected.finalUid = launcherUid;
+		candidate->selected.finalGid = launcherGid;
+		candidate->selected.finalGroups = launcherGroups;
+		candidate->helperDigest = authored.helperDigest;
+		candidate->selectedFromInstallation = true;
+		if (!validSelection(candidate->selected)) return -EINVAL;
+		error = candidate->complete(); if (error) return error;
 		output._contents = std::move(candidate); return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }
@@ -732,7 +810,7 @@ int StartupComposefsCoordinator::prepare(StartupComposefsRequest&& request, Star
 		error = waitingChildIdentity(child._process, selected->selected, selected->namespaces);
 		if (error) return refuse(error);
 		error = verifyNodes(selected->nodes); if (error) return refuse(error);
-		error = staticExecutable(selected->nodes[selected->executable].descriptor.fd()); if (error) return refuse(error);
+		error = selected->checkHelper(); if (error) return refuse(error);
 		error = emptyDirectory(selected->nodes[selected->target].descriptor.fd()); if (error) return refuse(error);
 		error = runHelper(selected->nodes[selected->executable].descriptor.fd(), selected->nodes[selected->repository].descriptor.fd(),
 			selected->nodes[selected->target].descriptor.fd(), selected->digest, started);

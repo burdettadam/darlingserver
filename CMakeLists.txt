@@ -148,6 +148,7 @@ add_executable(darlingserver
 	src/image-generation.cpp
 	src/startup-composefs-generation.cpp
 	src/startup-composefs-coordinator.cpp
+	src/startup-composefs-selection.cpp
 	src/filesystem-records.cpp
 	src/filesystem-authority.cpp
 	src/filesystem-path-context.cpp
@@ -159,8 +160,19 @@ add_executable(darlingserver
 	src/run-mode.cpp
 )
 
+set(DARLING_COMPOSEFS_INSTALLATION_ROOT "" CACHE PATH
+	"Fixed protected Composefs installation; empty keeps legacy startup (guest authority remains disabled)")
+if (NOT DARLING_COMPOSEFS_INSTALLATION_ROOT STREQUAL "")
+	if (NOT IS_ABSOLUTE "${DARLING_COMPOSEFS_INSTALLATION_ROOT}" OR
+		DARLING_COMPOSEFS_INSTALLATION_ROOT MATCHES "[\\\\\";$\n\r]" OR
+		DARLING_COMPOSEFS_INSTALLATION_ROOT MATCHES "(^|/)\\.\\.?(/|$)|//|/$")
+		message(FATAL_ERROR "DARLING_COMPOSEFS_INSTALLATION_ROOT must be a canonical absolute native path")
+	endif()
+endif()
+
 target_compile_definitions(darlingserver PRIVATE
 	DARLING_GUEST_METADATA_PATH="${CMAKE_INSTALL_PREFIX}/share/darling/guest-metadata"
+	DARLING_COMPOSEFS_INSTALLATION_ROOT="${DARLING_COMPOSEFS_INSTALLATION_ROOT}"
 )
 
 add_dependencies(darlingserver

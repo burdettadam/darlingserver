@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include <darlingserver/startup-composefs-selection.hpp>
+#include <darlingserver/metadata-parser.hpp>
+
+#include <algorithm>
+#include <new>
+
+namespace DarlingServer {
+namespace {
+
+class SelectionParser : private Filesystem::MetadataParsing::Reader {
+	template<size_t Size>
+	bool hex(std::array<uint8_t, Size>& value) {
+		std::string text;
+		return string(text, Size * 2) && Filesystem::MetadataParsing::decodeHex(text, value) &&
+			std::any_of(value.begin(), value.end(), [](uint8_t byte) { return byte != 0; });
+	}
+public:
+	explicit SelectionParser(std::string_view bytes): Reader(bytes) {}
+	int parse(StartupComposefsSelection& output) {
+		StartupComposefsSelection candidate;
+		std::set<std::string> keys;
+		if (!object([&](const std::string& key) {
+			if (key == "format") { uint32_t version; return number(version) && version == 1; }
+			if (key == "kind") {
+				std::string value;
+				return string(value, 35) && value == "darling-composefs-startup-selection";
+			}
+			if (key == "generation_id") {
+				if (!string(candidate.generation.identifier, 32) || candidate.generation.identifier.size() != 32) return false;
+				return std::all_of(candidate.generation.identifier.begin(), candidate.generation.identifier.end(), [](char byte) {
+					return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f');
+				});
+			}
+			if (key == "manifest_sha256") return hex(candidate.generation.manifestDigest);
+			if (key == "image_fsverity_sha256") return hex(candidate.imageVerityDigest);
+			if (key == "helper_sha256") return hex(candidate.helperDigest);
+			if (key == "volume_id") return hex(candidate.volume);
+			if (key == "guest_activation") return word("false");
+			if (key == "launcher_uid" || key == "launcher_gid") {
+				uint32_t value;
+				if (!number(value) || !value || value == UINT32_MAX) return false;
+				if (key == "launcher_uid") candidate.launcherUid = value;
+				else candidate.launcherGid = value;
+				return true;
+			}
+			return false;
+		}, keys) || !finished() || keys != std::set<std::string>{"format", "kind", "generation_id",
+			"manifest_sha256", "image_fsverity_sha256", "helper_sha256", "volume_id", "guest_activation",
+			"launcher_uid", "launcher_gid"}) return -EINVAL;
+		output = std::move(candidate);
+		return 0;
+	}
+};
+
+}
+
+int StartupComposefsSelection::parse(std::string_view bytes, StartupComposefsSelection& output) {
+	if (bytes.size() > maxBytes) return -E2BIG;
+	try { return SelectionParser(bytes).parse(output); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+}

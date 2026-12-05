@@ -432,16 +432,22 @@ struct StartupChild {
 int startupOwner(int argc, char** argv) {
     const std::vector<std::string> modes{"--helper-failure", "--capture-failure", "--parent-kill",
         "--namespace-pin", "--unprotected-helper", "--unprotected-ancestry", "--runtime-mismatch",
-        "--selection-mismatch", "--helper-timeout", "--helper-parent-kill"};
+        "--selection-mismatch", "--helper-timeout", "--helper-parent-kill", "--missing-selection",
+        "--malformed-selection", "--launcher-mismatch", "--helper-hash-mismatch", "--stale-selection"};
     require(argc == 13 || (argc == 14 && std::find(modes.begin(), modes.end(), argv[13]) != modes.end()),
         "fixed coordinator startup fixture argument count");
     const std::string mode = argc == 14 ? argv[13] : "normal";
     const bool factoryRefusal = mode == "--unprotected-helper" || mode == "--unprotected-ancestry" ||
-        mode == "--runtime-mismatch" || mode == "--selection-mismatch";
+        mode == "--runtime-mismatch" || mode == "--selection-mismatch" || mode == "--missing-selection" ||
+        mode == "--malformed-selection" || mode == "--launcher-mismatch" || mode == "--helper-hash-mismatch" ||
+        mode == "--stale-selection";
     const auto uid = ordinaryId(argv[8]), gid = ordinaryId(argv[9]);
     auto selection = selected(argv[3], argv[4], argv[6], uid, gid);
     for (int index : {2, 5, 7, 10, 11, 12}) require(argv[index][0] == '/', "absolute fixed startup fixture input");
     require(!getuid() && !geteuid() && !getgid() && !getegid(), "startup owner begins as native root");
+    // Match the launcher's inherited supplementary groups independently of
+    // the installation record. The real child inherits this kernel snapshot.
+    require(setgroups(1, &gid) == 0, "author native launcher group fixture before clone");
     const pid_t supervisor = getppid(), nativeParent = hostPid();
     require(prctl(PR_SET_PDEATHSIG, SIGKILL) == 0 && getppid() == supervisor && prctl(PR_SET_DUMPABLE, 0) == 0,
         "empty startup owner initial confinement");
@@ -487,9 +493,26 @@ int startupOwner(int argc, char** argv) {
     std::set_difference(guarded.begin(), guarded.end(), initial.begin(), initial.end(), std::back_inserter(childGuardDescriptors));
     require(childGuardDescriptors.size() == 1 && (fcntl(childGuardDescriptors.front(), F_GETFD) & FD_CLOEXEC),
         "actual child lifetime guard owns one close-on-exec pidfd");
-    if (mode == "--selection-mismatch") selection.volume.fill(0);
+    int groupCount = getgroups(0, nullptr);
+    require(groupCount >= 0 && groupCount <= 65536, "bounded current launcher group count");
+    std::vector<gid_t> launcherGroups(groupCount);
+    require(getgroups(groupCount, launcherGroups.data()) == groupCount,
+        "capture current native launcher supplementary groups");
+    std::sort(launcherGroups.begin(), launcherGroups.end());
+    require(launcherGroups == selection.finalGroups, "observed launcher groups match explicit fixture expectation");
     StartupComposefsRequest request;
-    const int requestError = StartupComposefsRequest::protectedInstallation(argv[10], selection, request);
+    int requestError = StartupComposefsRequest::installedSelection(argv[10], uid, gid, launcherGroups, request);
+    if (mode == "--stale-selection") {
+        okay(requestError, "read protected selector before exact inode replacement control");
+        const std::string record = std::string(argv[10]) + "/selection.json";
+        const std::string replacement = std::string(argv[10]) + "/selection.next";
+        require(rename(replacement.c_str(), record.c_str()) == 0,
+            "replace selected record with an independently authored identical-byte inode");
+        StartupComposefsGeneration refused;
+        requestError = StartupComposefsCoordinator::prepare(std::move(request), childGuard, refused);
+        require(requestError == -ESTALE && !request && !refused && !childGuard,
+            "changed selector identity refuses before helper and retires request and child");
+    }
     if (factoryRefusal) {
         require(requestError < 0 && !request, "protected installed request refuses the selected malformed boundary");
         childGuard.retire();
@@ -499,10 +522,11 @@ int startupOwner(int argc, char** argv) {
         startupDirectories.reset();
         require(descriptors() == streams && !getuid() && !geteuid() && prctl(PR_GET_DUMPABLE) == 0,
             "installation refusal retires sources without entering capture");
-        printf("{\"phase\":\"installation-refused\",\"error\":%d,\"child_reaped\":true,\"capture_entered\":false,\"helper_started\":false,\"startup_coordinator_joined\":true}\n", requestError);
+        printf("{\"phase\":\"installation-refused\",\"error\":%d,\"child_reaped\":true,\"descriptors_retired\":true,\"capture_entered\":false,\"helper_started\":false,\"startup_coordinator_joined\":true,\"installed_selector_joined\":true,\"selector_invoked\":true,\"selector_record_replaced\":%s}\n", requestError,
+            mode == "--stale-selection" ? "true" : "false");
         return 72;
     }
-    okay(requestError, "actual protected installation request");
+    okay(requestError, "actual protected installed selection record request");
     sigset_t block{}, beforeMask{}, afterMask{};
     require(sigemptyset(&block) == 0 && sigaddset(&block, SIGUSR1) == 0 &&
         sigprocmask(SIG_BLOCK, &block, nullptr) == 0 && sigprocmask(SIG_SETMASK, nullptr, &beforeMask) == 0,
@@ -537,7 +561,7 @@ int startupOwner(int argc, char** argv) {
     FilesystemAuthority authority;
     okay(std::move(checked).consumeForInvestigation(authority), "completed startup owner joins shared immutable authority");
     require(!checked && descriptors() == held, "startup owner consumed without opening additional backing descriptors");
-    printf("{\"ready\":true,\"host_pid\":%d,\"root_fd\":%d,\"root_fds\":[%d],\"retained_descriptors\":1,\"dumpable\":0,\"native_transition\":true,\"startup_owner\":true,\"typed_handoff_completed\":true,\"startup_owner_consumed\":true,\"startup_coordinator_joined\":true,\"strict_helper_policy_enforced\":true,\"launchd_pid\":%d,\"launchd_waiting\":true,\"protocol_fds\":[%d],\"startup_directory_fds\":[%d,%d],\"child_guard_fds\":[%d]}\n",
+    printf("{\"ready\":true,\"host_pid\":%d,\"root_fd\":%d,\"root_fds\":[%d],\"retained_descriptors\":1,\"dumpable\":0,\"native_transition\":true,\"startup_owner\":true,\"typed_handoff_completed\":true,\"startup_owner_consumed\":true,\"startup_coordinator_joined\":true,\"installed_selector_joined\":true,\"selector_invoked\":true,\"strict_helper_policy_enforced\":true,\"launchd_pid\":%d,\"launchd_waiting\":true,\"protocol_fds\":[%d],\"startup_directory_fds\":[%d,%d],\"child_guard_fds\":[%d]}\n",
         nativeParent, root, root, cloned, child.control, legacy[0], legacy[1], childGuardDescriptors.front());
     fflush(stdout);
     startupRelease('G');
@@ -570,7 +594,7 @@ int startupOwner(int argc, char** argv) {
     startupDirectories.reset();
     require(descriptors() == streams, "startup capability and child protocol descriptors retire");
     ordinaryIdentity(uid, gid);
-    printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"entry_count\":%zu,\"descriptors_retired\":true,\"idle_backing_descriptors\":1,\"explicit_guest_policy_enforced\":true,\"shared_paths_and_descriptions\":true,\"native_transition_completed\":true,\"signal_mask_restored\":true,\"typed_handoff_completed\":true,\"startup_owner_consumed\":true,\"child_reaped\":true,\"child_status\":0,\"launchd_access_denied\":true,\"instance_mount_namespace_preserved\":true,\"startup_coordinator_joined\":true,\"real_startup_directories_preserved\":true,\"coordinator_ready_guard_completed\":true,\"runtime_admitted\":false,\"production_startup\":false}}\n", checks, entries);
+    printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"entry_count\":%zu,\"descriptors_retired\":true,\"idle_backing_descriptors\":1,\"explicit_guest_policy_enforced\":true,\"shared_paths_and_descriptions\":true,\"native_transition_completed\":true,\"signal_mask_restored\":true,\"typed_handoff_completed\":true,\"startup_owner_consumed\":true,\"child_reaped\":true,\"child_status\":0,\"launchd_access_denied\":true,\"instance_mount_namespace_preserved\":true,\"startup_coordinator_joined\":true,\"installed_selector_joined\":true,\"selector_invoked\":true,\"real_startup_directories_preserved\":true,\"coordinator_ready_guard_completed\":true,\"runtime_admitted\":false,\"production_startup\":false}}\n", checks, entries);
     return 0;
 }
 

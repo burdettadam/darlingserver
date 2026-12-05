@@ -7,10 +7,11 @@
 
 namespace DarlingServer {
 
-// A single-use, process-bound installation request. The caller independently
-// selects the generation/manifest/image/volume and final native identity. Root
-// protection of a pathname is a backing constraint, not selection authority.
-// This is an internal startup seam, not a selector, IPC or guest-facing API.
+// A single-use, process-bound installation request. A protected authored
+// selector binds the generation/manifest/image/volume and permitted launcher;
+// the component factory accepts an independently supplied selection instead.
+// Root protection alone is not selection authority. This is internal startup
+// state, not IPC or a guest-facing API.
 class StartupComposefsRequest {
 	struct Contents;
 	std::unique_ptr<Contents> _contents;
@@ -31,6 +32,18 @@ public:
 	// command, callback or borrowed source descriptor can enter this request.
 	static int protectedInstallation(const char* absoluteInstallationRoot,
 		const Filesystem::ComposefsGenerationSelection& selected,
+		StartupComposefsRequest& output);
+
+	// Read required selection.json in the configured installation, with the
+	// same protected ancestry and fixed layout as above. The record explicitly
+	// authorizes one native UID/GID and the helper/policy/image/volume binding.
+	// IDs must equal the independently captured current launcher; final native
+	// identities and groups come only from the arguments, never from the record.
+	// The configured record is required: even ENOENT is a startup failure, not
+	// a request for legacy fallback. Its protected descriptor retires with every
+	// other request input immediately before the complete capture/drop transition.
+	static int installedSelection(const char* configuredInstallationRoot,
+		uid_t launcherUid, gid_t launcherGid, const std::vector<gid_t>& launcherGroups,
 		StartupComposefsRequest& output);
 	explicit operator bool() const noexcept;
 	bool matchesNativeIdentity(uid_t uid, gid_t gid) const noexcept;

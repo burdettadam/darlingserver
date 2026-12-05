@@ -47,6 +47,8 @@
 #include <grp.h>
 #include <vector>
 #include <utility>
+#include <algorithm>
+#include <new>
 
 #include <darling-config.h>
 
@@ -1055,6 +1057,11 @@ int main(int argc, char** argv) {
 	// mode, whatever it is told. The user and group given only have to match the namespace's map for
 	// Rootless; given wrongly, they lead to Root, which needs root ids and drops to them.
 	runMode = DarlingServer::RunMode::detect(originalUID, originalGID);
+	const bool composefsSelected = DARLING_COMPOSEFS_INSTALLATION_ROOT[0] != '\0';
+	if (composefsSelected && runMode != DarlingServer::RunMode::Mode::Root) {
+		fprintf(stderr, "The configured protected Composefs installation requires native Root mode\n");
+		exit(EX_OSERR);
+	}
 
 	if (runningAsRoot() && (getuid() != 0 || getgid() != 0)) {
 		fprintf(stderr, "darlingserver needs to start as root\n");
@@ -1363,29 +1370,43 @@ int main(int argc, char** argv) {
 		exit(1);
 	}
 
-	// This parent-only slot is intentionally empty until a complete protected
-	// selection contract is installed. It is distinct from SYSTEM_ROOT and the
-	// legacy mounted lower. Creating it after clone means launchd cannot inherit
-	// any future root-granted descriptors captured here (clone lacks CLONE_FILES).
+	// The configured protected installation is distinct from SYSTEM_ROOT and
+	// the legacy mounted lower. Select it only after clone, so launchd cannot
+	// inherit these root-granted descriptors (clone lacks CLONE_FILES).
 	DarlingServer::Filesystem::ProtectedGeneration capturedGeneration;
 	DarlingServer::StartupProtectedGeneration preparedGeneration;
 	DarlingServer::StartupComposefsGeneration preparedComposefsGeneration;
 	DarlingServer::StartupComposefsRequest composefsRequest;
 	DarlingServer::StartupComposefsChild protectedStartupChild;
 
-	// The production installation selector remains absent and this request
-	// therefore remains empty. A future trusted selector must establish native
-	// root non-dumpability before opening the fixed protected installation;
-	// neither SYSTEM_ROOT nor an arbitrary caller pathname supplies selection.
-	// A populated request follows the actual coordinator here after launchd's
-	// ready byte, and can never enter the legacy drop/dumpability-one branch.
-	const bool composefsSelected = bool(composefsRequest);
+	// An empty build-time path retains legacy startup. Once configured, every
+	// selection failure is terminal; no environment, caller pathname or absent
+	// selection record can redirect this branch into legacy startup.
 	int generationError = 0;
 	if (composefsSelected) {
 		generationError = DarlingServer::StartupComposefsChild::adopt(
 			launchdGlobalPID, childWaitFDs[1], protectedStartupChild);
-		if (!generationError && (capturedGeneration || !composefsRequest.matchesNativeIdentity(originalUID, originalGID)))
-			generationError = -EINVAL;
+		try {
+			// The temporary ID changes above can reset dumpability. Re-establish
+			// it before opening any protected input, with the child already owned.
+			if (!generationError && prctl(PR_SET_DUMPABLE, 0UL, 0UL, 0UL, 0UL) < 0)
+				generationError = -errno;
+			if (!generationError) {
+				int dumpable = prctl(PR_GET_DUMPABLE);
+				if (dumpable < 0) generationError = -errno;
+				else if (dumpable || capturedGeneration || !groupsAreUsers()) generationError = -EPERM;
+			}
+			if (!generationError) {
+				auto launcherGroups = userGroups;
+				std::sort(launcherGroups.begin(), launcherGroups.end());
+				generationError = DarlingServer::StartupComposefsRequest::installedSelection(
+					DARLING_COMPOSEFS_INSTALLATION_ROOT, originalUID, originalGID, launcherGroups, composefsRequest);
+			}
+		} catch (const std::bad_alloc&) {
+			generationError = -ENOMEM;
+		}
+		if (!generationError && !composefsRequest.matchesNativeIdentity(originalUID, originalGID))
+			generationError = -EPERM;
 		if (!generationError) generationError = DarlingServer::StartupComposefsCoordinator::prepare(
 			std::move(composefsRequest), protectedStartupChild, preparedComposefsGeneration);
 	} else {
@@ -1396,7 +1417,7 @@ int main(int argc, char** argv) {
 	}
 	if (generationError) {
 		protectedStartupChild.retire();
-		fprintf(stderr, "Cannot retain protected generation after privilege drop: %s\n", strerror(-generationError));
+		fprintf(stderr, "Cannot prepare protected generation for server startup: %s\n", strerror(-generationError));
 		exit(1);
 	}
 	umask(userUmask);

@@ -11,7 +11,8 @@
 namespace DarlingServer::Filesystem::MetadataParsing {
 using Declaration = GuestMetadataDeclaration;
 
-inline bool decodeDigest(std::string_view text, DeclarationGeneration& output) {
+template<size_t Size>
+inline bool decodeHex(std::string_view text, std::array<uint8_t, Size>& output) {
 	if (text.size() != output.size() * 2) return false;
 	for (size_t index = 0; index < output.size(); ++index) {
 		unsigned value = 0;
@@ -24,6 +25,10 @@ inline bool decodeDigest(std::string_view text, DeclarationGeneration& output) {
 		output[index] = value;
 	}
 	return true;
+}
+
+inline bool decodeDigest(std::string_view text, DeclarationGeneration& output) {
+	return decodeHex(text, output);
 }
 
 inline bool componentValid(const std::string& value) {
