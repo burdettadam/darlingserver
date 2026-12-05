@@ -46,6 +46,17 @@ typedef struct { dserver_rpc_callhdr_t header; struct {
 typedef struct { dserver_rpc_callhdr_t header; uint64_t reply; uint64_t reply_size; } dserver_rpc_call_push_reply_t;
 
 static const char* dserver_callnum_to_string(uint32_t) { return "call"; }
+// This fixture models the preexisting call schemas. Separate bounded-protocol
+// controls compile the actual generated wire validator; these hooks expose
+// its ordering relative to the actual Call::callFromMessage registry changes.
+static bool boundedCallControl = false;
+static bool boundedRequestControl = false;
+static unsigned boundedRequestValidations = 0;
+static bool dserver_rpc_is_bounded_call(uint32_t) { return boundedCallControl; }
+static bool dserver_rpc_bounded_request_valid(uint32_t, const void*, size_t, size_t) {
+	++boundedRequestValidations;
+	return boundedRequestControl;
+}
 static void dtape_semaphore_up(void*) {}
 
 struct NullBuf : std::streambuf { int overflow(int c) override { return c; } };

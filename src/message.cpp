@@ -648,7 +648,7 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 	while (ret >= 0) {
 		for (size_t i = 0; i < _receiveSlots.size(); ++i) {
 			if (!_receiveSlots[i]) {
-				_receiveSlots[i].emplace();
+				_receiveSlots[i].emplace(_receiveBufferSpace, _receiveDescriptorSpace);
 			}
 			mmsgs[i].msg_hdr = _receiveSlots[i]->rawHeader();
 			mmsgs[i].msg_len = 0;

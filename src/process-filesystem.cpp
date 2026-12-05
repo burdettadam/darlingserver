@@ -34,6 +34,10 @@ int DarlingServer::Process::_filesystemAdmissionStatusLocked() const {
 	return 0;
 }
 
+bool DarlingServer::Process::_hasSelectedStartupFilesystemLocked() const noexcept {
+	return _developmentFilesystem && static_cast<bool>(_developmentFilesystem->startupIdentity);
+}
+
 int DarlingServer::Process::_captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const ProcessState>& output) {
 	if (!_developmentFilesystem) return 0;
 	if (int error = _filesystemAdmissionStatusLocked(); error) return error;
@@ -95,7 +99,7 @@ void DarlingServer::Process::_completeDevelopmentFilesystemExecLocked(ProcessSta
 	if (!_developmentFilesystem) return;
 	for (size_t index = 0; index < _developmentFilesystem->handles.size(); ++index) {
 		auto& entry = _developmentFilesystem->handles[index];
-		if (entry.closeOnExec || entry.reserved) {
+		if (entry.closeOnExec || entry.reserved || entry.lease) {
 			std::swap(retired.handles[index], entry);
 		}
 	}
@@ -205,6 +209,9 @@ int DarlingServer::Process::_selectDevelopmentFilesystemAnchors(const std::share
 					auto& object = index == 0 ? selected.object : selected.secondObject;
 					for (const auto& entry : selected.session->handles) {
 						if (entry.serial == handle->serial && !entry.reserved) {
+							// RPC leases can only be selected by their captured
+							// kernel writer, never by a guessed internal serial.
+							if (entry.lease) return -EBADF;
 							object = entry.object;
 							if (index == 0) selected.description = entry.description;
 							break;
@@ -235,6 +242,20 @@ int DarlingServer::Process::_filesystemPublicationStatusLocked(const ProcessOper
 	return 0;
 }
 
+int DarlingServer::Process::_readonlyFilesystemPublicationStatusLocked(const ProcessOperation& operation) const {
+	if (int error = _filesystemPublicationStatusLocked(operation); error) return error;
+	if (!operation.session->startupIdentity) return -EOPNOTSUPP;
+	// This transport has no fork or exec inheritance contract. A canceled
+	// checkout also leaves a new epoch; it must not revive an old lease route.
+	if (_forkCheckinState != ForkCheckinState::NotForkChild || _lastExecAttempt != 0) return -EOPNOTSUPP;
+	if (operation.lease) {
+		for (const auto& entry : operation.session->handles)
+			if (!entry.reserved && entry.lease == operation.lease && entry.object && entry.description) return 0;
+		return -EBADF;
+	}
+	return 0;
+}
+
 int DarlingServer::Process::_reserveDevelopmentHandle(const ProcessOperation& operation, size_t& slot, uint64_t& serial) {
 	std::unique_lock lock(_rwlock, std::defer_lock);
 	std::shared_lock threadLock(operation.thread->_rwlock, std::defer_lock);
@@ -255,13 +276,14 @@ int DarlingServer::Process::_reserveDevelopmentHandle(const ProcessOperation& op
 
 int DarlingServer::Process::_completeDevelopmentHandle(const ProcessOperation& operation, size_t slot, uint64_t serial,
 	RecordedReference object, std::shared_ptr<RegularOpenDescription> description, bool closeOnExec, int status,
-	DevelopmentHandle& output) {
+	DevelopmentHandle& output, std::shared_ptr<ReadonlyDescriptorLease> lease) {
 	std::unique_lock lock(_rwlock, std::defer_lock);
 	std::shared_lock threadLock(operation.thread->_rwlock, std::defer_lock);
 	std::lock(lock, threadLock);
 	auto& entry = operation.session->handles[slot];
 	if (entry.serial != serial || !entry.reserved) return -ESTALE;
-	if (!status) status = _filesystemPublicationStatusLocked(operation);
+	if (!status) status = lease ? _readonlyFilesystemPublicationStatusLocked(operation) :
+		_filesystemPublicationStatusLocked(operation);
 	if (!status && !object) status = -EBADF;
 	if (status) {
 		entry.serial = 0; entry.reserved = false;
@@ -269,6 +291,7 @@ int DarlingServer::Process::_completeDevelopmentHandle(const ProcessOperation& o
 	}
 	entry.object = std::move(object); // Reserved entries own no prior reference.
 	entry.description = std::move(description);
+	entry.lease = std::move(lease);
 	entry.closeOnExec = closeOnExec;
 	entry.reserved = false;
 	output = {eternalID(), operation.session->attachment, serial};
@@ -349,6 +372,18 @@ int DarlingServer::Process::developmentFilesystemClearThreadDirectory(const std:
 	return 0;
 }
 
+int DarlingServer::Process::_prepareFilesystemOpen(const ProcessOperation& operation, const std::string& path,
+	DataAccess access, const RecordedReference* directory, RecordedReference& opened,
+	std::shared_ptr<RegularOpenDescription>& description) {
+	int status = RegularOpenDescription::prepare(operation.session->authority, access, description);
+	try {
+		if (!status) status = PathResolver(operation.context).open(path, operation.credentials, access, PathFinalSymlink::Follow,
+			opened, directory);
+	} catch (const std::bad_alloc&) { status = -ENOMEM; }
+	if (!status) description->bind(opened);
+	return status;
+}
+
 int DarlingServer::Process::developmentFilesystemOpen(const std::shared_ptr<Thread>& thread, const std::string& path,
 	DataAccess access, bool closeOnExec, DevelopmentHandle& output, const DevelopmentHandle* directory) {
 	ProcessOperation operation;
@@ -358,12 +393,8 @@ int DarlingServer::Process::developmentFilesystemOpen(const std::shared_ptr<Thre
 	if (int error = _reserveDevelopmentHandle(operation, slot, serial); error) return error;
 	RecordedReference opened;
 	std::shared_ptr<RegularOpenDescription> description;
-	int status = RegularOpenDescription::prepare(operation.session->authority, access, description);
-	try {
-		if (!status) status = PathResolver(operation.context).open(path, operation.credentials, access, PathFinalSymlink::Follow,
-			opened, relativeDirectory ? &operation.object : nullptr);
-	} catch (const std::bad_alloc&) { status = -ENOMEM; }
-	if (!status) description->bind(opened);
+	int status = _prepareFilesystemOpen(operation, path, access, relativeDirectory ? &operation.object : nullptr,
+		opened, description);
 	return _completeDevelopmentHandle(operation, slot, serial, std::move(opened), std::move(description), closeOnExec, status, output);
 }
 

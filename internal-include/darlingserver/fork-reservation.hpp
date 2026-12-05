@@ -3,6 +3,7 @@
 
 #include <darlingserver/duct-tape/fork-credentials.h>
 #include <darlingserver/utility.hpp>
+#include <darlingserver/inert-pipe.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -129,10 +130,8 @@ namespace DarlingServer {
 		pid_t consumedBy() const;
 
 	private:
-		ForkReservation(std::shared_ptr<State> state, std::shared_ptr<FD> reader);
-		std::shared_ptr<FD> _reader;
-		dev_t _device;
-		ino_t _inode;
+		ForkReservation(std::shared_ptr<State> state, std::shared_ptr<InertPipe> pipe);
+		std::shared_ptr<InertPipe> _pipe;
 		std::shared_ptr<State> _state;
 	};
 }

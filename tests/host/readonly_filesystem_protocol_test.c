@@ -1,0 +1,361 @@
+/* Actual generated client wrappers and validators, using Linux datagrams and
+ * SCM_RIGHTS. The reply peer is a transport fixture, not a Darling Server. */
+#define _GNU_SOURCE 1
+#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <darlingserver/readonly-filesystem-protocol.h>
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wattributes"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#include "rpc_hooks.h"
+#include RPC_GENERATED_SOURCE
+#pragma GCC diagnostic pop
+
+int hook_socket = -1;
+static unsigned checks, failures, sent_calls, pushed_replies;
+#define CHECK(condition, label) do { ++checks; int okay = !!(condition); failures += !okay; \
+    printf("%s: %s\n", okay ? "PASS" : "FAIL", label); } while (0)
+static void require(int condition, const char* label) {
+    if (!condition) { fprintf(stderr, "BLOCKED: %s: %s\n", label, strerror(errno)); exit(2); }
+}
+static unsigned fd_count(void) {
+    DIR* directory = opendir("/proc/self/fd");
+    require(directory != NULL, "open fd inventory");
+    unsigned count = 0;
+    while (readdir(directory)) ++count;
+    closedir(directory);
+    return count;
+}
+static int same_object(int first, int second) {
+    struct stat left, right;
+    return first >= 0 && second >= 0 && !fstat(first, &left) && !fstat(second, &right) &&
+        left.st_dev == right.st_dev && left.st_ino == right.st_ino;
+}
+struct peer { int sockets[2], pipe[2]; };
+static struct peer peer_create(void) {
+    struct peer peer;
+    require(!socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, peer.sockets) &&
+        !pipe2(peer.pipe, O_CLOEXEC | O_NONBLOCK), "create native transport objects");
+    hook_socket = peer.sockets[0];
+    return peer;
+}
+static void peer_close(struct peer* peer) {
+    close(peer->sockets[0]); close(peer->sockets[1]);
+    close(peer->pipe[0]); close(peer->pipe[1]); hook_socket = -1;
+}
+static void queue_bytes(struct peer* peer, const void* bytes, size_t size,
+        const int* descriptors, unsigned count) {
+    unsigned char control[CMSG_SPACE(2 * sizeof(int))] = {0};
+    struct iovec vector = {(void*)bytes, size};
+    struct msghdr message = {0};
+    message.msg_iov = &vector; message.msg_iovlen = 1;
+    if (count) {
+        require(count <= 2, "bounded fixture ancillary count");
+        message.msg_control = control; message.msg_controllen = CMSG_SPACE(count * sizeof(int));
+        struct cmsghdr* ancillary = CMSG_FIRSTHDR(&message);
+        ancillary->cmsg_level = SOL_SOCKET; ancillary->cmsg_type = SCM_RIGHTS;
+        ancillary->cmsg_len = CMSG_LEN(count * sizeof(int));
+        memcpy(CMSG_DATA(ancillary), descriptors, count * sizeof(int));
+    }
+    require(sendmsg(peer->sockets[1], &message, 0) == (ssize_t)size, "queue exact native reply");
+}
+static void drain_request(struct peer* peer, dserver_callnum_t number,
+        uint64_t offset, uint32_t requested) {
+    unsigned char bytes[sizeof(dserver_rpc_call_readonly_filesystem_open_t)];
+    unsigned char control[CMSG_SPACE(2 * sizeof(int))];
+    struct iovec vector = {bytes, sizeof(bytes)};
+    struct msghdr message = {0};
+    message.msg_iov = &vector; message.msg_iovlen = 1;
+    message.msg_control = control; message.msg_controllen = sizeof(control);
+    ssize_t size = recvmsg(peer->sockets[1], &message, MSG_CMSG_CLOEXEC);
+    require(size >= (ssize_t)sizeof(dserver_rpc_callhdr_t), "receive generated native request");
+    int descriptors[sizeof(control) / sizeof(int)]; size_t count;
+    require(dserver_rpc_collect_received_fds(&message, sizeof(control), descriptors, &count),
+        "decode generated native request ancillary data");
+    dserver_rpc_callhdr_t header;
+    memcpy(&header, bytes, sizeof(header));
+    CHECK(header.number == number && header.pid == getpid() && header.tid == getpid() &&
+        dserver_rpc_bounded_request_valid(number, bytes, (size_t)size, count),
+        "generated request has exact identity fields, envelope, indices and initialized padding");
+    if (number == dserver_callnum_readonly_filesystem_open) {
+        dserver_rpc_call_readonly_filesystem_open_t request;
+        memcpy(&request, bytes, sizeof(request));
+        CHECK(request.body.path_length == 2 && !memcmp(request.body.path, "/x", 2) && count == 0,
+            "open carries only its bounded inline path and no native descriptor");
+    } else if (number == dserver_callnum_readonly_filesystem_read_at) {
+        dserver_rpc_call_readonly_filesystem_read_at_t request;
+        memcpy(&request, bytes, sizeof(request));
+        CHECK(request.body.offset == offset && request.body.requested_count == requested && count == 1 &&
+            same_object(descriptors[0], peer->pipe[1]) &&
+            (fcntl(descriptors[0], F_GETFL) & O_ACCMODE) == O_WRONLY,
+            "read transfers the actual borrowed writer and preserves its explicit offset and count");
+        CHECK(fcntl(peer->pipe[1], F_GETFD) >= 0,
+            "the generated client retains ownership of its borrowed input writer");
+    }
+    dserver_rpc_close_received_fds(descriptors, count);
+    CHECK(rpc_test_atomic_depth == 0, "every completed wrapper restores its atomic scope");
+}
+static int open_call(int* writer, uint32_t* kind, uint64_t* size) {
+    return dserver_rpc_readonly_filesystem_open(2, (const uint8_t*)"/x", writer,
+        kind, NULL, NULL, NULL, size, NULL, NULL);
+}
+static dserver_rpc_reply_readonly_filesystem_open_t open_reply(int code) {
+    dserver_rpc_reply_readonly_filesystem_open_t reply;
+    memset(&reply, 0, sizeof(reply));
+    reply.header.number = dserver_callnum_readonly_filesystem_open;
+    reply.header.code = code; reply.body.writer = code ? -1 : 0;
+    if (!code) {
+        reply.body.kind = DSERVER_READONLY_FILESYSTEM_KIND_REGULAR;
+        reply.body.uid = 31; reply.body.gid = 47; reply.body.mode = 04750;
+        reply.body.size = 77; reply.body.links = 3; reply.body.content_revision = 99;
+    }
+    return reply;
+}
+static dserver_rpc_reply_readonly_filesystem_read_at_t read_reply(int code, uint32_t count) {
+    dserver_rpc_reply_readonly_filesystem_read_at_t reply;
+    memset(&reply, 0, sizeof(reply));
+    reply.header.number = dserver_callnum_readonly_filesystem_read_at;
+    reply.header.code = code; reply.body.actual_count = count;
+    for (uint32_t index = 0; index < count && index < sizeof(reply.body.data); ++index)
+        reply.body.data[index] = (uint8_t)(index * 29U + 7U);
+    return reply;
+}
+static void status_controls(void) {
+    struct peer peer = peer_create();
+    dserver_rpc_reply_readonly_filesystem_status_t reply = {0};
+    reply.header.number = dserver_callnum_readonly_filesystem_status;
+    reply.body.protocol_version = DSERVER_READONLY_FILESYSTEM_PROTOCOL_VERSION;
+    reply.body.path_capacity = DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY;
+    reply.body.read_limit = DSERVER_READONLY_FILESYSTEM_READ_LIMIT;
+    reply.body.capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
+    queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    uint32_t version = 91, path = 92, read = 93, capabilities = 94;
+    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == 0 &&
+        version == 1 && path == 4096 && read == 4096 && capabilities == 7,
+        "status publishes the version and bounded transport capabilities");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
+    memset(&reply.body, 0, sizeof(reply.body)); reply.header.code = -ENXIO;
+    queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == -ENXIO &&
+        version == 1 && path == 4096 && read == 4096 && capabilities == 7,
+        "an operation refusal preserves all status output fields");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
+    reply.body.capabilities = 1;
+    queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 7,
+        "a status error carrying nonzero capability data is malformed and unpublished");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
+    peer_close(&peer);
+}
+static void open_controls(void) {
+    struct peer peer = peer_create();
+    const unsigned before = fd_count();
+    dserver_rpc_reply_readonly_filesystem_open_t reply = open_reply(0);
+    queue_bytes(&peer, &reply, sizeof(reply), &peer.pipe[1], 1);
+    int writer = -71; uint32_t kind = 72, uid = 73, gid = 74, mode = 75;
+    uint64_t size = 76, links = 77, revision = 78;
+    CHECK(dserver_rpc_readonly_filesystem_open(2, (const uint8_t*)"/x", &writer,
+        &kind, &uid, &gid, &mode, &size, &links, &revision) == 0 &&
+        same_object(writer, peer.pipe[1]) && (fcntl(writer, F_GETFL) & O_ACCMODE) == O_WRONLY &&
+        kind == 1 && uid == 31 && gid == 47 && mode == 04750 && size == 77 && links == 3 && revision == 99,
+        "a successful open publishes one received inert writer and exact recorded metadata");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_open, 0, 0);
+    close(writer);
+    queue_bytes(&peer, &reply, sizeof(reply), &peer.pipe[1], 1);
+    CHECK(open_call(NULL, &kind, &size) == 0 && fd_count() == before,
+        "an ignored output writer is closed rather than leaked");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_open, 0, 0);
+    reply = open_reply(-EACCES);
+    writer = -71; kind = 72; size = 76;
+    queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    CHECK(open_call(&writer, &kind, &size) == -EACCES && writer == -71 && kind == 72 && size == 76,
+        "a canonical open error leaves the caller writer and metadata unchanged");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_open, 0, 0);
+    peer_close(&peer);
+}
+static void malformed_open_controls(void) {
+    for (unsigned scenario = 0; scenario < 11; ++scenario) {
+        struct peer peer = peer_create(); const unsigned before = fd_count();
+        dserver_rpc_reply_readonly_filesystem_open_t reply = open_reply(0);
+        unsigned descriptors = 1; size_t bytes = sizeof(reply);
+        switch (scenario) {
+        case 0: descriptors = 0; break;
+        case 1: reply.body.writer = -1; break;
+        case 2: reply.body.writer = -2; break;
+        case 3: reply.body.writer = 1; break;
+        case 4: descriptors = 2; break;
+        case 5: reply.header.code = -EPERM; break;
+        case 6: reply.header.code = 1; break;
+        case 7: --bytes; break;
+        case 8: reply.header.number = dserver_callnum_readonly_filesystem_status; break;
+        case 9:
+            ((unsigned char*)&reply.body)[offsetof(dserver_reply_readonly_filesystem_open_t, size) - 1] = 1;
+            break;
+        case 10: reply = open_reply(-EPERM); reply.body.kind = 1; descriptors = 0; break;
+        }
+        const int input[] = {peer.pipe[1], peer.pipe[0]};
+        queue_bytes(&peer, &reply, bytes, input, descriptors);
+        int writer = -71; uint32_t kind = 72; uint64_t size = 76;
+        const int code = open_call(&writer, &kind, &size);
+        CHECK((code == HOOK_BAD_MESSAGE || code == HOOK_COMM_ERROR) &&
+            writer == -71 && kind == 72 && size == 76 && fd_count() == before,
+            "malformed open shape, padding, status or rights closes every received FD without publishing outputs");
+        drain_request(&peer, dserver_callnum_readonly_filesystem_open, 0, 0);
+        peer_close(&peer);
+    }
+}
+static void read_controls(void) {
+    struct peer peer = peer_create();
+    const unsigned before = fd_count();
+    const uint64_t offset = UINT64_C(0x1122334455667788);
+    dserver_rpc_reply_readonly_filesystem_read_at_t reply = read_reply(0, 3);
+    queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    uint8_t output[20]; memset(output, 0xa5, sizeof(output)); uint32_t count = 71;
+    CHECK(dserver_rpc_readonly_filesystem_read_at(peer.pipe[1], offset, 7, &count, output + 4) == 0 &&
+        count == 3 && !memcmp(output + 4, reply.body.data, 3) &&
+        output[3] == 0xa5 && output[7] == 0xa5 && output[10] == 0xa5,
+        "read-at copies only its validated byte count and preserves the caller's surrounding storage");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_read_at, offset, 7);
+    reply = read_reply(0, 0); queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_read_at(peer.pipe[1], UINT64_MAX, 0, &count, NULL) == 0 && count == 0,
+        "zero-byte read permits a null byte destination without changing the explicit offset");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_read_at, UINT64_MAX, 0);
+    reply = read_reply(0, 4096); queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    uint8_t full[4098]; memset(full, 0xa5, sizeof(full));
+    CHECK(dserver_rpc_readonly_filesystem_read_at(peer.pipe[1], 0, 4096, &count, full + 1) == 0 &&
+        count == 4096 && !memcmp(full + 1, reply.body.data, 4096) && full[0] == 0xa5 && full[4097] == 0xa5,
+        "the full 4096-byte reply fits its declared caller capacity exactly");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_read_at, 0, 4096);
+    reply = read_reply(-EBADF, 0); queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    count = 71; memset(output, 0xa5, sizeof(output));
+    CHECK(dserver_rpc_readonly_filesystem_read_at(peer.pipe[1], 8, 7, &count, output) == -EBADF &&
+        count == 71 && output[0] == 0xa5 && output[19] == 0xa5,
+        "a canonical read refusal preserves its output count and bytes");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_read_at, 8, 7);
+    CHECK(fd_count() == before, "read wrappers and the native peer retire all received duplicates");
+    peer_close(&peer);
+}
+static void malformed_read_controls(void) {
+    for (unsigned scenario = 0; scenario < 9; ++scenario) {
+        struct peer peer = peer_create(); const unsigned before = fd_count();
+        dserver_rpc_reply_readonly_filesystem_read_at_t reply = read_reply(0, 3);
+        unsigned descriptors = 0; size_t bytes = sizeof(reply);
+        switch (scenario) {
+        case 0: reply.body.actual_count = 4097; break;
+        case 1: reply = read_reply(0, 8); break;
+        case 2: reply.body.data[3] = 1; break;
+        case 3: reply.header.code = -EPERM; break;
+        case 4: reply = read_reply(-EPERM, 0); reply.body.data[4095] = 1; break;
+        case 5: reply.header.code = 1; break;
+        case 6: descriptors = 1; break;
+        case 7: --bytes; break;
+        case 8: reply.header.number = dserver_callnum_readonly_filesystem_open; break;
+        }
+        queue_bytes(&peer, &reply, bytes, &peer.pipe[1], descriptors);
+        uint8_t output[9]; memset(output, 0xa5, sizeof(output)); uint32_t count = 71;
+        const int code = dserver_rpc_readonly_filesystem_read_at(peer.pipe[1], 8, 7, &count, output + 1);
+        unsigned unchanged = count == 71;
+        for (unsigned index = 0; index < sizeof(output); ++index) unchanged &= output[index] == 0xa5;
+        CHECK((code == HOOK_BAD_MESSAGE || code == HOOK_COMM_ERROR) && unchanged,
+            "malformed read length, tail, status, envelope or ancillary rights cannot modify any caller output");
+        drain_request(&peer, dserver_callnum_readonly_filesystem_read_at, 8, 7);
+        CHECK(fd_count() == before && fcntl(peer.pipe[1], F_GETFD) >= 0,
+            "malformed read cleanup closes received rights and keeps the caller's borrowed writer");
+        peer_close(&peer);
+    }
+}
+static long rejected_send(int socket, const struct msghdr* message) {
+    (void)socket; (void)message; ++sent_calls; return -EPIPE;
+}
+static void local_bounds(void) {
+    struct peer peer = peer_create(); rpc_test_send = rejected_send; sent_calls = 0;
+    uint8_t data = 7; uint32_t count = 71; int writer = -71;
+    CHECK(dserver_rpc_readonly_filesystem_open(UINT32_MAX, &data, &writer,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL) == HOOK_BAD_MESSAGE && writer == -71,
+        "an oversized path length is rejected before copying its pointer");
+    CHECK(dserver_rpc_readonly_filesystem_open(1, NULL, &writer,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL) == HOOK_BAD_MESSAGE,
+        "a nonempty null path is rejected before sending");
+    CHECK(dserver_rpc_readonly_filesystem_read_at(peer.pipe[1], 0, UINT32_MAX, &count, &data) == HOOK_BAD_MESSAGE,
+        "an oversized read capacity is rejected before sending");
+    CHECK(dserver_rpc_readonly_filesystem_read_at(peer.pipe[1], 0, 1, &count, NULL) == HOOK_BAD_MESSAGE,
+        "a nonzero read capacity requires a local byte destination");
+    CHECK(dserver_rpc_readonly_filesystem_read_at(-1, 0, 1, &count, &data) == HOOK_BAD_MESSAGE,
+        "a missing mandatory writer is rejected locally");
+    CHECK(sent_calls == 0 && rpc_test_atomic_depth == 0 && data == 7 && count == 71 && writer == -71,
+        "local shape failures perform no send or atomic transition and preserve caller outputs");
+    rpc_test_send = NULL; peer_close(&peer);
+}
+static void request_validation(void) {
+    dserver_rpc_call_readonly_filesystem_open_t open;
+    memset(&open, 0, sizeof(open)); open.header.number = dserver_callnum_readonly_filesystem_open;
+    open.body.path_length = 2; memcpy(open.body.path, "/x", 2);
+    CHECK(dserver_rpc_bounded_request_valid(open.header.number, &open, sizeof(open), 0),
+        "the generated server gate accepts a complete initialized inline path envelope");
+    CHECK(!dserver_rpc_bounded_request_valid(open.header.number, &open, sizeof(open) - 1, 0) &&
+        !dserver_rpc_bounded_request_valid(open.header.number, &open, sizeof(open) + 1, 0) &&
+        !dserver_rpc_bounded_request_valid(open.header.number, &open, sizeof(open), 1),
+        "the server gate rejects short, surplus and unexpected-descriptor open envelopes");
+    open.body.path[2] = 1;
+    CHECK(!dserver_rpc_bounded_request_valid(open.header.number, &open, sizeof(open), 0),
+        "the server gate rejects a nonzero unused inline path byte");
+    open.body.path[2] = 0; open.body.path_length = UINT32_MAX;
+    CHECK(!dserver_rpc_bounded_request_valid(open.header.number, &open, sizeof(open), 0),
+        "the server gate rejects an oversized path count before iterating its array");
+    dserver_rpc_call_readonly_filesystem_read_at_t read;
+    memset(&read, 0, sizeof(read)); read.header.number = dserver_callnum_readonly_filesystem_read_at;
+    read.body.writer = 0; read.body.offset = UINT64_MAX; read.body.requested_count = 4096;
+    CHECK(dserver_rpc_bounded_request_valid(read.header.number, &read, sizeof(read), 1),
+        "the server gate accepts one mandatory writer and the maximum bounded read");
+    CHECK(!dserver_rpc_bounded_request_valid(read.header.number, &read, sizeof(read), 0) &&
+        !dserver_rpc_bounded_request_valid(read.header.number, &read, sizeof(read), 2),
+        "the server gate refuses missing and surplus read descriptors");
+    read.body.writer = -1;
+    CHECK(!dserver_rpc_bounded_request_valid(read.header.number, &read, sizeof(read), 1),
+        "a missing wire index cannot claim a supplied ancillary descriptor");
+    read.body.writer = 1;
+    CHECK(!dserver_rpc_bounded_request_valid(read.header.number, &read, sizeof(read), 1),
+        "a nonexistent wire index is rejected before extraction");
+    read.body.writer = 0; read.body.requested_count = 4097;
+    CHECK(!dserver_rpc_bounded_request_valid(read.header.number, &read, sizeof(read), 1),
+        "the read request bound is checked before Process registration");
+    read.body.requested_count = 1;
+    ((unsigned char*)&read.body)[offsetof(dserver_call_readonly_filesystem_read_at_t, offset) - 1] = 1;
+    CHECK(!dserver_rpc_bounded_request_valid(read.header.number, &read, sizeof(read), 1),
+        "noncanonical alignment padding in a read request is refused");
+    ((unsigned char*)&read.body)[offsetof(dserver_call_readonly_filesystem_read_at_t, offset) - 1] = 0;
+    unsigned char unaligned[sizeof(read) + 1]; memcpy(unaligned + 1, &read, sizeof(read));
+    CHECK(dserver_rpc_bounded_request_valid(read.header.number, unaligned + 1, sizeof(read), 1),
+        "bounded request validation safely decodes an unaligned byte envelope");
+}
+static void push_reply(int socket, const struct msghdr* message, size_t size) {
+    (void)socket;
+    ++pushed_replies;
+    CHECK(size == sizeof(dserver_rpc_reply_readonly_filesystem_read_at_t) && message->msg_controllen == 0,
+        "the interrupted-reply hook borrows the entire bounded inline read envelope");
+}
+static void interrupted_reply_controls(void) {
+    struct peer peer = peer_create();
+    dserver_rpc_reply_readonly_filesystem_read_at_t reply = read_reply(0, 4096);
+    dserver_rpc_reply_interrupt_enter_t ready = {0}; ready.header.number = dserver_callnum_interrupt_enter;
+    queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    queue_bytes(&peer, &ready, sizeof(ready), NULL, 0);
+    rpc_test_push = push_reply; pushed_replies = 0;
+    CHECK(dserver_rpc_interrupt_enter(true) == 0 && pushed_replies == 1 && rpc_test_atomic_depth == 0,
+        "the existing interrupt wrapper can forward one complete validated maximum read reply");
+    unsigned char discarded[128];
+    require(recv(peer.sockets[1], discarded, sizeof(discarded), 0) > 0, "retire interrupt request");
+    rpc_test_push = NULL; peer_close(&peer);
+}
+int main(void) {
+    alarm(30);
+    const unsigned before = fd_count();
+    status_controls(); open_controls(); malformed_open_controls(); read_controls();
+    malformed_read_controls(); local_bounds(); request_validation(); interrupted_reply_controls();
+    CHECK(fd_count() == before, "all bounded generated transport controls restore their original descriptor count");
+    printf("readonly filesystem protocol controls: %u checks, %u failures\n", checks, failures);
+    return failures ? 1 : 0;
+}

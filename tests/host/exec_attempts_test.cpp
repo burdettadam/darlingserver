@@ -269,6 +269,9 @@ struct Process: std::enable_shared_from_this<Process> {
     ExecAttemptID _activeExecAttempt = 0;
     bool _execReplacementReady = false;
     std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
+    // Closed-condition seam only; this fixture creates no selected authority.
+    bool selectedStartupFilesystem = false;
+    bool _hasSelectedStartupFilesystemLocked() const noexcept { return selectedStartupFilesystem; }
     void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries&) noexcept {}
 #if EXEC_IMAGE_PROTOCOL
     std::unordered_map<ExecAttemptID, std::shared_ptr<Filesystem::ReadableObject>> _pendingExecAttempts;
@@ -338,13 +341,20 @@ struct Monitor {
         if (failMonitorConstruction) throw std::bad_alloc();
     }
 };
+struct StartupFilesystem {
+    enum class Source { Legacy, Composefs };
+    Source selected = Source::Legacy;
+    Source source() const { return selected; }
+};
 struct Server {
     bool failRegistration = false;
     int startupFilesystemError = 0;
     unsigned startupFilesystemCalls = 0;
     std::weak_ptr<Thread> startupFilesystemThread;
     std::vector<std::shared_ptr<Monitor>> monitors;
+    StartupFilesystem startup;
     static Server& sharedInstance() { static Server server; return server; }
+    const StartupFilesystem& startupFilesystem() const { return startup; }
     int attachStartupFilesystem(const std::shared_ptr<Thread>& thread) {
         ++startupFilesystemCalls;
         startupFilesystemThread = thread;
@@ -432,6 +442,7 @@ struct Fixture {
         process->_threads[main->nsid()] = main;
     }
     ~Fixture() {
+        Server::sharedInstance().startup.selected = StartupFilesystem::Source::Legacy;
         duringTaskRelease = {};
         duringCredentialWait = {};
         duringNativeCreate = {};
@@ -959,6 +970,43 @@ static void checkoutAndCheckinRPCs() {
     attempt.replaced(); attempt.dispatch();
 #else
     CHECK(false, "the historical RPC has no exact managed-exec check-in/completion protocol");
+#endif
+}
+
+static void selectedTransportExecRefusals() {
+#if EXEC_PROTOCOL && EXEC_IMAGE_PROTOCOL
+    Fixture fixture;
+    fixture.process->selectedStartupFilesystem = true;
+    Process::ExecAttemptID untouched = 99;
+    failAllocation = true;
+    int result = fixture.process->noteExecCheckout(untouched, -1);
+    bool stillArmed = failAllocation.exchange(false);
+    CHECK(result == -EOPNOTSUPP && untouched == 99 && fixture.process->_lastExecAttempt == 0 &&
+        pending(*fixture.process) == 0 && stillArmed,
+        "selected Process refuses exec before allocation epoch publication or output mutation");
+    fixture.process->selectedStartupFilesystem = false; // Exercise the pre-attachment Server boundary.
+    Server::sharedInstance().startup.selected = StartupFilesystem::Source::Composefs;
+    for (bool macho : {false, true}) {
+        int descriptors[2];
+        if (pipe2(descriptors, O_CLOEXEC) != 0) std::abort();
+        FD reader(descriptors[0]), writer(descriptors[1]);
+        const int originalFlags = fcntl(reader.fd(), F_GETFL);
+        Call::Checkout call;
+        call._thread = fixture.main;
+        call._body = {reader.fd(), macho, -1};
+        call.replyAttempt = call.replyIdentity = 77;
+        call.processCall();
+        CHECK(call.reply == -EOPNOTSUPP && call.replies == 1 && call.replyAttempt == 0 && call.replyIdentity == 0 &&
+            call._body.exec_listener_pipe == reader.fd() && fcntl(reader.fd(), F_GETFL) == originalFlags &&
+            Server::sharedInstance().monitors.empty() && pending(*fixture.process) == 0 && fixture.generation() == 0,
+            "immutable selected Server refuses native and Mach-O checkout before listener mutation or ownership transfer");
+    }
+    auto exit = std::make_shared<Call::Checkout>();
+    exit->_thread = fixture.main;
+    exit->_body = {-1, false, -1};
+    exit->processCall();
+    CHECK(exit->reply == 0 && fixture.main->deaths == 1 && fixture.process->_lastExecAttempt == 0,
+        "selected Server still accepts ordinary thread-exit checkout without an exec listener");
 #endif
 }
 
@@ -1528,6 +1576,7 @@ int main() {
     exactReplacementSelection();
     validationThenCompletion();
     checkoutAndCheckinRPCs();
+    selectedTransportExecRefusals();
     completionContentionAndDeath();
     deathDuringReplacementCleanup();
     stagedResourceFailures();

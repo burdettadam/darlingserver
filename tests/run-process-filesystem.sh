@@ -21,7 +21,8 @@ fi
 "${CXX:-c++}" "$@" -std=c++17 -Wno-missing-field-initializers \
     -DPROCESS_FILESYSTEM_DECLARATIONS=\""$work/declarations.inc"\" \
     -DPROCESS_FILESYSTEM_LIFECYCLE=\""$work/lifecycle.inc"\" \
-    "$here/host/process_filesystem_test.cpp" "$root/src/process-filesystem.cpp" "$root/src/filesystem-process-state.cpp" \
+    "$here/host/process_filesystem_test.cpp" "$root/src/process-filesystem.cpp" "$root/src/process-readonly-filesystem.cpp" \
+    "$root/src/filesystem-process-state.cpp" \
     "${PROCESS_FILESYSTEM_FORK_SOURCE:-$root/src/process-fork.cpp}" "$root/src/fork-reservation.cpp" "$work/fork-task.o" \
     "$root/src/filesystem-open-description.cpp" \
     "$root/src/filesystem-path-resolver.cpp" "$root/src/filesystem-path-context.cpp" \

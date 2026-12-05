@@ -71,6 +71,32 @@ public:
 			if (entry.serial == handle.serial) return entry.closeOnExec;
 		return false;
 	}
+	// Retirement-only seam: attach an inert pipe to an already admitted
+	// ordinary development entry. This supplies no startup identity or Server
+	// monitor, and readonly transport must still reject the entire fixture.
+	FD retirementOnlyLease(const Filesystem::DevelopmentHandle& handle) {
+		FD writer;
+		auto pipe = InertPipe::create(writer);
+		auto lease = std::shared_ptr<Filesystem::ReadonlyDescriptorLease>(
+			new Filesystem::ReadonlyDescriptorLease(std::move(pipe)));
+		std::unique_lock lock(_rwlock);
+		for (auto& entry : _developmentFilesystem->handles) {
+			if (entry.serial == handle.serial && !entry.reserved && entry.description && !entry.lease) {
+				entry.lease = std::move(lease);
+				return writer;
+			}
+		}
+		std::abort();
+	}
+	void dispatchRetirementOnlyHangup() {
+		std::shared_ptr<Filesystem::ReadonlyDescriptorLease> lease;
+		{
+			std::shared_lock lock(_rwlock);
+			for (const auto& entry : _developmentFilesystem->handles)
+				if (entry.lease) { lease = entry.lease; break; }
+		}
+		if (lease) _retireReadonlyFilesystemLease(lease);
+	}
 	void exhaustHandleIDs() {
 		std::unique_lock lock(_rwlock); _developmentFilesystem->lastHandle = std::numeric_limits<uint64_t>::max();
 	}

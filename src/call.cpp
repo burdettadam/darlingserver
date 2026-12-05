@@ -20,9 +20,12 @@
 #define _GNU_SOURCE 1
 #include <darlingserver/call.hpp>
 #include <darlingserver/exec-transition.h>
+#include <darlingserver/readonly-filesystem-protocol.h>
+#include <darlingserver/filesystem-descriptor-lease.hpp>
 #include <darlingserver/server.hpp>
 #include <sys/uio.h>
 #include <cstddef>
+#include <cstring>
 
 #include <darlingserver/logging.hpp>
 #include <darlingserver/duct-tape.h>
@@ -100,6 +103,15 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	}
 
 	#undef CALL_CASE
+
+	// New bounded operations have exact bodies, canonical zero tails/padding,
+	// and mandatory ancillary indices. Reject malformed envelopes before any
+	// registry publication, reply-address update, or descriptor ownership move.
+	if (dserver_rpc_is_bounded_call(header->number) &&
+		!dserver_rpc_bounded_request_valid(header->number, requestMessage.data().data(),
+			requestMessage.data().size(), requestMessage.descriptors().size())) {
+		throw std::invalid_argument("Invalid bounded RPC request envelope");
+	}
 
 	if ((header->number & DSERVER_CALL_UNMANAGED_FLAG) == 0) {
 		// now let's lookup (and possibly create) the process and thread making this call
@@ -446,6 +458,14 @@ void DarlingServer::Call::Checkout::processCall() {
 		_sendReply(-EINVAL, 0, 0);
 		return;
 	}
+	// The selected source is immutable from Server construction onward.
+	// This also closes native-exec and pre-attachment races: no selected
+	// transport image may pass checkout before its Process has attached.
+	if (_body.exec_listener_pipe >= 0 &&
+		Server::sharedInstance().startupFilesystem().source() == StartupFilesystem::Source::Composefs) {
+		_sendReply(-EOPNOTSUPP, 0, 0);
+		return;
+	}
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
@@ -607,6 +627,86 @@ void DarlingServer::Call::ExecCancel::processCall() {
 		code = -EIO;
 	}
 	_sendReply(code);
+};
+
+static_assert(DarlingServer::Filesystem::readonlyDescriptorPathCapacity == DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY);
+static_assert(DarlingServer::Filesystem::readonlyDescriptorReadLimit == DSERVER_READONLY_FILESYSTEM_READ_LIMIT);
+
+void DarlingServer::Call::ReadonlyFilesystemStatus::processCall() {
+	int code = -ESRCH;
+	try {
+		if (auto thread = _thread.lock()) {
+			if (auto process = thread->process()) code = process->readonlyFilesystemStatus(thread);
+		}
+	} catch (const std::bad_alloc&) {
+		code = -ENOMEM;
+	} catch (const std::system_error& error) {
+		code = error.code().value() > 0 ? -error.code().value() : -EIO;
+	} catch (...) {
+		code = -EIO;
+	}
+	_sendReply(code > 0 ? -EIO : code, DSERVER_READONLY_FILESYSTEM_PROTOCOL_VERSION,
+		DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY, DSERVER_READONLY_FILESYSTEM_READ_LIMIT,
+		DSERVER_READONLY_FILESYSTEM_CAPABILITIES);
+};
+
+void DarlingServer::Call::ReadonlyFilesystemOpen::processCall() {
+	int code = -ESRCH;
+	FD writer;
+	Filesystem::ReadonlyDescriptorMetadata metadata{};
+	try {
+		if (_body.path_length >= DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY) {
+			code = -ENAMETOOLONG;
+		} else if (_body.path_length == 0 || _body.path[0] != '/' ||
+			std::memchr(_body.path, 0, _body.path_length)) {
+			code = -EINVAL;
+		} else if (auto thread = _thread.lock()) {
+			if (auto process = thread->process()) {
+				// These bytes already belong to the bounded request. There is no
+				// remote pathname pointer or caller-selected credential tuple.
+				std::string path(reinterpret_cast<const char*>(_body.path), _body.path_length);
+				code = process->readonlyFilesystemOpen(thread, path, writer, metadata);
+			}
+		}
+		if (code == 0 && (!writer || metadata.kind != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR)) code = -EIO;
+	} catch (const std::bad_alloc&) {
+		code = -ENOMEM;
+	} catch (const std::system_error& error) {
+		code = error.code().value() > 0 ? -error.code().value() : -EIO;
+	} catch (...) {
+		code = -EIO;
+	}
+	// The generated method owns writer before its first allocation. Message
+	// takes ownership only after pushDescriptor succeeds; every failure closes
+	// the inert reference, so an unpublished open cannot pin its lease forever.
+	_sendReply(code > 0 ? -EIO : code, std::move(writer), metadata.kind, metadata.uid,
+		metadata.gid, metadata.mode, metadata.size, metadata.links, metadata.contentRevision);
+};
+
+void DarlingServer::Call::ReadonlyFilesystemReadAt::processCall() {
+	int code = -ESRCH;
+	std::vector<uint8_t> bytes;
+	try {
+		if (_body.requested_count > DSERVER_READONLY_FILESYSTEM_READ_LIMIT) {
+			code = -EINVAL;
+		} else if (auto thread = _thread.lock()) {
+			if (auto process = thread->process()) {
+				// The generated Call retains this received descriptor for the full
+				// operation. It is a borrowed native writer, never a numeric key.
+				code = process->readonlyFilesystemReadAt(thread, _body.writer, _body.offset,
+					_body.requested_count, bytes);
+			}
+		}
+		if (code == 0 && bytes.size() > _body.requested_count) code = -EIO;
+	} catch (const std::bad_alloc&) {
+		code = -ENOMEM;
+	} catch (const std::system_error& error) {
+		code = error.code().value() > 0 ? -error.code().value() : -EIO;
+	} catch (...) {
+		code = -EIO;
+	}
+	_sendReply(code > 0 ? -EIO : code, code == 0 ? static_cast<uint32_t>(bytes.size()) : 0,
+		code == 0 && !bytes.empty() ? bytes.data() : nullptr);
 };
 
 void DarlingServer::Call::VchrootPath::processCall() {

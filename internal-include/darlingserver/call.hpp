@@ -26,8 +26,10 @@
 #include <darlingserver/message.hpp>
 #include <darlingserver/registry.hpp>
 #include <darlingserver/logging.hpp>
+#include <darlingserver/utility.hpp>
 
 #include <memory>
+#include <stdexcept>
 
 #include <unistd.h>
 

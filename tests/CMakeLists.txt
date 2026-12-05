@@ -61,6 +61,8 @@ dserver_host_test(fork_reservation SOURCES ${host}/fork_reservation_test.cpp ${r
 target_include_directories(dserver_fork_reservation_test BEFORE PRIVATE ${host}/fork-stubs ${host}/credentials-stubs ${root}/duct-tape/include)
 dserver_host_test(fork_completion SOURCES ${host}/fork_completion_test.cpp ${root}/src/fork-reservation.cpp ${root}/src/utility.cpp)
 target_include_directories(dserver_fork_completion_test BEFORE PRIVATE ${host}/fork-stubs ${host}/credentials-stubs ${root}/duct-tape/include)
+dserver_host_test(inert_pipe SOURCES ${host}/inert_pipe_test.cpp ${root}/src/utility.cpp)
+set_tests_properties(darlingserver_inert_pipe PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 dserver_host_test(fork_snapshot SOURCES ${host}/fork_snapshot_test.cpp ${root}/src/process-fork.cpp
 	${root}/duct-tape/src/task-fork-credentials.c ${root}/duct-tape/src/task-credentials.c)
 target_include_directories(dserver_fork_snapshot_test BEFORE PRIVATE ${host}/fork-stubs ${host}/credentials-stubs
@@ -617,7 +619,7 @@ add_custom_command(
 	VERBATIM
 )
 add_executable(dserver_process_filesystem_test ${host}/process_filesystem_test.cpp
-	${root}/src/process-filesystem.cpp ${root}/src/filesystem-process-state.cpp
+	${root}/src/process-filesystem.cpp ${root}/src/process-readonly-filesystem.cpp ${root}/src/filesystem-process-state.cpp
 	${root}/src/process-fork.cpp ${root}/src/fork-reservation.cpp
 	${root}/src/filesystem-open-description.cpp
 	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
@@ -772,6 +774,12 @@ set_tests_properties(darlingserver_exec_attempts PROPERTIES TIMEOUT 30 FAIL_REGU
 add_test(NAME darlingserver_monitor_registration
 	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-monitor-registration.sh" "${CMAKE_CXX_COMPILER}")
 set_tests_properties(darlingserver_monitor_registration PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
+# Bounded generated transport controls. This does not execute a Darwin guest.
+add_test(NAME darlingserver_readonly_filesystem_protocol
+	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-readonly-filesystem-protocol.sh"
+		"${CMAKE_C_COMPILER}" "${root}" "${CMAKE_CXX_COMPILER}")
+set_tests_properties(darlingserver_readonly_filesystem_protocol PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
 # Transactional vchroot publication and one-snapshot path replies with native fds.
 add_test(NAME darlingserver_vchroot_publication

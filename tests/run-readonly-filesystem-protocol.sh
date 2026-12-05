@@ -1,0 +1,68 @@
+#!/bin/sh
+# Actual generated client transport plus scoped generated server methods.
+# No Darling Server, XNU runtime, launchd or public Darwin syscall is modeled.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+compiler=${1:-${CC_FOR_BUILD:-${CC:-cc}}}
+source_root=${2:-$root}
+cxx=${3:-${CXX_FOR_BUILD:-${CXX:-c++}}}
+work=$(mktemp -d "${TMPDIR:-/tmp}/darling-readonly-wire.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+python3 -I "$source_root/scripts/generate-rpc-wrappers.py" \
+    "$work/include/darlingserver/rpc.h" "$work/internal-include/darlingserver/rpc.internal.h" \
+    "$work/src/rpc.c" '"rpc_hooks.h"'
+python3 -I "$root/tests/host/readonly-filesystem-generator-test.py" "$source_root" "$work"
+set -- -D_GNU_SOURCE -std=gnu11 -g -O1 -Wall -Wextra -Werror \
+    -Wno-unused-function -Wno-unused-label -Wno-sign-compare \
+    -I"$work/include" -I"$work/internal-include" -I"$source_root/include" -I"$root/tests/host" \
+    -DRPC_GENERATED_SOURCE=\""$work/src/rpc.c"\"
+if [ "${READONLY_PROTOCOL_SANITIZE:-0}" = 1 ]; then
+    set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
+fi
+"$compiler" "$@" "$root/tests/host/readonly_filesystem_protocol_test.c" -o "$work/client-test"
+"$work/client-test"
+python3 -I - "$work/internal-include/darlingserver/rpc.internal.h" "$work/readonly-classes.inc" <<'PY'
+from pathlib import Path
+import sys
+source = Path(sys.argv[1]).read_text().replace('\\\n', '\n')
+classes = []
+for name in ('ReadonlyFilesystemStatus', 'ReadonlyFilesystemOpen', 'ReadonlyFilesystemReadAt'):
+    first = source.index('class Call::' + name + ':')
+    opening = source.index('{', first)
+    depth, end = 1, opening + 1
+    while depth:
+        depth += (source[end] == '{') - (source[end] == '}')
+        end += 1
+    if source[end] != ';':
+        raise SystemExit('generated class terminator changed')
+    classes.append(source[first:end + 1])
+Path(sys.argv[2]).write_text('\n'.join(classes) + '\n')
+PY
+sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
+    DarlingServer::Call::ReadonlyFilesystemStatus::processCall \
+    DarlingServer::Call::ReadonlyFilesystemOpen::processCall \
+    DarlingServer::Call::ReadonlyFilesystemReadAt::processCall > "$work/readonly-methods.inc"
+python3 -I "$root/tests/host/extract-function.py" "$source_root/src/call.cpp" "$work/call.inc"
+set -- -std=c++17 -g -O1 -Wall -Wextra -Werror -pthread \
+    -I"$work/include" -I"$source_root/include" -I"$source_root/internal-include" -I"$root/tests/host"
+if [ "${READONLY_PROTOCOL_SANITIZE:-0}" = 1 ]; then
+    set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
+fi
+# The existing MessageQueue int/size_t loop is outside this protocol change.
+"$cxx" "$@" -Wno-sign-compare -c "$source_root/src/message.cpp" -o "$work/message.o"
+"$cxx" "$@" -DREADONLY_GENERATED_CLASSES=\""$work/readonly-classes.inc"\" \
+    -DREADONLY_DISPATCH_METHODS=\""$work/readonly-methods.inc"\" \
+    "$root/tests/host/readonly_filesystem_dispatch_test.cpp" "$work/message.o" \
+    "$source_root/src/utility.cpp" "$root/tests/host/log_stub.cpp" \
+    -Wl,--wrap=close -Wl,--wrap=malloc -o "$work/dispatch-test"
+"$work/dispatch-test"
+"$cxx" "$@" "$root/tests/host/readonly_filesystem_queue_test.cpp" "$work/message.o" \
+    "$root/tests/host/log_stub.cpp" -o "$work/queue-test"
+"$work/queue-test"
+# The old dispatcher fixtures intentionally use simple Process/Thread seams.
+# Keep their preexisting diagnostics separate from the generated native tests.
+"$cxx" "$@" -Wno-reorder -Wno-unused-variable -Wno-unused-function -Wno-catch-value \
+    -DCALL_FROM_MESSAGE_INC=\""$work/call.inc"\" \
+    "$root/tests/host/readonly_filesystem_registration_test.cpp" "$source_root/src/utility.cpp" \
+    -o "$work/registration-test"
+"$work/registration-test"

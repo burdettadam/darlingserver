@@ -138,6 +138,94 @@ void closeHandle(Process& process, const std::shared_ptr<Thread>& thread, const 
 	okay(process.developmentFilesystemClose(thread, handle), "close managed handle");
 }
 
+void readonlyTransportRefusals(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "readonly-transport-refusal");
+	fixture.file("data", "DATA", metadata(Kind::Regular, 101, 201, 0400));
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "readonly refusal authority");
+	Task task; Process process(&task.value); auto thread = process.addThread();
+	FD writer;
+	auto pipe = InertPipe::create(writer);
+	FD output(open("/dev/null", O_RDONLY | O_CLOEXEC));
+	require(output.fd() >= 0, "readonly refusal output sentinel");
+	const int originalOutput = output.fd();
+	ReadonlyDescriptorMetadata info{7, 8, 9, 10, 11, 12, 13};
+	std::vector<uint8_t> bytes{0x5a};
+	check(process.readonlyFilesystemStatus(thread) == -ENXIO &&
+		process.readonlyFilesystemOpen(thread, "/data", output, info) == -ENXIO &&
+		process.readonlyFilesystemReadAt(thread, writer.fd(), 0, 4, bytes) == -ENXIO,
+		"unattached Process cannot gain selected transport from a real writer or pathname");
+	check(output.fd() == originalOutput && info.kind == 7 && info.contentRevision == 13 && bytes == std::vector<uint8_t>{0x5a},
+		"unattached readonly transport preserves all output owners and values");
+	check(process.readonlyFilesystemOpen(thread, "", output, info) == -EINVAL &&
+		process.readonlyFilesystemOpen(thread, "relative", output, info) == -EINVAL &&
+		process.readonlyFilesystemOpen(thread, std::string("/a\0b", 4), output, info) == -EINVAL &&
+		process.readonlyFilesystemOpen(thread, std::string(readonlyDescriptorPathCapacity, '/'), output, info) == -ENAMETOOLONG,
+		"readonly path shape is bounded absolute text before any native resolution");
+	check(process.readonlyFilesystemReadAt(thread, writer.fd(), 0, readonlyDescriptorReadLimit + 1, bytes) == -EINVAL &&
+		process.readonlyFilesystemReadAt(thread, writer.fd(), UINT64_MAX, 1, bytes) == -EOVERFLOW &&
+		process.readonlyFilesystemReadAt(thread, writer.fd(), INT64_MAX, 1, bytes) == -EOVERFLOW,
+		"readonly positional read refuses excessive size and signed offset overflow");
+	check(process.readonlyFilesystemReadAt(thread, -1, 0, 1, bytes) == -EBADF &&
+		process.readonlyFilesystemReadAt(thread, output.fd(), 0, 1, bytes) == -EBADF &&
+		process.readonlyFilesystemReadAt(thread, pipe->reader()->fd(), 0, 1, bytes) == -EBADF,
+		"closed native descriptor regular descriptor and pipe reader supply no writer identity");
+	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "attach explicit refusal context");
+	check(process.readonlyFilesystemStatus(thread) == -EOPNOTSUPP &&
+		process.readonlyFilesystemOpen(thread, "/data", output, info) == -EOPNOTSUPP &&
+		process.readonlyFilesystemReadAt(thread, writer.fd(), 0, 4, bytes) == -EOPNOTSUPP,
+		"a valid development authority cannot manufacture the closed startup identity");
+	check(process.readonlyFilesystemStatus({}) == -ESRCH,
+		"readonly status requires the actual registered Thread");
+	auto stranger = std::make_shared<Thread>();
+	check(process.readonlyFilesystemStatus(stranger) == -ESRCH,
+		"an unregistered Thread cannot name an attached Process transport");
+	process._pendingExecAttempts.emplace(1, 0);
+	check(process.readonlyFilesystemStatus(thread) == -EBUSY,
+		"pending exec refuses transport before any startup-origin decision");
+	process._pendingExecAttempts.clear();
+	process.lifetimeWriter.reset();
+	check(process.readonlyFilesystemStatus(thread) == -ESRCH &&
+		process.readonlyFilesystemReadAt(thread, writer.fd(), 0, 4, bytes) == -ESRCH,
+		"native Process death refuses transport even before delayed registry cleanup");
+	check(output.fd() == originalOutput && info.kind == 7 && info.contentRevision == 13 && bytes == std::vector<uint8_t>{0x5a},
+		"all transport refusals preserve outputs without constructing a Server monitor");
+}
+
+void readonlyLeaseEntryRetirement(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "readonly-entry-retirement"); fixture.file("data", "DATA");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "retirement authority");
+	Task task; Process process(&task.value); auto thread = process.addThread();
+	okay(process.attachDevelopmentFilesystem(context(authority), 0022, 1), "single-entry retirement context");
+	DevelopmentHandle handle;
+	okay(process.developmentFilesystemOpen(thread, "/data", DataAccess::Read, false, handle), "ordinary retirement grant");
+	FD writer = process.retirementOnlyLease(handle);
+	FD alias(dup(writer.fd())); require(alias.fd() >= 0, "retirement writer duplicate");
+	std::vector<uint8_t> bytes{0x5a};
+	check(process.readonlyFilesystemReadAt(thread, writer.fd(), 0, 4, bytes) == -EOPNOTSUPP &&
+		process.developmentFilesystemRead(thread, handle, 0, 4, bytes) == -EBADF,
+		"retirement-only pipe creates neither startup authority nor a development-handle alias");
+	writer = FD{};
+	process.dispatchRetirementOnlyHangup();
+	DevelopmentHandle replacement{9, 8, 7};
+	check(process.developmentFilesystemOpen(thread, "/data", DataAccess::Read, false, replacement) == -EMFILE,
+		"a surviving writer keeps the single Process lease entry occupied");
+	alias = FD{};
+	process.dispatchRetirementOnlyHangup();
+	check(process.developmentFilesystemOpen(thread, "/data", DataAccess::Read, false, replacement) == 0 &&
+		replacement.serial > handle.serial,
+		"actual hangup retirement releases the bounded entry without reusing its serial");
+	FD retainedWriter = process.retirementOnlyLease(replacement);
+	check(!process.closeOnExec(replacement), "retirement control retains a deliberately non-CLOEXEC entry");
+	process._lastExecAttempt = 1; process._activeExecAttempt = 1; process._execReplacementReady = true;
+	check(process.completeExecReplacement(process.eternalID(), 1) == 0,
+		"actual exact exec completion retires the transport entry independently of descriptor flags");
+	struct pollfd event{retainedWriter.fd(), POLLERR, 0};
+	check(poll(&event, 1, 0) == 1 && (event.revents & POLLERR),
+		"completed image retirement closes the reader despite a retained foreign writer");
+	okay(process.detachDevelopmentFilesystem(), "retirement context detach");
+	okay(authority.close(), "retirement authority close");
+}
+
 void ordinary(const std::string& base, ComponentVolume config) {
 	Fixture fixture(base, "process-ordinary"); fixture.dir("work");
 	fixture.file("work/data", "DATA", metadata(Kind::Regular, 101, 201, 06755));
@@ -906,6 +994,8 @@ int main(int argc, char** argv) {
 		pathNativePrerequisite(argv[1]);
 		for (auto profile : {NativeHandleProfile::Export, NativeHandleProfile::IdentityOnly}) {
 			auto config = volume(); config.handleProfile = profile;
+			readonlyTransportRefusals(argv[1], config);
+			readonlyLeaseEntryRetirement(argv[1], config);
 			ordinary(argv[1], config); pathnameOperations(argv[1], config); pairedAnchorAdmission(argv[1], config);
 			truncateDescriptions(argv[1], config); limitsAndIsolation(argv[1], config); coherentRetry(argv[1], config);
 			publicationAndFailures(argv[1], config); retainedThreadLifetime(argv[1], config);

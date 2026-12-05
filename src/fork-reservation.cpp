@@ -92,43 +92,27 @@ int ForkReservation::Completion::fail(int error) noexcept {
 	return finish(Phase::Failed, -error);
 }
 
-ForkReservation::ForkReservation(std::shared_ptr<State> state, std::shared_ptr<FD> reader):
-	_reader(std::move(reader)), _state(std::move(state)) {
-	struct stat status;
-	if (fstat(_reader->fd(), &status) != 0) {
-		throw std::system_error(errno, std::generic_category(), "Inspecting fork authority pipe");
-	}
-	_device = status.st_dev;
-	_inode = status.st_ino;
-}
+ForkReservation::ForkReservation(std::shared_ptr<State> state, std::shared_ptr<InertPipe> pipe):
+	_pipe(std::move(pipe)), _state(std::move(state)) {}
 
 std::shared_ptr<ForkReservation> ForkReservation::create(std::shared_ptr<const ForkCredentials> credentials, FD& client) {
 	if (!credentials) throw std::invalid_argument("Missing fork credential snapshot");
 	if (!credentials->parentProcess) throw std::invalid_argument("Missing fork issuer Process");
-	int descriptors[2];
-	if (pipe2(descriptors, O_CLOEXEC | O_NONBLOCK) != 0) {
-		throw std::system_error(errno, std::generic_category(), "Creating fork authority pipe");
-	}
-	FD reader(descriptors[0]);
-	FD writer(descriptors[1]);
+	FD writer;
+	auto pipe = InertPipe::create(writer);
 	FD notification(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
 	if (notification.fd() < 0) {
 		throw std::system_error(errno, std::generic_category(), "Creating fork completion notification");
 	}
-	auto pinnedReader = std::make_shared<FD>(std::move(reader));
 	auto pinnedNotification = std::make_shared<FD>(std::move(notification));
 	auto state = std::make_shared<State>(std::move(credentials), std::move(pinnedNotification));
-	auto reservation = std::shared_ptr<ForkReservation>(new ForkReservation(std::move(state), std::move(pinnedReader)));
+	auto reservation = std::shared_ptr<ForkReservation>(new ForkReservation(std::move(state), std::move(pipe)));
 	client = std::move(writer);
 	return reservation;
 }
 
 bool ForkReservation::matches(int descriptor) const {
-	struct stat status;
-	int flags = fcntl(descriptor, F_GETFL);
-	return flags >= 0 && (flags & O_ACCMODE) == O_WRONLY &&
-		fstat(descriptor, &status) == 0 && S_ISFIFO(status.st_mode) &&
-		status.st_dev == _device && status.st_ino == _inode;
+	return _pipe->matches(descriptor);
 }
 
 ForkReservation::Consumption ForkReservation::consume(int descriptor, pid_t pid, bool alreadyRegistered) {
@@ -160,11 +144,10 @@ bool ForkReservation::abandonIfUnreferenced() {
 	{
 		std::lock_guard lock(_state->lock);
 		if (_state->status.phase != Phase::Pending) return false;
-		struct pollfd event = {_reader->fd(), POLLHUP, 0};
-		int result;
-		do { result = poll(&event, 1, 0); } while (result < 0 && errno == EINTR);
-		if (result < 0) throw std::system_error(errno, std::generic_category(), "Polling fork authority lifetime");
-		if (result == 0 || (event.revents & POLLHUP) == 0) return false;
+		bool unreferenced = false;
+		int result = _pipe->unreferenced(unreferenced);
+		if (result < 0) throw std::system_error(-result, std::generic_category(), "Polling fork authority lifetime");
+		if (!unreferenced) return false;
 		_state->status.phase = Phase::Abandoned;
 		_state->status.error = -ECANCELED;
 		released = std::move(_state->credentials);
@@ -176,7 +159,7 @@ bool ForkReservation::abandonIfUnreferenced() {
 }
 
 std::shared_ptr<FD> ForkReservation::monitorDescriptor() const {
-	return _reader;
+	return _pipe->reader();
 }
 
 pid_t ForkReservation::consumedBy() const {

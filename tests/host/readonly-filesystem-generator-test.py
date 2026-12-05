@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Narrow generator schema controls; no Server or guest runtime is modeled."""
+import ast
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+import unittest
+
+
+root, generated = map(Path, sys.argv[1:3])
+sys.argv = sys.argv[:1]
+script = root / 'scripts/generate-rpc-wrappers.py'
+tree = ast.parse(script.read_text())
+prefix = []
+for node in tree.body:
+    if isinstance(node, ast.If):
+        break
+    prefix.append(node)
+scope = {}
+exec(compile(ast.Module(body=prefix, type_ignores=[]), str(script), 'exec'), scope)
+header = (generated / 'include/darlingserver/rpc.h').read_text()
+internal = (generated / 'internal-include/darlingserver/rpc.internal.h').read_text()
+library = (generated / 'src/rpc.c').read_text()
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+class GeneratorControls(unittest.TestCase):
+    def validate(self, request=(), reply=(), flags=None):
+        if flags is None:
+            flags = scope['BOUNDED_CALL']
+        scope['validate_calls']([('control', list(request), list(reply), flags)])
+
+    def test_previous_schemas_and_call_numbers_unchanged(self):
+        # Frozen from server 6cea720693d667e5ec55ab7be7a8c2b06beb0db1.
+        calls = scope['calls']
+        self.assertEqual(len(calls), 126)
+        self.assertEqual(digest(json.dumps(calls[:-3], separators=(',', ':'))),
+            '1565a4a4ee280adfe22600b0d714ce82d1f61a1fca4929a1d67cd988184162f3')
+        selections = [
+            (r'^struct dserver_(?:rpc_)?(?:call|reply)_\w+ \{\n.*?^\};', re.M | re.S, 399,
+             '2d97953c82193c1262cdf356a3ad7e23ab99a3a87d678a90b40474009fcd3486'),
+            (r'^int dserver_rpc_.*;$', re.M, 246,
+             '008631a8d73e432831a2737e7926487e71983a18838b388a786a9353f45e77c8'),
+            (r'^\tdserver_callnum_.*,$', re.M, 126,
+             'd6b78e0e7ba7c2a8c43fefd13d6ca5530d7879d3e1da40dd96fcbeb128411013'),
+        ]
+        for expression, flags, count, expected in selections:
+            actual = [line for line in re.findall(expression, header, flags)
+                      if 'readonly_filesystem_' not in line]
+            self.assertEqual(len(actual), count)
+            self.assertEqual(digest('\n'.join(actual)), expected)
+
+    def test_appended_calls_are_managed_atomic_and_pointer_free(self):
+        self.assertEqual([call[0] for call in scope['calls'][-3:]],
+            ['readonly_filesystem_status', 'readonly_filesystem_open', 'readonly_filesystem_read_at'])
+        for call in scope['calls'][-3:]:
+            self.assertEqual(call[3], scope['BOUNDED_CALL'])
+            self.assertFalse(any('*' in parameter[1] for group in call[1:3] for parameter in group))
+        self.assertIn('uint8_t path[4096];', header)
+        self.assertIn('uint8_t data[4096];', header)
+
+    def test_valid_array_schema_requires_explicit_request_capacity(self):
+        self.validate([('length', 'uint32_t'), ('path', '@bytes[4096]', 'length')], [])
+        self.validate([('capacity', 'uint32_t')],
+            [('count', 'uint32_t'), ('bytes', '@bytes[4096]', 'count', 'capacity')])
+
+    def test_invalid_array_capacity_spellings_fail_closed(self):
+        for value in ('@bytes[0]', '@bytes[4097]', '@bytes[-1]', '@bytes[04]', '@bytes[]', '@bytes[1]junk'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.validate([('length', 'uint32_t'), ('path', value, 'length')], [])
+
+    def test_array_length_and_capacity_types_are_not_inferred(self):
+        cases = [
+            ([('path', '@bytes[8]', 'missing')], []),
+            ([('length', 'uint64_t'), ('path', '@bytes[8]', 'length')], []),
+            ([('length', 'uint32_t'), ('path', '@bytes[8]')], []),
+            ([('length', 'uint32_t'), ('path', '@bytes[8]', 'length'), ('second', '@bytes[8]', 'length')], []),
+            ([], [('count', 'uint32_t'), ('bytes', '@bytes[8]', 'count', 'missing')]),
+            ([('capacity', 'uint64_t')], [('count', 'uint32_t'), ('bytes', '@bytes[8]', 'count', 'capacity')]),
+            ([('capacity', 'uint32_t')], [('count', 'uint32_t'), ('bytes', '@bytes[8]', 'count')]),
+        ]
+        for request, reply in cases:
+            with self.subTest(request=request, reply=reply), self.assertRaises(ValueError):
+                self.validate(request, reply)
+
+    def test_bounded_calls_cannot_escape_to_unmanaged_or_interrupted_dispatch(self):
+        for flag in ('UNMANAGED_CALL', 'ALLOW_INTERRUPTIONS', 'XNU_TRAP_CALL', 'PUSH_UNKNOWN_REPLIES'):
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                self.validate(flags=scope['BOUNDED_CALL'] | scope[flag])
+        with self.assertRaises(ValueError):
+            self.validate([('count', 'uint32_t'), ('data', '@bytes[8]', 'count')], flags=0)
+
+    def test_bounded_calls_cannot_serialize_remote_pointers_or_boolean_representations(self):
+        for parameter in (('buffer', 'void*', 'uint64_t'), ('flag', 'bool'), ('size', 'size_t', 'uint64_t')):
+            with self.subTest(parameter=parameter), self.assertRaises(ValueError):
+                self.validate([parameter])
+
+    def test_payloads_are_not_logged_and_basic_errors_own_reply_descriptors(self):
+        for name in ('ReadonlyFilesystemStatus', 'ReadonlyFilesystemOpen', 'ReadonlyFilesystemReadAt'):
+            block = internal.split('class Call::' + name + ':', 1)[1].split('\n\tclass Call::', 1)[0]
+            logs = [line for line in block.splitlines() if 'rpcReplyLog.debug()' in line]
+            self.assertEqual(len(logs), 1)
+            self.assertIn('resultCode', logs[0])
+            for field in ('path=', 'data=', 'writer=', 'uid=', 'size=', 'actual_count='):
+                self.assertNotIn(field, logs[0])
+            self.assertIn('void sendBasicReply(int resultCode) override', block)
+        open_block = internal.split('class Call::ReadonlyFilesystemOpen:', 1)[1].split('class Call::ReadonlyFilesystemReadAt:', 1)[0]
+        self.assertIn('_sendReply(int resultCode, FD writer,', open_block)
+        self.assertLess(open_block.index('reply.pushDescriptor(writer.fd())'), open_block.index('writer.extract()'))
+
+    def test_server_inbox_uses_the_generated_envelope_and_descriptor_bounds(self):
+        server = (root / 'src/server.cpp').read_text()
+        constructor = server.split('DarlingServer::Server::Server(', 1)[1].split('\n{', 1)[0]
+        self.assertIn('_inbox(DSERVER_RPC_CALL_MAX_LENGTH, DSERVER_RPC_CALL_MAX_FD_COUNT)', constructor)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

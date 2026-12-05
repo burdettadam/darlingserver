@@ -171,6 +171,8 @@ namespace DarlingServer {
 	 */
 	class MessageQueue {
 	private:
+		const size_t _receiveBufferSpace;
+		const size_t _receiveDescriptorSpace;
 		std::deque<Message> _messages;
 		// receiveMany()'s receive buffers; a slot is refilled only after its message was taken,
 		// so a round that receives little does not allocate a whole new set of buffers
@@ -181,6 +183,11 @@ namespace DarlingServer {
 		void _notifyIfNotEmpty();
 
 	public:
+		// Immutable per-queue receive bounds. Generic queues retain their old
+		// defaults; the Server inbox uses the generated RPC envelope maxima.
+		explicit MessageQueue(size_t receiveBufferSpace = 256, size_t receiveDescriptorSpace = 4):
+			_receiveBufferSpace(receiveBufferSpace), _receiveDescriptorSpace(receiveDescriptorSpace) {}
+
 		void setMessageArrivalNotificationCallback(std::function<void()> messageArrivalNotificationCallback);
 
 		void push(Message&& message);

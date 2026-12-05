@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import os
+import re
 import sys
 from collections import OrderedDict
 import textwrap
@@ -16,6 +17,7 @@ XNU_BSD_TRAP_CALL      = XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX |
 UNMANAGED_CALL         = 1 << 6
 ALLOW_INTERRUPTIONS    = 1 << 7
 PUSH_UNKNOWN_REPLIES   = 1 << 8
+BOUNDED_CALL          = 1 << 9
 
 # NOTE: in Python 3.7+, we can rely on dictionaries having their items in insertion order.
 #       unfortunately, we can't expect everyone building Darling to have Python 3.7+ installed.
@@ -50,6 +52,12 @@ calls = [
 	# it will be treated as an `int` type-wise, but the RPC wrappers will perform some additional work on it
 	# to serialize it across the connection. this works bi-directionally (i.e. both the client and server can send and receive FDs).
 	# the resulting descriptor received on the other end (in either client or server) will behave like a `dup()`ed descriptor.
+	# `@bytes[N]` is a fixed inline uint8_t array, with 1 <= N <= 4096. Its third
+	# tuple member names an earlier uint32_t length in the same body. A reply
+	# array also names a uint32_t request capacity as its fourth member. The
+	# public wrapper takes a byte pointer, never a remotely addressed pointer.
+	# Only BOUNDED_CALL accepts arrays; it checks lengths, zero tails and exact
+	# envelopes, keeps outputs private until validation, and never logs payloads.
 	#
 	# FLAGS:
 	#   XNU_TRAP_CALL
@@ -99,6 +107,11 @@ calls = [
 	#     the way this works is that calls with this flag allocate enough space in the reply buffer to hold all possible replies;
 	#     if they receive an unexpected reply, they push it back to the server. the server then holds on to the reply
 	#     and re-sends it when appropriate (e.g. for interrupt_enter, that's after interrupt_exit is called).
+	#   BOUNDED_CALL
+	#     a managed, fixed-envelope call with canonical zero padding, mandatory
+	#     ancillary descriptors on success, and zero/absent outputs on failure.
+	#     It supplies a basic error reply even when there are output parameters.
+	#     Existing calls do not acquire these stricter matched-runtime rules.
 	#
 	# TODO: we should probably add a class for these calls (so it's more readable).
 	#       we could even create a DSL (à-la-MIG), but that's probably overkill since
@@ -1030,6 +1043,35 @@ calls = [
 		('process_identity', 'uint64_t'),
 		('exec_attempt', 'uint64_t'),
 	], []),
+	# Authenticated native transport only. No public Darwin syscall wrapper is
+	# activated by these calls, and no selected backing descriptor crosses them.
+	('readonly_filesystem_status', [], [
+		('protocol_version', 'uint32_t'),
+		('path_capacity', 'uint32_t'),
+		('read_limit', 'uint32_t'),
+		('capabilities', 'uint32_t'),
+	], BOUNDED_CALL),
+	('readonly_filesystem_open', [
+		('path_length', 'uint32_t'),
+		('path', '@bytes[4096]', 'path_length'),
+	], [
+		('writer', '@fd'),
+		('kind', 'uint32_t'),
+		('uid', 'uint32_t'),
+		('gid', 'uint32_t'),
+		('mode', 'uint32_t'),
+		('size', 'uint64_t'),
+		('links', 'uint64_t'),
+		('content_revision', 'uint64_t'),
+	], BOUNDED_CALL),
+	('readonly_filesystem_read_at', [
+		('writer', '@fd'),
+		('offset', 'uint64_t'),
+		('requested_count', 'uint32_t'),
+	], [
+		('actual_count', 'uint32_t'),
+		('data', '@bytes[4096]', 'actual_count', 'requested_count'),
+	], BOUNDED_CALL),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
@@ -1044,11 +1086,25 @@ ALLOWED_PRIVATE_TYPES = [
 	'uint64_t',
 ]
 
+def inline_bytes_capacity(param_tuple):
+	type_str = param_tuple[1].strip()
+	if not type_str.startswith('@bytes'):
+		return None
+	match = re.fullmatch(r'@bytes\[([1-9][0-9]*)\]', type_str)
+	if not match or not 1 <= int(match[1]) <= 4096:
+		raise ValueError('Invalid inline byte capacity: ' + type_str)
+	return int(match[1])
+
+def is_inline_bytes(param_tuple):
+	return inline_bytes_capacity(param_tuple) is not None
+
 def parse_type(param_tuple, is_public):
 	type_str = param_tuple[1].strip()
 
 	if type_str == '@fd':
 		type_str = 'int' if is_public else 'int32_t'
+	elif is_inline_bytes(param_tuple):
+		return 'uint8_t'
 	else:
 		if not is_public and len(param_tuple) > 2:
 			type_str = param_tuple[2].strip()
@@ -1077,6 +1133,47 @@ def alignment_str_for_type(type):
 
 def is_fd(param_tuple):
 	return param_tuple[1] == '@fd'
+
+def public_parameter(param, output=False):
+	if is_inline_bytes(param):
+		return ('uint8_t* out_' if output else 'const uint8_t* ') + param[0]
+	return parse_type(param, True) + ('* out_' if output else ' ') + param[0]
+
+def private_member(param):
+	type_name = parse_type(param, False)
+	if is_inline_bytes(param):
+		return type_name + ' ' + param[0] + '[' + str(inline_bytes_capacity(param)) + ']'
+	return type_name + ' ' + param[0] + alignment_str_for_type(type_name)
+
+def validate_calls(definitions):
+	for call in definitions:
+		flags = call[3] if len(call) >= 4 else 0
+		bounded = (flags & BOUNDED_CALL) != 0
+		if bounded and flags != BOUNDED_CALL:
+			raise ValueError('Bounded calls must be managed and atomic: ' + call[0])
+		request = {param[0]: param for param in call[1]}
+		for output, parameters in enumerate(call[1:3]):
+			previous = {}
+			array_lengths = set()
+			for param in parameters:
+				if param[0] in previous:
+					raise ValueError('Duplicate parameter: ' + param[0])
+				if is_inline_bytes(param):
+					if not bounded or len(param) != (4 if output else 3):
+						raise ValueError('Inline bytes require a bounded call and explicit lengths')
+					if param[2] not in previous or previous[param[2]][1:] != ('uint32_t',):
+						raise ValueError('Inline length must be an earlier uint32_t scalar')
+					if param[2] in array_lengths:
+						raise ValueError('Inline arrays cannot share a length')
+					array_lengths.add(param[2])
+					if output and (param[3] not in request or request[param[3]][1:] != ('uint32_t',)):
+						raise ValueError('Inline reply requires a uint32_t request capacity')
+				elif bounded and not (is_fd(param) or (len(param) == 2 and param[1] in ALLOWED_PRIVATE_TYPES and param[1] != 'bool')):
+					raise ValueError('Bounded calls cannot serialize remote pointers or custom scalar types')
+				parse_type(param, False)
+				previous[param[0]] = param
+
+validate_calls(calls)
 
 if len(sys.argv) < 5:
 	sys.exit("Usage: " + sys.argv[0] + " <public-header-path> <internal-header-path> <library-source-path> <library-import>")
@@ -1127,6 +1224,7 @@ public_header.write("""\
 #define _DARLINGSERVER_API_H_
 
 #include <sys/types.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -1390,11 +1488,31 @@ static bool dserver_rpc_received_reply_matches(const void* data, size_t size, si
 for call in calls:
 	call_name = call[0]
 	fd_parameters = [param for param in call[2] if is_fd(param)]
+	bounded = ((call[3] if len(call) >= 4 else 0) & BOUNDED_CALL) != 0
 	library_source.write("    case dserver_callnum_" + call_name + ": {\n")
 	library_source.write("        if (size != sizeof(dserver_rpc_reply_" + call_name + "_t)) return false;\n")
-	if fd_parameters:
+	if fd_parameters or bounded:
 		library_source.write("        dserver_rpc_reply_" + call_name + "_t reply;\n")
 		library_source.write("        dserver_rpc_hooks_memcpy(&reply, data, sizeof(reply));\n")
+	if bounded:
+		library_source.write("        if (header.code > 0) return false;\n")
+		library_source.write("        if (received_count != (header.code == 0 ? " + str(len(fd_parameters)) + "U : 0U)) return false;\n")
+		library_source.write("        dserver_rpc_reply_" + call_name + "_t canonical;\n")
+		library_source.write("        dserver_rpc_bounded_clear(&canonical, sizeof(canonical));\n")
+		library_source.write("        canonical.header = header;\n")
+		fd_index = 0
+		for param in call[2]:
+			name = param[0]
+			if is_fd(param):
+				library_source.write("        canonical.body." + name + " = header.code == 0 ? " + str(fd_index) + " : -1;\n")
+				fd_index += 1
+			elif is_inline_bytes(param):
+				library_source.write("        if (reply.body." + param[2] + " > " + str(inline_bytes_capacity(param)) + "U) return false;\n")
+				library_source.write("        if (header.code == 0) dserver_rpc_hooks_memcpy(canonical.body." + name + ", reply.body." + name + ", reply.body." + param[2] + ");\n")
+			else:
+				library_source.write("        if (header.code == 0) canonical.body." + name + " = reply.body." + name + ";\n")
+		library_source.write("        return dserver_rpc_bounded_bytes_equal(data, &canonical, sizeof(canonical));\n")
+	elif fd_parameters:
 		library_source.write("        const int32_t indices[] = {" + ", ".join("reply.body." + param[0] for param in fd_parameters) + "};\n")
 		library_source.write("        return dserver_rpc_reply_indices_match(indices, sizeof(indices) / sizeof(indices[0]), received_count);\n")
 	else:
@@ -1453,6 +1571,7 @@ for call in calls:
 	call_parameters = call[1]
 	reply_parameters = call[2]
 	flags = call[3] if len(call) >= 4 else 0
+	bounded = (flags & BOUNDED_CALL) != 0
 	camel_name = to_camel_case(call_name)
 	fd_count_in_reply = 0
 
@@ -1520,15 +1639,28 @@ for call in calls:
 		if is_fd(param):
 			fd_count_in_reply += 1
 
-		internal_header.write(", " + parse_type(param, False) + " " + param_name)
+		if is_inline_bytes(param):
+			internal_header.write(", const uint8_t* " + param_name)
+		elif bounded and is_fd(param):
+			internal_header.write(", FD " + param_name)
+		else:
+			internal_header.write(", " + parse_type(param, False) + " " + param_name)
 	internal_header.write(") { \\\n")
+	if bounded:
+		internal_header.write("\t\t\tif (resultCode > 0) throw std::invalid_argument(\"Invalid bounded reply status\"); \\\n")
+		for param in reply_parameters:
+			if is_inline_bytes(param):
+				internal_header.write("\t\t\tif (resultCode == 0 && (" + param[2] + " > " + str(inline_bytes_capacity(param)) + "U || (" + param[2] + " != 0 && !" + param[0] + "))) throw std::invalid_argument(\"Invalid bounded reply length\"); \\\n")
+			elif is_fd(param):
+				internal_header.write("\t\t\tif (resultCode == 0 && !" + param[0] + ") throw std::invalid_argument(\"Missing bounded reply descriptor\"); \\\n")
 
 	internal_header.write("\t\t\trpcReplyLog.debug() << \"Replying to call #\" << dserver_callnum_" + call_name + " << \" (dserver_callnum_" + call_name + ") from PID \" << _header.pid << \", TID \" << _header.tid << \" with result code \" << resultCode ")
 
 	for param in reply_parameters:
 		param_name = param[0]
 
-		internal_header.write("<< \", " + param_name + "=\" << " + param_name + " ")
+		if not bounded:
+			internal_header.write("<< \", " + param_name + "=\" << " + param_name + " ")
 
 	internal_header.write("<< rpcReplyLog.endLog; \\\n")
 
@@ -1540,19 +1672,32 @@ for call in calls:
 		replyStruct->header.number = dserver_callnum_{0}; \\
 		replyStruct->header.code = resultCode; \\
 		"""), '\t\t\t').format(call_name))
+	if bounded and reply_parameters:
+		internal_header.write("\t\t\tdserver_rpc_bounded_clear(&replyStruct->body, sizeof(replyStruct->body)); \\\n")
 
 	fd_index = 0
 	for param in reply_parameters:
 		param_name = param[0]
 		val = param_name
 
+		if bounded and is_fd(param):
+			internal_header.write("\t\t\treplyStruct->body." + param_name + " = -1; \\\n")
+			internal_header.write("\t\t\tif (resultCode == 0) { \\\n")
+			internal_header.write("\t\t\t\treply.pushDescriptor(" + param_name + ".fd()); \\\n")
+			internal_header.write("\t\t\t\t" + param_name + ".extract(); \\\n")
+			internal_header.write("\t\t\t\treplyStruct->body." + param_name + " = fdIndex++; \\\n")
+			internal_header.write("\t\t\t} \\\n")
+			continue
+		if is_inline_bytes(param):
+			internal_header.write("\t\t\tif (resultCode == 0) for (uint32_t index = 0; index < " + param[2] + "; ++index) replyStruct->body." + param_name + "[index] = " + param_name + "[index]; \\\n")
+			continue
 		if is_fd(param):
 			val = "((" + param_name + " >= 0) ? (fdIndex++) : (-1))"
 			internal_header.write("\t\t\tif (" + param_name + " >= 0) { \\\n")
 			internal_header.write("\t\t\t\treply.pushDescriptor(" + param_name + "); \\\n")
 			internal_header.write("\t\t\t} \\\n")
 
-		internal_header.write("\t\t\treplyStruct->body." + param_name + " = " + val + "; \\\n")
+		internal_header.write("\t\t\t" + ("if (resultCode == 0) " if bounded else "") + "replyStruct->body." + param_name + " = " + val + "; \\\n")
 	internal_header.write("\t\t\tif (auto thread = _thread.lock()) { \\\n")
 	internal_header.write("\t\t\t\tthread->pushCallReply(shared_from_this(), std::move(reply)); \\\n")
 	internal_header.write("\t\t\t} else { \\\n")
@@ -1560,10 +1705,11 @@ for call in calls:
 	internal_header.write("\t\t\t} \\\n")
 	internal_header.write("\t\t}; \\\n")
 
-	if len(reply_parameters) == 0:
+	if len(reply_parameters) == 0 or bounded:
 		internal_header.write("\tpublic: \\\n")
 		internal_header.write("\t\tvoid sendBasicReply(int resultCode) override { \\\n")
-		internal_header.write("\t\t\t_sendReply(resultCode); \\\n")
+		arguments = ''.join(', ' + ('FD()' if is_fd(param) else 'nullptr' if is_inline_bytes(param) else '0') for param in reply_parameters)
+		internal_header.write("\t\t\t_sendReply(resultCode" + arguments + "); \\\n")
 		internal_header.write("\t\t}; \\\n")
 
 	if (flags & XNU_TRAP_CALL) != 0:
@@ -1748,6 +1894,7 @@ for call in calls:
 	fd_count_in_call = 0
 	fd_count_in_reply = 0
 	flags = call[3] if len(call) >= 4 else 0
+	bounded = (flags & BOUNDED_CALL) != 0
 
 	# define the RPC call body structure
 	if len(call_parameters) > 0:
@@ -1759,8 +1906,7 @@ for call in calls:
 			if is_fd(param):
 				fd_count_in_call += 1
 
-			parsed_type = parse_type(param, False)
-			public_header.write("\t" + parsed_type + " " + param_name + alignment_str_for_type(parsed_type) + ";\n")
+			public_header.write("\t" + private_member(param) + ";\n")
 		public_header.write("};\n")
 
 	# define the RPC call structure
@@ -1783,8 +1929,7 @@ for call in calls:
 			if is_fd(param):
 				fd_count_in_reply += 1
 
-			parsed_type = parse_type(param, False)
-			public_header.write("\t" + parsed_type + " " + param_name + alignment_str_for_type(parsed_type) + ";\n")
+			public_header.write("\t" + private_member(param) + ";\n")
 		public_header.write("};\n")
 
 	# define the RPC reply structure
@@ -1804,7 +1949,7 @@ for call in calls:
 		param_name = param[0]
 
 		tmp = ", "
-		tmp += parse_type(param, True) + " " + param_name
+		tmp += public_parameter(param)
 		public_header.write(tmp)
 		library_source.write(tmp)
 
@@ -1812,43 +1957,63 @@ for call in calls:
 		param_name = param[0]
 
 		tmp = ", "
-		tmp += parse_type(param, True) + "* out_" + param_name
+		tmp += public_parameter(param, output=True)
 		public_header.write(tmp)
 		library_source.write(tmp)
 	public_header.write(");\n\n")
 	library_source.write(") {\n")
 
 	# define the RPC call wrapper function
-	library_source.write(textwrap.indent(textwrap.dedent("""\
-		dserver_rpc_call_{0}_t call = {{
-			.header = {{
-				.architecture = dserver_rpc_hooks_get_architecture(),
-				.pid = dserver_rpc_hooks_get_pid(),
-				.tid = dserver_rpc_hooks_get_tid(),
-				.number = dserver_callnum_{0},
-			}},
-		"""), '\t').format(call_name))
-
-	if len(call_parameters) > 0:
-		library_source.write("\t\t.body = {\n")
+	if bounded:
+		for param in call_parameters:
+			if is_inline_bytes(param):
+				library_source.write("\tif (" + param[2] + " > " + str(inline_bytes_capacity(param)) + "U || (" + param[2] + " != 0 && !" + param[0] + ")) return dserver_rpc_hooks_get_bad_message_status();\n")
+			elif is_fd(param):
+				library_source.write("\tif (" + param[0] + " < 0) return dserver_rpc_hooks_get_bad_message_status();\n")
+		for param in reply_parameters:
+			if is_inline_bytes(param):
+				library_source.write("\tif (" + param[3] + " > " + str(inline_bytes_capacity(param)) + "U || (" + param[3] + " != 0 && !out_" + param[0] + ")) return dserver_rpc_hooks_get_bad_message_status();\n")
+		library_source.write("\tdserver_rpc_call_" + call_name + "_t call;\n")
+		library_source.write("\tdserver_rpc_bounded_clear(&call, sizeof(call));\n")
+		library_source.write("\tcall.header.architecture = dserver_rpc_hooks_get_architecture();\n")
+		library_source.write("\tcall.header.pid = dserver_rpc_hooks_get_pid();\n")
+		library_source.write("\tcall.header.tid = dserver_rpc_hooks_get_tid();\n")
+		library_source.write("\tcall.header.number = dserver_callnum_" + call_name + ";\n")
 		fd_index = 0
 		for param in call_parameters:
 			param_name = param[0]
-			val = param_name
-
-			if is_fd(param):
-				val = "(" + param_name + " < 0) ? -1 : " + str(fd_index)
+			if is_inline_bytes(param):
+				library_source.write("\tif (" + param[2] + " != 0) dserver_rpc_hooks_memcpy(call.body." + param_name + ", " + param_name + ", " + param[2] + ");\n")
+			elif is_fd(param):
+				library_source.write("\tcall.body." + param_name + " = " + str(fd_index) + ";\n")
 				fd_index += 1
-
-			# On recent versions of clang, the compiler will throw out an error if there is
-			# a mismatch with certain integer types.
-			if len(param) > 2:
-				val = "(" + param[2] + ")" + val
-
-			library_source.write("\t\t\t." + param_name + " = " + val + ",\n")
-		library_source.write("\t\t},\n")
-
-	library_source.write("\t};\n")
+			else:
+				library_source.write("\tcall.body." + param_name + " = " + param_name + ";\n")
+	else:
+		library_source.write(textwrap.indent(textwrap.dedent("""\
+			dserver_rpc_call_{0}_t call = {{
+				.header = {{
+					.architecture = dserver_rpc_hooks_get_architecture(),
+					.pid = dserver_rpc_hooks_get_pid(),
+					.tid = dserver_rpc_hooks_get_tid(),
+					.number = dserver_callnum_{0},
+				}},
+			"""), '\t').format(call_name))
+		if len(call_parameters) > 0:
+			library_source.write("\t\t.body = {\n")
+			fd_index = 0
+			for param in call_parameters:
+				param_name = param[0]
+				val = param_name
+				if is_fd(param):
+					val = "(" + param_name + " < 0) ? -1 : " + str(fd_index)
+					fd_index += 1
+				# Keep existing public/private scalar conversion unchanged.
+				if len(param) > 2:
+					val = "(" + param[2] + ")" + val
+				library_source.write("\t\t\t." + param_name + " = " + val + ",\n")
+			library_source.write("\t\t},\n")
+		library_source.write("\t};\n")
 	library_source.write("\tunion {\n")
 	library_source.write("\t\tdserver_rpc_reply_" + call_name + "_t reply;\n")
 	library_source.write("\t\tdserver_s2c_call_t s2c;\n")
@@ -1871,6 +2036,10 @@ for call in calls:
 	library_source.write("\tchar controlbuf[DSERVER_RPC_HOOKS_CMSG_SPACE(sizeof(fds))];\n")
 	library_source.write("\tint received_fds[sizeof(controlbuf) / sizeof(int)];\n")
 	library_source.write("\tsize_t received_fd_count;\n")
+	if bounded:
+		library_source.write("\tdserver_rpc_bounded_clear(&reply_msg, sizeof(reply_msg));\n")
+		library_source.write("\tdserver_rpc_bounded_clear(controlbuf, sizeof(controlbuf));\n")
+		library_source.write("\tdserver_rpc_bounded_clear(fds, sizeof(fds));\n")
 
 	if fd_count_in_call > 0:
 		library_source.write("\tvalid_fd_count = 0;\n")
@@ -2032,6 +2201,21 @@ for call in calls:
 	library_source.write("\t\treturn dserver_rpc_hooks_get_bad_message_status();\n")
 	library_source.write("\t}\n\n")
 
+	if bounded:
+		for param in reply_parameters:
+			if not is_inline_bytes(param):
+				continue
+			library_source.write("\tif (reply_msg.reply.body." + param[2] + " > " + param[3] + ") {\n")
+			library_source.write("\t\tdserver_rpc_close_received_fds(received_fds, received_fd_count);\n")
+			library_source.write("\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
+			library_source.write("\t\treturn dserver_rpc_hooks_get_bad_message_status();\n")
+			library_source.write("\t}\n")
+		library_source.write("\tif (reply_msg.reply.header.code != 0) {\n")
+		library_source.write("\t\tdserver_rpc_close_received_fds(received_fds, received_fd_count);\n")
+		library_source.write("\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
+		library_source.write("\t\treturn reply_msg.reply.header.code;\n")
+		library_source.write("\t}\n\n")
+
 	for param in reply_parameters:
 		param_name = param[0]
 
@@ -2039,6 +2223,10 @@ for call in calls:
 			library_source.write("\tif (out_" + param_name + ") {\n")
 			library_source.write("\t\t*out_" + param_name + " = (reply_msg.reply.body." + param_name + " >= 0) ? received_fds[reply_msg.reply.body." + param_name + "] : -1;\n")
 			library_source.write("\t\tif (reply_msg.reply.body." + param_name + " >= 0) received_fds[reply_msg.reply.body." + param_name + "] = -1;\n")
+			library_source.write("\t}\n")
+		elif is_inline_bytes(param):
+			library_source.write("\tif (out_" + param_name + " && reply_msg.reply.body." + param[2] + " != 0) {\n")
+			library_source.write("\t\tdserver_rpc_hooks_memcpy(out_" + param_name + ", reply_msg.reply.body." + param_name + ", reply_msg.reply.body." + param[2] + ");\n")
 			library_source.write("\t}\n")
 		else:
 			library_source.write("\tif (out_" + param_name + ") {\n")
@@ -2066,7 +2254,7 @@ for call in calls:
 			tmp = ""
 		else:
 			tmp = ", "
-		tmp += parse_type(param, True) + " " + param_name
+		tmp += public_parameter(param)
 		public_header.write(tmp)
 		library_source.write(tmp)
 
@@ -2078,7 +2266,7 @@ for call in calls:
 			tmp = ""
 		else:
 			tmp = ", "
-		tmp += parse_type(param, True) + "* out_" + param_name
+		tmp += public_parameter(param, output=True)
 		public_header.write(tmp)
 		library_source.write(tmp)
 	public_header.write(");\n\n")
@@ -2109,21 +2297,80 @@ for call in calls:
 
 	library_source.write("};\n\n")
 
-public_header.write("// we don't care about multiple evaluation here\n")
-public_header.write("#define dserver_rpc_helper_max(a, b) (((b) > (a)) ? (b) : (a))\n\n")
+public_header.write("""\
+/* Matched-runtime bounded envelopes use initialized bytes, including padding.
+ * These helpers do not dereference remotely supplied addresses. */
+static inline void dserver_rpc_bounded_clear(void* destination, size_t size) {
+    unsigned char* bytes = (unsigned char*)destination;
+    for (size_t index = 0; index < size; ++index) bytes[index] = 0;
+}
+static inline bool dserver_rpc_bounded_bytes_equal(const void* first, const void* second, size_t size) {
+    const unsigned char* left = (const unsigned char*)first;
+    const unsigned char* right = (const unsigned char*)second;
+    for (size_t index = 0; index < size; ++index) if (left[index] != right[index]) return false;
+    return true;
+}
 
-curr_call_len_str = "0"
-curr_reply_len_str = "0"
+/* Invoke after the common call header is available, before registry changes or
+ * descriptor extraction. Old call envelopes retain their existing rules. */
+static inline bool dserver_rpc_is_bounded_call(dserver_callnum_t number) {
+    switch (number) {
+""")
 for call in calls:
-	call_name = call[0]
-	call_parameters = call[1]
-	reply_parameters = call[2]
-	flags = call[3] if len(call) >= 4 else 0
-	curr_call_len_str = "(dserver_rpc_helper_max(sizeof(dserver_rpc_call_" + call_name + "_t), " + curr_call_len_str + "))"
-	curr_reply_len_str = "(dserver_rpc_helper_max(sizeof(dserver_rpc_reply_" + call_name + "_t), " + curr_reply_len_str + "))"
+	if ((call[3] if len(call) >= 4 else 0) & BOUNDED_CALL) != 0:
+		public_header.write("    case dserver_callnum_" + call[0] + ":\n")
+public_header.write("""\
+        return true;
+    default:
+        return false;
+    }
+}
+static inline bool dserver_rpc_bounded_request_valid(dserver_callnum_t number,
+        const void* data, size_t size, size_t descriptor_count) {
+    switch (number) {
+""")
+for call in calls:
+	if ((call[3] if len(call) >= 4 else 0) & BOUNDED_CALL) == 0:
+		continue
+	name = call[0]
+	public_header.write("    case dserver_callnum_" + name + ": {\n")
+	public_header.write("        if (!data || size != sizeof(dserver_rpc_call_" + name + "_t) || descriptor_count != " + str(sum(is_fd(param) for param in call[1])) + "U) return false;\n")
+	public_header.write("        dserver_rpc_call_" + name + "_t request, canonical;\n")
+	public_header.write("        for (size_t index = 0; index < sizeof(request); ++index) ((unsigned char*)&request)[index] = ((const unsigned char*)data)[index];\n")
+	public_header.write("        dserver_rpc_bounded_clear(&canonical, sizeof(canonical));\n")
+	public_header.write("        for (size_t index = 0; index < sizeof(request.header); ++index) ((unsigned char*)&canonical.header)[index] = ((const unsigned char*)&request.header)[index];\n")
+	fd_index = 0
+	for param in call[1]:
+		if is_inline_bytes(param):
+			public_header.write("        if (request.body." + param[2] + " > " + str(inline_bytes_capacity(param)) + "U) return false;\n")
+			public_header.write("        for (uint32_t index = 0; index < request.body." + param[2] + "; ++index) canonical.body." + param[0] + "[index] = request.body." + param[0] + "[index];\n")
+		elif is_fd(param):
+			public_header.write("        canonical.body." + param[0] + " = " + str(fd_index) + ";\n")
+			fd_index += 1
+		else:
+			public_header.write("        canonical.body." + param[0] + " = request.body." + param[0] + ";\n")
+	for param in call[2]:
+		if is_inline_bytes(param):
+			public_header.write("        if (request.body." + param[3] + " > " + str(inline_bytes_capacity(param)) + "U) return false;\n")
+	public_header.write("        return dserver_rpc_bounded_bytes_equal(data, &canonical, sizeof(canonical));\n")
+	public_header.write("    }\n")
+public_header.write("""\
+    default:
+        return true;
+    }
+}
 
-public_header.write("#define DSERVER_RPC_CALL_MAX_LENGTH " + curr_call_len_str + "\n")
-public_header.write("#define DSERVER_RPC_REPLY_MAX_LENGTH " + curr_reply_len_str + "\n")
+""")
+
+public_header.write("/* Storage bounds include any union alignment padding. Exact wire sizes\n")
+public_header.write(" * remain those of the individual call/reply structures. A storage union\n")
+public_header.write(" * keeps each bound a constant expression without repeated macro expansion. */\n")
+for direction in ('call', 'reply'):
+	public_header.write("union dserver_rpc_" + direction + "_storage {\n")
+	for call in calls:
+		public_header.write("\tdserver_rpc_" + direction + "_" + call[0] + "_t " + call[0] + ";\n")
+	public_header.write("};\n")
+	public_header.write("#define DSERVER_RPC_" + direction.upper() + "_MAX_LENGTH (sizeof(union dserver_rpc_" + direction + "_storage))\n")
 public_header.write("#define DSERVER_RPC_CALL_MAX_FD_COUNT " + str(max_call_fd_count) + "\n")
 public_header.write("#define DSERVER_RPC_REPLY_MAX_FD_COUNT " + str(max_reply_fd_count) + "\n\n")
 

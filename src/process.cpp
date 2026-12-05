@@ -731,6 +731,13 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 
 int DarlingServer::Process::noteExecCheckout(ExecAttemptID& attempt, int imageFD) {
 	if (imageFD < -1) return -EINVAL;
+	{
+		std::shared_lock lock(_rwlock);
+		if (_dead) return -ESRCH;
+		// Selected readonly transport has no image-inheritance contract.
+		// Refuse before pinning a source or publishing any attempt state.
+		if (_hasSelectedStartupFilesystemLocked()) return -EOPNOTSUPP;
+	}
 	std::shared_ptr<Filesystem::ReadableObject> image;
 	if (imageFD >= 0) {
 		Filesystem::ReadableObject prepared;
@@ -745,6 +752,7 @@ int DarlingServer::Process::noteExecCheckout(ExecAttemptID& attempt, int imageFD
 	std::unique_lock lock(_rwlock);
 
 	if (_dead) return -ESRCH;
+	if (_hasSelectedStartupFilesystemLocked()) return -EOPNOTSUPP;
 	if (_activeExecAttempt != 0) return -EBUSY;
 	// Saturate instead of wrapping and reusing a live or retired callback ID.
 	if (_lastExecAttempt == std::numeric_limits<ExecAttemptID>::max()) return -EOVERFLOW;

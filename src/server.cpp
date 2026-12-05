@@ -18,6 +18,7 @@
  */
 
 #include <cstdint>
+#include <cstdio>
 #include <algorithm>
 #include <darlingserver/server.hpp>
 #include <sys/socket.h>
@@ -643,6 +644,7 @@ DarlingServer::Server::Server(std::string prefix, Filesystem::StartupDirectories
 	_startupFilesystem(std::move(startupDirectories), std::move(protectedGeneration),
 		std::move(composefsGeneration), DARLING_GUEST_METADATA_PATH, startupChild),
 	_socketPath(_prefix + "/.darlingserver.sock"),
+	_inbox(DSERVER_RPC_CALL_MAX_LENGTH, DSERVER_RPC_CALL_MAX_FD_COUNT),
 	_workQueue(std::bind(&Server::_worker, this, std::placeholders::_1))
 {
 	sharedInstancePointer = this;
@@ -970,14 +972,18 @@ void DarlingServer::Server::postThreadWake(const std::shared_ptr<PreparedThread>
 	_workQueue.pushPrepared(wake);
 }
 
-static void reserveMonitorSlot(std::vector<std::shared_ptr<DarlingServer::Monitor>>& monitors) {
-	if (monitors.size() < monitors.capacity()) return;
+static void reserveMonitorSlot(std::vector<std::shared_ptr<DarlingServer::Monitor>>& monitors, size_t required = 0) {
 	const auto capacity = monitors.capacity();
 	const auto maximum = monitors.max_size();
-	if (capacity == maximum) throw std::length_error("Monitor registry capacity exhausted");
+	if (required == 0) {
+		if (monitors.size() == maximum) throw std::length_error("Monitor registry capacity exhausted");
+		required = monitors.size() + 1;
+	}
+	if (required > maximum) throw std::length_error("Monitor registry capacity exhausted");
+	if (capacity >= required) return;
 	// Grow geometrically without overflowing size_t or exceeding max_size.
 	const auto next = capacity == 0 ? 1 : capacity <= maximum / 2 ? capacity * 2 : maximum;
-	monitors.reserve(next);
+	monitors.reserve(std::max(required, next));
 };
 
 void DarlingServer::Server::addMonitor(std::shared_ptr<Monitor> monitor) {
@@ -988,6 +994,14 @@ void DarlingServer::Server::addMonitor(std::shared_ptr<Monitor> monitor) {
 	// epoll changes state; a failed allocation must leave no registration.
 	std::unique_lock monitorLock(monitor->_lock);
 	reserveMonitorSlot(_monitors);
+	const auto maximum = _monitorsWaitingToDie.max_size();
+	if (_monitorsWaitingToDie.size() == maximum ||
+		_monitors.size() > maximum - _monitorsWaitingToDie.size() - 1)
+		throw std::length_error("Monitor retirement capacity exhausted");
+	// Any live monitor can retire before the event batch releases old ones.
+	// Reserve the whole transfer here, before native publication, so cleanup
+	// itself needs no allocation even under memory pressure.
+	reserveMonitorSlot(_monitorsWaitingToDie, _monitorsWaitingToDie.size() + _monitors.size() + 1);
 
 	struct epoll_event settings{};
 	settings.data.ptr = monitor.get();
@@ -1010,9 +1024,10 @@ void DarlingServer::Server::removeMonitor(std::shared_ptr<Monitor> monitor) {
 		if (position == _monitors.end()) return;
 
 		std::unique_lock monitorLock(monitor->_lock);
-		// Deferred ownership is necessary for raw event pointers already
-		// returned by epoll_wait. Make its only allocation before epoll DEL.
-		reserveMonitorSlot(_monitorsWaitingToDie);
+		// Registration reserved enough deferred slots for every live monitor.
+		// Keep the batch lifetime without allocating during final retirement.
+		if (_monitorsWaitingToDie.size() == _monitorsWaitingToDie.capacity())
+			throw std::logic_error("Monitor retirement capacity invariant violated");
 		if (epoll_ctl(_epollFD, EPOLL_CTL_DEL, monitor->_fd->fd(), NULL) < 0) {
 			throw std::system_error(errno, std::generic_category(), "Failed to remove descriptor from epoll context");
 		}
@@ -1027,6 +1042,17 @@ void DarlingServer::Server::removeMonitor(std::shared_ptr<Monitor> monitor) {
 	// force an event loop wakeup (so the removal can be finalized as soon as possible)
 	eventfd_write(_wakeupFD, 1);
 };
+
+void DarlingServer::Server::retireMonitor(std::shared_ptr<Monitor> monitor) noexcept {
+	try { removeMonitor(std::move(monitor)); }
+	catch (...) {
+		// A live foreign writer can indefinitely delay HUP. Silently retaining
+		// its reader after Process/image revocation would leak server state.
+		// This fixed diagnostic carries no path, credentials or file payload.
+		std::fputs("darlingserver: fatal monitor retirement failure\n", stderr);
+		std::terminate();
+	}
+}
 
 DarlingServer::Monitor::Monitor(std::shared_ptr<FD> descriptor, Event events, bool edgeTriggered, bool oneshot, std::function<void(std::shared_ptr<Monitor>, Event)> callback):
 	_fd(descriptor),

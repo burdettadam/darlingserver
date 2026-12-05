@@ -1,7 +1,7 @@
 // Actual native Server/Process/Thread integration, with generated RPC wrappers.
 // The client is ELF, not launchd or a Darwin program. Filesystem observations
-// use the existing internal opaque-handle API from a test-only native observer.
-// No production test entry point, invented open RPC, or substitute object exists.
+// retain the existing internal observer and exercise the real private read-only
+// descriptor transport. No Darwin wrapper or substitute runtime object exists.
 #include <darlingserver/server.hpp>
 #include <darlingserver/process.hpp>
 #include <darlingserver/thread.hpp>
@@ -24,6 +24,7 @@
 #include <iterator>
 #include <linux/capability.h>
 #include <linux/magic.h>
+#include <linux/memfd.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -122,6 +123,174 @@ void expectByte(int descriptor, char expected, int timeout = 15000) {
 }
 void sendByte(int descriptor, char value) {
     require(send(descriptor, &value, 1, MSG_NOSIGNAL) == 1, "send native client phase");
+}
+void sendDescriptor(int socket, char tag, int descriptor) {
+    iovec payload{&tag, 1};
+    alignas(cmsghdr) char ancillary[CMSG_SPACE(sizeof(int))]{};
+    msghdr message{};
+    message.msg_iov = &payload; message.msg_iovlen = 1;
+    message.msg_control = ancillary; message.msg_controllen = sizeof(ancillary);
+    auto* header = CMSG_FIRSTHDR(&message);
+    header->cmsg_level = SOL_SOCKET; header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(header), &descriptor, sizeof(descriptor));
+    require(sendmsg(socket, &message, MSG_NOSIGNAL) == 1, "queue actual native descriptor alias");
+}
+FD receiveDescriptor(int socket, char expected) {
+    pollfd pending{socket, POLLIN, 0};
+    require(poll(&pending, 1, 5000) == 1 && (pending.revents & POLLIN), "bounded descriptor handoff");
+    char tag = 0; iovec payload{&tag, 1};
+    alignas(cmsghdr) char ancillary[CMSG_SPACE(sizeof(int))]{};
+    msghdr message{};
+    message.msg_iov = &payload; message.msg_iovlen = 1;
+    message.msg_control = ancillary; message.msg_controllen = sizeof(ancillary);
+    require(recvmsg(socket, &message, MSG_CMSG_CLOEXEC) == 1 && tag == expected &&
+        !(message.msg_flags & (MSG_CTRUNC | MSG_TRUNC)), "exact native descriptor handoff");
+    auto* header = CMSG_FIRSTHDR(&message);
+    require(header && header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS &&
+        header->cmsg_len == CMSG_LEN(sizeof(int)) && !CMSG_NXTHDR(&message, header),
+        "one explicitly handed-off native descriptor");
+    int descriptor = -1; memcpy(&descriptor, CMSG_DATA(header), sizeof(descriptor));
+    require(descriptor >= 0 && (fcntl(descriptor, F_GETFD) & FD_CLOEXEC), "handoff owns close-on-exec alias");
+    return FD(descriptor);
+}
+
+struct ClientMetadata {
+    uint32_t kind = 0, uid = 0, gid = 0, mode = 0;
+    uint64_t size = 0, links = 0, revision = 0;
+};
+int readonlyOpen(const std::string& path, int& writer, ClientMetadata& metadata) {
+    return dserver_rpc_readonly_filesystem_open(static_cast<uint32_t>(path.size()),
+        reinterpret_cast<const uint8_t*>(path.data()), &writer, &metadata.kind, &metadata.uid,
+        &metadata.gid, &metadata.mode, &metadata.size, &metadata.links, &metadata.revision);
+}
+FD readonlyOpenConfiguration() {
+    int writer = -1; ClientMetadata metadata;
+    okay(readonlyOpen("/private/config", writer, metadata), "actual generated read-only open RPC");
+    FD result(writer);
+    require(writer >= 0 && metadata.kind == 1 && metadata.uid == 999 && metadata.gid == 888 &&
+        metadata.mode == 0 && metadata.size == strlen(configurationBytes) && metadata.links == 1 &&
+        metadata.revision == 1, "RPC returns explicit authored metadata and immutable size");
+    struct stat native{};
+    require(fstat(writer, &native) == 0 && S_ISFIFO(native.st_mode) &&
+        (fcntl(writer, F_GETFL) & O_ACCMODE) == O_WRONLY && (fcntl(writer, F_GETFD) & FD_CLOEXEC),
+        "read-only RPC exports only an inert close-on-exec pipe writer");
+    char inaccessible = 0; errno = 0;
+    require(read(writer, &inaccessible, 1) == -1 && errno == EBADF,
+        "native lease cannot read private backing bytes");
+    return result;
+}
+void readonlyRead(int writer, uint64_t offset, uint32_t requested, const std::string& expected) {
+    std::array<uint8_t, 4096> output; output.fill(0xa7);
+    uint32_t actual = 0x6f6f6f6f;
+    okay(dserver_rpc_readonly_filesystem_read_at(writer, offset, requested, &actual, output.data()),
+        "actual generated bounded read-at RPC");
+    require(actual == expected.size() && actual <= requested &&
+        std::equal(expected.begin(), expected.end(), output.begin()) &&
+        std::all_of(output.begin() + actual, output.end(), [](uint8_t value) { return value == 0xa7; }),
+        "read-at returns exact bytes and leaves unused output unchanged");
+}
+void readonlyReadRefused(int writer, uint64_t offset, uint32_t requested, int expected) {
+    std::array<uint8_t, 4096> output; output.fill(0xa7);
+    uint32_t actual = 0x6f6f6f6f;
+    const int result = dserver_rpc_readonly_filesystem_read_at(writer, offset, requested, &actual, output.data());
+    require(result == -expected, ("read-at refusal: received " + std::to_string(result) +
+        ", expected " + std::to_string(-expected)).c_str());
+    require(actual == 0x6f6f6f6f && std::all_of(output.begin(), output.end(), [](uint8_t value) { return value == 0xa7; }),
+        "refused read-at preserves caller outputs");
+}
+void readonlyOpenRefused(const std::string& path, int expected) {
+    int writer = 7123;
+    ClientMetadata metadata{41, 42, 43, 44, 45, 46, 47};
+    const int result = readonlyOpen(path, writer, metadata);
+    require(result == -expected, ("open refusal: received " + std::to_string(result) +
+        ", expected " + std::to_string(-expected)).c_str());
+    require(writer == 7123 &&
+        metadata.kind == 41 && metadata.uid == 42 && metadata.gid == 43 && metadata.mode == 44 &&
+        metadata.size == 45 && metadata.links == 46 && metadata.revision == 47,
+        "refused open preserves every caller output");
+}
+FD readonlyClientControls() {
+    uint32_t version = 0, path = 0, count = 0, capabilities = 0;
+    okay(dserver_rpc_readonly_filesystem_status(&version, &path, &count, &capabilities),
+        "actual generated selected transport status");
+    require(version == 1 && path == 4096 && count == 4096 && capabilities == 7,
+        "selected read-only protocol advertises only implemented bounded operations");
+    auto lease = readonlyOpenConfiguration();
+    readonlyRead(lease.fd(), 0, 4096, configurationBytes);
+    readonlyRead(lease.fd(), 7, 5, std::string(configurationBytes).substr(7, 5));
+    readonlyRead(lease.fd(), 0, 7, std::string(configurationBytes).substr(0, 7));
+    readonlyRead(lease.fd(), strlen(configurationBytes), 16, "");
+    readonlyRead(lease.fd(), 0, 0, "");
+    // The generated private wrapper rejects an unrepresentable wire count
+    // locally with this native provider's bad-message result.
+    readonlyReadRefused(lease.fd(), 0, 4097, EBADMSG);
+    readonlyReadRefused(lease.fd(), UINT64_MAX, 1, EOVERFLOW);
+    readonlyOpenRefused("private/config", EINVAL);
+    readonlyOpenRefused(std::string("/private/config\0suffix", 22), EINVAL);
+    readonlyOpenRefused(std::string(4096, '/'), ENAMETOOLONG);
+    readonlyOpenRefused("/private/missing", ENOENT);
+    // Native data written to the lifetime pipe cannot become file operations.
+    require(write(lease.fd(), "x", 1) == 1, "lease pipe accepts inert native bytes");
+    readonlyRead(lease.fd(), 0, 4096, configurationBytes);
+
+    // Both native and Mach-O exec checkouts are outside this selected
+    // transport's scope. Refusal precedes any native listener mutation.
+    for (bool macho : {false, true}) {
+        int listener[2]; require(pipe2(listener, O_CLOEXEC) == 0, "exec refusal control pipe");
+        FD reader(listener[0]), writer(listener[1]);
+        const int flags = fcntl(reader.fd(), F_GETFL);
+        uint64_t attempt = 71, processIdentity = 72;
+        require(flags >= 0 && !(flags & O_NONBLOCK) &&
+            dserver_rpc_checkout(reader.fd(), macho, -1, &attempt, &processIdentity) == -EOPNOTSUPP &&
+            attempt == 0 && processIdentity == 0 && fcntl(reader.fd(), F_GETFL) == flags,
+            "selected native and Mach-O exec checkout refuse before listener mutation");
+        readonlyRead(lease.fd(), 0, 4096, configurationBytes);
+    }
+
+    FD ordinaryDuplicate(dup(lease.fd()));
+    FD closeOnExecDuplicate(fcntl(lease.fd(), F_DUPFD_CLOEXEC, 0));
+    require(ordinaryDuplicate.fd() >= 0 && closeOnExecDuplicate.fd() >= 0 &&
+        !(fcntl(ordinaryDuplicate.fd(), F_GETFD) & FD_CLOEXEC) &&
+        (fcntl(closeOnExecDuplicate.fd(), F_GETFD) & FD_CLOEXEC), "native alias close-on-exec flags stay per descriptor");
+    int other[2]; require(pipe2(other, O_CLOEXEC) == 0, "independent wrong-object control pipe");
+    FD otherReader(other[0]), otherWriter(other[1]);
+    readonlyReadRefused(otherReader.fd(), 0, 1, EBADF);
+    readonlyReadRefused(otherWriter.fd(), 0, 1, EBADF);
+    FD regular(static_cast<int>(syscall(SYS_memfd_create, "readonly-lease-control", MFD_CLOEXEC)));
+    require(regular.fd() >= 0, "regular native descriptor control");
+    readonlyReadRefused(regular.fd(), 0, 1, EBADF);
+    readonlyRead(ordinaryDuplicate.fd(), 1, 6, std::string(configurationBytes).substr(1, 6));
+    readonlyRead(closeOnExecDuplicate.fd(), 2, 6, std::string(configurationBytes).substr(2, 6));
+    const int originalNumber = lease.fd();
+    lease = FD();
+    require(dup2(otherWriter.fd(), originalNumber) == originalNumber, "reuse closed lease number for a different kernel object");
+    FD reused(originalNumber);
+    readonlyReadRefused(reused.fd(), 0, 1, EBADF);
+    require(dup2(ordinaryDuplicate.fd(), otherWriter.fd()) == otherWriter.fd(), "dup2 replaces a native destination with the real lease");
+    readonlyRead(otherWriter.fd(), 0, 4096, configurationBytes);
+    ordinaryDuplicate = FD();
+    readonlyRead(closeOnExecDuplicate.fd(), 0, 4096, configurationBytes);
+
+    // The queued SCM_RIGHTS reference is the sole writer before reception.
+    int queued[2]; require(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, queued) == 0,
+        "native queued-descriptor lifetime control");
+    FD queueSender(queued[0]), queueReceiver(queued[1]);
+    auto queuedLease = readonlyOpenConfiguration();
+    sendDescriptor(queueSender.fd(), 'K', queuedLease.fd());
+    queuedLease = FD();
+    auto received = receiveDescriptor(queueReceiver.fd(), 'K');
+    readonlyRead(received.fd(), 0, 4096, configurationBytes);
+    return closeOnExecDuplicate;
+}
+bool hasPipeReader(const struct stat& identity) {
+    for (int descriptor : descriptors()) {
+        struct stat candidate{};
+        if (fstat(descriptor, &candidate) == 0 && candidate.st_dev == identity.st_dev &&
+            candidate.st_ino == identity.st_ino && S_ISFIFO(candidate.st_mode) &&
+            (fcntl(descriptor, F_GETFL) & O_ACCMODE) == O_RDONLY) return true;
+    }
+    return false;
 }
 void ordinaryIdentity(uid_t uid, gid_t gid, bool dumpable) {
     std::array<uid_t, 3> users{}; std::array<gid_t, 3> groups{};
@@ -228,7 +397,13 @@ int reap(pid_t pid) {
         okay(dserver_rpc_checkin(false, 0, nullptr, -1), "actual generated initial check-in");
         require(rpcCredentials(dserver_credential_get) == std::array<uint32_t, 6>{0, 0, 0, 0, 0, 0},
             "server-authored initial guest root snapshot");
-        sendByte(control, 'C'); expectByte(control, 'd');
+        auto transportLease = readonlyClientControls();
+        auto lastCloseLease = readonlyOpenConfiguration();
+        sendByte(control, 'C');
+        sendDescriptor(control, 'L', transportLease.fd());
+        sendDescriptor(control, 'H', lastCloseLease.fd());
+        lastCloseLease = FD();
+        expectByte(control, 'd');
         rpcCredentials(dserver_credential_setegid, 888);
         require(rpcCredentials(dserver_credential_seteuid, 999) == std::array<uint32_t, 6>{0, 999, 0, 0, 888, 0},
             "real RPC temporary guest credential drop");
@@ -237,13 +412,17 @@ int reap(pid_t pid) {
             &rejected[3], &rejected[4], &rejected[5]) == -EPERM &&
             rpcCredentials(dserver_credential_get) == std::array<uint32_t, 6>{0, 999, 0, 0, 888, 0},
             "denied generated credential RPC preserves actual task state");
+        readonlyOpenRefused("/private/config", EACCES);
+        readonlyRead(transportLease.fd(), 0, 4096, configurationBytes);
         ordinaryIdentity(uid, gid, true);
         sendByte(control, 'D'); expectByte(control, 'c');
         okay(dserver_rpc_checkin(false, 0, nullptr, -1), "actual generated repeated initial check-in");
+        readonlyRead(transportLease.fd(), 7, 5, std::string(configurationBytes).substr(7, 5));
         sendByte(control, 'E'); expectByte(control, 'r');
         rpcCredentials(dserver_credential_seteuid, 0);
         require(rpcCredentials(dserver_credential_setegid, 0) == std::array<uint32_t, 6>{0, 0, 0, 0, 0, 0},
             "real RPC saved-ID restoration");
+        { auto restored = readonlyOpenConfiguration(); readonlyRead(restored.fd(), 0, 4096, configurationBytes); }
         for (size_t index = 0; index < 3; ++index) {
             errno = 0; int fd = open(protectedPaths[index], O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
             int error = errno; if (fd >= 0) close(fd);
@@ -261,14 +440,24 @@ int reap(pid_t pid) {
             close(control);
             connectRpc(prefix);
             int result = dserver_rpc_checkin(false, 0, nullptr, -1);
+            if (result != -EPERM) _exit(1);
+            // Native fork inheritance preserves the inert writer. It does not
+            // transfer this Process's selected private-image authority.
+            readonlyReadRefused(transportLease.fd(), 0, 1, ENXIO);
+            uint32_t version = 97, path = 98, count = 99, capabilities = 100;
+            require(dserver_rpc_readonly_filesystem_status(&version, &path, &count, &capabilities) == -ENXIO &&
+                version == 97 && path == 98 && count == 99 && capabilities == 100,
+                "foreign native process cannot discover a selected transport");
             close(server_startup_rpc_socket);
-            _exit(result == -EPERM ? 0 : 1);
+            _exit(0);
         }
         require(reap(outsider) == 0, "different actual native process cannot obtain startup attachment");
         sendByte(control, 'R'); expectByte(control, 'x');
         ordinaryIdentity(uid, gid, true);
         close(server_startup_rpc_socket); server_startup_rpc_socket = -1;
         sendByte(control, 'Q'); close(control);
+        // _exit closes this writer; the observer deliberately retains another
+        // one so Process retirement, rather than final-writer HUP, must revoke it.
         _exit(0);
     } catch (const std::exception& error) {
         fprintf(stderr, "FAIL actual Server native client: %s (errno=%d)\n", error.what(), errno);
@@ -279,6 +468,17 @@ int reap(pid_t pid) {
 void observer(Server* server, pid_t clientPid, int control) {
     try {
         expectByte(control, 'C');
+        auto deathWriter = receiveDescriptor(control, 'L');
+        auto lastWriter = receiveDescriptor(control, 'H');
+        struct stat lastIdentity{};
+        require(fstat(lastWriter.fd(), &lastIdentity) == 0 && hasPipeReader(lastIdentity),
+            "actual Server retains reader while a real writer alias exists");
+        lastWriter = FD();
+        const auto closeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (hasPipeReader(lastIdentity)) {
+            require(std::chrono::steady_clock::now() < closeDeadline, "last-close monitor and lease retirement are bounded");
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
         auto selectedProcess = processRegistry().lookupEntryByID(clientPid);
         auto selectedThread = threadRegistry().lookupEntryByID(clientPid);
         require(selectedProcess && selectedThread, "actual admitted Process and main Thread exist in real registries");
@@ -350,13 +550,17 @@ void observer(Server* server, pid_t clientPid, int control) {
         sendByte(control, 'x'); expectByte(control, 'Q');
         require(reap(clientPid) == 0, "original actual native client exited and was reaped");
         close(control);
+        pollfd retired{deathWriter.fd(), POLLERR, 0};
+        require(poll(&retired, 1, 5000) == 1 && (retired.revents & POLLERR),
+            "Process death releases the lease reader despite another process retaining a writer");
+        deathWriter = FD();
         process.reset(); thread.reset(); selectedProcess.reset(); selectedThread.reset();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (processRegistry().lookupEntryByID(clientPid) || threadRegistry().lookupEntryByID(clientPid)) {
             require(std::chrono::steady_clock::now() < deadline, "real process/thread death retirement is bounded");
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"actual_server_constructor\":true,\"actual_server_loop\":true,\"actual_dtape_runtime\":true,\"generated_rpc_checkin\":true,\"kernel_authenticated_client\":true,\"actual_process_thread\":true,\"generated_rpc_credentials\":true,\"private_mode_denial\":true,\"retained_description_read\":true,\"repeat_checkin_preserved_state\":true,\"foreign_native_process_refused\":true,\"saved_id_restore\":true,\"native_backing_access_denied\":true,\"internal_filesystem_observer\":true,\"client_reaped\":true,\"client_status\":0,\"registries_retired\":true,\"server_teardown_by_supervisor\":true,\"production_startup\":false,\"runtime_admitted\":false,\"darwin_guest_qualified\":false,\"launchd_qualified\":false}}\n", checks.load());
+        printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"actual_server_constructor\":true,\"actual_server_loop\":true,\"actual_dtape_runtime\":true,\"generated_rpc_checkin\":true,\"kernel_authenticated_client\":true,\"actual_process_thread\":true,\"generated_rpc_credentials\":true,\"private_mode_denial\":true,\"retained_description_read\":true,\"repeat_checkin_preserved_state\":true,\"foreign_native_process_refused\":true,\"saved_id_restore\":true,\"native_backing_access_denied\":true,\"internal_filesystem_observer\":true,\"client_reaped\":true,\"client_status\":0,\"registries_retired\":true,\"server_teardown_by_supervisor\":true,\"production_startup\":false,\"runtime_admitted\":false,\"darwin_guest_qualified\":false,\"launchd_qualified\":false,\"readonly_transport\":{\"format\":1,\"protocol_version\":1,\"path_maximum\":4095,\"read_limit\":4096,\"capabilities\":7,\"generated_status_open_read_at\":true,\"recorded_metadata\":true,\"inert_writer_only\":true,\"bounded_positional_bytes\":true,\"failure_outputs_preserved\":true,\"native_dup_close_lifetime\":true,\"descriptor_reuse_refused\":true,\"wrong_kernel_objects_refused\":true,\"queued_writer_retained\":true,\"last_close_reader_retired\":true,\"foreign_process_refused\":true,\"credential_drop_retained_read\":true,\"repeat_checkin_retained_lease\":true,\"saved_id_fresh_open\":true,\"native_and_macho_exec_refused\":true,\"exec_refusal_preserved_lease\":true,\"process_death_revoked\":true,\"public_darwin_fd_abi\":false,\"sequential_read_qualified\":false,\"fork_exec_inheritance\":false}}}\n", checks.load());
         fflush(stdout);
         // Main continues the real Server loop. The external VM supervisor owns
         // its pidfd, bounded termination, process reap, namespace and GC checks.

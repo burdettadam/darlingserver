@@ -129,6 +129,7 @@ add_executable(darlingserver
 	src/logging.cpp
 	src/process.cpp
 	src/process-filesystem.cpp
+	src/process-readonly-filesystem.cpp
 	src/process-fork.cpp
 	src/fork-reservation.cpp
 	src/thread.cpp

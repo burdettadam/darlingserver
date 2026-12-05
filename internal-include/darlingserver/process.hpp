@@ -40,6 +40,7 @@
 #include <darlingserver/rpc-supplement.h>
 #include <darlingserver/prepared-kernel-work.hpp>
 #include <darlingserver/filesystem-process-state.hpp>
+#include <darlingserver/filesystem-descriptor-lease.hpp>
 #include <darlingserver/fork-reservation.hpp>
 
 struct DTapeHooks;
@@ -214,16 +215,25 @@ namespace DarlingServer {
 		int _captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const Filesystem::ProcessState>& output);
 		void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries& retired) noexcept;
 		int _filesystemAdmissionStatusLocked() const;
+		bool _hasSelectedStartupFilesystemLocked() const noexcept;
 		bool _filesystemThreadMatchesLocked(const std::shared_ptr<Thread>& thread, uint64_t identity) const;
 		int _selectDevelopmentFilesystem(const std::shared_ptr<Thread>& thread,
 			const Filesystem::DevelopmentHandle* handle, Filesystem::ProcessOperation& output);
 		int _selectDevelopmentFilesystemAnchors(const std::shared_ptr<Thread>& thread,
 			const std::array<const Filesystem::DevelopmentHandle*, 2>& handles, Filesystem::ProcessOperation& output);
 		int _filesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
+		int _readonlyFilesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
+		int _selectReadonlyFilesystem(const std::shared_ptr<Thread>& thread,
+			const InertPipe::WriterIdentity* writer, Filesystem::ProcessOperation& output);
+		void _retireReadonlyFilesystemLease(const std::shared_ptr<Filesystem::ReadonlyDescriptorLease>& lease);
+		int _prepareFilesystemOpen(const Filesystem::ProcessOperation& operation, const std::string& path,
+			Filesystem::DataAccess access, const Filesystem::RecordedReference* directory,
+			Filesystem::RecordedReference& object, std::shared_ptr<Filesystem::RegularOpenDescription>& description);
 		int _reserveDevelopmentHandle(const Filesystem::ProcessOperation& operation, size_t& slot, uint64_t& serial);
 		int _completeDevelopmentHandle(const Filesystem::ProcessOperation& operation, size_t slot, uint64_t serial,
 			Filesystem::RecordedReference object, std::shared_ptr<Filesystem::RegularOpenDescription> description,
-			bool closeOnExec, int status, Filesystem::DevelopmentHandle& output);
+			bool closeOnExec, int status, Filesystem::DevelopmentHandle& output,
+			std::shared_ptr<Filesystem::ReadonlyDescriptorLease> lease = {});
 
 		// code signing state; see `dserver_cs_state_t`
 		dserver_cs_state_t _csState;
@@ -436,6 +446,15 @@ namespace DarlingServer {
 		int attachDevelopmentFilesystem(Filesystem::PathContext context, uint16_t mask,
 			size_t handleLimit = 256, size_t threadDirectoryLimit = 64);
 		int detachDevelopmentFilesystem();
+		// Bounded selected-root transport, not a Darwin descriptor ABI. The
+		// request owns capturedWriter for the entire operation. Only the exact
+		// startup attachment and original supported image may use these calls.
+		// Outputs are unchanged on failure; native errors are returned negative.
+		int readonlyFilesystemStatus(const std::shared_ptr<Thread>& thread);
+		int readonlyFilesystemOpen(const std::shared_ptr<Thread>& thread, const std::string& absolutePath,
+			FD& writer, Filesystem::ReadonlyDescriptorMetadata& metadata);
+		int readonlyFilesystemReadAt(const std::shared_ptr<Thread>& thread, int capturedWriter,
+			uint64_t offset, size_t requested, std::vector<uint8_t>& output);
 		int developmentFilesystemUmask(const std::shared_ptr<Thread>& thread, uint16_t mask, uint16_t& previous);
 		int developmentFilesystemChdir(const std::shared_ptr<Thread>& thread, const std::string& path,
 			bool threadOnly = false, const Filesystem::DevelopmentHandle* directory = nullptr);

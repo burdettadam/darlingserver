@@ -68,6 +68,7 @@ public:
     Server() { require(_epollFD >= 0 && _wakeupFD >= 0, "native epoll/eventfd prerequisite"); }
     void addMonitor(std::shared_ptr<Monitor>);
     void removeMonitor(std::shared_ptr<Monitor>);
+    void retireMonitor(std::shared_ptr<Monitor>) noexcept;
     bool owns(const std::shared_ptr<Monitor>& monitor) const { return monitor->_server == this; }
     bool unattached(const std::shared_ptr<Monitor>& monitor) const { return !monitor->_server; }
 
@@ -193,7 +194,23 @@ static void addAllocationFailure(Server& server) {
     CHECK(fcntl(pipe.reader->fd(), F_GETFD) >= 0, "failed add preserves the caller's descriptor");
 }
 
-static void removeAllocationFailure(Server& server) {
+static void addDeferredAllocationFailure(Server& server) {
+    Pipe pipe;
+    auto monitor = makeMonitor(pipe.reader);
+    server._monitors.reserve(1); // Isolate reservation of deferred retirement.
+    bool failed = false;
+    failAllocation = true;
+    try { server.addMonitor(monitor); }
+    catch (const std::bad_alloc&) { failed = true; }
+    failAllocation = false;
+    CHECK(failed, "deferred-capacity allocation failure is exercised before registration");
+    CHECK(server._monitors.empty() && server._monitorsWaitingToDie.empty() &&
+        server.unattached(monitor) && !inKernel(server, monitor) && addCalls == 0,
+        "failed deferred reservation publishes neither native registration nor ownership");
+    CHECK(server.locksAvailable(monitor), "failed deferred reservation releases both locks");
+}
+
+static void removeWithoutAllocation(Server& server) {
     Pipe pipe;
     auto monitor = makeMonitor(pipe.reader);
     server.addMonitor(monitor);
@@ -201,18 +218,50 @@ static void removeAllocationFailure(Server& server) {
     failAllocation = true;
     try { server.removeMonitor(monitor); }
     catch (const std::bad_alloc&) { failed = true; }
-    failAllocation = false;
-    CHECK(failed, "deferred-list allocation failure is exercised");
-    CHECK(server._monitors.size() == 1 && server._monitorsWaitingToDie.empty() &&
-        server.owns(monitor) && inKernel(server, monitor) && removeCalls == 0,
-        "failed deferred-list allocation preserves the complete active registration");
-    bool available = server.locksAvailable(monitor);
-    CHECK(available, "failed deferred-list allocation releases both locks");
-    if (available) {
-        server.removeMonitor(monitor);
-        CHECK(server._monitors.empty() && server.unattached(monitor) && !inKernel(server, monitor),
-            "removal can be retried after its allocation failure");
+    bool stillArmed = failAllocation.exchange(false);
+    CHECK(!failed && stillArmed, "removal completes without attempting allocation after registration");
+    CHECK(server._monitors.empty() && server._monitorsWaitingToDie.size() == 1 &&
+        server.unattached(monitor) && !inKernel(server, monitor) && removeCalls == 1,
+        "allocation-disabled removal retires both native registration and active ownership");
+    CHECK(server.locksAvailable(monitor), "allocation-disabled removal releases both locks");
+}
+
+static void combinedRetirementCapacity(Server& server) {
+    Pipe firstPipe, secondPipe, thirdPipe;
+    auto first = makeMonitor(firstPipe.reader), second = makeMonitor(secondPipe.reader),
+        third = makeMonitor(thirdPipe.reader);
+    server.addMonitor(first); server.addMonitor(second);
+    server.removeMonitor(first);
+    server.addMonitor(third);
+    bool failed = false;
+    failAllocation = true;
+    try { server.retireMonitor(second); server.retireMonitor(third); }
+    catch (...) { failed = true; }
+    bool stillArmed = failAllocation.exchange(false);
+    CHECK(!failed && stillArmed && server._monitors.empty() && server._monitorsWaitingToDie.size() == 3,
+        "one event batch can retire waiting plus all live monitors without allocation");
+    CHECK(!inKernel(server, first) && !inKernel(server, second) && !inKernel(server, third),
+        "combined deferred capacity preserves complete native removal");
+}
+
+static void retirementFailureIsFatal(Server&) {
+    pid_t child = fork();
+    require(child >= 0, "fatal-retirement control fork");
+    if (child == 0) {
+        std::set_terminate([] { _exit(77); });
+        auto* server = new Server;
+        Pipe pipe;
+        auto monitor = makeMonitor(pipe.reader);
+        server->addMonitor(monitor);
+        require(close(server->_epollFD) == 0, "close native epoll for retirement failure");
+        server->_epollFD = -1;
+        server->retireMonitor(monitor);
+        _exit(78);
     }
+    int status;
+    require(waitpid(child, &status, 0) == child, "fatal-retirement control wait");
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 77,
+        "nothrow retirement visibly terminates on genuine native removal failure");
 }
 
 static void removeKernelFailure(Server& server) {
@@ -346,7 +395,10 @@ int main() {
     isolated(normalAndDuplicate, "normal/duplicate registration");
     isolated(addKernelFailures, "native add failures");
     isolated(addAllocationFailure, "active allocation failure");
-    isolated(removeAllocationFailure, "deferred allocation failure");
+    isolated(addDeferredAllocationFailure, "deferred reservation failure");
+    isolated(removeWithoutAllocation, "allocation-disabled removal");
+    isolated(combinedRetirementCapacity, "combined deferred retirement capacity");
+    isolated(retirementFailureIsFatal, "fatal native retirement failure");
     isolated(removeKernelFailure, "native delete failure");
     isolated(noAllocationAfterKernelSuccess, "publication allocation boundary");
     isolated(deferredLifetime, "deferred callback lifetime");

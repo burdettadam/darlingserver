@@ -13,6 +13,8 @@ else
 fi
 sh "$root/tests/host/extract-static.sh" "$source" \
     DarlingServer::Server::addMonitor DarlingServer::Server::removeMonitor >> "$work/monitor.inc"
+sh "$root/tests/host/extract-static.sh" "$source" \
+    DarlingServer::Server::retireMonitor >> "$work/monitor.inc"
 # The actual constructor has a multiline initializer and an empty body.
 # Keep its preexisting initializer-order/enum warnings outside the strict
 # diagnostics for the registry methods under test.

@@ -95,6 +95,10 @@ namespace DarlingServer {
 
 		void addMonitor(std::shared_ptr<Monitor> monitor);
 		void removeMonitor(std::shared_ptr<Monitor> monitor);
+		// RAII retirement after native Process/Thread locks have been released.
+		// Unexpected native removal failure is fatal; keeping an authority
+		// reader alive after its Process retired is not a successful cleanup.
+		void retireMonitor(std::shared_ptr<Monitor> monitor) noexcept;
 
 		void sendMessage(Message&& message);
 	};

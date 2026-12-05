@@ -3,10 +3,13 @@
 
 #include <darlingserver/filesystem-path-resolver.hpp>
 #include <darlingserver/filesystem-open-description.hpp>
+#include <darlingserver/filesystem-descriptor-lease.hpp>
 #include <array>
 
 namespace DarlingServer { class Process; class Thread; class StartupFilesystemIdentity; }
 namespace DarlingServer::Filesystem {
+
+class ReadonlyDescriptorLease;
 
 // Internal development names, never native descriptors or public guest FDs.
 // All three fields must match the Process attachment that issued the handle.
@@ -23,6 +26,9 @@ class ProcessState {
 		bool reserved = false, closeOnExec = false;
 		RecordedReference object;
 		std::shared_ptr<RegularOpenDescription> description;
+		// Present only for a selected readonly RPC lease. Its kernel aliases
+		// share this single entry; it is never named by DevelopmentHandle.
+		std::shared_ptr<ReadonlyDescriptorLease> lease;
 	};
 	struct ThreadDirectory {
 		uint64_t identity = 0;
@@ -64,6 +70,7 @@ class ProcessOperation {
 	// admission as object. No separately sampled operation is combined later.
 	RecordedReference secondObject;
 	std::shared_ptr<RegularOpenDescription> description;
+	std::shared_ptr<ReadonlyDescriptorLease> lease;
 	OperationCredentials credentials{};
 	uint64_t threadIdentity = 0, execSequence = 0;
 };
