@@ -1125,6 +1125,31 @@ calls = [
 		('links', 'uint64_t'),
 		('content_revision', 'uint64_t'),
 	], BOUNDED_CALL),
+	# Append only: shared stat projection values travel as explicit scalars.
+	('readonly_filesystem_regular_stat', [
+		('writer', '@fd'),
+	], [
+		('present', 'uint32_t'),
+		('device', 'int32_t'),
+		('inode', 'uint64_t'),
+		('links', 'uint64_t'),
+		('size', 'uint64_t'),
+		('blocks512', 'uint64_t'),
+		('block_size', 'uint64_t'),
+		('uid', 'uint32_t'),
+		('gid', 'uint32_t'),
+		('permissions', 'uint32_t'),
+		('flags', 'uint32_t'),
+		('generation', 'uint32_t'),
+		('access_seconds', 'int64_t'),
+		('access_nanoseconds', 'int32_t'),
+		('modification_seconds', 'int64_t'),
+		('modification_nanoseconds', 'int32_t'),
+		('change_seconds', 'int64_t'),
+		('change_nanoseconds', 'int32_t'),
+		('birth_seconds', 'int64_t'),
+		('birth_nanoseconds', 'int32_t'),
+	], BOUNDED_CALL),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

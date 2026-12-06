@@ -21,6 +21,7 @@
 #include <darlingserver/call.hpp>
 #include <darlingserver/exec-transition.h>
 #include <darlingserver/readonly-filesystem-protocol.h>
+#include <darlingserver/recorded-regular-stat.h>
 #include <darlingserver/filesystem-descriptor-lease.hpp>
 #include <darlingserver/server.hpp>
 #include <sys/uio.h>
@@ -810,6 +811,27 @@ void DarlingServer::Call::ReadonlyFilesystemDescribe::processCall() {
 		metadata.size, metadata.links, metadata.contentRevision, status.offset,
 		DSERVER_READONLY_FILESYSTEM_ACCESS_READ,
 		status.flags == Filesystem::DescriptionFlags::Append ? DSERVER_READONLY_FILESYSTEM_FLAG_APPEND : 0);
+};
+
+void DarlingServer::Call::ReadonlyFilesystemRegularStat::processCall() {
+	int code = -ESRCH;
+	darling_recorded_regular_stat values{};
+	try {
+		if (auto thread = _thread.lock()) {
+			if (auto process = thread->process())
+				code = process->readonlyFilesystemRegularStat(thread, _body.writer, values);
+		}
+		if (code == 0 && !darling_recorded_regular_stat_valid_transport(&values)) code = -EIO;
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { code = -EIO; }
+	_sendReply(code > 0 ? -EIO : code, values.present, values.device, values.inode,
+		values.links, values.size, values.blocks512,
+		values.block_size, values.uid, values.gid,
+		values.permissions, values.flags, values.generation,
+		values.access.seconds, values.access.nanoseconds, values.modification.seconds,
+		values.modification.nanoseconds, values.change.seconds, values.change.nanoseconds,
+		values.birth.seconds, values.birth.nanoseconds);
 };
 
 void DarlingServer::Call::ReadonlyFilesystemSetFlags::processCall() {

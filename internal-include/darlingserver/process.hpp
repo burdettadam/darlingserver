@@ -41,6 +41,7 @@
 #include <darlingserver/prepared-kernel-work.hpp>
 #include <darlingserver/filesystem-process-state.hpp>
 #include <darlingserver/filesystem-descriptor-lease.hpp>
+#include <darlingserver/recorded-regular-stat.h>
 #include <darlingserver/fork-reservation.hpp>
 
 struct DTapeHooks;
@@ -470,6 +471,8 @@ namespace DarlingServer {
 			int64_t offset, Filesystem::SeekOrigin origin, uint64_t& output);
 		int readonlyFilesystemDescriptionStatus(const std::shared_ptr<Thread>& thread, int capturedWriter,
 			Filesystem::ReadonlyDescriptorMetadata& metadata, Filesystem::OpenDescriptionStatus& status);
+		int readonlyFilesystemRegularStat(const std::shared_ptr<Thread>& thread, int capturedWriter,
+			darling_recorded_regular_stat& output);
 		int readonlyFilesystemSetStatusFlags(const std::shared_ptr<Thread>& thread, int capturedWriter,
 			Filesystem::DescriptionFlags flags);
 		// Server-created blocking native pipe, with CLOEXEC endpoint ownership

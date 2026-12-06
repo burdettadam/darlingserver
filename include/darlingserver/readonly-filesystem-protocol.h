@@ -18,6 +18,7 @@
 #define DSERVER_READONLY_FILESYSTEM_CAP_CLASSIFY UINT32_C(128)
 #define DSERVER_READONLY_FILESYSTEM_CAP_NATIVE_PIPE_CREATE UINT32_C(256)
 #define DSERVER_READONLY_FILESYSTEM_CAP_OPEN_POLICY UINT32_C(512)
+#define DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_STAT UINT32_C(1024)
 #define DSERVER_READONLY_FILESYSTEM_CAPABILITIES \
     (DSERVER_READONLY_FILESYSTEM_CAP_INERT_WRITER | \
      DSERVER_READONLY_FILESYSTEM_CAP_READ_AT | \
@@ -28,7 +29,8 @@
      DSERVER_READONLY_FILESYSTEM_CAP_STATUS_FLAGS | \
      DSERVER_READONLY_FILESYSTEM_CAP_CLASSIFY | \
      DSERVER_READONLY_FILESYSTEM_CAP_NATIVE_PIPE_CREATE | \
-     DSERVER_READONLY_FILESYSTEM_CAP_OPEN_POLICY)
+     DSERVER_READONLY_FILESYSTEM_CAP_OPEN_POLICY | \
+     DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_STAT)
 #define DSERVER_READONLY_FILESYSTEM_KIND_REGULAR UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE UINT32_C(0)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED UINT32_C(1)
@@ -87,6 +89,11 @@
  * are 256 shared selected-session slots; exhaustion returns -EMFILE. No import,
  * fork inheritance or automatic final-alias reclamation is admitted. A lost
  * reply may leave the bounded identity record committed; do not retry it.
+ * Regular stat borrows an authenticated lease and returns explicit scalar
+ * reporting fields (not struct bytes). Capability 1024 advertises the RPC,
+ * not a bound startup reporting policy. Unassigned policy returns -ENODATA.
+ * Base groups are required; birth is optional and its absent fields are zero.
+ * No shared cursor, flags, native ownership or descriptor rights change.
  * Open and native pipe creation require an explicitly supported atomic
  * close-on-exec receive hook. Providers without it refuse before sending.
  */

@@ -27,4 +27,19 @@ struct darling_recorded_regular_stat {
 	struct darling_recorded_stat_time access, modification, change, birth;
 };
 
+/* Structural validation shared by the private RPC producer and consumer.
+ * Darwin layout-specific narrowing is deliberately left to the projector. */
+static inline int darling_recorded_regular_stat_valid_transport(const struct darling_recorded_regular_stat* v)
+{
+	if (!v || (v->present != DARLING_RECORDED_STAT_BASE && v->present != DARLING_RECORDED_STAT_ALL) ||
+		!v->device || !v->inode || v->uid == UINT32_MAX || v->gid == UINT32_MAX ||
+		v->permissions > 07777 || !v->block_size) return 0;
+	const struct darling_recorded_stat_time times[] = {v->access, v->modification, v->change, v->birth};
+	for (unsigned i = 0; i < sizeof(times) / sizeof(times[0]); ++i)
+		if (times[i].nanoseconds < 0 || times[i].nanoseconds >= 1000000000) return 0;
+	if (!(v->present & DARLING_RECORDED_STAT_BIRTH) &&
+		(v->birth.seconds || v->birth.nanoseconds)) return 0;
+	return 1;
+}
+
 #endif

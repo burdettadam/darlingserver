@@ -1,4 +1,5 @@
 #include <darlingserver/process.hpp>
+#include <darlingserver/recorded-stat-projection.hpp>
 #include <darlingserver/thread.hpp>
 #include <darlingserver/server.hpp>
 #include <darlingserver/filesystem-descriptor-lease.hpp>
@@ -289,6 +290,28 @@ int Process::readonlyFilesystemDescriptionStatus(const std::shared_ptr<Thread>& 
 	if (int error = _commitReadonlyFilesystemDescription(operation, prepared); error) return error;
 	metadata = descriptorMetadata(recorded);
 	status = description;
+	return 0;
+}
+
+int Process::readonlyFilesystemRegularStat(const std::shared_ptr<Thread>& thread, int capturedWriter,
+	darling_recorded_regular_stat& output) {
+	FD captured;
+	ProcessOperation operation;
+	if (int error = _selectReadonlyFilesystemDescriptor(thread, capturedWriter, captured, operation); error) return error;
+	RecordedStatus recorded;
+	darling_recorded_regular_stat values{};
+	try {
+		if (int error = operation.session->authority.status(operation.object, recorded); error) return error;
+		if (int error = recordedRegularStat(recorded, values); error) return error;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+	if (!darling_recorded_regular_stat_valid_transport(&values)) return -EIO;
+	{
+		std::shared_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+		std::lock(lock, threadLock);
+		if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
+		output = values;
+	}
 	return 0;
 }
 
