@@ -266,7 +266,11 @@ static void readonlyOrdinals(const std::string& base) {
 	auto shared = a;
 	check(a.bindReadonlyGuestDevice(0) == -EINVAL && FilesystemAuthority().bindReadonlyGuestDevice(87) == -EBADF,
 		"invalid assignment and empty authority are refused");
-	okay(shared.bindReadonlyGuestDevice(-87), "explicit device assignment shared by authority copies");
+	const ReadonlyGuestStatPolicy policy{ReadonlyGuestStatSource::BackingObservation, 0, 73};
+	const ReadonlyGuestStatPolicy invalid{static_cast<ReadonlyGuestStatSource>(0), 0, 73};
+	check(shared.bindReadonlyGuestDevice(-87, invalid) == -EINVAL,
+		"invalid reporting policy does not assign the device");
+	okay(shared.bindReadonlyGuestDevice(-87, policy), "explicit device and policy shared by authority copies");
 	RecordedReference root; okay(a.root(root), "ordinal root");
 	std::vector<RecordedStatus> distinct{status(a, root)};
 	for (const char* name : {"first", "second", "directory", "literal"}) {
@@ -294,12 +298,18 @@ static void readonlyOrdinals(const std::string& base) {
 		aliasStatus.readOnlyGuestIdentity->device == -87 &&
 		aliasStatus.readOnlyGuestIdentity->fileId == *aliasStatus.readOnlyObjectOrdinal,
 		"one explicitly bound device covers every object; alias file ID comes from the canonical ordinal");
-	check(a.bindReadonlyGuestDevice(-87) == 0 && shared.bindReadonlyGuestDevice(88) == -EBUSY &&
+	check(a.bindReadonlyGuestDevice(-87) == 0 && a.bindReadonlyGuestDevice(-87, policy) == 0 &&
+		shared.bindReadonlyGuestDevice(88) == -EBUSY &&
+		shared.bindReadonlyGuestDevice(-87, {ReadonlyGuestStatPolicy{ReadonlyGuestStatSource::BackingObservation, 0, 74}}) == -EBUSY &&
 		status(a, root).readOnlyGuestIdentity->device == -87,
 		"shared authority assignment is idempotent and cannot be replaced");
 	check(a.remove(root, "first", credentials(), false) == -EROFS &&
 		status(a, alias).readOnlyObjectOrdinal == aliasStatus.readOnlyObjectOrdinal,
 		"refused mutation leaves read-only identity unchanged");
+	check(aliasStatus.readOnlyGuestStatPolicy && *aliasStatus.readOnlyGuestStatPolicy == policy &&
+		aliasStatus.backing && aliasStatus.backing->birthStatus &&
+		((*aliasStatus.backing->birthStatus == 0) == aliasStatus.backing->birthTime.has_value()),
+		"policy-bound status preserves actual birth availability without a ctime fallback");
 	root.reset(); alias.reset(); okay(a.close(), "ordinal close");
 	check(shared.bindReadonlyGuestDevice(-87) == -EBADF, "closed authority cannot assign a device");
 	FilesystemAuthority resumed; okay(f.resume(resumed, {}, volume(true)), "resume exact ordinal set");
@@ -320,6 +330,9 @@ static void readonlyOrdinals(const std::string& base) {
 		again.readOnlyGuestIdentity && again.readOnlyGuestIdentity->device == -87 &&
 		again.readOnlyGuestIdentity->fileId == aliasStatus.readOnlyGuestIdentity->fileId,
 		"exact resumed set with explicitly reassigned device preserves the alias reporting identity");
+	check(!again.readOnlyGuestStatPolicy && again.backing && !again.backing->birthStatus &&
+		resumed.bindReadonlyGuestDevice(-87, policy) == -EBUSY,
+		"policy is neither persisted nor added after first reference issuance");
 	root.reset(); alias.reset(); okay(resumed.close(), "resumed ordinal close");
 }
 static void readonlyAndForeign(const std::string& base) {

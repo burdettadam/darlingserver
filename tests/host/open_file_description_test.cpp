@@ -1,5 +1,7 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/image-generation.hpp>
+#include <darlingserver/recorded-stat-projection.hpp>
+#include <sys/syscall.h>
 #include "filesystem_path_support.hpp"
 #include <condition_variable>
 #include <chrono>
@@ -819,7 +821,8 @@ void typedReadonly(const std::string& base, const std::string& generationPath, c
 	PublishedGeneration image; okay(PublishedGeneration::readDevelopmentAt(generation.fd(), identifier, image), "typed readonly input");
 	FilesystemAuthority authority; auto config = volume(true); config.handleProfile = profile;
 	okay(FilesystemAuthority::seedDevelopmentGeneration(image, fixture.stage.fd(), fixture.store.fd(), config.volume, profile, {}, authority), "typed readonly authority");
-	okay(authority.bindReadonlyGuestDevice(301), "typed readonly reporting device");
+	const ReadonlyGuestStatPolicy policy{ReadonlyGuestStatSource::BackingObservation, 0, 57};
+	okay(authority.bindReadonlyGuestDevice(301, policy), "typed readonly reporting device and policy");
 	Task task(124, 457); Process process(&task.value); auto thread = process.addThread();
 	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "typed readonly attachment");
 	DevelopmentHandle handle; okay(process.developmentFilesystemOpen(thread, "/bin/tool", DataAccess::Read, false, handle), "typed readonly open");
@@ -838,6 +841,37 @@ void typedReadonly(const std::string& base, const std::string& generationPath, c
 		process.developmentFilesystemPathStatus(thread, "/bin/tool", PathFinalSymlink::Follow, pathStatus) == 0 &&
 		pathStatus.readOnlyGuestIdentity && pathStatus.readOnlyGuestIdentity->device == 301,
 		"attached path and descriptor identity cannot be reassigned");
+	darling_recorded_regular_stat pathValues{}, descriptorValues{};
+	okay(recordedRegularStat(pathStatus, pathValues), "project path reporting tuple");
+	okay(recordedRegularStat(descriptorStatus, descriptorValues), "project descriptor reporting tuple");
+	check(pathValues.device == 301 && pathValues.device == descriptorValues.device &&
+		pathValues.inode == descriptorValues.inode && pathValues.links == pathStatus.logicalLinks &&
+		pathValues.uid == pathStatus.metadata.uid && pathValues.gid == pathStatus.metadata.gid &&
+		pathValues.permissions == pathStatus.metadata.mode && pathValues.size == pathStatus.nativeSize &&
+		pathValues.generation == 57 && pathValues.flags == 0 &&
+		pathValues.blocks512 == static_cast<uint64_t>(pathStatus.backing->allocatedBlocks512) &&
+		pathValues.modification.seconds == pathStatus.backing->modificationTime.seconds &&
+		(pathValues.present & DARLING_RECORDED_STAT_BASE) == DARLING_RECORDED_STAT_BASE,
+		"actual installed object produces one shared stat tuple with recorded owner and explicit policy");
+	FD subject(openat(generation.fd(), "tree/bin/tool", O_PATH | O_NOFOLLOW | O_CLOEXEC));
+	require(subject.fd() >= 0, "independent native birth observation subject");
+	struct statx birth{};
+	const int query = syscall(SYS_statx, subject.fd(), "", AT_EMPTY_PATH, STATX_BTIME, &birth);
+	const bool present = query == 0 && (birth.stx_mask & STATX_BTIME);
+	check(bool(pathValues.present & DARLING_RECORDED_STAT_BIRTH) == present &&
+		(!present || (pathValues.birth.seconds == birth.stx_btime.tv_sec &&
+			pathValues.birth.nanoseconds == static_cast<int32_t>(birth.stx_btime.tv_nsec))),
+		"shared tuple reports birth only when held native subject supplies it");
+	auto absent = pathStatus; absent.backing->birthTime.reset(); absent.backing->birthStatus = -ENODATA;
+	darling_recorded_regular_stat missing{};
+	check(recordedRegularStat(absent, missing) == 0 && missing.present == DARLING_RECORDED_STAT_BASE,
+		"explicit unavailable birth remains absent for the checked wide projector");
+	auto malformed = pathStatus; malformed.backing->modificationTime.nanoseconds = 1000000000;
+	const auto preserved = pathValues;
+	check(recordedRegularStat(malformed, pathValues) == -EINVAL && pathValues.inode == preserved.inode &&
+		pathValues.present == preserved.present && pathValues.modification.nanoseconds == preserved.modification.nanoseconds &&
+		recordedRegularStat(rootStatus, pathValues) == -EOPNOTSUPP,
+		"malformed or nonregular status refuses without publishing replacement fields");
 	std::vector<uint8_t> data;
 	okay(process.developmentFilesystemReadSequential(thread, handle, 5, data), "typed sequential read");
 	check(data == bytes("fixed") && description(process, thread, handle).offset == 5, "typed readonly generation supplies actual bytes through a regular description");

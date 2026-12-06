@@ -173,6 +173,7 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 	// Process-local reporting identity, deliberately not serialized as part
 	// of the authority record store. Shared by copies of the authority.
 	std::optional<int32_t> readOnlyGuestDevice;
+	std::optional<ReadonlyGuestStatPolicy> readOnlyGuestStatPolicy;
 	bool issuedReference = false;
 	Snapshot snapshot;
 	Store store;
@@ -558,17 +559,18 @@ int FilesystemAuthority::productionActivationStatus() noexcept { return -EOPNOTS
 ComponentState FilesystemAuthority::state() const noexcept { return _state ? _state->phase.load() : ComponentState::Closed; }
 CloseStatus FilesystemAuthority::closeStatus() const noexcept { return _state ? _state->closeState.load() : CloseStatus::NotAttempted; }
 
-int FilesystemAuthority::bindReadonlyGuestDevice(int32_t device) {
+int FilesystemAuthority::bindReadonlyGuestDevice(int32_t device, std::optional<ReadonlyGuestStatPolicy> policy) {
 	if (!_state) return -EBADF;
 	return _state->perform([&] {
 		if (!_state->configuration.readOnly) return -EOPNOTSUPP;
-		if (!device) return -EINVAL;
-		if (_state->readOnlyGuestDevice)
-			return *_state->readOnlyGuestDevice == device ? 0 : -EBUSY;
-		// Do not change the reporting identity while an object or path
-		// context from this authority can already be observed.
-		if (_state->issuedReference) return -EBUSY;
-		_state->readOnlyGuestDevice = device;
+		if (!device || (policy && policy->source != ReadonlyGuestStatSource::BackingObservation)) return -EINVAL;
+		if (_state->readOnlyGuestDevice && *_state->readOnlyGuestDevice != device) return -EBUSY;
+		if (_state->readOnlyGuestStatPolicy && policy && !(*_state->readOnlyGuestStatPolicy == *policy)) return -EBUSY;
+		const bool newDevice = !_state->readOnlyGuestDevice;
+		const bool newPolicy = policy && !_state->readOnlyGuestStatPolicy;
+		if ((newDevice || newPolicy) && _state->issuedReference) return -EBUSY;
+		if (newDevice) _state->readOnlyGuestDevice = device;
+		if (newPolicy) _state->readOnlyGuestStatPolicy = policy;
 		return 0;
 	});
 }
@@ -590,6 +592,32 @@ int FilesystemAuthority::lookup(const RecordedReference& directory, const std::s
 		auto value = _state->makeReference(object); output._reference = std::move(value); return 0;
 	});
 }
+// Birth time is optional even on a successful native statx. Use the held
+// descriptor, and never substitute ctime or a synthetic epoch. This separate
+// observation does not promise an atomic snapshot with the preceding fstat.
+static void observeBirthTime(int descriptor, BackingStatObservations& backing) {
+#if defined(SYS_statx) && defined(STATX_BTIME) && defined(AT_EMPTY_PATH)
+	struct statx observed{};
+	if (syscall(SYS_statx, descriptor, "", AT_EMPTY_PATH, STATX_BTIME, &observed) < 0) {
+		backing.birthStatus = -errno;
+		return;
+	}
+	if (!(observed.stx_mask & STATX_BTIME)) {
+		backing.birthStatus = -ENODATA;
+		return;
+	}
+	if (observed.stx_btime.tv_nsec >= 1000000000u) {
+		backing.birthStatus = -EIO;
+		return;
+	}
+	backing.birthTime = BackingTimestamp{observed.stx_btime.tv_sec, observed.stx_btime.tv_nsec};
+	backing.birthStatus = 0;
+#else
+	(void)descriptor;
+	backing.birthStatus = -EOPNOTSUPP;
+#endif
+}
+
 int FilesystemAuthority::status(const RecordedReference& object, RecordedStatus& output) {
 	if (!_state) return -EBADF;
 	return _state->perform([&] {
@@ -607,6 +635,7 @@ int FilesystemAuthority::status(const RecordedReference& object, RecordedStatus&
 			{native.st_mtim.tv_sec, native.st_mtim.tv_nsec},
 			{native.st_ctim.tv_sec, native.st_ctim.tv_nsec},
 			native.st_blocks, native.st_blksize};
+		if (_state->readOnlyGuestStatPolicy) observeBirthTime(descriptor, backing);
 		RecordedStatus candidate{node->key, value.metadata, value.logicalLinks,
 			static_cast<uint64_t>(native.st_size), backing};
 		// Reuse the index in the validated, unchanged canonical read-only
@@ -618,6 +647,7 @@ int FilesystemAuthority::status(const RecordedReference& object, RecordedStatus&
 			if (_state->readOnlyGuestDevice)
 				candidate.readOnlyGuestIdentity = ReadonlyGuestObjectIdentity{
 					*_state->readOnlyGuestDevice, *candidate.readOnlyObjectOrdinal};
+			candidate.readOnlyGuestStatPolicy = _state->readOnlyGuestStatPolicy;
 		}
 		output = std::move(candidate); return 0;
 	});

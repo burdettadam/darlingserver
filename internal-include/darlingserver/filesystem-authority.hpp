@@ -46,6 +46,9 @@ struct BackingStatObservations {
 	BackingTimestamp changeTime;
 	int64_t allocatedBlocks512;
 	int64_t preferredBlockSize;
+	// Queried only for explicitly selected reporting policy. No fallback from ctime.
+	std::optional<BackingTimestamp> birthTime = std::nullopt;
+	std::optional<int> birthStatus = std::nullopt; // zero, negative native errno, or not queried
 };
 // A reporting identity within one explicitly assigned, read-only authority.
 // Use device for the future st_dev / volume fsid device component and fileId
@@ -54,6 +57,18 @@ struct BackingStatObservations {
 struct ReadonlyGuestObjectIdentity {
 	int32_t device;
 	uint64_t fileId;
+};
+// Explicit internal reporting policy for a read-only view, not a guest
+// mutation grant or installation declaration. The caller must deliberately
+// select backing time/allocation observations and authored flags/generation.
+// An immutable volume does not implicitly mean UF_IMMUTABLE or st_gen.
+enum class ReadonlyGuestStatSource { BackingObservation = 1 };
+struct ReadonlyGuestStatPolicy {
+	ReadonlyGuestStatSource source;
+	uint32_t flags, generation;
+	bool operator==(const ReadonlyGuestStatPolicy& other) const noexcept {
+		return source == other.source && flags == other.flags && generation == other.generation;
+	}
 };
 struct RecordedStatus {
 	Records::Key key;
@@ -72,6 +87,7 @@ struct RecordedStatus {
 	// Absent until a trusted internal caller assigns the device before the
 	// first retained reference is issued. No guest-supplied assignment.
 	std::optional<ReadonlyGuestObjectIdentity> readOnlyGuestIdentity = std::nullopt;
+	std::optional<ReadonlyGuestStatPolicy> readOnlyGuestStatPolicy = std::nullopt;
 };
 enum class ComponentState { ActiveDevelopment, Poisoned, Closed };
 enum class CloseStatus { NotAttempted, ReferencesOutstanding, FailedBeforeRename,
@@ -176,7 +192,10 @@ public:
 	// persistent registry, native device substitution, RPC, or activation.
 	// Same assignment is idempotent; a different one is always refused.
 	// A resumed/new authority must be explicitly bound again.
-	int bindReadonlyGuestDevice(int32_t device);
+	// An optional explicit policy can be bound atomically with this device,
+	// or added to the same device before the first reference. Once present
+	// the policy cannot change; an omitted policy never clears it.
+	int bindReadonlyGuestDevice(int32_t device, std::optional<ReadonlyGuestStatPolicy> policy = std::nullopt);
 	int root(RecordedReference& output);
 	int lookup(const RecordedReference& directory, const std::string& name,
 		const OperationCredentials& credentials, RecordedReference& output);
