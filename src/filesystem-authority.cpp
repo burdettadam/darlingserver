@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
@@ -11,8 +12,13 @@
 #include <mutex>
 #include <new>
 #include <set>
+#include <string_view>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <linux/magic.h>
 #include <unistd.h>
 
 namespace DarlingServer::Filesystem {
@@ -32,6 +38,79 @@ using Nodes = std::map<Key, std::shared_ptr<Node>>;
 using Paths = std::map<std::string, Key>;
 
 bool sameFile(const struct stat& a, const struct stat& b) { return a.st_dev == b.st_dev && a.st_ino == b.st_ino; }
+
+constexpr size_t maxMountInfoBytes = 4 * 1024 * 1024;
+constexpr size_t maxMountInfoEntries = 8192;
+
+// mountinfo's third field is the major:minor pair used for st_dev on every
+// mount point. Compare the same Linux dev_t encoding that the guest mount
+// adapter exposes; do not reserve a value already visible as a native volume.
+int nativeMountDeviceCollision(int32_t device) {
+	if (device <= 0) return -EINVAL;
+	FD input(open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+	if (input.fd() < 0) return -errno;
+	std::string contents;
+	char buffer[8192];
+	for (;;) {
+		ssize_t count = read(input.fd(), buffer, sizeof(buffer));
+		if (count < 0) { if (errno == EINTR) continue; return -errno; }
+		if (!count) break;
+		if (contents.size() > maxMountInfoBytes - static_cast<size_t>(count)) return -E2BIG;
+		contents.append(buffer, static_cast<size_t>(count));
+	}
+	size_t position = 0, entries = 0;
+	while (position < contents.size()) {
+		size_t end = contents.find('\\n', position);
+		if (end == std::string::npos) end = contents.size();
+		std::string_view line(contents.data() + position, end - position);
+		if (!line.empty()) {
+			size_t cursor = 0;
+			auto token = [&]() -> std::string_view {
+				while (cursor < line.size() && line[cursor] == ' ') ++cursor;
+				size_t start = cursor;
+				while (cursor < line.size() && line[cursor] != ' ') ++cursor;
+				return line.substr(start, cursor - start);
+			};
+			(void)token(); (void)token();
+			auto field = token();
+			auto separator = field.find(':');
+			if (separator == std::string_view::npos || separator == 0 || separator + 1 == field.size())
+				return -EINVAL;
+			unsigned int major = 0, minor = 0;
+			auto majorResult = std::from_chars(field.data(), field.data() + separator, major);
+			auto minorResult = std::from_chars(field.data() + separator + 1, field.data() + field.size(), minor);
+			if (majorResult.ec != std::errc{} || majorResult.ptr != field.data() + separator ||
+				minorResult.ec != std::errc{} || minorResult.ptr != field.data() + field.size()) return -EINVAL;
+			if (static_cast<uint32_t>(makedev(major, minor)) == static_cast<uint32_t>(device))
+				return -EADDRINUSE;
+			if (++entries > maxMountInfoEntries) return -E2BIG;
+		}
+		position = end + 1;
+	}
+	return entries ? 0 : -EINVAL;
+}
+
+// One protected Composefs authority is supported per mount namespace. Linux
+// owns the lock lifetime: process death releases it without stale registry
+// records or a userspace allocator. The selected number remains installer-authored.
+int reserveReadonlyGuestDevice(int32_t device, FD& output) {
+	if (device <= 0) return -EINVAL;
+	FD reservation(open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC));
+	if (reservation.fd() < 0) return -errno;
+	struct stat identity{};
+	struct statfs filesystem{};
+	if (fstat(reservation.fd(), &identity) < 0 || fstatfs(reservation.fd(), &filesystem) < 0) return -errno;
+	if (!S_ISREG(identity.st_mode) || filesystem.f_type != NSFS_MAGIC) return -ENOTSUP;
+	if (flock(reservation.fd(), LOCK_EX | LOCK_NB) < 0) {
+		if (errno == EWOULDBLOCK || errno == EAGAIN) return -EBUSY;
+		return -errno;
+	}
+	int error = nativeMountDeviceCollision(device);
+	if (error) return error;
+	output = std::move(reservation);
+	return 0;
+}
+
 int nativeKind(mode_t mode, Kind& output) {
 	if (S_ISREG(mode)) output = Kind::Regular;
 	else if (S_ISDIR(mode)) output = Kind::Directory;
@@ -174,6 +253,9 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 	// of the authority record store. Shared by copies of the authority.
 	std::optional<int32_t> readOnlyGuestDevice;
 	std::optional<ReadonlyGuestStatPolicy> readOnlyGuestStatPolicy;
+	// Held for the complete protected read-only authority lifetime. This
+	// nsfs flock prevents a second selected authority in the same namespace.
+	FD readOnlyGuestNamespaceReservation;
 	bool issuedReference = false;
 	Snapshot snapshot;
 	Store store;
@@ -520,11 +602,17 @@ int FilesystemAuthority::constructImmutableBound(const Snapshot& snapshot, uint6
 			(reporting && !reporting->valid())) return -EINVAL;
 		int error = validate(snapshot); if (error) return error;
 		error = confinement(); if (error) return error;
+		FD namespaceReservation;
+		if (reporting) {
+			error = reserveReadonlyGuestDevice(reporting->device, namespaceReservation);
+			if (error) return error;
+		}
 		auto state = std::make_shared<AuthorityState>();
 		state->configuration = {snapshot.volume, snapshot.generation, true, NativeHandleProfile::IdentityOnly};
 		if (reporting) {
 			state->readOnlyGuestDevice = reporting->device;
 			state->readOnlyGuestStatPolicy = reporting->policy;
+			state->readOnlyGuestNamespaceReservation = std::move(namespaceReservation);
 		}
 		state->snapshot = snapshot; state->mountId = mountId;
 		state->openImmutableObject = std::move(openObject);
@@ -562,6 +650,9 @@ int FilesystemAuthority::resumeDevelopment(int root, int stage, int store, const
 	return error;
 }
 int FilesystemAuthority::productionActivationStatus() noexcept { return -EOPNOTSUPP; }
+int FilesystemAuthority::validateReadonlyGuestDevice(int32_t device) {
+	return nativeMountDeviceCollision(device);
+}
 ComponentState FilesystemAuthority::state() const noexcept { return _state ? _state->phase.load() : ComponentState::Closed; }
 CloseStatus FilesystemAuthority::closeStatus() const noexcept { return _state ? _state->closeState.load() : CloseStatus::NotAttempted; }
 
