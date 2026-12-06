@@ -75,7 +75,9 @@ fi
 "$work/queue-test"
 # The old dispatcher fixtures intentionally use simple Process/Thread seams.
 # Keep their preexisting diagnostics separate from the generated native tests.
-"$cxx" "$@" -Wno-reorder -Wno-unused-variable -Wno-unused-function -Wno-catch-value \
+# The extracted legacy callFromMessage acknowledgment write is unchanged;
+# retain its fortified-libc unused-result warning without failing this fixture.
+"$cxx" "$@" -Wno-reorder -Wno-unused-variable -Wno-unused-function -Wno-catch-value -Wno-error=unused-result \
     -DCALL_FROM_MESSAGE_INC=\""$work/call.inc"\" \
     "$root/tests/host/readonly_filesystem_registration_test.cpp" "$source_root/src/utility.cpp" \
     -o "$work/registration-test"
