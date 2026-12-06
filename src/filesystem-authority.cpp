@@ -1212,6 +1212,7 @@ int FilesystemAuthority::close() {
 		if (_state->openImmutableObject) {
 			_state->nodes.clear();
 			_state->openImmutableObject = {}; _state->immutableConfinement = {};
+			_state->readOnlyGuestNamespaceReservation = FD();
 			_state->phase = ComponentState::Closed; _state->closeState = CloseStatus::Confirmed;
 			return 0;
 		}
