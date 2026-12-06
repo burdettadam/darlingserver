@@ -60,6 +60,11 @@ using namespace DarlingServer::Filesystem;
 
 namespace {
 constexpr const char* configurationBytes = "explicitly declared private configuration\n";
+struct ReadonlyStatEvidence {
+    uint32_t format = 0;
+    uint32_t bytes = 0;
+    struct darling_recorded_regular_stat value{};
+};
 std::atomic<unsigned> checks{0};
 
 void require(bool condition, const char* label) {
@@ -163,6 +168,47 @@ FD receiveDescriptor(int socket, char expected) {
     int descriptor = -1; memcpy(&descriptor, CMSG_DATA(header), sizeof(descriptor));
     require(descriptor >= 0 && (fcntl(descriptor, F_GETFD) & FD_CLOEXEC), "handoff owns close-on-exec alias");
     return FD(descriptor);
+}
+void sendExact(int descriptor, const void* source, size_t size) {
+    auto* cursor = static_cast<const uint8_t*>(source);
+    while (size) {
+        ssize_t count = send(descriptor, cursor, size, MSG_NOSIGNAL);
+        if (count < 0 && errno == EINTR) continue;
+        require(count > 0, "send exact selected stat evidence");
+        cursor += count;
+        size -= static_cast<size_t>(count);
+    }
+}
+void receiveExact(int descriptor, void* destination, size_t size) {
+    auto* cursor = static_cast<uint8_t*>(destination);
+    while (size) {
+        pollfd pending{descriptor, POLLIN, 0};
+        require(poll(&pending, 1, 5000) == 1 && (pending.revents & POLLIN),
+            "bounded selected stat evidence handoff");
+        ssize_t count = recv(descriptor, cursor, size, 0);
+        if (count < 0 && errno == EINTR) continue;
+        require(count > 0, "receive exact selected stat evidence");
+        cursor += count;
+        size -= static_cast<size_t>(count);
+    }
+}
+void sendReadonlyStatEvidence(int control) {
+    ReadonlyStatEvidence evidence{};
+    evidence.format = 1;
+    evidence.bytes = static_cast<uint32_t>(sizeof(evidence.value));
+    evidence.value = selectedRegularStat;
+    sendByte(control, 'S');
+    sendExact(control, &evidence, sizeof(evidence));
+}
+void receiveReadonlyStatEvidence(int control) {
+    expectByte(control, 'S');
+    ReadonlyStatEvidence evidence{};
+    receiveExact(control, &evidence, sizeof(evidence));
+    require(evidence.format == 1 && evidence.bytes == sizeof(evidence.value),
+        "selected stat evidence envelope is exact");
+    require(darling_recorded_regular_stat_valid_transport(&evidence.value),
+        "parent receives the validated authenticated regular-stat tuple");
+    selectedRegularStat = evidence.value;
 }
 
 struct ClientMetadata {
@@ -830,6 +876,10 @@ int reap(pid_t pid) {
         sendDescriptor(control, 'L', transportLease.fd());
         sendDescriptor(control, 'H', lastCloseLease.fd());
         sendDescriptor(control, 'P', nativePipeWriter.fd());
+        // The authenticated RPC runs in the PID-namespace client. Send its
+        // validated tuple to the Server-side observer; forked address spaces
+        // do not share the child's static result with the parent.
+        sendReadonlyStatEvidence(control);
         lastCloseLease = FD();
         expectByte(control, 'd');
         rpcCredentials(dserver_credential_setegid, 888);
@@ -928,6 +978,13 @@ void observer(Server* server, pid_t clientPid, int control) {
         auto deathWriter = receiveDescriptor(control, 'L');
         auto lastWriter = receiveDescriptor(control, 'H');
         auto nativePipeWriter = receiveDescriptor(control, 'P');
+        receiveReadonlyStatEvidence(control);
+        require(selectedRegularStat.device == 301 && selectedRegularStat.inode != 0 &&
+            selectedRegularStat.links == 1 && selectedRegularStat.size == strlen(configurationBytes) &&
+            selectedRegularStat.uid == 999 && selectedRegularStat.gid == 888 &&
+            selectedRegularStat.permissions == 0 && selectedRegularStat.flags == 0 &&
+            selectedRegularStat.generation == 57,
+            "Server observer receives the authenticated selected-image stat values");
         struct stat pipeIdentity{};
         require(fstat(nativePipeWriter.fd(), &pipeIdentity) == 0 && hasPipeIdentityPin(pipeIdentity),
             "actual Server retains only an identity pin for its owned native pipe");
