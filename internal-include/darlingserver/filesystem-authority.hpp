@@ -175,12 +175,15 @@ public:
 	static int constructComposefsInvestigation(ComposefsGeneration&& generation, FilesystemAuthority& output,
 		std::optional<ReadonlyGuestReportingSelection> reporting = std::nullopt);
 	static int productionActivationStatus() noexcept;
+	// Check an explicit positive guest device against every native-visible
+	// mount in the current mount namespace. This never allocates or reserves.
+	static int validateReadonlyGuestDevice(int32_t device);
 	ComponentState state() const noexcept;
 	CloseStatus closeStatus() const noexcept;
-	// Assign one reporting device to this exact read-only authority before
-	// issuing any retained objects or PathContexts. The caller owns namespace
-	// uniqueness (including native devices). No automatic allocation or
-	// persistent registry, native device substitution, RPC, or activation.
+	// Development-only reporting binding before issuing retained objects or
+	// PathContexts. The caller owns namespace uniqueness. Protected Composefs
+	// startup separately validates native mount devices and holds a kernel
+	// mount-namespace reservation. No automatic allocation or persistent registry.
 	// Same assignment is idempotent; a different one is always refused.
 	// A resumed/new authority must be explicitly bound again.
 	// An optional explicit policy can be bound atomically with this device,
