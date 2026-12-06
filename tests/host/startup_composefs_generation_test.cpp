@@ -5,6 +5,7 @@
 // native consumer. Ordinary IDs, dumpability, fork and descriptor retirement
 // below are real kernel operations.
 #include <array>
+#include <darlingserver/readonly-guest-stat-policy.hpp>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -89,10 +90,14 @@ public:
 class FilesystemAuthority {
     ComposefsGeneration _generation;
 public:
-    static int constructComposefsInvestigation(ComposefsGeneration&& source, FilesystemAuthority& output) {
+    std::optional<ReadonlyGuestReportingSelection> observedReporting;
+    static int constructComposefsInvestigation(ComposefsGeneration&& source, FilesystemAuthority& output,
+        std::optional<ReadonlyGuestReportingSelection> reporting = std::nullopt) {
         if (authorityError) return authorityError;
         if (output._generation) return -EBUSY;
+        if (reporting && !reporting->valid()) return -EINVAL;
         output._generation = std::move(source);
+        output.observedReporting = reporting;
         return 0;
     }
     explicit operator bool() const noexcept { return bool(_generation); }
@@ -102,6 +107,14 @@ public:
 #include "../../src/startup-composefs-generation.cpp"
 
 namespace DarlingServer {
+// Model the private handoff seam only; real installedSelection admission
+// remains in the coordinator and is not simulated here.
+class StartupComposefsCoordinator {
+public:
+    static void report(StartupComposefsGeneration& owner, Filesystem::ReadonlyGuestReportingSelection reporting) {
+        owner._reporting = reporting;
+    }
+};
 class Server {
 public:
     static StartupComposefsGeneration take(StartupComposefsGeneration&& prepared) {
@@ -143,6 +156,7 @@ int main() {
     check(StartupComposefsGeneration::captureAndDrop("/policy", "/image", "/mount", selection, owner) == 0 && owner &&
         owner.get(visible) == 0 && visible, "actual owner accepts successful complete model transaction");
     const int retained = visible->descriptorForModelTest();
+    StartupComposefsCoordinator::report(owner, {301, {ReadonlyGuestStatSource::BackingObservation, 0, 57}});
     selection.generation.identifier[0] = '9'; selection.imageVerityDigest.fill(9);
     check(owner.get(visible) == 0 && visible && visible->identifier() == std::string(32, '1') &&
         visible->imageVerityDigest().front() == 3, "owner retains independent selection after caller input changes");
@@ -182,10 +196,13 @@ int main() {
         checked.get(visible) == 0, "forked model owner refuses a different capture PID while parent remains usable");
     authorityError = -ENOMEM;
     check(std::move(checked).consumeForInvestigation(authority) == -ENOMEM && checked && !authority &&
-        fcntl(retained, F_GETFD) >= 0, "shared authority refusal preserves both owners");
+        fcntl(retained, F_GETFD) >= 0 && !authority.observedReporting, "shared authority refusal preserves both owners and does not publish reporting");
     authorityError = 0;
     check(std::move(checked).consumeForInvestigation(authority) == 0 && !checked && authority &&
-        fcntl(retained, F_GETFD) >= 0, "successful consuming continuation preserves exact capability in authority");
+        fcntl(retained, F_GETFD) >= 0 && authority.observedReporting &&
+        authority.observedReporting->device == 301 && authority.observedReporting->policy.generation == 57 &&
+        authority.observedReporting->policy.flags == 0,
+        "successful consuming continuation preserves exact capability and explicitly selected reporting values");
     check(checked.get(visible) == 0 && !visible && std::move(checked).consumeForInvestigation(authority) == -ENOENT,
         "consumed owner exposes no stale capability and cannot join twice");
     authority = FilesystemAuthority();

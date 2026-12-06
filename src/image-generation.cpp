@@ -1628,13 +1628,14 @@ int ComposefsGeneration::confinementStatus() const {
 	catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
-int FilesystemAuthority::constructComposefsInvestigation(ComposefsGeneration&& generation, FilesystemAuthority& output) {
+int FilesystemAuthority::constructComposefsInvestigation(ComposefsGeneration&& generation, FilesystemAuthority& output,
+	std::optional<ReadonlyGuestReportingSelection> reporting) {
 	if (!generation._contents) return -EBADF;
 	try {
 		auto input = generation._contents;
 		int error = constructImmutableBound(input->snapshot, input->mount,
 			[input](const Records::Key& key, bool data, FD& descriptor) { return input->openObject(key, data, descriptor); },
-			[input]() { return input->confinement(); }, output);
+			[input]() { return input->confinement(); }, output, reporting);
 		if (!error) generation._contents.reset();
 		return error;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }

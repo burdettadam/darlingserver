@@ -511,15 +511,21 @@ int FilesystemAuthority::constructDevelopmentBound(int root, int stage, int stor
 
 int FilesystemAuthority::constructImmutableBound(const Snapshot& snapshot, uint64_t mountId,
 	std::function<int(const Key&, bool, FD&)> openObject,
-	std::function<int()> confinement, FilesystemAuthority& output) {
+	std::function<int()> confinement, FilesystemAuthority& output,
+	std::optional<ReadonlyGuestReportingSelection> reporting) {
 	if (output._state && output._state->phase != ComponentState::Closed) return -EBUSY;
 	try {
 		if (!snapshot.readOnly || snapshot.handleProfile != NativeHandleProfile::IdentityOnly ||
-			snapshot.developmentGeneration || !mountId || !openObject || !confinement) return -EINVAL;
+			snapshot.developmentGeneration || !mountId || !openObject || !confinement ||
+			(reporting && !reporting->valid())) return -EINVAL;
 		int error = validate(snapshot); if (error) return error;
 		error = confinement(); if (error) return error;
 		auto state = std::make_shared<AuthorityState>();
 		state->configuration = {snapshot.volume, snapshot.generation, true, NativeHandleProfile::IdentityOnly};
+		if (reporting) {
+			state->readOnlyGuestDevice = reporting->device;
+			state->readOnlyGuestStatPolicy = reporting->policy;
+		}
 		state->snapshot = snapshot; state->mountId = mountId;
 		state->openImmutableObject = std::move(openObject);
 		state->immutableConfinement = std::move(confinement);

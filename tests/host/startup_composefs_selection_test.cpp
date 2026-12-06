@@ -34,11 +34,18 @@ static std::string replaced(std::string bytes, const std::string& before, const 
 	return bytes;
 }
 
+static std::string reportingRecord() {
+	auto bytes = replaced(record(), "\"format\":1", "\"format\":2");
+	return replaced(bytes, "\"guest_activation\":false", "\"guest_activation\":false,"
+		"\"guest_device\":301,\"guest_stat_source\":\"backing-observation\","
+		"\"guest_stat_flags\":0,\"guest_stat_generation\":57");
+}
+
 int main() {
 	StartupComposefsSelection selected;
 	check(StartupComposefsSelection::parse(record(), selected) == 0 && selected.generation.identifier == std::string(32, '1') &&
 		selected.generation.manifestDigest[0] == 0x22 && selected.imageVerityDigest[0] == 0x33 &&
-		selected.volume[0] == 0x44 && selected.helperDigest[0] == 0x55 && selected.launcherUid == 1000 && selected.launcherGid == 1001,
+		selected.volume[0] == 0x44 && selected.helperDigest[0] == 0x55 && selected.launcherUid == 1000 && selected.launcherGid == 1001 && !selected.reporting,
 		"complete authored record retains policy, image, volume, helper and allowed launcher identity");
 	check(StartupComposefsSelection::parse(" \n\t" + record() + "\r\n", selected) == 0,
 		"bounded JSON whitespace and final newline are accepted");
@@ -65,6 +72,34 @@ int main() {
 		check(StartupComposefsSelection::parse(bytes, selected) == -EINVAL, "empty, trailing or NUL record refuses");
 	check(StartupComposefsSelection::parse(record() + std::string(4096, ' '), selected) == -E2BIG,
 		"complete record including trailing whitespace obeys fixed byte limit");
+	check(StartupComposefsSelection::parse(reportingRecord(), selected) == 0 && selected.reporting &&
+		selected.reporting->device == 301 &&
+		selected.reporting->policy.source == Filesystem::ReadonlyGuestStatSource::BackingObservation &&
+		selected.reporting->policy.flags == 0 && selected.reporting->policy.generation == 57,
+		"complete format-2 selection retains the explicit reporting identity and policy");
+	for (const auto& mutation : {
+		std::pair<std::string, std::string>{"\"format\":2", "\"format\":1"},
+		{"\"guest_device\":301", "\"guest_device\":0"},
+		{"\"guest_device\":301", "\"guest_device\":2147483648"},
+		{"\"guest_device\":301", "\"guest_device\":-1"},
+		{"\"guest_device\":301", "\"guest_device\":true"},
+		{"\"guest_device\":301", "\"guest_device\":301,\"guest_device\":302"},
+		{"\"guest_stat_source\":\"backing-observation\"", "\"guest_stat_source\":\"invented\""},
+		{",\"guest_stat_source\":\"backing-observation\"", ""},
+		{",\"guest_stat_flags\":0", ""},
+		{"\"guest_stat_flags\":0", "\"guest_stat_flags\":4294967296"},
+		{"\"guest_stat_generation\":57", "\"guest_stat_generation\":-1"},
+		{",\"guest_stat_generation\":57", ""},
+		{"\"guest_activation\":false", "\"guest_activation\":true"}}) {
+		check(StartupComposefsSelection::parse(replaced(reportingRecord(), mutation.first, mutation.second), selected) == -EINVAL &&
+			selected.reporting && selected.reporting->device == 301 && selected.reporting->policy.generation == 57,
+			"partial, ambiguous or out-of-range reporting selection leaves prior output unchanged");
+	}
+	check(StartupComposefsSelection::parse(replaced(reportingRecord(), "\"guest_device\":301", "\"guest_device\":2147483647"), selected) == 0 &&
+		selected.reporting && selected.reporting->device == INT32_MAX,
+		"positive signed 32-bit device upper bound is explicit");
+	check(StartupComposefsSelection::parse(record(), selected) == 0 && !selected.reporting,
+		"format 1 stays compatible and does not invent a reporting assignment");
 	check(getuid() != 0 && getgid() != 0, "local installed-selection refusals use ordinary native identity");
 	StartupComposefsRequest request;
 	int dumpable = prctl(PR_GET_DUMPABLE);
