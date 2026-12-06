@@ -60,7 +60,7 @@ int nativeMountDeviceCollision(int32_t device) {
 	}
 	size_t position = 0, entries = 0;
 	while (position < contents.size()) {
-		size_t end = contents.find('\\n', position);
+		size_t end = contents.find('\n', position);
 		if (end == std::string::npos) end = contents.size();
 		std::string_view line(contents.data() + position, end - position);
 		if (!line.empty()) {
