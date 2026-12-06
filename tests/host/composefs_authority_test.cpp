@@ -666,6 +666,7 @@ int startupOwner(int argc, char** argv) {
     require(authority.close() == -EBUSY, "selected owner keeps its exact path context alive");
     filesystem.reset();
     okay(authority.close(), "retire startup capability while mount remains instance-owned");
+    require(!namespaceReservationHeld(), "closing the final authority releases its mount-namespace reservation");
     require(descriptors() == streams, "startup capability and child protocol descriptors retire");
     ordinaryIdentity(uid, gid);
     printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"entry_count\":%zu,\"descriptors_retired\":true,\"idle_backing_descriptors\":1,\"explicit_guest_policy_enforced\":true,\"shared_paths_and_descriptions\":true,\"native_transition_completed\":true,\"signal_mask_restored\":true,\"typed_handoff_completed\":true,\"startup_owner_consumed\":true,\"startup_filesystem_prepared\":true,\"legacy_declarations_unused\":true,\"initial_process_lifetime_verified\":true,\"namespace_reservation_exclusive\":true,\"child_reaped\":true,\"child_status\":0,\"launchd_access_denied\":true,\"instance_mount_namespace_preserved\":true,\"startup_coordinator_joined\":true,\"installed_selector_joined\":true,\"selector_invoked\":true,\"real_startup_directories_preserved\":true,\"coordinator_ready_guard_completed\":true,\"runtime_admitted\":false,\"production_startup\":false}}\n", checks, entries);
