@@ -2,6 +2,7 @@
 #define _DARLINGSERVER_FILESYSTEM_AUTHORITY_HPP_
 
 #include <darlingserver/filesystem-records.hpp>
+#include <darlingserver/readonly-guest-stat-policy.hpp>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -57,18 +58,6 @@ struct BackingStatObservations {
 struct ReadonlyGuestObjectIdentity {
 	int32_t device;
 	uint64_t fileId;
-};
-// Explicit internal reporting policy for a read-only view, not a guest
-// mutation grant or installation declaration. The caller must deliberately
-// select backing time/allocation observations and authored flags/generation.
-// An immutable volume does not implicitly mean UF_IMMUTABLE or st_gen.
-enum class ReadonlyGuestStatSource { BackingObservation = 1 };
-struct ReadonlyGuestStatPolicy {
-	ReadonlyGuestStatSource source;
-	uint32_t flags, generation;
-	bool operator==(const ReadonlyGuestStatPolicy& other) const noexcept {
-		return source == other.source && flags == other.flags && generation == other.generation;
-	}
 };
 struct RecordedStatus {
 	Records::Key key;
@@ -142,7 +131,8 @@ class FilesystemAuthority {
 	// snapshots can enter this path through the public interface.
 	static int constructImmutableBound(const Records::Snapshot& snapshot, uint64_t mountId,
 		std::function<int(const Records::Key&, bool, FD&)> openObject,
-		std::function<int()> confinement, FilesystemAuthority& output);
+		std::function<int()> confinement, FilesystemAuthority& output,
+		std::optional<ReadonlyGuestReportingSelection> reporting = std::nullopt);
 	int createImpl(const RecordedReference& directory, const std::string& name,
 		const OperationCredentials& credentials, Records::Kind kind, uint16_t mode,
 		const std::string& symlinkTarget, DataAccess initialAccess, RecordedReference& output, bool retained);
@@ -182,7 +172,8 @@ public:
 	// production activation is created. Object and path references retain the
 	// single captured root; each live data open retains its own read descriptor.
 	static int constructErofsInvestigation(ErofsGeneration&& generation, FilesystemAuthority& output);
-	static int constructComposefsInvestigation(ComposefsGeneration&& generation, FilesystemAuthority& output);
+	static int constructComposefsInvestigation(ComposefsGeneration&& generation, FilesystemAuthority& output,
+		std::optional<ReadonlyGuestReportingSelection> reporting = std::nullopt);
 	static int productionActivationStatus() noexcept;
 	ComponentState state() const noexcept;
 	CloseStatus closeStatus() const noexcept;

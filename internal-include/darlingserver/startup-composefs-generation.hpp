@@ -2,9 +2,11 @@
 #define _DARLINGSERVER_STARTUP_COMPOSEFS_GENERATION_HPP_
 
 #include <darlingserver/image-generation.hpp>
+#include <darlingserver/readonly-guest-stat-policy.hpp>
 
 namespace DarlingServer {
 class Server;
+class StartupComposefsCoordinator;
 namespace Filesystem { class FilesystemAuthority; }
 
 // One fixed, independently selected Composefs generation whose complete
@@ -25,9 +27,12 @@ namespace Filesystem { class FilesystemAuthority; }
 class StartupComposefsGeneration {
 	Filesystem::ComposefsGenerationSelection _selection;
 	Filesystem::ComposefsGeneration _generation;
+	// Only the protected installed-selection coordinator supplies this.
+	std::optional<Filesystem::ReadonlyGuestReportingSelection> _reporting;
 
 	static StartupComposefsGeneration checkedForServer(StartupComposefsGeneration&& prepared);
 	friend class Server;
+	friend class StartupComposefsCoordinator;
 public:
 	StartupComposefsGeneration() = default;
 	StartupComposefsGeneration(const StartupComposefsGeneration&) = delete;

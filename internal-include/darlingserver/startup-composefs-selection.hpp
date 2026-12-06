@@ -2,6 +2,7 @@
 #define _DARLINGSERVER_STARTUP_COMPOSEFS_SELECTION_HPP_
 
 #include <darlingserver/image-generation.hpp>
+#include <darlingserver/readonly-guest-stat-policy.hpp>
 #include <string_view>
 
 namespace DarlingServer {
@@ -16,9 +17,13 @@ struct StartupComposefsSelection {
 	Filesystem::Records::VolumeId volume{};
 	uid_t launcherUid = 0;
 	gid_t launcherGid = 0;
+	// Format 1 supplies no reporting policy. Format 2 supplies all four
+	// explicitly authored reporting fields; no device is allocated here.
+	std::optional<Filesystem::ReadonlyGuestReportingSelection> reporting;
 
 	static constexpr size_t maxBytes = 4096;
-	// Exact format-1 schema, bounded ASCII JSON, no unknown/duplicate fields or
+	// Exact format-1 or complete format-2 schema, bounded ASCII JSON,
+	// no unknown/duplicate fields or
 	// implicit conversions. Refusal preserves output. This format cannot enable
 	// guest authority; guest_activation must be false.
 	static int parse(std::string_view bytes, StartupComposefsSelection& output);

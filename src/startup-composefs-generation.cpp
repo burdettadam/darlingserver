@@ -57,5 +57,8 @@ int StartupComposefsGeneration::consumeForInvestigation(Filesystem::FilesystemAu
 	const int error = get(captured);
 	if (error) return error;
 	if (!captured) return -ENOENT;
-	return Filesystem::FilesystemAuthority::constructComposefsInvestigation(std::move(_generation), output);
+	const int joined = Filesystem::FilesystemAuthority::constructComposefsInvestigation(
+		std::move(_generation), output, _reporting);
+	if (!joined) _reporting.reset();
+	return joined;
 }

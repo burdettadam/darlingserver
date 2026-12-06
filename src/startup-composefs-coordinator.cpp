@@ -610,6 +610,7 @@ int runHelper(int executable, int repository, int target, const std::string& dig
 struct StartupComposefsRequest::Contents {
 	Filesystem::ComposefsGenerationSelection selected;
 	Filesystem::DeclarationGeneration helperDigest{};
+	std::optional<Filesystem::ReadonlyGuestReportingSelection> reporting;
 	std::string installationPath, generationPath, imagePath, mountPath, digest;
 	std::vector<ProtectedNode> nodes;
 	size_t installationNode = 0, executable = 0, repository = 0, target = 0;
@@ -721,6 +722,7 @@ int StartupComposefsRequest::installedSelection(const char* path, uid_t launcher
 		candidate->selected.finalGid = launcherGid;
 		candidate->selected.finalGroups = launcherGroups;
 		candidate->helperDigest = authored.helperDigest;
+		candidate->reporting = authored.reporting;
 		candidate->selectedFromInstallation = true;
 		if (!validSelection(candidate->selected)) return -EINVAL;
 		error = candidate->complete(); if (error) return error;
@@ -837,6 +839,10 @@ int StartupComposefsCoordinator::prepare(StartupComposefsRequest&& request, Star
 		error = StartupComposefsGeneration::captureAndDrop(selected->generationPath.c_str(), selected->imagePath.c_str(),
 			selected->mountPath.c_str(), selected->selected, output);
 		if (error) terminateStartup("capture", error, child);
+		// The optional reporting selection was authenticated as part of the
+		// same protected installation record. Copy only its scalar values;
+		// no root-granted descriptor crosses the native transition.
+		output._reporting = selected->reporting;
 		// The nested capture transaction restored our blocked mask. Publish
 		// only after restoring the caller's original mask under final native
 		// confinement; no privilege or dumpability repair occurs here.

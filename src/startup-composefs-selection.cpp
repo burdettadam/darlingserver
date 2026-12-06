@@ -19,9 +19,17 @@ public:
 	explicit SelectionParser(std::string_view bytes): Reader(bytes) {}
 	int parse(StartupComposefsSelection& output) {
 		StartupComposefsSelection candidate;
+		uint32_t version = 0, device = 0, flags = 0, generation = 0;
 		std::set<std::string> keys;
 		if (!object([&](const std::string& key) {
-			if (key == "format") { uint32_t version; return number(version) && version == 1; }
+			if (key == "format") return number(version) && (version == 1 || version == 2);
+			if (key == "guest_device") return number(device) && device != 0 && device <= INT32_MAX;
+			if (key == "guest_stat_source") {
+				std::string source;
+				return string(source, 19) && source == "backing-observation";
+			}
+			if (key == "guest_stat_flags") return number(flags);
+			if (key == "guest_stat_generation") return number(generation);
 			if (key == "kind") {
 				std::string value;
 				return string(value, 35) && value == "darling-composefs-startup-selection";
@@ -45,9 +53,16 @@ public:
 				return true;
 			}
 			return false;
-		}, keys) || !finished() || keys != std::set<std::string>{"format", "kind", "generation_id",
+		}, keys) || !finished()) return -EINVAL;
+		std::set<std::string> required{"format", "kind", "generation_id",
 			"manifest_sha256", "image_fsverity_sha256", "helper_sha256", "volume_id", "guest_activation",
-			"launcher_uid", "launcher_gid"}) return -EINVAL;
+			"launcher_uid", "launcher_gid"};
+		if (version == 2) {
+			required.insert({"guest_device", "guest_stat_source", "guest_stat_flags", "guest_stat_generation"});
+			candidate.reporting = Filesystem::ReadonlyGuestReportingSelection{static_cast<int32_t>(device),
+				{Filesystem::ReadonlyGuestStatSource::BackingObservation, flags, generation}};
+		}
+		if (keys != required || (candidate.reporting && !candidate.reporting->valid())) return -EINVAL;
 		output = std::move(candidate);
 		return 0;
 	}
