@@ -6,6 +6,7 @@
 #include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
 #include <darlingserver/filesystem-process-state.hpp>
+#include <darlingserver/recorded-regular-stat.h>
 #include <darlingserver/fork-reservation.hpp>
 #include <darlingserver/readable-object.hpp>
 #include <darlingserver/thread.hpp>

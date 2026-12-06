@@ -12,8 +12,8 @@ The protocol is defined in
 [`readonly-filesystem-protocol.h`](../include/darlingserver/readonly-filesystem-protocol.h)
 and the bounded schemas in
 [`generate-rpc-wrappers.py`](../scripts/generate-rpc-wrappers.py).
-Version remains **1**. All 132 prior call schemas, numbers, field ordering and
-generated C prototypes remain unchanged. The private policy call is appended.
+Version remains **1**. All 133 prior call schemas, numbers, field ordering and
+generated C prototypes remain unchanged. The private regular-stat call is appended.
 Capabilities are additive; a caller must negotiate supported operations through
 the existing status call before using appended call numbers.
 
@@ -30,7 +30,9 @@ the existing status call before using appended call numbers.
 | 132 | `native_pipe_create` | No body or imported descriptor | Two owned blocking pipe endpoints with CLOEXEC |
 | 133 | `readonly_filesystem_open_policy` | Inline absolute path, byte count, final-symlink policy | Owned inert writer and recorded metadata |
 
-The capability mask is **1023**, the sum of these independent bits:
+| 134 | `readonly_filesystem_regular_stat` | Borrowed writer | Explicit policy-selected stat scalars |
+
+The capability mask is **2047**, the sum of these independent bits:
 
 | Bit value | Capability |
 | --- | --- |
@@ -44,6 +46,7 @@ The capability mask is **1023**, the sum of these independent bits:
 | 128 | Explicit classification |
 | 256 | Owned native pipe creation |
 | 512 | Explicit final-symlink policy |
+| 1024 | Explicit regular-file stat projection |
 
 The path capacity is 4096 bytes; an accepted path contains 1..4095 absolute
 non-NUL bytes, excluding a terminator. Each read requests 0..4096 bytes. The
@@ -184,3 +187,17 @@ The final-component policy follows the public
 `O_NOFOLLOW` refuses a symbolic-link target with `ELOOP`. The private policy
 passes through the existing recorded resolver; it does not activate that
 public flag or claim a complete public open implementation.
+
+## Appended regular-file stat operation
+
+Capability 1024 advertises the operation, not that a selected authority has a
+reporting policy. The operation borrows the same authenticated writer, obtains
+one authority status, projects it through recordedRegularStat, and rechecks
+Process, Thread, image and lease publication. An unbound reporting policy
+returns ENODATA. The generated scalar schema transports no native structs,
+remote pointers or new descriptors. Shared producer/consumer structural
+validation requires the base availability groups, valid nanoseconds and zero
+birth fields when birth is absent. The checked Darwin projector independently
+checks layout widths. No cursor or description flags change, and no public
+syscall or startup reporting assignment is activated. Native fixture coverage
+is not an actual selected guest transport qualification.

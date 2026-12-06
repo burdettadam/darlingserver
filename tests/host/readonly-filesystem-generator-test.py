@@ -24,7 +24,7 @@ header = (generated / 'include/darlingserver/rpc.h').read_text()
 internal = (generated / 'internal-include/darlingserver/rpc.internal.h').read_text()
 library = (generated / 'src/rpc.c').read_text()
 readonly_names = ('status', 'open', 'read_at', 'classify', 'read', 'seek', 'describe', 'set_flags')
-readonly_classes = ('Status', 'Open', 'ReadAt', 'Classify', 'Read', 'Seek', 'Describe', 'SetFlags', 'OpenPolicy')
+readonly_classes = ('Status', 'Open', 'ReadAt', 'Classify', 'Read', 'Seek', 'Describe', 'SetFlags', 'OpenPolicy', 'RegularStat')
 
 
 def digest(value):
@@ -40,7 +40,7 @@ class GeneratorControls(unittest.TestCase):
     def test_previous_schemas_and_call_numbers_unchanged(self):
         # Frozen from server 6cea720693d667e5ec55ab7be7a8c2b06beb0db1.
         calls = scope['calls']
-        self.assertEqual(len(calls), 133)
+        self.assertEqual(len(calls), 134)
         self.assertEqual(digest(json.dumps(calls[:123], separators=(',', ':'))),
             '1565a4a4ee280adfe22600b0d714ce82d1f61a1fca4929a1d67cd988184162f3')
         selections = [
@@ -63,7 +63,7 @@ class GeneratorControls(unittest.TestCase):
         self.assertEqual(digest(json.dumps(scope['calls'][:126], separators=(',', ':'))),
             '30b336051d10a65b5f642904f69745efdd9902f22bed2ab345c98bf7f06b4879')
         new_names = ['readonly_filesystem_' + name for name in readonly_names[3:]] + [
-            'native_pipe_create', 'readonly_filesystem_open_policy']
+            'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_regular_stat']
         selections = [
             (r'^struct dserver_(?:rpc_)?(?:call|reply)_\w+ \{\n.*?^\};', re.M | re.S, 410,
              '260c673a4dec32c89422f1d5f1acd335ad30f482da3e9326ceac52cf3506751e'),
@@ -81,15 +81,39 @@ class GeneratorControls(unittest.TestCase):
             self.assertEqual(digest('\n'.join(actual)), expected)
 
     def test_appended_calls_are_managed_atomic_and_pointer_free(self):
-        self.assertEqual([call[0] for call in scope['calls'][-10:]],
+        self.assertEqual([call[0] for call in scope['calls'][-11:]],
             ['readonly_filesystem_' + name for name in readonly_names] + [
-                'native_pipe_create', 'readonly_filesystem_open_policy'])
-        for call in scope['calls'][-10:]:
+                'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_regular_stat'])
+        for call in scope['calls'][-11:]:
             self.assertEqual(call[3], scope['BOUNDED_CALL'])
             self.assertFalse(any('*' in parameter[1] for group in call[1:3] for parameter in group))
         self.assertIn('uint8_t path[4096];', header)
         self.assertIn('uint8_t data[4096];', header)
-        self.assertEqual(scope['calls'][-1][2], scope['calls'][124][2])
+        self.assertEqual(scope['calls'][-2][2], scope['calls'][124][2])
+        self.assertEqual(scope['calls'][-2][1], [('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length'), ('final_symlink', 'uint32_t')])
+        self.assertEqual(scope['calls'][-1][1], [('writer', '@fd')])
+        self.assertEqual(scope['calls'][-1][2], [
+            ('present', 'uint32_t'),
+            ('device', 'int32_t'),
+            ('inode', 'uint64_t'),
+            ('links', 'uint64_t'),
+            ('size', 'uint64_t'),
+            ('blocks512', 'uint64_t'),
+            ('block_size', 'uint64_t'),
+            ('uid', 'uint32_t'),
+            ('gid', 'uint32_t'),
+            ('permissions', 'uint32_t'),
+            ('flags', 'uint32_t'),
+            ('generation', 'uint32_t'),
+            ('access_seconds', 'int64_t'),
+            ('access_nanoseconds', 'int32_t'),
+            ('modification_seconds', 'int64_t'),
+            ('modification_nanoseconds', 'int32_t'),
+            ('change_seconds', 'int64_t'),
+            ('change_nanoseconds', 'int32_t'),
+            ('birth_seconds', 'int64_t'),
+            ('birth_nanoseconds', 'int32_t'),
+        ])
 
     def test_all_prior_131_schemas_and_layouts_are_unchanged(self):
         # Frozen from aeda684071f268654ea6877ef01f32ea3acfc3e0.
@@ -108,7 +132,8 @@ class GeneratorControls(unittest.TestCase):
         ]
         for expression, flags, count, expected in selections:
             actual = [line for line in re.findall(expression, header, flags)
-                      if 'native_pipe_create' not in line and 'readonly_filesystem_open_policy' not in line]
+                      if 'native_pipe_create' not in line and 'readonly_filesystem_open_policy' not in line
+                      and 'readonly_filesystem_regular_stat' not in line]
             self.assertEqual(len(actual), count)
             self.assertEqual(digest('\n'.join(actual)), expected)
 
@@ -154,7 +179,7 @@ class GeneratorControls(unittest.TestCase):
             logs = [line for line in block.splitlines() if 'rpcReplyLog.debug()' in line]
             self.assertEqual(len(logs), 1)
             self.assertIn('resultCode', logs[0])
-            for field in ('path=', 'data=', 'writer=', 'uid=', 'size=', 'actual_count='):
+            for field in ('path=', 'data=', 'writer=', 'uid=', 'size=', 'actual_count=', 'inode=', 'birth_seconds='):
                 self.assertNotIn(field, logs[0])
             self.assertIn('void sendBasicReply(int resultCode) override', block)
         for suffix in ('Open', 'OpenPolicy'):

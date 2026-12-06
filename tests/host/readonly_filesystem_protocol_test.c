@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <darlingserver/readonly-filesystem-protocol.h>
+#include <darlingserver/recorded-regular-stat.h>
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wattributes"
 #pragma GCC diagnostic ignored "-Wunused-variable"
@@ -523,6 +524,91 @@ static void description_and_flags_controls(void) {
     drain_request(&peer, dserver_callnum_readonly_filesystem_set_flags, 0, UINT32_MAX);
     peer_close(&peer);
 }
+static int stat_call(int writer, struct darling_recorded_regular_stat* values) {
+    return dserver_rpc_readonly_filesystem_regular_stat(writer, &values->present, &values->device, &values->inode,
+        &values->links, &values->size, &values->blocks512,
+        &values->block_size, &values->uid, &values->gid,
+        &values->permissions, &values->flags, &values->generation,
+        &values->access.seconds, &values->access.nanoseconds, &values->modification.seconds,
+        &values->modification.nanoseconds, &values->change.seconds, &values->change.nanoseconds,
+        &values->birth.seconds, &values->birth.nanoseconds);
+}
+
+static void regular_stat_controls(void) {
+    struct peer peer = peer_create();
+    dserver_rpc_reply_readonly_filesystem_regular_stat_t reply = {0};
+    reply.header.number = dserver_callnum_readonly_filesystem_regular_stat;
+    reply.body.present = DARLING_RECORDED_STAT_ALL;
+    reply.body.device = -301;
+    reply.body.inode = 77;
+    reply.body.links = 3;
+    reply.body.size = 99;
+    reply.body.blocks512 = 8;
+    reply.body.block_size = 4096;
+    reply.body.uid = 31;
+    reply.body.gid = 47;
+    reply.body.permissions = 04750;
+    reply.body.flags = 0;
+    reply.body.generation = 57;
+    reply.body.access_seconds = -7;
+    reply.body.access_nanoseconds = 123;
+    reply.body.modification_seconds = 15;
+    reply.body.modification_nanoseconds = 456;
+    reply.body.change_seconds = 20;
+    reply.body.change_nanoseconds = 789;
+    reply.body.birth_seconds = -8;
+    reply.body.birth_nanoseconds = 999;
+    struct darling_recorded_regular_stat result = {0};
+    queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    CHECK(stat_call(peer.pipe[1], &result) == 0 &&
+        result.present == reply.body.present &&
+        result.device == reply.body.device &&
+        result.inode == reply.body.inode &&
+        result.links == reply.body.links &&
+        result.size == reply.body.size &&
+        result.blocks512 == reply.body.blocks512 &&
+        result.block_size == reply.body.block_size &&
+        result.uid == reply.body.uid &&
+        result.gid == reply.body.gid &&
+        result.permissions == reply.body.permissions &&
+        result.flags == reply.body.flags &&
+        result.generation == reply.body.generation &&
+        result.access.seconds == reply.body.access_seconds &&
+        result.access.nanoseconds == reply.body.access_nanoseconds &&
+        result.modification.seconds == reply.body.modification_seconds &&
+        result.modification.nanoseconds == reply.body.modification_nanoseconds &&
+        result.change.seconds == reply.body.change_seconds &&
+        result.change.nanoseconds == reply.body.change_nanoseconds &&
+        result.birth.seconds == reply.body.birth_seconds &&
+        result.birth.nanoseconds == reply.body.birth_nanoseconds &&
+        darling_recorded_regular_stat_valid_transport(&result),
+        "generated stat RPC preserves the complete explicit scalar tuple");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_regular_stat, 0, 0);
+    unsigned char prior[sizeof(result)];
+    memcpy(prior, &result, sizeof(result));
+    dserver_rpc_reply_readonly_filesystem_regular_stat_t error = {0};
+    error.header.number = dserver_callnum_readonly_filesystem_regular_stat;
+    error.header.code = -ENODATA;
+    queue_bytes(&peer, &error, sizeof(error), NULL, 0);
+    CHECK(stat_call(peer.pipe[1], &result) == -ENODATA && !memcmp(&result, prior, sizeof(result)),
+        "unbound stat policy returns no metadata and preserves caller outputs");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_regular_stat, 0, 0);
+    error.body.inode = 9;
+    queue_bytes(&peer, &error, sizeof(error), NULL, 0);
+    CHECK(stat_call(peer.pipe[1], &result) == HOOK_BAD_MESSAGE && !memcmp(&result, prior, sizeof(result)),
+        "nonzero error tuple is rejected before publication");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_regular_stat, 0, 0);
+    queue_bytes(&peer, &reply, sizeof(reply) - 1, NULL, 0);
+    CHECK(stat_call(peer.pipe[1], &result) == HOOK_BAD_MESSAGE && !memcmp(&result, prior, sizeof(result)),
+        "truncated stat reply cannot publish partial metadata");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_regular_stat, 0, 0);
+    queue_bytes(&peer, &reply, sizeof(reply), &peer.pipe[1], 1);
+    CHECK(stat_call(peer.pipe[1], &result) == HOOK_BAD_MESSAGE && !memcmp(&result, prior, sizeof(result)),
+        "stat reply never carries descriptor rights");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_regular_stat, 0, 0);
+    peer_close(&peer);
+}
+
 static long rejected_send(int socket, const struct msghdr* message) {
     (void)socket; (void)message; ++sent_calls; return -EPIPE;
 }
@@ -681,7 +767,7 @@ int main(void) {
 #else
     status_controls(); open_controls(); malformed_open_controls(); open_policy_controls(); read_controls();
     malformed_read_controls(); local_bounds(); request_validation(); interrupted_reply_controls();
-    sequential_read_controls(); route_and_seek_controls(); description_and_flags_controls();
+    sequential_read_controls(); route_and_seek_controls(); description_and_flags_controls(); regular_stat_controls();
     native_pipe_controls(); malformed_native_pipe_controls();
     native_pipe_transport_failures();
 #endif

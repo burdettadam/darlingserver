@@ -150,6 +150,7 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 	const int originalOutput = output.fd();
 	ReadonlyDescriptorMetadata info{7, 8, 9, 10, 11, 12, 13};
 	OpenDescriptionStatus description{71, DataAccess::Write, DescriptionFlags::Append};
+	darling_recorded_regular_stat statValues{}; statValues.inode = 93;
 	uint64_t offset = 72;
 	std::vector<uint8_t> bytes{0x5a};
 	check(process.readonlyFilesystemStatus(thread) == -ENXIO &&
@@ -158,6 +159,7 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 		process.readonlyFilesystemRead(thread, writer.fd(), 4, bytes) == -ENXIO &&
 		process.readonlyFilesystemSeek(thread, writer.fd(), 0, SeekOrigin::Begin, offset) == -ENXIO &&
 		process.readonlyFilesystemDescriptionStatus(thread, writer.fd(), info, description) == -ENXIO &&
+		process.readonlyFilesystemRegularStat(thread, writer.fd(), statValues) == -ENXIO && statValues.inode == 93 &&
 		process.readonlyFilesystemSetStatusFlags(thread, writer.fd(), DescriptionFlags::Append) == -ENXIO,
 		"unattached Process cannot gain selected transport from a real writer or pathname");
 	check(output.fd() == originalOutput && info.kind == 7 && info.contentRevision == 13 && bytes == std::vector<uint8_t>{0x5a} &&
@@ -179,7 +181,8 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 		"readonly positional read refuses excessive size and signed offset overflow");
 	check(process.readonlyFilesystemReadAt(thread, -1, 0, 1, bytes) == -EBADF &&
 		process.readonlyFilesystemReadAt(thread, output.fd(), 0, 1, bytes) == -EBADF &&
-		process.readonlyFilesystemReadAt(thread, pipe->reader()->fd(), 0, 1, bytes) == -EBADF,
+		process.readonlyFilesystemReadAt(thread, pipe->reader()->fd(), 0, 1, bytes) == -EBADF &&
+		process.readonlyFilesystemRegularStat(thread, output.fd(), statValues) == -EBADF && statValues.inode == 93,
 		"closed native descriptor regular descriptor and pipe reader supply no writer identity");
 	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "attach explicit refusal context");
 	check(process.readonlyFilesystemStatus(thread) == -EOPNOTSUPP &&
@@ -188,6 +191,7 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 		process.readonlyFilesystemRead(thread, writer.fd(), 4, bytes) == -EOPNOTSUPP &&
 		process.readonlyFilesystemSeek(thread, writer.fd(), 0, SeekOrigin::Begin, offset) == -EOPNOTSUPP &&
 		process.readonlyFilesystemDescriptionStatus(thread, writer.fd(), info, description) == -EOPNOTSUPP &&
+		process.readonlyFilesystemRegularStat(thread, writer.fd(), statValues) == -EOPNOTSUPP && statValues.inode == 93 &&
 		process.readonlyFilesystemSetStatusFlags(thread, writer.fd(), DescriptionFlags::Append) == -EOPNOTSUPP,
 		"a valid development authority cannot manufacture the closed startup identity");
 	check(process.readonlyFilesystemStatus({}) == -ESRCH,
@@ -201,7 +205,8 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 	process._pendingExecAttempts.clear();
 	process.lifetimeWriter.reset();
 	check(process.readonlyFilesystemStatus(thread) == -ESRCH &&
-		process.readonlyFilesystemReadAt(thread, writer.fd(), 0, 4, bytes) == -ESRCH,
+		process.readonlyFilesystemReadAt(thread, writer.fd(), 0, 4, bytes) == -ESRCH &&
+		process.readonlyFilesystemRegularStat(thread, writer.fd(), statValues) == -ESRCH && statValues.inode == 93,
 		"native Process death refuses transport even before delayed registry cleanup");
 	check(output.fd() == originalOutput && info.kind == 7 && info.contentRevision == 13 && bytes == std::vector<uint8_t>{0x5a},
 		"all transport refusals preserve outputs without constructing a Server monitor");

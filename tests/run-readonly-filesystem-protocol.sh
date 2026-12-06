@@ -31,7 +31,7 @@ classes = []
 for name in ('ReadonlyFilesystemStatus', 'ReadonlyFilesystemOpen', 'ReadonlyFilesystemReadAt',
              'ReadonlyFilesystemClassify', 'ReadonlyFilesystemRead', 'ReadonlyFilesystemSeek',
              'ReadonlyFilesystemDescribe', 'ReadonlyFilesystemSetFlags', 'NativePipeCreate',
-             'ReadonlyFilesystemOpenPolicy'):
+             'ReadonlyFilesystemOpenPolicy', 'ReadonlyFilesystemRegularStat'):
     first = source.index('class Call::' + name + ':')
     opening = source.index('{', first)
     depth, end = 1, opening + 1
@@ -53,6 +53,7 @@ sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
     DarlingServer::Call::ReadonlyFilesystemRead::processCall \
     DarlingServer::Call::ReadonlyFilesystemSeek::processCall \
     DarlingServer::Call::ReadonlyFilesystemDescribe::processCall \
+    DarlingServer::Call::ReadonlyFilesystemRegularStat::processCall \
     DarlingServer::Call::ReadonlyFilesystemSetFlags::processCall \
     DarlingServer::Call::NativePipeCreate::processCall > "$work/readonly-methods.inc"
 python3 -I "$root/tests/host/extract-function.py" "$source_root/src/call.cpp" "$work/call.inc"

@@ -7,6 +7,7 @@
 #include <darlingserver/filesystem-open-description.hpp>
 #include <darlingserver/filesystem-path-resolver.hpp>
 #include <darlingserver/readonly-filesystem-protocol.h>
+#include <darlingserver/recorded-regular-stat.h>
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wattributes"
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -63,6 +64,7 @@ struct Thread;
 struct Process {
     int statusCode = 0, openCode = 0, readCode = 0;
     int classifyCode = 0, seekCode = 0, describeCode = 0, flagsCode = 0, pipeCode = 0;
+    int statCode = 0; unsigned statCalls = 0; bool malformedStat = false;
     int exception = 0, allocationFailure = 0, sourceWriter = -1;
     unsigned statusCalls = 0, openCalls = 0, readCalls = 0;
     unsigned classifyCalls = 0, sequentialCalls = 0, seekCalls = 0, describeCalls = 0, flagsCalls = 0, pipeCalls = 0;
@@ -135,6 +137,32 @@ struct Process {
         metadata = {kind, 31, 47, 04750, 77, 3, 99}; status = {sharedOffset, access, sharedFlags};
         return describeCode;
     }
+    int readonlyFilesystemRegularStat(const std::shared_ptr<Thread>& thread, int writer,
+            darling_recorded_regular_stat& values) {
+        ++statCalls; observedThread = thread; observedWriter = writer; throwRequested();
+        values.present = DARLING_RECORDED_STAT_ALL;
+        values.device = -301;
+        values.inode = 77;
+        values.links = 3;
+        values.size = 99;
+        values.blocks512 = 8;
+        values.block_size = 4096;
+        values.uid = 31;
+        values.gid = 47;
+        values.permissions = 04750;
+        values.flags = 0;
+        values.generation = 57;
+        values.access.seconds = -7;
+        values.access.nanoseconds = 123;
+        values.modification.seconds = 15;
+        values.modification.nanoseconds = 456;
+        values.change.seconds = 20;
+        values.change.nanoseconds = 789;
+        values.birth.seconds = -8;
+        values.birth.nanoseconds = 999;
+        if (malformedStat) values.present = 0;
+        return statCode;
+    }
     int readonlyFilesystemSetStatusFlags(const std::shared_ptr<Thread>& thread, int writer,
             Filesystem::DescriptionFlags flags) {
         ++flagsCalls; observedThread = thread; observedWriter = writer; throwRequested();
@@ -173,7 +201,7 @@ struct NullLog {
 struct Call {
     enum class Number { ReadonlyFilesystemStatus, ReadonlyFilesystemOpen, ReadonlyFilesystemReadAt,
         ReadonlyFilesystemClassify, ReadonlyFilesystemRead, ReadonlyFilesystemSeek,
-        ReadonlyFilesystemDescribe, ReadonlyFilesystemSetFlags, NativePipeCreate, ReadonlyFilesystemOpenPolicy };
+        ReadonlyFilesystemDescribe, ReadonlyFilesystemSetFlags, NativePipeCreate, ReadonlyFilesystemOpenPolicy, ReadonlyFilesystemRegularStat };
     std::weak_ptr<Thread> _thread;
     Address _replyAddress;
     dserver_rpc_callhdr_t _header;
@@ -193,6 +221,7 @@ struct Call {
     class ReadonlyFilesystemRead;
     class ReadonlyFilesystemSeek;
     class ReadonlyFilesystemDescribe;
+    class ReadonlyFilesystemRegularStat;
     class ReadonlyFilesystemSetFlags;
     class NativePipeCreate;
 };
@@ -539,6 +568,28 @@ static void descriptionAndFlagsDispatch() {
     expectEmptyError<dserver_rpc_reply_readonly_filesystem_describe_t>(-ESTALE,
         "a description refusal returns no stale metadata or shared status fields");
 }
+static void regularStatDispatch() {
+    Fixture fixture;
+    dserver_rpc_call_readonly_filesystem_regular_stat_t request{};
+    request.header.number = dserver_callnum_readonly_filesystem_regular_stat;
+    auto call = capturedCall<Call::ReadonlyFilesystemRegularStat>(fixture, request);
+    call->processCall();
+    auto wire = reply<dserver_rpc_reply_readonly_filesystem_regular_stat_t>();
+    CHECK(wire.header.code == 0 && wire.body.device == -301 && wire.body.inode == 77 &&
+        wire.body.present == DARLING_RECORDED_STAT_ALL && wire.body.birth_seconds == -8 &&
+        wire.body.birth_nanoseconds == 999 && delivered->descriptors().empty(),
+        "stat dispatcher publishes explicit metadata and no native rights");
+    fixture.process->malformedStat = true; call->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_regular_stat_t>(-EIO,
+        "malformed backend stat output cannot become a successful wire tuple");
+    fixture.process->malformedStat = false; fixture.process->statCode = -ENODATA; call->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_regular_stat_t>(-ENODATA,
+        "unbound policy error publishes no backend metadata");
+    fixture.process->statCode = 0; fixture.process->exception = 2; call->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_regular_stat_t>(-EPERM,
+        "stat backend exception retains terminal operation status");
+    CHECK(fixture.process->statCalls == 4, "stat dispatch does not retry backend operations");
+}
 static void committedReplyFailure() {
     Fixture fixture;
     dserver_rpc_call_readonly_filesystem_read_t request{};
@@ -661,7 +712,7 @@ int main() {
     openDispatch(); openPolicyDispatch(); malformedPaths(); readDispatch(); basicAndMissingThread();
     for (int failure : {1, 2, 3}) replyFailureOwnership(false, failure);
     for (int failure : {1, 3}) replyFailureOwnership(true, failure);
-    sequentialDispatch(); classificationDispatch(); seekDispatch(); descriptionAndFlagsDispatch();
+    sequentialDispatch(); classificationDispatch(); seekDispatch(); descriptionAndFlagsDispatch(); regularStatDispatch();
     committedReplyFailure(); nextBasicAndMissingThread();
     nativePipeDispatch(); nativePipeReplyFailures();
     CHECK(fdCount() == before, "all actual Message/generated dispatch controls restore their descriptor count");
