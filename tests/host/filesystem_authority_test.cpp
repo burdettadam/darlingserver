@@ -6,6 +6,32 @@
 using namespace ComponentTest;
 static std::string executable;
 
+static void readonlyGuestDeviceNamespace() {
+	int32_t nativeDevice = 0;
+	for (const char* path : {"/", "/proc", "/dev", "/sys", "/tmp"}) {
+		struct stat value{};
+		if (stat(path, &value) < 0) continue;
+		uint32_t encoded = static_cast<uint32_t>(value.st_dev);
+		if (encoded && encoded <= static_cast<uint32_t>(INT32_MAX)) {
+			nativeDevice = static_cast<int32_t>(encoded);
+			break;
+		}
+	}
+	require(nativeDevice > 0, "find a positive native mount device for collision control");
+	check(FilesystemAuthority::validateReadonlyGuestDevice(nativeDevice) == -EADDRINUSE,
+		"explicit guest device cannot collide with a native-visible mount");
+	check(FilesystemAuthority::validateReadonlyGuestDevice(0) == -EINVAL &&
+		FilesystemAuthority::validateReadonlyGuestDevice(-1) == -EINVAL,
+		"guest device selection must be positive and explicitly representable");
+	int32_t unused = 0;
+	for (int64_t candidate = INT32_MAX; candidate > INT32_MAX - 4096; --candidate) {
+		if (FilesystemAuthority::validateReadonlyGuestDevice(static_cast<int32_t>(candidate)) == 0) {
+			unused = static_cast<int32_t>(candidate);
+			break;
+		}
+	}
+	check(unused > 0, "a noncolliding explicit guest device can be validated without allocation");
+}
 static void nativeCapability(const std::string& base) {
 	Fixture fixture(base, "native-capability"); fixture.file("regular", "bytes"); fixture.symlink("symlink", "regular");
 	auto config = volume();
@@ -481,7 +507,7 @@ int main(int argc, char** argv) {
 		"ordinary private-directory invocation"); alarm(60); executable = argv[0];
 	try {
 		if (argc == 3) return resumeChild(argv[2]);
-		nativeCapability(argv[1]); admission(argv[1]); permissions(argv[1]); dataAndLinks(argv[1]); creationAndNamespace(argv[1]);
+		readonlyGuestDeviceNamespace(); nativeCapability(argv[1]); admission(argv[1]); permissions(argv[1]); dataAndLinks(argv[1]); creationAndNamespace(argv[1]);
 		readonlyOrdinals(argv[1]); readonlyAndForeign(argv[1]); mutationFailures(argv[1]); closeFailures(argv[1]); restartAndExternalMismatch(argv[1]); serialWrites(argv[1]);
 	} catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
 	return finish("filesystem authority actual-native component");
