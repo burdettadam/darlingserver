@@ -420,7 +420,7 @@ static void basicAndMissingThread() {
         "a pending-call status refusal publishes no successful capability values");
     status->processCall(); auto available = reply<dserver_rpc_reply_readonly_filesystem_status_t>();
     CHECK(available.header.code == 0 && available.body.protocol_version == 1 && available.body.path_capacity == 4096 &&
-        available.body.read_limit == 4096 && available.body.capabilities == 1023,
+        available.body.read_limit == 4096 && available.body.capabilities == 2047,
         "the actual status handler publishes transport availability only after the Process operation succeeds");
     fixture.process->observedThread.reset(); fixture.thread.reset();
     open->processCall(); expectOpenError(-ESRCH, "a vanished managed Thread cannot perform an open");

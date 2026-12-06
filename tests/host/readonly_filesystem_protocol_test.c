@@ -175,18 +175,18 @@ static void status_controls(void) {
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
     uint32_t version = 91, path = 92, read = 93, capabilities = 94;
     CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == 0 &&
-        version == 1 && path == 4096 && read == 4096 && capabilities == 1023,
+        version == 1 && path == 4096 && read == 4096 && capabilities == 2047,
         "status publishes the version and bounded transport capabilities");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     memset(&reply.body, 0, sizeof(reply.body)); reply.header.code = -ENXIO;
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
     CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == -ENXIO &&
-        version == 1 && path == 4096 && read == 4096 && capabilities == 1023,
+        version == 1 && path == 4096 && read == 4096 && capabilities == 2047,
         "an operation refusal preserves all status output fields");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     reply.body.capabilities = 1;
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
-    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 1023,
+    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 2047,
         "a status error carrying nonzero capability data is malformed and unpublished");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     peer_close(&peer);
@@ -599,7 +599,7 @@ static void regular_stat_controls(void) {
         "nonzero error tuple is rejected before publication");
     drain_request(&peer, dserver_callnum_readonly_filesystem_regular_stat, 0, 0);
     queue_bytes(&peer, &reply, sizeof(reply) - 1, NULL, 0);
-    CHECK(stat_call(peer.pipe[1], &result) == HOOK_BAD_MESSAGE && !memcmp(&result, prior, sizeof(result)),
+    CHECK(stat_call(peer.pipe[1], &result) == HOOK_COMM_ERROR && !memcmp(&result, prior, sizeof(result)),
         "truncated stat reply cannot publish partial metadata");
     drain_request(&peer, dserver_callnum_readonly_filesystem_regular_stat, 0, 0);
     queue_bytes(&peer, &reply, sizeof(reply), &peer.pipe[1], 1);
