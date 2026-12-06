@@ -8,6 +8,7 @@
 #include <darlingserver/registry.hpp>
 #include <darlingserver/startup-composefs-coordinator.hpp>
 #include <darlingserver/startup-filesystem.hpp>
+#include <darlingserver/filesystem-authority.hpp>
 #include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
 #include <darlingserver/recorded-regular-stat.h>
@@ -33,6 +34,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/fsuid.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -106,6 +108,16 @@ std::string fdTarget(int descriptor) {
     ssize_t count = readlink(path.c_str(), value, sizeof(value));
     require(count > 0 && count < static_cast<ssize_t>(sizeof(value)), "observe retained descriptor type");
     return {value, static_cast<size_t>(count)};
+}
+bool namespaceReservationHeld() {
+    FD probe(open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC));
+    if (probe.fd() < 0) return false;
+    errno = 0;
+    if (flock(probe.fd(), LOCK_EX | LOCK_NB) == 0) {
+        (void)flock(probe.fd(), LOCK_UN);
+        return false;
+    }
+    return errno == EWOULDBLOCK || errno == EAGAIN;
 }
 std::string jsonNumbers(const std::vector<int>& values) {
     std::string output = "[";
@@ -1166,22 +1178,31 @@ int main(int argc, char** argv) {
         const auto rootFds = added(descriptors(), beforeCapture);
         require(rootFds.size() == 1 && (fcntl(rootFds[0], F_GETFD) & FD_CLOEXEC), "exact one selected retained backing root");
         require(directoryNumbers("/proc/self/task").size() == 1, "no native worker before selected owner transfer");
+        struct stat nativeRoot{};
+        require(stat("/", &nativeRoot) == 0, "observe native root device before selected authority startup");
+        const int32_t nativeRootDevice = static_cast<int32_t>(static_cast<uint32_t>(nativeRoot.st_dev));
+        require(nativeRootDevice > 0 &&
+            FilesystemAuthority::validateReadonlyGuestDevice(nativeRootDevice) == -EADDRINUSE,
+            "explicit guest device validator rejects a native-visible root device");
         const auto beforeServer = descriptors();
         signal(SIGPIPE, SIG_IGN);
         Message::initializeServerCredentials();
         auto* server = new Server(argv[12], std::move(directories), {}, std::move(prepared), &childGuard);
         require(!prepared && server->startupFilesystem().source() == StartupFilesystem::Source::Composefs,
             "real Server constructor consumes selected owner before workers and listener");
-        std::vector<int> startupProcessFds, serverFds;
+        std::vector<int> startupProcessFds, namespaceReservationFds, serverFds;
         for (int fd : added(descriptors(), beforeServer)) {
-            if (fdTarget(fd) == "anon_inode:[pidfd]") startupProcessFds.push_back(fd);
+            const std::string target = fdTarget(fd);
+            if (target == "anon_inode:[pidfd]") startupProcessFds.push_back(fd);
+            else if (target.rfind("mnt:[", 0) == 0) namespaceReservationFds.push_back(fd);
             else serverFds.push_back(fd);
         }
-        require(startupProcessFds.size() == 1 && serverFds.size() >= 4,
-            "real Server owns original child identity and native event/socket descriptors");
-        printf("{\"ready\":true,\"phase\":\"server-ready\",\"host_pid\":%d,\"root_fd\":%d,\"root_fds\":%s,\"retained_descriptors\":1,\"dumpable\":0,\"native_transition\":true,\"startup_owner\":true,\"typed_handoff_completed\":true,\"startup_owner_consumed\":true,\"startup_coordinator_joined\":true,\"installed_selector_joined\":true,\"selector_invoked\":true,\"strict_helper_policy_enforced\":true,\"launchd_pid\":%d,\"native_client_pid\":%d,\"launchd_waiting\":true,\"protocol_fds\":[%d],\"startup_directory_fds\":%s,\"child_guard_fds\":%s,\"startup_process_fds\":%s,\"server_fds\":%s,\"single_native_thread_before_owner\":true,\"source_mode\":\"composefs\",\"prefix_writable_overlay\":true,\"prefix_native_uid\":%u,\"prefix_native_gid\":%u,\"prefix_native_mode\":448}\n",
+        require(startupProcessFds.size() == 1 && namespaceReservationFds.size() == 1 &&
+            namespaceReservationHeld() && serverFds.size() == 4,
+            "real Server retains the original child, one exclusive mount-namespace reservation and exact event descriptors");
+        printf("{\"ready\":true,\"phase\":\"server-ready\",\"host_pid\":%d,\"root_fd\":%d,\"root_fds\":%s,\"retained_descriptors\":1,\"dumpable\":0,\"native_transition\":true,\"startup_owner\":true,\"typed_handoff_completed\":true,\"startup_owner_consumed\":true,\"startup_coordinator_joined\":true,\"installed_selector_joined\":true,\"selector_invoked\":true,\"strict_helper_policy_enforced\":true,\"launchd_pid\":%d,\"native_client_pid\":%d,\"launchd_waiting\":true,\"protocol_fds\":[%d],\"startup_directory_fds\":%s,\"child_guard_fds\":%s,\"startup_process_fds\":%s,\"namespace_reservation_fds\":%s,\"namespace_reservation_held\":true,\"server_fds\":%s,\"single_native_thread_before_owner\":true,\"source_mode\":\"composefs\",\"prefix_writable_overlay\":true,\"prefix_native_uid\":%u,\"prefix_native_gid\":%u,\"prefix_native_mode\":448}\n",
             serverPid, rootFds[0], jsonNumbers(rootFds).c_str(), child, child, pair[0], jsonNumbers(directoryFds).c_str(),
-            jsonNumbers(guardFds).c_str(), jsonNumbers(startupProcessFds).c_str(), jsonNumbers(serverFds).c_str(), uid, gid);
+            jsonNumbers(guardFds).c_str(), jsonNumbers(startupProcessFds).c_str(), jsonNumbers(namespaceReservationFds).c_str(), jsonNumbers(serverFds).c_str(), uid, gid);
         fflush(stdout); expectByte(STDIN_FILENO, 'G', 45000);
         okay(childGuard.allowReady(), "actual startup guard releases native client after constructed Server");
         std::thread(observer, server, child, pair[0]).detach();
