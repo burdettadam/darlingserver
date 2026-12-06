@@ -9,6 +9,7 @@
 #include <linux/magic.h>
 #include <sched.h>
 #include <sys/mount.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
@@ -315,6 +316,26 @@ int nativeTransition(int argc, char** argv) {
     return 0;
 }
 
+std::string descriptorTarget(int descriptor) {
+    char path[64], target[128];
+    const int written = snprintf(path, sizeof(path), "/proc/self/fd/%d", descriptor);
+    require(written > 0 && static_cast<size_t>(written) < sizeof(path), "namespace descriptor path");
+    const ssize_t count = readlink(path, target, sizeof(target));
+    require(count > 0 && static_cast<size_t>(count) < sizeof(target), "namespace descriptor target");
+    return {target, static_cast<size_t>(count)};
+}
+
+bool namespaceReservationHeld() {
+    FD probe(open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC));
+    require(probe.fd() >= 0, "open independent mount namespace reservation probe");
+    errno = 0;
+    if (flock(probe.fd(), LOCK_EX | LOCK_NB) == 0) {
+        (void)flock(probe.fd(), LOCK_UN);
+        return false;
+    }
+    return errno == EWOULDBLOCK || errno == EAGAIN;
+}
+
 void startupRelease(char expected) {
     struct pollfd request{STDIN_FILENO, POLLIN, 0};
     require(poll(&request, 1, 20000) == 1 && (request.revents & POLLIN), "bounded startup supervisor release wait");
@@ -576,12 +597,35 @@ int startupOwner(int argc, char** argv) {
     require(startupDirectoryDescriptors(filesystem->directories()) == legacy,
         "selected owner preserves exact separate legacy directory references");
     const int initialProcessDescriptor = Server::initialProcessDescriptor(*filesystem);
+    const auto afterFilesystem = descriptors();
+    std::vector<int> filesystemAdded;
+    std::set_difference(afterFilesystem.begin(), afterFilesystem.end(), held.begin(), held.end(),
+        std::back_inserter(filesystemAdded));
+    std::vector<int> namespaceReservationFds;
+    for (int descriptor : filesystemAdded)
+        if (descriptorTarget(descriptor).rfind("mnt:[", 0) == 0)
+            namespaceReservationFds.push_back(descriptor);
+    require(initialProcessDescriptor > 2 && filesystemAdded.size() == 2 &&
+        namespaceReservationFds.size() == 1,
+        "selected owner adds only its original child pidfd and one namespace reservation");
+    const int namespaceReservationDescriptor = namespaceReservationFds.front();
+    struct stat reservationIdentity{}, currentNamespace{};
+    struct statfs reservationFilesystem{};
+    require((fcntl(initialProcessDescriptor, F_GETFD) & FD_CLOEXEC) &&
+        (fcntl(namespaceReservationDescriptor, F_GETFD) & FD_CLOEXEC) &&
+        fstat(namespaceReservationDescriptor, &reservationIdentity) == 0 &&
+        fstatfs(namespaceReservationDescriptor, &reservationFilesystem) == 0 &&
+        stat("/proc/self/ns/mnt", &currentNamespace) == 0 &&
+        reservationFilesystem.f_type == NSFS_MAGIC &&
+        reservationIdentity.st_dev == currentNamespace.st_dev &&
+        reservationIdentity.st_ino == currentNamespace.st_ino && namespaceReservationHeld(),
+        "retained close-on-exec reservation pins this mount namespace and excludes another owner");
     auto expectedOwned = held;
     expectedOwned.push_back(initialProcessDescriptor);
+    expectedOwned.push_back(namespaceReservationDescriptor);
     std::sort(expectedOwned.begin(), expectedOwned.end());
-    require(initialProcessDescriptor > 2 && descriptors() == expectedOwned &&
-        (fcntl(initialProcessDescriptor, F_GETFD) & FD_CLOEXEC),
-        "selected owner adds only the retained original child pidfd beyond the one backing root");
+    require(afterFilesystem == expectedOwned,
+        "selected owner retains exactly the backing root, original child pidfd and namespace reservation");
     okay(Server::initialProcessStatus(*filesystem, cloned), "exact original waiting child remains admissible");
     require(Server::initialProcessStatus(*filesystem, getpid()) == -EPERM,
         "server process cannot substitute for the retained initial child");
@@ -595,8 +639,8 @@ int startupOwner(int argc, char** argv) {
     const int childStatus = child.finish('G', root, legacy[0], legacy[1]);
     require(childStatus == 0, "released launchd-like child is denied protected paths and parent descriptor");
     const auto active = descriptors();
-    require(active.size() == streams.size() + 4,
-        "selected root, original child pidfd and real startup directories remain after child retirement");
+    require(active.size() == streams.size() + 5,
+        "selected root, original child pidfd, namespace reservation and real startup directories remain after child retirement");
     require(Server::initialProcessStatus(*filesystem, cloned) == -ESRCH,
         "retired original child cannot authorize a new process attachment");
     okay(filesystem->status(), "child retirement does not invalidate retained image authority");
