@@ -1159,6 +1159,13 @@ calls.append(('readonly_filesystem_regular_path_stat', [
 	('path', '@bytes[4096]', 'path_length'),
 ], list(calls[-1][2]), BOUNDED_CALL))
 
+# Append typed stat separately: earlier regular path stat stays wire-compatible.
+calls.append(('readonly_filesystem_path_stat', [
+	('path_length', 'uint32_t'),
+	('path', '@bytes[4096]', 'path_length'),
+	('final_symlink', 'uint32_t'),
+], [('kind', 'uint32_t')] + list(calls[-1][2]), BOUNDED_CALL))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',

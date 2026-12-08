@@ -24,7 +24,7 @@ header = (generated / 'include/darlingserver/rpc.h').read_text()
 internal = (generated / 'internal-include/darlingserver/rpc.internal.h').read_text()
 library = (generated / 'src/rpc.c').read_text()
 readonly_names = ('status', 'open', 'read_at', 'classify', 'read', 'seek', 'describe', 'set_flags')
-readonly_classes = ('Status', 'Open', 'ReadAt', 'Classify', 'Read', 'Seek', 'Describe', 'SetFlags', 'OpenPolicy', 'RegularStat', 'RegularPathStat')
+readonly_classes = ('Status', 'Open', 'ReadAt', 'Classify', 'Read', 'Seek', 'Describe', 'SetFlags', 'OpenPolicy', 'RegularStat', 'RegularPathStat', 'PathStat')
 
 
 def digest(value):
@@ -40,7 +40,7 @@ class GeneratorControls(unittest.TestCase):
     def test_previous_schemas_and_call_numbers_unchanged(self):
         # Frozen from server 6cea720693d667e5ec55ab7be7a8c2b06beb0db1.
         calls = scope['calls']
-        self.assertEqual(len(calls), 135)
+        self.assertEqual(len(calls), 136)
         self.assertEqual(digest(json.dumps(calls[:123], separators=(',', ':'))),
             '1565a4a4ee280adfe22600b0d714ce82d1f61a1fca4929a1d67cd988184162f3')
         selections = [
@@ -63,7 +63,7 @@ class GeneratorControls(unittest.TestCase):
         self.assertEqual(digest(json.dumps(scope['calls'][:126], separators=(',', ':'))),
             '30b336051d10a65b5f642904f69745efdd9902f22bed2ab345c98bf7f06b4879')
         new_names = ['readonly_filesystem_' + name for name in readonly_names[3:]] + [
-            'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_regular_stat', 'readonly_filesystem_regular_path_stat']
+            'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_regular_stat', 'readonly_filesystem_regular_path_stat', 'readonly_filesystem_path_stat']
         selections = [
             (r'^struct dserver_(?:rpc_)?(?:call|reply)_\w+ \{\n.*?^\};', re.M | re.S, 410,
              '260c673a4dec32c89422f1d5f1acd335ad30f482da3e9326ceac52cf3506751e'),
@@ -81,20 +81,22 @@ class GeneratorControls(unittest.TestCase):
             self.assertEqual(digest('\n'.join(actual)), expected)
 
     def test_appended_calls_are_managed_atomic_and_pointer_free(self):
-        self.assertEqual([call[0] for call in scope['calls'][-12:]],
+        self.assertEqual([call[0] for call in scope['calls'][-13:]],
             ['readonly_filesystem_' + name for name in readonly_names] + [
-                'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_regular_stat', 'readonly_filesystem_regular_path_stat'])
-        for call in scope['calls'][-12:]:
+                'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_regular_stat', 'readonly_filesystem_regular_path_stat', 'readonly_filesystem_path_stat'])
+        for call in scope['calls'][-13:]:
             self.assertEqual(call[3], scope['BOUNDED_CALL'])
             self.assertFalse(any('*' in parameter[1] for group in call[1:3] for parameter in group))
         self.assertIn('uint8_t path[4096];', header)
         self.assertIn('uint8_t data[4096];', header)
-        self.assertEqual(scope['calls'][-3][2], scope['calls'][124][2])
-        self.assertEqual(scope['calls'][-3][1], [('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length'), ('final_symlink', 'uint32_t')])
-        self.assertEqual(scope['calls'][-2][1], [('writer', '@fd')])
-        self.assertEqual(scope['calls'][-1][1], [('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length')])
-        self.assertEqual(scope['calls'][-1][2], scope['calls'][-2][2])
-        self.assertEqual(scope['calls'][-1][2], [
+        self.assertEqual(scope['calls'][-4][2], scope['calls'][124][2])
+        self.assertEqual(scope['calls'][-4][1], [('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length'), ('final_symlink', 'uint32_t')])
+        self.assertEqual(scope['calls'][-3][1], [('writer', '@fd')])
+        self.assertEqual(scope['calls'][-2][1], [('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length')])
+        self.assertEqual(scope['calls'][-2][2], scope['calls'][-3][2])
+        self.assertEqual(scope['calls'][-1][1], [('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length'), ('final_symlink', 'uint32_t')])
+        self.assertEqual(scope['calls'][-1][2], [('kind', 'uint32_t')] + scope['calls'][-2][2])
+        self.assertEqual(scope['calls'][-2][2], [
             ('present', 'uint32_t'),
             ('device', 'int32_t'),
             ('inode', 'uint64_t'),
@@ -135,7 +137,7 @@ class GeneratorControls(unittest.TestCase):
         for expression, flags, count, expected in selections:
             actual = [line for line in re.findall(expression, header, flags)
                       if 'native_pipe_create' not in line and 'readonly_filesystem_open_policy' not in line
-                      and 'readonly_filesystem_regular_stat' not in line and 'readonly_filesystem_regular_path_stat' not in line]
+                      and 'readonly_filesystem_regular_stat' not in line and 'readonly_filesystem_regular_path_stat' not in line and 'readonly_filesystem_path_stat' not in line]
             self.assertEqual(len(actual), count)
             self.assertEqual(digest('\n'.join(actual)), expected)
 

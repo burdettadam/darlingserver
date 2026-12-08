@@ -42,4 +42,24 @@ static inline int darling_recorded_regular_stat_valid_transport(const struct dar
 	return 1;
 }
 
+/* Typed pathname metadata reuses the scalar fields and availability
+ * contract; object kind is separate from permissions. No native mode or
+ * device number supplied by a caller is accepted as a guest object type. */
+#define DARLING_RECORDED_KIND_REGULAR UINT32_C(1)
+#define DARLING_RECORDED_KIND_DIRECTORY UINT32_C(2)
+#define DARLING_RECORDED_KIND_SYMLINK UINT32_C(3)
+
+struct darling_recorded_path_stat {
+	uint32_t kind;
+	struct darling_recorded_regular_stat fields;
+};
+
+static inline int darling_recorded_path_stat_valid_transport(const struct darling_recorded_path_stat* v)
+{
+	return v && (v->kind == DARLING_RECORDED_KIND_REGULAR ||
+		v->kind == DARLING_RECORDED_KIND_DIRECTORY ||
+		v->kind == DARLING_RECORDED_KIND_SYMLINK) &&
+		darling_recorded_regular_stat_valid_transport(&v->fields);
+}
+
 #endif

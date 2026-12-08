@@ -318,21 +318,23 @@ int Process::readonlyFilesystemRegularStat(const std::shared_ptr<Thread>& thread
 /* The pathname metadata query is not an open. Traverse with the actual
  * effective credentials, then project the same authority-produced tuple as
  * fstat. No read grant, lease reservation, or native fallback is created. */
-int Process::readonlyFilesystemRegularPathStat(const std::shared_ptr<Thread>& thread,
-	const std::string& absolutePath, darling_recorded_regular_stat& output) {
+int Process::readonlyFilesystemPathStat(const std::shared_ptr<Thread>& thread,
+	const std::string& absolutePath, PathFinalSymlink finalSymlink,
+	darling_recorded_path_stat& output) {
+	if (finalSymlink != PathFinalSymlink::Follow && finalSymlink != PathFinalSymlink::Retain) return -EINVAL;
 	if (absolutePath.size() >= readonlyDescriptorPathCapacity) return -ENAMETOOLONG;
 	if (absolutePath.empty() || absolutePath.front() != '/' ||
 		absolutePath.find('\0') != std::string::npos) return -EINVAL;
 	ProcessOperation operation;
 	if (int error = _selectReadonlyFilesystem(thread, nullptr, operation); error) return error;
 	RecordedStatus recorded;
-	darling_recorded_regular_stat values{};
+	darling_recorded_path_stat values{};
 	try {
 		if (int error = PathResolver(operation.context).status(absolutePath, operation.credentials,
-			PathFinalSymlink::Follow, recorded); error) return error;
-		if (int error = recordedRegularStat(recorded, values); error) return error;
+			finalSymlink, recorded); error) return error;
+		if (int error = recordedPathStat(recorded, values); error) return error;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
-	if (!darling_recorded_regular_stat_valid_transport(&values)) return -EIO;
+	if (!darling_recorded_path_stat_valid_transport(&values)) return -EIO;
 	{
 		std::shared_lock lock(_rwlock, std::defer_lock);
 		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
@@ -340,6 +342,16 @@ int Process::readonlyFilesystemRegularPathStat(const std::shared_ptr<Thread>& th
 		if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
 		output = values;
 	}
+	return 0;
+}
+
+int Process::readonlyFilesystemRegularPathStat(const std::shared_ptr<Thread>& thread,
+	const std::string& absolutePath, darling_recorded_regular_stat& output) {
+	darling_recorded_path_stat selected{};
+	if (int error = readonlyFilesystemPathStat(thread, absolutePath, PathFinalSymlink::Follow, selected); error)
+		return error;
+	if (selected.kind != DARLING_RECORDED_KIND_REGULAR) return -EOPNOTSUPP;
+	output = selected.fields;
 	return 0;
 }
 

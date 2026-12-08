@@ -105,6 +105,11 @@ static void drain_request(struct peer* peer, dserver_callnum_t number,
         memcpy(&request, bytes, sizeof(request));
         CHECK(request.body.path_length == 2 && !memcmp(request.body.path, "/x", 2) && count == 0,
             "path stat carries bounded inline text and no descriptor rights");
+    } else if (number == dserver_callnum_readonly_filesystem_path_stat) {
+        dserver_rpc_call_readonly_filesystem_path_stat_t request;
+        memcpy(&request, bytes, sizeof(request));
+        CHECK(request.body.path_length == 2 && !memcmp(request.body.path, "/x", 2) && count == 0 &&
+            request.body.final_symlink == requested, "typed stat carries inline path and policy without descriptor rights");
     } else if (number == dserver_callnum_readonly_filesystem_read_at) {
         dserver_rpc_call_readonly_filesystem_read_at_t request;
         memcpy(&request, bytes, sizeof(request));
@@ -180,18 +185,18 @@ static void status_controls(void) {
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
     uint32_t version = 91, path = 92, read = 93, capabilities = 94;
     CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == 0 &&
-        version == 1 && path == 4096 && read == 4096 && capabilities == 4095,
+        version == 1 && path == 4096 && read == 4096 && capabilities == 8191,
         "status publishes the version and bounded transport capabilities");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     memset(&reply.body, 0, sizeof(reply.body)); reply.header.code = -ENXIO;
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
     CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == -ENXIO &&
-        version == 1 && path == 4096 && read == 4096 && capabilities == 4095,
+        version == 1 && path == 4096 && read == 4096 && capabilities == 8191,
         "an operation refusal preserves all status output fields");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     reply.body.capabilities = 1;
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
-    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 4095,
+    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 8191,
         "a status error carrying nonzero capability data is malformed and unpublished");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     peer_close(&peer);
@@ -550,6 +555,45 @@ static int path_stat_call(struct darling_recorded_regular_stat* values) {
         &values->birth.seconds, &values->birth.nanoseconds);
 }
 
+static int typed_path_stat_call(uint32_t policy, struct darling_recorded_path_stat* result) {
+    struct darling_recorded_regular_stat* values = &result->fields;
+    return dserver_rpc_readonly_filesystem_path_stat(2, (const uint8_t*)"/x", policy,
+        &result->kind, &values->present, &values->device, &values->inode,
+        &values->links, &values->size, &values->blocks512, &values->block_size,
+        &values->uid, &values->gid, &values->permissions, &values->flags, &values->generation,
+        &values->access.seconds, &values->access.nanoseconds, &values->modification.seconds,
+        &values->modification.nanoseconds, &values->change.seconds, &values->change.nanoseconds,
+        &values->birth.seconds, &values->birth.nanoseconds);
+}
+
+static void typed_path_stat_controls(void) {
+    struct peer peer = peer_create();
+    dserver_rpc_reply_readonly_filesystem_path_stat_t reply = {0};
+    reply.header.number = dserver_callnum_readonly_filesystem_path_stat;
+    reply.body.present = DARLING_RECORDED_STAT_BASE;
+    reply.body.device = 301; reply.body.inode = 99; reply.body.links = 2;
+    reply.body.uid = 999; reply.body.gid = 888; reply.body.block_size = 4096;
+    struct darling_recorded_path_stat result = {0};
+    const uint32_t policy = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN;
+    for (uint32_t kind = DARLING_RECORDED_KIND_REGULAR; kind <= DARLING_RECORDED_KIND_SYMLINK; ++kind) {
+        reply.body.kind = kind;
+        queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+        CHECK(typed_path_stat_call(policy, &result) == 0 && result.kind == kind &&
+            result.fields.inode == 99 && darling_recorded_path_stat_valid_transport(&result),
+            "typed path stat preserves explicit kind and common fields");
+        drain_request(&peer, dserver_callnum_readonly_filesystem_path_stat, 0, policy);
+    }
+    unsigned char prior[sizeof(result)]; memcpy(prior, &result, sizeof(result));
+    dserver_rpc_reply_readonly_filesystem_path_stat_t error = {0};
+    error.header.number = dserver_callnum_readonly_filesystem_path_stat;
+    error.header.code = -ELOOP;
+    queue_bytes(&peer, &error, sizeof(error), NULL, 0);
+    CHECK(typed_path_stat_call(policy, &result) == -ELOOP && !memcmp(&result, prior, sizeof(result)),
+        "typed path stat failure preserves caller output");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_path_stat, 0, policy);
+    peer_close(&peer);
+}
+
 static void regular_path_stat_controls(void) {
     struct peer peer = peer_create();
     dserver_rpc_reply_readonly_filesystem_regular_path_stat_t reply = {0};
@@ -811,7 +855,7 @@ int main(void) {
 #else
     status_controls(); open_controls(); malformed_open_controls(); open_policy_controls(); read_controls();
     malformed_read_controls(); local_bounds(); request_validation(); interrupted_reply_controls();
-    sequential_read_controls(); route_and_seek_controls(); description_and_flags_controls(); regular_stat_controls(); regular_path_stat_controls();
+    sequential_read_controls(); route_and_seek_controls(); description_and_flags_controls(); regular_stat_controls(); regular_path_stat_controls(); typed_path_stat_controls();
     native_pipe_controls(); malformed_native_pipe_controls();
     native_pipe_transport_failures();
 #endif

@@ -20,6 +20,7 @@
 #define DSERVER_READONLY_FILESYSTEM_CAP_OPEN_POLICY UINT32_C(512)
 #define DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_STAT UINT32_C(1024)
 #define DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_PATH_STAT UINT32_C(2048)
+#define DSERVER_READONLY_FILESYSTEM_CAP_TYPED_PATH_STAT UINT32_C(4096)
 #define DSERVER_READONLY_FILESYSTEM_CAPABILITIES \
     (DSERVER_READONLY_FILESYSTEM_CAP_INERT_WRITER | \
      DSERVER_READONLY_FILESYSTEM_CAP_READ_AT | \
@@ -32,7 +33,8 @@
      DSERVER_READONLY_FILESYSTEM_CAP_NATIVE_PIPE_CREATE | \
      DSERVER_READONLY_FILESYSTEM_CAP_OPEN_POLICY | \
      DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_STAT | \
-     DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_PATH_STAT)
+     DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_PATH_STAT | \
+     DSERVER_READONLY_FILESYSTEM_CAP_TYPED_PATH_STAT)
 #define DSERVER_READONLY_FILESYSTEM_KIND_REGULAR UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE UINT32_C(0)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED UINT32_C(1)
@@ -43,6 +45,8 @@
 #define DSERVER_READONLY_FILESYSTEM_FLAG_APPEND UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW UINT32_C(0)
 #define DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT UINT32_C(1)
+/* Retain is accepted only by the typed stat RPC; open still refuses it. */
+#define DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN UINT32_C(2)
 
 /* Path bytes exclude a terminator: 1..4095, absolute and without embedded NUL.
  * Every unused inline byte and every alignment byte must be zero on the wire.
@@ -95,6 +99,10 @@
  * reporting fields (not struct bytes). Capability 1024 advertises the RPC,
  * not a bound startup reporting policy. Unassigned policy returns -ENODATA.
  * Base groups are required; birth is optional and its absent fields are zero.
+ * Typed path stat (capability 4096) adds an explicit recorded kind and
+ * Follow/Retain final-component policy for stat/lstat. It uses the same
+ * read-only identity, ownership and backing-observation reporting policy.
+ * It does not add relative routing, public activation or a read grant.
  * No shared cursor, flags, native ownership or descriptor rights change.
  * Regular path stat (capability 2048) resolves bounded absolute text with
  * effective guest traversal credentials and follows the final symlink.

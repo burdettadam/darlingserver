@@ -151,6 +151,7 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 	ReadonlyDescriptorMetadata info{7, 8, 9, 10, 11, 12, 13};
 	OpenDescriptionStatus description{71, DataAccess::Write, DescriptionFlags::Append};
 	darling_recorded_regular_stat statValues{}; statValues.inode = 93;
+	darling_recorded_path_stat typedValues{}; typedValues.kind = 93;
 	uint64_t offset = 72;
 	std::vector<uint8_t> bytes{0x5a};
 	check(process.readonlyFilesystemStatus(thread) == -ENXIO &&
@@ -161,6 +162,7 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 		process.readonlyFilesystemDescriptionStatus(thread, writer.fd(), info, description) == -ENXIO &&
 		process.readonlyFilesystemRegularStat(thread, writer.fd(), statValues) == -ENXIO && statValues.inode == 93 &&
 		process.readonlyFilesystemRegularPathStat(thread, "/data", statValues) == -ENXIO && statValues.inode == 93 &&
+		process.readonlyFilesystemPathStat(thread, "/data", PathFinalSymlink::Retain, typedValues) == -ENXIO && typedValues.kind == 93 &&
 		process.readonlyFilesystemSetStatusFlags(thread, writer.fd(), DescriptionFlags::Append) == -ENXIO,
 		"unattached Process cannot gain selected transport from a real writer or pathname");
 	check(output.fd() == originalOutput && info.kind == 7 && info.contentRevision == 13 && bytes == std::vector<uint8_t>{0x5a} &&
@@ -194,6 +196,7 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 		process.readonlyFilesystemDescriptionStatus(thread, writer.fd(), info, description) == -EOPNOTSUPP &&
 		process.readonlyFilesystemRegularStat(thread, writer.fd(), statValues) == -EOPNOTSUPP && statValues.inode == 93 &&
 		process.readonlyFilesystemRegularPathStat(thread, "/data", statValues) == -EOPNOTSUPP && statValues.inode == 93 &&
+		process.readonlyFilesystemPathStat(thread, "/data", PathFinalSymlink::Follow, typedValues) == -EOPNOTSUPP && typedValues.kind == 93 &&
 		process.readonlyFilesystemSetStatusFlags(thread, writer.fd(), DescriptionFlags::Append) == -EOPNOTSUPP,
 		"a valid development authority cannot manufacture the closed startup identity");
 	check(process.readonlyFilesystemStatus({}) == -ESRCH,

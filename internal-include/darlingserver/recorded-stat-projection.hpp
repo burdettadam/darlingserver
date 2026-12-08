@@ -10,8 +10,7 @@ namespace DarlingServer::Filesystem {
 // Only an authority-produced, explicitly policy-bound read-only status is
 // eligible. This is a trusted internal value projection, not authorization,
 // RPC serialization, a public stat call or a claim of namespace uniqueness.
-inline int recordedRegularStat(const RecordedStatus& record, darling_recorded_regular_stat& output) noexcept {
-	if (record.metadata.kind != Records::Kind::Regular) return -EOPNOTSUPP;
+inline int recordedStatFields(const RecordedStatus& record, darling_recorded_regular_stat& output) noexcept {
 	if (!record.readOnlyGuestIdentity || !record.readOnlyObjectOrdinal ||
 		!record.readOnlyGuestStatPolicy || !record.backing) return -ENODATA;
 	const auto& identity = *record.readOnlyGuestIdentity;
@@ -47,8 +46,25 @@ inline int recordedRegularStat(const RecordedStatus& record, darling_recorded_re
 		if (!assign(*backing.birthTime, candidate.birth)) return -EINVAL;
 		candidate.present |= DARLING_RECORDED_STAT_BIRTH;
 	}
-	// Missing native birth time remains absent; the existing wide projector
-	// refuses it. Preserve the original query error in RecordedStatus.
+	// Missing native birth time remains explicitly absent. Preserve the
+	// original query error in RecordedStatus; the wide ABI supplies zero.
+	output = candidate;
+	return 0;
+}
+inline int recordedRegularStat(const RecordedStatus& record, darling_recorded_regular_stat& output) noexcept {
+	if (record.metadata.kind != Records::Kind::Regular) return -EOPNOTSUPP;
+	return recordedStatFields(record, output);
+}
+
+inline int recordedPathStat(const RecordedStatus& record, darling_recorded_path_stat& output) noexcept {
+	darling_recorded_path_stat candidate{};
+	switch (record.metadata.kind) {
+	case Records::Kind::Regular: candidate.kind = DARLING_RECORDED_KIND_REGULAR; break;
+	case Records::Kind::Directory: candidate.kind = DARLING_RECORDED_KIND_DIRECTORY; break;
+	case Records::Kind::Symlink: candidate.kind = DARLING_RECORDED_KIND_SYMLINK; break;
+	default: return -EOPNOTSUPP;
+	}
+	if (int error = recordedStatFields(record, candidate.fields); error) return error;
 	output = candidate;
 	return 0;
 }
