@@ -1152,6 +1152,13 @@ calls = [
 	], BOUNDED_CALL),
 ]
 
+# Append only; the pathname operation returns exactly the existing stat
+# scalar schema, without any incoming or outgoing descriptor.
+calls.append(('readonly_filesystem_regular_path_stat', [
+	('path_length', 'uint32_t'),
+	('path', '@bytes[4096]', 'path_length'),
+], list(calls[-1][2]), BOUNDED_CALL))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',

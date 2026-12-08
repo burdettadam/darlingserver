@@ -473,6 +473,8 @@ namespace DarlingServer {
 			Filesystem::ReadonlyDescriptorMetadata& metadata, Filesystem::OpenDescriptionStatus& status);
 		int readonlyFilesystemRegularStat(const std::shared_ptr<Thread>& thread, int capturedWriter,
 			darling_recorded_regular_stat& output);
+		int readonlyFilesystemRegularPathStat(const std::shared_ptr<Thread>& thread,
+			const std::string& absolutePath, darling_recorded_regular_stat& output);
 		int readonlyFilesystemSetStatusFlags(const std::shared_ptr<Thread>& thread, int capturedWriter,
 			Filesystem::DescriptionFlags flags);
 		// Server-created blocking native pipe, with CLOEXEC endpoint ownership

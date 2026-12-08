@@ -160,6 +160,7 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 		process.readonlyFilesystemSeek(thread, writer.fd(), 0, SeekOrigin::Begin, offset) == -ENXIO &&
 		process.readonlyFilesystemDescriptionStatus(thread, writer.fd(), info, description) == -ENXIO &&
 		process.readonlyFilesystemRegularStat(thread, writer.fd(), statValues) == -ENXIO && statValues.inode == 93 &&
+		process.readonlyFilesystemRegularPathStat(thread, "/data", statValues) == -ENXIO && statValues.inode == 93 &&
 		process.readonlyFilesystemSetStatusFlags(thread, writer.fd(), DescriptionFlags::Append) == -ENXIO,
 		"unattached Process cannot gain selected transport from a real writer or pathname");
 	check(output.fd() == originalOutput && info.kind == 7 && info.contentRevision == 13 && bytes == std::vector<uint8_t>{0x5a} &&
@@ -192,6 +193,7 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 		process.readonlyFilesystemSeek(thread, writer.fd(), 0, SeekOrigin::Begin, offset) == -EOPNOTSUPP &&
 		process.readonlyFilesystemDescriptionStatus(thread, writer.fd(), info, description) == -EOPNOTSUPP &&
 		process.readonlyFilesystemRegularStat(thread, writer.fd(), statValues) == -EOPNOTSUPP && statValues.inode == 93 &&
+		process.readonlyFilesystemRegularPathStat(thread, "/data", statValues) == -EOPNOTSUPP && statValues.inode == 93 &&
 		process.readonlyFilesystemSetStatusFlags(thread, writer.fd(), DescriptionFlags::Append) == -EOPNOTSUPP,
 		"a valid development authority cannot manufacture the closed startup identity");
 	check(process.readonlyFilesystemStatus({}) == -ESRCH,

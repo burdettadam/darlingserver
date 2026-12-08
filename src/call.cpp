@@ -834,6 +834,33 @@ void DarlingServer::Call::ReadonlyFilesystemRegularStat::processCall() {
 		values.birth.seconds, values.birth.nanoseconds);
 };
 
+void DarlingServer::Call::ReadonlyFilesystemRegularPathStat::processCall() {
+	int code = -ESRCH;
+	darling_recorded_regular_stat values{};
+	try {
+		if (_body.path_length >= DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY) {
+			code = -ENAMETOOLONG;
+		} else if (!_body.path_length || _body.path[0] != '/' ||
+			std::memchr(_body.path, 0, _body.path_length)) {
+			code = -EINVAL;
+		} else if (auto thread = _thread.lock()) {
+			if (auto process = thread->process()) {
+				std::string path(reinterpret_cast<const char*>(_body.path), _body.path_length);
+				code = process->readonlyFilesystemRegularPathStat(thread, path, values);
+			}
+		}
+		if (code == 0 && !darling_recorded_regular_stat_valid_transport(&values)) code = -EIO;
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { code = -EIO; }
+	_sendReply(code > 0 ? -EIO : code, values.present, values.device, values.inode,
+		values.links, values.size, values.blocks512, values.block_size, values.uid, values.gid,
+		values.permissions, values.flags, values.generation,
+		values.access.seconds, values.access.nanoseconds, values.modification.seconds,
+		values.modification.nanoseconds, values.change.seconds, values.change.nanoseconds,
+		values.birth.seconds, values.birth.nanoseconds);
+};
+
 void DarlingServer::Call::ReadonlyFilesystemSetFlags::processCall() {
 	int code = -ESRCH;
 	try {
