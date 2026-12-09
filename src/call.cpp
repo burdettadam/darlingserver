@@ -835,7 +835,7 @@ void DarlingServer::Call::ReadonlyFilesystemReadvGuest::processCall() {
 		// Keep reply publication outside error conversion, including malformed
 		// metadata. A delivery exception must never send a second reply.
 		auto perform = [&]() -> int {
-			if (_body.vector_count > DSERVER_READONLY_FILESYSTEM_IOV_MAX ||
+			if (!_body.vector_count || _body.vector_count > DSERVER_READONLY_FILESYSTEM_IOV_MAX ||
 				(_body.operation != DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL &&
 				 _body.operation != DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL) ||
 				(_body.operation == DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL ? _body.offset < 0 : _body.offset != 0)) {

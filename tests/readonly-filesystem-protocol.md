@@ -81,7 +81,9 @@ Every envelope has initialized alignment padding, exact byte length,
 descriptor count and canonical descriptor indices before registration or
 descriptor extraction. Bounded inline arrays retain zero unused tails.
 
-Vector metadata is one captured request containing at most 1024 tuples. Each
+Vector metadata is one captured request containing 1..1024 tuples. Zero entries
+return `EINVAL` before the counted Process operation; a valid nonempty vector
+array whose lengths are all zero still requests zero bytes. Each
 tuple is a little-endian 64-bit address followed by a little-endian 64-bit
 length. Four 4096-byte slices carry up to 256 tuples each; the declared vector
 count determines each slice's exact used length. This encoding carries no
@@ -252,6 +254,16 @@ descriptor milestone at `09a4e608`. New tests derive from the bounds, ownership,
 admission, output-publication and shared-state requirements above, not an
 application-specific trace. No undocumented Apple behavior, restricted source,
 third-party implementation copying or new dependency is introduced.
+
+The new vector call's positive-count requirement follows the documented
+`readv` invalid-count error in Apple's archived
+[read manual](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/read.2.html)
+and the 1..`IOV_MAX` input range in the
+[POSIX readv text](https://man7.org/linux/man-pages/man3/readv.3p.html).
+The target's existing public vector limit remains 1024; the historical
+manual's older upper bound is not imported.
+`guestVectorDispatch` distinguishes zero entries from one zero-length entry.
+This correction changes no prior RPC schema or private read contract.
 
 The final-component policy follows the public
 [Apple open contract](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/open.2.html):

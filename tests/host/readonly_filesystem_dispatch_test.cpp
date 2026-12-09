@@ -659,10 +659,16 @@ static void guestVectorDispatch() {
     fixture.process->produced = 0; request = {};
     request.header.number = dserver_callnum_readonly_filesystem_readv_guest;
     auto empty = capturedCall<Call::ReadonlyFilesystemReadvGuest>(fixture, request);
-    empty->processCall(); wire = reply<dserver_rpc_reply_readonly_filesystem_readv_guest_t>();
-    CHECK(wire.header.code == 0 && wire.body.actual == 0 && fixture.process->observedDestinations.empty() &&
+    empty->processCall(); expectEmptyError<dserver_rpc_reply_readonly_filesystem_readv_guest_t>(-EINVAL,
+        "zero vectors return the documented invalid-count error before destination admission");
+    CHECK(fixture.process->guestReadCalls == before, "zero vectors cannot start a counted worker");
+    request.body.vector_count = 1; request.body.slice0_length = 16;
+    auto zeroLength = capturedCall<Call::ReadonlyFilesystemReadvGuest>(fixture, request);
+    zeroLength->processCall(); wire = reply<dserver_rpc_reply_readonly_filesystem_readv_guest_t>();
+    CHECK(wire.header.code == 0 && wire.body.actual == 0 && fixture.process->observedDestinations.size() == 1 &&
+        fixture.process->observedDestinations[0].length == 0 &&
         fixture.process->guestReadCalls == before + 1,
-        "zero vectors still enter the authenticated descriptor operation with no destination entries");
+        "one valid zero-length vector enters the authenticated operation and returns zero bytes");
     fixture.process->produced = 3;
     fixture.thread->failDelivery = true;
     const auto cursor = fixture.process->sharedOffset;
