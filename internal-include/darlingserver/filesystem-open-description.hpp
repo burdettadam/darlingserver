@@ -16,6 +16,15 @@ struct OpenDescriptionStatus {
 	DescriptionFlags flags = DescriptionFlags::None;
 };
 
+// A selected directory has identity and shared status, but no regular-data
+// cursor or enumeration grant. Its retained object remains in ProcessState.
+class DirectoryOpenDescription {
+	friend class DarlingServer::Process;
+	std::mutex _mutex;
+	DescriptionFlags _flags = DescriptionFlags::None;
+	bool _nonblocking = false;
+};
+
 // One regular-file open description. Independent opens create independent
 // instances; duplicate entries share this instance. Directory anchors retain
 // RecordedReference directly and never pretend to be regular data grants.
@@ -27,6 +36,9 @@ class RegularOpenDescription {
 	mutable std::mutex _mutex;
 	uint64_t _offset = 0;
 	DescriptionFlags _flags = DescriptionFlags::None;
+	// Kept separate so older APPEND-only status and mutation APIs retain their
+	// exact representation. The typed descriptor API shares this same mutex.
+	bool _nonblocking = false;
 	RegularOpenDescription(FilesystemAuthority authority, DataAccess access);
 	static int prepare(FilesystemAuthority authority, DataAccess access, std::shared_ptr<RegularOpenDescription>& output);
 	// Called once before publication, with storage already prepared before a

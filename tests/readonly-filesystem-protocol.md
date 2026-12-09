@@ -14,9 +14,9 @@ The protocol is defined in
 [`readonly-filesystem-protocol.h`](../include/darlingserver/readonly-filesystem-protocol.h)
 and the bounded schemas in
 [`generate-rpc-wrappers.py`](../scripts/generate-rpc-wrappers.py).
-Version remains **1**. All 142 prior call schemas, numbers, field ordering and
-generated C prototypes remain unchanged. Scalar and vectored guest delivery
-are appended after typed owned-pipe classification.
+Version remains **1**. All 144 prior call schemas, numbers, field ordering and
+generated C prototypes remain unchanged. Typed directory operations are
+appended after scalar and vectored guest delivery.
 Capabilities are additive; a caller must negotiate supported operations through
 the existing status call before using appended call numbers.
 
@@ -43,11 +43,21 @@ the existing status call before using appended call numbers.
 | 142 | `readonly_filesystem_classify_owned_pipe` | Borrowed captured descriptor | Legacy Native, Managed lease, or owned pipe with endpoint access |
 | 143 | `readonly_filesystem_read_guest` | Borrowed captured descriptor, destination address, count, mode and signed offset | Actual native delivered count |
 | 144 | `readonly_filesystem_readv_guest` | Borrowed captured descriptor, mode, signed offset and four bounded vector slices | Actual aggregate native delivered count |
+| 145 | `readonly_filesystem_open_path` | Inline cwd-relative or absolute path, final policy and options | Owned regular/directory inert writer and metadata |
+| 146 | `readonly_filesystem_open_at` | Captured directory, inline path, final policy and options | Same typed open result |
+| 147 | `readonly_filesystem_stat_at` | Captured directory, inline path and final policy | Recorded kind and stat scalars |
+| 148 | `readonly_filesystem_descriptor_stat` | Captured regular/directory lease | Recorded kind and stat scalars |
+| 149 | `readonly_filesystem_descriptor_cwd` | Captured directory lease and process/thread operation | Operation status |
+| 150 | `readonly_filesystem_descriptor_path` | Captured directory lease and capacity | Canonical path with terminating NUL |
+| 151 | `readonly_filesystem_classify_node` | Captured descriptor | Namespace route, managed kind and access |
+| 152 | `readonly_filesystem_descriptor_flags` | Captured regular/directory lease, get/set operation and flags | Kind, access and shared status flags |
 
 The base selected capability mask remains **131071**. Successful publication
-of the optional initial-image memory owner adds bit **131072**, producing
-**262143** for that Process image. Merely compiling the new calls, preparing a
-channel or selecting the filesystem does not advertise destination ownership.
+of the optional initial-image memory owner adds delivery bit **131072** and
+directory bit **262144**, producing **524287** for that Process image. The
+historical delivery capability group remains **262143**. Merely compiling the
+new calls, preparing a channel or selecting the filesystem does not advertise
+destination ownership or the new directory group.
 
 | Bit value | Capability |
 | --- | --- |
@@ -69,6 +79,7 @@ channel or selecting the filesystem does not advertise destination ownership.
 | 32768 | Cwd open and descriptor namespace dispatch |
 | 65536 | Typed owned-pipe dispatch |
 | 131072 | Counted guest scalar/vector delivery with a published initial-image owner |
+| 262144 | Typed directory descriptions, relative anchors, retained cwd and canonical paths |
 
 The path capacity is 4096 bytes; an accepted path contains 1..4095 absolute
 non-NUL bytes, excluding a terminator. The older reply-buffer reads retain
@@ -94,7 +105,7 @@ array by numeric PID. Sequential mode is 0 with offset 0; positional mode is 1
 with a nonnegative signed offset.
 
 Wire values are private: Native is 0, Managed is 1; seek origins Begin, Current
-and End are 0, 1 and 2; read access is 1; APPEND is the only shared status bit,
+and End are 0, 1 and 2; read access is 1; APPEND is the older shared status bit,
 also 1. The handler maps internal enums explicitly. In particular the internal
 `DataAccess::Read` ordinal is not its wire encoding. Unknown seek origins or
 status bits reach the server as structurally valid requests and return
@@ -115,6 +126,44 @@ access and flags. It is not native pipe stat and is not a complete public Darwin
 stat layout. Setting APPEND changes shared description state without granting
 write access or changing the inert writer's native file flags. Native CLOEXEC
 belongs to each alias independently.
+
+## Typed directory descriptions
+
+The new open operations admit read-only regular files and directories through
+the same selected Process table. An entry retains an object, its existing
+inert-writer lease and exactly one typed description. A directory description
+has shared status but no regular-data cursor or enumeration grant. Directory
+open checks effective guest read permission and ordinary native permission;
+retained `fchdir` independently checks current effective search permission.
+The existing paired Process/Thread publication checks guard both process cwd
+and per-thread cwd. Clearing a thread override continues to use the existing
+no-descriptor CWD operation.
+
+Open options are DIRECTORY=1 and NONBLOCK=2. Final-policy Follow/Reject keeps
+its existing resolver meaning. New descriptor flags expose APPEND=1 and
+NONBLOCK=2 with GET=0 and SET=1; GET requires input flags zero. Both bits are
+shared across aliases. NONBLOCK does not change regular-file read scheduling.
+The older description and set-flags providers keep their exact APPEND-only
+view and preserve the separately held NONBLOCK bit. Native alias CLOEXEC
+remains a per-slot choice, independently of these description flags.
+
+A numeric relative anchor is captured directly by the mandatory SCM_RIGHTS
+input of one request. The handler admits its identity and directory kind; no
+additional client alias is required. Absolute paths use the no-FD operation
+and ignore an unused caller dirfd, including a closed slot. The common Server
+operation also ignores its unused directory argument for an absolute path.
+Valid regular and owned-pipe anchors return `ENOTDIR`; invalid or foreign
+descriptors return `EBADF`. Typed descriptor stat uses the recorded object,
+not the inert endpoint. Older classifiers and regular-data RPCs keep their
+regular-only admission contract.
+
+Directory paths are reconstructed from the authority's root and parent/name
+graph and checked against retained native object identity. The public capacity
+is 1024 bytes including NUL. A longer result fails before guest output; a
+successful reply carries exactly one final terminator and no embedded NUL.
+Regular-file or owned-pipe pathname queries return `EOPNOTSUPP` in this
+increment. Enumeration, writable filesystems, arbitrary inherited descriptors,
+later selected fork/exec and production activation remain outside this group.
 
 ## Admission, classification and ownership
 
@@ -219,7 +268,7 @@ READONLY_PROTOCOL_SANITIZE=1 sh tests/run-readonly-filesystem-protocol.sh
 
 | Control | Production code exercised | Boundary covered |
 | --- | --- | --- |
-| Generator | Real generator and generated headers | Frozen prior 142 schemas and older layouts/prototypes, bounded inline schemas, owned replies, scoped receive hook |
+| Generator | Real generator and generated headers | Frozen prior 142 and 144 schemas and older layouts/prototypes, bounded inline schemas, owned replies, scoped receive hook |
 | Native client | Real generated C wrappers and validators | Exact envelopes, scalar/byte output preservation, negative statuses, bounds, malformed tails/padding/rights, atomic CLOEXEC receipt |
 | Old provider | Same generated source without the new hook | Compiles, refuses open before send/atomic/input access, preserves outputs |
 | Handler dispatch | Generated classes, actual handlers, production Message and FD | Selected Thread forwarding, enum/flag mapping, initialized replies, descriptor ownership, delivery failures without replay |
@@ -264,6 +313,16 @@ The target's existing public vector limit remains 1024; the historical
 manual's older upper bound is not imported.
 `guestVectorDispatch` distinguishes zero entries from one zero-length entry.
 This correction changes no prior RPC schema or private read contract.
+
+Typed directory admission and retained cwd use the public
+[open](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/open.2.html)
+and [chdir/fchdir](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/chdir.2.html)
+contracts for effective permission checks and unchanged cwd on failure.
+The new flag/path group follows the public
+[fcntl](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fcntl.2.html)
+status-sharing and `F_GETPATH` interface. These operations reuse the existing
+authority, retained path context and native alias ownership; no application
+name or input pathname is used as a compatibility exception.
 
 The final-component policy follows the public
 [Apple open contract](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/open.2.html):

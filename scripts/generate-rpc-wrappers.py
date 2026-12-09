@@ -1206,6 +1206,28 @@ calls.append(('readonly_filesystem_readv_guest', [
 	('slice3_length', 'uint32_t'), ('slice3', '@bytes[4096]', 'slice3_length'),
 ], [('actual', 'uint64_t')], BOUNDED_CALL))
 
+# Directory-aware operations append new kinds without broadening old leases.
+_node_open = [('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length'),
+    ('final_symlink', 'uint32_t'), ('open_options', 'uint32_t')]
+_typed_stat = next(call for call in calls if call[0] == 'readonly_filesystem_path_stat')[2]
+calls.append(('readonly_filesystem_open_path', list(_node_open), list(_open_policy[2]), BOUNDED_CALL))
+calls.append(('readonly_filesystem_open_at', [('directory', '@fd')] + list(_node_open),
+    list(_open_policy[2]), BOUNDED_CALL))
+calls.append(('readonly_filesystem_stat_at', [('directory', '@fd'),
+    ('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length'), ('final_symlink', 'uint32_t')],
+    list(_typed_stat), BOUNDED_CALL))
+calls.append(('readonly_filesystem_descriptor_stat', [('descriptor', '@fd')],
+    list(_typed_stat), BOUNDED_CALL))
+calls.append(('readonly_filesystem_descriptor_cwd', [('descriptor', '@fd'), ('operation', 'uint32_t')],
+    [], BOUNDED_CALL))
+calls.append(('readonly_filesystem_descriptor_path', [('descriptor', '@fd'), ('capacity', 'uint32_t')],
+    [('actual_count', 'uint32_t'), ('path', '@bytes[1024]', 'actual_count', 'capacity')], BOUNDED_CALL))
+calls.append(('readonly_filesystem_classify_node', [('descriptor', '@fd')],
+    [('route', 'uint32_t'), ('kind', 'uint32_t'), ('access', 'uint32_t')], BOUNDED_CALL))
+calls.append(('readonly_filesystem_descriptor_flags', [('descriptor', '@fd'),
+    ('operation', 'uint32_t'), ('flags', 'uint32_t')],
+    [('kind', 'uint32_t'), ('access', 'uint32_t'), ('flags', 'uint32_t')], BOUNDED_CALL))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',

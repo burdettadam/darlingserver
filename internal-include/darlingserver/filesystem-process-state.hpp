@@ -32,6 +32,7 @@ class ProcessState {
 		bool reserved = false, closeOnExec = false;
 		RecordedReference object;
 		std::shared_ptr<RegularOpenDescription> description;
+		std::shared_ptr<DirectoryOpenDescription> directoryDescription;
 		// Present only for a selected readonly RPC lease. Its kernel aliases
 		// share this single entry; it is never named by DevelopmentHandle.
 		std::shared_ptr<ReadonlyDescriptorLease> lease;
@@ -81,8 +82,10 @@ class ProcessOperation {
 	// admission as object. No separately sampled operation is combined later.
 	RecordedReference secondObject;
 	std::shared_ptr<RegularOpenDescription> description;
+	std::shared_ptr<DirectoryOpenDescription> directoryDescription;
 	std::shared_ptr<ReadonlyDescriptorLease> lease;
 	std::shared_ptr<NativePipe> nativePipe;
+	uint32_t nativePipeAccess = 0;
 	OperationCredentials credentials{};
 	uint64_t threadIdentity = 0, execSequence = 0;
 };

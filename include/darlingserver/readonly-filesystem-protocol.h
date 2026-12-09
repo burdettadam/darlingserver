@@ -26,8 +26,10 @@
 #define DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH UINT32_C(32768)
 #define DSERVER_READONLY_FILESYSTEM_CAP_OWNED_PIPE_DISPATCH UINT32_C(65536)
 #define DSERVER_READONLY_FILESYSTEM_CAP_GUEST_READ_DELIVERY UINT32_C(131072)
-/* The base mask remains available without a guest destination owner. The
- * appended delivery capability is advertised only by an admitted image. */
+#define DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS UINT32_C(262144)
+#define DSERVER_READONLY_FILESYSTEM_DESCRIPTOR_PATH_CAPACITY UINT32_C(1024)
+/* The base mask remains available without a guest destination owner. Appended
+ * delivery and directory capabilities require an admitted initial image. */
 #define DSERVER_READONLY_FILESYSTEM_CAPABILITIES \
     (DSERVER_READONLY_FILESYSTEM_CAP_INERT_WRITER | \
      DSERVER_READONLY_FILESYSTEM_CAP_READ_AT | \
@@ -56,6 +58,7 @@
 /* Each tuple is an unsigned 64-bit address followed by an unsigned 64-bit
  * length, both little endian. Four slices carry one captured vector request. */
 #define DSERVER_READONLY_FILESYSTEM_KIND_REGULAR UINT32_C(1)
+#define DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY UINT32_C(2)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE UINT32_C(0)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE UINT32_C(2)
@@ -65,6 +68,11 @@
 #define DSERVER_READONLY_FILESYSTEM_ACCESS_READ UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE UINT32_C(2)
 #define DSERVER_READONLY_FILESYSTEM_FLAG_APPEND UINT32_C(1)
+#define DSERVER_READONLY_FILESYSTEM_FLAG_NONBLOCK UINT32_C(2)
+#define DSERVER_READONLY_FILESYSTEM_OPEN_DIRECTORY UINT32_C(1)
+#define DSERVER_READONLY_FILESYSTEM_OPEN_NONBLOCK UINT32_C(2)
+#define DSERVER_READONLY_FILESYSTEM_FLAGS_GET UINT32_C(0)
+#define DSERVER_READONLY_FILESYSTEM_FLAGS_SET UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW UINT32_C(0)
 #define DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT UINT32_C(1)
 /* Retain is accepted only by the typed stat RPC; open still refuses it. */
@@ -74,6 +82,17 @@
 #define DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR UINT32_C(3)
 #define DSERVER_READONLY_FILESYSTEM_CWD_NATIVE_ONLY UINT32_C(4)
 #define DSERVER_READONLY_FILESYSTEM_CWD_ROUTE_QUERY UINT32_C(5)
+
+/* DIRECTORY_DESCRIPTORS appends typed open/stat, captured relative directory
+ * anchors, retained fchdir, bounded canonical paths, classification and flags.
+ * One Process table entry has either a regular or a directory description.
+ * Regular descriptions keep their cursor and directory descriptions have no
+ * data or enumeration operation. New status includes APPEND and NONBLOCK;
+ * older describe/set_flags retain their APPEND-only view and preserve NONBLOCK.
+ * The direct SCM_RIGHTS input captures a relative anchor once. Absolute paths
+ * use the no-descriptor operation and do not inspect an unused caller dirfd.
+ * Descriptor paths include their NUL in the count/capacity and are directory
+ * only in this increment. They do not admit imports or later fork/exec. */
 
 /* CWD capability covers both appended cwd and cwd-aware stat operations.
  * Chdir consumes a bounded path; clear and native-only require no path bytes.

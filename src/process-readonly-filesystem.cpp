@@ -48,7 +48,7 @@ ReadonlyDescriptorLease::~ReadonlyDescriptorLease() noexcept {
 }
 
 int Process::_selectReadonlyFilesystem(const std::shared_ptr<Thread>& thread,
-	const InertPipe::WriterIdentity* writer, ProcessOperation& output) {
+	const InertPipe::WriterIdentity* writer, ProcessOperation& output, bool directoryProtocol) {
 	ProcessOperation operation;
 	if (int error = _selectDevelopmentFilesystem(thread, nullptr, operation); error) return error;
 	{
@@ -56,16 +56,20 @@ int Process::_selectReadonlyFilesystem(const std::shared_ptr<Thread>& thread,
 		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
 		std::lock(lock, threadLock);
 		if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
+		if (directoryProtocol && (!_imageMemory || !_imageMemory->matches(eternalID(), _lastExecAttempt)))
+			return -EOPNOTSUPP;
 		if (writer) {
 			for (const auto& entry : operation.session->handles) {
 				if (!entry.reserved && entry.lease && entry.lease->_pipe->matches(*writer)) {
 					operation.object = entry.object;
 					operation.description = entry.description;
+					if (directoryProtocol) operation.directoryDescription = entry.directoryDescription;
 					operation.lease = entry.lease;
 					break;
 				}
 			}
-			if (!operation.lease || !operation.object || !operation.description) return -EBADF;
+			if (!operation.lease || !operation.object ||
+				(!operation.description && !operation.directoryDescription)) return -EBADF;
 		}
 	}
 	output = std::move(operation);
@@ -86,7 +90,8 @@ int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& threa
 		capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
 		std::shared_lock lock(_rwlock);
 		if (_imageMemory && _imageMemory->matches(eternalID(), _lastExecAttempt))
-			capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_GUEST_READ_DELIVERY;
+			capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_GUEST_READ_DELIVERY |
+				DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS;
 	} else {
 		// Legacy callers can negotiate the appended dispatcher without being
 		// told that managed open/read or descriptor operations were admitted.
@@ -211,6 +216,27 @@ int Process::readonlyFilesystemOpenCwd(const std::shared_ptr<Thread>& thread, co
 	return _readonlyFilesystemOpen(thread, path, writer, metadata, finalSymlink, true);
 }
 
+int Process::_prepareReadonlyFilesystemLease(FD& writer, std::shared_ptr<ReadonlyDescriptorLease>& lease) {
+	try {
+		auto pipe = InertPipe::create(writer);
+		lease = std::shared_ptr<ReadonlyDescriptorLease>(new ReadonlyDescriptorLease(std::move(pipe)));
+		std::weak_ptr<Process> owner = shared_from_this();
+		std::weak_ptr<ReadonlyDescriptorLease> weakLease = lease;
+		lease->_monitor = std::make_shared<Monitor>(lease->_pipe->reader(), Monitor::Event::HangUp,
+			false, false, [owner, weakLease](std::shared_ptr<Monitor>, Monitor::Event events) {
+				if (!(events & Monitor::Event::HangUp)) return;
+				auto process = owner.lock();
+				auto retained = weakLease.lock();
+				if (process && retained) process->_retireReadonlyFilesystemLease(retained);
+			});
+		Server::sharedInstance().addMonitor(lease->_monitor);
+		lease->_registered = true;
+		return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+	catch (const std::system_error& error) { return error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (const std::length_error&) { return -EOVERFLOW; }
+}
+
 int Process::_readonlyFilesystemOpen(const std::shared_ptr<Thread>& thread, const std::string& path,
 	FD& writer, ReadonlyDescriptorMetadata& metadata, PathFinalSymlink finalSymlink, bool allowRelative) {
 	if (finalSymlink != PathFinalSymlink::Follow && finalSymlink != PathFinalSymlink::Reject) return -EINVAL;
@@ -230,21 +256,7 @@ int Process::_readonlyFilesystemOpen(const std::shared_ptr<Thread>& thread, cons
 	try {
 		if (!status) status = operation.session->authority.status(opened, recorded);
 		if (!status && recorded.metadata.kind != Records::Kind::Regular) status = -EOPNOTSUPP;
-		if (!status) {
-			auto pipe = InertPipe::create(pendingWriter);
-			lease = std::shared_ptr<ReadonlyDescriptorLease>(new ReadonlyDescriptorLease(std::move(pipe)));
-			std::weak_ptr<Process> owner = shared_from_this();
-			std::weak_ptr<ReadonlyDescriptorLease> weakLease = lease;
-			lease->_monitor = std::make_shared<Monitor>(lease->_pipe->reader(), Monitor::Event::HangUp,
-				false, false, [owner, weakLease](std::shared_ptr<Monitor>, Monitor::Event events) {
-					if (!(events & Monitor::Event::HangUp)) return;
-					auto process = owner.lock();
-					auto retained = weakLease.lock();
-					if (process && retained) process->_retireReadonlyFilesystemLease(retained);
-				});
-			Server::sharedInstance().addMonitor(lease->_monitor);
-			lease->_registered = true;
-		}
+		if (!status) status = _prepareReadonlyFilesystemLease(pendingWriter, lease);
 	} catch (const std::bad_alloc&) { status = -ENOMEM; }
 	catch (const std::system_error& error) { status = -error.code().value(); }
 	catch (const std::length_error&) { status = -EOVERFLOW; }
@@ -257,6 +269,224 @@ int Process::_readonlyFilesystemOpen(const std::shared_ptr<Thread>& thread, cons
 	if (status) return status;
 	writer = std::move(pendingWriter);
 	metadata = descriptorMetadata(recorded);
+	return 0;
+}
+
+int Process::_selectReadonlyFilesystemNode(const std::shared_ptr<Thread>& thread, int descriptor,
+	FD& captured, ProcessOperation& output, bool requireDirectory) {
+	if (int error = captureDescriptor(descriptor, captured); error) return error;
+	ProcessOperation operation;
+	if (int error = _selectReadonlyFilesystem(thread, nullptr, operation, true); error) return error;
+	struct stat observed{};
+	const int flags = fcntl(captured.fd(), F_GETFL);
+	if (flags < 0 || fstat(captured.fd(), &observed) < 0) return -errno;
+	if (!S_ISFIFO(observed.st_mode) || (flags & O_PATH)) return -EBADF;
+	const InertPipe::WriterIdentity writer{observed.st_dev, observed.st_ino};
+	{
+		std::shared_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+		std::lock(lock, threadLock);
+		if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
+		for (const auto& entry : operation.session->handles) {
+			if (entry.reserved) continue;
+			if (entry.nativePipe && entry.nativePipe->matches(observed.st_dev, observed.st_ino)) {
+				const auto access = nativePipeAccess(flags);
+				if (!access || !(entry.nativePipeAccess & access)) return -EBADF;
+				operation.nativePipe = entry.nativePipe;
+				operation.nativePipeAccess = access;
+				break;
+			}
+			if (entry.lease && entry.lease->_pipe->matches(writer)) {
+				if ((flags & O_ACCMODE) != O_WRONLY) return -EBADF;
+				operation.object = entry.object;
+				operation.description = entry.description;
+				operation.directoryDescription = entry.directoryDescription;
+				operation.lease = entry.lease;
+				break;
+			}
+		}
+		if (!operation.nativePipe && (!operation.lease || !operation.object ||
+			(bool(operation.description) == bool(operation.directoryDescription)))) return -EBADF;
+		if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
+		if (requireDirectory && !operation.directoryDescription) return -ENOTDIR;
+	}
+	output = std::move(operation);
+	return 0;
+}
+
+int Process::readonlyFilesystemOpenPath(const std::shared_ptr<Thread>& thread, const std::string& path,
+	uint32_t options, PathFinalSymlink policy, FD& writer, ReadonlyDescriptorMetadata& metadata) {
+	return _readonlyFilesystemOpenNode(thread, path, nullptr, options, policy, writer, metadata);
+}
+
+int Process::readonlyFilesystemOpenAt(const std::shared_ptr<Thread>& thread, int directory, const std::string& path,
+	uint32_t options, PathFinalSymlink policy, FD& writer, ReadonlyDescriptorMetadata& metadata) {
+	return _readonlyFilesystemOpenNode(thread, path, &directory, options, policy, writer, metadata);
+}
+
+int Process::_readonlyFilesystemOpenNode(const std::shared_ptr<Thread>& thread, const std::string& path,
+	const int* directory, uint32_t options, PathFinalSymlink policy, FD& writer, ReadonlyDescriptorMetadata& metadata) {
+	if ((options & ~(DSERVER_READONLY_FILESYSTEM_OPEN_DIRECTORY | DSERVER_READONLY_FILESYSTEM_OPEN_NONBLOCK)) ||
+		(policy != PathFinalSymlink::Follow && policy != PathFinalSymlink::Reject)) return -EINVAL;
+	if (path.size() >= readonlyDescriptorPathCapacity) return -ENAMETOOLONG;
+	if (path.empty() || path.find('\0') != std::string::npos) return -EINVAL;
+	const bool relativeDirectory = directory && path.front() != '/';
+	FD captured;
+	ProcessOperation operation;
+	int error = relativeDirectory ? _selectReadonlyFilesystemNode(thread, *directory, captured, operation, true) :
+		_selectReadonlyFilesystem(thread, nullptr, operation, true);
+	if (error) return error;
+	size_t slot; uint64_t serial;
+	if ((error = _reserveDevelopmentHandle(operation, slot, serial))) return error;
+	RecordedReference opened;
+	RecordedStatus recorded;
+	FD pendingWriter;
+	std::shared_ptr<RegularOpenDescription> description;
+	std::shared_ptr<DirectoryOpenDescription> directoryDescription;
+	std::shared_ptr<ReadonlyDescriptorLease> lease;
+	int status = 0;
+	try {
+		PathResolver resolver(operation.context);
+		PathSelection selected;
+		ResolveOptions resolveOptions; resolveOptions.finalSymlink = policy;
+		status = resolver.resolve(path, operation.credentials, resolveOptions, selected,
+			relativeDirectory ? &operation.object : nullptr);
+		if (!status) status = operation.session->authority.status(selected.object, recorded);
+		if (!status && (options & DSERVER_READONLY_FILESYSTEM_OPEN_DIRECTORY) &&
+			recorded.metadata.kind != Records::Kind::Directory) status = -ENOTDIR;
+		if (!status && recorded.metadata.kind == Records::Kind::Directory) {
+			status = operation.session->authority.openDirectoryRetained(selected.object, operation.credentials, opened);
+			if (!status) {
+				directoryDescription = std::shared_ptr<DirectoryOpenDescription>(new DirectoryOpenDescription);
+				directoryDescription->_nonblocking = options & DSERVER_READONLY_FILESYSTEM_OPEN_NONBLOCK;
+			}
+		} else if (!status && recorded.metadata.kind == Records::Kind::Regular) {
+			status = RegularOpenDescription::prepare(operation.session->authority, DataAccess::Read, description);
+			if (!status) status = resolver.openSelected(selected, operation.credentials, DataAccess::Read, opened);
+			if (!status) {
+				description->bind(opened);
+				description->_nonblocking = options & DSERVER_READONLY_FILESYSTEM_OPEN_NONBLOCK;
+			}
+		} else if (!status) status = -EOPNOTSUPP;
+		if (!status) status = _prepareReadonlyFilesystemLease(pendingWriter, lease);
+	} catch (const std::bad_alloc&) { status = -ENOMEM; }
+	catch (const std::system_error& exception) { status = exception.code().value() > 0 ? -exception.code().value() : -EIO; }
+	catch (const std::length_error&) { status = -EOVERFLOW; }
+	DevelopmentHandle internal;
+	status = _completeDevelopmentHandle(operation, slot, serial, std::move(opened), std::move(description),
+		true, status, internal, lease, {}, std::move(directoryDescription));
+	if (status) return status;
+	writer = std::move(pendingWriter);
+	metadata = descriptorMetadata(recorded);
+	return 0;
+}
+
+int Process::readonlyFilesystemStatAt(const std::shared_ptr<Thread>& thread, int directory,
+	const std::string& path, PathFinalSymlink policy, darling_recorded_path_stat& output) {
+	if (policy != PathFinalSymlink::Follow && policy != PathFinalSymlink::Retain) return -EINVAL;
+	if (path.size() >= readonlyDescriptorPathCapacity) return -ENAMETOOLONG;
+	if (path.empty() || path.find('\0') != std::string::npos) return -EINVAL;
+	ProcessOperation operation; FD captured;
+	const bool relative = path.front() != '/';
+	int error = relative ? _selectReadonlyFilesystemNode(thread, directory, captured, operation, true) :
+		_selectReadonlyFilesystem(thread, nullptr, operation, true);
+	if (error) return error;
+	RecordedStatus recorded; darling_recorded_path_stat candidate{};
+	if ((error = PathResolver(operation.context).status(path, operation.credentials, policy, recorded,
+		relative ? &operation.object : nullptr))) return error;
+	if ((error = recordedPathStat(recorded, candidate))) return error;
+	std::shared_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
+	if ((error = _readonlyFilesystemPublicationStatusLocked(operation))) return error;
+	output = candidate;
+	return 0;
+}
+
+int Process::readonlyFilesystemDescriptorStat(const std::shared_ptr<Thread>& thread, int descriptor,
+	darling_recorded_path_stat& output) {
+	ProcessOperation operation; FD captured;
+	if (int error = _selectReadonlyFilesystemNode(thread, descriptor, captured, operation)) return error;
+	if (operation.nativePipe) return -EOPNOTSUPP;
+	RecordedStatus recorded; darling_recorded_path_stat candidate{};
+	if (int error = operation.session->authority.status(operation.object, recorded)) return error;
+	if (int error = recordedPathStat(recorded, candidate)) return error;
+	std::shared_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
+	if (int error = _readonlyFilesystemPublicationStatusLocked(operation)) return error;
+	output = candidate;
+	return 0;
+}
+
+int Process::readonlyFilesystemDescriptorCwd(const std::shared_ptr<Thread>& thread, int descriptor, uint32_t request) {
+	if (request != DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR &&
+		request != DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR) return -EINVAL;
+	ProcessOperation operation; FD captured;
+	if (int error = _selectReadonlyFilesystemNode(thread, descriptor, captured, operation, true)) return error;
+	return _changeFilesystemDirectoryReference(operation,
+		request == DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR, true);
+}
+
+int Process::readonlyFilesystemDescriptorPath(const std::shared_ptr<Thread>& thread, int descriptor,
+	uint32_t capacity, std::string& output) {
+	if (!capacity || capacity > DSERVER_READONLY_FILESYSTEM_DESCRIPTOR_PATH_CAPACITY) return -EINVAL;
+	ProcessOperation operation; FD captured;
+	if (int error = _selectReadonlyFilesystemNode(thread, descriptor, captured, operation)) return error;
+	if (!operation.directoryDescription) return -EOPNOTSUPP;
+	std::string candidate;
+	if (int error = operation.session->authority.directoryPath(operation.object, capacity, candidate)) return error;
+	std::shared_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
+	if (int error = _readonlyFilesystemPublicationStatusLocked(operation)) return error;
+	output.swap(candidate);
+	return 0;
+}
+
+int Process::readonlyFilesystemClassifyNode(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup,
+	int descriptor, ReadonlyDescriptorDisposition& route, uint32_t& kind, uint32_t& access) {
+	ReadonlyDescriptorDisposition selected;
+	if (int error = _readonlyFilesystemNamespace(thread, startup, selected)) return error;
+	if (selected == ReadonlyDescriptorDisposition::Native) {
+		FD captured;
+		if (int error = captureDescriptor(descriptor, captured)) return error;
+		route = selected; kind = access = 0;
+		return 0;
+	}
+	ProcessOperation operation; FD captured;
+	if (int error = _selectReadonlyFilesystemNode(thread, descriptor, captured, operation)) return error;
+	std::shared_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
+	if (int error = _readonlyFilesystemPublicationStatusLocked(operation)) return error;
+	route = operation.nativePipe ? ReadonlyDescriptorDisposition::OwnedPipe : ReadonlyDescriptorDisposition::Managed;
+	kind = operation.nativePipe ? 0 : operation.directoryDescription ?
+		DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY : DSERVER_READONLY_FILESYSTEM_KIND_REGULAR;
+	access = operation.nativePipe ? operation.nativePipeAccess : DSERVER_READONLY_FILESYSTEM_ACCESS_READ;
+	return 0;
+}
+
+int Process::readonlyFilesystemDescriptorFlags(const std::shared_ptr<Thread>& thread, int descriptor,
+	uint32_t request, uint32_t flags, uint32_t& kind, uint32_t& access, uint32_t& output) {
+	if ((request != DSERVER_READONLY_FILESYSTEM_FLAGS_GET && request != DSERVER_READONLY_FILESYSTEM_FLAGS_SET) ||
+		(request == DSERVER_READONLY_FILESYSTEM_FLAGS_GET && flags) ||
+		(flags & ~(DSERVER_READONLY_FILESYSTEM_FLAG_APPEND | DSERVER_READONLY_FILESYSTEM_FLAG_NONBLOCK))) return -EINVAL;
+	ProcessOperation operation; FD captured;
+	if (int error = _selectReadonlyFilesystemNode(thread, descriptor, captured, operation)) return error;
+	if (operation.nativePipe) return -EOPNOTSUPP;
+	const bool directory = bool(operation.directoryDescription);
+	auto& mutex = directory ? operation.directoryDescription->_mutex : operation.description->_mutex;
+	std::unique_lock descriptionLock(mutex);
+	auto& append = directory ? operation.directoryDescription->_flags : operation.description->_flags;
+	auto& nonblocking = directory ? operation.directoryDescription->_nonblocking : operation.description->_nonblocking;
+	std::shared_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
+	if (int error = _readonlyFilesystemPublicationStatusLocked(operation)) return error;
+	if (request == DSERVER_READONLY_FILESYSTEM_FLAGS_SET) {
+		append = flags & DSERVER_READONLY_FILESYSTEM_FLAG_APPEND ? DescriptionFlags::Append : DescriptionFlags::None;
+		nonblocking = flags & DSERVER_READONLY_FILESYSTEM_FLAG_NONBLOCK;
+	}
+	kind = directory ? DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY : DSERVER_READONLY_FILESYSTEM_KIND_REGULAR;
+	access = DSERVER_READONLY_FILESYSTEM_ACCESS_READ;
+	output = (append == DescriptionFlags::Append ? DSERVER_READONLY_FILESYSTEM_FLAG_APPEND : 0) |
+		(nonblocking ? DSERVER_READONLY_FILESYSTEM_FLAG_NONBLOCK : 0);
 	return 0;
 }
 

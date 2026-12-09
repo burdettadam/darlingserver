@@ -189,6 +189,14 @@ void nativePathNamespace(const std::string& base, ComponentVolume config) {
 	check(process.readonlyFilesystemClassifyOwnedPipe(thread, legacy, -1, route, pipeAccess) == -EBADF &&
 		route == ReadonlyDescriptorDisposition::Managed && pipeAccess == 99,
 		"typed pipe dispatch preserves both outputs for an invalid descriptor");
+	uint32_t nodeKind = 99;
+	check(process.readonlyFilesystemClassifyNode(thread, legacy, native.fd(), route, nodeKind, pipeAccess) == 0 &&
+		route == ReadonlyDescriptorDisposition::Native && nodeKind == 0 && pipeAccess == 0,
+		"directory-aware classifier preserves Legacy native routing without a managed kind or access grant");
+	route = ReadonlyDescriptorDisposition::Managed; nodeKind = pipeAccess = 99;
+	check(process.readonlyFilesystemClassifyNode(thread, legacy, -1, route, nodeKind, pipeAccess) == -EBADF &&
+		route == ReadonlyDescriptorDisposition::Managed && nodeKind == 99 && pipeAccess == 99,
+		"directory-aware classifier leaves every output untouched for a closed descriptor");
 	route = ReadonlyDescriptorDisposition::Managed;
 	check(process.readonlyFilesystemClassifyDispatch(thread, legacy, -1, route) == -EBADF &&
 		route == ReadonlyDescriptorDisposition::Managed,
@@ -267,6 +275,164 @@ void retainedCwdPublication(const std::string& base, ComponentVolume config) {
     okay(authority.close(), "close cwd publication authority");
 }
 
+void directoryAdmissionAndPaths(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "directory-read-paths");
+	fixture.dir("read-only", metadata(Kind::Directory, 101, 201, 0400));
+	fixture.dir("search-only", metadata(Kind::Directory, 101, 201, 0100));
+	fixture.dir("parent"); fixture.dir("parent/child"); fixture.symlink("alias", "parent/child");
+	fixture.file("regular", "DATA");
+	std::string longDirectory;
+	for (unsigned index = 0; index < 5; ++index) {
+		if (!longDirectory.empty()) longDirectory += '/';
+		longDirectory += "part" + std::to_string(index) + std::string(220, 'x');
+		fixture.dir(longDirectory);
+	}
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "directory admission authority");
+	RecordedReference root, readable, searchable, regular, output;
+	okay(authority.root(root), "directory admission root");
+	okay(authority.lookup(root, "read-only", credentials(), readable), "retained readable directory");
+	okay(authority.lookup(root, "search-only", credentials(), searchable), "retained searchable directory");
+	okay(authority.lookup(root, "regular", credentials(), regular), "retained regular control");
+	auto effectiveOwner = credentials(999, 999); effectiveOwner.effectiveUid = 101; effectiveOwner.effectiveGid = 201;
+	check(authority.accessRetained(readable, effectiveOwner, R_OK) == -EACCES &&
+		authority.openDirectoryRetained(readable, effectiveOwner, output) == 0 &&
+		status(authority, output).key == status(authority, readable).key,
+		"directory read admission uses effective ownership while access keeps real ownership");
+	auto realOwner = credentials(); realOwner.effectiveUid = 999; realOwner.effectiveGid = 999;
+	const auto retainedKey = status(authority, output).key;
+	check(authority.openDirectoryRetained(readable, realOwner, output) == -EACCES &&
+		status(authority, output).key == retainedKey,
+		"real ownership cannot grant directory read and a failed open preserves its prior output");
+	PathContext paths = context(authority), candidate;
+	check(paths.withCurrentDirectory(readable, effectiveOwner, candidate) == -EACCES &&
+		authority.openDirectoryRetained(searchable, credentials(), output) == -EACCES,
+		"read admission and retained fchdir search permission remain independent");
+	check(authority.openDirectoryRetained(regular, credentials(), output) == -ENOTDIR &&
+		status(authority, output).key == retainedKey,
+		"a regular reference cannot acquire a directory description");
+	require(fchmodat(fixture.root.fd(), "read-only", 0100, 0) == 0, "restrict native directory read");
+	check(authority.openDirectoryRetained(readable, credentials(), output) == -EACCES,
+		"recorded directory read permission cannot bypass the ordinary native permission check");
+	require(fchmodat(fixture.root.fd(), "read-only", 0700, 0) == 0, "restore native directory fixture mode");
+	std::string path = "unchanged";
+	check(authority.directoryPath(root, 1, path) == -ENAMETOOLONG && path == "unchanged" &&
+		authority.directoryPath(root, 2, path) == 0 && path == "/",
+		"canonical root path counts its terminating NUL and preserves output on overflow");
+	PathSelection selected;
+	okay(PathResolver(paths).resolve("/alias", credentials(), {}, selected), "resolve final directory symlink");
+	check(authority.directoryPath(selected.object, 1024, path) == 0 && path == "/parent/child",
+		"directory path comes from retained authority parents rather than input alias spelling");
+	path = "unchanged";
+	check(authority.directoryPath(regular, 1024, path) == -ENOTDIR && path == "unchanged",
+		"directory path helper refuses a regular object without output replacement");
+	okay(PathResolver(paths).resolve("/" + longDirectory, credentials(), {}, selected), "retain long directory path");
+	check(authority.directoryPath(selected.object, 1024, path) == -ENAMETOOLONG && path == "unchanged" &&
+		authority.directoryPath(selected.object, 4098, path) == 0 && path == "/" + longDirectory,
+		"a valid authority path beyond public F_GETPATH capacity fails before output");
+	selected = {}; paths = {}; candidate = {}; root.reset(); readable.reset(); searchable.reset(); regular.reset(); output.reset();
+	okay(authority.close(), "directory admission authority close");
+}
+
+void retainedDirectoryCwdAndRetirement(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "retained-directory-cwd");
+	fixture.dir("first", metadata(Kind::Directory, 101, 201, 0700)); fixture.file("first/value", "FIRST");
+	fixture.dir("second"); fixture.file("second/value", "SECOND");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "retained directory authority");
+	Task task; Process process(&task.value); auto thread = process.addThread(), sibling = process.addThread(2, 12);
+	okay(process.attachDevelopmentFilesystem(context(authority), 0022, 3), "retained directory attachment");
+	DevelopmentHandle directory, value;
+	okay(process.developmentFilesystemOpenDirectory(thread, "/first", false, directory), "retain first directory reference");
+	ProcessOperation operation;
+	okay(process._selectDevelopmentFilesystem(thread, &directory, operation), "sample retained directory credentials");
+	RecordedReference opened;
+	okay(process.capturedDirectoryRead(operation, opened), "admit retained directory read");
+	okay(process.developmentFilesystemChdir(thread, "/second"), "move process cwd after directory admission");
+	okay(process._changeFilesystemDirectoryReference(operation, true, false), "publish retained thread cwd without pathname reopen");
+	okay(process.developmentFilesystemOpen(thread, "value", DataAccess::Read, false, value), "thread retained cwd value");
+	check(readHandle(process, thread, value) == "FIRST", "retained fchdir chooses its original directory after process cwd changes");
+	closeHandle(process, thread, value);
+	okay(process.developmentFilesystemOpen(sibling, "value", DataAccess::Read, false, value), "sibling process cwd value");
+	check(readHandle(process, sibling, value) == "SECOND", "retained thread cwd leaves a sibling's process cwd unchanged");
+	closeHandle(process, sibling, value);
+	okay(process.developmentFilesystemClearThreadDirectory(thread), "clear retained thread override");
+	operation = {};
+	task.value.credentials.effective_uid = 999;
+	okay(process._selectDevelopmentFilesystem(thread, &directory, operation), "sample changed effective credentials for retained fchdir");
+	RecordedStatus retained;
+	okay(process.capturedStatus(operation, retained), "inspect directory retained across credential change");
+	check(process._changeFilesystemDirectoryReference(operation, false, false) == -EACCES &&
+		status(authority, opened).key == retained.key,
+		"fresh fchdir search checks current effective credentials while retaining the open object");
+	task.value.credentials.effective_uid = 101;
+	operation = {};
+	okay(process._selectDevelopmentFilesystem(thread, &directory, operation), "capture retained directory after permission denial");
+	okay(authority.chmod(opened, credentials(), 0400), "remove recorded directory search after open");
+	check(process._changeFilesystemDirectoryReference(operation, false, false) == -EACCES,
+		"a directory read grant does not retain a stale search permission for fchdir");
+	okay(authority.chmod(opened, credentials(), 0700), "restore recorded directory search");
+	++process._lastExecAttempt;
+	check(process._changeFilesystemDirectoryReference(operation, false, false) == -ESTALE,
+		"image epoch changes refuse retained-directory cwd publication");
+	--process._lastExecAttempt;
+	thread->_dead = true;
+	check(process._changeFilesystemDirectoryReference(operation, false, false) == -ESRCH,
+		"retired Thread refuses retained-directory cwd publication");
+	thread->_dead = false;
+	check(process._changeFilesystemDirectoryReference(operation, false, true) == -EOPNOTSUPP,
+		"retained-directory component controls cannot manufacture selected startup admission");
+	okay(process.developmentFilesystemOpen(thread, "value", DataAccess::Read, false, value), "inspect cwd after retained publication failures");
+	check(readHandle(process, thread, value) == "SECOND", "failed retained fchdir preserves the prior process cwd");
+	closeHandle(process, thread, value); operation = {}; opened.reset();
+	std::weak_ptr<DirectoryOpenDescription> observed;
+	FD writer = process.retirementOnlyDirectoryLease(directory, observed);
+	FD alias(dup(writer.fd())); require(alias.fd() >= 0, "directory lease duplicate");
+	check(!observed.expired() && process.readonlyFilesystemDescriptorCwd(thread, writer.fd(),
+		DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR) == -EOPNOTSUPP && !observed.expired(),
+		"directory lease shape does not bypass admission and refusal preserves the existing owner");
+	writer = FD{}; process.dispatchRetirementOnlyHangup();
+	check(!observed.expired(), "a remaining directory alias retains its shared description");
+	alias = FD{}; process.dispatchRetirementOnlyHangup();
+	check(observed.expired(), "last directory lease hangup retires its typed description through the existing table");
+	okay(process.detachDevelopmentFilesystem(), "retained directory detach");
+	okay(authority.close(), "retained directory authority close");
+}
+
+void regularNonblockingCompatibility(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "regular-nonblocking-compatibility"); fixture.file("data", "DATA");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "regular status compatibility authority");
+	Task task; Process process(&task.value); auto thread = process.addThread();
+	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "regular status compatibility attachment");
+	DevelopmentHandle original, alias;
+	okay(process.developmentFilesystemOpen(thread, "/data", DataAccess::Read, false, original), "regular description for status compatibility");
+	okay(process.developmentFilesystemDuplicate(thread, original, alias), "shared regular description alias");
+	okay(process.withPreparedDescription(thread, original, [&](Process::PreparedDescriptionControl& prepared) {
+		prepared.initialNonblocking(true);
+		OpenDescriptionStatus status;
+		okay(prepared.status(status), "old prepared status with nonblocking initial open");
+		check(status.flags == DescriptionFlags::None && prepared.nonblocking(),
+			"old prepared status exposes only its historical APPEND view");
+	}), "seed new open flag without altering old providers");
+	okay(process.developmentFilesystemSetStatusFlags(thread, alias, DescriptionFlags::Append), "old flag mutation through shared alias");
+	std::vector<uint8_t> result;
+	okay(process.developmentFilesystemReadSequential(thread, alias, 2, result), "old regular read with new nonblocking status");
+	okay(process.withPreparedDescription(thread, original, [&](Process::PreparedDescriptionControl& prepared) {
+		OpenDescriptionStatus status;
+		okay(prepared.status(status), "old shared description status after read");
+		check(prepared.nonblocking() && status.flags == DescriptionFlags::Append && status.offset == 2 && result == bytes("DA"),
+			"old alias read and APPEND mutation preserve NONBLOCK and the shared cursor");
+	}), "observe old provider compatibility");
+	okay(process.developmentFilesystemSetStatusFlags(thread, original, DescriptionFlags::None), "clear old APPEND status");
+	okay(process.withPreparedDescription(thread, alias, [&](Process::PreparedDescriptionControl& prepared) {
+		OpenDescriptionStatus status;
+		okay(prepared.status(status), "old alias status after clearing APPEND");
+		check(prepared.nonblocking() && status.flags == DescriptionFlags::None && status.offset == 2,
+			"clearing old status flags preserves the separately shared NONBLOCK bit");
+	}), "inspect shared nonblocking compatibility");
+	closeHandle(process, thread, original); closeHandle(process, thread, alias);
+	okay(process.detachDevelopmentFilesystem(), "regular status compatibility detach");
+	okay(authority.close(), "regular status compatibility authority close");
+}
+
 void readonlyTransportRefusals(const std::string& base, ComponentVolume config) {
 	Fixture fixture(base, "readonly-transport-refusal");
 	fixture.file("data", "DATA", metadata(Kind::Regular, 101, 201, 0400));
@@ -302,6 +468,27 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 	check(output.fd() == originalOutput && info.kind == 7 && info.contentRevision == 13 && bytes == std::vector<uint8_t>{0x5a} &&
 		description.offset == 71 && description.access == DataAccess::Write && description.flags == DescriptionFlags::Append && offset == 72,
 		"unattached readonly transport preserves all output owners and values");
+	check(process.readonlyFilesystemOpenAt(thread, -1, "/data", 0, PathFinalSymlink::Follow, output, info) == -ENXIO &&
+		process.readonlyFilesystemOpenAt(thread, -1, "data", 0, PathFinalSymlink::Follow, output, info) == -EBADF &&
+		process.readonlyFilesystemStatAt(thread, -1, "/data", PathFinalSymlink::Follow, typedValues) == -ENXIO &&
+		process.readonlyFilesystemStatAt(thread, -1, "data", PathFinalSymlink::Follow, typedValues) == -EBADF &&
+		output.fd() == originalOutput && info.kind == 7 && typedValues.kind == 93,
+		"new absolute operations skip the unused invalid dirfd while relative operations capture it");
+	check(process.readonlyFilesystemOpenPath(thread, "data", 4, PathFinalSymlink::Follow, output, info) == -EINVAL &&
+		process.readonlyFilesystemOpenPath(thread, "data", 0, PathFinalSymlink::Retain, output, info) == -EINVAL &&
+		process.readonlyFilesystemStatAt(thread, writer.fd(), "data", PathFinalSymlink::Reject, typedValues) == -EINVAL,
+		"typed open and stat keep separate option and final-link policy masks");
+	std::string descriptorPath = "unchanged";
+	uint32_t nodeKind = 91, nodeAccess = 92, nodeFlags = 93;
+	check(process.readonlyFilesystemDescriptorPath(thread, writer.fd(), 0, descriptorPath) == -EINVAL &&
+		process.readonlyFilesystemDescriptorPath(thread, writer.fd(), 1025, descriptorPath) == -EINVAL &&
+		process.readonlyFilesystemDescriptorFlags(thread, writer.fd(), DSERVER_READONLY_FILESYSTEM_FLAGS_GET, 1,
+			nodeKind, nodeAccess, nodeFlags) == -EINVAL &&
+		process.readonlyFilesystemDescriptorFlags(thread, writer.fd(), DSERVER_READONLY_FILESYSTEM_FLAGS_SET, 4,
+			nodeKind, nodeAccess, nodeFlags) == -EINVAL &&
+		process.readonlyFilesystemDescriptorCwd(thread, writer.fd(), DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR) == -EINVAL &&
+		descriptorPath == "unchanged" && nodeKind == 91 && nodeAccess == 92 && nodeFlags == 93,
+		"typed descriptor bounds and operation masks refuse before publication with unchanged outputs");
 	check(process.readonlyFilesystemOpen(thread, "", output, info) == -EINVAL &&
 		process.readonlyFilesystemOpen(thread, "relative", output, info) == -EINVAL &&
 		process.readonlyFilesystemOpen(thread, std::string("/a\0b", 4), output, info) == -EINVAL &&
@@ -1337,6 +1524,9 @@ int main(int argc, char** argv) {
 			auto config = volume(); config.handleProfile = profile;
 			nativePathNamespace(argv[1], config);
 			retainedCwdPublication(argv[1], config);
+			directoryAdmissionAndPaths(argv[1], config);
+			retainedDirectoryCwdAndRetirement(argv[1], config);
+			regularNonblockingCompatibility(argv[1], config);
 			readonlyTransportRefusals(argv[1], config);
 			readonlyClassification(argv[1], config);
 			readonlyPreparedPublication(argv[1], config);

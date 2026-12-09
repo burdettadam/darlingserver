@@ -251,7 +251,8 @@ int DarlingServer::Process::_readonlyFilesystemPublicationStatusLocked(const Pro
 	if (_forkCheckinState != ForkCheckinState::NotForkChild || _lastExecAttempt != 0) return -EOPNOTSUPP;
 	if (operation.lease) {
 		for (const auto& entry : operation.session->handles)
-			if (!entry.reserved && entry.lease == operation.lease && entry.object && entry.description) return 0;
+			if (!entry.reserved && entry.lease == operation.lease && entry.object &&
+				(bool(entry.description) != bool(entry.directoryDescription))) return 0;
 		return -EBADF;
 	}
 	if (operation.nativePipe) {
@@ -283,7 +284,8 @@ int DarlingServer::Process::_reserveDevelopmentHandle(const ProcessOperation& op
 int DarlingServer::Process::_completeDevelopmentHandle(const ProcessOperation& operation, size_t slot, uint64_t serial,
 	RecordedReference object, std::shared_ptr<RegularOpenDescription> description, bool closeOnExec, int status,
 	DevelopmentHandle& output, std::shared_ptr<ReadonlyDescriptorLease> lease,
-	std::shared_ptr<DarlingServer::NativePipe> nativePipe) {
+	std::shared_ptr<DarlingServer::NativePipe> nativePipe,
+	std::shared_ptr<DirectoryOpenDescription> directoryDescription) {
 	std::unique_lock lock(_rwlock, std::defer_lock);
 	std::shared_lock threadLock(operation.thread->_rwlock, std::defer_lock);
 	std::lock(lock, threadLock);
@@ -291,13 +293,16 @@ int DarlingServer::Process::_completeDevelopmentHandle(const ProcessOperation& o
 	if (entry.serial != serial || !entry.reserved) return -ESTALE;
 	if (!status) status = (lease || nativePipe) ? _readonlyFilesystemPublicationStatusLocked(operation) :
 		_filesystemPublicationStatusLocked(operation);
-	if (!status && ((!object && !nativePipe) || (nativePipe && (object || description || lease)))) status = -EBADF;
+	if (!status && ((!object && !nativePipe) ||
+		(nativePipe && (object || description || directoryDescription || lease)) ||
+		(description && directoryDescription) || (directoryDescription && !lease))) status = -EBADF;
 	if (status) {
 		entry.serial = 0; entry.reserved = false;
 		return status;
 	}
 	entry.object = std::move(object); // Reserved entries own no prior reference.
 	entry.description = std::move(description);
+	entry.directoryDescription = std::move(directoryDescription);
 	entry.lease = std::move(lease);
 	entry.nativePipe = std::move(nativePipe);
 	entry.closeOnExec = closeOnExec;
@@ -346,6 +351,20 @@ int DarlingServer::Process::_changeFilesystemDirectory(const ProcessOperation& o
 		error = operation.context.withCurrentDirectory(selected.object, operation.credentials, candidate);
 		if (error) return error;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
+	return _publishFilesystemDirectory(operation, std::move(candidate), threadOnly, readonly);
+}
+
+int DarlingServer::Process::_changeFilesystemDirectoryReference(const ProcessOperation& operation,
+	bool threadOnly, bool readonly) {
+	PathContext candidate;
+	try {
+		if (int error = operation.context.withCurrentDirectory(operation.object, operation.credentials, candidate)) return error;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+	return _publishFilesystemDirectory(operation, std::move(candidate), threadOnly, readonly);
+}
+
+int DarlingServer::Process::_publishFilesystemDirectory(const ProcessOperation& operation,
+	PathContext candidate, bool threadOnly, bool readonly) {
 	{
 		std::unique_lock lock(_rwlock, std::defer_lock);
 		std::shared_lock threadLock(operation.thread->_rwlock, std::defer_lock);

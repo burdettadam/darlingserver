@@ -204,6 +204,13 @@ public:
 	// points above retain their conservative whole-ancestry policy.
 	int searchRetainedDirectory(const RecordedReference& directory,
 		const OperationCredentials& credentials, CredentialBasis basis);
+	// Final-directory read admission uses effective guest credentials and the
+	// ordinary native rights of the owner. It exports only a retained record.
+	int openDirectoryRetained(const RecordedReference& directory,
+		const OperationCredentials& credentials, RecordedReference& output);
+	// Authority-owned directory spelling, reconstructed from validated edges.
+	// The caller chooses a bound including NUL; output changes only on success.
+	int directoryPath(const RecordedReference& directory, size_t capacity, std::string& output);
 	int parentRetainedDirectory(const RecordedReference& directory,
 		const OperationCredentials& credentials, CredentialBasis basis, RecordedReference& output);
 	int lookupRetained(const RecordedReference& directory, const std::string& name,

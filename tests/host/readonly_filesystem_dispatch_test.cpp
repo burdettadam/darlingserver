@@ -87,6 +87,12 @@ struct Process {
     Filesystem::DataAccess access = Filesystem::DataAccess::Read;
     uint32_t kind = 1;
     uint32_t pipeAccess = 0;
+    uint32_t nodeAccess = DSERVER_READONLY_FILESYSTEM_ACCESS_READ, nodeFlags = 0;
+    uint32_t observedOpenOptions = 0, observedFlagsOperation = 0, observedInputFlags = 0;
+    unsigned nodeFlagsCalls = 0, descriptorPathCalls = 0;
+    int descriptorPathCode = 0;
+    uint32_t observedCapacity = 0;
+    std::string returnedPath = "/private";
     size_t requested = 0, produced = 3;
     int observedWriter = -1;
     std::shared_ptr<Thread> observedThread;
@@ -122,6 +128,20 @@ struct Process {
     int readonlyFilesystemOpenCwd(const std::shared_ptr<Thread>& thread, const std::string& path,
             FD& writer, Filesystem::ReadonlyDescriptorMetadata& metadata, Filesystem::PathFinalSymlink policy) {
         return readonlyFilesystemOpen(thread, path, writer, metadata, policy);
+    }
+    int readonlyFilesystemOpenPath(const std::shared_ptr<Thread>& thread, const std::string& path,
+            uint32_t options, Filesystem::PathFinalSymlink policy, FD& writer,
+            Filesystem::ReadonlyDescriptorMetadata& metadata) {
+        observedOpenOptions = options;
+        const int code = readonlyFilesystemOpen(thread, path, writer, metadata, policy);
+        metadata.kind = kind;
+        return code;
+    }
+    int readonlyFilesystemOpenAt(const std::shared_ptr<Thread>& thread, int directory, const std::string& path,
+            uint32_t options, Filesystem::PathFinalSymlink policy, FD& writer,
+            Filesystem::ReadonlyDescriptorMetadata& metadata) {
+        observedWriter = directory;
+        return readonlyFilesystemOpenPath(thread, path, options, policy, writer, metadata);
     }
     int readonlyFilesystemClassifyDispatch(const std::shared_ptr<Thread>& thread,
             const StartupFilesystem&, int descriptor, Filesystem::ReadonlyDescriptorDisposition& result) {
@@ -221,6 +241,16 @@ struct Process {
             Filesystem::ReadonlyDescriptorDisposition& selectedRoute, darling_recorded_path_stat& result) {
         return readonlyFilesystemPathStatDispatch(thread, startup, path, policy, selectedRoute, result);
     }
+    int readonlyFilesystemStatAt(const std::shared_ptr<Thread>& thread, int directory,
+            const std::string& path, Filesystem::PathFinalSymlink policy, darling_recorded_path_stat& output) {
+        observedPath = path; observedPolicy = policy; output.kind = kind;
+        return readonlyFilesystemRegularStat(thread, directory, output.fields);
+    }
+    int readonlyFilesystemDescriptorStat(const std::shared_ptr<Thread>& thread, int descriptor,
+            darling_recorded_path_stat& output) {
+        output.kind = kind;
+        return readonlyFilesystemRegularStat(thread, descriptor, output.fields);
+    }
     int cwdCode = 0;
     unsigned cwdCalls = 0;
     uint32_t observedCwdOperation = 0;
@@ -228,6 +258,29 @@ struct Process {
             uint32_t operation, const std::string& path, Filesystem::ReadonlyDescriptorDisposition& result) {
         ++cwdCalls; observedThread = thread; observedCwdOperation = operation; observedPath = path;
         throwRequested(); result = route; return cwdCode;
+    }
+    int readonlyFilesystemDescriptorCwd(const std::shared_ptr<Thread>& thread, int descriptor, uint32_t operation) {
+        ++cwdCalls; observedThread = thread; observedWriter = descriptor; observedCwdOperation = operation;
+        throwRequested(); return cwdCode;
+    }
+    int readonlyFilesystemDescriptorPath(const std::shared_ptr<Thread>& thread, int descriptor,
+            uint32_t capacity, std::string& output) {
+        ++descriptorPathCalls; observedThread = thread; observedWriter = descriptor; observedCapacity = capacity;
+        throwRequested(); output = returnedPath; return descriptorPathCode;
+    }
+    int readonlyFilesystemClassifyNode(const std::shared_ptr<Thread>& thread, const StartupFilesystem&,
+            int descriptor, Filesystem::ReadonlyDescriptorDisposition& outputRoute, uint32_t& outputKind,
+            uint32_t& outputAccess) {
+        outputKind = kind; outputAccess = nodeAccess;
+        return readonlyFilesystemClassify(thread, descriptor, outputRoute);
+    }
+    int readonlyFilesystemDescriptorFlags(const std::shared_ptr<Thread>& thread, int descriptor,
+            uint32_t operation, uint32_t flags, uint32_t& outputKind, uint32_t& outputAccess, uint32_t& outputFlags) {
+        ++nodeFlagsCalls; observedThread = thread; observedWriter = descriptor;
+        observedFlagsOperation = operation; observedInputFlags = flags; throwRequested();
+        if (!flagsCode && operation == DSERVER_READONLY_FILESYSTEM_FLAGS_SET) nodeFlags = flags;
+        outputKind = kind; outputAccess = nodeAccess; outputFlags = nodeFlags;
+        return flagsCode;
     }
     int readonlyFilesystemSetStatusFlags(const std::shared_ptr<Thread>& thread, int writer,
             Filesystem::DescriptionFlags flags) {
@@ -267,7 +320,10 @@ struct NullLog {
 struct Call {
     enum class Number { ReadonlyFilesystemStatus, ReadonlyFilesystemOpen, ReadonlyFilesystemReadAt,
         ReadonlyFilesystemClassify, ReadonlyFilesystemRead, ReadonlyFilesystemSeek,
-        ReadonlyFilesystemDescribe, ReadonlyFilesystemSetFlags, NativePipeCreate, ReadonlyFilesystemOpenPolicy, ReadonlyFilesystemRegularStat, ReadonlyFilesystemRegularPathStat, ReadonlyFilesystemPathStat, ReadonlyFilesystemPathStatDispatch, ReadonlyFilesystemPathStatCwd, ReadonlyFilesystemCwd, ReadonlyFilesystemOpenCwd, ReadonlyFilesystemClassifyDispatch, ReadonlyFilesystemClassifyOwnedPipe, ReadonlyFilesystemReadGuest, ReadonlyFilesystemReadvGuest };
+        ReadonlyFilesystemDescribe, ReadonlyFilesystemSetFlags, NativePipeCreate, ReadonlyFilesystemOpenPolicy, ReadonlyFilesystemRegularStat, ReadonlyFilesystemRegularPathStat, ReadonlyFilesystemPathStat, ReadonlyFilesystemPathStatDispatch, ReadonlyFilesystemPathStatCwd, ReadonlyFilesystemCwd, ReadonlyFilesystemOpenCwd, ReadonlyFilesystemClassifyDispatch, ReadonlyFilesystemClassifyOwnedPipe, ReadonlyFilesystemReadGuest, ReadonlyFilesystemReadvGuest,
+        ReadonlyFilesystemOpenPath, ReadonlyFilesystemOpenAt, ReadonlyFilesystemStatAt,
+        ReadonlyFilesystemDescriptorStat, ReadonlyFilesystemDescriptorCwd, ReadonlyFilesystemDescriptorPath,
+        ReadonlyFilesystemClassifyNode, ReadonlyFilesystemDescriptorFlags };
     std::weak_ptr<Thread> _thread;
     Address _replyAddress;
     dserver_rpc_callhdr_t _header;
@@ -298,6 +354,14 @@ struct Call {
     class ReadonlyFilesystemClassifyOwnedPipe;
     class ReadonlyFilesystemReadGuest;
     class ReadonlyFilesystemReadvGuest;
+    class ReadonlyFilesystemOpenPath;
+    class ReadonlyFilesystemOpenAt;
+    class ReadonlyFilesystemStatAt;
+    class ReadonlyFilesystemDescriptorStat;
+    class ReadonlyFilesystemDescriptorCwd;
+    class ReadonlyFilesystemDescriptorPath;
+    class ReadonlyFilesystemClassifyNode;
+    class ReadonlyFilesystemDescriptorFlags;
     class ReadonlyFilesystemSetFlags;
     class NativePipeCreate;
 };
@@ -1123,6 +1187,249 @@ static void nativePipeReplyFailures() {
             "buffer first-right second-right and delivery failures close both owners exactly once without replay");
     }
 }
+
+static std::shared_ptr<Call> nodeOpenCall(Fixture& fixture, bool at,
+        const std::string& path = "x/", uint32_t options = DSERVER_READONLY_FILESYSTEM_OPEN_DIRECTORY,
+        uint32_t policy = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW) {
+    if (at) {
+        dserver_rpc_call_readonly_filesystem_open_at_t wire{};
+        wire.header.number = dserver_callnum_readonly_filesystem_open_at;
+        wire.body.path_length = path.size(); wire.body.final_symlink = policy; wire.body.open_options = options;
+        std::memcpy(wire.body.path, path.data(), std::min(path.size(), sizeof(wire.body.path)));
+        int captured = fcntl(fixture.pipe[1], F_DUPFD_CLOEXEC, 0);
+        require(captured >= 0, "capture directory anchor for actual generated Call");
+        watchedReader = captured; readerCloses = 0;
+        return construct<Call::ReadonlyFilesystemOpenAt>(fixture.thread, wire, captured);
+    }
+    dserver_rpc_call_readonly_filesystem_open_path_t wire{};
+    wire.header.number = dserver_callnum_readonly_filesystem_open_path;
+    wire.body.path_length = path.size(); wire.body.final_symlink = policy; wire.body.open_options = options;
+    std::memcpy(wire.body.path, path.data(), std::min(path.size(), sizeof(wire.body.path)));
+    return construct<Call::ReadonlyFilesystemOpenPath>(fixture.thread, wire);
+}
+
+static void nodeOpenDispatch() {
+    for (bool at : {false, true}) {
+        Fixture fixture; fixture.process->kind = DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY;
+        auto call = nodeOpenCall(fixture, at, "x/", DSERVER_READONLY_FILESYSTEM_OPEN_DIRECTORY |
+            DSERVER_READONLY_FILESYSTEM_OPEN_NONBLOCK, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT);
+        call->processCall();
+        auto wire = reply<dserver_rpc_reply_readonly_filesystem_open_path_t>();
+        CHECK(wire.header.code == 0 && wire.body.kind == DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY &&
+            wire.body.writer == 0 && wire.body.uid == 31 && wire.body.size == 77 &&
+            delivered->descriptors().size() == 1 && fixture.process->observedPath == "x/" &&
+            fixture.process->observedOpenOptions == 3 && fixture.process->observedPolicy == Filesystem::PathFinalSymlink::Reject &&
+            fixture.process->observedThread == fixture.thread &&
+            (!at || (fixture.process->observedWriter == watchedReader && fcntl(watchedReader, F_GETFD) >= 0)),
+            "new node opens preserve typed metadata options policy and the captured relative anchor");
+        delivered.reset();
+        CHECK(writerCloses == 1, "discarding either new open reply closes its returned writer once");
+        for (int code : {-EACCES, -ENOTDIR, -ELOOP, -EBADF, 1}) {
+            fixture.process->openCode = code; call->processCall();
+            expectOpenError<dserver_rpc_reply_readonly_filesystem_open_path_t>(code > 0 ? -EIO : code,
+                "new node open errors publish no descriptor or stale metadata");
+            CHECK(writerCloses == 1, "a new node open failure closes even a supplied backend writer once");
+        }
+        fixture.process->openCode = 0;
+        fixture.process->kind = DSERVER_READONLY_FILESYSTEM_KIND_REGULAR; call->processCall();
+        expectOpenError<dserver_rpc_reply_readonly_filesystem_open_path_t>(-EIO,
+            "a successful backend cannot return a regular object for directory-required open");
+        fixture.process->kind = 99; call->processCall();
+        expectOpenError<dserver_rpc_reply_readonly_filesystem_open_path_t>(-EIO,
+            "a successful backend cannot publish an unknown object kind");
+        fixture.process->kind = DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY;
+        fixture.process->sourceWriter = -1; call->processCall();
+        expectOpenError<dserver_rpc_reply_readonly_filesystem_open_path_t>(-EIO,
+            "new typed open cannot claim success without an owned reply descriptor");
+        call.reset();
+        CHECK(!at || (readerCloses == 1 && fcntl(watchedReader, F_GETFD) < 0 &&
+            fcntl(fixture.pipe[1], F_GETFD) >= 0), "relative open releases only its captured input after dispatch lifetime");
+    }
+    Fixture fixture;
+    auto ordinary = nodeOpenCall(fixture, false, "/x", 0); ordinary->processCall();
+    CHECK(reply<dserver_rpc_reply_readonly_filesystem_open_path_t>().body.kind == DSERVER_READONLY_FILESYSTEM_KIND_REGULAR,
+        "ordinary node open still admits a typed regular object");
+    delivered.reset();
+    const unsigned before = fixture.process->openCalls;
+    for (bool at : {false, true}) {
+        for (const std::string& path : {std::string(), std::string("x\0y", 3), std::string(4096, 'x')}) {
+            auto call = nodeOpenCall(fixture, at, path); call->processCall();
+            expectOpenError<dserver_rpc_reply_readonly_filesystem_open_path_t>(path.size() == 4096 ? -ENAMETOOLONG : -EINVAL,
+                "both appended open handlers validate bounded nonempty NUL-free names");
+        }
+        auto options = nodeOpenCall(fixture, at, "x/", 4); options->processCall();
+        expectOpenError<dserver_rpc_reply_readonly_filesystem_open_path_t>(-EINVAL, "unknown node-open options are refused");
+        auto policy = nodeOpenCall(fixture, at, "x/", 0, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN);
+        policy->processCall();
+        expectOpenError<dserver_rpc_reply_readonly_filesystem_open_path_t>(-EINVAL, "open does not accept stat's retain policy");
+    }
+    CHECK(fixture.process->openCalls == before, "invalid new open requests never invoke the Process seam");
+}
+
+static void nodeOpenReplyFailures() {
+    for (bool at : {false, true}) for (int failure : {1, 2, 3}) {
+        Fixture fixture; fixture.process->kind = DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY;
+        auto call = nodeOpenCall(fixture, at);
+        fixture.process->allocationFailure = failure; fixture.thread->failDelivery = failure == 3;
+        const unsigned before = fdCount(); bool threw = false;
+        try { call->processCall(); } catch (const std::exception&) { threw = true; }
+        failNextAllocation = false; failRightsAllocation = false;
+        CHECK(threw && !delivered && writerCloses == 1 && fdCount() == before &&
+            (!at || (readerCloses == 0 && fcntl(watchedReader, F_GETFD) >= 0)),
+            "new open reply allocation or delivery failure closes its output without losing its captured input");
+    }
+}
+
+static void directoryStatDispatch() {
+    Fixture fixture; fixture.process->kind = DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY;
+    dserver_rpc_call_readonly_filesystem_descriptor_stat_t descriptor{};
+    descriptor.header.number = dserver_callnum_readonly_filesystem_descriptor_stat;
+    auto call = capturedCall<Call::ReadonlyFilesystemDescriptorStat>(fixture, descriptor);
+    call->processCall();
+    auto wire = reply<dserver_rpc_reply_readonly_filesystem_descriptor_stat_t>();
+    const int captured = fixture.process->observedWriter;
+    CHECK(wire.header.code == 0 && wire.body.kind == DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY &&
+        wire.body.device == -301 && wire.body.inode == 77 && wire.body.generation == 57 &&
+        fixture.process->observedThread == fixture.thread && fcntl(captured, F_GETFD) >= 0,
+        "descriptor stat packs directory identity from the captured live descriptor");
+    fixture.process->kind = DARLING_RECORDED_KIND_SYMLINK; call->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_descriptor_stat_t>(-EIO,
+        "descriptor stat refuses a backend symlink kind rather than broadening descriptor admission");
+    fixture.process->kind = DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY; fixture.process->malformedStat = true;
+    call->processCall(); expectEmptyError<dserver_rpc_reply_readonly_filesystem_descriptor_stat_t>(-EIO,
+        "descriptor stat rejects incomplete recorded fields");
+    fixture.process->malformedStat = false; fixture.process->statCode = -EBADF;
+    call->processCall(); expectEmptyError<dserver_rpc_reply_readonly_filesystem_descriptor_stat_t>(-EBADF,
+        "descriptor stat error clears every scalar field");
+    call.reset();
+    CHECK(fcntl(captured, F_GETFD) < 0 && fcntl(fixture.pipe[1], F_GETFD) >= 0,
+        "descriptor-stat Call releases its own captured duplicate");
+    fixture.process->statCode = 0; fixture.process->kind = DARLING_RECORDED_KIND_SYMLINK;
+    dserver_rpc_call_readonly_filesystem_stat_at_t at{};
+    at.header.number = dserver_callnum_readonly_filesystem_stat_at;
+    at.body.path_length = 6; std::memcpy(at.body.path, "config", 6);
+    at.body.final_symlink = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN;
+    auto relative = capturedCall<Call::ReadonlyFilesystemStatAt>(fixture, at); relative->processCall();
+    auto result = reply<dserver_rpc_reply_readonly_filesystem_stat_at_t>();
+    CHECK(result.header.code == 0 && result.body.kind == DARLING_RECORDED_KIND_SYMLINK &&
+        result.body.inode == 77 && fixture.process->observedPath == "config" &&
+        fixture.process->observedPolicy == Filesystem::PathFinalSymlink::Retain,
+        "stat-at retains a final symlink and carries typed fields with its relative anchor");
+    const unsigned admitted = fixture.process->statCalls;
+    at.body.final_symlink = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT;
+    auto invalid = capturedCall<Call::ReadonlyFilesystemStatAt>(fixture, at); invalid->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_stat_at_t>(-EINVAL,
+        "stat-at rejects open's reject policy before calling Process");
+    at.body.final_symlink = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW;
+    at.body.path[1] = 0;
+    invalid = capturedCall<Call::ReadonlyFilesystemStatAt>(fixture, at); invalid->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_stat_at_t>(-EINVAL,
+        "stat-at rejects embedded NUL bytes before calling Process");
+    CHECK(fixture.process->statCalls == admitted, "invalid stat-at inputs do not reach the authority seam");
+}
+
+static void directoryCwdAndPathDispatch() {
+    Fixture fixture;
+    dserver_rpc_call_readonly_filesystem_descriptor_cwd_t cwd{};
+    cwd.header.number = dserver_callnum_readonly_filesystem_descriptor_cwd;
+    for (uint32_t operation : {DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR, DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR}) {
+        cwd.body.operation = operation;
+        auto call = capturedCall<Call::ReadonlyFilesystemDescriptorCwd>(fixture, cwd); call->processCall();
+        CHECK(reply<dserver_rpc_reply_readonly_filesystem_descriptor_cwd_t>().header.code == 0 &&
+            fixture.process->observedCwdOperation == operation && fcntl(fixture.process->observedWriter, F_GETFD) >= 0,
+            "descriptor cwd preserves process or thread operation and the captured anchor");
+    }
+    const unsigned admitted = fixture.process->cwdCalls;
+    cwd.body.operation = DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR;
+    auto invalid = capturedCall<Call::ReadonlyFilesystemDescriptorCwd>(fixture, cwd); invalid->processCall();
+    CHECK(reply<dserver_rpc_reply_readonly_filesystem_descriptor_cwd_t>().header.code == -EINVAL &&
+        fixture.process->cwdCalls == admitted, "thread clear remains the separate no-descriptor cwd operation");
+    cwd.body.operation = DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR; fixture.process->cwdCode = -ENOTDIR;
+    auto refused = capturedCall<Call::ReadonlyFilesystemDescriptorCwd>(fixture, cwd); refused->processCall();
+    CHECK(reply<dserver_rpc_reply_readonly_filesystem_descriptor_cwd_t>().header.code == -ENOTDIR,
+        "descriptor cwd preserves the nondirectory refusal without fallback");
+
+    dserver_rpc_call_readonly_filesystem_descriptor_path_t path{};
+    path.header.number = dserver_callnum_readonly_filesystem_descriptor_path; path.body.capacity = 9;
+    auto call = capturedCall<Call::ReadonlyFilesystemDescriptorPath>(fixture, path); call->processCall();
+    auto wire = reply<dserver_rpc_reply_readonly_filesystem_descriptor_path_t>();
+    CHECK(wire.header.code == 0 && wire.body.actual_count == 9 && !std::memcmp(wire.body.path, "/private", 9) &&
+        allZero(wire.body.path + 9, sizeof(wire.body.path) - 9) && fixture.process->observedCapacity == 9,
+        "descriptor path includes one final NUL and zeroes the bounded unused reply tail");
+    for (const std::string& malformed : {std::string(), std::string("relative"), std::string("/x\0y", 4), std::string(9, '/')}) {
+        fixture.process->returnedPath = malformed; call->processCall();
+        expectEmptyError<dserver_rpc_reply_readonly_filesystem_descriptor_path_t>(-EIO,
+            "descriptor path rejects malformed successful backend paths before publication");
+    }
+    fixture.process->returnedPath = "/private"; fixture.process->descriptorPathCode = -ERANGE;
+    call->processCall(); expectEmptyError<dserver_rpc_reply_readonly_filesystem_descriptor_path_t>(-ERANGE,
+        "short-capacity descriptor path preserves its canonical backend error");
+    fixture.process->descriptorPathCode = 0;
+    const unsigned paths = fixture.process->descriptorPathCalls;
+    for (uint32_t capacity : {UINT32_C(0), UINT32_C(1025)}) {
+        path.body.capacity = capacity;
+        auto bounded = capturedCall<Call::ReadonlyFilesystemDescriptorPath>(fixture, path); bounded->processCall();
+        expectEmptyError<dserver_rpc_reply_readonly_filesystem_descriptor_path_t>(-EINVAL,
+            "descriptor path rejects zero and over-limit capacities before backend access");
+    }
+    CHECK(fixture.process->descriptorPathCalls == paths, "invalid path capacities do not reach Process");
+}
+
+static void directoryClassificationAndFlagsDispatch() {
+    Fixture fixture;
+    dserver_rpc_call_readonly_filesystem_classify_node_t classifier{};
+    classifier.header.number = dserver_callnum_readonly_filesystem_classify_node;
+    auto call = capturedCall<Call::ReadonlyFilesystemClassifyNode>(fixture, classifier);
+    struct Tuple { Filesystem::ReadonlyDescriptorDisposition route; uint32_t kind, access; bool valid; };
+    for (const auto& row : {
+        Tuple{Filesystem::ReadonlyDescriptorDisposition::Native, 0, 0, true},
+        Tuple{Filesystem::ReadonlyDescriptorDisposition::Managed, 1, 1, true},
+        Tuple{Filesystem::ReadonlyDescriptorDisposition::Managed, 2, 1, true},
+        Tuple{Filesystem::ReadonlyDescriptorDisposition::OwnedPipe, 0, 1, true},
+        Tuple{Filesystem::ReadonlyDescriptorDisposition::OwnedPipe, 0, 2, true},
+        Tuple{Filesystem::ReadonlyDescriptorDisposition::Native, 1, 0, false},
+        Tuple{Filesystem::ReadonlyDescriptorDisposition::Managed, 3, 1, false},
+        Tuple{Filesystem::ReadonlyDescriptorDisposition::Managed, 2, 2, false},
+        Tuple{Filesystem::ReadonlyDescriptorDisposition::OwnedPipe, 2, 1, false},
+        Tuple{Filesystem::ReadonlyDescriptorDisposition::OwnedPipe, 0, 3, false}}) {
+        fixture.process->route = row.route; fixture.process->kind = row.kind; fixture.process->nodeAccess = row.access;
+        call->processCall();
+        auto wire = reply<dserver_rpc_reply_readonly_filesystem_classify_node_t>();
+        CHECK(row.valid ? (wire.header.code == 0 && wire.body.route == static_cast<uint32_t>(row.route) &&
+            wire.body.kind == row.kind && wire.body.access == row.access) :
+            (wire.header.code == -EIO && allZero(&wire.body, sizeof(wire.body))),
+            "node classifier publishes only coherent native managed or directional-pipe tuples");
+    }
+    fixture.process->kind = DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY;
+    fixture.process->nodeAccess = DSERVER_READONLY_FILESYSTEM_ACCESS_READ;
+    dserver_rpc_call_readonly_filesystem_descriptor_flags_t flags{};
+    flags.header.number = dserver_callnum_readonly_filesystem_descriptor_flags;
+    flags.body.operation = DSERVER_READONLY_FILESYSTEM_FLAGS_SET;
+    flags.body.flags = DSERVER_READONLY_FILESYSTEM_FLAG_APPEND | DSERVER_READONLY_FILESYSTEM_FLAG_NONBLOCK;
+    auto setter = capturedCall<Call::ReadonlyFilesystemDescriptorFlags>(fixture, flags); setter->processCall();
+    auto changed = reply<dserver_rpc_reply_readonly_filesystem_descriptor_flags_t>();
+    CHECK(changed.header.code == 0 && changed.body.kind == 2 && changed.body.access == 1 && changed.body.flags == 3 &&
+        fixture.process->observedInputFlags == 3, "typed flags set publishes directory access and shared status together");
+    flags.body.operation = DSERVER_READONLY_FILESYSTEM_FLAGS_GET; flags.body.flags = 0;
+    auto getter = capturedCall<Call::ReadonlyFilesystemDescriptorFlags>(fixture, flags); getter->processCall();
+    CHECK(reply<dserver_rpc_reply_readonly_filesystem_descriptor_flags_t>().body.flags == 3,
+        "typed flags get observes the prior shared status");
+    const unsigned admitted = fixture.process->nodeFlagsCalls;
+    for (const auto& inputs : {std::pair<uint32_t, uint32_t>{0, 1}, {1, 4}, {2, 0}}) {
+        flags.body.operation = inputs.first; flags.body.flags = inputs.second;
+        auto invalid = capturedCall<Call::ReadonlyFilesystemDescriptorFlags>(fixture, flags); invalid->processCall();
+        expectEmptyError<dserver_rpc_reply_readonly_filesystem_descriptor_flags_t>(-EINVAL,
+            "typed flags reject unknown operations or masks and nonzero GET input");
+    }
+    CHECK(fixture.process->nodeFlagsCalls == admitted, "invalid flag requests never mutate backend state");
+    fixture.process->nodeFlags = 4; getter->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_descriptor_flags_t>(-EIO,
+        "unknown backend status bits cannot escape in the typed flags reply");
+    fixture.process->nodeFlags = 3; fixture.process->flagsCode = -EBADF; getter->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_descriptor_flags_t>(-EBADF,
+        "typed flags failure clears all successful metadata");
+}
+
 int main() {
     alarm(30); const unsigned before = fdCount();
     openDispatch(); openPolicyDispatch(); malformedPaths(); readDispatch(); basicAndMissingThread();
@@ -1132,6 +1439,8 @@ int main() {
     guestScalarDispatch(); guestVectorDispatch();
     cwdDispatch(); openNamespaceDispatch(); ownedPipeDispatch(); committedReplyFailure(); nextBasicAndMissingThread();
     nativePipeDispatch(); nativePipeReplyFailures();
+    nodeOpenDispatch(); nodeOpenReplyFailures(); directoryStatDispatch();
+    directoryCwdAndPathDispatch(); directoryClassificationAndFlagsDispatch();
     CHECK(fdCount() == before, "all actual Message/generated dispatch controls restore their descriptor count");
     std::printf("readonly filesystem dispatch controls: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

@@ -247,8 +247,20 @@ namespace DarlingServer {
 			const std::string& path, bool threadOnly, const Filesystem::RecordedReference* directory,
 			bool readonly);
 		int _clearFilesystemThreadDirectory(const Filesystem::ProcessOperation& operation, bool readonly);
+		int _publishFilesystemDirectory(const Filesystem::ProcessOperation& operation,
+			Filesystem::PathContext candidate, bool threadOnly, bool readonly);
+		int _changeFilesystemDirectoryReference(const Filesystem::ProcessOperation& operation,
+			bool threadOnly, bool readonly);
 		int _selectReadonlyFilesystem(const std::shared_ptr<Thread>& thread,
-			const InertPipe::WriterIdentity* writer, Filesystem::ProcessOperation& output);
+			const InertPipe::WriterIdentity* writer, Filesystem::ProcessOperation& output,
+			bool directoryProtocol = false);
+		int _selectReadonlyFilesystemNode(const std::shared_ptr<Thread>& thread, int descriptor,
+			FD& captured, Filesystem::ProcessOperation& output, bool requireDirectory = false);
+		int _readonlyFilesystemOpenNode(const std::shared_ptr<Thread>& thread, const std::string& path,
+			const int* directory, uint32_t options, Filesystem::PathFinalSymlink policy,
+			FD& writer, Filesystem::ReadonlyDescriptorMetadata& metadata);
+		int _prepareReadonlyFilesystemLease(FD& writer,
+			std::shared_ptr<Filesystem::ReadonlyDescriptorLease>& lease);
 		int _selectReadonlyFilesystemDescriptor(const std::shared_ptr<Thread>& thread, int descriptor,
 			FD& captured, Filesystem::ProcessOperation& output);
 		int _commitReadonlyFilesystemDescription(const Filesystem::ProcessOperation& operation,
@@ -272,7 +284,8 @@ namespace DarlingServer {
 			Filesystem::RecordedReference object, std::shared_ptr<Filesystem::RegularOpenDescription> description,
 			bool closeOnExec, int status, Filesystem::DevelopmentHandle& output,
 			std::shared_ptr<Filesystem::ReadonlyDescriptorLease> lease = {},
-			std::shared_ptr<NativePipe> nativePipe = {});
+			std::shared_ptr<NativePipe> nativePipe = {},
+			std::shared_ptr<Filesystem::DirectoryOpenDescription> directoryDescription = {});
 
 		// code signing state; see `dserver_cs_state_t`
 		dserver_cs_state_t _csState;
@@ -537,6 +550,23 @@ namespace DarlingServer {
 			Filesystem::ReadonlyDescriptorDisposition& route);
 		int readonlyFilesystemSetStatusFlags(const std::shared_ptr<Thread>& thread, int capturedWriter,
 			Filesystem::DescriptionFlags flags);
+		int readonlyFilesystemOpenPath(const std::shared_ptr<Thread>& thread, const std::string& path,
+			uint32_t options, Filesystem::PathFinalSymlink policy, FD& writer,
+			Filesystem::ReadonlyDescriptorMetadata& metadata);
+		int readonlyFilesystemOpenAt(const std::shared_ptr<Thread>& thread, int directory, const std::string& path,
+			uint32_t options, Filesystem::PathFinalSymlink policy, FD& writer,
+			Filesystem::ReadonlyDescriptorMetadata& metadata);
+		int readonlyFilesystemStatAt(const std::shared_ptr<Thread>& thread, int directory, const std::string& path,
+			Filesystem::PathFinalSymlink policy, darling_recorded_path_stat& output);
+		int readonlyFilesystemDescriptorStat(const std::shared_ptr<Thread>& thread, int descriptor,
+			darling_recorded_path_stat& output);
+		int readonlyFilesystemDescriptorCwd(const std::shared_ptr<Thread>& thread, int descriptor, uint32_t operation);
+		int readonlyFilesystemDescriptorPath(const std::shared_ptr<Thread>& thread, int descriptor,
+			uint32_t capacity, std::string& output);
+		int readonlyFilesystemClassifyNode(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup,
+			int descriptor, Filesystem::ReadonlyDescriptorDisposition& route, uint32_t& kind, uint32_t& access);
+		int readonlyFilesystemDescriptorFlags(const std::shared_ptr<Thread>& thread, int descriptor,
+			uint32_t operation, uint32_t flags, uint32_t& kind, uint32_t& access, uint32_t& output);
 		// Server-created blocking native pipe, with CLOEXEC endpoint ownership
 		// published together. One existing bounded table slot retains an O_PATH
 		// identity until Process/image retirement; endpoint close does not reclaim

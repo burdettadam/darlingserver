@@ -218,6 +218,16 @@ bytecode writes.
 
 ## Contract and provenance
 
+The selected directory increment reuses this table and paired publication
+helpers. Its focused controls separately establish effective directory read
+admission, current search permission for retained cwd changes, root and nested
+canonical-path bounds, alias retirement and old regular status compatibility
+with a new NONBLOCK bit. Directory retirement controls attach only actual
+inert-writer/description owners to a development entry; they do not supply a
+startup identity or initial-image owner. Successful selected transport and
+public directory operations still require the hosted guest profile. The old
+Process controls and their admission refusals remain unchanged.
+
 The existing public Darling implementation supplies the Process/task lifecycle,
 credential selection and retained component APIs. Independently written tests
 use caller-owned native files. Primary public contracts used for the behavior

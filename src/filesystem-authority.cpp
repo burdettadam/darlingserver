@@ -816,6 +816,70 @@ int FilesystemAuthority::parentRetainedDirectory(const RecordedReference& direct
 		auto value = _state->makeReference(node); output._reference = std::move(value); return 0;
 	});
 }
+int FilesystemAuthority::openDirectoryRetained(const RecordedReference& directory,
+	const OperationCredentials& credentials, RecordedReference& output) {
+	if (!_state) return -EBADF;
+	return _state->perform([&] {
+		if (!validCredentials(credentials)) return -EINVAL;
+		std::shared_ptr<Node> node;
+		int error = _state->reference(directory, node); if (error) return error;
+		if (node->kind != Kind::Directory) return -ENOTDIR;
+		// Public open uses effective IDs. accessRetained intentionally serves
+		// the different real-ID access(2) contract and cannot supply this grant.
+		error = permission(record(_state->snapshot, node->key)->metadata, credentials, R_OK, false);
+		if (error) return error;
+		FD temporary; int descriptor;
+		error = _state->nativeDescriptor(node, temporary, descriptor); if (error) return error;
+		if (syscall(SYS_faccessat2, descriptor, "", R_OK, AT_EMPTY_PATH | AT_EACCESS) < 0) return -errno;
+		auto value = _state->makeReference(node);
+		output._reference = std::move(value);
+		return 0;
+	});
+}
+
+int FilesystemAuthority::directoryPath(const RecordedReference& directory, size_t capacity, std::string& output) {
+	if (!_state) return -EBADF;
+	if (!capacity || capacity > maxRelativePathBytes + 2) return -EINVAL;
+	return _state->perform([&] {
+		std::shared_ptr<Node> node;
+		int error = _state->reference(directory, node); if (error) return error;
+		if (node->kind != Kind::Directory) return -ENOTDIR;
+		std::vector<const Edge*> parents;
+		Key cursor = node->key;
+		while (cursor != _state->snapshot.root) {
+			const auto* current = record(_state->snapshot, cursor);
+			if (!current || current->metadata.kind != Kind::Directory) return _state->poison();
+			if (!current->logicalLinks) return -ENOENT;
+			if (parents.size() >= maxDepth) return _state->poison(-ELOOP);
+			const auto* parent = parentEdge(_state->snapshot, cursor);
+			if (!parent || !validName(parent->name)) return _state->poison();
+			parents.push_back(parent);
+			cursor = parent->parent;
+		}
+		std::string candidate = "/";
+		for (auto parent = parents.rbegin(); parent != parents.rend(); ++parent) {
+			if (candidate.size() > 1) candidate += '/';
+			candidate += (*parent)->name;
+			if (candidate.size() >= capacity) return -ENAMETOOLONG;
+		}
+		if (candidate.size() >= capacity) return -ENAMETOOLONG;
+		// Check the graph's actual retained names under this same authority
+		// lock. No host pathname, input spelling or independently sampled cwd
+		// is used to report the selected object.
+		auto root = _state->nodes.find(_state->snapshot.root);
+		if (root == _state->nodes.end()) return _state->poison();
+		auto actual = root->second;
+		for (auto parent = parents.rbegin(); parent != parents.rend(); ++parent) {
+			std::shared_ptr<Node> child;
+			error = _state->resolve(actual, (*parent)->name, child); if (error) return error;
+			if (child->key != (*parent)->target) return _state->poison();
+			actual = std::move(child);
+		}
+		if (actual->key != node->key) return _state->poison();
+		output.swap(candidate);
+		return 0;
+	});
+}
 int FilesystemAuthority::lookupRetained(const RecordedReference& directory, const std::string& name,
 	const OperationCredentials& credentials, CredentialBasis basis, RecordedReference& output) {
 	if (!_state) return -EBADF;

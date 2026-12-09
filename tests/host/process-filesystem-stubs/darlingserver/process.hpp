@@ -90,6 +90,26 @@ public:
 		}
 		std::abort();
 	}
+	// A directory retirement control uses the same real object/table/lease
+	// owners, but still supplies no selected startup identity or image owner.
+	FD retirementOnlyDirectoryLease(const Filesystem::DevelopmentHandle& handle,
+		std::weak_ptr<Filesystem::DirectoryOpenDescription>& observed) {
+		FD writer;
+		auto pipe = InertPipe::create(writer);
+		auto lease = std::shared_ptr<Filesystem::ReadonlyDescriptorLease>(
+			new Filesystem::ReadonlyDescriptorLease(std::move(pipe)));
+		auto directory = std::shared_ptr<Filesystem::DirectoryOpenDescription>(new Filesystem::DirectoryOpenDescription);
+		std::unique_lock lock(_rwlock);
+		for (auto& entry : _developmentFilesystem->handles) {
+			if (entry.serial == handle.serial && !entry.reserved && entry.object && !entry.description && !entry.lease) {
+				entry.lease = std::move(lease);
+				entry.directoryDescription = directory;
+				observed = directory;
+				return writer;
+			}
+		}
+		std::abort();
+	}
 	void dispatchRetirementOnlyHangup() {
 		std::shared_ptr<Filesystem::ReadonlyDescriptorLease> lease;
 		{
@@ -168,6 +188,10 @@ public:
 		int seek(int64_t offset, Filesystem::SeekOrigin origin, uint64_t& output) { return _prepared.seek(offset, origin, output); }
 		int status(Filesystem::OpenDescriptionStatus& output) const { return _prepared.status(output); }
 		int setFlags(Filesystem::DescriptionFlags flags) { return _prepared.setFlags(flags); }
+		// Seed only the new initial open status. Subsequent old status, read
+		// and mutation calls remain the actual production methods.
+		void initialNonblocking(bool value) { _prepared._description._nonblocking = value; }
+		bool nonblocking() const { return _prepared._description._nonblocking; }
 		void commit() noexcept { _prepared.commit(); }
 	};
 	int withPreparedDescription(const std::shared_ptr<Thread>& thread,
@@ -197,6 +221,9 @@ public:
 	}
 	int capturedStatus(Filesystem::ProcessOperation& operation, Filesystem::RecordedStatus& output) {
 		return operation.session->authority.status(operation.object, output);
+	}
+	int capturedDirectoryRead(Filesystem::ProcessOperation& operation, Filesystem::RecordedReference& output) {
+		return operation.session->authority.openDirectoryRetained(operation.object, operation.credentials, output);
 	}
 	int capturedPathRead(Filesystem::ProcessOperation& operation, const std::string& path, std::vector<uint8_t>& output) {
 		Filesystem::RecordedReference object;

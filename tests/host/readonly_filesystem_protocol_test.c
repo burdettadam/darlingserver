@@ -150,6 +150,28 @@ static void drain_request(struct peer* peer, dserver_callnum_t number,
             request.body.slice1_length == 4096 && request.body.slice2_length == 4096 && request.body.slice3_length == 4096 &&
             count == 1 && same_object(descriptors[0], peer->pipe[1]),
             "one native request carries the complete 1024-vector snapshot through four bounded slices");
+    } else if (number == dserver_callnum_readonly_filesystem_open_path) {
+        dserver_rpc_call_readonly_filesystem_open_path_t request;
+        memcpy(&request, bytes, sizeof(request));
+        CHECK(count == 0 && request.body.path_length == 2 && !memcmp(request.body.path, "/x", 2) &&
+            request.body.final_symlink == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT &&
+            request.body.open_options == requested,
+            "typed path open packs its options and final policy without a descriptor import");
+    } else if (number == dserver_callnum_readonly_filesystem_open_at) {
+        dserver_rpc_call_readonly_filesystem_open_at_t request;
+        memcpy(&request, bytes, sizeof(request));
+        CHECK(count == 1 && same_object(descriptors[0], peer->pipe[1]) &&
+            request.body.directory == 0 && request.body.path_length == 2 && !memcmp(request.body.path, "x/", 2) &&
+            request.body.final_symlink == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT &&
+            request.body.open_options == requested && fcntl(peer->pipe[1], F_GETFD) >= 0,
+            "typed relative open borrows one real anchor and preserves options without closing the caller slot");
+    } else if (number == dserver_callnum_readonly_filesystem_stat_at) {
+        dserver_rpc_call_readonly_filesystem_stat_at_t request;
+        memcpy(&request, bytes, sizeof(request));
+        CHECK(count == 1 && same_object(descriptors[0], peer->pipe[1]) &&
+            request.body.path_length == 2 && !memcmp(request.body.path, "x/", 2) &&
+            request.body.final_symlink == requested && fcntl(peer->pipe[1], F_GETFD) >= 0,
+            "typed relative stat packs one captured anchor bounded name and final policy");
     } else if (number == dserver_callnum_native_pipe_create) {
         CHECK(count == 0 && size == sizeof(dserver_rpc_call_native_pipe_create_t),
             "native pipe creation carries no descriptor import or claimed pipe identity");
@@ -171,6 +193,19 @@ static void drain_request(struct peer* peer, dserver_callnum_t number,
             dserver_rpc_call_readonly_filesystem_set_flags_t request;
             memcpy(&request, bytes, sizeof(request));
             CHECK(request.body.flags == requested, "set-flags carries its private status mask unchanged");
+        } else if (number == dserver_callnum_readonly_filesystem_descriptor_cwd) {
+            dserver_rpc_call_readonly_filesystem_descriptor_cwd_t request;
+            memcpy(&request, bytes, sizeof(request));
+            CHECK(request.body.operation == requested, "descriptor cwd preserves its process or thread operation");
+        } else if (number == dserver_callnum_readonly_filesystem_descriptor_path) {
+            dserver_rpc_call_readonly_filesystem_descriptor_path_t request;
+            memcpy(&request, bytes, sizeof(request));
+            CHECK(request.body.capacity == requested, "descriptor path sends the explicit bounded output capacity");
+        } else if (number == dserver_callnum_readonly_filesystem_descriptor_flags) {
+            dserver_rpc_call_readonly_filesystem_descriptor_flags_t request;
+            memcpy(&request, bytes, sizeof(request));
+            CHECK(request.body.operation == offset && request.body.flags == requested,
+                "typed flags preserve operation and shared status input independently");
         }
     }
     dserver_rpc_close_received_fds(descriptors, count);
@@ -1033,6 +1068,202 @@ static void request_validation(void) {
     CHECK(!dserver_rpc_bounded_request_valid(vector.header.number, &vector, sizeof(vector), 1),
         "all four vector slices have independent framing bounds");
 }
+static int node_open_call(struct peer* peer, int at, int* writer, uint32_t* kind, uint64_t* size) {
+    const uint32_t options = DSERVER_READONLY_FILESYSTEM_OPEN_DIRECTORY | DSERVER_READONLY_FILESYSTEM_OPEN_NONBLOCK;
+    if (at) return dserver_rpc_readonly_filesystem_open_at(peer->pipe[1], 2, (const uint8_t*)"x/",
+        DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT, options,
+        writer, kind, NULL, NULL, NULL, size, NULL, NULL);
+    return dserver_rpc_readonly_filesystem_open_path(2, (const uint8_t*)"/x",
+        DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT, options,
+        writer, kind, NULL, NULL, NULL, size, NULL, NULL);
+}
+static void node_open_controls(void) {
+    _Static_assert(sizeof(dserver_rpc_reply_readonly_filesystem_open_path_t) ==
+        sizeof(dserver_rpc_reply_readonly_filesystem_open_t), "typed path open retains the open reply layout");
+    _Static_assert(sizeof(dserver_rpc_reply_readonly_filesystem_open_at_t) ==
+        sizeof(dserver_rpc_reply_readonly_filesystem_open_t), "typed relative open retains the open reply layout");
+    for (int at = 0; at < 2; ++at) {
+        struct peer peer = peer_create(); const unsigned before = fd_count();
+        dserver_rpc_reply_readonly_filesystem_open_t reply = open_reply(0);
+        reply.header.number = at ? dserver_callnum_readonly_filesystem_open_at : dserver_callnum_readonly_filesystem_open_path;
+        reply.body.kind = DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY;
+        int writer = -71; uint32_t kind = 72; uint64_t size = 73;
+        queue_bytes(&peer, &reply, sizeof(reply), &peer.pipe[1], 1);
+        CHECK(node_open_call(&peer, at, &writer, &kind, &size) == 0 && same_object(writer, peer.pipe[1]) &&
+            (fcntl(writer, F_GETFD) & FD_CLOEXEC) && kind == DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY && size == 77,
+            "both appended open wrappers receive a CLOEXEC owned writer and typed directory metadata");
+        drain_request(&peer, reply.header.number, 0, 3); close(writer);
+        queue_bytes(&peer, &reply, sizeof(reply), &peer.pipe[1], 1);
+        CHECK(node_open_call(&peer, at, NULL, &kind, &size) == 0,
+            "ignoring a typed-open output does not require publishing a writer slot");
+        drain_request(&peer, reply.header.number, 0, 3);
+        CHECK(fd_count() == before, "ignored typed-open writer and captured request rights are all closed");
+        reply.body.writer = -1;
+        queue_bytes(&peer, &reply, sizeof(reply), &peer.pipe[1], 1);
+        writer = -71; kind = 72; size = 73;
+        CHECK(node_open_call(&peer, at, &writer, &kind, &size) == HOOK_BAD_MESSAGE &&
+            writer == -71 && kind == 72 && size == 73,
+            "a malformed typed-open descriptor index cannot publish any output");
+        drain_request(&peer, reply.header.number, 0, 3);
+        CHECK(fd_count() == before, "malformed typed-open replies retire received rights exactly once");
+        memset(&reply.body, 0, sizeof(reply.body)); reply.body.writer = -1; reply.header.code = -EACCES;
+        queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+        CHECK(node_open_call(&peer, at, &writer, &kind, &size) == -EACCES &&
+            writer == -71 && kind == 72 && size == 73, "typed-open operation errors preserve every caller output");
+        drain_request(&peer, reply.header.number, 0, 3);
+        peer_close(&peer);
+    }
+}
+
+static int node_stat_call(int descriptor, int at, struct darling_recorded_path_stat* result) {
+    struct darling_recorded_regular_stat* values = &result->fields;
+#define NODE_STAT_OUTPUTS &result->kind, &values->present, &values->device, &values->inode, \
+    &values->links, &values->size, &values->blocks512, &values->block_size, &values->uid, &values->gid, \
+    &values->permissions, &values->flags, &values->generation, &values->access.seconds, &values->access.nanoseconds, \
+    &values->modification.seconds, &values->modification.nanoseconds, &values->change.seconds, \
+    &values->change.nanoseconds, &values->birth.seconds, &values->birth.nanoseconds
+    if (at) return dserver_rpc_readonly_filesystem_stat_at(descriptor, 2, (const uint8_t*)"x/",
+        DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN, NODE_STAT_OUTPUTS);
+    return dserver_rpc_readonly_filesystem_descriptor_stat(descriptor, NODE_STAT_OUTPUTS);
+#undef NODE_STAT_OUTPUTS
+}
+static void node_stat_controls(void) {
+    _Static_assert(sizeof(dserver_rpc_reply_readonly_filesystem_stat_at_t) ==
+        sizeof(dserver_rpc_reply_readonly_filesystem_descriptor_stat_t), "both new stat replies use the typed scalar layout");
+    for (int at = 0; at < 2; ++at) {
+        struct peer peer = peer_create(); const unsigned before = fd_count();
+        dserver_rpc_reply_readonly_filesystem_descriptor_stat_t reply = {0};
+        reply.header.number = at ? dserver_callnum_readonly_filesystem_stat_at : dserver_callnum_readonly_filesystem_descriptor_stat;
+        reply.body.kind = at ? DARLING_RECORDED_KIND_SYMLINK : DARLING_RECORDED_KIND_DIRECTORY;
+        reply.body.present = DARLING_RECORDED_STAT_BASE;
+        reply.body.device = 301; reply.body.inode = UINT64_C(0x100000077); reply.body.links = 2;
+        reply.body.uid = 999; reply.body.gid = 888; reply.body.permissions = 0755; reply.body.block_size = 4096;
+        struct darling_recorded_path_stat result = {0};
+        queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+        CHECK(node_stat_call(peer.pipe[1], at, &result) == 0 && result.kind == reply.body.kind &&
+            result.fields.inode == UINT64_C(0x100000077) && result.fields.device == 301 &&
+            darling_recorded_path_stat_valid_transport(&result),
+            "new descriptor and relative stat wrappers preserve kind and wide recorded identity");
+        drain_request(&peer, reply.header.number, 0, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN);
+        struct darling_recorded_path_stat prior = result;
+        queue_bytes(&peer, &reply, sizeof(reply), &peer.pipe[1], 1);
+        CHECK(node_stat_call(peer.pipe[1], at, &result) == HOOK_BAD_MESSAGE && !memcmp(&prior, &result, sizeof(result)),
+            "new typed-stat replies cannot add descriptor rights or partially replace output");
+        drain_request(&peer, reply.header.number, 0, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN);
+        CHECK(fd_count() == before, "typed-stat rejection closes unexpected reply rights");
+        memset(&reply.body, 0, sizeof(reply.body)); reply.header.code = -ENOTDIR;
+        queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+        CHECK(node_stat_call(peer.pipe[1], at, &result) == -ENOTDIR && !memcmp(&prior, &result, sizeof(result)),
+            "new typed-stat operation failures preserve the complete prior result");
+        drain_request(&peer, reply.header.number, 0, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN);
+        peer_close(&peer);
+    }
+}
+
+static void descriptor_path_controls(void) {
+    struct peer peer = peer_create(); const unsigned before = fd_count();
+    dserver_rpc_reply_readonly_filesystem_descriptor_path_t reply = {0};
+    reply.header.number = dserver_callnum_readonly_filesystem_descriptor_path;
+    reply.body.actual_count = 9; memcpy(reply.body.path, "/private", 9);
+    uint8_t path[1026], prior[1026]; memset(path, 0x6d, sizeof(path));
+    uint32_t count = 777;
+    queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_descriptor_path(peer.pipe[1], 16, &count, path + 1) == 0 &&
+        count == 9 && !memcmp(path + 1, "/private", 9) && path[0] == 0x6d && path[10] == 0x6d,
+        "descriptor pathname copies only the actual NUL-terminated count inside caller guards");
+    drain_request(&peer, reply.header.number, 0, 16);
+    memcpy(prior, path, sizeof(path)); reply.body.actual_count = 17;
+    queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_descriptor_path(peer.pipe[1], 16, &count, path + 1) == HOOK_BAD_MESSAGE &&
+        count == 9 && !memcmp(path, prior, sizeof(path)), "oversized descriptor path reply cannot touch caller output");
+    drain_request(&peer, reply.header.number, 0, 16);
+    memset(&reply.body, 0, sizeof(reply.body)); reply.header.code = -ERANGE;
+    queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_descriptor_path(peer.pipe[1], 8, &count, path + 1) == -ERANGE &&
+        count == 9 && !memcmp(path, prior, sizeof(path)), "descriptor path errors preserve count and complete caller storage");
+    drain_request(&peer, reply.header.number, 0, 8);
+    reply.header.code = 0; reply.body.actual_count = 1024;
+    memset(reply.body.path, 'x', sizeof(reply.body.path)); reply.body.path[0] = '/'; reply.body.path[1023] = 0;
+    queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_descriptor_path(peer.pipe[1], 1024, &count, path + 1) == 0 &&
+        count == 1024 && !memcmp(path + 1, reply.body.path, 1024) && path[0] == 0x6d && path[1025] == 0x6d,
+        "maximum bounded pathname round-trips through the generated wrapper without overrunning guards");
+    drain_request(&peer, reply.header.number, 0, 1024);
+    CHECK(fd_count() == before && fcntl(peer.pipe[1], F_GETFD) >= 0,
+        "descriptor path requests preserve the caller anchor and release received request duplicates");
+    peer_close(&peer);
+}
+
+static void descriptor_state_controls(void) {
+    struct peer peer = peer_create();
+    dserver_rpc_reply_readonly_filesystem_descriptor_cwd_t cwd = {0};
+    cwd.header.number = dserver_callnum_readonly_filesystem_descriptor_cwd;
+    for (uint32_t operation = 1; operation <= 2; ++operation) {
+        queue_bytes(&peer, &cwd, sizeof(cwd), NULL, 0);
+        CHECK(dserver_rpc_readonly_filesystem_descriptor_cwd(peer.pipe[1], operation) == 0,
+            "descriptor cwd wrapper accepts each empty successful process or thread reply");
+        drain_request(&peer, cwd.header.number, 0, operation);
+    }
+    cwd.header.code = -ENOTDIR; queue_bytes(&peer, &cwd, sizeof(cwd), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_descriptor_cwd(peer.pipe[1], 1) == -ENOTDIR,
+        "descriptor cwd transports its exact nondirectory operation error");
+    drain_request(&peer, cwd.header.number, 0, 1);
+    dserver_rpc_reply_readonly_filesystem_classify_node_t classified = {0};
+    classified.header.number = dserver_callnum_readonly_filesystem_classify_node;
+    classified.body.route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+    classified.body.kind = DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY;
+    classified.body.access = DSERVER_READONLY_FILESYSTEM_ACCESS_READ;
+    uint32_t route = 71, kind = 72, access = 73, flags = 74;
+    queue_bytes(&peer, &classified, sizeof(classified), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_classify_node(peer.pipe[1], &route, &kind, &access) == 0 &&
+        route == 1 && kind == 2 && access == 1, "new classifier publishes route kind and access together");
+    drain_request(&peer, classified.header.number, 0, 0);
+    memset(&classified.body, 0, sizeof(classified.body)); classified.header.code = -EBADF;
+    queue_bytes(&peer, &classified, sizeof(classified), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_classify_node(peer.pipe[1], &route, &kind, &access) == -EBADF &&
+        route == 1 && kind == 2 && access == 1, "new classifier errors preserve the prior route and kind");
+    drain_request(&peer, classified.header.number, 0, 0);
+    dserver_rpc_reply_readonly_filesystem_descriptor_flags_t state = {0};
+    state.header.number = dserver_callnum_readonly_filesystem_descriptor_flags;
+    state.body.kind = DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY;
+    state.body.access = DSERVER_READONLY_FILESYSTEM_ACCESS_READ;
+    state.body.flags = DSERVER_READONLY_FILESYSTEM_FLAG_APPEND | DSERVER_READONLY_FILESYSTEM_FLAG_NONBLOCK;
+    queue_bytes(&peer, &state, sizeof(state), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_descriptor_flags(peer.pipe[1], DSERVER_READONLY_FILESYSTEM_FLAGS_SET,
+        3, &kind, &access, &flags) == 0 && kind == 2 && access == 1 && flags == 3,
+        "typed status flags wrapper packs SET and publishes the complete shared state");
+    drain_request(&peer, state.header.number, DSERVER_READONLY_FILESYSTEM_FLAGS_SET, 3);
+    queue_bytes(&peer, &state, sizeof(state), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_descriptor_flags(peer.pipe[1], DSERVER_READONLY_FILESYSTEM_FLAGS_GET,
+        0, &kind, &access, &flags) == 0 && flags == 3, "typed status flags GET uses zero input flags");
+    drain_request(&peer, state.header.number, DSERVER_READONLY_FILESYSTEM_FLAGS_GET, 0);
+    memset(&state.body, 0, sizeof(state.body)); state.header.code = -EOPNOTSUPP;
+    queue_bytes(&peer, &state, sizeof(state), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_descriptor_flags(peer.pipe[1], 0, 0, &kind, &access, &flags) == -EOPNOTSUPP &&
+        kind == 2 && access == 1 && flags == 3, "typed status errors leave all caller fields unchanged");
+    drain_request(&peer, state.header.number, 0, 0);
+    peer_close(&peer);
+}
+
+static void directory_request_validation(void) {
+    dserver_rpc_call_readonly_filesystem_open_at_t open = {0};
+    open.header.number = dserver_callnum_readonly_filesystem_open_at;
+    open.body.path_length = 2; memcpy(open.body.path, "x/", 2);
+    CHECK(dserver_rpc_bounded_request_valid(open.header.number, &open, sizeof(open), 1),
+        "relative typed open accepts exactly one mandatory descriptor index and bounded path");
+    CHECK(!dserver_rpc_bounded_request_valid(open.header.number, &open, sizeof(open), 0),
+        "relative typed open cannot replace its captured anchor with a numeric-only claim");
+    open.body.directory = -1;
+    CHECK(!dserver_rpc_bounded_request_valid(open.header.number, &open, sizeof(open), 1),
+        "relative typed open does not admit an absent mandatory descriptor");
+    open.body.directory = 0; open.body.path[2] = 1;
+    CHECK(!dserver_rpc_bounded_request_valid(open.header.number, &open, sizeof(open), 1),
+        "relative typed open requires a zero unused inline tail");
+    open.body.path[2] = 0; open.body.path_length = 4097;
+    CHECK(!dserver_rpc_bounded_request_valid(open.header.number, &open, sizeof(open), 1),
+        "relative typed open refuses an over-capacity path before dispatch");
+}
+
 static void push_reply(int socket, const struct msghdr* message, size_t size) {
     (void)socket;
     ++pushed_replies;
@@ -1076,6 +1307,14 @@ int main(void) {
         "a provider without atomic CLOEXEC receive refuses pipe creation and preserves both outputs");
     CHECK(sent_calls == 0 && rpc_test_atomic_depth == 0 && fd_count() == opened,
         "unsupported pipe creation performs no send or descriptor transfer");
+    CHECK(dserver_rpc_readonly_filesystem_open_path(UINT32_MAX, (const uint8_t*)1, 0, 0,
+        &writer, &kind, NULL, NULL, NULL, &size, NULL, NULL) == HOOK_BAD_MESSAGE &&
+        writer == -71 && kind == 72 && size == 73 && sent_calls == 0,
+        "typed path open without atomic receive refuses before reading any path bytes");
+    CHECK(dserver_rpc_readonly_filesystem_open_at(peer.pipe[1], UINT32_MAX, (const uint8_t*)1, 0, 0,
+        &writer, &kind, NULL, NULL, NULL, &size, NULL, NULL) == HOOK_BAD_MESSAGE &&
+        writer == -71 && kind == 72 && size == 73 && sent_calls == 0 && fd_count() == opened,
+        "typed relative open without atomic receive does not transfer its borrowed anchor");
     rpc_test_send = NULL; peer_close(&peer);
 #else
     status_controls(); open_controls(); malformed_open_controls(); open_policy_controls(); read_controls();
@@ -1084,6 +1323,8 @@ int main(void) {
     guest_delivery_controls();
     native_pipe_controls(); malformed_native_pipe_controls();
     native_pipe_transport_failures();
+    node_open_controls(); node_stat_controls(); descriptor_path_controls(); descriptor_state_controls();
+    directory_request_validation();
 #endif
     CHECK(fd_count() == before, "all bounded generated transport controls restore their original descriptor count");
     printf("readonly filesystem protocol controls: %u checks, %u failures\n", checks, failures);
