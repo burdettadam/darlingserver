@@ -635,9 +635,11 @@ static_assert(DarlingServer::Filesystem::readonlyDescriptorReadLimit == DSERVER_
 
 void DarlingServer::Call::ReadonlyFilesystemStatus::processCall() {
 	int code = -ESRCH;
+	uint32_t capabilities = 0;
 	try {
 		if (auto thread = _thread.lock()) {
-			if (auto process = thread->process()) code = process->readonlyFilesystemStatus(thread);
+			if (auto process = thread->process()) code = process->readonlyFilesystemCapabilities(thread,
+				Server::sharedInstance().startupFilesystem(), capabilities);
 		}
 	} catch (const std::bad_alloc&) {
 		code = -ENOMEM;
@@ -648,7 +650,7 @@ void DarlingServer::Call::ReadonlyFilesystemStatus::processCall() {
 	}
 	_sendReply(code > 0 ? -EIO : code, DSERVER_READONLY_FILESYSTEM_PROTOCOL_VERSION,
 		DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY, DSERVER_READONLY_FILESYSTEM_READ_LIMIT,
-		DSERVER_READONLY_FILESYSTEM_CAPABILITIES);
+		capabilities);
 };
 
 static int openReadonlyFilesystem(const std::weak_ptr<DarlingServer::Thread>& threadReference,
@@ -888,6 +890,46 @@ void DarlingServer::Call::ReadonlyFilesystemPathStat::processCall() {
 	catch (...) { code = -EIO; }
 	const auto& values = selected.fields;
 	_sendReply(code > 0 ? -EIO : code, selected.kind, values.present, values.device, values.inode,
+		values.links, values.size, values.blocks512, values.block_size, values.uid, values.gid,
+		values.permissions, values.flags, values.generation,
+		values.access.seconds, values.access.nanoseconds, values.modification.seconds,
+		values.modification.nanoseconds, values.change.seconds, values.change.nanoseconds,
+		values.birth.seconds, values.birth.nanoseconds);
+};
+
+void DarlingServer::Call::ReadonlyFilesystemPathStatDispatch::processCall() {
+	int code = -ESRCH;
+	darling_recorded_path_stat selected{};
+	Filesystem::ReadonlyDescriptorDisposition route{};
+	Filesystem::PathFinalSymlink policy;
+	switch (_body.final_symlink) {
+	case DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW: policy = Filesystem::PathFinalSymlink::Follow; break;
+	case DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN: policy = Filesystem::PathFinalSymlink::Retain; break;
+	default: sendBasicReply(-EINVAL); return;
+	}
+	try {
+		if (_body.path_length >= DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY) {
+			code = -ENAMETOOLONG;
+		} else if (!_body.path_length ||
+			std::memchr(_body.path, 0, _body.path_length)) {
+			code = -EINVAL;
+		} else if (auto thread = _thread.lock()) {
+			if (auto process = thread->process()) {
+				std::string path(reinterpret_cast<const char*>(_body.path), _body.path_length);
+				code = process->readonlyFilesystemPathStatDispatch(thread,
+					Server::sharedInstance().startupFilesystem(), path, policy, route, selected);
+			}
+		}
+		if (code == 0) {
+			if (route == Filesystem::ReadonlyDescriptorDisposition::Native) selected = {};
+			else if (route != Filesystem::ReadonlyDescriptorDisposition::Managed ||
+				!darling_recorded_path_stat_valid_transport(&selected)) code = -EIO;
+		}
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { code = -EIO; }
+	const auto& values = selected.fields;
+	_sendReply(code > 0 ? -EIO : code, static_cast<uint32_t>(route), selected.kind, values.present, values.device, values.inode,
 		values.links, values.size, values.blocks512, values.block_size, values.uid, values.gid,
 		values.permissions, values.flags, values.generation,
 		values.access.seconds, values.access.nanoseconds, values.modification.seconds,

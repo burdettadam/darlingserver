@@ -1,7 +1,9 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/recorded-stat-projection.hpp>
+#include <darlingserver/readonly-filesystem-protocol.h>
 #include <darlingserver/thread.hpp>
 #include <darlingserver/server.hpp>
+#include <darlingserver/startup-filesystem.hpp>
 #include <darlingserver/filesystem-descriptor-lease.hpp>
 #include <cerrno>
 #include <limits>
@@ -62,6 +64,21 @@ int Process::_selectReadonlyFilesystem(const std::shared_ptr<Thread>& thread,
 int Process::readonlyFilesystemStatus(const std::shared_ptr<Thread>& thread) {
 	ProcessOperation operation;
 	return _selectReadonlyFilesystem(thread, nullptr, operation);
+}
+
+int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& thread,
+	const StartupFilesystem& startup, uint32_t& capabilities) {
+	ReadonlyDescriptorDisposition route;
+	if (int error = _readonlyFilesystemNamespace(thread, startup, route); error) return error;
+	if (route == ReadonlyDescriptorDisposition::Managed) {
+		if (int error = readonlyFilesystemStatus(thread); error) return error;
+		capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
+	} else {
+		// Legacy callers can negotiate the appended dispatcher without being
+		// told that managed open/read or descriptor operations were admitted.
+		capabilities = DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH;
+	}
+	return 0;
 }
 
 int Process::_selectReadonlyFilesystemDescriptor(const std::shared_ptr<Thread>& thread, int descriptor,
@@ -318,8 +335,8 @@ int Process::readonlyFilesystemRegularStat(const std::shared_ptr<Thread>& thread
 /* The pathname metadata query is not an open. Traverse with the actual
  * effective credentials, then project the same authority-produced tuple as
  * fstat. No read grant, lease reservation, or native fallback is created. */
-int Process::readonlyFilesystemPathStat(const std::shared_ptr<Thread>& thread,
-	const std::string& absolutePath, PathFinalSymlink finalSymlink,
+int Process::_readonlyFilesystemPathStat(const std::shared_ptr<Thread>& thread,
+	const std::string& absolutePath, PathFinalSymlink finalSymlink, bool regularOnly,
 	darling_recorded_path_stat& output) {
 	if (finalSymlink != PathFinalSymlink::Follow && finalSymlink != PathFinalSymlink::Retain) return -EINVAL;
 	if (absolutePath.size() >= readonlyDescriptorPathCapacity) return -ENAMETOOLONG;
@@ -332,7 +349,7 @@ int Process::readonlyFilesystemPathStat(const std::shared_ptr<Thread>& thread,
 	try {
 		if (int error = PathResolver(operation.context).status(absolutePath, operation.credentials,
 			finalSymlink, recorded); error) return error;
-		if (int error = recordedPathStat(recorded, values); error) return error;
+		if (int error = recordedPathStat(recorded, values, regularOnly); error) return error;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 	if (!darling_recorded_path_stat_valid_transport(&values)) return -EIO;
 	{
@@ -345,13 +362,72 @@ int Process::readonlyFilesystemPathStat(const std::shared_ptr<Thread>& thread,
 	return 0;
 }
 
+int Process::readonlyFilesystemPathStat(const std::shared_ptr<Thread>& thread,
+	const std::string& absolutePath, PathFinalSymlink finalSymlink,
+	darling_recorded_path_stat& output) {
+	return _readonlyFilesystemPathStat(thread, absolutePath, finalSymlink, false, output);
+}
+
 int Process::readonlyFilesystemRegularPathStat(const std::shared_ptr<Thread>& thread,
 	const std::string& absolutePath, darling_recorded_regular_stat& output) {
 	darling_recorded_path_stat selected{};
-	if (int error = readonlyFilesystemPathStat(thread, absolutePath, PathFinalSymlink::Follow, selected); error)
+	if (int error = _readonlyFilesystemPathStat(thread, absolutePath, PathFinalSymlink::Follow, true, selected); error)
 		return error;
-	if (selected.kind != DARLING_RECORDED_KIND_REGULAR) return -EOPNOTSUPP;
 	output = selected.fields;
+	return 0;
+}
+
+int Process::_readonlyFilesystemNamespace(const std::shared_ptr<Thread>& thread,
+	const StartupFilesystem& startup, ReadonlyDescriptorDisposition& route) {
+	if (!thread) return -ESRCH;
+	if (startup._source != StartupFilesystem::Source::Legacy &&
+		startup._source != StartupFilesystem::Source::Composefs) return -ENXIO;
+	// Confinement checks can inspect native objects. Perform them before
+	// Process/Thread locks, including protected input retained by Legacy.
+	if (int error = startup.status(); error) return error;
+	{
+		std::shared_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+		std::lock(lock, threadLock);
+		if (int error = _filesystemAdmissionStatusLocked(); error) return error;
+		if (!_filesystemThreadMatchesLocked(thread, thread->eternalID())) return -ESRCH;
+		if (startup._source == StartupFilesystem::Source::Legacy) {
+			// The immutable Server startup owner positively selects the native
+			// namespace. Absence of an object, attachment or capability is never
+			// sufficient. Refuse mixed or previously replaced development state.
+			if (_developmentFilesystem || _lastFilesystemAttachment) return -EOPNOTSUPP;
+			route = ReadonlyDescriptorDisposition::Native;
+			return 0;
+		}
+		if (startup._source != StartupFilesystem::Source::Composefs || !startup._identity) return -ENXIO;
+		if (!_developmentFilesystem) return -ENXIO;
+		if (_developmentFilesystem->startupIdentity != startup._identity) return -EOPNOTSUPP;
+	}
+	route = ReadonlyDescriptorDisposition::Managed;
+	return 0;
+}
+
+int Process::readonlyFilesystemPathStatDispatch(const std::shared_ptr<Thread>& thread,
+	const StartupFilesystem& startup, const std::string& path, PathFinalSymlink finalSymlink,
+	ReadonlyDescriptorDisposition& route, darling_recorded_path_stat& output) {
+	if (finalSymlink != PathFinalSymlink::Follow && finalSymlink != PathFinalSymlink::Retain) return -EINVAL;
+	if (path.size() >= readonlyDescriptorPathCapacity) return -ENAMETOOLONG;
+	if (path.empty() || path.find('\0') != std::string::npos) return -EINVAL;
+	ReadonlyDescriptorDisposition selectedRoute;
+	if (int error = _readonlyFilesystemNamespace(thread, startup, selectedRoute); error) return error;
+	if (selectedRoute == ReadonlyDescriptorDisposition::Native) {
+		output = {};
+		route = selectedRoute;
+		return 0;
+	}
+	// A selected startup binding cannot detach or rebind. The shared helper
+	// selects credentials and context together, resolves once, then rechecks
+	// that exact binding and image epoch before publishing the complete tuple.
+	if (path.front() != '/') return -EOPNOTSUPP;
+	darling_recorded_path_stat selected{};
+	if (int error = _readonlyFilesystemPathStat(thread, path, finalSymlink, false, selected); error) return error;
+	output = selected;
+	route = ReadonlyDescriptorDisposition::Managed;
 	return 0;
 }
 

@@ -1,5 +1,7 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/image-generation.hpp>
+#include <darlingserver/startup-filesystem.hpp>
+#include <darlingserver/readonly-filesystem-protocol.h>
 #include "filesystem_path_support.hpp"
 #include <condition_variable>
 #include <csignal>
@@ -136,6 +138,53 @@ std::string readHandle(Process& process, const std::shared_ptr<Thread>& thread, 
 }
 void closeHandle(Process& process, const std::shared_ptr<Thread>& thread, const DevelopmentHandle& handle) {
 	okay(process.developmentFilesystemClose(thread, handle), "close managed handle");
+}
+
+void nativePathNamespace(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "native-path-namespace");
+	StartupFilesystem legacy({}, {}, {}, nullptr);
+	check(legacy.source() == StartupFilesystem::Source::Legacy, "real startup constructor positively selects Legacy namespace");
+	Task task; Process process(&task.value); auto thread = process.addThread();
+	uint32_t capabilities = 97;
+	okay(process.readonlyFilesystemCapabilities(thread, legacy, capabilities), "negotiate authenticated Legacy dispatch");
+	check(capabilities == DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH &&
+		process.readonlyFilesystemStatus(thread) == -ENXIO,
+		"Legacy advertises only namespace dispatch and retains selected-transport refusal");
+	ReadonlyDescriptorDisposition route = ReadonlyDescriptorDisposition::Managed;
+	darling_recorded_path_stat output{}; output.kind = 93; output.fields.inode = 94;
+	okay(process.readonlyFilesystemPathStatDispatch(thread, legacy, "relative", PathFinalSymlink::Retain, route, output),
+		"authenticated Legacy relative path dispatch");
+	check(route == ReadonlyDescriptorDisposition::Native && output.kind == 0 && output.fields.inode == 0,
+		"positive Legacy selection returns Native with empty metadata");
+	StartupFilesystem retained(std::move(legacy));
+	route = ReadonlyDescriptorDisposition::Managed; output.kind = 93;
+	check(process.readonlyFilesystemPathStatDispatch(thread, legacy, "/missing", PathFinalSymlink::Follow, route, output) == -ENXIO &&
+		route == ReadonlyDescriptorDisposition::Managed && output.kind == 93,
+		"empty moved-from startup owner never authorizes native fallback");
+	auto foreignThread = std::make_shared<Thread>(); foreignThread->identity = thread->identity;
+	check(process.readonlyFilesystemPathStatDispatch(foreignThread, retained, "/x", PathFinalSymlink::Follow, route, output) == -ESRCH,
+		"matching numeric thread identity does not authenticate namespace selection");
+	thread->_dead = true; capabilities = 97;
+	check(process.readonlyFilesystemCapabilities(thread, retained, capabilities) == -ESRCH && capabilities == 97,
+		"dead Thread cannot negotiate namespace capabilities");
+	thread->_dead = false; process._pendingExecAttempts.emplace(1, 0);
+	check(process.readonlyFilesystemPathStatDispatch(thread, retained, "/x", PathFinalSymlink::Follow, route, output) == -EBUSY,
+		"pending image replacement refuses namespace routing");
+	process._pendingExecAttempts.clear();
+	check(process.readonlyFilesystemPathStatDispatch(thread, retained, "", PathFinalSymlink::Follow, route, output) == -EINVAL &&
+		process.readonlyFilesystemPathStatDispatch(thread, retained, "relative", PathFinalSymlink::Reject, route, output) == -EINVAL &&
+		process.readonlyFilesystemPathStatDispatch(thread, retained, std::string(readonlyDescriptorPathCapacity, 'x'), PathFinalSymlink::Follow, route, output) == -ENAMETOOLONG &&
+		route == ReadonlyDescriptorDisposition::Managed && output.kind == 93,
+		"invalid namespace operands preserve route and metadata");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "native conflict authority");
+	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "attach development namespace conflict");
+	check(process.readonlyFilesystemPathStatDispatch(thread, retained, "/x", PathFinalSymlink::Follow, route, output) == -EOPNOTSUPP,
+		"a Legacy owner cannot override an attached development namespace");
+	okay(process.detachDevelopmentFilesystem(), "retire development namespace conflict");
+	check(process.readonlyFilesystemPathStatDispatch(thread, retained, "/x", PathFinalSymlink::Follow, route, output) == -EOPNOTSUPP &&
+		route == ReadonlyDescriptorDisposition::Managed && output.kind == 93,
+		"detached development state cannot manufacture positive native provenance");
+	okay(authority.close(), "close native conflict authority");
 }
 
 void readonlyTransportRefusals(const std::string& base, ComponentVolume config) {
@@ -1201,6 +1250,7 @@ int main(int argc, char** argv) {
 		pathNativePrerequisite(argv[1]);
 		for (auto profile : {NativeHandleProfile::Export, NativeHandleProfile::IdentityOnly}) {
 			auto config = volume(); config.handleProfile = profile;
+			nativePathNamespace(argv[1], config);
 			readonlyTransportRefusals(argv[1], config);
 			readonlyClassification(argv[1], config);
 			readonlyPreparedPublication(argv[1], config);

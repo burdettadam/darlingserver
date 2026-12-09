@@ -19,6 +19,8 @@ fi
 "${CXX:-c++}" "$@" -std=c++17 -Wno-missing-field-initializers \
     -DPROCESS_FILESYSTEM_DECLARATIONS=\""$work/declarations.inc"\" \
     "$here/host/open_file_description_test.cpp" "$root/src/process-filesystem.cpp" "$root/src/filesystem-process-state.cpp" \
+    "$root/src/startup-filesystem.cpp" "$root/src/startup-composefs-generation.cpp" \
+    "$root/src/startup-composefs-coordinator.cpp" "$root/src/startup-composefs-selection.cpp" \
     "$root/src/fork-reservation.cpp" \
     "$root/src/filesystem-open-description.cpp" \
     "$root/src/filesystem-path-resolver.cpp" "$root/src/filesystem-path-context.cpp" \

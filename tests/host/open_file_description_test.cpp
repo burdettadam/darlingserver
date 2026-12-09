@@ -872,6 +872,11 @@ void typedReadonly(const std::string& base, const std::string& generationPath, c
 		pathValues.present == preserved.present && pathValues.modification.nanoseconds == preserved.modification.nanoseconds &&
 		recordedRegularStat(rootStatus, pathValues) == -EOPNOTSUPP,
 		"malformed or nonregular status refuses without publishing replacement fields");
+	auto noPolicyDirectory = rootStatus; noPolicyDirectory.readOnlyGuestStatPolicy.reset();
+	darling_recorded_path_stat typedRefusal{}; typedRefusal.kind = 93;
+	check(recordedPathStat(noPolicyDirectory, typedRefusal, true) == -EOPNOTSUPP && typedRefusal.kind == 93 &&
+		recordedPathStat(noPolicyDirectory, typedRefusal) == -ENODATA && typedRefusal.kind == 93,
+		"regular-only kind refusal precedes missing reporting policy while typed status reports missing fields");
 	std::vector<uint8_t> data;
 	okay(process.developmentFilesystemReadSequential(thread, handle, 5, data), "typed sequential read");
 	check(data == bytes("fixed") && description(process, thread, handle).offset == 5, "typed readonly generation supplies actual bytes through a regular description");

@@ -21,6 +21,7 @@
 #define DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_STAT UINT32_C(1024)
 #define DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_PATH_STAT UINT32_C(2048)
 #define DSERVER_READONLY_FILESYSTEM_CAP_TYPED_PATH_STAT UINT32_C(4096)
+#define DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH UINT32_C(8192)
 #define DSERVER_READONLY_FILESYSTEM_CAPABILITIES \
     (DSERVER_READONLY_FILESYSTEM_CAP_INERT_WRITER | \
      DSERVER_READONLY_FILESYSTEM_CAP_READ_AT | \
@@ -34,7 +35,8 @@
      DSERVER_READONLY_FILESYSTEM_CAP_OPEN_POLICY | \
      DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_STAT | \
      DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_PATH_STAT | \
-     DSERVER_READONLY_FILESYSTEM_CAP_TYPED_PATH_STAT)
+     DSERVER_READONLY_FILESYSTEM_CAP_TYPED_PATH_STAT | \
+     DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH)
 #define DSERVER_READONLY_FILESYSTEM_KIND_REGULAR UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE UINT32_C(0)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED UINT32_C(1)
@@ -103,6 +105,19 @@
  * Follow/Retain final-component policy for stat/lstat. It uses the same
  * read-only identity, ownership and backing-observation reporting policy.
  * It does not add relative routing, public activation or a read grant.
+ * Path-stat dispatch (capability 8192) returns an explicit namespace route
+ * with the typed metadata in the same authenticated operation. Only the
+ * immutable Legacy startup selection with an admitted Process/Thread and no
+ * development attachment can return Native; that success has zero metadata.
+ * Managed returns the selected typed tuple; every failure is terminal.
+ * Nonempty relative text is accepted only for Native. Selected Managed
+ * relative paths return EOPNOTSUPP until an authenticated anchor is qualified.
+ * Dispatch does not activate public syscall routing or transfer descriptors.
+ * The existing status schema negotiates this append-only operation safely:
+ * authenticated Legacy returns only capability 8192, while an admitted
+ * selected image returns the complete mask. Older managed adapters requiring
+ * the original capability group continue to refuse Legacy. An unsupported
+ * peer must be refused before sending an unknown appended call number.
  * No shared cursor, flags, native ownership or descriptor rights change.
  * Regular path stat (capability 2048) resolves bounded absolute text with
  * effective guest traversal credentials and follows the final symlink.

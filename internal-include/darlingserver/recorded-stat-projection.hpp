@@ -56,7 +56,12 @@ inline int recordedRegularStat(const RecordedStatus& record, darling_recorded_re
 	return recordedStatFields(record, output);
 }
 
-inline int recordedPathStat(const RecordedStatus& record, darling_recorded_path_stat& output) noexcept {
+inline int recordedPathStat(const RecordedStatus& record, darling_recorded_path_stat& output,
+	bool regularOnly = false) noexcept {
+	// The original regular-only operation rejects an unsupported kind before
+	// inspecting optional reporting fields. Typed lookup shares the projection
+	// without changing that refusal precedence for existing callers.
+	if (regularOnly && record.metadata.kind != Records::Kind::Regular) return -EOPNOTSUPP;
 	darling_recorded_path_stat candidate{};
 	switch (record.metadata.kind) {
 	case Records::Kind::Regular: candidate.kind = DARLING_RECORDED_KIND_REGULAR; break;

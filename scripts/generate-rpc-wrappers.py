@@ -1166,6 +1166,10 @@ calls.append(('readonly_filesystem_path_stat', [
 	('final_symlink', 'uint32_t'),
 ], [('kind', 'uint32_t')] + list(calls[-1][2]), BOUNDED_CALL))
 
+# Classification and selected metadata share one authenticated operation.
+calls.append(('readonly_filesystem_path_stat_dispatch', list(calls[-1][1]),
+	[('route', 'uint32_t')] + list(calls[-1][2]), BOUNDED_CALL))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',

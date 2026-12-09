@@ -224,6 +224,11 @@ namespace DarlingServer {
 			const std::array<const Filesystem::DevelopmentHandle*, 2>& handles, Filesystem::ProcessOperation& output);
 		int _filesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
 		int _readonlyFilesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
+		int _readonlyFilesystemNamespace(const std::shared_ptr<Thread>& thread,
+			const StartupFilesystem& startup, Filesystem::ReadonlyDescriptorDisposition& route);
+		int _readonlyFilesystemPathStat(const std::shared_ptr<Thread>& thread,
+			const std::string& path, Filesystem::PathFinalSymlink finalSymlink, bool regularOnly,
+			darling_recorded_path_stat& output);
 		int _selectReadonlyFilesystem(const std::shared_ptr<Thread>& thread,
 			const InertPipe::WriterIdentity* writer, Filesystem::ProcessOperation& output);
 		int _selectReadonlyFilesystemDescriptor(const std::shared_ptr<Thread>& thread, int descriptor,
@@ -458,6 +463,8 @@ namespace DarlingServer {
 		// startup attachment and original supported image may use these calls.
 		// Outputs are unchanged on failure; native errors are returned negative.
 		int readonlyFilesystemStatus(const std::shared_ptr<Thread>& thread);
+		int readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& thread,
+			const StartupFilesystem& startup, uint32_t& capabilities);
 		int readonlyFilesystemOpen(const std::shared_ptr<Thread>& thread, const std::string& absolutePath,
 			FD& writer, Filesystem::ReadonlyDescriptorMetadata& metadata,
 			Filesystem::PathFinalSymlink finalSymlink = Filesystem::PathFinalSymlink::Follow);
@@ -478,6 +485,10 @@ namespace DarlingServer {
 			darling_recorded_path_stat& output);
 		int readonlyFilesystemRegularPathStat(const std::shared_ptr<Thread>& thread,
 			const std::string& absolutePath, darling_recorded_regular_stat& output);
+		int readonlyFilesystemPathStatDispatch(const std::shared_ptr<Thread>& thread,
+			const StartupFilesystem& startup, const std::string& path,
+			Filesystem::PathFinalSymlink finalSymlink,
+			Filesystem::ReadonlyDescriptorDisposition& route, darling_recorded_path_stat& output);
 		int readonlyFilesystemSetStatusFlags(const std::shared_ptr<Thread>& thread, int capturedWriter,
 			Filesystem::DescriptionFlags flags);
 		// Server-created blocking native pipe, with CLOEXEC endpoint ownership

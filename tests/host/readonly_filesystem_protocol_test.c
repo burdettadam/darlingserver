@@ -110,6 +110,11 @@ static void drain_request(struct peer* peer, dserver_callnum_t number,
         memcpy(&request, bytes, sizeof(request));
         CHECK(request.body.path_length == 2 && !memcmp(request.body.path, "/x", 2) && count == 0 &&
             request.body.final_symlink == requested, "typed stat carries inline path and policy without descriptor rights");
+    } else if (number == dserver_callnum_readonly_filesystem_path_stat_dispatch) {
+        dserver_rpc_call_readonly_filesystem_path_stat_dispatch_t request;
+        memcpy(&request, bytes, sizeof(request));
+        CHECK(request.body.path_length == 2 && !memcmp(request.body.path, "/x", 2) && count == 0 &&
+            request.body.final_symlink == requested, "namespace dispatch carries one inline path and policy without rights");
     } else if (number == dserver_callnum_readonly_filesystem_read_at) {
         dserver_rpc_call_readonly_filesystem_read_at_t request;
         memcpy(&request, bytes, sizeof(request));
@@ -185,18 +190,18 @@ static void status_controls(void) {
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
     uint32_t version = 91, path = 92, read = 93, capabilities = 94;
     CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == 0 &&
-        version == 1 && path == 4096 && read == 4096 && capabilities == 8191,
+        version == 1 && path == 4096 && read == 4096 && capabilities == 16383,
         "status publishes the version and bounded transport capabilities");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     memset(&reply.body, 0, sizeof(reply.body)); reply.header.code = -ENXIO;
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
     CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == -ENXIO &&
-        version == 1 && path == 4096 && read == 4096 && capabilities == 8191,
+        version == 1 && path == 4096 && read == 4096 && capabilities == 16383,
         "an operation refusal preserves all status output fields");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     reply.body.capabilities = 1;
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
-    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 8191,
+    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 16383,
         "a status error carrying nonzero capability data is malformed and unpublished");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     peer_close(&peer);
@@ -566,6 +571,17 @@ static int typed_path_stat_call(uint32_t policy, struct darling_recorded_path_st
         &values->birth.seconds, &values->birth.nanoseconds);
 }
 
+static int dispatched_path_stat_call(uint32_t policy, uint32_t* route, struct darling_recorded_path_stat* result) {
+    struct darling_recorded_regular_stat* values = &result->fields;
+    return dserver_rpc_readonly_filesystem_path_stat_dispatch(2, (const uint8_t*)"/x", policy,
+        route, &result->kind, &values->present, &values->device, &values->inode,
+        &values->links, &values->size, &values->blocks512, &values->block_size,
+        &values->uid, &values->gid, &values->permissions, &values->flags, &values->generation,
+        &values->access.seconds, &values->access.nanoseconds, &values->modification.seconds,
+        &values->modification.nanoseconds, &values->change.seconds, &values->change.nanoseconds,
+        &values->birth.seconds, &values->birth.nanoseconds);
+}
+
 static void typed_path_stat_controls(void) {
     struct peer peer = peer_create();
     dserver_rpc_reply_readonly_filesystem_path_stat_t reply = {0};
@@ -591,6 +607,42 @@ static void typed_path_stat_controls(void) {
     CHECK(typed_path_stat_call(policy, &result) == -ELOOP && !memcmp(&result, prior, sizeof(result)),
         "typed path stat failure preserves caller output");
     drain_request(&peer, dserver_callnum_readonly_filesystem_path_stat, 0, policy);
+    peer_close(&peer);
+}
+
+static void dispatched_path_stat_controls(void) {
+    struct peer peer = peer_create();
+    dserver_rpc_reply_readonly_filesystem_path_stat_dispatch_t reply = {0};
+    reply.header.number = dserver_callnum_readonly_filesystem_path_stat_dispatch;
+    struct darling_recorded_path_stat result = {0};
+    uint32_t route = 99;
+    const uint32_t policy = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN;
+    queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    CHECK(dispatched_path_stat_call(policy, &route, &result) == 0 &&
+        route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE && result.kind == 0 && result.fields.present == 0,
+        "positive native dispatch transports an explicit route and empty metadata");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_path_stat_dispatch, 0, policy);
+    reply.body.route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+    reply.body.kind = DARLING_RECORDED_KIND_SYMLINK; reply.body.present = DARLING_RECORDED_STAT_BASE;
+    reply.body.device = 301; reply.body.inode = 99; reply.body.links = 1; reply.body.block_size = 4096;
+    queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+    CHECK(dispatched_path_stat_call(policy, &route, &result) == 0 &&
+        route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED && result.kind == DARLING_RECORDED_KIND_SYMLINK &&
+        result.fields.inode == 99, "managed route and typed metadata publish together");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_path_stat_dispatch, 0, policy);
+    unsigned char prior[sizeof(result)]; memcpy(prior, &result, sizeof(result));
+    dserver_rpc_reply_readonly_filesystem_path_stat_dispatch_t error = {0};
+    error.header.number = dserver_callnum_readonly_filesystem_path_stat_dispatch; error.header.code = -ENOENT;
+    queue_bytes(&peer, &error, sizeof(error), NULL, 0);
+    CHECK(dispatched_path_stat_call(policy, &route, &result) == -ENOENT &&
+        route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED && !memcmp(&result, prior, sizeof(result)),
+        "managed missing path cannot publish a fallback route or replacement metadata");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_path_stat_dispatch, 0, policy);
+    queue_bytes(&peer, &reply, sizeof(reply), &peer.pipe[1], 1);
+    CHECK(dispatched_path_stat_call(policy, &route, &result) == HOOK_BAD_MESSAGE &&
+        route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED && !memcmp(&result, prior, sizeof(result)),
+        "unexpected descriptor rights preserve both route and metadata");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_path_stat_dispatch, 0, policy);
     peer_close(&peer);
 }
 
@@ -855,7 +907,7 @@ int main(void) {
 #else
     status_controls(); open_controls(); malformed_open_controls(); open_policy_controls(); read_controls();
     malformed_read_controls(); local_bounds(); request_validation(); interrupted_reply_controls();
-    sequential_read_controls(); route_and_seek_controls(); description_and_flags_controls(); regular_stat_controls(); regular_path_stat_controls(); typed_path_stat_controls();
+    sequential_read_controls(); route_and_seek_controls(); description_and_flags_controls(); regular_stat_controls(); regular_path_stat_controls(); typed_path_stat_controls(); dispatched_path_stat_controls();
     native_pipe_controls(); malformed_native_pipe_controls();
     native_pipe_transport_failures();
 #endif
