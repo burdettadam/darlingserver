@@ -1245,6 +1245,110 @@ static void descriptor_state_controls(void) {
     peer_close(&peer);
 }
 
+struct caller_fd_outputs {
+    int writer;
+    uint32_t kind, uid, gid, mode, route, access;
+    uint64_t size, links, revision;
+    struct darling_recorded_path_stat metadata;
+};
+static int caller_fd_call(dserver_callnum_t number, int descriptor, struct caller_fd_outputs* output) {
+    switch (number) {
+        case dserver_callnum_readonly_filesystem_open_at:
+            return dserver_rpc_readonly_filesystem_open_at(descriptor, 2, (const uint8_t*)"x/", 0, 0,
+                &output->writer, &output->kind, &output->uid, &output->gid, &output->mode,
+                &output->size, &output->links, &output->revision);
+        case dserver_callnum_readonly_filesystem_stat_at:
+            return node_stat_call(descriptor, 1, &output->metadata);
+        case dserver_callnum_readonly_filesystem_descriptor_cwd:
+            return dserver_rpc_readonly_filesystem_descriptor_cwd(descriptor, DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR);
+        case dserver_callnum_readonly_filesystem_classify_node:
+            return dserver_rpc_readonly_filesystem_classify_node(descriptor, &output->route, &output->kind, &output->access);
+        default: abort();
+    }
+}
+static unsigned captured_diagnostics;
+static char captured_diagnostic[512];
+static long forced_send_status;
+static void capture_diagnostic(const char* format, va_list arguments) {
+    ++captured_diagnostics;
+    vsnprintf(captured_diagnostic, sizeof(captured_diagnostic), format, arguments);
+}
+static long observed_native_send(int socket, const struct msghdr* message) {
+    ++sent_calls;
+    const long result = sendmsg(socket, message, 0);
+    return result < 0 ? -errno : result;
+}
+static long forced_send(int socket, const struct msghdr* message) {
+    (void)socket; (void)message; ++sent_calls;
+    return forced_send_status;
+}
+static int no_queued_request(struct peer* peer) {
+    unsigned char byte;
+    return recv(peer->sockets[1], &byte, sizeof(byte), MSG_DONTWAIT) < 0 &&
+        (errno == EAGAIN || errno == EWOULDBLOCK);
+}
+static void caller_fd_send_controls(void) {
+    const dserver_callnum_t calls[] = {
+        dserver_callnum_readonly_filesystem_open_at, dserver_callnum_readonly_filesystem_stat_at,
+        dserver_callnum_readonly_filesystem_descriptor_cwd, dserver_callnum_readonly_filesystem_classify_node,
+    };
+    struct peer peer = peer_create();
+    const int closed = fcntl(peer.pipe[1], F_DUPFD_CLOEXEC, 64);
+    require(closed >= 64 && !close(closed), "prepare a closed positive caller descriptor");
+    const unsigned before = fd_count();
+    rpc_test_print = capture_diagnostic;
+    struct caller_fd_outputs prior, output;
+    memset(&prior, 0x5c, sizeof(prior));
+    for (size_t index = 0; index < sizeof(calls) / sizeof(calls[0]); ++index) {
+        memcpy(&output, &prior, sizeof(output));
+        captured_diagnostics = 0; captured_diagnostic[0] = 0; sent_calls = 0;
+        rpc_test_send = observed_native_send;
+        CHECK(caller_fd_call(calls[index], closed, &output) == -EBADF && sent_calls == 1,
+            "a closed positive caller slot reaches one actual SCM_RIGHTS send and returns EBADF");
+        CHECK(!memcmp(&prior, &output, sizeof(output)) && rpc_test_atomic_depth == 0,
+            "closed caller descriptors preserve all outputs and restore the atomic scope");
+        CHECK(captured_diagnostics == 0 && captured_diagnostic[0] == 0,
+            "ordinary closed caller descriptors produce no transport diagnostic output");
+        CHECK(no_queued_request(&peer) && fd_count() == before,
+            "failed caller descriptor capture queues no request and leaves no received rights");
+        dserver_rpc_reply_readonly_filesystem_descriptor_cwd_t ready = {0};
+        ready.header.number = dserver_callnum_readonly_filesystem_descriptor_cwd;
+        queue_bytes(&peer, &ready, sizeof(ready), NULL, 0);
+        CHECK(dserver_rpc_readonly_filesystem_descriptor_cwd(peer.pipe[1], DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR) == 0,
+            "the same transport remains reusable after a closed caller descriptor");
+        drain_request(&peer, ready.header.number, 0, DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR);
+
+        for (int short_send = 0; short_send < 2; ++short_send) {
+            memcpy(&output, &prior, sizeof(output));
+            captured_diagnostics = 0; captured_diagnostic[0] = 0; sent_calls = 0;
+            rpc_test_send = forced_send; forced_send_status = short_send ? 0 : -EIO;
+            CHECK(caller_fd_call(calls[index], peer.pipe[1], &output) == (short_send ? HOOK_COMM_ERROR : -EIO) &&
+                captured_diagnostics == 1 && strstr(captured_diagnostic, short_send ? "BAD SEND LENGTH" : "BAD SEND STATUS"),
+                "other negative sends and incorrect send lengths retain their transport diagnostics and errors");
+            CHECK(sent_calls == 1 && !memcmp(&prior, &output, sizeof(output)) && rpc_test_atomic_depth == 0 &&
+                no_queued_request(&peer) && fd_count() == before,
+                "other send failures preserve outputs, descriptor ownership and atomic cleanup");
+        }
+    }
+    rpc_test_send = observed_native_send;
+    captured_diagnostics = 0; captured_diagnostic[0] = 0; sent_calls = 0;
+    uint32_t route = 77;
+    CHECK(dserver_rpc_readonly_filesystem_classify(closed, &route) == -EBADF && route == 77 &&
+        captured_diagnostics == 1 && strstr(captured_diagnostic, "BAD SEND STATUS") &&
+        sent_calls == 1 && rpc_test_atomic_depth == 0 && no_queued_request(&peer),
+        "an older unannotated input-descriptor call keeps its existing EBADF diagnostic");
+    memcpy(&output, &prior, sizeof(output));
+    captured_diagnostics = 0; captured_diagnostic[0] = 0; sent_calls = 0;
+    hook_socket = closed;
+    CHECK(caller_fd_call(dserver_callnum_readonly_filesystem_classify_node, peer.pipe[1], &output) == -EBADF &&
+        !memcmp(&prior, &output, sizeof(output)) && captured_diagnostics == 0 && sent_calls == 1 &&
+        rpc_test_atomic_depth == 0 && no_queued_request(&peer),
+        "an invalid transport descriptor still fails unchanged when its EBADF diagnostic is suppressed");
+    hook_socket = peer.sockets[0];
+    CHECK(fd_count() == before, "caller descriptor send controls preserve the complete native descriptor inventory");
+    rpc_test_send = NULL; rpc_test_print = NULL; peer_close(&peer);
+}
+
 static void directory_request_validation(void) {
     dserver_rpc_call_readonly_filesystem_open_at_t open = {0};
     open.header.number = dserver_callnum_readonly_filesystem_open_at;
@@ -1324,6 +1428,7 @@ int main(void) {
     native_pipe_controls(); malformed_native_pipe_controls();
     native_pipe_transport_failures();
     node_open_controls(); node_stat_controls(); descriptor_path_controls(); descriptor_state_controls();
+    caller_fd_send_controls();
     directory_request_validation();
 #endif
     CHECK(fd_count() == before, "all bounded generated transport controls restore their original descriptor count");

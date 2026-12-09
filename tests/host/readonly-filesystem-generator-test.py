@@ -26,6 +26,8 @@ library = (generated / 'src/rpc.c').read_text()
 readonly_names = ('status', 'open', 'read_at', 'classify', 'read', 'seek', 'describe', 'set_flags')
 directory_names = ('open_path', 'open_at', 'stat_at', 'descriptor_stat', 'descriptor_cwd',
                    'descriptor_path', 'classify_node', 'descriptor_flags')
+caller_fd_names = tuple('readonly_filesystem_' + name for name in
+                        ('open_at', 'stat_at', 'descriptor_cwd', 'classify_node'))
 readonly_classes = ('Status', 'Open', 'ReadAt', 'Classify', 'Read', 'Seek', 'Describe', 'SetFlags', 'OpenPolicy', 'RegularStat', 'RegularPathStat', 'PathStat', 'PathStatDispatch', 'PathStatCwd', 'Cwd', 'OpenCwd', 'ClassifyDispatch', 'ClassifyOwnedPipe', 'ReadGuest', 'ReadvGuest',
                     'OpenPath', 'OpenAt', 'StatAt', 'DescriptorStat', 'DescriptorCwd',
                     'DescriptorPath', 'ClassifyNode', 'DescriptorFlags')
@@ -105,7 +107,8 @@ class GeneratorControls(unittest.TestCase):
             ['readonly_filesystem_' + name for name in readonly_names] + [
                 'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_regular_stat', 'readonly_filesystem_regular_path_stat', 'readonly_filesystem_path_stat', 'readonly_filesystem_path_stat_dispatch', 'readonly_filesystem_path_stat_cwd', 'readonly_filesystem_cwd', 'readonly_filesystem_open_cwd', 'readonly_filesystem_classify_dispatch', 'readonly_filesystem_classify_owned_pipe', 'readonly_filesystem_read_guest', 'readonly_filesystem_readv_guest'])
         for call in scope['calls'][123:]:
-            self.assertEqual(call[3], scope['BOUNDED_CALL'])
+            expected_flags = scope['BOUNDED_CALL'] | (scope['CALLER_FD_SEND_ERRORS'] if call[0] in caller_fd_names else 0)
+            self.assertEqual(call[3], expected_flags)
             self.assertFalse(any('*' in parameter[1] for group in call[1:3] for parameter in group))
         self.assertIn('uint8_t path[4096];', header)
         self.assertIn('uint8_t data[4096];', header)
@@ -204,7 +207,32 @@ class GeneratorControls(unittest.TestCase):
             with self.subTest(name=call[0]):
                 self.assertEqual(call[1], request)
                 self.assertEqual(call[2], reply)
-                self.assertEqual(call[3], scope['BOUNDED_CALL'])
+                expected_flags = scope['BOUNDED_CALL'] | (scope['CALLER_FD_SEND_ERRORS'] if call[0] in caller_fd_names else 0)
+                self.assertEqual(call[3], expected_flags)
+
+    def test_caller_descriptor_send_errors_are_explicit_and_keep_other_diagnostics(self):
+        self.assertEqual(tuple(call[0] for call in scope['calls']
+                               if (call[3] if len(call) > 3 else 0) & scope['CALLER_FD_SEND_ERRORS']),
+                         caller_fd_names)
+        comparison = 'if (long_status != dserver_rpc_hooks_get_bad_descriptor_status())'
+        self.assertEqual(library.count(comparison), 4)
+        for call in scope['calls']:
+            block = library.split('int dserver_rpc_explicit_' + call[0] + '(', 1)[1].split('\n};', 1)[0]
+            if call[0] in caller_fd_names:
+                self.assertIn(comparison, block)
+            else:
+                self.assertNotIn(comparison, block)
+            self.assertIn('BAD SEND STATUS:', block)
+            self.assertIn('BAD SEND LENGTH:', block)
+
+    def test_caller_descriptor_send_errors_require_bounded_input_rights(self):
+        flags = scope['BOUNDED_CALL'] | scope['CALLER_FD_SEND_ERRORS']
+        self.validate([('descriptor', '@fd')], flags=flags)
+        for request, reply, selected in (
+                ([], [], flags), ([], [('descriptor', '@fd')], flags),
+                ([('descriptor', '@fd')], [], scope['CALLER_FD_SEND_ERRORS'])):
+            with self.subTest(request=request, reply=reply, selected=selected), self.assertRaises(ValueError):
+                self.validate(request, reply, selected)
 
     def test_all_prior_131_schemas_and_layouts_are_unchanged(self):
         # Frozen from aeda684071f268654ea6877ef01f32ea3acfc3e0.

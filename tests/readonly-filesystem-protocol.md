@@ -324,6 +324,18 @@ status-sharing and `F_GETPATH` interface. These operations reuse the existing
 authority, retained path context and native alias ownership; no application
 name or input pathname is used as a compatibility exception.
 
+The four directory operations that directly borrow a caller descriptor
+(`open_at`, `stat_at`, `descriptor_cwd`, and `classify_node`) explicitly mark
+bad-descriptor send errors as ordinary failures. Their generated wrappers
+return the native error without a diagnostic, restore the atomic scope, and
+leave outputs untouched. The transport cannot distinguish a closed input
+descriptor from an invalid transport socket for this error; either still
+fails. No precheck, extra descriptor alias, retry, or wire change is added.
+Real local `SCM_RIGHTS` controls cover closed positive slots, empty peer
+queues, connection reuse, and unchanged diagnostics for other send failures
+and earlier unannotated calls. These are transport controls, not guest-runtime
+qualification.
+
 The final-component policy follows the public
 [Apple open contract](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/open.2.html):
 `O_NOFOLLOW` refuses a symbolic-link target with `ELOOP`. The private policy

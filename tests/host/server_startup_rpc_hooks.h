@@ -46,6 +46,7 @@ static long dserver_rpc_hooks_receive_message(int socket, struct msghdr* message
 static int dserver_rpc_hooks_get_bad_message_status(void) { return -EBADMSG; }
 static int dserver_rpc_hooks_get_communication_error_status(void) { return -ECOMM; }
 static int dserver_rpc_hooks_get_broken_pipe_status(void) { return -EPIPE; }
+static int dserver_rpc_hooks_get_bad_descriptor_status(void) { return -EBADF; }
 static void dserver_rpc_hooks_close_fd(int fd) { close(fd); }
 static int dserver_rpc_hooks_get_socket(void) { return server_startup_rpc_socket; }
 static void dserver_rpc_hooks_printf(const char* format, ...) { (void)format; }

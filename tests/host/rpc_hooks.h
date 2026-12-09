@@ -41,6 +41,7 @@ static long (*rpc_test_send)(int, const struct msghdr*);
 static long (*rpc_test_receive)(int, struct msghdr*);
 static void (*rpc_test_close)(int);
 static void (*rpc_test_push)(int, const struct msghdr*, size_t);
+static void (*rpc_test_print)(const char*, va_list);
 static int rpc_test_atomic_depth;
 
 static pid_t dserver_rpc_hooks_get_pid(void) { return getpid(); }
@@ -62,9 +63,17 @@ static long int dserver_rpc_hooks_receive_message(int socket, struct msghdr* m) 
 static int dserver_rpc_hooks_get_bad_message_status(void) { return HOOK_BAD_MESSAGE; }
 static int dserver_rpc_hooks_get_communication_error_status(void) { return HOOK_COMM_ERROR; }
 static int dserver_rpc_hooks_get_broken_pipe_status(void) { return -32; }
+static int dserver_rpc_hooks_get_bad_descriptor_status(void) { return -EBADF; }
 static void dserver_rpc_hooks_close_fd(int fd) { if (rpc_test_close) rpc_test_close(fd); close(fd); }
 static int dserver_rpc_hooks_get_socket(void) { return hook_socket; }
-static void dserver_rpc_hooks_printf(const char* f, ...) { (void)f; }
+static void dserver_rpc_hooks_printf(const char* f, ...) {
+	if (rpc_test_print) {
+		va_list arguments;
+		va_start(arguments, f);
+		rpc_test_print(f, arguments);
+		va_end(arguments);
+	}
+}
 static void dserver_rpc_hooks_atomic_begin(int* s) { (void)s; ++rpc_test_atomic_depth; }
 static void dserver_rpc_hooks_atomic_end(int* s) { (void)s; --rpc_test_atomic_depth; }
 static int dserver_rpc_hooks_get_interrupt_status(void) { return -4; }

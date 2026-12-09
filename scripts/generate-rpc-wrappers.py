@@ -18,6 +18,7 @@ UNMANAGED_CALL         = 1 << 6
 ALLOW_INTERRUPTIONS    = 1 << 7
 PUSH_UNKNOWN_REPLIES   = 1 << 8
 BOUNDED_CALL          = 1 << 9
+CALLER_FD_SEND_ERRORS  = 1 << 10
 
 # NOTE: in Python 3.7+, we can rely on dictionaries having their items in insertion order.
 #       unfortunately, we can't expect everyone building Darling to have Python 3.7+ installed.
@@ -112,6 +113,12 @@ calls = [
 	#     ancillary descriptors on success, and zero/absent outputs on failure.
 	#     It supplies a basic error reply even when there are output parameters.
 	#     Existing calls do not acquire these stricter matched-runtime rules.
+	#   CALLER_FD_SEND_ERRORS
+	#     a bounded call borrows an input descriptor directly from a caller slot.
+	#     If the native send rejects that slot with the provider's bad-descriptor
+	#     status, return the status without a transport diagnostic. The send may
+	#     also report that status for an invalid transport socket; it still fails.
+	#     All other send diagnostics and descriptor-capture behavior are unchanged.
 	#
 	# TODO: we should probably add a class for these calls (so it's more readable).
 	#       we could even create a DSL (à-la-MIG), but that's probably overkill since
@@ -1212,18 +1219,18 @@ _node_open = [('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length
 _typed_stat = next(call for call in calls if call[0] == 'readonly_filesystem_path_stat')[2]
 calls.append(('readonly_filesystem_open_path', list(_node_open), list(_open_policy[2]), BOUNDED_CALL))
 calls.append(('readonly_filesystem_open_at', [('directory', '@fd')] + list(_node_open),
-    list(_open_policy[2]), BOUNDED_CALL))
+    list(_open_policy[2]), BOUNDED_CALL | CALLER_FD_SEND_ERRORS))
 calls.append(('readonly_filesystem_stat_at', [('directory', '@fd'),
     ('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length'), ('final_symlink', 'uint32_t')],
-    list(_typed_stat), BOUNDED_CALL))
+    list(_typed_stat), BOUNDED_CALL | CALLER_FD_SEND_ERRORS))
 calls.append(('readonly_filesystem_descriptor_stat', [('descriptor', '@fd')],
     list(_typed_stat), BOUNDED_CALL))
 calls.append(('readonly_filesystem_descriptor_cwd', [('descriptor', '@fd'), ('operation', 'uint32_t')],
-    [], BOUNDED_CALL))
+    [], BOUNDED_CALL | CALLER_FD_SEND_ERRORS))
 calls.append(('readonly_filesystem_descriptor_path', [('descriptor', '@fd'), ('capacity', 'uint32_t')],
     [('actual_count', 'uint32_t'), ('path', '@bytes[1024]', 'actual_count', 'capacity')], BOUNDED_CALL))
 calls.append(('readonly_filesystem_classify_node', [('descriptor', '@fd')],
-    [('route', 'uint32_t'), ('kind', 'uint32_t'), ('access', 'uint32_t')], BOUNDED_CALL))
+    [('route', 'uint32_t'), ('kind', 'uint32_t'), ('access', 'uint32_t')], BOUNDED_CALL | CALLER_FD_SEND_ERRORS))
 calls.append(('readonly_filesystem_descriptor_flags', [('descriptor', '@fd'),
     ('operation', 'uint32_t'), ('flags', 'uint32_t')],
     [('kind', 'uint32_t'), ('access', 'uint32_t'), ('flags', 'uint32_t')], BOUNDED_CALL))
@@ -1303,8 +1310,10 @@ def validate_calls(definitions):
 	for call in definitions:
 		flags = call[3] if len(call) >= 4 else 0
 		bounded = (flags & BOUNDED_CALL) != 0
-		if bounded and flags != BOUNDED_CALL:
+		if bounded and flags & ~(BOUNDED_CALL | CALLER_FD_SEND_ERRORS):
 			raise ValueError('Bounded calls must be managed and atomic: ' + call[0])
+		if flags & CALLER_FD_SEND_ERRORS and (not bounded or not any(is_fd(param) for param in call[1])):
+			raise ValueError('Caller descriptor send errors require a bounded input descriptor: ' + call[0])
 		request = {param[0]: param for param in call[1]}
 		for output, parameters in enumerate(call[1:3]):
 			previous = {}
@@ -1525,6 +1534,10 @@ DSERVER_RPC_HOOKS_ATTRIBUTE int dserver_rpc_hooks_get_communication_error_status
 
 #ifndef dserver_rpc_hooks_get_broken_pipe_status
 DSERVER_RPC_HOOKS_ATTRIBUTE int dserver_rpc_hooks_get_broken_pipe_status(void);
+#endif
+
+#ifndef dserver_rpc_hooks_get_bad_descriptor_status
+DSERVER_RPC_HOOKS_ATTRIBUTE int dserver_rpc_hooks_get_bad_descriptor_status(void);
 #endif
 
 #ifndef dserver_rpc_hooks_close_fd
@@ -2227,7 +2240,12 @@ for call in calls:
 	library_source.write("\tif (long_status < 0) {\n")
 	if (flags & ALLOW_INTERRUPTIONS) == 0:
 		library_source.write("\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
-	library_source.write("\t\tdserver_rpc_hooks_printf(\"*** %d:%d: %s: BAD SEND STATUS: %ld ***\\n\", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, long_status);\n")
+	if flags & CALLER_FD_SEND_ERRORS:
+		library_source.write("\t\tif (long_status != dserver_rpc_hooks_get_bad_descriptor_status()) {\n")
+		library_source.write("\t\t\tdserver_rpc_hooks_printf(\"*** %d:%d: %s: BAD SEND STATUS: %ld ***\\n\", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, long_status);\n")
+		library_source.write("\t\t}\n")
+	else:
+		library_source.write("\t\tdserver_rpc_hooks_printf(\"*** %d:%d: %s: BAD SEND STATUS: %ld ***\\n\", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, long_status);\n")
 	library_source.write("\t\treturn (int)long_status;\n")
 	library_source.write("\t}\n\n")
 
