@@ -147,15 +147,34 @@ void nativePathNamespace(const std::string& base, ComponentVolume config) {
 	Task task; Process process(&task.value); auto thread = process.addThread();
 	uint32_t capabilities = 97;
 	okay(process.readonlyFilesystemCapabilities(thread, legacy, capabilities), "negotiate authenticated Legacy dispatch");
-	check(capabilities == DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH &&
+	check(capabilities == (DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH | DSERVER_READONLY_FILESYSTEM_CAP_CWD) &&
 		process.readonlyFilesystemStatus(thread) == -ENXIO,
-		"Legacy advertises only namespace dispatch and retains selected-transport refusal");
+		"Legacy advertises namespace/cwd dispatch and retains selected-transport refusal");
 	ReadonlyDescriptorDisposition route = ReadonlyDescriptorDisposition::Managed;
 	darling_recorded_path_stat output{}; output.kind = 93; output.fields.inode = 94;
 	okay(process.readonlyFilesystemPathStatDispatch(thread, legacy, "relative", PathFinalSymlink::Retain, route, output),
 		"authenticated Legacy relative path dispatch");
 	check(route == ReadonlyDescriptorDisposition::Native && output.kind == 0 && output.fields.inode == 0,
 		"positive Legacy selection returns Native with empty metadata");
+	for (uint32_t request : {DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR,
+        DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR, DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR,
+        DSERVER_READONLY_FILESYSTEM_CWD_NATIVE_ONLY}) {
+        route = ReadonlyDescriptorDisposition::Managed;
+        const std::string path = request <= DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR ? "relative" : "";
+        check(process.readonlyFilesystemCwd(thread, legacy, request, path, route) == 0 &&
+            route == ReadonlyDescriptorDisposition::Native,
+            "real Legacy owner positively selects native cwd operation without a development attachment");
+    }
+    route = ReadonlyDescriptorDisposition::Managed;
+    check(process.readonlyFilesystemCwd(thread, legacy, 99, "", route) == -EINVAL &&
+        process.readonlyFilesystemCwd(thread, legacy, DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR, "x", route) == -EINVAL &&
+        process.readonlyFilesystemCwd(thread, legacy, DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR, "", route) == -EINVAL &&
+        route == ReadonlyDescriptorDisposition::Managed,
+        "invalid cwd operations and path shapes preserve the caller route");
+    okay(process.readonlyFilesystemPathStatCwd(thread, legacy, "relative", PathFinalSymlink::Follow, route, output),
+        "cwd-aware stat also requires explicit Legacy selection");
+    check(route == ReadonlyDescriptorDisposition::Native && output.kind == 0,
+        "cwd-aware Native result supplies no managed metadata");
 	StartupFilesystem retained(std::move(legacy));
 	route = ReadonlyDescriptorDisposition::Managed; output.kind = 93;
 	check(process.readonlyFilesystemPathStatDispatch(thread, legacy, "/missing", PathFinalSymlink::Follow, route, output) == -ENXIO &&
@@ -185,6 +204,46 @@ void nativePathNamespace(const std::string& base, ComponentVolume config) {
 		route == ReadonlyDescriptorDisposition::Managed && output.kind == 93,
 		"detached development state cannot manufacture positive native provenance");
 	okay(authority.close(), "close native conflict authority");
+}
+
+void retainedCwdPublication(const std::string& base, ComponentVolume config) {
+    Fixture fixture(base, "cwd-publication");
+    fixture.dir("first"); fixture.dir("first/nested"); fixture.file("first/nested/value", "FIRST");
+    fixture.dir("second"); fixture.dir("second/nested"); fixture.file("second/nested/value", "SECOND");
+    FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "cwd publication authority");
+    Task task; Process process(&task.value); auto thread = process.addThread();
+    okay(process.attachDevelopmentFilesystem(context(authority), 0022), "cwd publication attachment");
+    okay(process.developmentFilesystemChdir(thread, "/first"), "initial retained cwd");
+    ProcessOperation captured;
+    okay(process._selectDevelopmentFilesystem(thread, nullptr, captured), "capture cwd with operation credentials");
+    okay(process.developmentFilesystemChdir(thread, "/second"), "change cwd after entry snapshot");
+    okay(process._changeFilesystemDirectory(captured, "nested", false, nullptr, false),
+        "concurrent chdir resolves from its retained entry snapshot");
+    DevelopmentHandle value;
+    okay(process.developmentFilesystemOpen(thread, "value", DataAccess::Read, false, value), "inspect committed retained cwd");
+    check(readHandle(process, thread, value) == "FIRST", "last commit does not combine a new cwd with an old pathname selection");
+    closeHandle(process, thread, value);
+    captured = {};
+    okay(process._selectDevelopmentFilesystem(thread, nullptr, captured), "capture cwd before image epoch change");
+    ++process._lastExecAttempt;
+    check(process._changeFilesystemDirectory(captured, "/second", false, nullptr, false) == -ESTALE &&
+        process._clearFilesystemThreadDirectory(captured, false) == -ESTALE,
+        "replaced image epoch prevents cwd publication and thread reset");
+    captured = {};
+    okay(process._selectDevelopmentFilesystem(thread, nullptr, captured), "capture cwd before Thread retirement");
+    thread->_dead = true;
+    check(process._changeFilesystemDirectory(captured, "/second", false, nullptr, false) == -ESRCH &&
+        process._clearFilesystemThreadDirectory(captured, false) == -ESRCH,
+        "dead authenticated Thread cannot publish cwd or clear an override");
+    thread->_dead = false;
+    check(process._changeFilesystemDirectory(captured, "/second", false, nullptr, true) == -EOPNOTSUPP &&
+        process._clearFilesystemThreadDirectory(captured, true) == -EOPNOTSUPP,
+        "shared cwd helpers cannot invent selected startup admission");
+    okay(process.developmentFilesystemOpen(thread, "value", DataAccess::Read, false, value), "inspect cwd after refused publication");
+    check(readHandle(process, thread, value) == "FIRST", "every refused cwd publication preserves the retained anchor");
+    closeHandle(process, thread, value); captured = {};
+    okay(process.detachDevelopmentFilesystem(), "retire cwd publication attachment");
+    okay(authority.close(), "close cwd publication authority");
 }
 
 void readonlyTransportRefusals(const std::string& base, ComponentVolume config) {
@@ -1251,6 +1310,7 @@ int main(int argc, char** argv) {
 		for (auto profile : {NativeHandleProfile::Export, NativeHandleProfile::IdentityOnly}) {
 			auto config = volume(); config.handleProfile = profile;
 			nativePathNamespace(argv[1], config);
+			retainedCwdPublication(argv[1], config);
 			readonlyTransportRefusals(argv[1], config);
 			readonlyClassification(argv[1], config);
 			readonlyPreparedPublication(argv[1], config);

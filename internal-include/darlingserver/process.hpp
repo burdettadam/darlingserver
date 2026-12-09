@@ -228,7 +228,16 @@ namespace DarlingServer {
 			const StartupFilesystem& startup, Filesystem::ReadonlyDescriptorDisposition& route);
 		int _readonlyFilesystemPathStat(const std::shared_ptr<Thread>& thread,
 			const std::string& path, Filesystem::PathFinalSymlink finalSymlink, bool regularOnly,
-			darling_recorded_path_stat& output);
+			darling_recorded_path_stat& output, bool allowRelative = false);
+		int _readonlyFilesystemPathStatDispatch(const std::shared_ptr<Thread>& thread,
+			const StartupFilesystem& startup, const std::string& path,
+			Filesystem::PathFinalSymlink finalSymlink,
+			Filesystem::ReadonlyDescriptorDisposition& route, darling_recorded_path_stat& output,
+			bool allowRelative);
+		int _changeFilesystemDirectory(const Filesystem::ProcessOperation& operation,
+			const std::string& path, bool threadOnly, const Filesystem::RecordedReference* directory,
+			bool readonly);
+		int _clearFilesystemThreadDirectory(const Filesystem::ProcessOperation& operation, bool readonly);
 		int _selectReadonlyFilesystem(const std::shared_ptr<Thread>& thread,
 			const InertPipe::WriterIdentity* writer, Filesystem::ProcessOperation& output);
 		int _selectReadonlyFilesystemDescriptor(const std::shared_ptr<Thread>& thread, int descriptor,
@@ -489,6 +498,13 @@ namespace DarlingServer {
 			const StartupFilesystem& startup, const std::string& path,
 			Filesystem::PathFinalSymlink finalSymlink,
 			Filesystem::ReadonlyDescriptorDisposition& route, darling_recorded_path_stat& output);
+		int readonlyFilesystemPathStatCwd(const std::shared_ptr<Thread>& thread,
+			const StartupFilesystem& startup, const std::string& path,
+			Filesystem::PathFinalSymlink finalSymlink,
+			Filesystem::ReadonlyDescriptorDisposition& route, darling_recorded_path_stat& output);
+		int readonlyFilesystemCwd(const std::shared_ptr<Thread>& thread,
+			const StartupFilesystem& startup, uint32_t operation, const std::string& path,
+			Filesystem::ReadonlyDescriptorDisposition& route);
 		int readonlyFilesystemSetStatusFlags(const std::shared_ptr<Thread>& thread, int capturedWriter,
 			Filesystem::DescriptionFlags flags);
 		// Server-created blocking native pipe, with CLOEXEC endpoint ownership

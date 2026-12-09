@@ -1170,6 +1170,15 @@ calls.append(('readonly_filesystem_path_stat', [
 calls.append(('readonly_filesystem_path_stat_dispatch', list(calls[-1][1]),
 	[('route', 'uint32_t')] + list(calls[-1][2]), BOUNDED_CALL))
 
+# Opt-in cwd contract: old dispatchers cannot acquire relative-path semantics.
+calls.append(('readonly_filesystem_path_stat_cwd', list(calls[-1][1]),
+	list(calls[-1][2]), BOUNDED_CALL))
+calls.append(('readonly_filesystem_cwd', [
+	('operation', 'uint32_t'),
+	('path_length', 'uint32_t'),
+	('path', '@bytes[4096]', 'path_length'),
+], [('route', 'uint32_t')], BOUNDED_CALL))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',

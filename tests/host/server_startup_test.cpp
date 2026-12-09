@@ -643,11 +643,63 @@ int readonlyDispatchedPathStat(const std::string& path, uint32_t policy, uint32_
         &values.birth.seconds, &values.birth.nanoseconds);
 }
 
+int readonlyCwdPathStat(const std::string& path, uint32_t policy, uint32_t& route, darling_recorded_path_stat& result) {
+    auto& values = result.fields;
+    return dserver_rpc_readonly_filesystem_path_stat_cwd(static_cast<uint32_t>(path.size()),
+        reinterpret_cast<const uint8_t*>(path.data()), policy, &route, &result.kind,
+        &values.present, &values.device, &values.inode, &values.links, &values.size,
+        &values.blocks512, &values.block_size, &values.uid, &values.gid,
+        &values.permissions, &values.flags, &values.generation,
+        &values.access.seconds, &values.access.nanoseconds, &values.modification.seconds,
+        &values.modification.nanoseconds, &values.change.seconds, &values.change.nanoseconds,
+        &values.birth.seconds, &values.birth.nanoseconds);
+}
+
+int readonlyCwd(uint32_t operation, const std::string& path, uint32_t& route) {
+    return dserver_rpc_readonly_filesystem_cwd(operation, static_cast<uint32_t>(path.size()),
+        reinterpret_cast<const uint8_t*>(path.data()), &route);
+}
+void readonlyCwdControls() {
+    uint32_t route = UINT32_MAX;
+    darling_recorded_path_stat observed{};
+    okay(readonlyCwd(DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR, "/private", route),
+        "actual authenticated Process chdir");
+    require(route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED, "Process chdir selects only managed authority");
+    okay(readonlyCwdPathStat("config", DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, route, observed),
+        "actual selected relative stat after chdir");
+    require(route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED && observed.fields.inode == selectedRegularStat.inode &&
+        observed.fields.device == selectedRegularStat.device && observed.fields.permissions == 0,
+        "relative path shares recorded identity with the already qualified descriptor");
+    okay(readonlyCwd(DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR, "/", route), "actual Thread cwd override");
+    okay(readonlyCwd(DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR, "/private", route), "change Process cwd under Thread override");
+    route = UINT32_MAX;
+    require(readonlyCwdPathStat("config", DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, route, observed) == -ENOENT &&
+        route == UINT32_MAX && observed.fields.inode == selectedRegularStat.inode,
+        "Process chdir preserves the calling Thread override and failed metadata outputs");
+    okay(readonlyCwdPathStat("private/config", DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, route, observed),
+        "Thread override is the relative lookup anchor");
+    okay(readonlyCwd(DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR, "", route), "clear actual Thread cwd override");
+    okay(readonlyCwdPathStat("config", DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, route, observed),
+        "cleared Thread override resumes Process cwd");
+    route = UINT32_MAX;
+    require(readonlyCwd(DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR, "/private/config", route) == -ENOTDIR &&
+        readonlyCwd(DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR, "/private/missing", route) == -ENOENT &&
+        readonlyCwd(DSERVER_READONLY_FILESYSTEM_CWD_NATIVE_ONLY, "", route) == -EOPNOTSUPP && route == UINT32_MAX,
+        "invalid cwd and unsupported native-only operations preserve the managed selection");
+    okay(readonlyCwdPathStat("config", DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, route, observed),
+        "failed cwd changes retain the previous real anchor");
+    okay(readonlyCwd(DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR, "..", route), "relative parent chdir uses retained directory");
+    okay(readonlyCwdPathStat("config-link", DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN, route, observed),
+        "relative literal symlink metadata after parent chdir");
+    require(route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED && observed.kind == DARLING_RECORDED_KIND_SYMLINK,
+        "relative lstat preserves explicit final-component policy");
+}
+
 FD readonlyClientControls() {
     uint32_t version = 0, path = 0, count = 0, capabilities = 0;
     okay(dserver_rpc_readonly_filesystem_status(&version, &path, &count, &capabilities),
         "actual generated selected transport status");
-    require(version == 1 && path == 4096 && count == 4096 && capabilities == 16383,
+    require(version == 1 && path == 4096 && count == 4096 && capabilities == 32767,
         "selected read-only protocol advertises the implemented regular-stat operation");
     readonlyOpenPolicyControls();
     auto lease = readonlyOpenConfiguration();
@@ -709,6 +761,7 @@ FD readonlyClientControls() {
         dispatchedRoute, dispatched) == -EOPNOTSUPP && dispatchedRoute == UINT32_MAX &&
         dispatched.kind == dispatchedBefore.kind && dispatched.fields.inode == dispatchedBefore.fields.inode,
         "selected missing and unsupported relative paths never publish a native fallback route");
+    readonlyCwdControls();
     auto beforePathStat = pathStat;
     require(readonlyPathStat("/private/missing", pathStat) == -ENOENT &&
         pathStat.inode == beforePathStat.inode && pathStat.uid == beforePathStat.uid,
@@ -1049,6 +1102,11 @@ int reap(pid_t pid) {
             require(readonlyDispatchedPathStat("/private/config", DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW,
                 foreignRoute, foreignStat) == -ENXIO && foreignRoute == UINT32_MAX && foreignStat.kind == 93,
                 "unselected foreign Process cannot turn namespace refusal into native fallback");
+            uint32_t cwdRoute = UINT32_MAX; darling_recorded_path_stat foreignPath{};
+            require(readonlyCwd(DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR, "/private", cwdRoute) == -ENXIO &&
+                readonlyCwdPathStat("private/config", DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW,
+                    cwdRoute, foreignPath) == -ENXIO && cwdRoute == UINT32_MAX,
+                "foreign native Process cannot acquire cwd authority or a relative stat route");
             uint32_t version = 97, path = 98, count = 99, capabilities = 100;
             require(dserver_rpc_readonly_filesystem_status(&version, &path, &count, &capabilities) == -ENXIO &&
                 version == 97 && path == 98 && count == 99 && capabilities == 100,
@@ -1200,7 +1258,7 @@ void observer(Server* server, pid_t clientPid, int control) {
             require(std::chrono::steady_clock::now() < deadline, "real process/thread death retirement is bounded");
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"actual_server_constructor\":true,\"actual_server_loop\":true,\"actual_dtape_runtime\":true,\"generated_rpc_checkin\":true,\"kernel_authenticated_client\":true,\"actual_process_thread\":true,\"generated_rpc_credentials\":true,\"private_mode_denial\":true,\"retained_description_read\":true,\"repeat_checkin_preserved_state\":true,\"foreign_native_process_refused\":true,\"saved_id_restore\":true,\"native_backing_access_denied\":true,\"internal_filesystem_observer\":true,\"client_reaped\":true,\"client_status\":0,\"registries_retired\":true,\"server_teardown_by_supervisor\":true,\"production_startup\":false,\"runtime_admitted\":false,\"darwin_guest_qualified\":false,\"launchd_qualified\":false,\"readonly_transport\":{\"format\":4,\"protocol_version\":1,\"path_maximum\":4095,\"read_limit\":4096,\"capabilities\":16383,\"generated_status_open_read_at\":true,\"generated_explicit_open_policy\":true,\"final_symlink_refusal\":true,\"prefix_symlink_traversal\":true,\"open_policy_failure_outputs_preserved\":true,\"native_adapter_open_policy\":true,\"recorded_metadata\":true,\"inert_writer_only\":true,\"bounded_positional_bytes\":true,\"failure_outputs_preserved\":true,\"native_dup_close_lifetime\":true,\"descriptor_reuse_refused\":true,\"wrong_kernel_objects_refused\":true,\"queued_writer_retained\":true,\"last_close_reader_retired\":true,\"foreign_process_refused\":true,\"credential_drop_retained_read\":true,\"repeat_checkin_retained_lease\":true,\"saved_id_fresh_open\":true,\"native_and_macho_exec_refused\":true,\"exec_refusal_preserved_lease\":true,\"process_death_revoked\":true,\"generated_read_seek_describe_set_flags\":true,\"sequential_bytes_and_shared_cursor\":true,\"positional_read_preserved_cursor\":true,\"seek_bounds_and_output_preserved\":true,\"recorded_description_metadata\":true,\"shared_status_flags\":true,\"native_descriptor_classification\":true,\"unknown_fifo_terminal_refusal\":true,\"classification_reuse_and_alias\":true,\"rejected_operations_preserve_state\":true,\"native_dormant_adapter_chain\":true,\"adapter_pinned_native_fallback\":true,\"adapter_terminal_refusal\":true,\"native_counted_positional_delivery\":true,\"native_partial_delivery_preserves_cursor\":true,\"native_guest_memory_refusals\":true,\"generated_native_pipe_create\":true,\"owned_native_pipe_classification\":true,\"native_pipe_alias_and_reuse\":true,\"native_pipe_endpoint_semantics\":true,\"native_pipe_foreign_refused\":true,\"native_pipe_process_retirement\":true,\"public_native_pipe_abi\":false,\"public_darwin_fd_abi\":false,\"public_sequential_read_qualified\":false,\"public_guest_memory_delivery\":false,\"fork_exec_inheritance\":false,\"authenticated_path_dispatch\":true,\"authenticated_regular_stat\":true,\"protected_selection_reporting\":true,\"backing_observation_stat_fields\":true,\"stat_query_preserves_description\":true,\"regular_stat\":{\"selection_format\":2,\"source\":\"backing-observation\",\"present\":%u,\"device\":%d,\"inode\":%llu,\"links\":%llu,\"size\":%llu,\"blocks512\":%llu,\"block_size\":%llu,\"uid\":%u,\"gid\":%u,\"permissions\":%u,\"flags\":%u,\"generation\":%u,\"access\":{\"seconds\":%lld,\"nanoseconds\":%d},\"modification\":{\"seconds\":%lld,\"nanoseconds\":%d},\"change\":{\"seconds\":%lld,\"nanoseconds\":%d},\"birth\":{\"seconds\":%lld,\"nanoseconds\":%d}}}}}\n", checks.load(), selectedRegularStat.present, selectedRegularStat.device, static_cast<unsigned long long>(selectedRegularStat.inode), static_cast<unsigned long long>(selectedRegularStat.links), static_cast<unsigned long long>(selectedRegularStat.size), static_cast<unsigned long long>(selectedRegularStat.blocks512), static_cast<unsigned long long>(selectedRegularStat.block_size), selectedRegularStat.uid, selectedRegularStat.gid, selectedRegularStat.permissions, selectedRegularStat.flags, selectedRegularStat.generation, static_cast<long long>(selectedRegularStat.access.seconds), selectedRegularStat.access.nanoseconds, static_cast<long long>(selectedRegularStat.modification.seconds), selectedRegularStat.modification.nanoseconds, static_cast<long long>(selectedRegularStat.change.seconds), selectedRegularStat.change.nanoseconds, static_cast<long long>(selectedRegularStat.birth.seconds), selectedRegularStat.birth.nanoseconds);
+        printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"actual_server_constructor\":true,\"actual_server_loop\":true,\"actual_dtape_runtime\":true,\"generated_rpc_checkin\":true,\"kernel_authenticated_client\":true,\"actual_process_thread\":true,\"generated_rpc_credentials\":true,\"private_mode_denial\":true,\"retained_description_read\":true,\"repeat_checkin_preserved_state\":true,\"foreign_native_process_refused\":true,\"saved_id_restore\":true,\"native_backing_access_denied\":true,\"internal_filesystem_observer\":true,\"client_reaped\":true,\"client_status\":0,\"registries_retired\":true,\"server_teardown_by_supervisor\":true,\"production_startup\":false,\"runtime_admitted\":false,\"darwin_guest_qualified\":false,\"launchd_qualified\":false,\"readonly_transport\":{\"format\":4,\"protocol_version\":1,\"path_maximum\":4095,\"read_limit\":4096,\"capabilities\":32767,\"generated_status_open_read_at\":true,\"generated_explicit_open_policy\":true,\"final_symlink_refusal\":true,\"prefix_symlink_traversal\":true,\"open_policy_failure_outputs_preserved\":true,\"native_adapter_open_policy\":true,\"recorded_metadata\":true,\"inert_writer_only\":true,\"bounded_positional_bytes\":true,\"failure_outputs_preserved\":true,\"native_dup_close_lifetime\":true,\"descriptor_reuse_refused\":true,\"wrong_kernel_objects_refused\":true,\"queued_writer_retained\":true,\"last_close_reader_retired\":true,\"foreign_process_refused\":true,\"credential_drop_retained_read\":true,\"repeat_checkin_retained_lease\":true,\"saved_id_fresh_open\":true,\"native_and_macho_exec_refused\":true,\"exec_refusal_preserved_lease\":true,\"process_death_revoked\":true,\"generated_read_seek_describe_set_flags\":true,\"sequential_bytes_and_shared_cursor\":true,\"positional_read_preserved_cursor\":true,\"seek_bounds_and_output_preserved\":true,\"recorded_description_metadata\":true,\"shared_status_flags\":true,\"native_descriptor_classification\":true,\"unknown_fifo_terminal_refusal\":true,\"classification_reuse_and_alias\":true,\"rejected_operations_preserve_state\":true,\"native_dormant_adapter_chain\":true,\"adapter_pinned_native_fallback\":true,\"adapter_terminal_refusal\":true,\"native_counted_positional_delivery\":true,\"native_partial_delivery_preserves_cursor\":true,\"native_guest_memory_refusals\":true,\"generated_native_pipe_create\":true,\"owned_native_pipe_classification\":true,\"native_pipe_alias_and_reuse\":true,\"native_pipe_endpoint_semantics\":true,\"native_pipe_foreign_refused\":true,\"native_pipe_process_retirement\":true,\"public_native_pipe_abi\":false,\"public_darwin_fd_abi\":false,\"public_sequential_read_qualified\":false,\"public_guest_memory_delivery\":false,\"fork_exec_inheritance\":false,\"authenticated_cwd_path_stat\":true,\"authenticated_path_dispatch\":true,\"authenticated_regular_stat\":true,\"protected_selection_reporting\":true,\"backing_observation_stat_fields\":true,\"stat_query_preserves_description\":true,\"regular_stat\":{\"selection_format\":2,\"source\":\"backing-observation\",\"present\":%u,\"device\":%d,\"inode\":%llu,\"links\":%llu,\"size\":%llu,\"blocks512\":%llu,\"block_size\":%llu,\"uid\":%u,\"gid\":%u,\"permissions\":%u,\"flags\":%u,\"generation\":%u,\"access\":{\"seconds\":%lld,\"nanoseconds\":%d},\"modification\":{\"seconds\":%lld,\"nanoseconds\":%d},\"change\":{\"seconds\":%lld,\"nanoseconds\":%d},\"birth\":{\"seconds\":%lld,\"nanoseconds\":%d}}}}}\n", checks.load(), selectedRegularStat.present, selectedRegularStat.device, static_cast<unsigned long long>(selectedRegularStat.inode), static_cast<unsigned long long>(selectedRegularStat.links), static_cast<unsigned long long>(selectedRegularStat.size), static_cast<unsigned long long>(selectedRegularStat.blocks512), static_cast<unsigned long long>(selectedRegularStat.block_size), selectedRegularStat.uid, selectedRegularStat.gid, selectedRegularStat.permissions, selectedRegularStat.flags, selectedRegularStat.generation, static_cast<long long>(selectedRegularStat.access.seconds), selectedRegularStat.access.nanoseconds, static_cast<long long>(selectedRegularStat.modification.seconds), selectedRegularStat.modification.nanoseconds, static_cast<long long>(selectedRegularStat.change.seconds), selectedRegularStat.change.nanoseconds, static_cast<long long>(selectedRegularStat.birth.seconds), selectedRegularStat.birth.nanoseconds);
         fflush(stdout);
         // Main continues the real Server loop. The external VM supervisor owns
         // its pidfd, bounded termination, process reap, namespace and GC checks.

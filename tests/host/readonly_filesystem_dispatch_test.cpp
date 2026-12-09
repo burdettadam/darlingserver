@@ -95,7 +95,7 @@ struct Process {
             const StartupFilesystem&, uint32_t& capabilities) {
         ++statusCalls; observedThread = thread; throwRequested();
         capabilities = route == Filesystem::ReadonlyDescriptorDisposition::Native ?
-            DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH : DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
+            (DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH | DSERVER_READONLY_FILESYSTEM_CAP_CWD) : DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
         return statusCode;
     }
     int readonlyFilesystemOpen(const std::shared_ptr<Thread>& thread, const std::string& path,
@@ -188,6 +188,19 @@ struct Process {
         selectedRoute = route;
         return readonlyFilesystemPathStat(thread, path, policy, result);
     }
+    int readonlyFilesystemPathStatCwd(const std::shared_ptr<Thread>& thread,
+            const StartupFilesystem& startup, const std::string& path, Filesystem::PathFinalSymlink policy,
+            Filesystem::ReadonlyDescriptorDisposition& selectedRoute, darling_recorded_path_stat& result) {
+        return readonlyFilesystemPathStatDispatch(thread, startup, path, policy, selectedRoute, result);
+    }
+    int cwdCode = 0;
+    unsigned cwdCalls = 0;
+    uint32_t observedCwdOperation = 0;
+    int readonlyFilesystemCwd(const std::shared_ptr<Thread>& thread, const StartupFilesystem&,
+            uint32_t operation, const std::string& path, Filesystem::ReadonlyDescriptorDisposition& result) {
+        ++cwdCalls; observedThread = thread; observedCwdOperation = operation; observedPath = path;
+        throwRequested(); result = route; return cwdCode;
+    }
     int readonlyFilesystemSetStatusFlags(const std::shared_ptr<Thread>& thread, int writer,
             Filesystem::DescriptionFlags flags) {
         ++flagsCalls; observedThread = thread; observedWriter = writer; throwRequested();
@@ -226,7 +239,7 @@ struct NullLog {
 struct Call {
     enum class Number { ReadonlyFilesystemStatus, ReadonlyFilesystemOpen, ReadonlyFilesystemReadAt,
         ReadonlyFilesystemClassify, ReadonlyFilesystemRead, ReadonlyFilesystemSeek,
-        ReadonlyFilesystemDescribe, ReadonlyFilesystemSetFlags, NativePipeCreate, ReadonlyFilesystemOpenPolicy, ReadonlyFilesystemRegularStat, ReadonlyFilesystemRegularPathStat, ReadonlyFilesystemPathStat, ReadonlyFilesystemPathStatDispatch };
+        ReadonlyFilesystemDescribe, ReadonlyFilesystemSetFlags, NativePipeCreate, ReadonlyFilesystemOpenPolicy, ReadonlyFilesystemRegularStat, ReadonlyFilesystemRegularPathStat, ReadonlyFilesystemPathStat, ReadonlyFilesystemPathStatDispatch, ReadonlyFilesystemPathStatCwd, ReadonlyFilesystemCwd };
     std::weak_ptr<Thread> _thread;
     Address _replyAddress;
     dserver_rpc_callhdr_t _header;
@@ -250,6 +263,8 @@ struct Call {
     class ReadonlyFilesystemRegularPathStat;
     class ReadonlyFilesystemPathStat;
     class ReadonlyFilesystemPathStatDispatch;
+    class ReadonlyFilesystemPathStatCwd;
+    class ReadonlyFilesystemCwd;
     class ReadonlyFilesystemSetFlags;
     class NativePipeCreate;
 };
@@ -448,7 +463,7 @@ static void basicAndMissingThread() {
         "a pending-call status refusal publishes no successful capability values");
     status->processCall(); auto available = reply<dserver_rpc_reply_readonly_filesystem_status_t>();
     CHECK(available.header.code == 0 && available.body.protocol_version == 1 && available.body.path_capacity == 4096 &&
-        available.body.read_limit == 4096 && available.body.capabilities == 16383,
+        available.body.read_limit == 4096 && available.body.capabilities == 32767,
         "the actual status handler publishes transport availability only after the Process operation succeeds");
     fixture.process->observedThread.reset(); fixture.thread.reset();
     open->processCall(); expectOpenError(-ESRCH, "a vanished managed Thread cannot perform an open");
@@ -669,8 +684,8 @@ static void namespacePathStatDispatch() {
     auto status = construct<Call::ReadonlyFilesystemStatus>(fixture.thread, statusRequest);
     status->processCall();
     auto available = reply<dserver_rpc_reply_readonly_filesystem_status_t>();
-    CHECK(available.header.code == 0 && available.body.capabilities == DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH,
-        "Legacy negotiation advertises only namespace dispatch without managed descriptor capabilities");
+    CHECK(available.header.code == 0 && available.body.capabilities == (DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH | DSERVER_READONLY_FILESYSTEM_CAP_CWD),
+        "Legacy negotiation advertises namespace and cwd dispatch without managed descriptor capabilities");
     fixture.process->route = Filesystem::ReadonlyDescriptorDisposition::Managed;
     dserver_rpc_call_readonly_filesystem_path_stat_dispatch_t request{};
     request.header.number = dserver_callnum_readonly_filesystem_path_stat_dispatch;
@@ -704,6 +719,63 @@ static void namespacePathStatDispatch() {
     expectEmptyError<dserver_rpc_reply_readonly_filesystem_path_stat_dispatch_t>(-EINVAL,
         "path dispatch rejects unsupported policy before backend entry");
     CHECK(fixture.process->statCalls == 4, "path dispatch performs no retries or invalid-policy lookup");
+}
+static void cwdDispatch() {
+    Fixture fixture;
+    dserver_rpc_call_readonly_filesystem_cwd_t request{};
+    request.header.number = dserver_callnum_readonly_filesystem_cwd;
+    request.body.operation = DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR;
+    request.body.path_length = 2; std::memcpy(request.body.path, "x/", 2);
+    auto change = construct<Call::ReadonlyFilesystemCwd>(fixture.thread, request);
+    change->processCall();
+    auto result = reply<dserver_rpc_reply_readonly_filesystem_cwd_t>();
+    CHECK(result.header.code == 0 && result.body.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED &&
+        fixture.process->observedCwdOperation == DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR &&
+        fixture.process->observedPath == "x/" && fixture.process->observedThread == fixture.thread,
+        "cwd dispatch preserves path bytes and uses the authenticated Thread");
+    fixture.process->cwdCode = -EACCES; change->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_cwd_t>(-EACCES,
+        "cwd dispatch permission error has an empty reply without native fallback");
+    fixture.process->cwdCode = 0;
+    fixture.process->route = Filesystem::ReadonlyDescriptorDisposition::Native;
+    change->processCall(); result = reply<dserver_rpc_reply_readonly_filesystem_cwd_t>();
+    CHECK(result.header.code == 0 && result.body.route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE,
+        "cwd dispatch returns Native only as a successful backend result");
+    fixture.process->route = static_cast<Filesystem::ReadonlyDescriptorDisposition>(99);
+    change->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_cwd_t>(-EIO, "unknown cwd route is terminal");
+    for (uint32_t operation : {UINT32_C(0), UINT32_C(99), DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR,
+            DSERVER_READONLY_FILESYSTEM_CWD_NATIVE_ONLY}) {
+        request.body.operation = operation;
+        auto invalid = construct<Call::ReadonlyFilesystemCwd>(fixture.thread, request);
+        invalid->processCall();
+        expectEmptyError<dserver_rpc_reply_readonly_filesystem_cwd_t>(-EINVAL,
+            "cwd operation or unexpected path refuses before the backend");
+    }
+    CHECK(fixture.process->cwdCalls == 4, "invalid cwd requests never enter the backend");
+    request.body.operation = DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR;
+    request.body.path_length = 0; std::memset(request.body.path, 0, sizeof(request.body.path));
+    fixture.process->route = Filesystem::ReadonlyDescriptorDisposition::Managed;
+    auto clear = construct<Call::ReadonlyFilesystemCwd>(fixture.thread, request);
+    clear->processCall(); result = reply<dserver_rpc_reply_readonly_filesystem_cwd_t>();
+    CHECK(result.header.code == 0 && result.body.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED &&
+        fixture.process->observedPath.empty(), "thread override clear carries no invented directory operand");
+    fixture.thread->failDelivery = true;
+    bool threw = false;
+    try { clear->processCall(); } catch (const std::runtime_error&) { threw = true; }
+    CHECK(threw && fixture.process->cwdCalls == 6, "lost cwd reply does not replay the committed operation");
+    fixture.thread->failDelivery = false;
+
+    dserver_rpc_call_readonly_filesystem_path_stat_cwd_t stat{};
+    stat.header.number = dserver_callnum_readonly_filesystem_path_stat_cwd;
+    stat.body.path_length = 2; std::memcpy(stat.body.path, "x/", 2);
+    stat.body.final_symlink = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW;
+    fixture.process->kind = DARLING_RECORDED_KIND_DIRECTORY;
+    auto inspect = construct<Call::ReadonlyFilesystemPathStatCwd>(fixture.thread, stat);
+    inspect->processCall(); auto metadata = reply<dserver_rpc_reply_readonly_filesystem_path_stat_cwd_t>();
+    CHECK(metadata.header.code == 0 && metadata.body.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED &&
+        metadata.body.kind == DARLING_RECORDED_KIND_DIRECTORY && fixture.process->observedPath == "x/",
+        "cwd-aware dispatch forwards relative text to the distinct authenticated operation");
 }
 static void committedReplyFailure() {
     Fixture fixture;
@@ -828,7 +900,7 @@ int main() {
     for (int failure : {1, 2, 3}) replyFailureOwnership(false, failure);
     for (int failure : {1, 3}) replyFailureOwnership(true, failure);
     sequentialDispatch(); classificationDispatch(); seekDispatch(); descriptionAndFlagsDispatch(); regularStatDispatch(); regularPathStatDispatch(); typedPathStatDispatch(); namespacePathStatDispatch();
-    committedReplyFailure(); nextBasicAndMissingThread();
+    cwdDispatch(); committedReplyFailure(); nextBasicAndMissingThread();
     nativePipeDispatch(); nativePipeReplyFailures();
     CHECK(fdCount() == before, "all actual Message/generated dispatch controls restore their descriptor count");
     std::printf("readonly filesystem dispatch controls: %u checks, %u failures\n", checks, failures);

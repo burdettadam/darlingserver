@@ -327,20 +327,31 @@ int DarlingServer::Process::developmentFilesystemChdir(const std::shared_ptr<Thr
 	ProcessOperation operation;
 	const bool relativeDirectory = directory && (path.empty() || path.front() != '/');
 	if (int error = _selectDevelopmentFilesystem(thread, relativeDirectory ? directory : nullptr, operation); error) return error;
+	return _changeFilesystemDirectory(operation, path, threadOnly, relativeDirectory ? &operation.object : nullptr, false);
+}
+
+// Shared retained-directory implementation for development and selected callers.
+// chdir(2): resolve with search permission and preserve cwd on failure.
+// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/chdir.2.html
+// Concurrent changes may resolve from their entry snapshots; publication only
+// rejects a changed attachment/image or revoked caller, not another chdir.
+int DarlingServer::Process::_changeFilesystemDirectory(const ProcessOperation& operation,
+	const std::string& path, bool threadOnly, const RecordedReference* directory, bool readonly) {
 	PathContext candidate;
 	try {
 		PathSelection selected;
 		PathResolver resolver(operation.context);
-		int error = resolver.resolve(path, operation.credentials, {}, selected, relativeDirectory ? &operation.object : nullptr);
+		int error = resolver.resolve(path, operation.credentials, {}, selected, directory);
 		if (error) return error;
 		error = operation.context.withCurrentDirectory(selected.object, operation.credentials, candidate);
 		if (error) return error;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 	{
 		std::unique_lock lock(_rwlock, std::defer_lock);
-		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+		std::shared_lock threadLock(operation.thread->_rwlock, std::defer_lock);
 		std::lock(lock, threadLock);
-		if (int error = _filesystemPublicationStatusLocked(operation); error) return error;
+		if (int error = readonly ? _readonlyFilesystemPublicationStatusLocked(operation) :
+			_filesystemPublicationStatusLocked(operation); error) return error;
 		if (!threadOnly) {
 			std::swap(operation.session->context, candidate);
 		} else {
@@ -348,14 +359,14 @@ int DarlingServer::Process::developmentFilesystemChdir(const std::shared_ptr<Thr
 			size_t slot = session.threadDirectoryLimit;
 			for (size_t index = 0; index < session.threadDirectoryLimit; ++index) {
 				auto& entry = session.threadDirectories[index];
-				if (entry.identity == operation.threadIdentity && sameThreadOwner(entry.thread, thread)) { slot = index; break; }
+				if (entry.identity == operation.threadIdentity && sameThreadOwner(entry.thread, operation.thread)) { slot = index; break; }
 				if (slot == session.threadDirectoryLimit && entry.thread.expired()) slot = index;
 			}
 			if (slot == session.threadDirectoryLimit) return -ENOSPC;
 			auto& entry = session.threadDirectories[slot];
 			std::swap(entry.context, candidate);
 			entry.identity = operation.threadIdentity;
-			entry.thread = thread;
+			entry.thread = operation.thread;
 		}
 	}
 	return 0;
@@ -364,14 +375,19 @@ int DarlingServer::Process::developmentFilesystemChdir(const std::shared_ptr<Thr
 int DarlingServer::Process::developmentFilesystemClearThreadDirectory(const std::shared_ptr<Thread>& thread) {
 	ProcessOperation operation;
 	if (int error = _selectDevelopmentFilesystem(thread, nullptr, operation); error) return error;
+	return _clearFilesystemThreadDirectory(operation, false);
+}
+
+int DarlingServer::Process::_clearFilesystemThreadDirectory(const ProcessOperation& operation, bool readonly) {
 	PathContext retired;
 	{
 		std::unique_lock lock(_rwlock, std::defer_lock);
-		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+		std::shared_lock threadLock(operation.thread->_rwlock, std::defer_lock);
 		std::lock(lock, threadLock);
-		if (int error = _filesystemPublicationStatusLocked(operation); error) return error;
+		if (int error = readonly ? _readonlyFilesystemPublicationStatusLocked(operation) :
+			_filesystemPublicationStatusLocked(operation); error) return error;
 		for (auto& entry : operation.session->threadDirectories) {
-			if (entry.identity != operation.threadIdentity || !sameThreadOwner(entry.thread, thread)) continue;
+			if (entry.identity != operation.threadIdentity || !sameThreadOwner(entry.thread, operation.thread)) continue;
 			std::swap(entry.context, retired);
 			entry.identity = 0; entry.thread.reset();
 			break;

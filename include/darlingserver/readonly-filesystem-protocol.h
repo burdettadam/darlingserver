@@ -22,6 +22,7 @@
 #define DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_PATH_STAT UINT32_C(2048)
 #define DSERVER_READONLY_FILESYSTEM_CAP_TYPED_PATH_STAT UINT32_C(4096)
 #define DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH UINT32_C(8192)
+#define DSERVER_READONLY_FILESYSTEM_CAP_CWD UINT32_C(16384)
 #define DSERVER_READONLY_FILESYSTEM_CAPABILITIES \
     (DSERVER_READONLY_FILESYSTEM_CAP_INERT_WRITER | \
      DSERVER_READONLY_FILESYSTEM_CAP_READ_AT | \
@@ -36,7 +37,8 @@
      DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_STAT | \
      DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_PATH_STAT | \
      DSERVER_READONLY_FILESYSTEM_CAP_TYPED_PATH_STAT | \
-     DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH)
+     DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH | \
+     DSERVER_READONLY_FILESYSTEM_CAP_CWD)
 #define DSERVER_READONLY_FILESYSTEM_KIND_REGULAR UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE UINT32_C(0)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED UINT32_C(1)
@@ -49,8 +51,21 @@
 #define DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT UINT32_C(1)
 /* Retain is accepted only by the typed stat RPC; open still refuses it. */
 #define DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN UINT32_C(2)
+#define DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR UINT32_C(1)
+#define DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR UINT32_C(2)
+#define DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR UINT32_C(3)
+#define DSERVER_READONLY_FILESYSTEM_CWD_NATIVE_ONLY UINT32_C(4)
 
-/* Path bytes exclude a terminator: 1..4095, absolute and without embedded NUL.
+/* CWD capability covers both appended cwd and cwd-aware stat operations.
+ * Chdir consumes a bounded path; clear and native-only require no path bytes.
+ * Native is positively selected by the immutable Legacy startup owner. A
+ * managed native-only request returns EOPNOTSUPP without changing cwd. No
+ * numeric directory descriptor or client-authored pathname becomes authority.
+ * The older stat dispatcher retains its absolute-only managed contract.
+ * A committed cwd change is not replayed or rolled back after a lost reply. */
+
+/* Path bytes exclude a terminator: 1..4095 and without embedded NUL.
+ * Open and the older non-dispatch stat operations require absolute paths.
  * Every unused inline byte and every alignment byte must be zero on the wire.
  * Legacy open follows the final symlink. Open-policy accepts only Follow or
  * Reject; Reject returns -ELOOP for a final symlink and still traverses prefix
@@ -111,10 +126,14 @@
  * development attachment can return Native; that success has zero metadata.
  * Managed returns the selected typed tuple; every failure is terminal.
  * Nonempty relative text is accepted only for Native. Selected Managed
- * relative paths return EOPNOTSUPP until an authenticated anchor is qualified.
+ * relative paths retain EOPNOTSUPP in that older operation. Capability 16384
+ * separately advertises cwd-aware stat, using the retained Process/Thread cwd
+ * selected together with this operation's actual credentials. Later cwd changes
+ * do not replace that snapshot or invalidate its retained object. Its cwd
+ * mutations recheck the authenticated attachment and image before publication.
  * Dispatch does not activate public syscall routing or transfer descriptors.
  * The existing status schema negotiates this append-only operation safely:
- * authenticated Legacy returns only capability 8192, while an admitted
+ * authenticated Legacy returns only capabilities 8192 and 16384, while an admitted
  * selected image returns the complete mask. Older managed adapters requiring
  * the original capability group continue to refuse Legacy. An unsupported
  * peer must be refused before sending an unknown appended call number.
