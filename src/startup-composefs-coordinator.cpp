@@ -808,10 +808,30 @@ int StartupComposefsChild::adopt(pid_t process, int readiness, StartupComposefsC
 
 void StartupComposefsChild::retire() noexcept {
 	_pipeStreams = {};
+	_imageMemoryCapture = {};
 	if (_pidfd < 0) return;
 	shutdown(_readiness, SHUT_RDWR);
 	killAndReap(_process, _pidfd);
 	close(_pidfd); _pidfd = -1; _process = -1; _readiness = -1;
+}
+
+int StartupComposefsChild::prepareImageMemory(FD channel, const struct ucred& supervisor) {
+	if (_pidfd < 0) return -ENOENT;
+	auto refuse = [&](int error) { retire(); return error; };
+	if (_imageMemoryCapture) return refuse(-EBUSY);
+	uid_t real, effective, saved;
+	gid_t group, effectiveGroup, savedGroup;
+	if (getresuid(&real, &effective, &saved) < 0 || getresgid(&group, &effectiveGroup, &savedGroup) < 0)
+		return refuse(-errno);
+	if (!real || real != effective || real != saved || !group || group != effectiveGroup || group != savedGroup)
+		return refuse(-EPERM);
+	struct pollfd lifetime{_pidfd, POLLIN | POLLHUP, 0};
+	const int ready = poll(&lifetime, 1, 0);
+	if (ready < 0) return refuse(-errno);
+	if (ready || lifetime.revents) return refuse(-ESRCH);
+	if (int error = InitialImageMemoryCapture::prepare(_process, std::move(channel), supervisor,
+		_imageMemoryCapture)) return refuse(error);
+	return 0;
 }
 
 int StartupComposefsChild::preparePipeStreams(StartupPipePeers& output) {
@@ -937,6 +957,7 @@ int StartupComposefsChild::allowReady() {
 	do { sent = send(_readiness, ".", 1, MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
 	if (sent != 1) { int error = sent < 0 ? -errno : -EIO; retire(); return error; }
 	_pipeStreams = {};
+	_imageMemoryCapture = {};
 	close(_pidfd); _pidfd = -1; _process = -1; _readiness = -1; return 0;
 }
 

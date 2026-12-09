@@ -169,6 +169,21 @@ No wrapper reports a successful native handle capture without invoking the
 native operation. Descriptor counts, task ownership, native lock depth and
 native FD append flags supply additional controls.
 
+The counted guest-delivery worker has separate controls using an actual
+retained descriptor for this component process's own address space. They cover
+131089 authored bytes across bounded source chunks, all 1024 captured vectors,
+zero and EOF destinations, representable-end EOF, positional preservation,
+first and partial destination faults, aggregate bounds, whole-call shared
+cursor exclusion, and retirement after native progress. The tests compare the
+actual destination bytes, alias cursor and owner lifetime. They preserve every
+older single-pending `PreparedOperation` and private 4096-byte control.
+
+Those memory controls use the existing owned test fixture. They do not establish
+initial-image supervisor admission, nonforcing guest page permissions, guest
+mapping replacement, syscall cancellation or actual Mach-O execution. The
+separately configured hosted initial-image profile must qualify those guest
+outcomes before this transport is described as guest acceptance.
+
 ## Public contracts and remaining scope
 
 The API contracts used are Apple's archived manuals for

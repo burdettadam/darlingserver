@@ -9,7 +9,7 @@ mkdir -p "$work/include/darlingserver" "$work/fixture"
 python3 "$root/scripts/generate-rpc-wrappers.py" "$work/include/darlingserver/rpc.h" \
     "$work/rpc.internal.h" "$work/rpc.c" darlingserver/rpc.h
 python3 "$here/host/process-filesystem-declarations.py" "$root/internal-include/darlingserver/process.hpp" > "$work/declarations.inc"
-set -- -g -O1 -Wall -Wextra -Werror -Wno-attributes -pthread \
+set -- -g -O1 -Wall -Wextra -Werror -Wno-attributes -pthread -DPROCESS_FILESYSTEM_CONTROLLED_WORKER=1 \
     -isystem "$work/include" -I"$here/host/process-filesystem-stubs" -I"$root/tests/host/credentials-stubs" \
     -I"$root/duct-tape/include" -I"$root/include" -I"$root/internal-include"
 if [ "${OPEN_DESCRIPTION_SANITIZE:-0}" = 1 ]; then

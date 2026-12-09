@@ -5,6 +5,8 @@
 #include <darlingserver/utility.hpp>
 #include <darlingserver/filesystem-descriptor-lease.hpp>
 #include <darlingserver/filesystem-open-description.hpp>
+#include <darlingserver/filesystem-process-state.hpp>
+#include <algorithm>
 #include <darlingserver/filesystem-path-resolver.hpp>
 #include <darlingserver/readonly-filesystem-protocol.h>
 #include <darlingserver/recorded-regular-stat.h>
@@ -74,6 +76,8 @@ struct Process {
     unsigned statusCalls = 0, openCalls = 0, readCalls = 0;
     unsigned classifyCalls = 0, sequentialCalls = 0, seekCalls = 0, describeCalls = 0, flagsCalls = 0, pipeCalls = 0;
     uint64_t observedOffset = 0;
+    unsigned guestReadCalls = 0; uint32_t guestOperation = 0;
+    std::vector<Filesystem::ReadDestination> observedDestinations;
     uint64_t sharedOffset = 12, soughtOffset = 31;
     int64_t observedDisplacement = 0;
     Filesystem::SeekOrigin observedOrigin{};
@@ -145,6 +149,15 @@ struct Process {
         ++sequentialCalls; observedThread = thread; observedWriter = writer; requested = count;
         output.assign(produced, 0x73); throwRequested();
         if (!readCode) sharedOffset += produced;
+        return readCode;
+    }
+    int readonlyFilesystemReadGuest(const std::shared_ptr<Thread>& thread, int writer,
+            std::vector<Filesystem::ReadDestination> destinations, uint32_t operation, int64_t offset, uint64_t& output) {
+        ++guestReadCalls; observedThread = thread; observedWriter = writer;
+        observedDestinations = std::move(destinations); guestOperation = operation; observedDisplacement = offset;
+        requested = 0; for (const auto& destination : observedDestinations) requested += destination.length;
+        throwRequested(); output = produced;
+        if (!readCode && operation == DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL) sharedOffset += produced;
         return readCode;
     }
     int readonlyFilesystemSeek(const std::shared_ptr<Thread>& thread, int writer,
@@ -254,7 +267,7 @@ struct NullLog {
 struct Call {
     enum class Number { ReadonlyFilesystemStatus, ReadonlyFilesystemOpen, ReadonlyFilesystemReadAt,
         ReadonlyFilesystemClassify, ReadonlyFilesystemRead, ReadonlyFilesystemSeek,
-        ReadonlyFilesystemDescribe, ReadonlyFilesystemSetFlags, NativePipeCreate, ReadonlyFilesystemOpenPolicy, ReadonlyFilesystemRegularStat, ReadonlyFilesystemRegularPathStat, ReadonlyFilesystemPathStat, ReadonlyFilesystemPathStatDispatch, ReadonlyFilesystemPathStatCwd, ReadonlyFilesystemCwd, ReadonlyFilesystemOpenCwd, ReadonlyFilesystemClassifyDispatch, ReadonlyFilesystemClassifyOwnedPipe };
+        ReadonlyFilesystemDescribe, ReadonlyFilesystemSetFlags, NativePipeCreate, ReadonlyFilesystemOpenPolicy, ReadonlyFilesystemRegularStat, ReadonlyFilesystemRegularPathStat, ReadonlyFilesystemPathStat, ReadonlyFilesystemPathStatDispatch, ReadonlyFilesystemPathStatCwd, ReadonlyFilesystemCwd, ReadonlyFilesystemOpenCwd, ReadonlyFilesystemClassifyDispatch, ReadonlyFilesystemClassifyOwnedPipe, ReadonlyFilesystemReadGuest, ReadonlyFilesystemReadvGuest };
     std::weak_ptr<Thread> _thread;
     Address _replyAddress;
     dserver_rpc_callhdr_t _header;
@@ -283,6 +296,8 @@ struct Call {
     class ReadonlyFilesystemOpenCwd;
     class ReadonlyFilesystemClassifyDispatch;
     class ReadonlyFilesystemClassifyOwnedPipe;
+    class ReadonlyFilesystemReadGuest;
+    class ReadonlyFilesystemReadvGuest;
     class ReadonlyFilesystemSetFlags;
     class NativePipeCreate;
 };
@@ -546,6 +561,119 @@ static void sequentialDispatch() {
     oversized->processCall(); expectEmptyError<dserver_rpc_reply_readonly_filesystem_read_t>(-EINVAL,
         "an oversized sequential read is refused even if it reaches the handler");
     CHECK(fixture.process->sequentialCalls == before, "oversized read never enters the Process operation");
+}
+static void guestScalarDispatch() {
+    Fixture fixture;
+    dserver_rpc_call_readonly_filesystem_read_guest_t request{};
+    request.header.number = dserver_callnum_readonly_filesystem_read_guest;
+    request.body.destination = UINT64_C(0x1234000001); request.body.requested = 131089;
+    fixture.process->produced = 131089;
+    auto call = capturedCall<Call::ReadonlyFilesystemReadGuest>(fixture, request);
+    call->processCall();
+    auto wire = reply<dserver_rpc_reply_readonly_filesystem_read_guest_t>();
+    const int captured = fixture.process->observedWriter;
+    CHECK(wire.header.code == 0 && wire.body.actual == 131089 && fixture.process->guestReadCalls == 1 &&
+        fixture.process->observedDestinations.size() == 1 &&
+        fixture.process->observedDestinations[0].address == request.body.destination &&
+        fixture.process->observedDestinations[0].length == request.body.requested &&
+        fixture.process->sharedOffset == 131101 && fixture.process->observedThread == fixture.thread &&
+        fcntl(captured, F_GETFD) >= 0 && delivered->descriptors().empty(),
+        "scalar dispatch owns the captured object and passes one wide destination to one counted Process operation");
+    fixture.process->readCode = -EFAULT; call->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_read_guest_t>(-EFAULT,
+        "a failed scalar delivery exposes no speculative backend count");
+    fixture.process->readCode = 0; fixture.process->produced = 131090; call->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_read_guest_t>(-EIO,
+        "scalar dispatch refuses a count exceeding the captured request");
+    fixture.process->produced = 31; fixture.process->exception = 1; call->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_read_guest_t>(-ENOMEM,
+        "scalar delivery exceptions retain a canonical empty error body");
+    fixture.process->exception = 0;
+    request.body.operation = DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL;
+    request.body.offset = INT64_C(0x100000007);
+    auto positional = capturedCall<Call::ReadonlyFilesystemReadGuest>(fixture, request);
+    const auto cursor = fixture.process->sharedOffset;
+    positional->processCall(); wire = reply<dserver_rpc_reply_readonly_filesystem_read_guest_t>();
+    CHECK(wire.header.code == 0 && wire.body.actual == 31 && fixture.process->sharedOffset == cursor &&
+        fixture.process->observedDisplacement == request.body.offset &&
+        fixture.process->guestOperation == DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL,
+        "positional dispatch preserves a wide explicit offset and the shared cursor");
+    request.body.offset = -1;
+    auto negative = capturedCall<Call::ReadonlyFilesystemReadGuest>(fixture, request);
+    const unsigned before = fixture.process->guestReadCalls;
+    negative->processCall(); expectEmptyError<dserver_rpc_reply_readonly_filesystem_read_guest_t>(-EINVAL,
+        "negative positional offsets refuse before destination admission");
+    request.body.operation = DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL; request.body.offset = 0;
+    request.body.requested = static_cast<uint64_t>(INT64_MAX) + 1;
+    auto oversized = capturedCall<Call::ReadonlyFilesystemReadGuest>(fixture, request);
+    oversized->processCall(); expectEmptyError<dserver_rpc_reply_readonly_filesystem_read_guest_t>(-EINVAL,
+        "scalar size beyond the public signed result range refuses before the Process operation");
+    CHECK(fixture.process->guestReadCalls == before, "invalid scalar arguments cause no counted operation");
+    call.reset();
+    CHECK(fcntl(captured, F_GETFD) < 0 && errno == EBADF && fcntl(fixture.pipe[1], F_GETFD) >= 0,
+        "scalar Call retirement closes only its retained descriptor duplicate");
+}
+static void encodeTuple(uint8_t* bytes, uint64_t address, uint64_t length) {
+    for (unsigned index = 0; index < 8; ++index) {
+        bytes[index] = static_cast<uint8_t>(address >> (index * 8));
+        bytes[8 + index] = static_cast<uint8_t>(length >> (index * 8));
+    }
+}
+static void guestVectorDispatch() {
+    Fixture fixture;
+    dserver_rpc_call_readonly_filesystem_readv_guest_t request{};
+    request.header.number = dserver_callnum_readonly_filesystem_readv_guest;
+    request.body.vector_count = 1024;
+    request.body.slice0_length = request.body.slice1_length = request.body.slice2_length = request.body.slice3_length = 4096;
+    uint8_t* slices[]{request.body.slice0, request.body.slice1, request.body.slice2, request.body.slice3};
+    for (unsigned index = 0; index < 1024; ++index)
+        encodeTuple(slices[index / 256] + (index % 256) * 16, UINT64_C(0x1234000000) + index * 128,
+            index == 1023 ? 145 : 128);
+    fixture.process->produced = 131089;
+    auto call = capturedCall<Call::ReadonlyFilesystemReadvGuest>(fixture, request);
+    call->processCall(); auto wire = reply<dserver_rpc_reply_readonly_filesystem_readv_guest_t>();
+    CHECK(wire.header.code == 0 && wire.body.actual == 131089 && fixture.process->guestReadCalls == 1 &&
+        fixture.process->observedDestinations.size() == 1024 && fixture.process->requested == 131089 &&
+        fixture.process->observedDestinations.front().address == UINT64_C(0x1234000000) &&
+        fixture.process->observedDestinations.back().address == UINT64_C(0x1234000000) + 1023 * 128 &&
+        fixture.process->observedDestinations.back().length == 145 && fixture.process->sharedOffset == 131101,
+        "one vector operation decodes every fixed little-endian tuple and publishes the actual aggregate count");
+    fixture.process->produced = 131090; call->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_readv_guest_t>(-EIO,
+        "vector dispatch refuses a count exceeding the checked aggregate");
+    const unsigned before = fixture.process->guestReadCalls;
+    request.body.vector_count = 1025;
+    auto excessive = capturedCall<Call::ReadonlyFilesystemReadvGuest>(fixture, request);
+    excessive->processCall(); expectEmptyError<dserver_rpc_reply_readonly_filesystem_readv_guest_t>(-EINVAL,
+        "a vector count above the public limit never reaches the Process");
+    request.body.vector_count = 1024; request.body.slice3_length = 4080;
+    auto truncated = capturedCall<Call::ReadonlyFilesystemReadvGuest>(fixture, request);
+    truncated->processCall(); expectEmptyError<dserver_rpc_reply_readonly_filesystem_readv_guest_t>(-EINVAL,
+        "the vector count determines the exact length of all four slices");
+    request.body.slice3_length = 4096;
+    encodeTuple(request.body.slice0, 1, static_cast<uint64_t>(INT64_MAX));
+    auto overflow = capturedCall<Call::ReadonlyFilesystemReadvGuest>(fixture, request);
+    overflow->processCall(); expectEmptyError<dserver_rpc_reply_readonly_filesystem_readv_guest_t>(-EINVAL,
+        "an aggregate vector size beyond the signed result range refuses without delivery");
+    CHECK(fixture.process->guestReadCalls == before, "invalid vector metadata cannot start a counted worker");
+    fixture.process->produced = 0; request = {};
+    request.header.number = dserver_callnum_readonly_filesystem_readv_guest;
+    auto empty = capturedCall<Call::ReadonlyFilesystemReadvGuest>(fixture, request);
+    empty->processCall(); wire = reply<dserver_rpc_reply_readonly_filesystem_readv_guest_t>();
+    CHECK(wire.header.code == 0 && wire.body.actual == 0 && fixture.process->observedDestinations.empty() &&
+        fixture.process->guestReadCalls == before + 1,
+        "zero vectors still enter the authenticated descriptor operation with no destination entries");
+    fixture.process->produced = 3;
+    fixture.thread->failDelivery = true;
+    const auto cursor = fixture.process->sharedOffset;
+    bool threw = false;
+    try { call->processCall(); } catch (const std::runtime_error&) { threw = true; }
+    CHECK(threw && fixture.process->guestReadCalls == before + 2 && fixture.process->sharedOffset == cursor + 3,
+        "lost counted-vector replies neither replay nor undo the one committed operation");
+    fixture.thread->failDelivery = false;
+    fixture.process->observedThread.reset(); fixture.thread.reset();
+    call->processCall(); expectEmptyError<dserver_rpc_reply_readonly_filesystem_readv_guest_t>(-ESRCH,
+        "a vanished managed Thread cannot enter a new counted-vector operation");
 }
 static void classificationDispatch() {
     Fixture fixture;
@@ -995,6 +1123,7 @@ int main() {
     for (int failure : {1, 2, 3}) replyFailureOwnership(false, failure);
     for (int failure : {1, 3}) replyFailureOwnership(true, failure);
     sequentialDispatch(); classificationDispatch(); seekDispatch(); descriptionAndFlagsDispatch(); regularStatDispatch(); regularPathStatDispatch(); typedPathStatDispatch(); namespacePathStatDispatch();
+    guestScalarDispatch(); guestVectorDispatch();
     cwdDispatch(); openNamespaceDispatch(); ownedPipeDispatch(); committedReplyFailure(); nextBasicAndMissingThread();
     nativePipeDispatch(); nativePipeReplyFailures();
     CHECK(fdCount() == before, "all actual Message/generated dispatch controls restore their descriptor count");

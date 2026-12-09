@@ -3,6 +3,7 @@
 
 #include <darlingserver/startup-composefs-generation.hpp>
 #include <darlingserver/native-pipe.hpp>
+#include <darlingserver/retained-image-memory.hpp>
 #include <array>
 #include <memory>
 #include <sys/types.h>
@@ -65,6 +66,7 @@ class StartupComposefsChild {
 	int _readiness = -1;
 	int _pidfd = -1;
 	std::shared_ptr<const std::array<std::shared_ptr<NativePipe>, 3>> _pipeStreams;
+	std::shared_ptr<InitialImageMemoryCapture> _imageMemoryCapture;
 	friend class StartupComposefsCoordinator;
 	friend class StartupFilesystem;
 public:
@@ -80,6 +82,10 @@ public:
 	// retires that child and leaves output untouched. The guard retains only
 	// O_PATH pins; real endpoint lifetime belongs to child and supervisor.
 	int preparePipeStreams(StartupPipePeers& output);
+	// Configure one post-loader capture by the already trusted native startup
+	// supervisor. The channel is consumed on every path. This neither accepts
+	// a memory descriptor nor captures the child's pre-exec address space.
+	int prepareImageMemory(FD channel, const struct ucred& supervisor);
 	// Native child half, before its first loader exec. The private readiness
 	// socket must be above the standard slots. Receive atomically CLOEXEC,
 	// remap all three endpoints collision-safely, and acknowledge installation.

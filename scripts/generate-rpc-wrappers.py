@@ -1190,6 +1190,22 @@ calls.append(('readonly_filesystem_classify_dispatch', [('descriptor', '@fd')],
 calls.append(('readonly_filesystem_classify_owned_pipe', [('descriptor', '@fd')],
 	[('route', 'uint32_t'), ('access', 'uint32_t')], BOUNDED_CALL))
 
+# Counted native delivery is separately negotiated after destination ownership.
+# A vector operation is one request, with the existing bounded inline arrays;
+# no public vector limit is inferred from a private reply-buffer capacity.
+calls.append(('readonly_filesystem_read_guest', [
+	('descriptor', '@fd'), ('destination', 'uint64_t'), ('requested', 'uint64_t'),
+	('operation', 'uint32_t'), ('offset', 'int64_t'),
+], [('actual', 'uint64_t')], BOUNDED_CALL))
+calls.append(('readonly_filesystem_readv_guest', [
+	('descriptor', '@fd'), ('operation', 'uint32_t'), ('offset', 'int64_t'),
+	('vector_count', 'uint32_t'),
+	('slice0_length', 'uint32_t'), ('slice0', '@bytes[4096]', 'slice0_length'),
+	('slice1_length', 'uint32_t'), ('slice1', '@bytes[4096]', 'slice1_length'),
+	('slice2_length', 'uint32_t'), ('slice2', '@bytes[4096]', 'slice2_length'),
+	('slice3_length', 'uint32_t'), ('slice3', '@bytes[4096]', 'slice3_length'),
+], [('actual', 'uint64_t')], BOUNDED_CALL))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',

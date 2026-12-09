@@ -9,6 +9,7 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
     -I"$root/internal-include" "$root/tests/host/startup_filesystem_test.cpp" \
     "$root/src/startup-filesystem.cpp" "$root/src/startup-composefs-generation.cpp" \
     "$root/src/startup-composefs-coordinator.cpp" "$root/src/startup-composefs-selection.cpp" \
+    "$root/src/retained-image-memory.cpp" \
     "$root/src/filesystem-path-context.cpp" "$root/src/filesystem-authority.cpp" \
     "$root/src/filesystem-records.cpp" "$root/src/image-generation.cpp" \
     "$root/src/guest-metadata.cpp" "$root/src/startup-directories.cpp" \

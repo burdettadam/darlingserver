@@ -18,6 +18,11 @@ struct DevelopmentHandle {
 	uint64_t process = 0, attachment = 0, serial = 0;
 };
 
+// Captured request values, not native pointers or delivery acknowledgments.
+struct ReadDestination {
+	uint64_t address = 0, length = 0;
+};
+
 class ProcessState {
 	friend class DarlingServer::Process;
 	static constexpr size_t maximumHandles = 256;

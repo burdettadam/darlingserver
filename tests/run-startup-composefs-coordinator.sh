@@ -11,6 +11,7 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
     -I"$root/internal-include" -I"$root/include" -I"$root/duct-tape/include" \
     "$root/tests/host/startup_composefs_coordinator_test.cpp" \
     "$root/src/startup-composefs-selection.cpp" \
+    "$root/src/retained-image-memory.cpp" \
     "$root/src/utility.cpp" "$root/src/filesystem-object.cpp" "$root/src/protected-installation.cpp" \
     -lcrypto -o "$work/test"
 "$work/test" "$work/helper"

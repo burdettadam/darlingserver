@@ -20,7 +20,15 @@ public:
 	uint64_t eternalID() const { return identity; }
 	static std::unique_ptr<PreparedKernelWork> prepareKernelCleanup(std::function<void()> work);
 	static void postKernelCleanup(std::unique_ptr<PreparedKernelWork> work) noexcept;
+#if PROCESS_FILESYSTEM_CONTROLLED_WORKER
 	static BlockingCompletion runBlocking(std::function<void()> work);
+#else
+	// Admission-only component fixtures have no RPC microthread to suspend.
+	// The description suite separately supplies its owned native worker seam.
+	static BlockingCompletion runBlocking(std::function<void()> work) {
+		work(); return BlockingCompletion(std::move(work));
+	}
+#endif
 	static void runPrepared(std::unique_ptr<PreparedKernelWork> work) {
 		// Each fixture slot owns one detached node, never an intrusive chain.
 		if (!work || work->_next) std::terminate();

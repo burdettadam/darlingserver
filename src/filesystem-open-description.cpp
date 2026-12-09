@@ -1,4 +1,5 @@
 #include <darlingserver/filesystem-open-description.hpp>
+#include <algorithm>
 #include <cerrno>
 #include <limits>
 #include <new>
@@ -53,6 +54,34 @@ int RegularOpenDescription::PreparedOperation::acceptRead(size_t transferred) no
 void RegularOpenDescription::PreparedOperation::commit() noexcept {
 	_description._offset = _offset;
 	_description._flags = _flags;
+}
+
+RegularOpenDescription::CountedReadOperation::CountedReadOperation(
+	RegularOpenDescription& description, bool positional, uint64_t offset):
+	_description(description), _lock(description._mutex), _positional(positional),
+	_offset(positional ? offset : description._offset) {}
+
+int RegularOpenDescription::CountedReadOperation::prepareChunk(size_t size, std::vector<uint8_t>& output) {
+	if (_remaining) return -EBUSY;
+	constexpr uint64_t maximum = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+	if (_offset > maximum) return -EOVERFLOW;
+	// A large request may reach EOF before the representable offset boundary.
+	// At the maximum offset, every representable regular file is already EOF.
+	size = static_cast<size_t>(std::min<uint64_t>(size, maximum - _offset));
+	if (int error = _description._authority.read(_description._object, _offset, size, output)) return error;
+	_remaining = output.size();
+	return 0;
+}
+
+int RegularOpenDescription::CountedReadOperation::acceptDelivery(size_t transferred) noexcept {
+	if (transferred > _remaining) return -EINVAL;
+	_offset += transferred;
+	_remaining -= transferred;
+	return 0;
+}
+
+void RegularOpenDescription::CountedReadOperation::commit() noexcept {
+	if (!_positional) _description._offset = _offset;
 }
 
 CountedWriteOutcome RegularOpenDescription::write(const OperationCredentials& credentials, const std::vector<uint8_t>& bytes) {

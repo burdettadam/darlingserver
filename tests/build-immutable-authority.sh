@@ -38,6 +38,7 @@ set -- -g -O1 -Wall -Wextra -Werror -Wno-attributes -pthread \
 "${CC:-cc}" "$@" -std=gnu11 -c "$root/duct-tape/src/task-credentials.c" -o "$work/task.o"
 if [ "$profile" = composefs ]; then
     set -- "$@" "$root/src/startup-composefs-generation.cpp" "$root/src/startup-composefs-coordinator.cpp" \
+        "$root/src/retained-image-memory.cpp" \
         "$root/src/startup-composefs-selection.cpp" "$root/src/startup-filesystem.cpp" \
         "$root/src/process-startup-filesystem.cpp"
 fi

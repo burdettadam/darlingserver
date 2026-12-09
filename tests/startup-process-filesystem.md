@@ -68,6 +68,38 @@ preserves that table, and Process/image retirement releases its identity pins.
 The supervisor alone owns the opposite endpoints. Server keeps no reader or
 writer that could postpone EOF or EPIPE.
 
+An independently configured initial-image profile also carries one native
+memory-capture channel. `InitialImageMemoryCapture::prepareChannel` checks its
+exact sequenced-packet peer and enables credentials before the initial child
+is cloned; that child closes its inherited copy. After the ordinary identity
+drop, `StartupComposefsChild::prepareImageMemory` retains the one-shot channel
+for the same guarded child. This admission requires the explicit
+`proc_mem.force_override=never` kernel policy. The trusted supervisor must
+independently verify the original child and its actual post-exec loader before
+opening that child's native memory. It cannot supply an arbitrary PID selected
+by a guest request.
+
+First check-in awaits the capture through the existing accepted-work mechanism.
+The format-1 request binds the exact native child, Process eternal ID and image
+sequence zero. The reply must echo that binding, carry the expected sender
+credentials and exactly one write-only, close-on-exec proc-memory descriptor.
+The channel closes before the retained owner is published. Filesystem state
+and the owner publish together only after the final ordinary lifetime checks;
+check-in cannot report success earlier. A refused or abandoned capture cannot
+be retried to choose a replacement image. Concurrent preparation retains only
+a weak cache of a completed capture until a live candidate or Process owns it.
+
+Repeated check-in keeps the current owner. Process death or image replacement
+withdraws its publication under the Process lock and releases the moved
+reference after unlocking; a previously accepted worker can retain the old
+address space until completion. The native memory FD remains
+bound to that address space across a Linux exec, without reopening by PID.
+This profile adds no later selected fork/exec admission, destination mappings,
+arbitrary imported descriptors or additional capture requests. The observation
+helper in `retained-image-memory-fixture.hpp` exposes the actual binding and
+memory device/inode plus a weak lifetime for the hosted receipt; observing it
+does not create an owner or prove guest delivery.
+
 The selected context is read-only. Its zero mask field is an unused internal
 value, not an imported guest umask. Guest umask still uses its existing native
 route; the internal startup-bound umask method returns `EOPNOTSUPP` without

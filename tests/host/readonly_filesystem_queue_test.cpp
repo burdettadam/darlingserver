@@ -108,6 +108,33 @@ static void refusedEnvelopes(int sender, int receiver) {
         close(pipe[0]);
     }
 }
+static void vectorEnvelope(int sender, int receiver) {
+    MessageQueue inbox(DSERVER_RPC_CALL_MAX_LENGTH, DSERVER_RPC_CALL_MAX_FD_COUNT);
+    int pipe[2]; require(!pipe2(pipe, O_CLOEXEC | O_NONBLOCK), "create full-vector queue operand");
+    dserver_rpc_call_readonly_filesystem_readv_guest_t wire{};
+    wire.header.number = dserver_callnum_readonly_filesystem_readv_guest;
+    wire.header.pid = wire.header.tid = getpid();
+    wire.body.vector_count = 1024;
+    wire.body.slice0_length = wire.body.slice1_length = wire.body.slice2_length = wire.body.slice3_length = 4096;
+    std::memset(wire.body.slice0, 1, 4096); std::memset(wire.body.slice1, 2, 4096);
+    std::memset(wire.body.slice2, 3, 4096); std::memset(wire.body.slice3, 4, 4096);
+    CHECK(sizeof(wire) > 16384 && DSERVER_RPC_CALL_MAX_LENGTH >= sizeof(wire),
+        "the generated inbox maximum includes the entire four-slice vector envelope");
+    sendEnvelope(sender, &wire, sizeof(wire), {pipe[1]}); close(pipe[1]);
+    inbox.receiveMany(receiver); auto message = inbox.pop();
+    CHECK(message && message->data().size() == sizeof(wire) &&
+        !std::memcmp(message->data().data(), &wire, sizeof(wire)) &&
+        message->pid() == getpid() && message->uid() == getuid() && message->descriptors().size() == 1 &&
+        dserver_rpc_bounded_request_valid(wire.header.number, message->data().data(), message->data().size(), 1),
+        "the production queue receives every vector byte with exact credentials and one retained endpoint");
+    char byte;
+    CHECK(::read(pipe[0], &byte, 1) < 0 && errno == EAGAIN,
+        "the complete vector request owns its descriptor while queued");
+    message.reset();
+    CHECK(::read(pipe[0], &byte, 1) == 0 && inbox.empty(),
+        "retiring the vector Message closes its retained endpoint");
+    close(pipe[0]);
+}
 static void nextOperationEnvelopes(int sender, int receiver) {
     MessageQueue inbox(DSERVER_RPC_CALL_MAX_LENGTH, DSERVER_RPC_CALL_MAX_FD_COUNT);
     int pipe[2]; require(!pipe2(pipe, O_CLOEXEC | O_NONBLOCK), "create shared queued operation operand");
@@ -154,6 +181,7 @@ int main() {
     int pass = 1; require(!setsockopt(sockets[1], SOL_SOCKET, SO_PASSCRED, &pass, sizeof(pass)),
         "require actual SCM credentials");
     completeEnvelopes(sockets[0], sockets[1]); refusedEnvelopes(sockets[0], sockets[1]);
+    vectorEnvelope(sockets[0], sockets[1]);
     nextOperationEnvelopes(sockets[0], sockets[1]);
     close(sockets[0]); close(sockets[1]);
     CHECK(fdCount() == before, "all production queue controls retire their sockets, slots and descriptor references");

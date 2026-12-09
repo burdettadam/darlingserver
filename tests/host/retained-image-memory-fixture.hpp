@@ -27,13 +27,7 @@ public:
 	// Fixed native-fixture wire shape, echoed by the one-shot supervisor. The
 	// process/image fields are selected before IPC and rechecked at publication;
 	// a reply cannot choose a different Process or relabel a replaced image.
-	struct CaptureBinding {
-		uint32_t format = 1;
-		int32_t nativeProcess = -1;
-		uint64_t processIdentity = EternalIDInvalid;
-		uint64_t imageSequence = 0;
-	};
-	static_assert(sizeof(CaptureBinding) == 24, "fixed supervisor capture binding");
+	using CaptureBinding = RetainedImageMemory::CaptureBinding;
 
 	static int descriptor(const std::shared_ptr<const RetainedImageMemory>& image) {
 		return image ? image->_memory.fd() : -1;
@@ -60,15 +54,7 @@ public:
 		if (current.nativeProcess != selected.nativeProcess ||
 			current.processIdentity != selected.processIdentity || current.imageSequence != selected.imageSequence)
 			return -ESTALE;
-		if (memory.fd() < 0) return -EBADF;
-		struct stat metadata{};
-		struct statfs filesystem{};
-		if (fstat(memory.fd(), &metadata) || fstatfs(memory.fd(), &filesystem)) return -errno;
-		const int flags = fcntl(memory.fd(), F_GETFL), descriptorFlags = fcntl(memory.fd(), F_GETFD);
-		if (flags < 0 || descriptorFlags < 0) return -errno;
-		if (!S_ISREG(metadata.st_mode) || filesystem.f_type != PROC_SUPER_MAGIC ||
-			(flags & O_ACCMODE) != O_WRONLY || (flags & (O_PATH | O_APPEND | O_NONBLOCK)) ||
-			!(descriptorFlags & FD_CLOEXEC)) return -EINVAL;
+		if (int error = RetainedImageMemory::validateMemory(memory.fd())) return error;
 		std::shared_ptr<const RetainedImageMemory> candidate;
 		try { candidate.reset(new RetainedImageMemory(std::move(memory), selected.processIdentity, selected.imageSequence)); }
 		catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -113,23 +99,7 @@ public:
 	}
 
 	static int prepareSupervisorChannel(int channel, const struct ucred& supervisor) {
-		int type = 0, domain = 0;
-		socklen_t size = sizeof(type);
-		if (getsockopt(channel, SOL_SOCKET, SO_TYPE, &type, &size) < 0) return -errno;
-		if (size != sizeof(type) || type != SOCK_SEQPACKET) return -EINVAL;
-		size = sizeof(domain);
-		if (getsockopt(channel, SOL_SOCKET, SO_DOMAIN, &domain, &size) < 0) return -errno;
-		if (size != sizeof(domain) || domain != AF_UNIX) return -EINVAL;
-		struct ucred peer{};
-		size = sizeof(peer);
-		if (getsockopt(channel, SOL_SOCKET, SO_PEERCRED, &peer, &size) < 0) return -errno;
-		if (size != sizeof(peer) || peer.pid != supervisor.pid ||
-			peer.uid != supervisor.uid || peer.gid != supervisor.gid) return -EPERM;
-		const int enabled = 1, flags = fcntl(channel, F_GETFD);
-		if (flags < 0) return -errno;
-		if (setsockopt(channel, SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)) < 0 ||
-			fcntl(channel, F_SETFD, flags | FD_CLOEXEC) < 0) return -errno;
-		return 0;
+		return InitialImageMemoryCapture::prepareChannel(channel, supervisor);
 	}
 
 	// One source-bound supervisor, one initial-image request and one response.
@@ -143,51 +113,41 @@ public:
 		CaptureBinding selected;
 		if (int error = select(process, selected)) return error;
 		if (selected.imageSequence) return -ESTALE;
-		if (int error = prepareSupervisorChannel(channel.fd(), supervisor)) return error;
-		const ssize_t sent = send(channel.fd(), &selected, sizeof(selected), MSG_NOSIGNAL);
-		if (sent < 0) return -errno;
-		if (sent != static_cast<ssize_t>(sizeof(selected))) return -EPROTO;
-		struct pollfd pending{channel.fd(), POLLIN, 0};
-		const int ready = poll(&pending, 1, 15000);
-		if (ready < 0) return -errno;
-		if (ready != 1 || !(pending.revents & POLLIN)) return -ETIMEDOUT;
-		CaptureBinding received{};
-		struct iovec payload{&received, sizeof(received)};
-		alignas(cmsghdr) char ancillary[CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(struct ucred))]{};
-		struct msghdr message{};
-		message.msg_iov = &payload;
-		message.msg_iovlen = 1;
-		message.msg_control = ancillary;
-		message.msg_controllen = sizeof(ancillary);
-		const ssize_t count = recvmsg(channel.fd(), &message, MSG_CMSG_CLOEXEC);
-		if (count < 0) return -errno;
 		FD memory;
-		unsigned descriptors = 0, credentials = 0;
-		bool shape = true;
-		struct ucred sender{};
-		for (auto* header = CMSG_FIRSTHDR(&message); header; header = CMSG_NXTHDR(&message, header)) {
-			if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS &&
-				header->cmsg_len >= CMSG_LEN(0)) {
-				const size_t bytes = header->cmsg_len - CMSG_LEN(0);
-				if (bytes % sizeof(int)) shape = false;
-				for (size_t index = 0; index < bytes / sizeof(int); ++index) {
-					int descriptor = -1;
-					std::memcpy(&descriptor, CMSG_DATA(header) + index * sizeof(int), sizeof(descriptor));
-					FD owner(descriptor);
-					if (++descriptors == 1) memory = std::move(owner);
-				}
-			} else if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_CREDENTIALS &&
-				header->cmsg_len == CMSG_LEN(sizeof(sender))) {
-				++credentials;
-				std::memcpy(&sender, CMSG_DATA(header), sizeof(sender));
-			} else shape = false;
-		}
-		channel = FD();
-		if (count != static_cast<ssize_t>(sizeof(received)) || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
-			!shape || descriptors != 1 || credentials != 1 ||
-			sender.pid != supervisor.pid || sender.uid != supervisor.uid || sender.gid != supervisor.gid ||
-			std::memcmp(&received, &selected, sizeof(selected))) return -EPROTO;
+		if (int error = RetainedImageMemory::exchangeCapture(std::move(channel), supervisor, selected, -1, memory))
+			return error;
 		return adoptSupervisorCapture(process, selected, std::move(memory), output);
+	}
+
+	struct InitialOwnerObservation {
+		CaptureBinding binding;
+		int memoryDescriptor = -1;
+		uint64_t memoryDevice = 0, memoryInode = 0;
+	};
+
+	// Observe the real published native owner without supplying or retaining a
+	// replacement. The weak reference can prove its eventual retirement after
+	// Process/Thread registry disposal and accepted work have completed.
+	static int observeInitialOwner(Process& process, InitialOwnerObservation& output,
+		std::weak_ptr<const RetainedImageMemory>& lifetime) {
+		std::shared_ptr<const RetainedImageMemory> image;
+		InitialOwnerObservation candidate;
+		{
+			std::shared_lock lock(process._rwlock);
+			if (process._dead || !process._dtapeTask) return -ESRCH;
+			image = process._imageMemory;
+			if (!image || !image->matches(process.eternalID(), process._lastExecAttempt)) return -ENOENT;
+			if (!process._pendingExecAttempts.empty() || process._activeExecAttempt) return -EBUSY;
+			candidate.binding = {1, process.id(), image->_processIdentity, image->_imageSequence};
+		}
+		struct stat metadata{};
+		if (fstat(image->_memory.fd(), &metadata)) return -errno;
+		candidate.memoryDescriptor = image->_memory.fd();
+		candidate.memoryDevice = static_cast<uint64_t>(metadata.st_dev);
+		candidate.memoryInode = static_cast<uint64_t>(metadata.st_ino);
+		output = candidate;
+		lifetime = image;
+		return 0;
 	}
 
 	static int read(Process& process, const std::shared_ptr<Thread>& thread, int receivedWriter,

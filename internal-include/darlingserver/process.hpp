@@ -214,6 +214,9 @@ namespace DarlingServer {
 		// startup join. Legacy startup remains unattached. Prepared development
 		// inheritance is separate from native fork activation.
 		std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
+		// Published atomically with the first selected filesystem attachment.
+		// Accepted I/O retains its own reference; retirement removes this grant.
+		std::shared_ptr<const RetainedImageMemory> _imageMemory;
 		uint64_t _lastFilesystemAttachment = 0;
 		int _attachStartupFilesystem(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup);
 		int _captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const Filesystem::ProcessState>& output);
@@ -255,6 +258,10 @@ namespace DarlingServer {
 		int _readFilesystemToMemory(Filesystem::ProcessOperation operation,
 			std::shared_ptr<const RetainedImageMemory> image, uintptr_t address,
 			size_t requested, size_t& transferred, FD capturedWriter = FD());
+		int _readFilesystemToMemory(Filesystem::ProcessOperation operation,
+			std::shared_ptr<const RetainedImageMemory> image,
+			std::vector<Filesystem::ReadDestination> destinations, bool positional, uint64_t offset,
+			size_t& transferred, FD capturedWriter, bool publishedOwner);
 		void _retireReadonlyFilesystemLease(const std::shared_ptr<Filesystem::ReadonlyDescriptorLease>& lease);
 		int _prepareFilesystemOpen(const Filesystem::ProcessOperation& operation, const std::string& path,
 			Filesystem::DataAccess access, const Filesystem::RecordedReference* directory,
@@ -503,6 +510,9 @@ namespace DarlingServer {
 			Filesystem::ReadonlyDescriptorDisposition& output, uint32_t& access);
 		int readonlyFilesystemRead(const std::shared_ptr<Thread>& thread, int capturedWriter,
 			size_t requested, std::vector<uint8_t>& output);
+		int readonlyFilesystemReadGuest(const std::shared_ptr<Thread>& thread, int capturedWriter,
+			std::vector<Filesystem::ReadDestination> destinations, uint32_t operation, int64_t offset,
+			uint64_t& transferred);
 		int readonlyFilesystemSeek(const std::shared_ptr<Thread>& thread, int capturedWriter,
 			int64_t offset, Filesystem::SeekOrigin origin, uint64_t& output);
 		int readonlyFilesystemDescriptionStatus(const std::shared_ptr<Thread>& thread, int capturedWriter,

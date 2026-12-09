@@ -189,6 +189,7 @@ namespace DarlingServer {
 using EternalID = uint64_t;
 static EternalID nextIdentity = 100;
 struct Process;
+class RetainedImageMemory;
 struct KernelAsyncRunner;
 #if !EXEC_READABLE_OBJECT
 struct FD {
@@ -269,6 +270,7 @@ struct Process: std::enable_shared_from_this<Process> {
     ExecAttemptID _activeExecAttempt = 0;
     bool _execReplacementReady = false;
     std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
+    std::shared_ptr<const RetainedImageMemory> _imageMemory;
     // Closed-condition seam only; this fixture creates no selected authority.
     bool selectedStartupFilesystem = false;
     bool _hasSelectedStartupFilesystemLocked() const noexcept { return selectedStartupFilesystem; }

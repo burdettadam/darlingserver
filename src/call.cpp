@@ -19,6 +19,7 @@
 
 #define _GNU_SOURCE 1
 #include <darlingserver/call.hpp>
+#include <algorithm>
 #include <darlingserver/exec-transition.h>
 #include <darlingserver/readonly-filesystem-protocol.h>
 #include <darlingserver/recorded-regular-stat.h>
@@ -802,6 +803,84 @@ void DarlingServer::Call::ReadonlyFilesystemClassifyOwnedPipe::processCall() {
 	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
 	catch (...) { code = -EIO; }
 	_sendReply(code > 0 ? -EIO : code, code == 0 ? static_cast<uint32_t>(route) : 0, code == 0 ? access : 0);
+};
+
+void DarlingServer::Call::ReadonlyFilesystemReadGuest::processCall() {
+	int code = -ESRCH;
+	uint64_t actual = 0;
+	try {
+		if (_body.requested > INT64_MAX ||
+			(_body.operation != DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL &&
+			 _body.operation != DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL) ||
+			(_body.operation == DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL ? _body.offset < 0 : _body.offset != 0)) {
+			code = -EINVAL;
+		} else if (auto thread = _thread.lock()) {
+			if (auto process = thread->process())
+				code = process->readonlyFilesystemReadGuest(thread, _body.descriptor,
+					{{_body.destination, _body.requested}}, _body.operation, _body.offset, actual);
+		}
+		if (code == 0 && actual > _body.requested) code = -EIO;
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { code = -EIO; }
+	// Actual destination progress already owns its cursor commit. A lost
+	// response cannot turn this operation into a new request or undo progress.
+	_sendReply(code > 0 ? -EIO : code, code == 0 ? actual : 0);
+};
+
+void DarlingServer::Call::ReadonlyFilesystemReadvGuest::processCall() {
+	int code = -ESRCH;
+	uint64_t actual = 0, requested = 0;
+	try {
+		// Keep reply publication outside error conversion, including malformed
+		// metadata. A delivery exception must never send a second reply.
+		auto perform = [&]() -> int {
+			if (_body.vector_count > DSERVER_READONLY_FILESYSTEM_IOV_MAX ||
+				(_body.operation != DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL &&
+				 _body.operation != DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL) ||
+				(_body.operation == DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL ? _body.offset < 0 : _body.offset != 0)) {
+				return -EINVAL;
+			}
+			const uint32_t lengths[4]{_body.slice0_length, _body.slice1_length, _body.slice2_length, _body.slice3_length};
+			const uint8_t* slices[4]{_body.slice0, _body.slice1, _body.slice2, _body.slice3};
+			std::vector<Filesystem::ReadDestination> destinations;
+			destinations.reserve(_body.vector_count);
+			auto littleEndian = [](const uint8_t* bytes) {
+				uint64_t value = 0;
+				for (unsigned index = 0; index < 8; ++index) value |= static_cast<uint64_t>(bytes[index]) << (index * 8);
+				return value;
+			};
+			uint32_t remaining = _body.vector_count;
+			for (unsigned slice = 0; slice < 4; ++slice) {
+				const uint32_t count = std::min(remaining, DSERVER_READONLY_FILESYSTEM_IOV_SLICE_SIZE /
+					DSERVER_READONLY_FILESYSTEM_IOV_TUPLE_SIZE);
+				if (lengths[slice] != count * DSERVER_READONLY_FILESYSTEM_IOV_TUPLE_SIZE) {
+					return -EINVAL;
+				}
+				for (uint32_t index = 0; index < count; ++index) {
+					const auto* tuple = slices[slice] + index * DSERVER_READONLY_FILESYSTEM_IOV_TUPLE_SIZE;
+					Filesystem::ReadDestination destination{littleEndian(tuple), littleEndian(tuple + 8)};
+					if (destination.length > static_cast<uint64_t>(INT64_MAX) - requested) {
+						return -EINVAL;
+					}
+					requested += destination.length;
+					destinations.push_back(destination);
+				}
+				remaining -= count;
+			}
+			if (auto thread = _thread.lock()) {
+				if (auto process = thread->process())
+					return process->readonlyFilesystemReadGuest(thread, _body.descriptor,
+						std::move(destinations), _body.operation, _body.offset, actual);
+			}
+			return -ESRCH;
+		};
+		code = perform();
+		if (code == 0 && actual > requested) code = -EIO;
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { code = -EIO; }
+	_sendReply(code > 0 ? -EIO : code, code == 0 ? actual : 0);
 };
 
 void DarlingServer::Call::ReadonlyFilesystemRead::processCall() {

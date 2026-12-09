@@ -27,6 +27,7 @@
 #include <darlingserver/system-config.hpp>
 #include <darlingserver/iosurface.hpp>
 #include <darlingserver/readable-object.hpp>
+#include <darlingserver/retained-image-memory.hpp>
 #include <kern/cs_blobs.h>
 
 #include <fstream>
@@ -512,6 +513,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	// may wait in duct-tape, so neither runs while a Process/Thread lock is held.
 	std::shared_ptr<Thread> mainThread;
 	std::shared_ptr<Filesystem::ReadableObject> sourceImage;
+	std::shared_ptr<const RetainedImageMemory> retiredMemory;
 	Filesystem::ReadableObject presentedImage;
 	decltype(_pendingExecAttempts) retiredAttempts;
 	TaskOwner retainedTask(nullptr, dtape_task_release);
@@ -569,12 +571,14 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	_activeExecImage = std::move(sourceImage);
 	_execReplacementReady = false;
 	_pendingExecAttempts.swap(retiredAttempts);
+	retiredMemory = std::move(_imageMemory);
 	dtape_task_retain(_dtapeTask);
 	retainedTask.reset(_dtapeTask);
 	auto expectedThread = mainThread->_dtapeThread;
 	threadLock.unlock();
 	lock.unlock();
 	retiredAttempts.clear();
+	retiredMemory.reset();
 
 	// The native image has already changed. On preparation failure the loader
 	// must exit; the prior committed credentials remain observable, but the
@@ -1836,6 +1840,7 @@ void DarlingServer::Process::notifyDead() {
 	decltype(_pendingExecAttempts) retiredAttempts;
 	std::shared_ptr<Filesystem::ReadableObject> retiredImage;
 	std::shared_ptr<Filesystem::ProcessState> retiredFilesystem;
+	std::shared_ptr<const RetainedImageMemory> retiredMemory;
 	struct ReleaseOnExit {
 		std::unique_ptr<PreparedKernelWork> work;
 		~ReleaseOnExit() { Thread::postKernelCleanup(std::move(work)); }
@@ -1859,6 +1864,7 @@ void DarlingServer::Process::notifyDead() {
 		_activeExecAttempt = 0;
 		retiredImage = std::move(_activeExecImage);
 		retiredFilesystem = std::move(_developmentFilesystem);
+		retiredMemory = std::move(_imageMemory);
 		_execReplacementReady = false;
 		// A dead Process cannot accept a new Thread. Transfer the weak map
 		// without allocating; delayed Thread destructors accept retired slots.

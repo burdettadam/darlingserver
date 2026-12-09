@@ -72,8 +72,8 @@ static void queue_bytes(struct peer* peer, const void* bytes, size_t size,
     require(sendmsg(peer->sockets[1], &message, 0) == (ssize_t)size, "queue exact native reply");
 }
 static void drain_request(struct peer* peer, dserver_callnum_t number,
-        uint64_t offset, uint32_t requested) {
-    unsigned char bytes[sizeof(dserver_rpc_call_readonly_filesystem_open_policy_t)];
+        uint64_t offset, uint64_t requested) {
+    unsigned char bytes[DSERVER_RPC_CALL_MAX_LENGTH];
     unsigned char control[CMSG_SPACE(2 * sizeof(int))];
     struct iovec vector = {bytes, sizeof(bytes)};
     struct msghdr message = {0};
@@ -136,6 +136,20 @@ static void drain_request(struct peer* peer, dserver_callnum_t number,
             "read transfers the actual borrowed writer and preserves its explicit offset and count");
         CHECK(fcntl(peer->pipe[1], F_GETFD) >= 0,
             "the generated client retains ownership of its borrowed input writer");
+    } else if (number == dserver_callnum_readonly_filesystem_read_guest) {
+        dserver_rpc_call_readonly_filesystem_read_guest_t request;
+        memcpy(&request, bytes, sizeof(request));
+        CHECK(request.body.destination == UINT64_C(0x1234000001) && request.body.requested == requested &&
+            request.body.operation == DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL && request.body.offset == (int64_t)offset &&
+            count == 1 && same_object(descriptors[0], peer->pipe[1]),
+            "guest delivery transports wide destination count and offset with one owned descriptor capture");
+    } else if (number == dserver_callnum_readonly_filesystem_readv_guest) {
+        dserver_rpc_call_readonly_filesystem_readv_guest_t request;
+        memcpy(&request, bytes, sizeof(request));
+        CHECK(request.body.vector_count == 1024 && request.body.slice0_length == 4096 &&
+            request.body.slice1_length == 4096 && request.body.slice2_length == 4096 && request.body.slice3_length == 4096 &&
+            count == 1 && same_object(descriptors[0], peer->pipe[1]),
+            "one native request carries the complete 1024-vector snapshot through four bounded slices");
     } else if (number == dserver_callnum_native_pipe_create) {
         CHECK(count == 0 && size == sizeof(dserver_rpc_call_native_pipe_create_t),
             "native pipe creation carries no descriptor import or claimed pipe identity");
@@ -897,6 +911,57 @@ static void local_bounds(void) {
         "local shape failures perform no send or atomic transition and preserve caller outputs");
     rpc_test_send = NULL; peer_close(&peer);
 }
+static void guest_delivery_controls(void) {
+    struct peer peer = peer_create();
+    const uint64_t requested = UINT64_C(0x100000005), offset = UINT64_C(0x100000007);
+    dserver_rpc_reply_readonly_filesystem_read_guest_t scalar = {0};
+    scalar.header.number = dserver_callnum_readonly_filesystem_read_guest;
+    scalar.body.actual = 131089;
+    uint64_t actual = 71;
+    queue_bytes(&peer, &scalar, sizeof(scalar), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_read_guest(peer.pipe[1], UINT64_C(0x1234000001), requested,
+        DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL, offset, &actual) == 0 && actual == 131089,
+        "counted scalar transport preserves wide inputs and a delivered count above the private byte limit");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_read_guest, offset, requested);
+    scalar.header.code = -EFAULT; scalar.body.actual = 0;
+    queue_bytes(&peer, &scalar, sizeof(scalar), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_read_guest(peer.pipe[1], UINT64_C(0x1234000001), requested,
+        DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL, offset, &actual) == -EFAULT && actual == 131089,
+        "a zero-progress delivery refusal preserves the caller output");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_read_guest, offset, requested);
+    scalar.body.actual = 1;
+    queue_bytes(&peer, &scalar, sizeof(scalar), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_read_guest(peer.pipe[1], UINT64_C(0x1234000001), requested,
+        DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL, offset, &actual) == HOOK_BAD_MESSAGE && actual == 131089,
+        "an error cannot publish a contradictory delivered count");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_read_guest, offset, requested);
+    scalar.header.code = 0; scalar.body.actual = 3;
+    queue_bytes(&peer, &scalar, sizeof(scalar), &peer.pipe[1], 1);
+    CHECK(dserver_rpc_readonly_filesystem_read_guest(peer.pipe[1], UINT64_C(0x1234000001), requested,
+        DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL, offset, &actual) == HOOK_BAD_MESSAGE && actual == 131089,
+        "a scalar delivery reply carries only a count and refuses unexpected descriptor rights");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_read_guest, offset, requested);
+
+    uint8_t slices[4][4096] = {{0}};
+    for (unsigned slice = 0; slice < 4; ++slice)
+        for (unsigned index = 0; index < 4096; ++index) slices[slice][index] = (uint8_t)(slice + index);
+    dserver_rpc_reply_readonly_filesystem_readv_guest_t vector = {0};
+    vector.header.number = dserver_callnum_readonly_filesystem_readv_guest;
+    vector.body.actual = 131089;
+    queue_bytes(&peer, &vector, sizeof(vector), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_readv_guest(peer.pipe[1], DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL,
+        0, 1024, 4096, slices[0], 4096, slices[1], 4096, slices[2], 4096, slices[3], &actual) == 0 &&
+        actual == 131089, "the generated vector client sends all 1024 entries in one owned request");
+    drain_request(&peer, dserver_callnum_readonly_filesystem_readv_guest, 0, 0);
+    rpc_test_send = rejected_send; sent_calls = 0;
+    CHECK(dserver_rpc_readonly_filesystem_readv_guest(peer.pipe[1], 0, 0, 1024,
+        4097, (const uint8_t*)1, 4096, slices[1], 4096, slices[2], 4096, slices[3], &actual) == HOOK_BAD_MESSAGE &&
+        dserver_rpc_readonly_filesystem_readv_guest(peer.pipe[1], 0, 0, 1024,
+        4096, NULL, 4096, slices[1], 4096, slices[2], 4096, slices[3], &actual) == HOOK_BAD_MESSAGE &&
+        actual == 131089 && sent_calls == 0,
+        "vector slice bounds and null input refuse before any metadata copy or request send");
+    rpc_test_send = NULL; peer_close(&peer);
+}
 static void request_validation(void) {
     dserver_rpc_call_readonly_filesystem_open_t open;
     memset(&open, 0, sizeof(open)); open.header.number = dserver_callnum_readonly_filesystem_open;
@@ -956,6 +1021,17 @@ static void request_validation(void) {
     ((unsigned char*)&seek.body)[offsetof(dserver_call_readonly_filesystem_seek_t, offset) - 1] = 1;
     CHECK(!dserver_rpc_bounded_request_valid(seek.header.number, &seek, sizeof(seek), 1),
         "seek alignment padding must remain canonical");
+    dserver_rpc_call_readonly_filesystem_readv_guest_t vector = {0};
+    vector.header.number = dserver_callnum_readonly_filesystem_readv_guest;
+    vector.body.vector_count = 1; vector.body.slice0_length = 16;
+    CHECK(dserver_rpc_bounded_request_valid(vector.header.number, &vector, sizeof(vector), 1),
+        "the vector envelope retains one captured descriptor and exact bounded slice storage");
+    vector.body.slice0[16] = 1;
+    CHECK(!dserver_rpc_bounded_request_valid(vector.header.number, &vector, sizeof(vector), 1),
+        "unused vector slice bytes must remain zero before Process registration");
+    vector.body.slice0[16] = 0; vector.body.slice3_length = 4097;
+    CHECK(!dserver_rpc_bounded_request_valid(vector.header.number, &vector, sizeof(vector), 1),
+        "all four vector slices have independent framing bounds");
 }
 static void push_reply(int socket, const struct msghdr* message, size_t size) {
     (void)socket;
@@ -1005,6 +1081,7 @@ int main(void) {
     status_controls(); open_controls(); malformed_open_controls(); open_policy_controls(); read_controls();
     malformed_read_controls(); local_bounds(); request_validation(); interrupted_reply_controls();
     sequential_read_controls(); route_and_seek_controls(); owned_pipe_route_controls(); description_and_flags_controls(); regular_stat_controls(); regular_path_stat_controls(); typed_path_stat_controls(); dispatched_path_stat_controls(); cwd_controls();
+    guest_delivery_controls();
     native_pipe_controls(); malformed_native_pipe_controls();
     native_pipe_transport_failures();
 #endif

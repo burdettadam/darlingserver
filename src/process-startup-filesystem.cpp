@@ -1,6 +1,7 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/thread.hpp>
 #include <darlingserver/startup-filesystem.hpp>
+#include <darlingserver/retained-image-memory.hpp>
 #include <cerrno>
 #include <limits>
 #include <new>
@@ -13,6 +14,7 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 	if (startup._source != StartupFilesystem::Source::Composefs || !startup._identity) return -ENOENT;
 
 	std::shared_ptr<ProcessState> selected;
+	std::shared_ptr<FD> lifetime;
 	uint64_t threadIdentity = EternalIDInvalid, execSequence = 0, attachmentSequence = 0;
 	{
 		std::shared_lock lock(_rwlock, std::defer_lock);
@@ -37,6 +39,7 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 		}
 		execSequence = _lastExecAttempt;
 		attachmentSequence = _lastFilesystemAttachment;
+		lifetime = _pidfd;
 	}
 
 	// The exact native child was retained from the parent's real startup
@@ -46,6 +49,7 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 	PathContext context;
 	if (int error = startup.selectForProcess(context); error) return error;
 	std::shared_ptr<ProcessState> candidate;
+	std::shared_ptr<const RetainedImageMemory> imageMemory;
 	if (!selected) {
 		// A selected immutable context has no guest creation-mask import.
 		// Zero is an unused internal field: startup umask/create entry points
@@ -64,6 +68,29 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 			entry.closeOnExec = true;
 			entry.nativePipe = (*pipes)[index];
 			entry.nativePipeAccess = index == 0 ? NativePipe::readAccess : NativePipe::writeAccess;
+		}
+		if (auto capture = std::atomic_load(&startup._initialImageMemory)) {
+			if (!lifetime || lifetime->fd() < 0) return -ESRCH;
+			struct CaptureWork {
+				std::shared_ptr<InitialImageMemoryCapture> capture;
+				std::shared_ptr<FD> lifetime;
+				RetainedImageMemory::CaptureBinding binding;
+				std::shared_ptr<const RetainedImageMemory> image;
+				int error = 0;
+			};
+			try {
+				auto work = std::make_shared<CaptureWork>(CaptureWork{std::move(capture), lifetime,
+					{1, id(), eternalID(), execSequence}, {}});
+				auto* result = work.get();
+				auto completed = Thread::runBlocking([work = std::move(work)] {
+					work->error = work->capture->capture(work->binding, work->lifetime->fd(), work->image);
+				});
+				if (result->error) return result->error;
+				imageMemory = result->image;
+			} catch (const std::bad_alloc&) { return -ENOMEM; }
+			catch (const std::system_error& error) { return error.code().value() > 0 ? -error.code().value() : -EIO; }
+			if (!imageMemory) return -EIO;
+			if (int error = startup.initialProcessStatus(id())) return error;
 		}
 	}
 
@@ -86,10 +113,12 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 		if (_lastFilesystemAttachment == std::numeric_limits<uint64_t>::max()) return -EOVERFLOW;
 		candidate->attachment = ++_lastFilesystemAttachment;
 		_developmentFilesystem = std::move(candidate);
+		_imageMemory = std::move(imageMemory);
 	}
 	// After publication, only the Process table owns the channel inventory.
 	// The atomic snapshot above allows concurrent first check-ins to prepare
 	// safely; their attachment recheck preserves the already-published table.
 	std::atomic_store(&startup._initialPipes, decltype(startup._initialPipes){});
+	std::atomic_store(&startup._initialImageMemory, decltype(startup._initialImageMemory){});
 	return 0;
 }

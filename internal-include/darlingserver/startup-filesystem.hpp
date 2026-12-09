@@ -13,6 +13,7 @@ class Process;
 class Server;
 class StartupComposefsChild;
 class StartupFilesystemIdentity;
+class InitialImageMemoryCapture;
 
 // Server-owned interpretation of the completed parent startup handoff. The
 // legacy lower/prefix references remain distinct from the selected private
@@ -40,6 +41,7 @@ private:
 	// Pending initial inventory only. First Process publication consumes this
 	// reference, so Process/image retirement also retires the channel pins.
 	mutable std::shared_ptr<const std::array<std::shared_ptr<NativePipe>, 3>> _initialPipes;
+	mutable std::shared_ptr<InitialImageMemoryCapture> _initialImageMemory;
 
 	// A retained copy of this exact selected image, never a caller-chosen root.
 	// Recheck confinement through the shared authority before publishing it.

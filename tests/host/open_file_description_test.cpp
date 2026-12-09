@@ -783,6 +783,142 @@ void countedReadDelivery(const std::string& base, ComponentVolume config) {
 	okay(process->detachDevelopmentFilesystem(), "counted read detach"); okay(authority.close(), "counted read close");
 }
 
+void streamingReadDelivery(const std::string& base, ComponentVolume config) {
+	std::string source(131089, '\0');
+	for (size_t index = 0; index < source.size(); ++index) source[index] = static_cast<char>((index * 17 + 3) % 251);
+	Fixture fixture(base, "streaming-read-delivery"); fixture.file("file", source);
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "streaming read authority");
+	Task task; auto process = std::make_shared<Process>(&task.value); process->nativeID = getpid();
+	auto thread = process->addThread(), other = process->addThread(2, 12);
+	okay(process->attachDevelopmentFilesystem(context(authority), 0022), "streaming read attachment");
+	DevelopmentHandle handle, alias, independent;
+	okay(process->developmentFilesystemOpen(thread, "file", DataAccess::Read, false, handle), "streaming read open");
+	okay(process->developmentFilesystemDuplicate(thread, handle, alias), "streaming read alias");
+	okay(process->developmentFilesystemOpen(thread, "file", DataAccess::Read, false, independent), "streaming independent open");
+	FD proc(open("/proc/self", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+	require(proc.fd() >= 0, "streaming fixture image directory");
+	std::shared_ptr<const RetainedImageMemory> image;
+	okay(RetainedImageMemoryFixture::capture(*process, proc.fd(), image), "retain exact streaming fixture image");
+	memoryDescriptor = RetainedImageMemoryFixture::descriptor(image);
+	auto readTo = [&](const std::shared_ptr<Thread>& caller, const DevelopmentHandle& selected,
+		std::vector<ReadDestination> destinations, bool positional, uint64_t offset, size_t& delivered,
+		bool published = false) {
+		ProcessOperation operation;
+		if (int error = process->_selectDevelopmentFilesystem(caller, &selected, operation)) return error;
+		return process->_readFilesystemToMemory(std::move(operation), image, std::move(destinations),
+			positional, offset, delivered, FD(), published);
+	};
+	std::vector<uint8_t> destination(source.size() + 32, 0x5a);
+	const uint64_t address = reinterpret_cast<uintptr_t>(destination.data());
+	size_t delivered = 97; unsigned before = deliveryCalls;
+	okay(readTo(thread, handle, {{address, source.size()}}, false, 0, delivered), "large scalar counted delivery");
+	check(delivered == source.size() && deliveryCalls > before + 1 &&
+		!std::memcmp(destination.data(), source.data(), source.size()) && destination.back() == 0x5a &&
+		description(*process, other, alias).offset == source.size() && description(*process, other, independent).offset == 0,
+		"one large scalar operation delivers exact bytes across bounded chunks and one aliased cursor");
+	seek(*process, other, handle, 23);
+	okay(readTo(thread, alias, {{address, 8193}}, true, 321, delivered), "large positional counted delivery");
+	check(delivered == 8193 && !std::memcmp(destination.data(), source.data() + 321, delivered) &&
+		description(*process, other, handle).offset == 23,
+		"positional delivery spans source chunks without changing the shared offset");
+	before = deliveryCalls;
+	okay(readTo(thread, handle, {{UINT64_MAX, 0}}, false, 0, delivered), "public zero request");
+	check(delivered == 0 && deliveryCalls == before && description(*process, other, alias).offset == 23,
+		"zero request does not inspect an invalid destination or change the cursor");
+	for (uint64_t end : {static_cast<uint64_t>(source.size()), static_cast<uint64_t>(INT64_MAX) - 1,
+		static_cast<uint64_t>(INT64_MAX)}) {
+		seek(*process, other, handle, static_cast<int64_t>(end));
+		okay(readTo(thread, handle, {{UINT64_MAX, 8193}}, false, 0, delivered), "public EOF and offset-boundary read");
+		check(delivered == 0 && deliveryCalls == before && description(*process, other, alias).offset == end,
+			"EOF near the representable offset limit returns zero without destination access or overflow");
+	}
+	seek(*process, other, handle, 0);
+	std::fill(destination.begin(), destination.end(), 0x5a);
+	std::vector<ReadDestination> vectors;
+	for (size_t index = 0; index < 1024; ++index)
+		vectors.push_back({address + index * 128, index == 1023 ? 145U : 128U});
+	okay(readTo(thread, alias, vectors, false, 0, delivered), "complete public vector capacity");
+	check(delivered == source.size() && !std::memcmp(destination.data(), source.data(), source.size()) &&
+		description(*process, other, handle).offset == source.size(),
+		"all 1024 captured vectors participate in one coherent counted read");
+	const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+	auto* boundary = static_cast<uint8_t*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+	require(boundary != MAP_FAILED && munmap(boundary + page, page) == 0, "owned vector boundary with unmapped suffix");
+	const uint64_t boundaryAddress = reinterpret_cast<uintptr_t>(boundary);
+	std::fill(destination.begin(), destination.end(), 0x5a);
+	seek(*process, other, handle, 0);
+	okay(readTo(thread, handle, {{address, 10}, {boundaryAddress + page - 8, 16}, {address + 32, 7}},
+		false, 0, delivered), "positive prefix across vector boundary");
+	check(delivered == 18 && !std::memcmp(destination.data(), source.data(), 10) &&
+		!std::memcmp(boundary + page - 8, source.data() + 10, 8) && destination[32] == 0x5a &&
+		description(*process, other, alias).offset == 18,
+		"a vector destination fault returns only the real preceding prefix and leaves later vectors untouched");
+	delivered = 97;
+	check(readTo(thread, handle, {{boundaryAddress + page, 8}}, false, 0, delivered) == -EFAULT &&
+		delivered == 97 && description(*process, other, alias).offset == 18,
+		"a first destination fault preserves count and the shared cursor");
+	before = deliveryCalls;
+	check(readTo(thread, handle, {{address, static_cast<uint64_t>(INT64_MAX)}, {address, 1}}, false, 0, delivered) == -EINVAL &&
+		readTo(thread, handle, std::vector<ReadDestination>(1025), false, 0, delivered) == -EINVAL &&
+		delivered == 97 && deliveryCalls == before && description(*process, other, alias).offset == 18,
+		"aggregate overflow and excessive vectors refuse before native delivery");
+	okay(readTo(thread, handle, {}, false, 0, delivered), "zero-vector request");
+	check(delivered == 0 && deliveryCalls == before && description(*process, other, alias).offset == 18,
+		"zero vectors preserve the description without destination access");
+	require(munmap(boundary, page) == 0, "retire vector boundary");
+
+	// Park after the first real native transfer while another alias attempts
+	// the same description. Each complete read must own one contiguous range.
+	seek(*process, other, handle, 0);
+	std::vector<uint8_t> left(65544), right(65544);
+	NativeGate copied; deliveredGate = &copied;
+	size_t leftCount = 97, rightCount = 97; int leftResult = 99, rightResult = 99;
+	std::thread first([&] { leftResult = readTo(thread, handle,
+		{{reinterpret_cast<uintptr_t>(left.data()), left.size()}}, false, 0, leftCount); });
+	copied.wait();
+	bool aliasAvailable = true, independentAvailable = false;
+	okay(process->tryDescriptionLock(other, alias, aliasAvailable), "streaming alias lock");
+	okay(process->tryDescriptionLock(other, independent, independentAvailable), "streaming independent lock");
+	std::thread second([&] { rightResult = readTo(other, alias,
+		{{reinterpret_cast<uintptr_t>(right.data()), right.size()}}, false, 0, rightCount); });
+	copied.release(); first.join(); second.join();
+	check(leftResult == 0 && rightResult == 0 && leftCount == left.size() && rightCount == right.size() &&
+		!aliasAvailable && independentAvailable && !std::memcmp(left.data(), source.data(), left.size()) &&
+		!std::memcmp(right.data(), source.data() + left.size(), right.size()) &&
+		description(*process, other, handle).offset == left.size() + right.size(),
+		"large concurrent alias reads cannot interleave their bounded source chunks");
+
+	// This is an explicit component publication seam, not selected startup
+	// admission. It exercises the actual worker's retained-owner recheck.
+	{ std::unique_lock lock(process->_rwlock); process->_imageMemory = image; }
+	RetainedImageMemoryFixture::InitialOwnerObservation observation;
+	std::weak_ptr<const RetainedImageMemory> lifetime;
+	okay(RetainedImageMemoryFixture::observeInitialOwner(*process, observation, lifetime), "observe real component owner");
+	check(observation.binding.nativeProcess == getpid() && observation.binding.processIdentity == process->eternalID() &&
+		observation.binding.imageSequence == 0 && observation.memoryDescriptor == memoryDescriptor &&
+		observation.memoryInode != 0 && !lifetime.expired(),
+		"owner observation preserves the exact Process image binding and only a weak lifetime");
+	seek(*process, other, handle, 0);
+	NativeGate retiring; deliveredGate = &retiring;
+	int retirementResult = 99; delivered = 97;
+	std::thread caller([&] { retirementResult = readTo(thread, handle,
+		{{address, source.size()}}, false, 0, delivered, true); });
+	retiring.wait();
+	std::shared_ptr<const RetainedImageMemory> retired;
+	{ std::unique_lock lock(process->_rwlock); retired = std::move(process->_imageMemory); }
+	retired.reset(); image.reset();
+	check(!lifetime.expired(), "accepted worker retains the image after publication retirement");
+	retiring.release(); caller.join();
+	check(retirementResult == 0 && delivered > 0 && delivered < source.size() &&
+		!std::memcmp(destination.data(), source.data(), delivered) &&
+		description(*process, other, alias).offset == delivered && lifetime.expired(),
+		"owner retirement stops further chunks, commits actual progress, and closes the last memory owner");
+	memoryDescriptor = -1;
+	closeHandle(*process, other, handle); closeHandle(*process, other, alias); closeHandle(*process, other, independent);
+	okay(process->detachDevelopmentFilesystem(), "streaming read detach"); okay(authority.close(), "streaming read close");
+}
+
 void revisionOverflow(const std::string& base, ComponentVolume config) {
 	Fixture fixture(base, "description-revision-overflow"); auto record = metadata(Kind::Regular); record.contentRevision = UINT64_MAX;
 	fixture.file("file", "unchanged", record);
@@ -1159,6 +1295,7 @@ int main(int argc, char** argv) {
 			descriptionSemantics(argv[1], config); seekBounds(argv[1], config); shortTransfers(argv[1], config);
 			preparedReads(argv[1], config); preparedReadConcurrency(argv[1], config);
 			countedReadDelivery(argv[1], config);
+			streamingReadDelivery(argv[1], config);
 			revisionOverflow(argv[1], config); writeFailures(argv[1], config); placementFailureCursors(argv[1], config);
 			currentWriterAndBounds(argv[1], config); concurrency(argv[1], config);
 			ownershipAndAdmission(argv[1], config); typedReadonly(argv[1], argv[2], argv[3], profile);

@@ -1,4 +1,5 @@
 #include <darlingserver/process.hpp>
+#include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/recorded-stat-projection.hpp>
 #include <darlingserver/readonly-filesystem-protocol.h>
 #include <darlingserver/thread.hpp>
@@ -83,6 +84,9 @@ int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& threa
 	if (route == ReadonlyDescriptorDisposition::Managed) {
 		if (int error = readonlyFilesystemStatus(thread); error) return error;
 		capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
+		std::shared_lock lock(_rwlock);
+		if (_imageMemory && _imageMemory->matches(eternalID(), _lastExecAttempt))
+			capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_GUEST_READ_DELIVERY;
 	} else {
 		// Legacy callers can negotiate the appended dispatcher without being
 		// told that managed open/read or descriptor operations were admitted.
@@ -317,6 +321,31 @@ int Process::readonlyFilesystemReadAt(const std::shared_ptr<Thread>& thread, int
 		if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
 		output.swap(bytes);
 	}
+	return 0;
+}
+
+int Process::readonlyFilesystemReadGuest(const std::shared_ptr<Thread>& thread, int receivedWriter,
+	std::vector<ReadDestination> destinations, uint32_t operation, int64_t offset, uint64_t& transferred) {
+	const bool positional = operation == DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL;
+	if ((!positional && operation != DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL) ||
+		(positional ? offset < 0 : offset != 0)) return -EINVAL;
+	FD captured;
+	ProcessOperation selected;
+	if (int error = _selectReadonlyFilesystemDescriptor(thread, receivedWriter, captured, selected)) return error;
+	std::shared_ptr<const RetainedImageMemory> image;
+	{
+		std::shared_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+		std::lock(lock, threadLock);
+		if (int error = _readonlyFilesystemPublicationStatusLocked(selected)) return error;
+		image = _imageMemory;
+		if (!image) return -EOPNOTSUPP;
+		if (!image->matches(eternalID(), selected.execSequence)) return -ESTALE;
+	}
+	size_t actual = 0;
+	if (int error = _readFilesystemToMemory(std::move(selected), std::move(image),
+		std::move(destinations), positional, static_cast<uint64_t>(offset), actual, std::move(captured), true)) return error;
+	transferred = actual;
 	return 0;
 }
 

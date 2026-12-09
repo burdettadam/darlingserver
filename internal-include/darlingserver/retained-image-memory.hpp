@@ -4,20 +4,36 @@
 #include <darlingserver/utility.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
+#include <sys/socket.h>
 #include <utility>
 #include <vector>
 
 namespace DarlingServer {
 class Process;
 class RetainedImageMemoryFixture;
+class StartupComposefsChild;
+class InitialImageMemoryCapture;
 
-// One retained native address space for the owned anonymous-memory fixture.
-// There is deliberately no production capture/import factory. A Process ID,
-// guest address, ordinary memory FD or successful probe cannot enable a route.
-// General destination/provider admission remains a separate prerequisite.
+// One kernel-retained native address space. Initial startup admission uses the
+// explicitly configured, one-shot native capture below. Neither a guest address
+// nor an incoming RPC descriptor creates or replaces this owner.
 class RetainedImageMemory {
+public:
+	// Shared native startup/fixture envelope. The trusted supervisor echoes
+	// the entire selected binding; it cannot choose a different Process image.
+	struct CaptureBinding {
+		uint32_t format = 1;
+		int32_t nativeProcess = -1;
+		uint64_t processIdentity = UINT64_MAX;
+		uint64_t imageSequence = 0;
+	};
+	static_assert(sizeof(CaptureBinding) == 24, "fixed supervisor capture binding");
+private:
 	friend class Process;
 	friend class RetainedImageMemoryFixture;
+	friend class InitialImageMemoryCapture;
 	struct Delivery {
 		size_t transferred = 0;
 		int error = 0;
@@ -33,11 +49,43 @@ class RetainedImageMemory {
 	// The caller retains this immutable, private source until the single native
 	// transfer returns. No automatic retry or numeric-PID reopening is allowed.
 	Delivery deliver(uintptr_t address, const std::vector<uint8_t>& bytes) const noexcept;
+	Delivery deliver(uintptr_t address, const uint8_t* bytes, size_t length) const noexcept;
+	static int validateMemory(int descriptor);
+	static int exchangeCapture(FD channel, const struct ucred& supervisor,
+		const CaptureBinding& selected, int lifetimeDescriptor, FD& output);
 
 public:
 	~RetainedImageMemory() = default;
 	RetainedImageMemory(const RetainedImageMemory&) = delete;
 	RetainedImageMemory& operator=(const RetainedImageMemory&) = delete;
+};
+
+// Optional native startup authority for one original child after its loader
+// exec. The source-bound supervisor independently holds that child and its
+// expected loader. This is not a guest-facing capture service or FD importer.
+class InitialImageMemoryCapture {
+	friend class StartupComposefsChild;
+	friend class Process;
+	std::mutex _mutex;
+	const pid_t _nativeProcess;
+	FD _channel;
+	const struct ucred _supervisor;
+	bool _attempted = false;
+	int _error = 0;
+	RetainedImageMemory::CaptureBinding _binding;
+	std::weak_ptr<const RetainedImageMemory> _image;
+	InitialImageMemoryCapture(pid_t process, FD channel, const struct ucred& supervisor):
+		_nativeProcess(process), _channel(std::move(channel)), _supervisor(supervisor) {}
+	static int prepare(pid_t process, FD channel, const struct ucred& supervisor,
+		std::shared_ptr<InitialImageMemoryCapture>& output);
+	int capture(const RetainedImageMemory::CaptureBinding& selected, int lifetimeDescriptor,
+		std::shared_ptr<const RetainedImageMemory>& output);
+public:
+	// Call before clone/helper exec when a channel was inherited across native
+	// exec. The original child closes its copy. No capture occurs at this step.
+	static int prepareChannel(int channel, const struct ucred& supervisor);
+	InitialImageMemoryCapture(const InitialImageMemoryCapture&) = delete;
+	InitialImageMemoryCapture& operator=(const InitialImageMemoryCapture&) = delete;
 };
 }
 #endif

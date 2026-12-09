@@ -1,6 +1,8 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/retained-image-memory.hpp>
+#include <darlingserver/readonly-filesystem-protocol.h>
 #include <darlingserver/thread.hpp>
+#include <algorithm>
 #include <cerrno>
 #include <limits>
 #include <new>
@@ -70,5 +72,109 @@ int Process::_readFilesystemToMemory(ProcessOperation operation,
 	catch (const std::system_error& error) {
 		const int code = error.code().value();
 		return code > 0 ? -code : -EIO;
+	}
+}
+
+int Process::_readFilesystemToMemory(ProcessOperation operation,
+	std::shared_ptr<const RetainedImageMemory> image, std::vector<ReadDestination> destinations,
+	bool positional, uint64_t offset, size_t& transferred, FD capturedWriter, bool publishedOwner) {
+	if (!operation.description || !operation.thread || !operation.session) return -EBADF;
+	if (!image || !image->matches(eternalID(), operation.execSequence)) return -ESTALE;
+	if (destinations.size() > DSERVER_READONLY_FILESYSTEM_IOV_MAX) return -EINVAL;
+	uint64_t requested = 0;
+	for (const auto& destination : destinations) {
+		if (destination.length > static_cast<uint64_t>(std::numeric_limits<ssize_t>::max()) - requested)
+			return -EINVAL;
+		requested += destination.length;
+	}
+	struct Work {
+		ProcessOperation operation;
+		std::shared_ptr<const RetainedImageMemory> image;
+		FD capturedWriter;
+		std::vector<ReadDestination> destinations;
+		const bool positional, publishedOwner;
+		const uint64_t offset;
+		const size_t requested;
+		size_t transferred = 0;
+		int error = 0;
+	};
+	try {
+		auto owner = std::make_shared<Work>(Work{std::move(operation), std::move(image),
+			std::move(capturedWriter), std::move(destinations), positional, publishedOwner,
+			offset, static_cast<size_t>(requested)});
+		auto* result = owner.get();
+		auto completed = Thread::runBlocking([process = shared_from_this(), work = std::move(owner)] {
+			// The native worker owns this one shared-description lock throughout
+			// all bounded source chunks and all captured destination vectors.
+			RegularOpenDescription::CountedReadOperation prepared(
+				*work->operation.description, work->positional, work->offset);
+			auto publicationStatus = [&] {
+				std::shared_lock lock(process->_rwlock, std::defer_lock);
+				std::shared_lock threadLock(work->operation.thread->_rwlock, std::defer_lock);
+				std::lock(lock, threadLock);
+				int error = work->operation.session->startupIdentity ?
+					process->_readonlyFilesystemPublicationStatusLocked(work->operation) :
+					process->_filesystemPublicationStatusLocked(work->operation);
+				if (!error && (!work->image->matches(process->eternalID(), work->operation.execSequence) ||
+					(work->publishedOwner && process->_imageMemory != work->image))) error = -ESTALE;
+				return error;
+			};
+			try {
+				size_t vectorIndex = 0;
+				uint64_t vectorOffset = 0;
+				for (;;) {
+					if ((work->error = publicationStatus())) break;
+					const size_t wanted = std::min(work->requested - work->transferred,
+						static_cast<size_t>(readonlyDescriptorReadLimit));
+					std::vector<uint8_t> bytes;
+					if ((work->error = prepared.prepareChunk(wanted, bytes))) break;
+					if (bytes.empty()) break; // Zero/EOF never inspect the destination.
+					size_t used = 0;
+					while (used < bytes.size()) {
+						while (vectorIndex < work->destinations.size() &&
+							vectorOffset == work->destinations[vectorIndex].length) {
+							++vectorIndex; vectorOffset = 0;
+						}
+						if (vectorIndex == work->destinations.size()) { work->error = -EIO; break; }
+						const auto& destination = work->destinations[vectorIndex];
+						const size_t count = static_cast<size_t>(std::min<uint64_t>(
+							destination.length - vectorOffset, bytes.size() - used));
+						constexpr uint64_t maximum = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+						if (destination.address > maximum || vectorOffset > maximum - destination.address ||
+							count > maximum - destination.address - vectorOffset ||
+							destination.address + vectorOffset > std::numeric_limits<uintptr_t>::max()) {
+							work->error = -EFAULT; break;
+						}
+						if ((work->error = publicationStatus())) break;
+						auto delivery = work->image->deliver(
+							static_cast<uintptr_t>(destination.address + vectorOffset), bytes.data() + used, count);
+						// Accept each native prefix immediately. No allocation, lock
+						// acquisition or later admission check can lose these bytes.
+						(void)prepared.acceptDelivery(delivery.transferred);
+						work->transferred += delivery.transferred;
+						used += delivery.transferred;
+						vectorOffset += delivery.transferred;
+						if ((work->error = delivery.error) || delivery.transferred != count) break;
+					}
+					if (work->error || used != bytes.size() || bytes.size() != wanted ||
+						work->transferred == work->requested) break;
+				}
+			} catch (const std::bad_alloc&) { work->error = -ENOMEM; }
+			catch (const std::system_error& error) {
+				work->error = error.code().value() > 0 ? -error.code().value() : -EIO;
+			}
+			catch (...) { work->error = -EIO; }
+			// Commit once, including a prefix followed by a fault, interruption,
+			// source refusal or retirement. Positional completion never changes
+			// the shared offset. A zero-progress error leaves both outputs intact.
+			prepared.commit();
+			if (work->transferred) work->error = 0;
+		});
+		if (result->error) return result->error;
+		transferred = result->transferred;
+		return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+	catch (const std::system_error& error) {
+		return error.code().value() > 0 ? -error.code().value() : -EIO;
 	}
 }

@@ -58,6 +58,22 @@ class RegularOpenDescription {
 		int setFlags(DescriptionFlags flags);
 		void commit() noexcept;
 	};
+	// One public read can span bounded source chunks and captured vectors.
+	// The same description mutex stays owned for the entire call. Only actual
+	// native delivery may accept progress; a later failure preserves that prefix.
+	// This does not change PreparedOperation's one pending-read contract.
+	class CountedReadOperation {
+		friend class DarlingServer::Process;
+		RegularOpenDescription& _description;
+		std::unique_lock<std::mutex> _lock;
+		const bool _positional;
+		uint64_t _offset;
+		size_t _remaining = 0;
+		CountedReadOperation(RegularOpenDescription& description, bool positional, uint64_t offset);
+		int prepareChunk(size_t size, std::vector<uint8_t>& output);
+		int acceptDelivery(size_t transferred) noexcept;
+		void commit() noexcept;
+	};
 public:
 	int read(size_t size, std::vector<uint8_t>& output);
 	CountedWriteOutcome write(const OperationCredentials& credentials, const std::vector<uint8_t>& bytes);

@@ -1,10 +1,12 @@
 # Authenticated read-only descriptor transport
 
-This is an internal native transport for the selected startup filesystem. It
-does not activate public Darwin descriptor routing, production filesystem
-selection, or guest fork/exec inheritance. The dormant XNU adapter can consume
-it through trusted internal memory; public syscall copyin/copyout, cancellation,
-partial-transfer and descriptor-table integration remain separate work.
+This is an internal native transport for the selected startup filesystem.
+The optional initial-image profile can negotiate counted delivery to ordinary
+guest destinations through an independently retained native memory owner.
+Production filesystem selection and later guest fork/exec inheritance remain
+unavailable. Public routing and guest acceptance require the corresponding
+explicit XNU and hosted-test profiles; these host controls alone do not
+qualify them.
 
 ## Wire contract
 
@@ -12,8 +14,9 @@ The protocol is defined in
 [`readonly-filesystem-protocol.h`](../include/darlingserver/readonly-filesystem-protocol.h)
 and the bounded schemas in
 [`generate-rpc-wrappers.py`](../scripts/generate-rpc-wrappers.py).
-Version remains **1**. All 141 prior call schemas, numbers, field ordering and
-generated C prototypes remain unchanged. Typed owned-pipe classification is appended.
+Version remains **1**. All 142 prior call schemas, numbers, field ordering and
+generated C prototypes remain unchanged. Scalar and vectored guest delivery
+are appended after typed owned-pipe classification.
 Capabilities are additive; a caller must negotiate supported operations through
 the existing status call before using appended call numbers.
 
@@ -38,8 +41,13 @@ the existing status call before using appended call numbers.
 | 140 | `readonly_filesystem_open_cwd` | Inline cwd-relative or absolute path and final policy | Owned inert writer and metadata |
 | 141 | `readonly_filesystem_classify_dispatch` | Borrowed captured descriptor | Explicit Native or Managed route |
 | 142 | `readonly_filesystem_classify_owned_pipe` | Borrowed captured descriptor | Legacy Native, Managed lease, or owned pipe with endpoint access |
+| 143 | `readonly_filesystem_read_guest` | Borrowed captured descriptor, destination address, count, mode and signed offset | Actual native delivered count |
+| 144 | `readonly_filesystem_readv_guest` | Borrowed captured descriptor, mode, signed offset and four bounded vector slices | Actual aggregate native delivered count |
 
-The selected capability mask is **131071**, the sum of these independent bits:
+The base selected capability mask remains **131071**. Successful publication
+of the optional initial-image memory owner adds bit **131072**, producing
+**262143** for that Process image. Merely compiling the new calls, preparing a
+channel or selecting the filesystem does not advertise destination ownership.
 
 | Bit value | Capability |
 | --- | --- |
@@ -60,13 +68,28 @@ The selected capability mask is **131071**, the sum of these independent bits:
 | 16384 | Cwd-aware path operations |
 | 32768 | Cwd open and descriptor namespace dispatch |
 | 65536 | Typed owned-pipe dispatch |
+| 131072 | Counted guest scalar/vector delivery with a published initial-image owner |
 
 The path capacity is 4096 bytes; an accepted path contains 1..4095 absolute
-non-NUL bytes, excluding a terminator. Each read requests 0..4096 bytes. The
-generated wire envelopes have fixed inline arrays and initialized alignment
-padding. Unused array tails must be zero. They contain no remote memory
-pointers. Every envelope must have its exact byte length, descriptor count and
-canonical descriptor indices before registration or descriptor extraction.
+non-NUL bytes, excluding a terminator. The older reply-buffer reads retain
+their 0..4096-byte contract. New counted calls accept an aggregate through
+`INT64_MAX`; they do not allocate a request-sized source buffer or turn the
+private chunk limit into a public count rejection. Scalar destination addresses
+and vector addresses are fixed-width integer values resolved only through the
+admitted image owner. No request supplies that owner or a memory descriptor.
+Every envelope has initialized alignment padding, exact byte length,
+descriptor count and canonical descriptor indices before registration or
+descriptor extraction. Bounded inline arrays retain zero unused tails.
+
+Vector metadata is one captured request containing at most 1024 tuples. Each
+tuple is a little-endian 64-bit address followed by a little-endian 64-bit
+length. Four 4096-byte slices carry up to 256 tuples each; the declared vector
+count determines each slice's exact used length. This encoding carries no
+native `iovec` layout or guest structure padding. The receiving handler checks
+the aggregate length before starting one Process operation. The client must
+capture all metadata before sending; the Server never reads a guest vector
+array by numeric PID. Sequential mode is 0 with offset 0; positional mode is 1
+with a nonnegative signed offset.
 
 Wire values are private: Native is 0, Managed is 1; seek origins Begin, Current
 and End are 0, 1 and 2; read access is 1; APPEND is the only shared status bit,
@@ -138,6 +161,26 @@ reply does not undo that operation and must not be retried as a new read, seek
 or flag change**. This is not a qualified public memory-fault or cancellation
 contract.
 
+The appended guest-delivery calls use a separate `CountedReadOperation`; they
+preserve the old single-pending `PreparedOperation` contract. One accepted
+native worker owns the descriptor capture, selected source, destination image
+and copied vector metadata. It holds the shared description mutex across every
+4096-byte source chunk and destination segment. Each actual native write count
+is accepted immediately without allocation, then the shared cursor commits
+once when the operation finishes. A later fault, error or retirement returns
+the positive delivered prefix. Positional delivery never changes the cursor.
+Zero-length and source-EOF reads still validate the source and image binding
+but never inspect or touch a destination. Lost replies neither roll back
+destination bytes nor authorize a replay.
+
+The existing initial cancellation check and accepted-work lifetime remain in
+use. A negative native interruption is not retried; reported progress before
+a later interruption is preserved. This does not establish cancellation or
+signal delivery parity while a public read is suspended: accepted work can
+finish after its calling stack retires, and the profile has no new mechanism
+to interrupt a native destination write midway. That broader public behavior
+requires separate qualification.
+
 ## Atomic close-on-exec receive
 
 A bounded RPC that returns a descriptor requires a provider macro named
@@ -174,12 +217,17 @@ READONLY_PROTOCOL_SANITIZE=1 sh tests/run-readonly-filesystem-protocol.sh
 
 | Control | Production code exercised | Boundary covered |
 | --- | --- | --- |
-| Generator | Real generator and generated headers | Frozen prior 132 schemas and prior 131 layouts/prototypes, bounded pointer-free schemas, owned replies, scoped receive hook |
+| Generator | Real generator and generated headers | Frozen prior 142 schemas and older layouts/prototypes, bounded inline schemas, owned replies, scoped receive hook |
 | Native client | Real generated C wrappers and validators | Exact envelopes, scalar/byte output preservation, negative statuses, bounds, malformed tails/padding/rights, atomic CLOEXEC receipt |
 | Old provider | Same generated source without the new hook | Compiles, refuses open before send/atomic/input access, preserves outputs |
 | Handler dispatch | Generated classes, actual handlers, production Message and FD | Selected Thread forwarding, enum/flag mapping, initialized replies, descriptor ownership, delivery failures without replay |
 | Queue | Production MessageQueue with native datagrams and credentials | Full inline envelope sizing, five-operation batches, queued descriptor lifetime, truncation and cleanup |
 | Registration | Actual dispatcher against registry seams | Structural validation precedes registration, reply-address changes and descriptor extraction |
+
+The appended controls additionally cover wide scalar counts and offsets,
+1024-vector framing and little-endian decoding, aggregate and slice bounds,
+empty canonical refusals, captured descriptor ownership, and a lost vector
+reply after one committed Process operation.
 
 The client peer is a transport fixture. The handler tests use explicit
 Process/Thread seams; they do not prove filesystem admission. Separate Process
