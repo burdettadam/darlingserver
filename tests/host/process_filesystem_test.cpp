@@ -147,7 +147,7 @@ void nativePathNamespace(const std::string& base, ComponentVolume config) {
 	Task task; Process process(&task.value); auto thread = process.addThread();
 	uint32_t capabilities = 97;
 	okay(process.readonlyFilesystemCapabilities(thread, legacy, capabilities), "negotiate authenticated Legacy dispatch");
-	check(capabilities == (DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH | DSERVER_READONLY_FILESYSTEM_CAP_CWD) &&
+	check(capabilities == (DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH | DSERVER_READONLY_FILESYSTEM_CAP_CWD | DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH) &&
 		process.readonlyFilesystemStatus(thread) == -ENXIO,
 		"Legacy advertises namespace/cwd dispatch and retains selected-transport refusal");
 	ReadonlyDescriptorDisposition route = ReadonlyDescriptorDisposition::Managed;
@@ -158,7 +158,7 @@ void nativePathNamespace(const std::string& base, ComponentVolume config) {
 		"positive Legacy selection returns Native with empty metadata");
 	for (uint32_t request : {DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR,
         DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR, DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR,
-        DSERVER_READONLY_FILESYSTEM_CWD_NATIVE_ONLY}) {
+        DSERVER_READONLY_FILESYSTEM_CWD_NATIVE_ONLY, DSERVER_READONLY_FILESYSTEM_CWD_ROUTE_QUERY}) {
         route = ReadonlyDescriptorDisposition::Managed;
         const std::string path = request <= DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR ? "relative" : "";
         check(process.readonlyFilesystemCwd(thread, legacy, request, path, route) == 0 &&
@@ -175,11 +175,24 @@ void nativePathNamespace(const std::string& base, ComponentVolume config) {
         "cwd-aware stat also requires explicit Legacy selection");
     check(route == ReadonlyDescriptorDisposition::Native && output.kind == 0,
         "cwd-aware Native result supplies no managed metadata");
+	FD native(open("/dev/null", O_RDONLY | O_CLOEXEC));
+	require(native.fd() >= 0, "native descriptor dispatch fixture");
+	route = ReadonlyDescriptorDisposition::Managed;
+	check(process.readonlyFilesystemClassifyDispatch(thread, legacy, native.fd(), route) == 0 &&
+		route == ReadonlyDescriptorDisposition::Native,
+		"explicit Legacy selection classifies a retained native descriptor");
+	route = ReadonlyDescriptorDisposition::Managed;
+	check(process.readonlyFilesystemClassifyDispatch(thread, legacy, -1, route) == -EBADF &&
+		route == ReadonlyDescriptorDisposition::Managed,
+		"invalid descriptor leaves namespace dispatch output unchanged");
 	StartupFilesystem retained(std::move(legacy));
 	route = ReadonlyDescriptorDisposition::Managed; output.kind = 93;
 	check(process.readonlyFilesystemPathStatDispatch(thread, legacy, "/missing", PathFinalSymlink::Follow, route, output) == -ENXIO &&
 		route == ReadonlyDescriptorDisposition::Managed && output.kind == 93,
 		"empty moved-from startup owner never authorizes native fallback");
+	check(process.readonlyFilesystemClassifyDispatch(thread, legacy, native.fd(), route) == -ENXIO &&
+		route == ReadonlyDescriptorDisposition::Managed,
+		"descriptor dispatch also requires the retained startup owner");
 	auto foreignThread = std::make_shared<Thread>(); foreignThread->identity = thread->identity;
 	check(process.readonlyFilesystemPathStatDispatch(foreignThread, retained, "/x", PathFinalSymlink::Follow, route, output) == -ESRCH,
 		"matching numeric thread identity does not authenticate namespace selection");
@@ -257,6 +270,11 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 	require(output.fd() >= 0, "readonly refusal output sentinel");
 	const int originalOutput = output.fd();
 	ReadonlyDescriptorMetadata info{7, 8, 9, 10, 11, 12, 13};
+	check(process.readonlyFilesystemOpenCwd(thread, "relative", output, info, PathFinalSymlink::Follow) == -ENXIO &&
+		process.readonlyFilesystemOpenCwd(thread, "", output, info, PathFinalSymlink::Follow) == -EINVAL &&
+		process.readonlyFilesystemOpenCwd(thread, "relative", output, info, PathFinalSymlink::Retain) == -EINVAL &&
+		output.fd() == originalOutput && info.kind == 7 && info.uid == 8,
+		"cwd-open validates its own path contract and preserves refused outputs");
 	OpenDescriptionStatus description{71, DataAccess::Write, DescriptionFlags::Append};
 	darling_recorded_regular_stat statValues{}; statValues.inode = 93;
 	darling_recorded_path_stat typedValues{}; typedValues.kind = 93;

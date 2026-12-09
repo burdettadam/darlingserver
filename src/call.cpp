@@ -655,7 +655,8 @@ void DarlingServer::Call::ReadonlyFilesystemStatus::processCall() {
 
 static int openReadonlyFilesystem(const std::weak_ptr<DarlingServer::Thread>& threadReference,
 	uint32_t pathLength, const uint8_t* pathBytes, uint32_t finalSymlink,
-	DarlingServer::FD& writer, DarlingServer::Filesystem::ReadonlyDescriptorMetadata& metadata) {
+	DarlingServer::FD& writer, DarlingServer::Filesystem::ReadonlyDescriptorMetadata& metadata,
+	bool allowRelative = false) {
 	using DarlingServer::Filesystem::PathFinalSymlink;
 	PathFinalSymlink policy;
 	switch (finalSymlink) {
@@ -667,7 +668,7 @@ static int openReadonlyFilesystem(const std::weak_ptr<DarlingServer::Thread>& th
 	try {
 		if (pathLength >= DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY) {
 			code = -ENAMETOOLONG;
-		} else if (pathLength == 0 || pathBytes[0] != '/' ||
+		} else if (pathLength == 0 || (!allowRelative && pathBytes[0] != '/') ||
 			std::memchr(pathBytes, 0, pathLength)) {
 			code = -EINVAL;
 		} else if (auto thread = threadReference.lock()) {
@@ -675,7 +676,8 @@ static int openReadonlyFilesystem(const std::weak_ptr<DarlingServer::Thread>& th
 				// These bytes already belong to the bounded request. There is no
 				// remote pathname pointer or caller-selected credential tuple.
 				std::string path(reinterpret_cast<const char*>(pathBytes), pathLength);
-				code = process->readonlyFilesystemOpen(thread, path, writer, metadata, policy);
+				code = allowRelative ? process->readonlyFilesystemOpenCwd(thread, path, writer, metadata, policy) :
+					process->readonlyFilesystemOpen(thread, path, writer, metadata, policy);
 			}
 		}
 		if (code == 0 && (!writer || metadata.kind != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR)) code = -EIO;
@@ -706,6 +708,15 @@ void DarlingServer::Call::ReadonlyFilesystemOpenPolicy::processCall() {
 	Filesystem::ReadonlyDescriptorMetadata metadata{};
 	int code = openReadonlyFilesystem(_thread, _body.path_length, _body.path,
 		_body.final_symlink, writer, metadata);
+	_sendReply(code, std::move(writer), metadata.kind, metadata.uid,
+		metadata.gid, metadata.mode, metadata.size, metadata.links, metadata.contentRevision);
+};
+
+void DarlingServer::Call::ReadonlyFilesystemOpenCwd::processCall() {
+	FD writer;
+	Filesystem::ReadonlyDescriptorMetadata metadata{};
+	int code = openReadonlyFilesystem(_thread, _body.path_length, _body.path,
+		_body.final_symlink, writer, metadata, true);
 	_sendReply(code, std::move(writer), metadata.kind, metadata.uid,
 		metadata.gid, metadata.mode, metadata.size, metadata.links, metadata.contentRevision);
 };
@@ -751,6 +762,23 @@ void DarlingServer::Call::ReadonlyFilesystemClassify::processCall() {
 	catch (...) { code = -EIO; }
 	_sendReply(code > 0 ? -EIO : code, route == Filesystem::ReadonlyDescriptorDisposition::Managed ?
 		DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED : DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE);
+};
+
+void DarlingServer::Call::ReadonlyFilesystemClassifyDispatch::processCall() {
+	int code = -ESRCH;
+	Filesystem::ReadonlyDescriptorDisposition route{};
+	try {
+		if (auto thread = _thread.lock()) {
+			if (auto process = thread->process())
+				code = process->readonlyFilesystemClassifyDispatch(thread,
+					Server::sharedInstance().startupFilesystem(), _body.descriptor, route);
+		}
+		if (code == 0 && route != Filesystem::ReadonlyDescriptorDisposition::Native &&
+			route != Filesystem::ReadonlyDescriptorDisposition::Managed) code = -EIO;
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { code = -EIO; }
+	_sendReply(code > 0 ? -EIO : code, static_cast<uint32_t>(route));
 };
 
 void DarlingServer::Call::ReadonlyFilesystemRead::processCall() {
@@ -967,7 +995,8 @@ void DarlingServer::Call::ReadonlyFilesystemCwd::processCall() {
 		_body.operation == DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR;
 	try {
 		if (!change && _body.operation != DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR &&
-			_body.operation != DSERVER_READONLY_FILESYSTEM_CWD_NATIVE_ONLY) code = -EINVAL;
+			_body.operation != DSERVER_READONLY_FILESYSTEM_CWD_NATIVE_ONLY &&
+			_body.operation != DSERVER_READONLY_FILESYSTEM_CWD_ROUTE_QUERY) code = -EINVAL;
 		else if (_body.path_length >= DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY) code = -ENAMETOOLONG;
 		else if ((change ? !_body.path_length : _body.path_length != 0) ||
 			std::memchr(_body.path, 0, _body.path_length)) code = -EINVAL;

@@ -202,18 +202,18 @@ static void status_controls(void) {
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
     uint32_t version = 91, path = 92, read = 93, capabilities = 94;
     CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == 0 &&
-        version == 1 && path == 4096 && read == 4096 && capabilities == 32767,
+        version == 1 && path == 4096 && read == 4096 && capabilities == 65535,
         "status publishes the version and bounded transport capabilities");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     memset(&reply.body, 0, sizeof(reply.body)); reply.header.code = -ENXIO;
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
     CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == -ENXIO &&
-        version == 1 && path == 4096 && read == 4096 && capabilities == 32767,
+        version == 1 && path == 4096 && read == 4096 && capabilities == 65535,
         "an operation refusal preserves all status output fields");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     reply.body.capabilities = 1;
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
-    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 32767,
+    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 65535,
         "a status error carrying nonzero capability data is malformed and unpublished");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     peer_close(&peer);

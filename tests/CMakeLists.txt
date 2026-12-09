@@ -673,6 +673,7 @@ set_tests_properties(darlingserver_process_filesystem PROPERTIES TIMEOUT 75 FAIL
 # Regular-file descriptions, truthful counted progress and shared offsets.
 add_executable(dserver_open_file_description_test ${host}/open_file_description_test.cpp
 	${root}/src/process-filesystem.cpp ${root}/src/filesystem-process-state.cpp
+	${root}/src/process-read-delivery.cpp ${root}/src/retained-image-memory.cpp
 	${root}/src/fork-reservation.cpp
 	${root}/src/filesystem-open-description.cpp
 	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp

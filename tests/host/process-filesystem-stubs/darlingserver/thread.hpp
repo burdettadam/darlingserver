@@ -5,6 +5,7 @@
 #include <memory>
 #include <sys/types.h>
 #include <darlingserver/prepared-kernel-work.hpp>
+#include <darlingserver/blocking-work.hpp>
 #include <darlingserver/observed-lock.hpp>
 namespace DarlingServer {
 class Thread {
@@ -19,6 +20,7 @@ public:
 	uint64_t eternalID() const { return identity; }
 	static std::unique_ptr<PreparedKernelWork> prepareKernelCleanup(std::function<void()> work);
 	static void postKernelCleanup(std::unique_ptr<PreparedKernelWork> work) noexcept;
+	static BlockingCompletion runBlocking(std::function<void()> work);
 	static void runPrepared(std::unique_ptr<PreparedKernelWork> work) {
 		// Each fixture slot owns one detached node, never an intrusive chain.
 		if (!work || work->_next) std::terminate();

@@ -23,6 +23,7 @@ fi
     "$root/src/startup-composefs-coordinator.cpp" "$root/src/startup-composefs-selection.cpp" \
     "$root/src/fork-reservation.cpp" \
     "$root/src/filesystem-open-description.cpp" \
+    "$root/src/process-read-delivery.cpp" "$root/src/retained-image-memory.cpp" \
     "$root/src/filesystem-path-resolver.cpp" "$root/src/filesystem-path-context.cpp" \
     "$root/src/filesystem-authority.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" "$work/task.o" \
     "$root/src/image-generation.cpp" "$root/src/guest-metadata.cpp" "$root/src/startup-directories.cpp" \

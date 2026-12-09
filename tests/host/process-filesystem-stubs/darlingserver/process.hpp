@@ -9,6 +9,7 @@
 #include <darlingserver/recorded-regular-stat.h>
 #include <darlingserver/fork-reservation.hpp>
 #include <darlingserver/readable-object.hpp>
+#include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/thread.hpp>
 #include <darlingserver/utility.hpp>
 #include <atomic>

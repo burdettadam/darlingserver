@@ -13,6 +13,7 @@
 #include <darlingserver/rpc-supplement.h>
 #include <darlingserver/recorded-regular-stat.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+#include "retained-image-memory-fixture.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -31,6 +32,7 @@
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <sys/fsuid.h>
@@ -670,6 +672,24 @@ void readonlyCwdControls() {
     require(route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED && observed.fields.inode == selectedRegularStat.inode &&
         observed.fields.device == selectedRegularStat.device && observed.fields.permissions == 0,
         "relative path shares recorded identity with the already qualified descriptor");
+    okay(readonlyCwd(DSERVER_READONLY_FILESYSTEM_CWD_ROUTE_QUERY, "", route),
+        "query selected open namespace without changing cwd");
+    require(route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED, "cwd route query returns explicit managed selection");
+    int opened = -1;
+    Filesystem::ReadonlyDescriptorMetadata metadata{};
+    okay(dserver_rpc_readonly_filesystem_open_cwd(6, reinterpret_cast<const uint8_t*>("config"),
+        DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, &opened, &metadata.kind, &metadata.uid,
+        &metadata.gid, &metadata.mode, &metadata.size, &metadata.links, &metadata.contentRevision),
+        "actual generated cwd-open uses the retained Process directory");
+    FD cwdLease(opened);
+    require(metadata.uid == selectedRegularStat.uid && metadata.gid == selectedRegularStat.gid &&
+        metadata.size == selectedRegularStat.size && (fcntl(cwdLease.fd(), F_GETFD) & FD_CLOEXEC),
+        "cwd-open retains recorded metadata and atomic descriptor ownership");
+    route = UINT32_MAX;
+    okay(dserver_rpc_readonly_filesystem_classify_dispatch(cwdLease.fd(), &route),
+        "actual generated selected descriptor dispatch");
+    require(route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED, "cwd-open alias selects its managed description");
+    cwdLease = FD();
     okay(readonlyCwd(DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR, "/", route), "actual Thread cwd override");
     okay(readonlyCwd(DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR, "/private", route), "change Process cwd under Thread override");
     route = UINT32_MAX;
@@ -699,7 +719,7 @@ FD readonlyClientControls() {
     uint32_t version = 0, path = 0, count = 0, capabilities = 0;
     okay(dserver_rpc_readonly_filesystem_status(&version, &path, &count, &capabilities),
         "actual generated selected transport status");
-    require(version == 1 && path == 4096 && count == 4096 && capabilities == 32767,
+    require(version == 1 && path == 4096 && count == 4096 && capabilities == 65535,
         "selected read-only protocol advertises the implemented regular-stat operation");
     readonlyOpenPolicyControls();
     auto lease = readonlyOpenConfiguration();
@@ -997,8 +1017,142 @@ int reap(pid_t pid) {
     }
 }
 
+struct CountedReadDestination {
+    uint32_t format = 1;
+    uint32_t page = 0;
+    uint64_t address = 0;
+};
+
+// Only the held original native child supplies this fixture destination. It
+// is not a guest-memory RPC, import mechanism, or production provider factory.
+void countedReadClient(int control) {
+    const long nativePage = sysconf(_SC_PAGESIZE);
+    require(nativePage > 0 && nativePage <= 65536, "bounded anonymous fixture page size");
+    const size_t page = static_cast<size_t>(nativePage);
+    auto* memory = static_cast<uint8_t*>(mmap(nullptr, 4 * page, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(memory != MAP_FAILED, "allocate owned anonymous fixture pages");
+    memset(memory, 0x5a, 4 * page);
+    require(mprotect(memory + 2 * page, page, PROT_NONE) == 0 &&
+        mprotect(memory + 3 * page, page, PROT_READ) == 0, "protect owned anonymous fixture destinations");
+    auto lease = readonlyOpenConfiguration();
+    sendDescriptor(control, 'M', lease.fd());
+    CountedReadDestination destination{};
+    destination.page = static_cast<uint32_t>(page);
+    destination.address = reinterpret_cast<uintptr_t>(memory);
+    sendExact(control, &destination, sizeof(destination));
+    // The only executable image remains paused here until the owning observer
+    // finishes every delivery against its retained address-space descriptor.
+    expectByte(control, 'm');
+    require(mprotect(memory + 2 * page, 2 * page, PROT_READ | PROT_WRITE) == 0,
+        "restore fixture destinations for complete byte inspection");
+    bool exact = true;
+    for (size_t index = 0; index < 4 * page; ++index) {
+        uint8_t expected = 0x5a;
+        if (index >= 64 && index < 70) expected = static_cast<uint8_t>(configurationBytes[index - 64]);
+        if (index >= 2 * page - 8 && index < 2 * page)
+            expected = static_cast<uint8_t>(configurationBytes[6 + index - (2 * page - 8)]);
+        if (memory[index] != expected) exact = false;
+    }
+    require(exact, "only actual full and short delivered prefixes changed child memory");
+    require(munmap(memory, 4 * page) == 0, "release owned anonymous fixture pages");
+    sendByte(control, 'v');
+}
+
+std::string countedReadObserver(const std::shared_ptr<Process>& process,
+    const std::shared_ptr<Thread>& thread, pid_t clientPid, int control) {
+    // Require the bounded VM configuration independently of the later runner
+    // mechanism check. A missing or conflicting boot argument is refusal.
+    FD commandLine(open("/proc/cmdline", O_RDONLY | O_CLOEXEC));
+    std::array<char, 16384> boot{};
+    const ssize_t length = commandLine.fd() < 0 ? -1 : read(commandLine.fd(), boot.data(), boot.size());
+    require(length > 0 && static_cast<size_t>(length) < boot.size(), "read bounded fixture boot configuration");
+    std::istringstream tokens(std::string(boot.data(), static_cast<size_t>(length)));
+    unsigned selected = 0;
+    for (std::string token; tokens >> token;) {
+        if (token.rfind("proc_mem.force_override=", 0) != 0) continue;
+        require(token == "proc_mem.force_override=never", "fixture native memory access does not force protection");
+        ++selected;
+    }
+    require(selected == 1, "one explicit no-force native memory fixture setting");
+    auto writer = receiveDescriptor(control, 'M');
+    CountedReadDestination destination{};
+    receiveExact(control, &destination, sizeof(destination));
+    require(destination.format == 1 && destination.page == sysconf(_SC_PAGESIZE) &&
+        destination.page > 0 && destination.page <= 65536 && destination.address != 0 &&
+        destination.address % destination.page == 0 &&
+        destination.address <= UINTPTR_MAX - 4 * static_cast<uint64_t>(destination.page),
+        "exact owned anonymous fixture destination envelope");
+    // Process registry membership and the still-held direct-child lifetime,
+    // not a numeric PID by itself, authorize this fixture-only capture.
+    require(process->id() == clientPid && thread->id() == clientPid && thread->process() == process,
+        "capture belongs to the original authenticated native child");
+    siginfo_t exited{};
+    require(waitid(P_PID, clientPid, &exited, WEXITED | WNOHANG | WNOWAIT) == 0 && exited.si_pid == 0,
+        "original child remains alive and unreaped while held for image capture");
+    const std::string path = "/proc/" + std::to_string(clientPid);
+    FD directory(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    require(directory.fd() >= 0, "retain held original child proc directory");
+    std::shared_ptr<const RetainedImageMemory> image;
+    okay(RetainedImageMemoryFixture::capture(*process, directory.fd(), image), "capture exact held fixture address space");
+    auto cursor = [&] {
+        ReadonlyDescriptorMetadata metadata;
+        OpenDescriptionStatus description;
+        okay(process->readonlyFilesystemDescriptionStatus(thread, writer.fd(), metadata, description),
+            "observe shared fixture description cursor");
+        require(metadata.size == selectedRegularStat.size && description.access == DataAccess::Read,
+            "delivery consumes the selected immutable source description");
+        return description.offset;
+    };
+    require(cursor() == 0, "counted fixture owns a separate initial source cursor");
+    bool actualWorker = false;
+    auto readInto = [&](uintptr_t address, size_t requested, size_t& count) {
+        int result = -EIO;
+        Thread::kernelSync([&] {
+            require(Thread::currentThread() != nullptr, "private read enters an actual kernel microthread");
+            result = RetainedImageMemoryFixture::read(*process, thread, writer.fd(), image, address, requested, count);
+            actualWorker = true;
+        });
+        return result;
+    };
+    size_t full = 97, shortened = 97, zero = 97, eof = 97, fault = 97;
+    okay(readInto(destination.address + 64, 6, full), "actual worker full counted delivery");
+    const uint64_t fullOffset = cursor();
+    require(full == 6 && fullOffset == 6, "full delivered count joins the shared cursor");
+    okay(readInto(destination.address + 2 * destination.page - 8, 16, shortened), "actual worker short counted delivery");
+    const uint64_t shortOffset = cursor();
+    require(shortened == 8 && shortOffset == 14, "short delivered count joins the shared cursor");
+    const int faultResult = readInto(destination.address + 2 * destination.page, 4, fault);
+    const uint64_t faultOffset = cursor();
+    require(faultResult == -EFAULT && fault == 97 && faultOffset == 14,
+        "protected no-access destination preserves count output and shared cursor");
+    require(readInto(destination.address + 3 * destination.page, 4, fault) == -EFAULT &&
+        fault == 97 && cursor() == 14, "read-only anonymous destination also refuses without progress");
+    okay(readInto(UINTPTR_MAX, 0, zero), "zero-sized fixture read requires no writable destination");
+    const uint64_t zeroOffset = cursor();
+    require(zero == 0 && zeroOffset == 14, "zero request preserves shared cursor");
+    uint64_t eofOffset = UINT64_MAX;
+    okay(process->readonlyFilesystemSeek(thread, writer.fd(), 0, SeekOrigin::End, eofOffset), "seek fixture source EOF");
+    require(eofOffset == selectedRegularStat.size, "actual selected source extent matches recorded stat");
+    okay(readInto(UINTPTR_MAX, 4, eof), "source EOF requires no writable destination");
+    require(eof == 0 && cursor() == eofOffset, "source EOF preserves its cursor without delivery");
+    sendByte(control, 'm'); expectByte(control, 'v');
+    require(actualWorker, "all counted reads completed through actual blocking worker admission");
+    // This joined evidence deliberately keeps all general runtime claims false.
+    return ",\"counted_read_delivery\":{\"format\":1,\"scope\":\"fixture-anonymous\","
+        "\"actual_worker_delivery\":true,\"exact_target_retained\":true,\"shared_cursor_counted\":true,"
+        "\"zero_request_preserved\":true,\"source_eof_preserved\":true,\"fault_before_delivery_preserved\":true,"
+        "\"short_delivery_counted\":true,\"runtime_qualified\":false,\"public_sequential_read_qualified\":false,"
+        "\"general_mapping_qualified\":false,\"full_requested\":6,\"full_delivered\":" + std::to_string(full) +
+        ",\"full_offset\":" + std::to_string(fullOffset) + ",\"short_requested\":16,\"short_delivered\":" + std::to_string(shortened) +
+        ",\"short_offset\":" + std::to_string(shortOffset) + ",\"zero_delivered\":" + std::to_string(zero) +
+        ",\"zero_offset\":" + std::to_string(zeroOffset) + ",\"eof_delivered\":" + std::to_string(eof) +
+        ",\"eof_offset\":" + std::to_string(eofOffset) + ",\"fault_errno\":" + std::to_string(-faultResult) +
+        ",\"fault_offset\":" + std::to_string(faultOffset) + ",\"source_size\":" + std::to_string(selectedRegularStat.size) + "}";
+}
+
 [[noreturn]] void client(int control, const char* prefix, uid_t uid, gid_t gid,
-    const char* const* protectedPaths, pid_t serverPid) {
+    const char* const* protectedPaths, pid_t serverPid, bool countedRead) {
     try {
         require(getpid() == 1 && getppid() == 0, "native initial client is PID namespace init");
         childDrop(uid, gid);
@@ -1021,6 +1175,7 @@ int reap(pid_t pid) {
         // do not share the child's static result with the parent.
         sendReadonlyStatEvidence(control);
         lastCloseLease = FD();
+        if (countedRead) countedReadClient(control);
         expectByte(control, 'd');
         rpcCredentials(dserver_credential_setegid, 888);
         require(rpcCredentials(dserver_credential_seteuid, 999) == std::array<uint32_t, 6>{0, 999, 0, 0, 888, 0},
@@ -1128,7 +1283,7 @@ int reap(pid_t pid) {
     }
 }
 
-void observer(Server* server, pid_t clientPid, int control) {
+void observer(Server* server, pid_t clientPid, int control, bool countedRead) {
     try {
         expectByte(control, 'C');
         auto deathWriter = receiveDescriptor(control, 'L');
@@ -1168,6 +1323,7 @@ void observer(Server* server, pid_t clientPid, int control) {
         okay(process->credentialSnapshot(credentials), "observer samples real task credential state");
         require(credentials.real_uid == 0 && credentials.effective_uid == 0 && credentials.saved_uid == 0,
             "observer sees initial guest root from actual task");
+        const std::string countedEvidence = countedRead ? countedReadObserver(process, thread, clientPid, control) : "";
         DevelopmentHandle handle{}, duplicate{};
         okay(process->developmentFilesystemOpen(thread, "/private/config", DataAccess::Read, false, handle),
             "actual admitted Process opens selected image through internal API");
@@ -1258,7 +1414,7 @@ void observer(Server* server, pid_t clientPid, int control) {
             require(std::chrono::steady_clock::now() < deadline, "real process/thread death retirement is bounded");
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"actual_server_constructor\":true,\"actual_server_loop\":true,\"actual_dtape_runtime\":true,\"generated_rpc_checkin\":true,\"kernel_authenticated_client\":true,\"actual_process_thread\":true,\"generated_rpc_credentials\":true,\"private_mode_denial\":true,\"retained_description_read\":true,\"repeat_checkin_preserved_state\":true,\"foreign_native_process_refused\":true,\"saved_id_restore\":true,\"native_backing_access_denied\":true,\"internal_filesystem_observer\":true,\"client_reaped\":true,\"client_status\":0,\"registries_retired\":true,\"server_teardown_by_supervisor\":true,\"production_startup\":false,\"runtime_admitted\":false,\"darwin_guest_qualified\":false,\"launchd_qualified\":false,\"readonly_transport\":{\"format\":4,\"protocol_version\":1,\"path_maximum\":4095,\"read_limit\":4096,\"capabilities\":32767,\"generated_status_open_read_at\":true,\"generated_explicit_open_policy\":true,\"final_symlink_refusal\":true,\"prefix_symlink_traversal\":true,\"open_policy_failure_outputs_preserved\":true,\"native_adapter_open_policy\":true,\"recorded_metadata\":true,\"inert_writer_only\":true,\"bounded_positional_bytes\":true,\"failure_outputs_preserved\":true,\"native_dup_close_lifetime\":true,\"descriptor_reuse_refused\":true,\"wrong_kernel_objects_refused\":true,\"queued_writer_retained\":true,\"last_close_reader_retired\":true,\"foreign_process_refused\":true,\"credential_drop_retained_read\":true,\"repeat_checkin_retained_lease\":true,\"saved_id_fresh_open\":true,\"native_and_macho_exec_refused\":true,\"exec_refusal_preserved_lease\":true,\"process_death_revoked\":true,\"generated_read_seek_describe_set_flags\":true,\"sequential_bytes_and_shared_cursor\":true,\"positional_read_preserved_cursor\":true,\"seek_bounds_and_output_preserved\":true,\"recorded_description_metadata\":true,\"shared_status_flags\":true,\"native_descriptor_classification\":true,\"unknown_fifo_terminal_refusal\":true,\"classification_reuse_and_alias\":true,\"rejected_operations_preserve_state\":true,\"native_dormant_adapter_chain\":true,\"adapter_pinned_native_fallback\":true,\"adapter_terminal_refusal\":true,\"native_counted_positional_delivery\":true,\"native_partial_delivery_preserves_cursor\":true,\"native_guest_memory_refusals\":true,\"generated_native_pipe_create\":true,\"owned_native_pipe_classification\":true,\"native_pipe_alias_and_reuse\":true,\"native_pipe_endpoint_semantics\":true,\"native_pipe_foreign_refused\":true,\"native_pipe_process_retirement\":true,\"public_native_pipe_abi\":false,\"public_darwin_fd_abi\":false,\"public_sequential_read_qualified\":false,\"public_guest_memory_delivery\":false,\"fork_exec_inheritance\":false,\"authenticated_cwd_path_stat\":true,\"authenticated_path_dispatch\":true,\"authenticated_regular_stat\":true,\"protected_selection_reporting\":true,\"backing_observation_stat_fields\":true,\"stat_query_preserves_description\":true,\"regular_stat\":{\"selection_format\":2,\"source\":\"backing-observation\",\"present\":%u,\"device\":%d,\"inode\":%llu,\"links\":%llu,\"size\":%llu,\"blocks512\":%llu,\"block_size\":%llu,\"uid\":%u,\"gid\":%u,\"permissions\":%u,\"flags\":%u,\"generation\":%u,\"access\":{\"seconds\":%lld,\"nanoseconds\":%d},\"modification\":{\"seconds\":%lld,\"nanoseconds\":%d},\"change\":{\"seconds\":%lld,\"nanoseconds\":%d},\"birth\":{\"seconds\":%lld,\"nanoseconds\":%d}}}}}\n", checks.load(), selectedRegularStat.present, selectedRegularStat.device, static_cast<unsigned long long>(selectedRegularStat.inode), static_cast<unsigned long long>(selectedRegularStat.links), static_cast<unsigned long long>(selectedRegularStat.size), static_cast<unsigned long long>(selectedRegularStat.blocks512), static_cast<unsigned long long>(selectedRegularStat.block_size), selectedRegularStat.uid, selectedRegularStat.gid, selectedRegularStat.permissions, selectedRegularStat.flags, selectedRegularStat.generation, static_cast<long long>(selectedRegularStat.access.seconds), selectedRegularStat.access.nanoseconds, static_cast<long long>(selectedRegularStat.modification.seconds), selectedRegularStat.modification.nanoseconds, static_cast<long long>(selectedRegularStat.change.seconds), selectedRegularStat.change.nanoseconds, static_cast<long long>(selectedRegularStat.birth.seconds), selectedRegularStat.birth.nanoseconds);
+        printf("{\"passed\":true,\"observations\":{\"checks\":%u,\"actual_server_constructor\":true,\"actual_server_loop\":true,\"actual_dtape_runtime\":true,\"generated_rpc_checkin\":true,\"kernel_authenticated_client\":true,\"actual_process_thread\":true,\"generated_rpc_credentials\":true,\"private_mode_denial\":true,\"retained_description_read\":true,\"repeat_checkin_preserved_state\":true,\"foreign_native_process_refused\":true,\"saved_id_restore\":true,\"native_backing_access_denied\":true,\"internal_filesystem_observer\":true,\"client_reaped\":true,\"client_status\":0,\"registries_retired\":true,\"server_teardown_by_supervisor\":true,\"production_startup\":false,\"runtime_admitted\":false,\"darwin_guest_qualified\":false,\"launchd_qualified\":false,\"readonly_transport\":{\"format\":4,\"protocol_version\":1,\"path_maximum\":4095,\"read_limit\":4096,\"capabilities\":65535,\"generated_status_open_read_at\":true,\"generated_explicit_open_policy\":true,\"final_symlink_refusal\":true,\"prefix_symlink_traversal\":true,\"open_policy_failure_outputs_preserved\":true,\"native_adapter_open_policy\":true,\"recorded_metadata\":true,\"inert_writer_only\":true,\"bounded_positional_bytes\":true,\"failure_outputs_preserved\":true,\"native_dup_close_lifetime\":true,\"descriptor_reuse_refused\":true,\"wrong_kernel_objects_refused\":true,\"queued_writer_retained\":true,\"last_close_reader_retired\":true,\"foreign_process_refused\":true,\"credential_drop_retained_read\":true,\"repeat_checkin_retained_lease\":true,\"saved_id_fresh_open\":true,\"native_and_macho_exec_refused\":true,\"exec_refusal_preserved_lease\":true,\"process_death_revoked\":true,\"generated_read_seek_describe_set_flags\":true,\"sequential_bytes_and_shared_cursor\":true,\"positional_read_preserved_cursor\":true,\"seek_bounds_and_output_preserved\":true,\"recorded_description_metadata\":true,\"shared_status_flags\":true,\"native_descriptor_classification\":true,\"unknown_fifo_terminal_refusal\":true,\"classification_reuse_and_alias\":true,\"rejected_operations_preserve_state\":true,\"native_dormant_adapter_chain\":true,\"adapter_pinned_native_fallback\":true,\"adapter_terminal_refusal\":true,\"native_counted_positional_delivery\":true,\"native_partial_delivery_preserves_cursor\":true,\"native_guest_memory_refusals\":true,\"generated_native_pipe_create\":true,\"owned_native_pipe_classification\":true,\"native_pipe_alias_and_reuse\":true,\"native_pipe_endpoint_semantics\":true,\"native_pipe_foreign_refused\":true,\"native_pipe_process_retirement\":true,\"public_native_pipe_abi\":false,\"public_darwin_fd_abi\":false,\"public_sequential_read_qualified\":false,\"public_guest_memory_delivery\":false,\"fork_exec_inheritance\":false,\"authenticated_cwd_path_stat\":true,\"authenticated_path_dispatch\":true,\"authenticated_regular_stat\":true,\"protected_selection_reporting\":true,\"backing_observation_stat_fields\":true,\"stat_query_preserves_description\":true,\"regular_stat\":{\"selection_format\":2,\"source\":\"backing-observation\",\"present\":%u,\"device\":%d,\"inode\":%llu,\"links\":%llu,\"size\":%llu,\"blocks512\":%llu,\"block_size\":%llu,\"uid\":%u,\"gid\":%u,\"permissions\":%u,\"flags\":%u,\"generation\":%u,\"access\":{\"seconds\":%lld,\"nanoseconds\":%d},\"modification\":{\"seconds\":%lld,\"nanoseconds\":%d},\"change\":{\"seconds\":%lld,\"nanoseconds\":%d},\"birth\":{\"seconds\":%lld,\"nanoseconds\":%d}}}%s}}\n", checks.load(), selectedRegularStat.present, selectedRegularStat.device, static_cast<unsigned long long>(selectedRegularStat.inode), static_cast<unsigned long long>(selectedRegularStat.links), static_cast<unsigned long long>(selectedRegularStat.size), static_cast<unsigned long long>(selectedRegularStat.blocks512), static_cast<unsigned long long>(selectedRegularStat.block_size), selectedRegularStat.uid, selectedRegularStat.gid, selectedRegularStat.permissions, selectedRegularStat.flags, selectedRegularStat.generation, static_cast<long long>(selectedRegularStat.access.seconds), selectedRegularStat.access.nanoseconds, static_cast<long long>(selectedRegularStat.modification.seconds), selectedRegularStat.modification.nanoseconds, static_cast<long long>(selectedRegularStat.change.seconds), selectedRegularStat.change.nanoseconds, static_cast<long long>(selectedRegularStat.birth.seconds), selectedRegularStat.birth.nanoseconds, countedEvidence.c_str());
         fflush(stdout);
         // Main continues the real Server loop. The external VM supervisor owns
         // its pidfd, bounded termination, process reap, namespace and GC checks.
@@ -1271,7 +1427,8 @@ void observer(Server* server, pid_t clientPid, int control) {
 
 int main(int argc, char** argv) {
     try {
-        require(argc == 13 && !strcmp(argv[1], "--installed"), "fixed installed Server fixture arguments");
+        const bool countedRead = argc == 14 && !strcmp(argv[13], "--counted-read-fixture");
+        require((argc == 13 || countedRead) && !strcmp(argv[1], "--installed"), "fixed installed Server fixture arguments");
         for (int index : {2, 5, 7, 10, 11, 12}) require(argv[index][0] == '/', "absolute fixed fixture path");
         require(!getuid() && !geteuid() && !getgid() && !getegid(), "startup begins as native root");
         const uid_t uid = ordinaryId(argv[8]); const gid_t gid = ordinaryId(argv[9]);
@@ -1290,7 +1447,7 @@ int main(int argc, char** argv) {
         if (!child) {
             close(pair[0]); directories.reset();
             const char* paths[]{argv[2], argv[5], argv[7]};
-            client(pair[1], argv[12], uid, gid, paths, serverPid);
+            client(pair[1], argv[12], uid, gid, paths, serverPid, countedRead);
         }
         close(pair[1]);
         expectByte(pair[0], 'R');
@@ -1349,7 +1506,7 @@ int main(int argc, char** argv) {
             jsonNumbers(guardFds).c_str(), jsonNumbers(startupProcessFds).c_str(), jsonNumbers(namespaceReservationFds).c_str(), jsonNumbers(serverFds).c_str(), uid, gid);
         fflush(stdout); expectByte(STDIN_FILENO, 'G', 45000);
         okay(childGuard.allowReady(), "actual startup guard releases native client after constructed Server");
-        std::thread(observer, server, child, pair[0]).detach();
+        std::thread(observer, server, child, pair[0], countedRead).detach();
         server->start();
         throw std::runtime_error("actual Server loop returned");
     } catch (const std::exception& error) {

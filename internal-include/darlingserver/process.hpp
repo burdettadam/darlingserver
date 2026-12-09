@@ -57,6 +57,8 @@ namespace DarlingServer {
 	};
 	class Server;
 	class StartupFilesystem;
+	class RetainedImageMemory;
+	class RetainedImageMemoryFixture;
 	class Call;
 	struct ForkCredentials;
 
@@ -66,6 +68,7 @@ namespace DarlingServer {
 		friend class Call; // HACK; see Call.cpp
 		friend class Kqchan;
 		friend class Registry<Process>;
+		friend class RetainedImageMemoryFixture;
 
 	public:
 		using ExecAttemptID = uint64_t;
@@ -226,6 +229,9 @@ namespace DarlingServer {
 		int _readonlyFilesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
 		int _readonlyFilesystemNamespace(const std::shared_ptr<Thread>& thread,
 			const StartupFilesystem& startup, Filesystem::ReadonlyDescriptorDisposition& route);
+		int _readonlyFilesystemOpen(const std::shared_ptr<Thread>& thread, const std::string& path,
+			FD& writer, Filesystem::ReadonlyDescriptorMetadata& metadata,
+			Filesystem::PathFinalSymlink finalSymlink, bool allowRelative);
 		int _readonlyFilesystemPathStat(const std::shared_ptr<Thread>& thread,
 			const std::string& path, Filesystem::PathFinalSymlink finalSymlink, bool regularOnly,
 			darling_recorded_path_stat& output, bool allowRelative = false);
@@ -244,6 +250,11 @@ namespace DarlingServer {
 			FD& captured, Filesystem::ProcessOperation& output);
 		int _commitReadonlyFilesystemDescription(const Filesystem::ProcessOperation& operation,
 			Filesystem::RegularOpenDescription::PreparedOperation& prepared);
+		// Dormant counted delivery consumer. Only the owned anonymous-memory
+		// fixture can create a target; no guest/RPC or production capture route.
+		int _readFilesystemToMemory(Filesystem::ProcessOperation operation,
+			std::shared_ptr<const RetainedImageMemory> image, uintptr_t address,
+			size_t requested, size_t& transferred, FD capturedWriter = FD());
 		void _retireReadonlyFilesystemLease(const std::shared_ptr<Filesystem::ReadonlyDescriptorLease>& lease);
 		int _prepareFilesystemOpen(const Filesystem::ProcessOperation& operation, const std::string& path,
 			Filesystem::DataAccess access, const Filesystem::RecordedReference* directory,
@@ -477,9 +488,15 @@ namespace DarlingServer {
 		int readonlyFilesystemOpen(const std::shared_ptr<Thread>& thread, const std::string& absolutePath,
 			FD& writer, Filesystem::ReadonlyDescriptorMetadata& metadata,
 			Filesystem::PathFinalSymlink finalSymlink = Filesystem::PathFinalSymlink::Follow);
+		int readonlyFilesystemOpenCwd(const std::shared_ptr<Thread>& thread, const std::string& path,
+			FD& writer, Filesystem::ReadonlyDescriptorMetadata& metadata,
+			Filesystem::PathFinalSymlink finalSymlink);
 		int readonlyFilesystemReadAt(const std::shared_ptr<Thread>& thread, int capturedWriter,
 			uint64_t offset, size_t requested, std::vector<uint8_t>& output);
 		int readonlyFilesystemClassify(const std::shared_ptr<Thread>& thread, int descriptor,
+			Filesystem::ReadonlyDescriptorDisposition& output);
+		int readonlyFilesystemClassifyDispatch(const std::shared_ptr<Thread>& thread,
+			const StartupFilesystem& startup, int descriptor,
 			Filesystem::ReadonlyDescriptorDisposition& output);
 		int readonlyFilesystemRead(const std::shared_ptr<Thread>& thread, int capturedWriter,
 			size_t requested, std::vector<uint8_t>& output);

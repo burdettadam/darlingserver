@@ -1179,6 +1179,13 @@ calls.append(('readonly_filesystem_cwd', [
 	('path', '@bytes[4096]', 'path_length'),
 ], [('route', 'uint32_t')], BOUNDED_CALL))
 
+# Preserve the older absolute-only open and managed-only classify schemas.
+_open_policy = next(call for call in calls if call[0] == 'readonly_filesystem_open_policy')
+calls.append(('readonly_filesystem_open_cwd', list(_open_policy[1]),
+	list(_open_policy[2]), BOUNDED_CALL))
+calls.append(('readonly_filesystem_classify_dispatch', [('descriptor', '@fd')],
+	[('route', 'uint32_t')], BOUNDED_CALL))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',

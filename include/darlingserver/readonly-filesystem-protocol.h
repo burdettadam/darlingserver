@@ -23,6 +23,7 @@
 #define DSERVER_READONLY_FILESYSTEM_CAP_TYPED_PATH_STAT UINT32_C(4096)
 #define DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH UINT32_C(8192)
 #define DSERVER_READONLY_FILESYSTEM_CAP_CWD UINT32_C(16384)
+#define DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH UINT32_C(32768)
 #define DSERVER_READONLY_FILESYSTEM_CAPABILITIES \
     (DSERVER_READONLY_FILESYSTEM_CAP_INERT_WRITER | \
      DSERVER_READONLY_FILESYSTEM_CAP_READ_AT | \
@@ -38,7 +39,8 @@
      DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_PATH_STAT | \
      DSERVER_READONLY_FILESYSTEM_CAP_TYPED_PATH_STAT | \
      DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH | \
-     DSERVER_READONLY_FILESYSTEM_CAP_CWD)
+     DSERVER_READONLY_FILESYSTEM_CAP_CWD | \
+     DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH)
 #define DSERVER_READONLY_FILESYSTEM_KIND_REGULAR UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE UINT32_C(0)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED UINT32_C(1)
@@ -55,6 +57,7 @@
 #define DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR UINT32_C(2)
 #define DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR UINT32_C(3)
 #define DSERVER_READONLY_FILESYSTEM_CWD_NATIVE_ONLY UINT32_C(4)
+#define DSERVER_READONLY_FILESYSTEM_CWD_ROUTE_QUERY UINT32_C(5)
 
 /* CWD capability covers both appended cwd and cwd-aware stat operations.
  * Chdir consumes a bounded path; clear and native-only require no path bytes.
@@ -63,6 +66,14 @@
  * numeric directory descriptor or client-authored pathname becomes authority.
  * The older stat dispatcher retains its absolute-only managed contract.
  * A committed cwd change is not replayed or rolled back after a lost reply. */
+
+/* OPEN_DISPATCH adds a nonmutating CWD_ROUTE_QUERY, cwd-aware managed open,
+ * and descriptor classification for either positively selected namespace.
+ * The query has no path bytes. Open-cwd uses the existing read-only lease and
+ * metadata reply, accepts relative or absolute paths, and does not accept a
+ * directory FD. Classify-dispatch retains the original managed classifier;
+ * the older open and classify operations keep their original contracts.
+ * This capability does not activate public wrappers or guest read delivery. */
 
 /* Path bytes exclude a terminator: 1..4095 and without embedded NUL.
  * Open and the older non-dispatch stat operations require absolute paths.
@@ -133,7 +144,7 @@
  * mutations recheck the authenticated attachment and image before publication.
  * Dispatch does not activate public syscall routing or transfer descriptors.
  * The existing status schema negotiates this append-only operation safely:
- * authenticated Legacy returns only capabilities 8192 and 16384, while an admitted
+ * authenticated Legacy returns only namespace dispatch capabilities, while an admitted
  * selected image returns the complete mask. Older managed adapters requiring
  * the original capability group continue to refuse Legacy. An unsupported
  * peer must be refused before sending an unknown appended call number.

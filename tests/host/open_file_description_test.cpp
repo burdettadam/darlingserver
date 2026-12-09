@@ -3,11 +3,14 @@
 #include <darlingserver/recorded-stat-projection.hpp>
 #include <sys/syscall.h>
 #include "filesystem_path_support.hpp"
+#include "retained-image-memory-fixture.hpp"
 #include <condition_variable>
 #include <chrono>
 #include <limits>
 #include <csignal>
 #include <dirent.h>
+#include <sys/mman.h>
+#include <system_error>
 #include <thread>
 
 using namespace DarlingServer;
@@ -85,6 +88,10 @@ extern "C" int __wrap_close(int descriptor) {
 // Link-time test controls. Positive shortened transfers always forward a real
 // native syscall; injected errno/zero results are separately identified below.
 static std::atomic<NativeGate*> writeGate{nullptr}, readGate{nullptr};
+static std::atomic<NativeGate*> deliveredGate{nullptr};
+static std::atomic<int> memoryDescriptor{-1}, deliveryError{0};
+static std::atomic<bool> zeroDelivery{false}, failAllocationAfterDelivery{false};
+static std::atomic<unsigned> deliveryCalls{0}, allocationFreeCompletions{0};
 static std::atomic<unsigned> nativeAppendFlags{0};
 static thread_local ssize_t writeCap = -1, readCap = -1;
 static thread_local int writeError, writeInterruptions, readError;
@@ -93,6 +100,17 @@ static thread_local unsigned writeCalls, forwardedWrites, readCalls;
 extern "C" ssize_t __real_pwrite(int, const void*, size_t, off_t);
 extern "C" ssize_t __wrap_pwrite(int descriptor, const void* data, size_t size, off_t offset) {
 	if (processLockDepth || threadLockDepth || credentialLockDepth) ++lockedNativeCalls;
+	if (descriptor == memoryDescriptor) {
+		++deliveryCalls;
+		if (int error = deliveryError.exchange(0)) { errno = error; return -1; }
+		if (zeroDelivery.exchange(false)) return 0;
+		ssize_t result = __real_pwrite(descriptor, data, size, offset);
+		if (result > 0) {
+			if (auto gate = deliveredGate.exchange(nullptr)) gate->enter();
+			if (failAllocationAfterDelivery.exchange(false)) failAllocationCountdown = 0;
+		}
+		return result;
+	}
 	++writeCalls;
 	if (fcntl(descriptor, F_GETFL) & O_APPEND) ++nativeAppendFlags;
 	if (auto gate = writeGate.exchange(nullptr)) gate->enter();
@@ -113,6 +131,31 @@ extern "C" ssize_t __wrap_pread(int descriptor, void* data, size_t size, off_t o
 	if (readError) { errno = readError; return -1; }
 	if (readCap >= 0) size = std::min(size, static_cast<size_t>(readCap));
 	return __real_pread(descriptor, data, size, offset);
+}
+
+// Explicit scheduler seam for this component target. The actual microthread
+// scheduler/retired-stack owner is covered separately by blocking_offload and
+// the opt-in full Server fixture; this test still executes the production
+// read closure and its mutex transaction entirely on one native worker.
+static bool abandonDeliveryCaller;
+static int blockingAdmissionError = -1;
+static std::function<void()> abandonedDeliveryWork;
+struct DeliveryCallerAbandoned {};
+BlockingCompletion Thread::runBlocking(std::function<void()> work) {
+	if (blockingAdmissionError >= 0) throw std::system_error(blockingAdmissionError, std::generic_category());
+	if (abandonDeliveryCaller) {
+		abandonedDeliveryWork = std::move(work);
+		throw DeliveryCallerAbandoned{};
+	}
+	std::exception_ptr failure;
+	std::thread worker([&] {
+		try { work(); } catch (...) { failure = std::current_exception(); }
+		if (failAllocationCountdown == 0 && !allocationFailureObserved) ++allocationFreeCompletions;
+		failAllocationCountdown = -1;
+	});
+	worker.join();
+	if (failure) std::rethrow_exception(failure);
+	return BlockingCompletion(std::move(work));
 }
 
 namespace {
@@ -535,6 +578,148 @@ void preparedReadConcurrency(const std::string& base, ComponentVolume config) {
 	okay(process.detachDevelopmentFilesystem(), "prepared concurrent detach"); okay(authority.close(), "prepared concurrent close");
 }
 
+void countedReadDelivery(const std::string& base, ComponentVolume config) {
+	const std::string source = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+	Fixture fixture(base, "counted-read-delivery"); fixture.file("file", source);
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "counted read authority");
+	Task task; auto process = std::make_shared<Process>(&task.value); process->nativeID = getpid();
+	auto thread = process->addThread(), other = process->addThread(2, 12);
+	okay(process->attachDevelopmentFilesystem(context(authority), 0022), "counted read attachment");
+	DevelopmentHandle handle, duplicate, independent;
+	okay(process->developmentFilesystemOpen(thread, "file", DataAccess::Read, false, handle), "counted read open");
+	okay(process->developmentFilesystemDuplicate(thread, handle, duplicate), "counted read alias");
+	okay(process->developmentFilesystemOpen(thread, "file", DataAccess::Read, false, independent), "counted independent open");
+	FD proc(open("/proc/self", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+	require(proc.fd() >= 0, "owned image directory");
+	std::shared_ptr<const RetainedImageMemory> image;
+	okay(RetainedImageMemoryFixture::capture(*process, proc.fd(), image), "capture owned fixture image");
+	memoryDescriptor = RetainedImageMemoryFixture::descriptor(image);
+	check((fcntl(memoryDescriptor, F_GETFD) & FD_CLOEXEC) != 0,
+		"private owner retains a close-on-exec native memory descriptor");
+	const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+	auto* destination = static_cast<uint8_t*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+	require(destination != MAP_FAILED && munmap(destination + page, page) == 0, "owned anonymous destination and unmapped hole");
+	std::memset(destination, 0x5a, page);
+	const uintptr_t start = reinterpret_cast<uintptr_t>(destination);
+	auto readTo = [&](const DevelopmentHandle& selected, uintptr_t address, size_t requested, size_t& delivered) {
+		ProcessOperation operation;
+		if (int error = process->_selectDevelopmentFilesystem(thread, &selected, operation)) return error;
+		return process->_readFilesystemToMemory(std::move(operation), image, address, requested, delivered);
+	};
+	size_t delivered = 97; unsigned before = deliveryCalls;
+	okay(readTo(handle, start + 16, 6, delivered), "deliver native full prefix");
+	check(delivered == 6 && deliveryCalls == before + 1 &&
+		std::memcmp(destination + 16, source.data(), 6) == 0 &&
+		description(*process, other, duplicate).offset == 6 && description(*process, other, independent).offset == 0,
+		"actual full memory delivery commits one shared cursor while independent open stays unchanged");
+	okay(readTo(duplicate, start + page - 8, 16, delivered), "deliver native short prefix");
+	check(delivered == 8 && std::memcmp(destination + page - 8, source.data() + 6, 8) == 0 &&
+		description(*process, other, handle).offset == 14,
+		"actual short delivery at an unmapped boundary counts only delivered bytes");
+	delivered = 97; before = deliveryCalls;
+	check(readTo(handle, start + page, 4, delivered) == -EFAULT && delivered == 97 &&
+		deliveryCalls == before + 1 && description(*process, other, handle).offset == 14,
+		"unmapped destination refusal preserves output count and cursor");
+	before = deliveryCalls;
+	okay(readTo(handle, UINTPTR_MAX, 0, delivered), "zero request does not touch destination");
+	check(delivered == 0 && deliveryCalls == before && description(*process, other, handle).offset == 14,
+		"zero request preserves the cursor without native delivery");
+	seek(*process, other, handle, source.size());
+	okay(readTo(handle, UINTPTR_MAX, 4, delivered), "source EOF does not touch destination");
+	check(delivered == 0 && deliveryCalls == before && description(*process, other, handle).offset == source.size(),
+		"source EOF remains an empty source result without native delivery");
+	seek(*process, other, handle, 14);
+	for (int error : {EINTR, EIO}) {
+		deliveryError = error; delivered = 97; before = deliveryCalls;
+		check(readTo(handle, start + 64, 4, delivered) == -(error == EIO ? EFAULT : error) &&
+			delivered == 97 && deliveryCalls == before + 1 && description(*process, other, handle).offset == 14,
+			"injected native refusal is reported once without retry or cursor progress");
+	}
+	zeroDelivery = true; delivered = 97; before = deliveryCalls;
+	check(readTo(handle, start + 64, 4, delivered) == -ESRCH && delivered == 97 &&
+		deliveryCalls == before + 1 && description(*process, other, handle).offset == 14,
+		"nonempty native zero is image retirement rather than source EOF");
+	before = deliveryCalls;
+	check(readTo(handle, UINTPTR_MAX, 4, delivered) == -EOVERFLOW && delivered == 97 &&
+		readTo(handle, start, 4097, delivered) == -EINVAL && delivered == 97 && deliveryCalls == before,
+		"address and bounded request refusal preserve caller output before native delivery");
+	seek(*process, other, handle, std::numeric_limits<off_t>::max() - 1);
+	check(readTo(handle, start, 4, delivered) == -EOVERFLOW && delivered == 97 && deliveryCalls == before,
+		"source offset overflow refuses before memory delivery");
+	seek(*process, other, handle, 14);
+	for (int error : {0, EAGAIN}) {
+		blockingAdmissionError = error; delivered = 97; before = deliveryCalls;
+		const int result = readTo(handle, start, 4, delivered);
+		blockingAdmissionError = -1;
+		check(result == -(error ? error : EIO) && delivered == 97 && deliveryCalls == before &&
+			description(*process, other, handle).offset == 14,
+			"blocking admission errors cannot report success or publish output without execution");
+	}
+	allocationFailureObserved = false; failAllocationCountdown = 0; delivered = 97;
+	const int allocationResult = readTo(handle, start, 4, delivered); failAllocationCountdown = -1;
+	check(allocationResult == -ENOMEM && allocationFailureObserved && delivered == 97 && deliveryCalls == before &&
+		description(*process, other, handle).offset == 14,
+		"pre-acceptance allocation failure preserves memory count and shared cursor");
+	{
+		auto foreign = std::make_shared<Process>(&task.value); foreign->identity = 8; foreign->nativeID = getpid();
+		std::shared_ptr<const RetainedImageMemory> wrong;
+		okay(RetainedImageMemoryFixture::capture(*foreign, proc.fd(), wrong), "separately bound fixture owner");
+		ProcessOperation operation; okay(process->_selectDevelopmentFilesystem(thread, &handle, operation), "select exact binding control");
+		check(process->_readFilesystemToMemory(std::move(operation), wrong, start, 1, delivered) == -ESTALE &&
+			delivered == 97 && deliveryCalls == before, "owner identity mismatch refuses without publishing bytes or count");
+	}
+	for (int invalidation : {0, 1, 2}) {
+		NativeGate prepared; readGate = &prepared; int result = 99; delivered = 97; before = deliveryCalls;
+		std::thread caller([&] { result = readTo(handle, start + 64, 4, delivered); });
+		prepared.wait();
+		if (invalidation == 0) { std::unique_lock lock(thread->_rwlock); thread->_dead = true; }
+		if (invalidation == 1) { std::unique_lock lock(process->_rwlock); ++process->_lastExecAttempt; }
+		if (invalidation == 2) { std::unique_lock lock(process->_rwlock); process->_pendingExecAttempts.emplace(1, 1); }
+		prepared.release(); caller.join();
+		if (invalidation == 0) { std::unique_lock lock(thread->_rwlock); thread->_dead = false; }
+		if (invalidation == 1) { std::unique_lock lock(process->_rwlock); --process->_lastExecAttempt; }
+		if (invalidation == 2) { std::unique_lock lock(process->_rwlock); process->_pendingExecAttempts.clear(); }
+		check(result == (invalidation == 0 ? -ESRCH : invalidation == 1 ? -ESTALE : -EBUSY) &&
+			delivered == 97 && deliveryCalls == before && description(*process, other, handle).offset == 14,
+			"final admission rejects retired thread, replaced image, and pending exec before any delivery");
+	}
+	{
+		NativeGate copied; deliveredGate = &copied; int result = 99; delivered = 97;
+		std::thread caller([&] { result = readTo(handle, start + 64, 4, delivered); });
+		copied.wait();
+		bool aliasAvailable = true, independentAvailable = false;
+		okay(process->tryDescriptionLock(other, duplicate, aliasAvailable), "delivered alias lock");
+		okay(process->tryDescriptionLock(other, independent, independentAvailable), "independent delivery lock");
+		{ std::unique_lock lock(thread->_rwlock); thread->_dead = true; }
+		copied.release(); caller.join();
+		check(result == 0 && delivered == 4 && !aliasAvailable && independentAvailable &&
+			std::memcmp(destination + 64, source.data() + 14, 4) == 0 && description(*process, other, duplicate).offset == 18,
+			"delivered progress commits despite later caller retirement and keeps aliases serialized");
+		{ std::unique_lock lock(thread->_rwlock); thread->_dead = false; }
+	}
+	before = allocationFreeCompletions; failAllocationAfterDelivery = true;
+	okay(readTo(handle, start + 80, 3, delivered), "allocation-free delivery acceptance");
+	check(delivered == 3 && allocationFreeCompletions == before + 1 &&
+		description(*process, other, handle).offset == 21,
+		"no allocation occurs between actual positive delivery and cursor commit");
+	std::weak_ptr<const RetainedImageMemory> retained = image;
+	abandonDeliveryCaller = true; bool abandoned = false; delivered = 97;
+	try { (void)readTo(handle, start + 96, 4, delivered); } catch (const DeliveryCallerAbandoned&) { abandoned = true; }
+	abandonDeliveryCaller = false; image.reset();
+	check(abandoned && !retained.expired() && delivered == 97,
+		"accepted callable owns target and operation after the caller loses its result path");
+	std::thread worker([] { abandonedDeliveryWork(); }); worker.join();
+	check(std::memcmp(destination + 96, source.data() + 21, 4) == 0 &&
+		description(*process, other, duplicate).offset == 25 && delivered == 97,
+		"owned work still delivers and commits after the caller is discarded");
+	abandonedDeliveryWork = {}; memoryDescriptor = -1;
+	check(retained.expired(), "last accepted-work owner retires the native image after completion");
+	require(munmap(destination, page) == 0, "retire owned anonymous destination");
+	closeHandle(*process, other, handle); closeHandle(*process, other, duplicate); closeHandle(*process, other, independent);
+	okay(process->detachDevelopmentFilesystem(), "counted read detach"); okay(authority.close(), "counted read close");
+}
+
 void revisionOverflow(const std::string& base, ComponentVolume config) {
 	Fixture fixture(base, "description-revision-overflow"); auto record = metadata(Kind::Regular); record.contentRevision = UINT64_MAX;
 	fixture.file("file", "unchanged", record);
@@ -910,6 +1095,7 @@ int main(int argc, char** argv) {
 			auto config = volume(); config.handleProfile = profile;
 			descriptionSemantics(argv[1], config); seekBounds(argv[1], config); shortTransfers(argv[1], config);
 			preparedReads(argv[1], config); preparedReadConcurrency(argv[1], config);
+			countedReadDelivery(argv[1], config);
 			revisionOverflow(argv[1], config); writeFailures(argv[1], config); placementFailureCursors(argv[1], config);
 			currentWriterAndBounds(argv[1], config); concurrency(argv[1], config);
 			ownershipAndAdmission(argv[1], config); typedReadonly(argv[1], argv[2], argv[3], profile);
