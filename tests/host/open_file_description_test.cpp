@@ -578,6 +578,68 @@ void preparedReadConcurrency(const std::string& base, ComponentVolume config) {
 	okay(process.detachDevelopmentFilesystem(), "prepared concurrent detach"); okay(authority.close(), "prepared concurrent close");
 }
 
+void supervisorCaptureControls(Process& process, int processDirectory,
+	std::shared_ptr<const RetainedImageMemory>& image) {
+	using Binding = RetainedImageMemoryFixture::CaptureBinding;
+	Binding selected;
+	okay(RetainedImageMemoryFixture::select(process, selected), "select fixture owner before supervisor exchange");
+	const struct ucred supervisor{getpid(), getuid(), getgid()};
+	for (int scenario = 0; scenario < 6; ++scenario) {
+		const size_t before = descriptors();
+		{
+			int pair[2];
+			require(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0,
+				"create actual one-shot fixture owner channel");
+			FD channel(pair[0]), peer(pair[1]);
+			const int enabled = 1;
+			require(setsockopt(peer.fd(), SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)) == 0 &&
+				fcntl(channel.fd(), F_SETFD, 0) == 0, "model exec-inherited channel and kernel message credentials");
+			const int nativeChannel = channel.fd(), sourceMemory = RetainedImageMemoryFixture::descriptor(image);
+			bool brokerOkay = false;
+			std::thread broker([&, peer = std::move(peer)]() mutable {
+				Binding request;
+				const ssize_t count = recv(peer.fd(), &request, sizeof(request), 0);
+				const int channelFlags = fcntl(nativeChannel, F_GETFD);
+				if (count != static_cast<ssize_t>(sizeof(request)) || std::memcmp(&request, &selected, sizeof(request)) ||
+					channelFlags < 0 || !(channelFlags & FD_CLOEXEC)) return;
+				if (scenario == 0) ++request.imageSequence;
+				if (scenario == 4) { std::unique_lock lock(process._rwlock); ++process._lastExecAttempt; }
+				const int passed[3]{scenario == 3 ? processDirectory : sourceMemory, sourceMemory, sourceMemory};
+				// Three rights plus kernel credentials exceed the receiver's
+				// fixed ancillary capacity and exercise actual MSG_CTRUNC cleanup.
+				const size_t descriptorBytes = sizeof(int) * (scenario == 1 ? 2 : scenario == 2 ? 3 : 1);
+				struct iovec payload{&request, sizeof(request)};
+				alignas(cmsghdr) char ancillary[CMSG_SPACE(sizeof(passed))]{};
+				struct msghdr message{};
+				message.msg_iov = &payload; message.msg_iovlen = 1;
+				message.msg_control = ancillary; message.msg_controllen = CMSG_SPACE(descriptorBytes);
+				auto* header = CMSG_FIRSTHDR(&message);
+				header->cmsg_level = SOL_SOCKET; header->cmsg_type = SCM_RIGHTS;
+				header->cmsg_len = CMSG_LEN(descriptorBytes);
+				std::memcpy(CMSG_DATA(header), passed, descriptorBytes);
+				brokerOkay = sendmsg(peer.fd(), &message, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(request));
+			});
+			auto received = image;
+			const int result = RetainedImageMemoryFixture::captureFromSupervisor(process,
+				std::move(channel), supervisor, received);
+			broker.join();
+			if (scenario == 4) { std::unique_lock lock(process._rwlock); --process._lastExecAttempt; }
+			require(brokerOkay, "controlled broker received exact initial binding and close-on-exec channel");
+			if (scenario == 5) {
+				check(result == 0 && received != image &&
+					(fcntl(RetainedImageMemoryFixture::descriptor(received), F_GETFD) & FD_CLOEXEC),
+					"exact supervisor packet publishes one close-on-exec image owner");
+				image = std::move(received);
+			} else {
+				const int expected = scenario < 3 ? -EPROTO : scenario == 3 ? -EINVAL : -ESTALE;
+				check(result == expected && received == image,
+					"changed reply extra or truncated descriptors wrong object and replaced image preserve prior owner");
+			}
+		}
+		check(descriptors() == before, "one-shot owner exchange retires channels and every rejected descriptor");
+	}
+}
+
 void countedReadDelivery(const std::string& base, ComponentVolume config) {
 	const std::string source = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 	Fixture fixture(base, "counted-read-delivery"); fixture.file("file", source);
@@ -593,6 +655,7 @@ void countedReadDelivery(const std::string& base, ComponentVolume config) {
 	require(proc.fd() >= 0, "owned image directory");
 	std::shared_ptr<const RetainedImageMemory> image;
 	okay(RetainedImageMemoryFixture::capture(*process, proc.fd(), image), "capture owned fixture image");
+	supervisorCaptureControls(*process, proc.fd(), image);
 	memoryDescriptor = RetainedImageMemoryFixture::descriptor(image);
 	check((fcntl(memoryDescriptor, F_GETFD) & FD_CLOEXEC) != 0,
 		"private owner retains a close-on-exec native memory descriptor");

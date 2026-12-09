@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1060,7 +1061,8 @@ void countedReadClient(int control) {
 }
 
 std::string countedReadObserver(const std::shared_ptr<Process>& process,
-    const std::shared_ptr<Thread>& thread, pid_t clientPid, int control) {
+    const std::shared_ptr<Thread>& thread, pid_t clientPid, int control,
+    FD memoryOwnerChannel, pid_t supervisor) {
     // Require the bounded VM configuration independently of the later runner
     // mechanism check. A missing or conflicting boot argument is refusal.
     FD commandLine(open("/proc/cmdline", O_RDONLY | O_CLOEXEC));
@@ -1083,18 +1085,21 @@ std::string countedReadObserver(const std::shared_ptr<Process>& process,
         destination.address % destination.page == 0 &&
         destination.address <= UINTPTR_MAX - 4 * static_cast<uint64_t>(destination.page),
         "exact owned anonymous fixture destination envelope");
-    // Process registry membership and the still-held direct-child lifetime,
-    // not a numeric PID by itself, authorize this fixture-only capture.
+    // Process registry membership and the still-held direct-child lifetime
+    // bind this fixture-only supervisor capture to the original image.
     require(process->id() == clientPid && thread->id() == clientPid && thread->process() == process,
         "capture belongs to the original authenticated native child");
     siginfo_t exited{};
     require(waitid(P_PID, clientPid, &exited, WEXITED | WNOHANG | WNOWAIT) == 0 && exited.si_pid == 0,
         "original child remains alive and unreaped while held for image capture");
-    const std::string path = "/proc/" + std::to_string(clientPid);
-    FD directory(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-    require(directory.fd() >= 0, "retain held original child proc directory");
     std::shared_ptr<const RetainedImageMemory> image;
-    okay(RetainedImageMemoryFixture::capture(*process, directory.fd(), image), "capture exact held fixture address space");
+    const struct ucred ownerPeer{supervisor, 0, 0};
+    okay(RetainedImageMemoryFixture::captureFromSupervisor(*process, std::move(memoryOwnerChannel), ownerPeer, image),
+        "adopt exact supervisor-owned held fixture address space");
+    require(memoryOwnerChannel.fd() < 0, "one-shot receiver consumed the supervisor channel before delivery");
+    exited = {};
+    require(waitid(P_PID, clientPid, &exited, WEXITED | WNOHANG | WNOWAIT) == 0 && exited.si_pid == 0,
+        "original child remains held and unreaped after image-owner publication");
     auto cursor = [&] {
         ReadonlyDescriptorMetadata metadata;
         OpenDescriptionStatus description;
@@ -1138,9 +1143,14 @@ std::string countedReadObserver(const std::shared_ptr<Process>& process,
     require(eof == 0 && cursor() == eofOffset, "source EOF preserves its cursor without delivery");
     sendByte(control, 'm'); expectByte(control, 'v');
     require(actualWorker, "all counted reads completed through actual blocking worker admission");
+    std::weak_ptr<const RetainedImageMemory> retired = image;
+    image.reset();
+    require(retired.expired(),
+        "completed counted delivery retires the final fixture image owner");
     // This joined evidence deliberately keeps all general runtime claims false.
     return ",\"counted_read_delivery\":{\"format\":1,\"scope\":\"fixture-anonymous\","
         "\"actual_worker_delivery\":true,\"exact_target_retained\":true,\"shared_cursor_counted\":true,"
+        "\"supervisor_owner_handoff\":true,\"owner_channel_retired\":true,\"retained_owner_retired\":true,"
         "\"zero_request_preserved\":true,\"source_eof_preserved\":true,\"fault_before_delivery_preserved\":true,"
         "\"short_delivery_counted\":true,\"runtime_qualified\":false,\"public_sequential_read_qualified\":false,"
         "\"general_mapping_qualified\":false,\"full_requested\":6,\"full_delivered\":" + std::to_string(full) +
@@ -1283,7 +1293,8 @@ std::string countedReadObserver(const std::shared_ptr<Process>& process,
     }
 }
 
-void observer(Server* server, pid_t clientPid, int control, bool countedRead) {
+void observer(Server* server, pid_t clientPid, int control, bool countedRead,
+    FD memoryOwnerChannel, pid_t supervisor) {
     try {
         expectByte(control, 'C');
         auto deathWriter = receiveDescriptor(control, 'L');
@@ -1323,7 +1334,8 @@ void observer(Server* server, pid_t clientPid, int control, bool countedRead) {
         okay(process->credentialSnapshot(credentials), "observer samples real task credential state");
         require(credentials.real_uid == 0 && credentials.effective_uid == 0 && credentials.saved_uid == 0,
             "observer sees initial guest root from actual task");
-        const std::string countedEvidence = countedRead ? countedReadObserver(process, thread, clientPid, control) : "";
+        const std::string countedEvidence = countedRead ?
+            countedReadObserver(process, thread, clientPid, control, std::move(memoryOwnerChannel), supervisor) : "";
         DevelopmentHandle handle{}, duplicate{};
         okay(process->developmentFilesystemOpen(thread, "/private/config", DataAccess::Read, false, handle),
             "actual admitted Process opens selected image through internal API");
@@ -1427,7 +1439,8 @@ void observer(Server* server, pid_t clientPid, int control, bool countedRead) {
 
 int main(int argc, char** argv) {
     try {
-        const bool countedRead = argc == 14 && !strcmp(argv[13], "--counted-read-fixture");
+        const bool countedRead = argc == 16 && !strcmp(argv[13], "--memory-owner-fd") &&
+            !strcmp(argv[15], "--counted-read-fixture");
         require((argc == 13 || countedRead) && !strcmp(argv[1], "--installed"), "fixed installed Server fixture arguments");
         for (int index : {2, 5, 7, 10, 11, 12}) require(argv[index][0] == '/', "absolute fixed fixture path");
         require(!getuid() && !geteuid() && !getgid() && !getegid(), "startup begins as native root");
@@ -1437,7 +1450,19 @@ int main(int argc, char** argv) {
         const pid_t supervisor = getppid(), serverPid = getpid();
         require(setgroups(1, &gid) == 0 && prctl(PR_SET_PDEATHSIG, SIGKILL) == 0 && getppid() == supervisor &&
             prctl(PR_SET_DUMPABLE, 0) == 0, "root single-threaded startup confinement");
-        require(descriptors() == std::vector<int>({0, 1, 2}), "fixture inherits only external supervisor streams");
+        FD memoryOwnerChannel;
+        std::string memoryOwnerRole;
+        if (countedRead) {
+            const unsigned descriptor = ordinaryId(argv[14]);
+            require(descriptor >= 3 && descriptor <= INT_MAX, "bounded dedicated memory-owner descriptor");
+            memoryOwnerChannel = FD(static_cast<int>(descriptor));
+            require(descriptors() == std::vector<int>({0, 1, 2, memoryOwnerChannel.fd()}),
+                "counted fixture inherits only supervisor streams and its typed owner channel");
+            const struct ucred ownerPeer{supervisor, 0, 0};
+            okay(RetainedImageMemoryFixture::prepareSupervisorChannel(memoryOwnerChannel.fd(), ownerPeer),
+                "original supervisor owns the dedicated close-on-exec memory channel");
+            memoryOwnerRole = ",\"memory_owner_channel_fds\":[" + std::to_string(memoryOwnerChannel.fd()) + "]";
+        } else require(descriptors() == std::vector<int>({0, 1, 2}), "fixture inherits only external supervisor streams");
         auto directories = writablePrefix(argv[11], argv[12], uid, gid);
         const std::vector<int> directoryFds{directories.installedLower()->descriptor(), directories.assembledPrefix()->descriptor()};
         int pair[2];
@@ -1445,14 +1470,15 @@ int main(int argc, char** argv) {
         pid_t child = syscall(SYS_clone, CLONE_NEWPID | SIGCHLD, nullptr, nullptr, nullptr, 0);
         require(child >= 0, "clone actual native client in child PID namespace");
         if (!child) {
+            memoryOwnerChannel = FD();
             close(pair[0]); directories.reset();
             const char* paths[]{argv[2], argv[5], argv[7]};
             client(pair[1], argv[12], uid, gid, paths, serverPid, countedRead);
         }
         close(pair[1]);
         expectByte(pair[0], 'R');
-        printf("{\"phase\":\"instance\",\"host_pid\":%d,\"launchd_pid\":%d,\"native_client_pid\":%d,\"launchd_waiting\":true,\"protocol_fds\":[%d],\"child_control_fd\":%d,\"startup_directory_fds\":%s,\"real_startup_directories\":true,\"prefix_writable_overlay\":true,\"prefix_native_uid\":%u,\"prefix_native_gid\":%u,\"prefix_native_mode\":448}\n",
-            serverPid, child, child, pair[0], pair[1], jsonNumbers(directoryFds).c_str(), uid, gid);
+        printf("{\"phase\":\"instance\",\"host_pid\":%d,\"launchd_pid\":%d,\"native_client_pid\":%d,\"launchd_waiting\":true,\"protocol_fds\":[%d],\"child_control_fd\":%d,\"startup_directory_fds\":%s,\"real_startup_directories\":true,\"prefix_writable_overlay\":true,\"prefix_native_uid\":%u,\"prefix_native_gid\":%u,\"prefix_native_mode\":448%s}\n",
+            serverPid, child, child, pair[0], pair[1], jsonNumbers(directoryFds).c_str(), uid, gid, memoryOwnerRole.c_str());
         fflush(stdout); expectByte(STDIN_FILENO, 'M', 45000);
         const auto beforeGuard = descriptors();
         StartupComposefsChild childGuard;
@@ -1501,12 +1527,12 @@ int main(int argc, char** argv) {
         require(startupProcessFds.size() == 1 && namespaceReservationFds.size() == 1 &&
             namespaceReservationHeld() && serverFds.size() == 4,
             "real Server retains the original child, one exclusive mount-namespace reservation and exact event descriptors");
-        printf("{\"ready\":true,\"phase\":\"server-ready\",\"host_pid\":%d,\"root_fd\":%d,\"root_fds\":%s,\"retained_descriptors\":1,\"dumpable\":0,\"native_transition\":true,\"startup_owner\":true,\"typed_handoff_completed\":true,\"startup_owner_consumed\":true,\"startup_coordinator_joined\":true,\"installed_selector_joined\":true,\"selector_invoked\":true,\"strict_helper_policy_enforced\":true,\"launchd_pid\":%d,\"native_client_pid\":%d,\"launchd_waiting\":true,\"protocol_fds\":[%d],\"startup_directory_fds\":%s,\"child_guard_fds\":%s,\"startup_process_fds\":%s,\"namespace_reservation_fds\":%s,\"namespace_reservation_held\":true,\"server_fds\":%s,\"single_native_thread_before_owner\":true,\"source_mode\":\"composefs\",\"prefix_writable_overlay\":true,\"prefix_native_uid\":%u,\"prefix_native_gid\":%u,\"prefix_native_mode\":448}\n",
+        printf("{\"ready\":true,\"phase\":\"server-ready\",\"host_pid\":%d,\"root_fd\":%d,\"root_fds\":%s,\"retained_descriptors\":1,\"dumpable\":0,\"native_transition\":true,\"startup_owner\":true,\"typed_handoff_completed\":true,\"startup_owner_consumed\":true,\"startup_coordinator_joined\":true,\"installed_selector_joined\":true,\"selector_invoked\":true,\"strict_helper_policy_enforced\":true,\"launchd_pid\":%d,\"native_client_pid\":%d,\"launchd_waiting\":true,\"protocol_fds\":[%d],\"startup_directory_fds\":%s,\"child_guard_fds\":%s,\"startup_process_fds\":%s,\"namespace_reservation_fds\":%s,\"namespace_reservation_held\":true,\"server_fds\":%s,\"single_native_thread_before_owner\":true,\"source_mode\":\"composefs\",\"prefix_writable_overlay\":true,\"prefix_native_uid\":%u,\"prefix_native_gid\":%u,\"prefix_native_mode\":448%s}\n",
             serverPid, rootFds[0], jsonNumbers(rootFds).c_str(), child, child, pair[0], jsonNumbers(directoryFds).c_str(),
-            jsonNumbers(guardFds).c_str(), jsonNumbers(startupProcessFds).c_str(), jsonNumbers(namespaceReservationFds).c_str(), jsonNumbers(serverFds).c_str(), uid, gid);
+            jsonNumbers(guardFds).c_str(), jsonNumbers(startupProcessFds).c_str(), jsonNumbers(namespaceReservationFds).c_str(), jsonNumbers(serverFds).c_str(), uid, gid, memoryOwnerRole.c_str());
         fflush(stdout); expectByte(STDIN_FILENO, 'G', 45000);
         okay(childGuard.allowReady(), "actual startup guard releases native client after constructed Server");
-        std::thread(observer, server, child, pair[0], countedRead).detach();
+        std::thread(observer, server, child, pair[0], countedRead, std::move(memoryOwnerChannel), supervisor).detach();
         server->start();
         throw std::runtime_error("actual Server loop returned");
     } catch (const std::exception& error) {
