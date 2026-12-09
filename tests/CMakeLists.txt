@@ -620,6 +620,8 @@ add_custom_command(
 )
 add_executable(dserver_process_filesystem_test ${host}/process_filesystem_test.cpp
 	${root}/src/process-filesystem.cpp ${root}/src/process-readonly-filesystem.cpp ${root}/src/filesystem-process-state.cpp
+	${root}/src/startup-filesystem.cpp ${root}/src/startup-composefs-generation.cpp
+	${root}/src/startup-composefs-coordinator.cpp ${root}/src/startup-composefs-selection.cpp
 	${root}/src/process-fork.cpp ${root}/src/fork-reservation.cpp
 	${root}/src/filesystem-open-description.cpp
 	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
