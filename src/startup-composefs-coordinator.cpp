@@ -605,6 +605,47 @@ int runHelper(int executable, int repository, int target, const std::string& dig
 	_exit(EX_OSERR);
 }
 
+constexpr int pipeHandoffMilliseconds = 15000;
+
+int streamSocket(int descriptor) {
+	if (descriptor < 3) return -EINVAL;
+	int type = 0, domain = 0;
+	socklen_t size = sizeof(type);
+	if (getsockopt(descriptor, SOL_SOCKET, SO_TYPE, &type, &size) < 0) return -errno;
+	size = sizeof(domain);
+	if (getsockopt(descriptor, SOL_SOCKET, SO_DOMAIN, &domain, &size) < 0) return -errno;
+	if (type != SOCK_STREAM || domain != AF_UNIX) return -EINVAL;
+	int flags = fcntl(descriptor, F_GETFD);
+	if (flags < 0) return -errno;
+	return flags & FD_CLOEXEC ? 0 : -EINVAL;
+}
+
+int waitStream(int descriptor, short events, int64_t deadline) {
+	for (;;) {
+		int64_t now = milliseconds();
+		if (now < 0) return -errno;
+		if (now >= deadline) return -ETIMEDOUT;
+		struct pollfd observed{descriptor, events, 0};
+		int ready = poll(&observed, 1, static_cast<int>(deadline - now));
+		if (ready < 0) { if (errno == EINTR) continue; return -errno; }
+		if (!ready) return -ETIMEDOUT;
+		if (observed.revents & POLLNVAL) return -EBADF;
+		if (observed.revents & (events | POLLHUP | POLLERR)) return 0;
+	}
+}
+
+int streamByte(int descriptor, char expected, bool sending, int64_t deadline) {
+	for (;;) {
+		if (int error = waitStream(descriptor, sending ? POLLOUT : POLLIN, deadline); error) return error;
+		char byte = expected;
+		ssize_t count = sending ? send(descriptor, &byte, 1, MSG_NOSIGNAL | MSG_DONTWAIT) :
+			recv(descriptor, &byte, 1, MSG_DONTWAIT);
+		if (count < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; return -errno; }
+		if (count != 1) return -ECONNRESET;
+		return byte == expected ? 0 : -EPROTO;
+	}
+}
+
 }
 
 struct StartupComposefsRequest::Contents {
@@ -766,10 +807,128 @@ int StartupComposefsChild::adopt(pid_t process, int readiness, StartupComposefsC
 }
 
 void StartupComposefsChild::retire() noexcept {
+	_pipeStreams = {};
 	if (_pidfd < 0) return;
 	shutdown(_readiness, SHUT_RDWR);
 	killAndReap(_process, _pidfd);
 	close(_pidfd); _pidfd = -1; _process = -1; _readiness = -1;
+}
+
+int StartupComposefsChild::preparePipeStreams(StartupPipePeers& output) {
+	if (_pidfd < 0) return -ENOENT;
+	auto refuse = [&](int error) { retire(); return error; };
+	if (_pipeStreams || output.input || output.output || output.error) return refuse(-EBUSY);
+	if (int error = streamSocket(_readiness); error) return refuse(error);
+	uid_t real, effective, saved;
+	gid_t group, effectiveGroup, savedGroup;
+	if (getresuid(&real, &effective, &saved) < 0 || getresgid(&group, &effectiveGroup, &savedGroup) < 0)
+		return refuse(-errno);
+	if (!real || real != effective || real != saved || !group || group != effectiveGroup || group != savedGroup)
+		return refuse(-EPERM);
+	int64_t start = milliseconds();
+	if (start < 0) return refuse(-errno);
+	const int64_t deadline = start + pipeHandoffMilliseconds;
+	StartupPipePeers peers;
+	std::array<FD, 3> endpoints;
+	std::shared_ptr<std::array<std::shared_ptr<NativePipe>, 3>> grants;
+	try {
+		grants = std::make_shared<std::array<std::shared_ptr<NativePipe>, 3>>();
+		(*grants)[0] = NativePipe::create(endpoints[0], peers.input);
+		(*grants)[1] = NativePipe::create(peers.output, endpoints[1]);
+		(*grants)[2] = NativePipe::create(peers.error, endpoints[2]);
+	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }
+	catch (const std::system_error& error) { return refuse(error.code().value() > 0 ? -error.code().value() : -EIO); }
+	char marker = 'P';
+	struct iovec bytes{&marker, sizeof(marker)};
+	alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(3 * sizeof(int))]{};
+	struct msghdr message{};
+	message.msg_iov = &bytes; message.msg_iovlen = 1;
+	message.msg_control = control; message.msg_controllen = sizeof(control);
+	auto header = CMSG_FIRSTHDR(&message);
+	header->cmsg_level = SOL_SOCKET; header->cmsg_type = SCM_RIGHTS;
+	header->cmsg_len = CMSG_LEN(3 * sizeof(int));
+	const int descriptors[] = {endpoints[0].fd(), endpoints[1].fd(), endpoints[2].fd()};
+	memcpy(CMSG_DATA(header), descriptors, sizeof(descriptors));
+	for (;;) {
+		if (int error = waitStream(_readiness, POLLOUT, deadline); error) return refuse(error);
+		ssize_t sent = sendmsg(_readiness, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
+		if (sent < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; return refuse(-errno); }
+		if (sent != 1) return refuse(-EIO);
+		break;
+	}
+	// SCM_RIGHTS has transferred these references. Do not retain an extra
+	// reader/writer while waiting for acknowledgment or throughout Server life.
+	endpoints = {};
+	if (int error = streamByte(_readiness, 'S', false, deadline); error) return refuse(error);
+	_pipeStreams = std::move(grants);
+	output = std::move(peers);
+	return 0;
+}
+
+int StartupComposefsChild::receivePipeStreams(int readiness) {
+	auto refuse = [&](int error) { if (readiness >= 0) shutdown(readiness, SHUT_RDWR); return error; };
+	if (int error = streamSocket(readiness); error) return refuse(error);
+	int64_t start = milliseconds();
+	if (start < 0) return refuse(-errno);
+	const int64_t deadline = start + pipeHandoffMilliseconds;
+	char marker = 0;
+	struct iovec bytes{&marker, sizeof(marker)};
+	alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(3 * sizeof(int))]{};
+	struct msghdr message{};
+	message.msg_iov = &bytes; message.msg_iovlen = 1;
+	message.msg_control = control;
+	ssize_t received;
+	for (;;) {
+		if (int error = waitStream(readiness, POLLIN, deadline); error) return refuse(error);
+		message.msg_controllen = sizeof(control); message.msg_flags = 0;
+		received = recvmsg(readiness, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+		if (received < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+		break;
+	}
+	if (received < 0) return refuse(-errno);
+	// Alignment padding can hold one extra int. Own every delivered right
+	// before rejecting an invalid shape; the kernel closes truncated excess.
+	std::array<FD, 4> incoming;
+	size_t count = 0, headers = 0;
+	bool malformed = false;
+	for (auto header = CMSG_FIRSTHDR(&message); header; header = CMSG_NXTHDR(&message, header)) {
+		++headers;
+		if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
+			header->cmsg_len < CMSG_LEN(0)) { malformed = true; continue; }
+		const size_t length = header->cmsg_len - CMSG_LEN(0);
+		if (length % sizeof(int)) malformed = true;
+		for (size_t offset = 0; offset + sizeof(int) <= length; offset += sizeof(int)) {
+			int descriptor;
+			memcpy(&descriptor, CMSG_DATA(header) + offset, sizeof(descriptor));
+			if (count < incoming.size()) incoming[count++] = FD(descriptor);
+			else { close(descriptor); malformed = true; }
+		}
+	}
+	if (received != 1 || marker != 'P' || malformed || headers != 1 || count != 3 ||
+		(message.msg_flags & (MSG_CTRUNC | MSG_TRUNC))) return refuse(-EPROTO);
+	std::array<FD, 3> retained;
+	for (size_t index = 0; index < retained.size(); ++index) {
+		struct stat observed{};
+		const int flags = fcntl(incoming[index].fd(), F_GETFL);
+		if (flags < 0 || fstat(incoming[index].fd(), &observed) < 0) return refuse(-errno);
+		if (!S_ISFIFO(observed.st_mode) || (flags & (O_PATH | O_NONBLOCK)) ||
+			(flags & O_ACCMODE) != (index == 0 ? O_RDONLY : O_WRONLY)) return refuse(-EINVAL);
+		int descriptor;
+		do { descriptor = fcntl(incoming[index].fd(), F_DUPFD_CLOEXEC, 3); } while (descriptor < 0 && errno == EINTR);
+		if (descriptor < 0) return refuse(-errno);
+		retained[index] = FD(descriptor);
+	}
+	// Close received aliases before assigning 0/1/2, including aliases which
+	// occupied those slots because the native child's original streams closed.
+	incoming = {};
+	for (size_t index = 0; index < retained.size(); ++index) {
+		int result;
+		do { result = dup2(retained[index].fd(), static_cast<int>(index)); } while (result < 0 && errno == EINTR);
+		if (result < 0) return refuse(-errno);
+	}
+	retained = {};
+	if (int error = streamByte(readiness, 'S', true, deadline); error) return refuse(error);
+	return 0;
 }
 
 int StartupComposefsChild::allowReady() {
@@ -777,6 +936,7 @@ int StartupComposefsChild::allowReady() {
 	ssize_t sent;
 	do { sent = send(_readiness, ".", 1, MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
 	if (sent != 1) { int error = sent < 0 ? -errno : -EIO; retire(); return error; }
+	_pipeStreams = {};
 	close(_pidfd); _pidfd = -1; _process = -1; _readiness = -1; return 0;
 }
 

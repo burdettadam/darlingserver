@@ -202,18 +202,18 @@ static void status_controls(void) {
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
     uint32_t version = 91, path = 92, read = 93, capabilities = 94;
     CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == 0 &&
-        version == 1 && path == 4096 && read == 4096 && capabilities == 65535,
+        version == 1 && path == 4096 && read == 4096 && capabilities == 131071,
         "status publishes the version and bounded transport capabilities");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     memset(&reply.body, 0, sizeof(reply.body)); reply.header.code = -ENXIO;
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
     CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == -ENXIO &&
-        version == 1 && path == 4096 && read == 4096 && capabilities == 65535,
+        version == 1 && path == 4096 && read == 4096 && capabilities == 131071,
         "an operation refusal preserves all status output fields");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     reply.body.capabilities = 1;
     queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
-    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 65535,
+    CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 131071,
         "a status error carrying nonzero capability data is malformed and unpublished");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
     peer_close(&peer);
@@ -470,6 +470,29 @@ static void sequential_read_controls(void) {
     }
     peer_close(&peer);
 }
+static void owned_pipe_route_controls(void) {
+    struct peer peer = peer_create();
+    for (unsigned scenario = 0; scenario < 4; ++scenario) {
+        dserver_rpc_reply_readonly_filesystem_classify_owned_pipe_t reply = {0};
+        reply.header.number = dserver_callnum_readonly_filesystem_classify_owned_pipe;
+        reply.header.code = scenario == 2 ? -EBADF : 0;
+        if (scenario != 2) {
+            reply.body.route = DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE;
+            reply.body.access = scenario == 0 ? DSERVER_READONLY_FILESYSTEM_ACCESS_READ : DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE;
+        }
+        queue_bytes(&peer, &reply, sizeof(reply), scenario == 3 ? peer.pipe : NULL, scenario == 3 ? 1 : 0);
+        uint32_t route = 71, access = 72;
+        const unsigned before = fd_count();
+        const int code = dserver_rpc_readonly_filesystem_classify_owned_pipe(peer.pipe[1], &route, &access);
+        const int expected = scenario == 3 ? HOOK_BAD_MESSAGE : reply.header.code;
+        CHECK(code == expected && route == (code ? 71 : reply.body.route) && access == (code ? 72 : reply.body.access),
+            "typed pipe route and direction publish together only after complete successful reply validation");
+        drain_request(&peer, dserver_callnum_readonly_filesystem_classify_owned_pipe, 0, 0);
+        CHECK(fd_count() == before, "typed pipe reply does not retain unexpected descriptor rights");
+    }
+    peer_close(&peer);
+}
+
 static void route_and_seek_controls(void) {
     struct peer peer = peer_create();
     dserver_rpc_reply_readonly_filesystem_classify_t classification = {0};
@@ -981,7 +1004,7 @@ int main(void) {
 #else
     status_controls(); open_controls(); malformed_open_controls(); open_policy_controls(); read_controls();
     malformed_read_controls(); local_bounds(); request_validation(); interrupted_reply_controls();
-    sequential_read_controls(); route_and_seek_controls(); description_and_flags_controls(); regular_stat_controls(); regular_path_stat_controls(); typed_path_stat_controls(); dispatched_path_stat_controls(); cwd_controls();
+    sequential_read_controls(); route_and_seek_controls(); owned_pipe_route_controls(); description_and_flags_controls(); regular_stat_controls(); regular_path_stat_controls(); typed_path_stat_controls(); dispatched_path_stat_controls(); cwd_controls();
     native_pipe_controls(); malformed_native_pipe_controls();
     native_pipe_transport_failures();
 #endif

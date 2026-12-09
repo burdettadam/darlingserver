@@ -4,6 +4,7 @@
 #include <darlingserver/utility.hpp>
 #include <cerrno>
 #include <cstdio>
+#include <cstdint>
 #include <fcntl.h>
 #include <memory>
 #include <system_error>
@@ -23,6 +24,7 @@ class NativePipe {
 	NativePipe(FD identity, dev_t device, ino_t inode):
 		_identity(std::move(identity)), _device(device), _inode(inode) {}
 public:
+	static constexpr uint32_t readAccess = 1, writeAccess = 2;
 	static std::shared_ptr<NativePipe> create(FD& reader, FD& writer) {
 		if (&reader == &writer) throw std::system_error(EINVAL, std::generic_category());
 		int descriptors[2];

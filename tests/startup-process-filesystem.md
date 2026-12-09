@@ -55,6 +55,19 @@ the one session already published for that same origin. An unrelated development
 attachment or a different startup owner is never silently replaced. A delayed
 candidate after an intervening checkout, including a cancelled one, is refused.
 
+The optional initial pipe profile seeds three channel entries in that same
+candidate table before publication. Its startup guard creates each `NativePipe`
+and transfers only the child endpoint through the existing readiness socket.
+The child installs stdin/stdout/stderr before its loader exec and acknowledges
+completion before the parent constructs Server. The standard slot numbers are
+installation destinations; retained pipe identity and the authored read/write
+direction determine later classification, including aliases in other slots.
+No caller-provided stream is imported. Startup drops its pending inventory
+reference after the first successful Process publication; repeated check-in
+preserves that table, and Process/image retirement releases its identity pins.
+The supervisor alone owns the opposite endpoints. Server keeps no reader or
+writer that could postpone EOF or EPIPE.
+
 The selected context is read-only. Its zero mask field is an unused internal
 value, not an imported guest umask. Guest umask still uses its existing native
 route; the internal startup-bound umask method returns `EOPNOTSUPP` without

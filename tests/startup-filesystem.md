@@ -29,6 +29,22 @@ unrelated retained references to the selected image. Selected idle ownership
 therefore includes one backing-root descriptor and one process pidfd, in
 addition to the separately retained legacy directory pair.
 
+An explicit initial-pipe profile can additionally prepare three channels through
+`StartupComposefsChild::preparePipeStreams`. Preparation follows the native
+identity drop and precedes Server construction. The waiting child receives and
+installs its endpoints with `receivePipeStreams`; a bounded acknowledgment
+completes that phase before the ordinary ready byte. Failed transfer or setup
+retires the pending child and all newly prepared owners. The default startup
+path does not request these channels.
+
+Each prepared channel contributes one O_PATH identity pin and a supervisor-owned
+peer endpoint. The pending inventory is consumed only after the first Process
+table publishes successfully. No endpoint remains in StartupFilesystem, so
+ordinary stream EOF and broken-pipe behavior depend on the actual endpoints.
+The existing coordinator controls exercise real SCM_RIGHTS receipt, standard
+slot collisions, aliases, EOF and failure cleanup without modeling selected
+filesystem admission.
+
 An opaque, shared process-local identity distinguishes this selected startup
 owner from another owner, including another capture of equal policy/image bytes.
 Only the actual selected constructor creates it. The closed Process adapter
@@ -64,3 +80,8 @@ This reuses Darling's existing startup, metadata, immutable authority and Proces
 components plus the public Linux descriptor, pidfd and poll contracts. It
 introduces no Apple API behavior, restricted source, new dependency or custom
 permission engine.
+
+Stream mechanics follow the public Linux [unix(7)](https://man7.org/linux/man-pages/man7/unix.7.html),
+[recvmsg(2)](https://man7.org/linux/man-pages/man2/recvmsg.2.html), and
+[dup(2)](https://man7.org/linux/man-pages/man2/dup.2.html) contracts. No external
+implementation code was copied.

@@ -31,7 +31,7 @@ classes = []
 for name in ('ReadonlyFilesystemStatus', 'ReadonlyFilesystemOpen', 'ReadonlyFilesystemReadAt',
              'ReadonlyFilesystemClassify', 'ReadonlyFilesystemRead', 'ReadonlyFilesystemSeek',
              'ReadonlyFilesystemDescribe', 'ReadonlyFilesystemSetFlags', 'NativePipeCreate',
-             'ReadonlyFilesystemOpenPolicy', 'ReadonlyFilesystemRegularStat', 'ReadonlyFilesystemRegularPathStat', 'ReadonlyFilesystemPathStat', 'ReadonlyFilesystemPathStatDispatch', 'ReadonlyFilesystemPathStatCwd', 'ReadonlyFilesystemCwd', 'ReadonlyFilesystemOpenCwd', 'ReadonlyFilesystemClassifyDispatch'):
+             'ReadonlyFilesystemOpenPolicy', 'ReadonlyFilesystemRegularStat', 'ReadonlyFilesystemRegularPathStat', 'ReadonlyFilesystemPathStat', 'ReadonlyFilesystemPathStatDispatch', 'ReadonlyFilesystemPathStatCwd', 'ReadonlyFilesystemCwd', 'ReadonlyFilesystemOpenCwd', 'ReadonlyFilesystemClassifyDispatch', 'ReadonlyFilesystemClassifyOwnedPipe'):
     first = source.index('class Call::' + name + ':')
     opening = source.index('{', first)
     depth, end = 1, opening + 1
@@ -62,6 +62,7 @@ sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
     DarlingServer::Call::ReadonlyFilesystemCwd::processCall \
     DarlingServer::Call::ReadonlyFilesystemOpenCwd::processCall \
     DarlingServer::Call::ReadonlyFilesystemClassifyDispatch::processCall \
+    DarlingServer::Call::ReadonlyFilesystemClassifyOwnedPipe::processCall \
     DarlingServer::Call::ReadonlyFilesystemSetFlags::processCall \
     DarlingServer::Call::NativePipeCreate::processCall > "$work/readonly-methods.inc"
 python3 -I "$root/tests/host/extract-function.py" "$source_root/src/call.cpp" "$work/call.inc"

@@ -82,6 +82,7 @@ struct Process {
     Filesystem::DescriptionFlags sharedFlags = Filesystem::DescriptionFlags::Append;
     Filesystem::DataAccess access = Filesystem::DataAccess::Read;
     uint32_t kind = 1;
+    uint32_t pipeAccess = 0;
     size_t requested = 0, produced = 3;
     int observedWriter = -1;
     std::shared_ptr<Thread> observedThread;
@@ -95,7 +96,7 @@ struct Process {
             const StartupFilesystem&, uint32_t& capabilities) {
         ++statusCalls; observedThread = thread; throwRequested();
         capabilities = route == Filesystem::ReadonlyDescriptorDisposition::Native ?
-            (DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH | DSERVER_READONLY_FILESYSTEM_CAP_CWD | DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH) : DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
+            (DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH | DSERVER_READONLY_FILESYSTEM_CAP_CWD | DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH | DSERVER_READONLY_FILESYSTEM_CAP_OWNED_PIPE_DISPATCH) : DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
         return statusCode;
     }
     int readonlyFilesystemOpen(const std::shared_ptr<Thread>& thread, const std::string& path,
@@ -120,6 +121,12 @@ struct Process {
     }
     int readonlyFilesystemClassifyDispatch(const std::shared_ptr<Thread>& thread,
             const StartupFilesystem&, int descriptor, Filesystem::ReadonlyDescriptorDisposition& result) {
+        return readonlyFilesystemClassify(thread, descriptor, result);
+    }
+    int readonlyFilesystemClassifyOwnedPipe(const std::shared_ptr<Thread>& thread,
+            const StartupFilesystem&, int descriptor, Filesystem::ReadonlyDescriptorDisposition& result,
+            uint32_t& direction) {
+        direction = pipeAccess;
         return readonlyFilesystemClassify(thread, descriptor, result);
     }
     int readonlyFilesystemReadAt(const std::shared_ptr<Thread>& thread, int writer,
@@ -247,7 +254,7 @@ struct NullLog {
 struct Call {
     enum class Number { ReadonlyFilesystemStatus, ReadonlyFilesystemOpen, ReadonlyFilesystemReadAt,
         ReadonlyFilesystemClassify, ReadonlyFilesystemRead, ReadonlyFilesystemSeek,
-        ReadonlyFilesystemDescribe, ReadonlyFilesystemSetFlags, NativePipeCreate, ReadonlyFilesystemOpenPolicy, ReadonlyFilesystemRegularStat, ReadonlyFilesystemRegularPathStat, ReadonlyFilesystemPathStat, ReadonlyFilesystemPathStatDispatch, ReadonlyFilesystemPathStatCwd, ReadonlyFilesystemCwd, ReadonlyFilesystemOpenCwd, ReadonlyFilesystemClassifyDispatch };
+        ReadonlyFilesystemDescribe, ReadonlyFilesystemSetFlags, NativePipeCreate, ReadonlyFilesystemOpenPolicy, ReadonlyFilesystemRegularStat, ReadonlyFilesystemRegularPathStat, ReadonlyFilesystemPathStat, ReadonlyFilesystemPathStatDispatch, ReadonlyFilesystemPathStatCwd, ReadonlyFilesystemCwd, ReadonlyFilesystemOpenCwd, ReadonlyFilesystemClassifyDispatch, ReadonlyFilesystemClassifyOwnedPipe };
     std::weak_ptr<Thread> _thread;
     Address _replyAddress;
     dserver_rpc_callhdr_t _header;
@@ -275,6 +282,7 @@ struct Call {
     class ReadonlyFilesystemCwd;
     class ReadonlyFilesystemOpenCwd;
     class ReadonlyFilesystemClassifyDispatch;
+    class ReadonlyFilesystemClassifyOwnedPipe;
     class ReadonlyFilesystemSetFlags;
     class NativePipeCreate;
 };
@@ -473,7 +481,7 @@ static void basicAndMissingThread() {
         "a pending-call status refusal publishes no successful capability values");
     status->processCall(); auto available = reply<dserver_rpc_reply_readonly_filesystem_status_t>();
     CHECK(available.header.code == 0 && available.body.protocol_version == 1 && available.body.path_capacity == 4096 &&
-        available.body.read_limit == 4096 && available.body.capabilities == 65535,
+        available.body.read_limit == 4096 && available.body.capabilities == 131071,
         "the actual status handler publishes transport availability only after the Process operation succeeds");
     fixture.process->observedThread.reset(); fixture.thread.reset();
     open->processCall(); expectOpenError(-ESRCH, "a vanished managed Thread cannot perform an open");
@@ -694,7 +702,7 @@ static void namespacePathStatDispatch() {
     auto status = construct<Call::ReadonlyFilesystemStatus>(fixture.thread, statusRequest);
     status->processCall();
     auto available = reply<dserver_rpc_reply_readonly_filesystem_status_t>();
-    CHECK(available.header.code == 0 && available.body.capabilities == (DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH | DSERVER_READONLY_FILESYSTEM_CAP_CWD | DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH),
+    CHECK(available.header.code == 0 && available.body.capabilities == (DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH | DSERVER_READONLY_FILESYSTEM_CAP_CWD | DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH | DSERVER_READONLY_FILESYSTEM_CAP_OWNED_PIPE_DISPATCH),
         "Legacy negotiation advertises namespace and cwd dispatch without managed descriptor capabilities");
     fixture.process->route = Filesystem::ReadonlyDescriptorDisposition::Managed;
     dserver_rpc_call_readonly_filesystem_path_stat_dispatch_t request{};
@@ -830,6 +838,40 @@ static void openNamespaceDispatch() {
     delivered.reset();
 }
 
+static void ownedPipeDispatch() {
+    Fixture fixture;
+    dserver_rpc_call_readonly_filesystem_classify_owned_pipe_t request{};
+    request.header.number = dserver_callnum_readonly_filesystem_classify_owned_pipe;
+    auto call = capturedCall<Call::ReadonlyFilesystemClassifyOwnedPipe>(fixture, request);
+    for (auto item : {std::pair{Filesystem::ReadonlyDescriptorDisposition::Native, uint32_t{0}},
+            {Filesystem::ReadonlyDescriptorDisposition::Managed, uint32_t{0}},
+            {Filesystem::ReadonlyDescriptorDisposition::OwnedPipe, DSERVER_READONLY_FILESYSTEM_ACCESS_READ},
+            {Filesystem::ReadonlyDescriptorDisposition::OwnedPipe, DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE}}) {
+        fixture.process->route = item.first; fixture.process->pipeAccess = item.second;
+        call->processCall(); auto wire = reply<dserver_rpc_reply_readonly_filesystem_classify_owned_pipe_t>();
+        CHECK(wire.header.code == 0 && wire.body.route == static_cast<uint32_t>(item.first) &&
+            wire.body.access == item.second && delivered->descriptors().empty(),
+            "typed pipe dispatcher returns explicit route and one endpoint direction without another descriptor");
+        delivered.reset();
+    }
+    for (auto item : {std::pair{Filesystem::ReadonlyDescriptorDisposition::OwnedPipe, uint32_t{0}},
+            {Filesystem::ReadonlyDescriptorDisposition::OwnedPipe, uint32_t{3}},
+            {Filesystem::ReadonlyDescriptorDisposition::Native, uint32_t{1}},
+            {static_cast<Filesystem::ReadonlyDescriptorDisposition>(9), uint32_t{0}}}) {
+        fixture.process->route = item.first; fixture.process->pipeAccess = item.second;
+        call->processCall();
+        expectEmptyError<dserver_rpc_reply_readonly_filesystem_classify_owned_pipe_t>(-EIO,
+            "typed pipe dispatcher refuses inconsistent route and direction together");
+        delivered.reset();
+    }
+    fixture.process->route = Filesystem::ReadonlyDescriptorDisposition::OwnedPipe;
+    fixture.process->pipeAccess = DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE;
+    fixture.process->classifyCode = -EBADF; call->processCall();
+    expectEmptyError<dserver_rpc_reply_readonly_filesystem_classify_owned_pipe_t>(-EBADF,
+        "typed pipe failure cannot publish a partial route or direction");
+    delivered.reset();
+}
+
 static void committedReplyFailure() {
     Fixture fixture;
     dserver_rpc_call_readonly_filesystem_read_t request{};
@@ -953,7 +995,7 @@ int main() {
     for (int failure : {1, 2, 3}) replyFailureOwnership(false, failure);
     for (int failure : {1, 3}) replyFailureOwnership(true, failure);
     sequentialDispatch(); classificationDispatch(); seekDispatch(); descriptionAndFlagsDispatch(); regularStatDispatch(); regularPathStatDispatch(); typedPathStatDispatch(); namespacePathStatDispatch();
-    cwdDispatch(); openNamespaceDispatch(); committedReplyFailure(); nextBasicAndMissingThread();
+    cwdDispatch(); openNamespaceDispatch(); ownedPipeDispatch(); committedReplyFailure(); nextBasicAndMissingThread();
     nativePipeDispatch(); nativePipeReplyFailures();
     CHECK(fdCount() == before, "all actual Message/generated dispatch controls restore their descriptor count");
     std::printf("readonly filesystem dispatch controls: %u checks, %u failures\n", checks, failures);

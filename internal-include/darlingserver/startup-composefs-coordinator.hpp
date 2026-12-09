@@ -2,6 +2,8 @@
 #define _DARLINGSERVER_STARTUP_COMPOSEFS_COORDINATOR_HPP_
 
 #include <darlingserver/startup-composefs-generation.hpp>
+#include <darlingserver/native-pipe.hpp>
+#include <array>
 #include <memory>
 #include <sys/types.h>
 
@@ -53,10 +55,16 @@ public:
 // byte is successfully sent. The socket is borrowed; the pidfd is owned. Keep
 // this guard alive through Server construction. Explicitly retire it before
 // exit(), which does not unwind automatic C++ objects.
+struct StartupPipePeers {
+	// Supervisor endpoints: write stdin, read stdout, read stderr.
+	FD input, output, error;
+};
+
 class StartupComposefsChild {
 	pid_t _process = -1;
 	int _readiness = -1;
 	int _pidfd = -1;
+	std::shared_ptr<const std::array<std::shared_ptr<NativePipe>, 3>> _pipeStreams;
 	friend class StartupComposefsCoordinator;
 	friend class StartupFilesystem;
 public:
@@ -65,6 +73,18 @@ public:
 	StartupComposefsChild(const StartupComposefsChild&) = delete;
 	StartupComposefsChild& operator=(const StartupComposefsChild&) = delete;
 	static int adopt(pid_t process, int borrowedReadinessFd, StartupComposefsChild& output);
+	// Optional initial nonterminal streams, prepared after the native identity
+	// drop and before Server construction. All channels originate here; no
+	// inherited or caller-supplied descriptor becomes a startup grant. Success
+	// follows the exact waiting child's installation acknowledgment. Failure
+	// retires that child and leaves output untouched. The guard retains only
+	// O_PATH pins; real endpoint lifetime belongs to child and supervisor.
+	int preparePipeStreams(StartupPipePeers& output);
+	// Native child half, before its first loader exec. The private readiness
+	// socket must be above the standard slots. Receive atomically CLOEXEC,
+	// remap all three endpoints collision-safely, and acknowledge installation.
+	// A failure shuts down the handoff and is terminal for this startup child.
+	static int receivePipeStreams(int readinessFd);
 	int allowReady();
 	void retire() noexcept;
 	explicit operator bool() const noexcept { return _pidfd >= 0; }

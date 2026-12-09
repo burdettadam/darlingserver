@@ -53,6 +53,18 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 		if (int error = ProcessState::prepare(std::move(context), 0,
 			ProcessState::maximumHandles, ProcessState::maximumThreadDirectories, candidate); error) return error;
 		candidate->startupIdentity = startup._identity;
+		// Publish the authored channels with this first attachment, not in a
+		// later observer insertion. Standard slots are installation destinations;
+		// provenance and direction remain properties of retained channel objects.
+		auto pipes = std::atomic_load(&startup._initialPipes);
+		if (pipes) for (size_t index = 0; index < pipes->size(); ++index) {
+			if (!(*pipes)[index]) return -EINVAL;
+			auto& entry = candidate->handles[index];
+			entry.serial = ++candidate->lastHandle;
+			entry.closeOnExec = true;
+			entry.nativePipe = (*pipes)[index];
+			entry.nativePipeAccess = index == 0 ? NativePipe::readAccess : NativePipe::writeAccess;
+		}
 	}
 
 	{
@@ -75,5 +87,9 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 		candidate->attachment = ++_lastFilesystemAttachment;
 		_developmentFilesystem = std::move(candidate);
 	}
+	// After publication, only the Process table owns the channel inventory.
+	// The atomic snapshot above allows concurrent first check-ins to prepare
+	// safely; their attachment recheck preserves the already-published table.
+	std::atomic_store(&startup._initialPipes, decltype(startup._initialPipes){});
 	return 0;
 }

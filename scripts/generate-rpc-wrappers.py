@@ -1186,6 +1186,10 @@ calls.append(('readonly_filesystem_open_cwd', list(_open_policy[1]),
 calls.append(('readonly_filesystem_classify_dispatch', [('descriptor', '@fd')],
 	[('route', 'uint32_t')], BOUNDED_CALL))
 
+# Typed native-pipe ownership; neither earlier classifier changes its schema.
+calls.append(('readonly_filesystem_classify_owned_pipe', [('descriptor', '@fd')],
+	[('route', 'uint32_t'), ('access', 'uint32_t')], BOUNDED_CALL))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',

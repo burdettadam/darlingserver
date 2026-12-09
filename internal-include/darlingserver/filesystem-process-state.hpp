@@ -34,6 +34,7 @@ class ProcessState {
 		// carry no filesystem grant or development handle. One identity pin is
 		// retained until Process/image retirement, even after endpoint close.
 		std::shared_ptr<NativePipe> nativePipe;
+		uint32_t nativePipeAccess = NativePipe::readAccess | NativePipe::writeAccess;
 	};
 	struct ThreadDirectory {
 		uint64_t identity = 0;

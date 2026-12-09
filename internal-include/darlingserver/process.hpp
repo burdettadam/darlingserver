@@ -498,6 +498,9 @@ namespace DarlingServer {
 		int readonlyFilesystemClassifyDispatch(const std::shared_ptr<Thread>& thread,
 			const StartupFilesystem& startup, int descriptor,
 			Filesystem::ReadonlyDescriptorDisposition& output);
+		int readonlyFilesystemClassifyOwnedPipe(const std::shared_ptr<Thread>& thread,
+			const StartupFilesystem& startup, int descriptor,
+			Filesystem::ReadonlyDescriptorDisposition& output, uint32_t& access);
 		int readonlyFilesystemRead(const std::shared_ptr<Thread>& thread, int capturedWriter,
 			size_t requested, std::vector<uint8_t>& output);
 		int readonlyFilesystemSeek(const std::shared_ptr<Thread>& thread, int capturedWriter,

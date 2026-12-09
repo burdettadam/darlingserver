@@ -24,6 +24,7 @@
 #define DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH UINT32_C(8192)
 #define DSERVER_READONLY_FILESYSTEM_CAP_CWD UINT32_C(16384)
 #define DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH UINT32_C(32768)
+#define DSERVER_READONLY_FILESYSTEM_CAP_OWNED_PIPE_DISPATCH UINT32_C(65536)
 #define DSERVER_READONLY_FILESYSTEM_CAPABILITIES \
     (DSERVER_READONLY_FILESYSTEM_CAP_INERT_WRITER | \
      DSERVER_READONLY_FILESYSTEM_CAP_READ_AT | \
@@ -40,14 +41,17 @@
      DSERVER_READONLY_FILESYSTEM_CAP_TYPED_PATH_STAT | \
      DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH | \
      DSERVER_READONLY_FILESYSTEM_CAP_CWD | \
-     DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH)
+     DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH | \
+     DSERVER_READONLY_FILESYSTEM_CAP_OWNED_PIPE_DISPATCH)
 #define DSERVER_READONLY_FILESYSTEM_KIND_REGULAR UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE UINT32_C(0)
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED UINT32_C(1)
+#define DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE UINT32_C(2)
 #define DSERVER_READONLY_FILESYSTEM_SEEK_BEGIN UINT32_C(0)
 #define DSERVER_READONLY_FILESYSTEM_SEEK_CURRENT UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_SEEK_END UINT32_C(2)
 #define DSERVER_READONLY_FILESYSTEM_ACCESS_READ UINT32_C(1)
+#define DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE UINT32_C(2)
 #define DSERVER_READONLY_FILESYSTEM_FLAG_APPEND UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW UINT32_C(0)
 #define DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT UINT32_C(1)
@@ -74,6 +78,15 @@
  * directory FD. Classify-dispatch retains the original managed classifier;
  * the older open and classify operations keep their original contracts.
  * This capability does not activate public wrappers or guest read delivery. */
+
+/* OWNED_PIPE_DISPATCH adds classify-owned-pipe without changing either older
+ * classify schema. Native means the selected Legacy namespace only. Managed
+ * means an admitted immutable lease. Owned-pipe identifies a registered native
+ * channel with access READ or WRITE; the other routes carry access zero.
+ * Selected non-pipe native objects are not admitted by this operation. Startup
+ * channels permit only their authored child endpoint direction, independently
+ * of the descriptor slot or aliases. The capability does not enable wrappers,
+ * arbitrary inherited descriptor imports, or later fork/exec inheritance. */
 
 /* Path bytes exclude a terminator: 1..4095 and without embedded NUL.
  * Open and the older non-dispatch stat operations require absolute paths.

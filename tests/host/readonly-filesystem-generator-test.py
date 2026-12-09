@@ -24,7 +24,7 @@ header = (generated / 'include/darlingserver/rpc.h').read_text()
 internal = (generated / 'internal-include/darlingserver/rpc.internal.h').read_text()
 library = (generated / 'src/rpc.c').read_text()
 readonly_names = ('status', 'open', 'read_at', 'classify', 'read', 'seek', 'describe', 'set_flags')
-readonly_classes = ('Status', 'Open', 'ReadAt', 'Classify', 'Read', 'Seek', 'Describe', 'SetFlags', 'OpenPolicy', 'RegularStat', 'RegularPathStat', 'PathStat', 'PathStatDispatch', 'PathStatCwd', 'Cwd', 'OpenCwd', 'ClassifyDispatch')
+readonly_classes = ('Status', 'Open', 'ReadAt', 'Classify', 'Read', 'Seek', 'Describe', 'SetFlags', 'OpenPolicy', 'RegularStat', 'RegularPathStat', 'PathStat', 'PathStatDispatch', 'PathStatCwd', 'Cwd', 'OpenCwd', 'ClassifyDispatch', 'ClassifyOwnedPipe')
 
 
 def digest(value):
@@ -40,7 +40,10 @@ class GeneratorControls(unittest.TestCase):
     def test_previous_schemas_and_call_numbers_unchanged(self):
         # Frozen from server 6cea720693d667e5ec55ab7be7a8c2b06beb0db1.
         calls = scope['calls']
-        self.assertEqual(len(calls), 141)
+        self.assertEqual(len(calls), 142)
+        # Complete open-dispatch baseline remains byte-for-byte unchanged.
+        self.assertEqual(digest(json.dumps(calls[:141], separators=(',', ':'))),
+            'aee8bc92c48a28b4ebdcef864eb75117d780f7ba4aa73fdd587d69082a524d6e')
         self.assertEqual(digest(json.dumps(calls[:139], separators=(',', ':'))),
             '273ecbba10a5d66b795b6f12ec210577191ffb8b302d2e900b8480b812082c13')
         self.assertEqual(digest(json.dumps(calls[:137], separators=(',', ':'))),
@@ -70,7 +73,7 @@ class GeneratorControls(unittest.TestCase):
         self.assertEqual(digest(json.dumps(scope['calls'][:126], separators=(',', ':'))),
             '30b336051d10a65b5f642904f69745efdd9902f22bed2ab345c98bf7f06b4879')
         new_names = ['readonly_filesystem_' + name for name in readonly_names[3:]] + [
-            'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_regular_stat', 'readonly_filesystem_regular_path_stat', 'readonly_filesystem_path_stat', 'readonly_filesystem_path_stat_dispatch', 'readonly_filesystem_path_stat_cwd', 'readonly_filesystem_cwd', 'readonly_filesystem_open_cwd', 'readonly_filesystem_classify_dispatch']
+            'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_regular_stat', 'readonly_filesystem_regular_path_stat', 'readonly_filesystem_path_stat', 'readonly_filesystem_path_stat_dispatch', 'readonly_filesystem_path_stat_cwd', 'readonly_filesystem_cwd', 'readonly_filesystem_open_cwd', 'readonly_filesystem_classify_dispatch', 'readonly_filesystem_classify_owned_pipe']
         selections = [
             (r'^struct dserver_(?:rpc_)?(?:call|reply)_\w+ \{\n.*?^\};', re.M | re.S, 410,
              '260c673a4dec32c89422f1d5f1acd335ad30f482da3e9326ceac52cf3506751e'),
@@ -88,10 +91,10 @@ class GeneratorControls(unittest.TestCase):
             self.assertEqual(digest('\n'.join(actual)), expected)
 
     def test_appended_calls_are_managed_atomic_and_pointer_free(self):
-        self.assertEqual([call[0] for call in scope['calls'][-18:]],
+        self.assertEqual([call[0] for call in scope['calls'][-19:]],
             ['readonly_filesystem_' + name for name in readonly_names] + [
-                'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_regular_stat', 'readonly_filesystem_regular_path_stat', 'readonly_filesystem_path_stat', 'readonly_filesystem_path_stat_dispatch', 'readonly_filesystem_path_stat_cwd', 'readonly_filesystem_cwd', 'readonly_filesystem_open_cwd', 'readonly_filesystem_classify_dispatch'])
-        for call in scope['calls'][-18:]:
+                'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_regular_stat', 'readonly_filesystem_regular_path_stat', 'readonly_filesystem_path_stat', 'readonly_filesystem_path_stat_dispatch', 'readonly_filesystem_path_stat_cwd', 'readonly_filesystem_cwd', 'readonly_filesystem_open_cwd', 'readonly_filesystem_classify_dispatch', 'readonly_filesystem_classify_owned_pipe'])
+        for call in scope['calls'][-19:]:
             self.assertEqual(call[3], scope['BOUNDED_CALL'])
             self.assertFalse(any('*' in parameter[1] for group in call[1:3] for parameter in group))
         self.assertIn('uint8_t path[4096];', header)
@@ -140,10 +143,15 @@ class GeneratorControls(unittest.TestCase):
 
     def test_open_dispatch_reuses_bounded_owned_schemas(self):
         by_name = {call[0]: call for call in scope['calls']}
-        self.assertEqual(scope['calls'][-2][0], 'readonly_filesystem_open_cwd')
-        self.assertEqual(scope['calls'][-2][1:3], by_name['readonly_filesystem_open_policy'][1:3])
-        self.assertEqual(scope['calls'][-1][0], 'readonly_filesystem_classify_dispatch')
-        self.assertEqual(scope['calls'][-1][1:3], by_name['readonly_filesystem_classify'][1:3])
+        self.assertEqual(scope['calls'][139][0], 'readonly_filesystem_open_cwd')
+        self.assertEqual(scope['calls'][139][1:3], by_name['readonly_filesystem_open_policy'][1:3])
+        self.assertEqual(scope['calls'][140][0], 'readonly_filesystem_classify_dispatch')
+        self.assertEqual(scope['calls'][140][1:3], by_name['readonly_filesystem_classify'][1:3])
+
+    def test_owned_pipe_classification_is_append_only(self):
+        call = scope['calls'][141]
+        self.assertEqual(call, ('readonly_filesystem_classify_owned_pipe',
+            [('descriptor', '@fd')], [('route', 'uint32_t'), ('access', 'uint32_t')], scope['BOUNDED_CALL']))
 
     def test_all_prior_131_schemas_and_layouts_are_unchanged(self):
         # Frozen from aeda684071f268654ea6877ef01f32ea3acfc3e0.
@@ -163,7 +171,7 @@ class GeneratorControls(unittest.TestCase):
         for expression, flags, count, expected in selections:
             actual = [line for line in re.findall(expression, header, flags)
                       if 'native_pipe_create' not in line and 'readonly_filesystem_open_policy' not in line
-                      and 'readonly_filesystem_regular_stat' not in line and 'readonly_filesystem_regular_path_stat' not in line and 'readonly_filesystem_path_stat' not in line and 'readonly_filesystem_cwd' not in line and 'readonly_filesystem_open_cwd' not in line and 'readonly_filesystem_classify_dispatch' not in line]
+                      and 'readonly_filesystem_regular_stat' not in line and 'readonly_filesystem_regular_path_stat' not in line and 'readonly_filesystem_path_stat' not in line and 'readonly_filesystem_cwd' not in line and 'readonly_filesystem_open_cwd' not in line and 'readonly_filesystem_classify_dispatch' not in line and 'readonly_filesystem_classify_owned_pipe' not in line]
             self.assertEqual(len(actual), count)
             self.assertEqual(digest('\n'.join(actual)), expected)
 

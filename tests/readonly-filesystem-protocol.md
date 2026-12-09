@@ -12,8 +12,8 @@ The protocol is defined in
 [`readonly-filesystem-protocol.h`](../include/darlingserver/readonly-filesystem-protocol.h)
 and the bounded schemas in
 [`generate-rpc-wrappers.py`](../scripts/generate-rpc-wrappers.py).
-Version remains **1**. All 133 prior call schemas, numbers, field ordering and
-generated C prototypes remain unchanged. The private regular-stat call is appended.
+Version remains **1**. All 141 prior call schemas, numbers, field ordering and
+generated C prototypes remain unchanged. Typed owned-pipe classification is appended.
 Capabilities are additive; a caller must negotiate supported operations through
 the existing status call before using appended call numbers.
 
@@ -29,10 +29,17 @@ the existing status call before using appended call numbers.
 | 131 | `readonly_filesystem_set_flags` | Borrowed writer, private flags | Operation status |
 | 132 | `native_pipe_create` | No body or imported descriptor | Two owned blocking pipe endpoints with CLOEXEC |
 | 133 | `readonly_filesystem_open_policy` | Inline absolute path, byte count, final-symlink policy | Owned inert writer and recorded metadata |
-
 | 134 | `readonly_filesystem_regular_stat` | Borrowed writer | Explicit policy-selected stat scalars |
+| 135 | `readonly_filesystem_regular_path_stat` | Inline absolute path | Regular stat scalars |
+| 136 | `readonly_filesystem_path_stat` | Inline absolute path and final policy | Recorded kind and stat scalars |
+| 137 | `readonly_filesystem_path_stat_dispatch` | Inline path and final policy | Namespace route, kind and stat scalars |
+| 138 | `readonly_filesystem_path_stat_cwd` | Inline cwd-relative or absolute path and final policy | Namespace route, kind and stat scalars |
+| 139 | `readonly_filesystem_cwd` | Operation and bounded path | Explicit namespace route |
+| 140 | `readonly_filesystem_open_cwd` | Inline cwd-relative or absolute path and final policy | Owned inert writer and metadata |
+| 141 | `readonly_filesystem_classify_dispatch` | Borrowed captured descriptor | Explicit Native or Managed route |
+| 142 | `readonly_filesystem_classify_owned_pipe` | Borrowed captured descriptor | Legacy Native, Managed lease, or owned pipe with endpoint access |
 
-The capability mask is **2047**, the sum of these independent bits:
+The selected capability mask is **131071**, the sum of these independent bits:
 
 | Bit value | Capability |
 | --- | --- |
@@ -47,6 +54,12 @@ The capability mask is **2047**, the sum of these independent bits:
 | 256 | Owned native pipe creation |
 | 512 | Explicit final-symlink policy |
 | 1024 | Explicit regular-file stat projection |
+| 2048 | Regular path stat |
+| 4096 | Typed path stat |
+| 8192 | Path stat namespace dispatch |
+| 16384 | Cwd-aware path operations |
+| 32768 | Cwd open and descriptor namespace dispatch |
+| 65536 | Typed owned-pipe dispatch |
 
 The path capacity is 4096 bytes; an accepted path contains 1..4095 absolute
 non-NUL bytes, excluding a terminator. Each read requests 0..4096 bytes. The
@@ -104,6 +117,16 @@ slice; public routing of ordinary pipes remains a required future decision.
 The caller must retain the same descriptor across classification and its next
 operation; a Native result does not authorize reuse of the original numeric
 descriptor after another thread replaces it. All errors remain terminal.
+
+The new typed classifier distinguishes the admitted pipe endpoint required by
+the optional initial stream profile. Native=0 is reserved for a positively
+selected Legacy namespace; Managed=1 describes an admitted immutable lease;
+OwnedPipe=2 carries Read=1 or Write=2 for the captured native endpoint. Other
+routes carry zero access. This operation does not authorize other selected
+native object classes. Startup pipes permit only the child's authored direction.
+Existing whole-pipe classification retains its prior behavior, while this new
+contract supports one-direction endpoints only. Old classifiers keep their
+unchanged schemas and route values.
 
 Sequential read, seek and flags serialize through the shared description lock.
 The Process prepares a result outside its publication locks, rechecks Thread,

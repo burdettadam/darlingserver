@@ -50,7 +50,102 @@ static int statusOf(pid_t child) {
 	return status;
 }
 
+static size_t descriptorCount() {
+	DIR* directory = opendir("/proc/self/fd");
+	if (!directory) std::abort();
+	size_t count = 0;
+	while (auto entry = readdir(directory)) if (entry->d_name[0] != '.') ++count;
+	closedir(directory);
+	return count;
+}
+
+// Public native contracts: Linux unix(7)/recvmsg(2) descriptor transfer and
+// POSIX pipe/dup2 endpoint lifetime. No selected filesystem is fabricated.
+static void pipeStreamHandoff(bool closeStandardSlots) {
+	int sockets[2];
+	check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0, "create stream handoff readiness pair");
+	pid_t child = fork();
+	check(child >= 0, "fork initial owned-pipe receiver");
+	if (!child) {
+		close(sockets[0]);
+		if (prctl(PR_SET_PDEATHSIG, SIGKILL)) _exit(80);
+		if (closeStandardSlots) for (int slot = 0; slot != 3; ++slot) close(slot);
+		if (StartupComposefsChild::receivePipeStreams(sockets[1])) _exit(81);
+		for (int slot = 0; slot != 3; ++slot) {
+			struct stat status{};
+			int flags = fcntl(slot, F_GETFL);
+			if (fstat(slot, &status) || !S_ISFIFO(status.st_mode) ||
+				fcntl(slot, F_GETFD) != 0 || (flags & O_NONBLOCK) ||
+				(flags & O_ACCMODE) != (slot == 0 ? O_RDONLY : O_WRONLY)) _exit(82);
+		}
+		char input[3]{};
+		if (read(0, input, 2) != 2 || memcmp(input, "in", 2) || read(0, input + 2, 1) != 0) _exit(83);
+		close(0);
+		int alias = fcntl(1, F_DUPFD_CLOEXEC, 16);
+		if (alias < 0 || write(1, "out", 3) != 3 || close(1) || write(alias, "+", 1) != 1 || close(alias) ||
+			write(2, "err", 3) != 3 || close(2)) _exit(84);
+		char ready = 0;
+		_exit(read(sockets[1], &ready, 1) == 1 && ready == '.' ? 0 : 85);
+	}
+	close(sockets[1]);
+	StartupComposefsChild guard;
+	check(StartupComposefsChild::adopt(child, sockets[0], guard) == 0, "retain exact stream receiver child");
+	StartupPipePeers peers;
+	check(guard.preparePipeStreams(peers) == 0 && peers.input && peers.output && peers.error && guard,
+		"stream preparation waits for complete initial-child installation and keeps readiness ownership");
+	check(write(peers.input.fd(), "in", 2) == 2, "supervisor writes the bounded stdin payload");
+	peers.input = FD();
+	char output[8]{}; size_t used = 0;
+	for (;;) {
+		ssize_t count = read(peers.output.fd(), output + used, sizeof(output) - used);
+		check(count >= 0 && used + static_cast<size_t>(count) < sizeof(output), "observe bounded stdout bytes");
+		if (!count) break;
+		used += count;
+	}
+	check(used == 4 && memcmp(output, "out+", 4) == 0 && guard,
+		"stdout aliases preserve bytes and final EOF while startup still retains the identity pin");
+	char error[4]{};
+	check(read(peers.error.fd(), error, sizeof(error)) == 3 && memcmp(error, "err", 3) == 0 &&
+		read(peers.error.fd(), error, 1) == 0, "stderr remains independent and reaches EOF without a retained writer");
+	check(guard.allowReady() == 0, "installed stream child still requires the original final readiness byte");
+	const int status = statusOf(child);
+	check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		closeStandardSlots ? "colliding received standard slots are remapped without losing endpoint owners" :
+		"initial stream receiver preserves native direction and loader inheritance flags");
+	close(sockets[0]);
+}
+
+static void malformedStreamHandoff(size_t rights) {
+	int sockets[2], endpoints[2];
+	check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0 && pipe2(endpoints, O_CLOEXEC) == 0,
+		"create malformed stream handoff fixture");
+	pid_t child = fork();
+	check(child >= 0, "fork malformed stream receiver");
+	if (!child) {
+		close(sockets[0]); close(endpoints[0]); close(endpoints[1]);
+		const auto before = descriptorCount();
+		const int error = StartupComposefsChild::receivePipeStreams(sockets[1]);
+		_exit(error == -EPROTO && descriptorCount() == before ? 0 : 86);
+	}
+	close(sockets[1]);
+	char marker = 'P'; struct iovec bytes{&marker, 1};
+	alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(4 * sizeof(int))]{};
+	struct msghdr message{};
+	message.msg_iov = &bytes; message.msg_iovlen = 1;
+	message.msg_control = control; message.msg_controllen = CMSG_SPACE(rights * sizeof(int));
+	auto header = CMSG_FIRSTHDR(&message);
+	header->cmsg_level = SOL_SOCKET; header->cmsg_type = SCM_RIGHTS;
+	header->cmsg_len = CMSG_LEN(rights * sizeof(int));
+	for (size_t index = 0; index < rights; ++index) memcpy(CMSG_DATA(header) + index * sizeof(int), endpoints, sizeof(int));
+	check(sendmsg(sockets[0], &message, MSG_NOSIGNAL) == 1, "send a bounded incorrect stream endpoint count");
+	const int status = statusOf(child);
+	check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		"malformed handoff retires every received right before returning terminal failure");
+	close(sockets[0]); close(endpoints[0]); close(endpoints[1]);
+}
+
 int main(int argc, char** argv) {
+	alarm(60);
 	check(argc == 2, "static process helper path supplied by test harness");
 	check(getuid() != 0 && getgid() != 0, "coordinator local controls use ordinary native IDs");
 	StartupComposefsRequest request; StartupComposefsChild child; StartupComposefsGeneration owner;
@@ -153,6 +248,21 @@ int main(int argc, char** argv) {
 	check(child.allowReady() == -EPIPE && !child, "failed readiness retires child instead of transferring ownership");
 	errno = 0; check(waitpid(waiting, &status, WNOHANG) == -1 && errno == ECHILD, "failed readiness leaves no unreaped child");
 	close(sockets[0]);
+	const auto streamsBefore = descriptorCount();
+	pipeStreamHandoff(false);
+	pipeStreamHandoff(true);
+	malformedStreamHandoff(2);
+	malformedStreamHandoff(4);
+	waiting = waitingChild(sockets);
+	check(StartupComposefsChild::adopt(waiting, sockets[0], child) == 0, "adopt child for stream handoff failure");
+	check(shutdown(sockets[0], SHUT_WR) == 0, "close handoff transport before stream transfer");
+	StartupPipePeers untouched;
+	check(child.preparePipeStreams(untouched) == -EPIPE && !child && !untouched.input && !untouched.output && !untouched.error,
+		"failed stream transfer retires pending child and preserves all peer outputs");
+	errno = 0;
+	check(waitpid(waiting, &status, WNOHANG) == -1 && errno == ECHILD, "failed stream transfer reaps its exact original child");
+	close(sockets[0]);
+	check(descriptorCount() == streamsBefore, "all stream success and failure controls restore endpoint and identity descriptors");
 	check(!captures, "local mechanics cannot manufacture captured filesystem authority");
 	printf("%u coordinator checks passed\n", checks);
 }

@@ -781,6 +781,29 @@ void DarlingServer::Call::ReadonlyFilesystemClassifyDispatch::processCall() {
 	_sendReply(code > 0 ? -EIO : code, static_cast<uint32_t>(route));
 };
 
+void DarlingServer::Call::ReadonlyFilesystemClassifyOwnedPipe::processCall() {
+	int code = -ESRCH;
+	Filesystem::ReadonlyDescriptorDisposition route{};
+	uint32_t access = 0;
+	try {
+		if (auto thread = _thread.lock()) {
+			if (auto process = thread->process())
+				code = process->readonlyFilesystemClassifyOwnedPipe(thread,
+					Server::sharedInstance().startupFilesystem(), _body.descriptor, route, access);
+		}
+		if (code == 0) {
+			if (route == Filesystem::ReadonlyDescriptorDisposition::OwnedPipe) {
+				if (access != DSERVER_READONLY_FILESYSTEM_ACCESS_READ &&
+					access != DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE) code = -EIO;
+			} else if ((route != Filesystem::ReadonlyDescriptorDisposition::Native &&
+				route != Filesystem::ReadonlyDescriptorDisposition::Managed) || access) code = -EIO;
+		}
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { code = -EIO; }
+	_sendReply(code > 0 ? -EIO : code, code == 0 ? static_cast<uint32_t>(route) : 0, code == 0 ? access : 0);
+};
+
 void DarlingServer::Call::ReadonlyFilesystemRead::processCall() {
 	int code = -ESRCH;
 	std::vector<uint8_t> bytes;

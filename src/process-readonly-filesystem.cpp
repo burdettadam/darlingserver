@@ -13,6 +13,9 @@
 using namespace DarlingServer;
 using namespace DarlingServer::Filesystem;
 
+static_assert(NativePipe::readAccess == DSERVER_READONLY_FILESYSTEM_ACCESS_READ);
+static_assert(NativePipe::writeAccess == DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE);
+
 namespace {
 int captureDescriptor(int descriptor, FD& output) {
 	int retained;
@@ -26,6 +29,13 @@ ReadonlyDescriptorMetadata descriptorMetadata(const RecordedStatus& recorded) {
 	return {static_cast<uint32_t>(recorded.metadata.kind), recorded.metadata.uid,
 		recorded.metadata.gid, recorded.metadata.mode, recorded.nativeSize, recorded.logicalLinks,
 		recorded.metadata.contentRevision};
+}
+
+uint32_t nativePipeAccess(int flags) {
+	if (flags & O_PATH) return 0;
+	if ((flags & O_ACCMODE) == O_RDONLY) return NativePipe::readAccess;
+	if ((flags & O_ACCMODE) == O_WRONLY) return NativePipe::writeAccess;
+	return 0;
 }
 }
 
@@ -77,7 +87,8 @@ int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& threa
 		// Legacy callers can negotiate the appended dispatcher without being
 		// told that managed open/read or descriptor operations were admitted.
 		capabilities = DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH |
-			DSERVER_READONLY_FILESYSTEM_CAP_CWD | DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH;
+			DSERVER_READONLY_FILESYSTEM_CAP_CWD | DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH |
+			DSERVER_READONLY_FILESYSTEM_CAP_OWNED_PIPE_DISPATCH;
 	}
 	return 0;
 }
@@ -129,6 +140,12 @@ int Process::readonlyFilesystemClassify(const std::shared_ptr<Thread>& thread, i
 		if (_developmentFilesystem) {
 			for (const auto& entry : _developmentFilesystem->handles) {
 				if (!entry.reserved && entry.nativePipe && entry.nativePipe->matches(status.st_dev, status.st_ino)) {
+					// Preserve the older whole-pipe classifier for pipes created
+					// by its existing RPC. Startup grants contain one direction.
+					if (entry.nativePipeAccess != (NativePipe::readAccess | NativePipe::writeAccess)) {
+						const auto access = nativePipeAccess(flags);
+						if (!access || !(entry.nativePipeAccess & access)) return -EBADF;
+					}
 					nativePipe = entry.nativePipe;
 					break;
 				}
@@ -250,6 +267,33 @@ int Process::readonlyFilesystemClassifyDispatch(const std::shared_ptr<Thread>& t
 		return 0;
 	}
 	return readonlyFilesystemClassify(thread, captured.fd(), output);
+}
+
+int Process::readonlyFilesystemClassifyOwnedPipe(const std::shared_ptr<Thread>& thread,
+	const StartupFilesystem& startup, int descriptor, ReadonlyDescriptorDisposition& output,
+	uint32_t& access) {
+	FD captured;
+	if (int error = captureDescriptor(descriptor, captured); error) return error;
+	ReadonlyDescriptorDisposition selected;
+	if (int error = _readonlyFilesystemNamespace(thread, startup, selected); error) return error;
+	if (selected == ReadonlyDescriptorDisposition::Native) {
+		output = selected; access = 0;
+		return 0;
+	}
+	if (int error = readonlyFilesystemClassify(thread, captured.fd(), selected); error) return error;
+	if (selected == ReadonlyDescriptorDisposition::Managed) {
+		output = selected; access = 0;
+		return 0;
+	}
+	struct stat observed{};
+	const int flags = fcntl(captured.fd(), F_GETFL);
+	if (flags < 0 || fstat(captured.fd(), &observed) < 0) return -errno;
+	const auto direction = nativePipeAccess(flags);
+	// The older Native result includes other object kinds. Only the positive
+	// pipe branch above can supply this new, separately negotiated result.
+	if (!S_ISFIFO(observed.st_mode) || !direction) return -EOPNOTSUPP;
+	output = ReadonlyDescriptorDisposition::OwnedPipe; access = direction;
+	return 0;
 }
 
 int Process::readonlyFilesystemReadAt(const std::shared_ptr<Thread>& thread, int capturedWriter,

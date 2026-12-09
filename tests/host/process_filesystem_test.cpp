@@ -147,7 +147,7 @@ void nativePathNamespace(const std::string& base, ComponentVolume config) {
 	Task task; Process process(&task.value); auto thread = process.addThread();
 	uint32_t capabilities = 97;
 	okay(process.readonlyFilesystemCapabilities(thread, legacy, capabilities), "negotiate authenticated Legacy dispatch");
-	check(capabilities == (DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH | DSERVER_READONLY_FILESYSTEM_CAP_CWD | DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH) &&
+	check(capabilities == (DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH | DSERVER_READONLY_FILESYSTEM_CAP_CWD | DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH | DSERVER_READONLY_FILESYSTEM_CAP_OWNED_PIPE_DISPATCH) &&
 		process.readonlyFilesystemStatus(thread) == -ENXIO,
 		"Legacy advertises namespace/cwd dispatch and retains selected-transport refusal");
 	ReadonlyDescriptorDisposition route = ReadonlyDescriptorDisposition::Managed;
@@ -181,6 +181,14 @@ void nativePathNamespace(const std::string& base, ComponentVolume config) {
 	check(process.readonlyFilesystemClassifyDispatch(thread, legacy, native.fd(), route) == 0 &&
 		route == ReadonlyDescriptorDisposition::Native,
 		"explicit Legacy selection classifies a retained native descriptor");
+	uint32_t pipeAccess = 99;
+	check(process.readonlyFilesystemClassifyOwnedPipe(thread, legacy, native.fd(), route, pipeAccess) == 0 &&
+		route == ReadonlyDescriptorDisposition::Native && pipeAccess == 0,
+		"typed pipe dispatch preserves explicit Legacy selection with no pipe direction");
+	route = ReadonlyDescriptorDisposition::Managed; pipeAccess = 99;
+	check(process.readonlyFilesystemClassifyOwnedPipe(thread, legacy, -1, route, pipeAccess) == -EBADF &&
+		route == ReadonlyDescriptorDisposition::Managed && pipeAccess == 99,
+		"typed pipe dispatch preserves both outputs for an invalid descriptor");
 	route = ReadonlyDescriptorDisposition::Managed;
 	check(process.readonlyFilesystemClassifyDispatch(thread, legacy, -1, route) == -EBADF &&
 		route == ReadonlyDescriptorDisposition::Managed,

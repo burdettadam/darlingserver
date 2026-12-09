@@ -46,6 +46,7 @@ StartupFilesystem::StartupFilesystem(Filesystem::StartupDirectories directories,
 			"Cannot retain selected startup child identity");
 		_initialProcessFD = FD(descriptor);
 		_initialProcess = startupChild->_process;
+		_initialPipes = startupChild->_pipeStreams;
 		error = liveProcess(_initialProcessFD.fd());
 		if (error) throw std::system_error(-error, std::generic_category(), "Selected startup child already exited");
 		// Reuse the consuming typed join. It validates the selected generation
@@ -75,7 +76,8 @@ StartupFilesystem::StartupFilesystem(StartupFilesystem&& other) noexcept:
 	_composefsContext(std::move(other._composefsContext)),
 	_identity(std::move(other._identity)),
 	_initialProcess(std::exchange(other._initialProcess, -1)),
-	_initialProcessFD(std::move(other._initialProcessFD)) {}
+	_initialProcessFD(std::move(other._initialProcessFD)),
+	_initialPipes(std::move(other._initialPipes)) {}
 
 StartupFilesystem& StartupFilesystem::operator=(StartupFilesystem&& other) noexcept {
 	if (this != &other) {
@@ -88,6 +90,7 @@ StartupFilesystem& StartupFilesystem::operator=(StartupFilesystem&& other) noexc
 		_identity = std::move(other._identity);
 		_initialProcess = std::exchange(other._initialProcess, -1);
 		_initialProcessFD = std::move(other._initialProcessFD);
+		_initialPipes = std::move(other._initialPipes);
 	}
 	return *this;
 }
