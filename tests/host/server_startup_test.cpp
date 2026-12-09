@@ -736,8 +736,9 @@ FD readonlyClientControls() {
     uint32_t version = 0, path = 0, count = 0, capabilities = 0;
     okay(dserver_rpc_readonly_filesystem_status(&version, &path, &count, &capabilities),
         "actual generated selected transport status");
-    require(version == 1 && path == 4096 && count == 4096 && capabilities == 65535,
-        "selected read-only protocol advertises the implemented regular-stat operation");
+    require(version == 1 && path == 4096 && count == 4096 &&
+        capabilities == DSERVER_READONLY_FILESYSTEM_CAPABILITIES,
+        "selected read-only protocol advertises exactly the implemented capabilities");
     readonlyOpenPolicyControls();
     auto lease = readonlyOpenConfiguration();
     readonlyDescription(lease.fd(), 0, 0);
