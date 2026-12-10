@@ -1235,6 +1235,30 @@ calls.append(('readonly_filesystem_descriptor_flags', [('descriptor', '@fd'),
     ('operation', 'uint32_t'), ('flags', 'uint32_t')],
     [('kind', 'uint32_t'), ('access', 'uint32_t'), ('flags', 'uint32_t')], BOUNDED_CALL))
 
+calls.append(('readonly_filesystem_directory_read', [
+    ('descriptor', '@fd'), ('destination', 'uint64_t'), ('requested', 'uint64_t'),
+    ('base_address', 'uint64_t'), ('layout', 'uint32_t'),
+], [('actual', 'uint64_t')], BOUNDED_CALL | CALLER_FD_SEND_ERRORS))
+calls.append(('readonly_filesystem_directory_seek', [
+    ('descriptor', '@fd'), ('offset', 'int64_t'), ('origin', 'uint32_t'),
+], [('position', 'uint64_t')], BOUNDED_CALL | CALLER_FD_SEND_ERRORS))
+_statfs_capacities = [('type_capacity', 'uint32_t'), ('mount_capacity', 'uint32_t'),
+    ('source_capacity', 'uint32_t')]
+_statfs_fields = [
+    ('present', 'uint32_t'), ('block_size', 'uint32_t'), ('io_size', 'int32_t'),
+    ('blocks', 'uint64_t'), ('free_blocks', 'uint64_t'), ('available_blocks', 'uint64_t'),
+    ('files', 'uint64_t'), ('free_files', 'uint64_t'), ('fsid0', 'int32_t'), ('fsid1', 'int32_t'),
+    ('owner', 'uint32_t'), ('filesystem_type', 'uint32_t'), ('flags', 'uint32_t'), ('subtype', 'uint32_t'),
+    ('type_name_length', 'uint32_t'), ('type_name', '@bytes[16]', 'type_name_length', 'type_capacity'),
+    ('mount_name_length', 'uint32_t'), ('mount_name', '@bytes[1024]', 'mount_name_length', 'mount_capacity'),
+    ('source_name_length', 'uint32_t'), ('source_name', '@bytes[1024]', 'source_name_length', 'source_capacity'),
+]
+calls.append(('readonly_filesystem_statfs_path',
+    [('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length')] + list(_statfs_capacities),
+    list(_statfs_fields), BOUNDED_CALL))
+calls.append(('readonly_filesystem_statfs_descriptor', [('descriptor', '@fd')] + list(_statfs_capacities),
+    list(_statfs_fields), BOUNDED_CALL | CALLER_FD_SEND_ERRORS))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',

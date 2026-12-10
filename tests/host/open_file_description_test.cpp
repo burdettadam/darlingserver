@@ -1,6 +1,7 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/image-generation.hpp>
 #include <darlingserver/recorded-stat-projection.hpp>
+#include <darlingserver/recorded-dirent.h>
 #include <sys/syscall.h>
 #include "filesystem_path_support.hpp"
 #include "retained-image-memory-fixture.hpp"
@@ -919,6 +920,290 @@ void streamingReadDelivery(const std::string& base, ComponentVolume config) {
 	okay(process->detachDevelopmentFilesystem(), "streaming read detach"); okay(authority.close(), "streaming read close");
 }
 
+uint64_t directoryPosition(FilesystemAuthority& authority, const RecordedReference& object,
+	const std::shared_ptr<DirectoryOpenDescription>& description) {
+	Process::PreparedDirectoryControl prepared(*description);
+	uint64_t position = UINT64_MAX;
+	okay(prepared.seek(authority, object, 0, SeekOrigin::Current, position), "query prepared directory position");
+	okay(prepared.commit(), "publish queried directory cookie");
+	return position;
+}
+
+void preparedDirectories(const std::string& base, ComponentVolume config) {
+	config.readOnly = true;
+	Fixture fixture(base, "prepared-directories"); fixture.file("file", "data");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "prepared directory authority");
+	okay(authority.bindReadonlyGuestDevice(41001), "prepared directory reporting device");
+	RecordedReference root; okay(authority.root(root), "prepared directory root");
+	for (uint32_t layout : {DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY,
+		DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE}) {
+		const size_t firstSize = layout == DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY ? 12 : 24;
+		for (unsigned refusal = 0; refusal < 6; ++refusal) {
+			auto description = Process::directoryDescriptionControl();
+			{
+				Process::PreparedDirectoryControl prepared(*description); std::vector<uint8_t> bytes;
+				check(prepared.commit() == -EINVAL && prepared.base(8) == -EINVAL,
+					"directory publication refuses unprepared or out-of-order acceptance");
+				okay(prepared.prepare(authority, root, layout, 4096, bytes), "prepare strict directory batch");
+				const size_t records = refusal == 0 ? bytes.size() - 1 : refusal == 1 ? bytes.size() + 1 : bytes.size();
+				const int result = prepared.records(records, refusal == 2 ? -EIO : 0);
+				if (refusal < 3) check(result == -EFAULT && prepared.base(8) == -EINVAL && prepared.commit() == -EINVAL,
+					"short, excessive and failed record callbacks cannot publish a directory batch");
+				else check(result == 0 && prepared.base(refusal == 3 ? 7 : refusal == 4 ? 9 : 8,
+					refusal == 5 ? -EIO : 0) == -EFAULT && prepared.commit() == -EINVAL,
+					"short, excessive and failed base callbacks cannot publish delivered directory records");
+			}
+			check(directoryPosition(authority, root, description) == 0,
+				"refused directory delivery preserves the original position");
+		}
+		auto description = Process::directoryDescriptionControl();
+		{
+			Process::PreparedDirectoryControl prepared(*description); std::vector<uint8_t> bytes{0x5a};
+			check(prepared.prepare(authority, root, layout, firstSize - 1, bytes) == -EINVAL &&
+				bytes == std::vector<uint8_t>{0x5a} && prepared.commit() == -EINVAL,
+				"capacity smaller than one complete directory record preserves bytes and position");
+		}
+		{
+			Process::PreparedDirectoryControl prepared(*description); std::vector<uint8_t> bytes;
+			okay(prepared.prepare(authority, root, layout, firstSize, bytes), "prepare exactly one directory record");
+			check(bytes.size() == firstSize && prepared.prepare(authority, root, layout, 4096, bytes) == -EINVAL &&
+				prepared.base(8) == -EINVAL && prepared.records(bytes.size()) == 0 &&
+				prepared.records(bytes.size()) == -EINVAL && prepared.base(8) == 0 &&
+				prepared.commit() == 0 && prepared.commit() == -EINVAL,
+				"one prepared directory operation accepts ordered exact callbacks and commits only once");
+		}
+		{
+			Process::PreparedDirectoryControl prepared(*description); uint64_t position = 91;
+			int error = prepared.seek(authority, root, 1, SeekOrigin::Begin, position);
+			if (layout == DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY)
+				check(error == -EINVAL && position == 91,
+					"legacy records do not issue an unseen end cookie before basep or a position query");
+			else check(error == 0 && position == 1 && prepared.commit() == 0,
+				"wide records issue their next-entry cookie only after complete delivery");
+		}
+		check(directoryPosition(authority, root, description) == 1, "query returns and issues the actual shared directory position");
+		{
+			Process::PreparedDirectoryControl prepared(*description); uint64_t position = 91;
+			check(prepared.seek(authority, root, 2, SeekOrigin::Begin, position) == -EINVAL && position == 91 &&
+				prepared.seek(authority, root, -1, SeekOrigin::Begin, position) == -EINVAL &&
+				prepared.seek(authority, root, 1, SeekOrigin::Current, position) == -EINVAL &&
+				prepared.seek(authority, root, 0, SeekOrigin::End, position) == -EINVAL &&
+				prepared.seek(authority, root, 1, SeekOrigin::Begin, position) == 0 && position == 1 && prepared.commit() == 0,
+				"directory seek accepts only zero or issued absolute cookies and zero current queries");
+		}
+		{
+			Process::PreparedDirectoryControl prepared(*description); std::vector<uint8_t> bytes;
+			okay(prepared.prepare(authority, root, layout, 4096, bytes), "prepare remaining directory records");
+			okay(prepared.records(bytes.size()), "accept remaining directory records");
+			okay(prepared.base(8), "accept remaining directory base"); okay(prepared.commit(), "commit directory end");
+		}
+		{
+			Process::PreparedDirectoryControl prepared(*description); std::vector<uint8_t> bytes{0x5a};
+			check(prepared.prepare(authority, root, layout, 4096, bytes) == 0 && bytes.empty() &&
+				prepared.commit() == -EINVAL && prepared.records(0) == 0 && prepared.base(8) == 0 && prepared.commit() == 0,
+				"directory EOF still requires exact base output before publishing its cookie");
+		}
+		check(directoryPosition(authority, root, description) == 3, "directory EOF retains the exact immutable end position");
+	}
+	root.reset(); okay(authority.close(), "prepared directory close");
+}
+
+uint64_t directoryWord(const uint8_t* value, unsigned width) {
+	uint64_t result = 0; for (unsigned index = 0; index < width; ++index) result |= uint64_t(value[index]) << (index * 8);
+	return result;
+}
+
+bool directoryBatchMatches(const uint8_t* bytes, size_t size, uint32_t layout,
+	const std::vector<ReadonlyDirectoryEntry>& expected, size_t start, size_t& count) {
+	const bool wide = layout == DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE;
+	const size_t nameOffset = wide ? 21 : 8, alignment = wide ? 8 : 4;
+	count = 0;
+	for (size_t offset = 0; offset < size; ++count) {
+		if (size - offset < nameOffset + 1 || start + count >= expected.size()) return false;
+		const uint8_t* record = bytes + offset;
+		const size_t length = directoryWord(record + (wide ? 16 : 4), 2);
+		const size_t nameLength = directoryWord(record + (wide ? 18 : 7), wide ? 2 : 1);
+		const auto& entry = expected[start + count];
+		const uint8_t type = entry.kind == Kind::Directory ? 4 : entry.kind == Kind::Regular ? 8 : 10;
+		if (length < nameOffset + nameLength + 1 || length > size - offset || length % alignment ||
+			nameLength != entry.name.size() || directoryWord(record, wide ? 8 : 4) != entry.fileId ||
+			record[wide ? 20 : 6] != type || std::memcmp(record + nameOffset, entry.name.data(), nameLength) ||
+			(wide && directoryWord(record + 8, 8) != start + count + 1)) return false;
+		for (size_t index = nameOffset + nameLength; index < length; ++index) if (record[index]) return false;
+		offset += length;
+	}
+	return true;
+}
+
+void countedDirectoryDelivery(const std::string& base, ComponentVolume config) {
+	config.readOnly = true;
+	Fixture fixture(base, "counted-directory-delivery");
+	for (unsigned index = 0; index < 256; ++index) {
+		char number[5]; std::snprintf(number, sizeof(number), "%03u-", index);
+		fixture.file(std::string(number) + std::string(251, 'x'), "data");
+	}
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "counted directory authority");
+	okay(authority.bindReadonlyGuestDevice(41002), "counted directory reporting device");
+	Task task; auto process = std::make_shared<Process>(&task.value); process->nativeID = getpid();
+	auto thread = process->addThread(), other = process->addThread(2, 12);
+	okay(process->attachDevelopmentFilesystem(context(authority), 0022), "counted directory attachment");
+	DevelopmentHandle handle, alias, independent;
+	okay(process->developmentFilesystemOpenDirectory(thread, "/", false, handle), "counted directory retained handle");
+	okay(process->developmentFilesystemDuplicate(thread, handle, alias), "counted directory retained alias");
+	okay(process->developmentFilesystemOpenDirectory(thread, "/", false, independent), "counted independent directory handle");
+	// The legacy development table has object-only directory entries. Supply
+	// descriptions only to captured component operations; this does not create
+	// selected startup admission or model public inert-lease identity.
+	auto shared = Process::directoryDescriptionControl(), separate = Process::directoryDescriptionControl();
+	auto select = [&](const std::shared_ptr<Thread>& caller, const DevelopmentHandle& selected, ProcessOperation& operation) {
+		int error = process->_selectDevelopmentFilesystem(caller, &selected, operation);
+		if (!error) Process::directoryOperationControl(operation, same(selected, independent) ? separate : shared);
+		return error;
+	};
+	std::vector<ReadonlyDirectoryEntry> expected; uint64_t total = 0;
+	{
+		ProcessOperation operation; okay(select(thread, handle, operation), "select counted directory identity");
+		okay(Process::directoryEntriesControl(operation, 1024, expected, total), "expected immutable directory entries");
+	}
+	check(expected.size() == 258 && total == expected.size(), "large directory fixture spans several complete record batches");
+	FD proc(open("/proc/self", O_RDONLY | O_DIRECTORY | O_CLOEXEC)); require(proc.fd() >= 0, "counted directory fixture image");
+	std::shared_ptr<const RetainedImageMemory> image;
+	okay(RetainedImageMemoryFixture::capture(*process, proc.fd(), image), "retain counted directory fixture image");
+	memoryDescriptor = RetainedImageMemoryFixture::descriptor(image);
+	const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+	const size_t mapped = DSERVER_READONLY_FILESYSTEM_DIRECTORY_BATCH_LIMIT + page;
+	auto* destination = static_cast<uint8_t*>(mmap(nullptr, mapped + page, PROT_READ | PROT_WRITE,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+	require(destination != MAP_FAILED && munmap(destination + mapped, page) == 0, "directory destination with unmapped suffix");
+	const uint64_t address = reinterpret_cast<uintptr_t>(destination), baseAddress = address + mapped - 128;
+	auto* baseBytes = destination + mapped - 128;
+	auto enumerate = [&](const std::shared_ptr<Thread>& caller, const DevelopmentHandle& selected,
+		uint64_t target, uint64_t requested, uint64_t baseTarget, uint32_t layout, uint64_t& count) {
+		ProcessOperation operation; if (int error = select(caller, selected, operation)) return error;
+		return process->_enumerateFilesystemToMemory(std::move(operation), image, target, requested,
+			baseTarget, layout, count, FD(), false);
+	};
+	auto seekDirectory = [&](const DevelopmentHandle& selected, int64_t offset, SeekOrigin origin, uint64_t& position) {
+		ProcessOperation operation; if (int error = select(other, selected, operation)) return error;
+		return process->_seekFilesystemDirectory(operation, offset, origin, position, false);
+	};
+	auto position = [&](const DevelopmentHandle& selected) {
+		uint64_t result = UINT64_MAX; okay(seekDirectory(selected, 0, SeekOrigin::Current, result), "counted directory position"); return result;
+	};
+	auto rewind = [&] { uint64_t result = 97; okay(seekDirectory(handle, 0, SeekOrigin::Begin, result), "rewind counted directory"); };
+	for (uint32_t layout : {DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY,
+		DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE}) {
+		rewind(); size_t consumed = 0, batches = 0; uint64_t delivered = 97;
+		while (consumed < expected.size()) {
+			std::memset(destination, 0x5a, mapped); const auto& selected = batches % 2 ? alias : handle;
+			okay(enumerate(thread, selected, address, 8192, baseAddress, layout, delivered), "counted directory refill");
+			size_t count = 0;
+			check(delivered > 0 && delivered <= 8192 && directoryBatchMatches(destination, delivered, layout, expected, consumed, count) &&
+				count > 0 && directoryWord(baseBytes, 8) == consumed && destination[8192 - 1] == 0x5a,
+				"a real directory refill writes complete ABI records, start cookie and no optional EOF footer");
+			if (!count) throw std::runtime_error("directory refill made no complete progress");
+			consumed += count; ++batches;
+			check(position(alias) == consumed && position(independent) == 0,
+				"directory aliases share each committed batch while an independent open remains at zero");
+		}
+		check(batches > 3 && consumed == expected.size(), "all long-name records survive multiple bounded refills exactly once");
+		unsigned before = deliveryCalls;
+		okay(enumerate(thread, handle, UINT64_MAX, 8192, baseAddress, layout, delivered), "directory EOF with ignored destination");
+		check(delivered == 0 && deliveryCalls == before + 1 && directoryWord(baseBytes, 8) == expected.size(),
+			"directory EOF does not inspect the record destination and still delivers its base cookie");
+		delivered = 97; before = deliveryCalls;
+		check(enumerate(thread, handle, UINT64_MAX, 0, baseAddress, layout, delivered) == -EINVAL &&
+			enumerate(thread, handle, address, UINT64_MAX, baseAddress, layout, delivered) == -EINVAL &&
+			delivered == 97 && deliveryCalls == before,
+			"zero and unrepresentable public directory requests refuse before outputs");
+		check(enumerate(thread, handle, UINT64_MAX, 8192, address + mapped, layout, delivered) == -EFAULT &&
+			delivered == 97 && position(handle) == expected.size(), "directory EOF still faults on an unavailable base destination");
+		rewind(); std::memset(destination, 0x5a, mapped);
+		okay(enumerate(thread, handle, address, INT64_MAX, baseAddress, layout, delivered), "bounded large directory request");
+		size_t count = 0;
+		check(delivered <= DSERVER_READONLY_FILESYSTEM_DIRECTORY_BATCH_LIMIT && delivered > 60000 &&
+			directoryBatchMatches(destination, delivered, layout, expected, 0, count) && position(alias) == count &&
+			destination[DSERVER_READONLY_FILESYSTEM_DIRECTORY_BATCH_LIMIT] == 0x5a,
+			"larger public directory requests return a bounded whole-record batch without inspecting their unused capacity");
+		for (unsigned fault = 0; fault < 5; ++fault) {
+			rewind(); std::memset(destination, 0x5a, mapped); delivered = 97; before = deliveryCalls;
+			const uint64_t target = fault == 0 ? address + mapped : fault == 1 ? address + mapped - 32 :
+				fault == 2 ? UINT64_MAX : address;
+			const uint64_t cookie = fault == 3 ? address + mapped : fault == 4 ? address + mapped - 4 : baseAddress;
+			const int result = enumerate(thread, handle, target, 8192, cookie, layout, delivered);
+			check(result == -EFAULT && delivered == 97 && position(alias) == 0 &&
+				deliveryCalls == before + (fault == 2 ? 0 : fault >= 3 ? 2 : 1) &&
+				(fault >= 3 || directoryWord(baseBytes, 8) == UINT64_C(0x5a5a5a5a5a5a5a5a)),
+				"data holes, partial data, arithmetic refusal and failed base writes preserve count and directory position");
+			if (fault == 1) check(directoryWord(destination + mapped - 32 +
+				(layout == DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE ? 16 : 4), 2) ==
+				(layout == DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE ? 24U : 12U),
+				"partial directory data may remain in memory without becoming cursor progress");
+			if (fault >= 3) check(directoryWord(destination +
+				(layout == DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE ? 16 : 4), 2) ==
+				(layout == DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE ? 24U : 12U),
+				"base failure is ordered after actual record delivery and does not claim rollback");
+		}
+	}
+	const uint32_t wide = DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE;
+	uint64_t delivered = 97; unsigned before = deliveryCalls;
+	process->_architecture = Process::Architecture::i386;
+	check(enumerate(thread, handle, address, 8192, baseAddress, wide, delivered) == -EOPNOTSUPP &&
+		delivered == 97 && deliveryCalls == before, "selected directory base width refuses an unqualified process architecture");
+	process->_architecture = Process::Architecture::x86_64;
+	{
+		auto foreign = std::make_shared<Process>(&task.value); foreign->identity = 8; foreign->nativeID = getpid();
+		std::shared_ptr<const RetainedImageMemory> wrong;
+		okay(RetainedImageMemoryFixture::capture(*foreign, proc.fd(), wrong), "foreign directory fixture owner");
+		ProcessOperation operation; okay(select(thread, handle, operation), "select directory owner refusal");
+		check(process->_enumerateFilesystemToMemory(std::move(operation), wrong, address, 8192, baseAddress, wide,
+			delivered, FD(), false) == -ESTALE && delivered == 97 && deliveryCalls == before,
+			"directory delivery refuses a memory owner for a different Process identity");
+	}
+	for (int error : {0, EAGAIN}) {
+		blockingAdmissionError = error;
+		const int result = enumerate(thread, handle, address, 8192, baseAddress, wide, delivered);
+		blockingAdmissionError = -1;
+		check(result == -(error ? error : EIO) && delivered == 97 && deliveryCalls == before && position(alias) == 0,
+			"unexecuted directory work cannot report success or cursor progress");
+	}
+	{
+		rewind(); std::memset(destination, 0x5a, mapped);
+		NativeGate copied; deliveredGate = &copied; int result = 99;
+		std::thread caller([&] { result = enumerate(thread, handle, address, 8192, baseAddress, wide, delivered); });
+		copied.wait();
+		const bool aliasAvailable = Process::tryDirectoryDescriptionLock(*shared);
+		const bool independentAvailable = Process::tryDirectoryDescriptionLock(*separate);
+		{ std::unique_lock lock(thread->_rwlock); thread->_dead = true; }
+		copied.release(); caller.join();
+		{ std::unique_lock lock(thread->_rwlock); thread->_dead = false; }
+		check(result == -ESRCH && delivered == 97 && !aliasAvailable && independentAvailable &&
+			deliveryCalls == before + 1 && position(alias) == 0 &&
+			directoryWord(baseBytes, 8) == UINT64_C(0x5a5a5a5a5a5a5a5a),
+			"retirement between records and base refuses further output and publication while holding the shared description");
+	}
+	before = allocationFreeCompletions; failAllocationAfterDelivery = true;
+	okay(enumerate(thread, alias, address, 8192, baseAddress, wide, delivered), "allocation-free directory acceptance");
+	check(delivered > 0 && allocationFreeCompletions == before + 1 && position(handle) > 0,
+		"directory output acceptance and cursor publication require no allocation after the first actual write");
+	rewind(); delivered = 97;
+	std::weak_ptr<const RetainedImageMemory> retained = image;
+	abandonDeliveryCaller = true; bool abandoned = false;
+	try { (void)enumerate(thread, handle, address, 8192, baseAddress, wide, delivered); }
+	catch (const DeliveryCallerAbandoned&) { abandoned = true; }
+	abandonDeliveryCaller = false; image.reset();
+	check(abandoned && !retained.expired() && delivered == 97,
+		"accepted directory work retains the exact memory owner after the caller loses its result path");
+	std::thread worker([] { abandonedDeliveryWork(); }); worker.join();
+	check(position(alias) > 0 && directoryWord(baseBytes, 8) == 0 && delivered == 97,
+		"accepted directory work completes ordered outputs and cursor publication without the discarded caller");
+	abandonedDeliveryWork = {}; memoryDescriptor = -1;
+	check(retained.expired(), "completed directory work releases its final retained image owner");
+	require(munmap(destination, mapped) == 0, "retire directory destination");
+	closeHandle(*process, other, handle); closeHandle(*process, other, alias); closeHandle(*process, other, independent);
+	okay(process->detachDevelopmentFilesystem(), "counted directory detach"); okay(authority.close(), "counted directory close");
+}
+
 void revisionOverflow(const std::string& base, ComponentVolume config) {
 	Fixture fixture(base, "description-revision-overflow"); auto record = metadata(Kind::Regular); record.contentRevision = UINT64_MAX;
 	fixture.file("file", "unchanged", record);
@@ -1296,6 +1581,7 @@ int main(int argc, char** argv) {
 			preparedReads(argv[1], config); preparedReadConcurrency(argv[1], config);
 			countedReadDelivery(argv[1], config);
 			streamingReadDelivery(argv[1], config);
+			preparedDirectories(argv[1], config); countedDirectoryDelivery(argv[1], config);
 			revisionOverflow(argv[1], config); writeFailures(argv[1], config); placementFailureCursors(argv[1], config);
 			currentWriterAndBounds(argv[1], config); concurrency(argv[1], config);
 			ownershipAndAdmission(argv[1], config); typedReadonly(argv[1], argv[2], argv[3], profile);

@@ -1,0 +1,107 @@
+#include <darlingserver/process.hpp>
+#include <darlingserver/retained-image-memory.hpp>
+#include <darlingserver/recorded-dirent.h>
+#include <darlingserver/thread.hpp>
+#include <cerrno>
+#include <limits>
+#include <new>
+#include <system_error>
+
+using namespace DarlingServer;
+using namespace DarlingServer::Filesystem;
+
+int Process::_directoryFilesystemPublicationStatusLocked(const ProcessOperation& operation) const {
+	if (int error = _readonlyFilesystemPublicationStatusLocked(operation)) return error;
+	if (_architecture != Architecture::x86_64 || !_imageMemory) return -EOPNOTSUPP;
+	return _imageMemory->matches(eternalID(), operation.execSequence) ? 0 : -ESTALE;
+}
+
+int Process::_seekFilesystemDirectory(const ProcessOperation& operation, int64_t offset,
+	SeekOrigin origin, uint64_t& position, bool publishedOwner) {
+	if (!operation.directoryDescription || !operation.session || !operation.thread) return -ENOTDIR;
+	DirectoryOpenDescription::PreparedOperation prepared(*operation.directoryDescription);
+	uint64_t candidate = 0;
+	if (int error = prepared.seek(operation.session->authority, operation.object, offset, origin, candidate)) return error;
+	std::shared_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(operation.thread->_rwlock, std::defer_lock);
+	std::lock(lock, threadLock);
+	int error = publishedOwner ? _directoryFilesystemPublicationStatusLocked(operation) :
+		_filesystemPublicationStatusLocked(operation);
+	if (error) return error;
+	if (_architecture != Architecture::x86_64) return -EOPNOTSUPP;
+	if ((error = prepared.commit())) return error;
+	position = candidate;
+	return 0;
+}
+
+int Process::_enumerateFilesystemToMemory(ProcessOperation operation,
+	std::shared_ptr<const RetainedImageMemory> image, uint64_t destination, uint64_t requested,
+	uint64_t baseAddress, uint32_t layout, uint64_t& transferred, FD capturedDescriptor, bool publishedOwner) {
+	if (!operation.directoryDescription || !operation.session || !operation.thread) return -ENOTDIR;
+	if (!image || !image->matches(eternalID(), operation.execSequence)) return -ESTALE;
+	if (!requested || requested > INT64_MAX ||
+		(layout != DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY &&
+		 layout != DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE)) return -EINVAL;
+	struct Work {
+		ProcessOperation operation;
+		std::shared_ptr<const RetainedImageMemory> image;
+		FD capturedDescriptor;
+		const uint64_t destination, requested, baseAddress;
+		const uint32_t layout;
+		const bool publishedOwner;
+		uint64_t transferred = 0;
+		int error = -EIO;
+	};
+	try {
+		auto owner = std::make_shared<Work>(Work{std::move(operation), std::move(image), std::move(capturedDescriptor),
+			destination, requested, baseAddress, layout, publishedOwner});
+		auto* result = owner.get();
+		auto completed = Thread::runBlocking([process = shared_from_this(), work = std::move(owner)] {
+			DirectoryOpenDescription::PreparedOperation prepared(*work->operation.directoryDescription);
+			auto publicationStatus = [&] {
+				std::shared_lock lock(process->_rwlock, std::defer_lock);
+				std::shared_lock threadLock(work->operation.thread->_rwlock, std::defer_lock);
+				std::lock(lock, threadLock);
+				int error = work->publishedOwner ?
+					process->_directoryFilesystemPublicationStatusLocked(work->operation) :
+					process->_filesystemPublicationStatusLocked(work->operation);
+				if (!error && process->_architecture != Architecture::x86_64) error = -EOPNOTSUPP;
+				if (!error && (!work->image->matches(process->eternalID(), work->operation.execSequence) ||
+					(work->publishedOwner && process->_imageMemory != work->image))) error = -ESTALE;
+				return error;
+			};
+			auto validDestination = [](uint64_t address, size_t length) {
+				constexpr uint64_t maximum = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+				return address <= maximum && address <= std::numeric_limits<uintptr_t>::max() &&
+					length <= maximum - address;
+			};
+			std::vector<uint8_t> bytes;
+			if ((work->error = publicationStatus())) return;
+			if ((work->error = prepared.prepare(work->operation.session->authority, work->operation.object,
+				work->layout, work->requested, bytes))) return;
+			if (!validDestination(work->baseAddress, sizeof(uint64_t)) ||
+				(!bytes.empty() && !validDestination(work->destination, bytes.size()))) {
+				work->error = -EFAULT; return;
+			}
+			uint8_t base[sizeof(uint64_t)]{};
+			darling_recorded_dirent_store(base, prepared._begin, sizeof(base));
+			if ((work->error = publicationStatus())) return;
+			// No Process/Thread lock crosses destination writes. A failed or
+			// short record batch leaves basep and directory position unchanged.
+			const auto records = bytes.empty() ? RetainedImageMemory::Delivery{} :
+				work->image->deliver(static_cast<uintptr_t>(work->destination), bytes);
+			if ((work->error = prepared.acceptRecords(records.transferred, records.error))) return;
+			if ((work->error = publicationStatus())) return;
+			const auto cookie = work->image->deliver(static_cast<uintptr_t>(work->baseAddress), base, sizeof(base));
+			if ((work->error = prepared.acceptBase(cookie.transferred, cookie.error))) return;
+			// Exact data and basep acceptance is the commit boundary. The lock
+			// stays owned and this final step cannot allocate or perform I/O.
+			if ((work->error = prepared.commit())) return;
+			work->transferred = bytes.size();
+		});
+		if (result->error) return result->error;
+		transferred = result->transferred;
+		return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+	catch (const std::system_error& error) { return error.code().value() > 0 ? -error.code().value() : -EIO; }
+}

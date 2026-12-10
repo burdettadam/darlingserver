@@ -14,9 +14,9 @@ The protocol is defined in
 [`readonly-filesystem-protocol.h`](../include/darlingserver/readonly-filesystem-protocol.h)
 and the bounded schemas in
 [`generate-rpc-wrappers.py`](../scripts/generate-rpc-wrappers.py).
-Version remains **1**. All 144 prior call schemas, numbers, field ordering and
-generated C prototypes remain unchanged. Typed directory operations are
-appended after scalar and vectored guest delivery.
+Version remains **1**. All 152 prior call schemas, flags, numbers, field ordering
+and generated C prototypes remain unchanged. Directory enumeration and selected
+volume metadata are appended after typed directory operations.
 Capabilities are additive; a caller must negotiate supported operations through
 the existing status call before using appended call numbers.
 
@@ -51,13 +51,18 @@ the existing status call before using appended call numbers.
 | 150 | `readonly_filesystem_descriptor_path` | Captured directory lease and capacity | Canonical path with terminating NUL |
 | 151 | `readonly_filesystem_classify_node` | Captured descriptor | Namespace route, managed kind and access |
 | 152 | `readonly_filesystem_descriptor_flags` | Captured regular/directory lease, get/set operation and flags | Kind, access and shared status flags |
+| 153 | `readonly_filesystem_directory_read` | Captured directory lease, record address, count, base address and layout | Actual complete record bytes delivered |
+| 154 | `readonly_filesystem_directory_seek` | Captured directory lease, signed cookie and origin | Committed directory position |
+| 155 | `readonly_filesystem_statfs_path` | Inline path and three bounded name capacities | Semantic selected-volume fields and names |
+| 156 | `readonly_filesystem_statfs_descriptor` | Captured regular/directory lease and three name capacities | Same selected-volume result |
 
 The base selected capability mask remains **131071**. Successful publication
 of the optional initial-image memory owner adds delivery bit **131072** and
 directory bit **262144**, producing **524287** for that Process image. The
-historical delivery capability group remains **262143**. Merely compiling the
-new calls, preparing a channel or selecting the filesystem does not advertise
-destination ownership or the new directory group.
+initial x86_64 image also adds enumeration bit **524288**, producing **1048575**.
+The historical delivery capability group remains **262143**. Merely compiling
+the new calls, preparing a channel or selecting the filesystem does not
+advertise destination ownership or these appended groups.
 
 | Bit value | Capability |
 | --- | --- |
@@ -80,6 +85,7 @@ destination ownership or the new directory group.
 | 65536 | Typed owned-pipe dispatch |
 | 131072 | Counted guest scalar/vector delivery with a published initial-image owner |
 | 262144 | Typed directory descriptions, relative anchors, retained cwd and canonical paths |
+| 524288 | Initial x86_64 immutable directory enumeration, cookie positioning and selected-volume metadata |
 
 The path capacity is 4096 bytes; an accepted path contains 1..4095 absolute
 non-NUL bytes, excluding a terminator. The older reply-buffer reads retain
@@ -132,7 +138,7 @@ belongs to each alias independently.
 The new open operations admit read-only regular files and directories through
 the same selected Process table. An entry retains an object, its existing
 inert-writer lease and exactly one typed description. A directory description
-has shared status but no regular-data cursor or enumeration grant. Directory
+has shared status and a separately negotiated enumeration cursor. Directory
 open checks effective guest read permission and ordinary native permission;
 retained `fchdir` independently checks current effective search permission.
 The existing paired Process/Thread publication checks guard both process cwd
@@ -162,8 +168,49 @@ graph and checked against retained native object identity. The public capacity
 is 1024 bytes including NUL. A longer result fails before guest output; a
 successful reply carries exactly one final terminator and no embedded NUL.
 Regular-file or owned-pipe pathname queries return `EOPNOTSUPP` in this
-increment. Enumeration, writable filesystems, arbitrary inherited descriptors,
+increment. Writable filesystems, arbitrary inherited descriptors,
 later selected fork/exec and production activation remain outside this group.
+
+## Immutable directory enumeration and volume status
+
+The enumeration group uses the same directory description and retained graph
+object. Dot, dot-dot and immediate children come from the immutable authority;
+their file IDs and kinds agree with its existing stat identity. No backing
+directory iterator or host pathname is consulted. Aliases share one description
+mutex, position and bounded issued-cookie set; independent opens have their
+own stream. SET accepts zero or a cookie previously issued by that description.
+CURRENT accepts offset zero and issues the returned position. Other seeks fail.
+
+Layout 1 emits legacy records with 32-bit inode, 8-bit name length, name offset
+8 and 4-byte alignment. Layout 2 emits wide records with 64-bit inode and next
+cookie, 16-bit name length, name offset 21 and 8-byte alignment. Both terminate
+names and zero record padding. Width or next-record capacity refusal occurs
+before delivery. The initial x86_64 profile writes an 8-byte signed-compatible
+base cookie for both layouts; another Process architecture is refused.
+
+One call prepares at most 65536 whole-record bytes under the shared description
+lock. Larger representable requests may return that short batch; zero requests
+are invalid. The retained image owner must report exact delivery of the records
+first, followed by exact delivery of the base cookie. A short or failed record
+write returns `EFAULT`, does not attempt basep, and preserves the position. A
+short or failed base write also returns `EFAULT` and preserves the position.
+Already written bytes are not rolled back. Only exact acceptance of both
+outputs commits the next position and issued cookies, without allocation or
+native work. EOF ignores the record address but still writes basep. No optional
+wide EOF footer is written. Retirement between the outputs refuses the next
+stage; an accepted callable owns its operation and image until completion.
+This does not establish native mid-wait cancellation parity.
+
+Statfs replies carry fixed-width semantic fields, an availability mask and
+independent type/mount/source capacities of 16/1024/1024 including NUL. Available
+values are the existing guest device identity, read-only flag, distinct recorded
+object count and logical names `recorded`, `/`, and `recorded:` plus the volume
+identifier. Allocation geometry, free capacity, mounting uid and numeric type
+or subtype remain absent and zero on the wire. Public projectors represent
+those unavailable scalar fields as the documented -1 sentinel. Neither host
+filesystem capacity nor a backing pathname is reported. Path and retained
+regular/directory operands select the same authority metadata; an owned pipe
+does not select a host filesystem. These operations do not change any cursor.
 
 ## Admission, classification and ownership
 
@@ -268,7 +315,7 @@ READONLY_PROTOCOL_SANITIZE=1 sh tests/run-readonly-filesystem-protocol.sh
 
 | Control | Production code exercised | Boundary covered |
 | --- | --- | --- |
-| Generator | Real generator and generated headers | Frozen prior 142 and 144 schemas and older layouts/prototypes, bounded inline schemas, owned replies, scoped receive hook |
+| Generator | Real generator and generated headers | Frozen prior 142, 144 and 152 schemas and older layouts/prototypes, bounded inline schemas, owned replies, scoped receive hook |
 | Native client | Real generated C wrappers and validators | Exact envelopes, scalar/byte output preservation, negative statuses, bounds, malformed tails/padding/rights, atomic CLOEXEC receipt |
 | Old provider | Same generated source without the new hook | Compiles, refuses open before send/atomic/input access, preserves outputs |
 | Handler dispatch | Generated classes, actual handlers, production Message and FD | Selected Thread forwarding, enum/flag mapping, initialized replies, descriptor ownership, delivery failures without replay |
@@ -279,6 +326,13 @@ The appended controls additionally cover wide scalar counts and offsets,
 1024-vector framing and little-endian decoding, aggregate and slice bounds,
 empty canonical refusals, captured descriptor ownership, and a lost vector
 reply after one committed Process operation.
+
+Enumeration controls cover both layout choices, wide counts and addresses,
+cookie requests, record reply bounds, statfs availability and independent name
+capacities, canonical error replies, and captured descriptor retirement. The
+three new descriptor calls explicitly preserve the ordinary quiet-`EBADF`
+transport treatment. Actual record/base delivery and shared-cookie state are
+covered by the separate open-description component controls.
 
 The client peer is a transport fixture. The handler tests use explicit
 Process/Thread seams; they do not prove filesystem admission. Separate Process
@@ -323,6 +377,16 @@ The new flag/path group follows the public
 status-sharing and `F_GETPATH` interface. These operations reuse the existing
 authority, retained path context and native alias ownership; no application
 name or input pathname is used as a compatibility exception.
+
+Enumeration uses the public
+[getdirentries](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/getdirentries.2.html)
+whole-record, EOF and issued-position contract and the target's pinned public
+dirent declarations. The bounded two-output acceptance rule above is explicit
+for this selected provider; no undocumented partial-fault behavior is inferred.
+The public
+[statfs](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/statfs.2.html)
+contract defines the undefined-field sentinel. The metadata projector reports
+availability rather than inventing native allocation geometry.
 
 The four directory operations that directly borrow a caller descriptor
 (`open_at`, `stat_at`, `descriptor_cwd`, and `classify_node`) explicitly mark

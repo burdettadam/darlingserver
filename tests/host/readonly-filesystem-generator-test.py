@@ -26,11 +26,14 @@ library = (generated / 'src/rpc.c').read_text()
 readonly_names = ('status', 'open', 'read_at', 'classify', 'read', 'seek', 'describe', 'set_flags')
 directory_names = ('open_path', 'open_at', 'stat_at', 'descriptor_stat', 'descriptor_cwd',
                    'descriptor_path', 'classify_node', 'descriptor_flags')
+enumeration_names = ('directory_read', 'directory_seek', 'statfs_path', 'statfs_descriptor')
 caller_fd_names = tuple('readonly_filesystem_' + name for name in
-                        ('open_at', 'stat_at', 'descriptor_cwd', 'classify_node'))
+                        ('open_at', 'stat_at', 'descriptor_cwd', 'classify_node',
+                         'directory_read', 'directory_seek', 'statfs_descriptor'))
 readonly_classes = ('Status', 'Open', 'ReadAt', 'Classify', 'Read', 'Seek', 'Describe', 'SetFlags', 'OpenPolicy', 'RegularStat', 'RegularPathStat', 'PathStat', 'PathStatDispatch', 'PathStatCwd', 'Cwd', 'OpenCwd', 'ClassifyDispatch', 'ClassifyOwnedPipe', 'ReadGuest', 'ReadvGuest',
                     'OpenPath', 'OpenAt', 'StatAt', 'DescriptorStat', 'DescriptorCwd',
-                    'DescriptorPath', 'ClassifyNode', 'DescriptorFlags')
+                    'DescriptorPath', 'ClassifyNode', 'DescriptorFlags',
+                    'DirectoryRead', 'DirectorySeek', 'StatfsPath', 'StatfsDescriptor')
 
 
 def digest(value):
@@ -46,7 +49,10 @@ class GeneratorControls(unittest.TestCase):
     def test_previous_schemas_and_call_numbers_unchanged(self):
         # Frozen from server 6cea720693d667e5ec55ab7be7a8c2b06beb0db1.
         calls = scope['calls']
-        self.assertEqual(len(calls), 152)
+        self.assertEqual(len(calls), 156)
+        # Complete directory protocol and caller-FD flags at b4a3c840 are frozen.
+        self.assertEqual(digest(json.dumps(calls[:152], separators=(',', ':'))),
+            '33298d32ccb572d991ae11fc743f3389eca8e2b954a2a94ce0c95c1b2d8d35ba')
         # Complete counted guest-read protocol at 301c21f is frozen as well.
         self.assertEqual(digest(json.dumps(calls[:144], separators=(',', ':'))),
             '359e13c4dd323f0b763247139753ea67908a31a12495829684690fab04e489af')
@@ -84,7 +90,7 @@ class GeneratorControls(unittest.TestCase):
         # prototypes and complete field order as this slice appends operations.
         self.assertEqual(digest(json.dumps(scope['calls'][:126], separators=(',', ':'))),
             '30b336051d10a65b5f642904f69745efdd9902f22bed2ab345c98bf7f06b4879')
-        new_names = ['readonly_filesystem_' + name for name in readonly_names[3:] + directory_names] + [
+        new_names = ['readonly_filesystem_' + name for name in readonly_names[3:] + directory_names + enumeration_names] + [
             'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_regular_stat', 'readonly_filesystem_regular_path_stat', 'readonly_filesystem_path_stat', 'readonly_filesystem_path_stat_dispatch', 'readonly_filesystem_path_stat_cwd', 'readonly_filesystem_cwd', 'readonly_filesystem_open_cwd', 'readonly_filesystem_classify_dispatch', 'readonly_filesystem_classify_owned_pipe', 'readonly_filesystem_read_guest', 'readonly_filesystem_readv_guest']
         selections = [
             (r'^struct dserver_(?:rpc_)?(?:call|reply)_\w+ \{\n.*?^\};', re.M | re.S, 410,
@@ -185,7 +191,7 @@ class GeneratorControls(unittest.TestCase):
     def test_directory_calls_append_typed_owned_and_bounded_fields(self):
         calls = scope['calls']
         by_name = {call[0]: call for call in calls}
-        self.assertEqual([call[0] for call in calls[144:]],
+        self.assertEqual([call[0] for call in calls[144:152]],
                          ['readonly_filesystem_' + name for name in directory_names])
         path = [('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length'),
                 ('final_symlink', 'uint32_t')]
@@ -203,7 +209,7 @@ class GeneratorControls(unittest.TestCase):
             ([('descriptor', '@fd'), ('operation', 'uint32_t'), ('flags', 'uint32_t')],
              [('kind', 'uint32_t'), ('access', 'uint32_t'), ('flags', 'uint32_t')]),
         ]
-        for call, (request, reply) in zip(calls[144:], expected):
+        for call, (request, reply) in zip(calls[144:152], expected):
             with self.subTest(name=call[0]):
                 self.assertEqual(call[1], request)
                 self.assertEqual(call[2], reply)
@@ -215,7 +221,7 @@ class GeneratorControls(unittest.TestCase):
                                if (call[3] if len(call) > 3 else 0) & scope['CALLER_FD_SEND_ERRORS']),
                          caller_fd_names)
         comparison = 'if (long_status != dserver_rpc_hooks_get_bad_descriptor_status())'
-        self.assertEqual(library.count(comparison), 4)
+        self.assertEqual(library.count(comparison), 7)
         for call in scope['calls']:
             block = library.split('int dserver_rpc_explicit_' + call[0] + '(', 1)[1].split('\n};', 1)[0]
             if call[0] in caller_fd_names:
@@ -253,9 +259,37 @@ class GeneratorControls(unittest.TestCase):
             actual = [line for line in re.findall(expression, header, flags)
                       if 'native_pipe_create' not in line and 'readonly_filesystem_open_policy' not in line
                       and 'readonly_filesystem_regular_stat' not in line and 'readonly_filesystem_regular_path_stat' not in line and 'readonly_filesystem_path_stat' not in line and 'readonly_filesystem_cwd' not in line and 'readonly_filesystem_open_cwd' not in line and 'readonly_filesystem_classify_dispatch' not in line and 'readonly_filesystem_classify_owned_pipe' not in line and 'readonly_filesystem_read_guest' not in line and 'readonly_filesystem_readv_guest' not in line
-                      and not any('readonly_filesystem_' + name in line for name in directory_names)]
+                      and not any('readonly_filesystem_' + name in line for name in directory_names + enumeration_names)]
             self.assertEqual(len(actual), count)
             self.assertEqual(digest('\n'.join(actual)), expected)
+
+    def test_enumeration_calls_append_counted_delivery_and_opaque_seek(self):
+        flags = scope['BOUNDED_CALL'] | scope['CALLER_FD_SEND_ERRORS']
+        self.assertEqual([call[0] for call in scope['calls'][152:]],
+                         ['readonly_filesystem_' + name for name in enumeration_names])
+        self.assertEqual(scope['calls'][152], ('readonly_filesystem_directory_read', [
+            ('descriptor', '@fd'), ('destination', 'uint64_t'), ('requested', 'uint64_t'),
+            ('base_address', 'uint64_t'), ('layout', 'uint32_t')], [('actual', 'uint64_t')], flags))
+        self.assertEqual(scope['calls'][153], ('readonly_filesystem_directory_seek', [
+            ('descriptor', '@fd'), ('offset', 'int64_t'), ('origin', 'uint32_t')],
+            [('position', 'uint64_t')], flags))
+
+    def test_statfs_replies_use_independent_explicit_bounded_name_capacities(self):
+        path, descriptor = scope['calls'][154:156]
+        capacities = [(name + '_capacity', 'uint32_t') for name in ('type', 'mount', 'source')]
+        self.assertEqual(path[1], [('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length')] + capacities)
+        self.assertEqual(descriptor[1], [('descriptor', '@fd')] + capacities)
+        fields = [('present', 'uint32_t'), ('block_size', 'uint32_t'), ('io_size', 'int32_t'),
+                  ('blocks', 'uint64_t'), ('free_blocks', 'uint64_t'), ('available_blocks', 'uint64_t'),
+                  ('files', 'uint64_t'), ('free_files', 'uint64_t'), ('fsid0', 'int32_t'), ('fsid1', 'int32_t'),
+                  ('owner', 'uint32_t'), ('filesystem_type', 'uint32_t'), ('flags', 'uint32_t'), ('subtype', 'uint32_t')]
+        for name, capacity in (('type', 16), ('mount', 1024), ('source', 1024)):
+            fields.extend([(name + '_name_length', 'uint32_t'),
+                (name + '_name', '@bytes[' + str(capacity) + ']', name + '_name_length', name + '_capacity')])
+        self.assertEqual(path[2], fields)
+        self.assertEqual(descriptor[2], fields)
+        self.assertEqual(path[3], scope['BOUNDED_CALL'])
+        self.assertEqual(descriptor[3], scope['BOUNDED_CALL'] | scope['CALLER_FD_SEND_ERRORS'])
 
     def test_valid_array_schema_requires_explicit_request_capacity(self):
         self.validate([('length', 'uint32_t'), ('path', '@bytes[4096]', 'length')], [])

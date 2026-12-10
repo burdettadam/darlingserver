@@ -3,6 +3,7 @@
 
 #include <darlingserver/filesystem-records.hpp>
 #include <darlingserver/readonly-guest-stat-policy.hpp>
+#include <darlingserver/recorded-statfs.h>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -58,6 +59,11 @@ struct BackingStatObservations {
 struct ReadonlyGuestObjectIdentity {
 	int32_t device;
 	uint64_t fileId;
+};
+struct ReadonlyDirectoryEntry {
+	uint64_t fileId;
+	Records::Kind kind;
+	std::string name;
 };
 struct RecordedStatus {
 	Records::Key key;
@@ -211,6 +217,12 @@ public:
 	// Authority-owned directory spelling, reconstructed from validated edges.
 	// The caller chooses a bound including NUL; output changes only on success.
 	int directoryPath(const RecordedReference& directory, size_t capacity, std::string& output);
+	// Bounded immediate children of the immutable record graph. Dot entries
+	// are included; positions are entry boundaries, never native offsets.
+	// A zero limit queries the total without materializing any names.
+	int directoryEntries(const RecordedReference& directory, uint64_t position, size_t limit,
+		std::vector<ReadonlyDirectoryEntry>& output, uint64_t& total);
+	int filesystemStatus(const RecordedReference& object, darling_recorded_statfs& output);
 	int parentRetainedDirectory(const RecordedReference& directory,
 		const OperationCredentials& credentials, CredentialBasis basis, RecordedReference& output);
 	int lookupRetained(const RecordedReference& directory, const std::string& name,

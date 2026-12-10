@@ -2,6 +2,7 @@
 #define _DARLINGSERVER_FILESYSTEM_OPEN_DESCRIPTION_HPP_
 
 #include <darlingserver/filesystem-authority.hpp>
+#include <bitset>
 #include <mutex>
 
 namespace DarlingServer { class Process; }
@@ -16,13 +17,34 @@ struct OpenDescriptionStatus {
 	DescriptionFlags flags = DescriptionFlags::None;
 };
 
-// A selected directory has identity and shared status, but no regular-data
-// cursor or enumeration grant. Its retained object remains in ProcessState.
+// One selected directory stream. The retained object remains in ProcessState;
+// aliases share flags, record position and issued cookies in this description.
 class DirectoryOpenDescription {
 	friend class DarlingServer::Process;
 	std::mutex _mutex;
 	DescriptionFlags _flags = DescriptionFlags::None;
 	bool _nonblocking = false;
+	uint64_t _position = 0;
+	std::bitset<Records::maxEdges + 3> _issuedCookies{1};
+	class PreparedOperation {
+		friend class DarlingServer::Process;
+		enum class Stage { Empty, RecordsPrepared, RecordsAccepted, BaseAccepted, SeekPrepared, Failed, Committed };
+		DirectoryOpenDescription& _description;
+		std::unique_lock<std::mutex> _lock;
+		const uint64_t _begin;
+		uint64_t _next;
+		size_t _expectedBytes = 0;
+		uint32_t _layout = 0;
+		Stage _stage = Stage::Empty;
+		explicit PreparedOperation(DirectoryOpenDescription& description);
+		int prepare(FilesystemAuthority& authority, const RecordedReference& object,
+			uint32_t layout, uint64_t requested, std::vector<uint8_t>& output);
+		int seek(FilesystemAuthority& authority, const RecordedReference& object,
+			int64_t offset, SeekOrigin origin, uint64_t& output);
+		int acceptRecords(size_t transferred, int error) noexcept;
+		int acceptBase(size_t transferred, int error) noexcept;
+		int commit() noexcept;
+	};
 };
 
 // One regular-file open description. Independent opens create independent

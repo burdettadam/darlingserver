@@ -1,4 +1,4 @@
-# Internal regular-file open descriptions
+# Internal file and directory descriptions
 
 This unit supplies shared regular-file descriptions for the explicit Process
 development attachment. It adds sequential reads, counted sequential and
@@ -6,7 +6,8 @@ positional writes, checked seeks, shared append state and independent entry
 flags. Ordinary startup remains unattached and
 `FilesystemAuthority::productionActivationStatus()` remains `EOPNOTSUPP`.
 No public RPC, guest descriptor numbering, native FD export, fork inheritance
-or exec completion is introduced.
+or exec completion is introduced by the original development component. The
+separately negotiated selected directory operation is described below.
 
 ## Ownership and admission
 
@@ -184,6 +185,37 @@ mapping replacement, syscall cancellation or actual Mach-O execution. The
 separately configured hosted initial-image profile must qualify those guest
 outcomes before this transport is described as guest acceptance.
 
+## Selected immutable directory streams
+
+`DirectoryOpenDescription` shares the existing table's retained directory
+object and alias lifetime. Its position and issued-cookie set are protected by
+one description mutex. The authority supplies dot, dot-dot and immediate
+recorded children, using the same immutable IDs and kinds as stat. The checked
+legacy and wide emitters use the pinned public x86_64 dirent layouts and zero
+padding. One request prepares at most 65536 whole-record bytes; capacity-limited
+short success is separate from failed destination delivery.
+
+The counted worker holds that description across record and base-cookie
+delivery. It commits only after both callbacks report their exact expected
+counts. Any short or erroneous callback preserves the cursor and returns
+`EFAULT`; data written before refusal may remain. EOF writes basep without
+inspecting the record address. There is no optional wide EOF footer. SET zero,
+SET a previously issued cookie and CURRENT zero are the supported seeks.
+This initial-image profile writes an 8-byte base for either layout and refuses
+an unqualified Process architecture.
+
+The focused controls exercise exact and malformed callback completion, invalid
+stage order and reuse, legacy and wide cookie issuance, independent opens,
+long-name refills, a larger-than-batch request, actual partial record/base
+writes at an unmapped boundary, retirement between outputs, alias exclusion,
+allocation-free acceptance and accepted-work image lifetime. The existing
+development table remains object-only for directories: its test adapter binds
+a description only to an already selected component operation. These controls
+do not synthesize selected startup or public lease admission. The hosted
+initial Mach-O gate remains responsible for exported libc and guest-memory
+qualification, including nonforcing permissions. Native cancellation parity
+is not claimed by the retained accepted-work control.
+
 ## Public contracts and remaining scope
 
 The API contracts used are Apple's archived manuals for
@@ -191,15 +223,16 @@ The API contracts used are Apple's archived manuals for
 [read](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/read.2.html),
 [write](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/write.2.html),
 [lseek](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/lseek.2.html),
-[fcntl](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fcntl.2.html)
-and [open](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/open.2.html).
+[fcntl](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fcntl.2.html),
+[open](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/open.2.html)
+and [getdirentries](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/getdirentries.2.html).
 The historical POSIX append interval and capacity-limited write contract is
 also available in the official [FIPS 151-2 publication](https://nvlpubs.nist.gov/nistpubs/Legacy/FIPS/fipspub151-2.pdf).
 Only public contracts and this project's source were used; no external Apple
 implementation or restricted material was inspected.
 
-This bounded regular-file layer does not implement pipes, devices, sockets,
-directory stream positioning, asynchronous I/O, native descriptor import/export,
+This bounded description layer does not implement pipes, devices, sockets,
+mutable directory streams, asynchronous I/O, native descriptor import/export,
 fileports, mmap, generic fcntl, guest descriptor allocation, trusted production
 generation admission or actual fork/exec activation. Per-thread cwd inheritance
 still has no inferred rule. Held StackPool and libkqueue work is untouched.

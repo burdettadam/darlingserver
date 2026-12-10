@@ -1,10 +1,95 @@
 #include <darlingserver/filesystem-open-description.hpp>
+#include <darlingserver/recorded-dirent.h>
 #include <algorithm>
 #include <cerrno>
 #include <limits>
 #include <new>
 
 using namespace DarlingServer::Filesystem;
+
+DirectoryOpenDescription::PreparedOperation::PreparedOperation(DirectoryOpenDescription& description):
+	_description(description), _lock(description._mutex), _begin(description._position), _next(_begin) {}
+
+int DirectoryOpenDescription::PreparedOperation::prepare(FilesystemAuthority& authority,
+	const RecordedReference& object, uint32_t layout, uint64_t requested, std::vector<uint8_t>& output) {
+	if (_stage != Stage::Empty || !requested || requested > INT64_MAX ||
+		(layout != DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY &&
+		 layout != DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE)) return -EINVAL;
+	const size_t capacity = static_cast<size_t>(std::min<uint64_t>(requested,
+		DSERVER_READONLY_FILESYSTEM_DIRECTORY_BATCH_LIMIT));
+	const size_t minimum = layout == DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY ? 12 : 24;
+	std::vector<ReadonlyDirectoryEntry> entries;
+	uint64_t total = 0;
+	int error = authority.directoryEntries(object, _begin, capacity / minimum, entries, total);
+	if (error) return error;
+	if (total >= _description._issuedCookies.size()) return -EOVERFLOW;
+	std::vector<uint8_t> candidate;
+	if (!entries.empty()) candidate.reserve(capacity);
+	uint64_t next = _begin;
+	for (const auto& value : entries) {
+		darling_recorded_dirent entry{value.fileId, next + 1, static_cast<uint32_t>(value.kind),
+			value.name.size(), reinterpret_cast<const uint8_t*>(value.name.data())};
+		size_t size = 0;
+		error = darling_recorded_dirent_size(layout, &entry, &size);
+		if (error) return error == DARLING_RECORDED_DIRENT_OVERFLOW ? -EOVERFLOW : -EIO;
+		if (size > capacity - candidate.size()) break;
+		const size_t offset = candidate.size();
+		candidate.resize(offset + size);
+		size_t written = 0;
+		if (darling_recorded_dirent_encode(layout, &entry, candidate.data() + offset, size, &written) ||
+			written != size) return -EIO;
+		++next;
+	}
+	if (candidate.empty() && _begin != total) return -EINVAL;
+	_expectedBytes = candidate.size(); _layout = layout; _next = next;
+	_stage = Stage::RecordsPrepared;
+	output.swap(candidate);
+	return 0;
+}
+
+int DirectoryOpenDescription::PreparedOperation::seek(FilesystemAuthority& authority,
+	const RecordedReference& object, int64_t offset, SeekOrigin origin, uint64_t& output) {
+	if (_stage != Stage::Empty || offset < 0 ||
+		(origin != SeekOrigin::Begin && origin != SeekOrigin::Current) ||
+		(origin == SeekOrigin::Current && offset)) return -EINVAL;
+	const uint64_t next = origin == SeekOrigin::Begin ? static_cast<uint64_t>(offset) : _begin;
+	if (next >= _description._issuedCookies.size() ||
+		(origin == SeekOrigin::Begin && !_description._issuedCookies.test(next))) return -EINVAL;
+	std::vector<ReadonlyDirectoryEntry> unused;
+	uint64_t total = 0;
+	if (int error = authority.directoryEntries(object, next, 0, unused, total)) return error;
+	_next = next; _stage = Stage::SeekPrepared;
+	output = next;
+	return 0;
+}
+
+int DirectoryOpenDescription::PreparedOperation::acceptRecords(size_t transferred, int error) noexcept {
+	if (_stage != Stage::RecordsPrepared) return -EINVAL;
+	if (error || transferred != _expectedBytes) { _stage = Stage::Failed; return -EFAULT; }
+	_stage = Stage::RecordsAccepted;
+	return 0;
+}
+
+int DirectoryOpenDescription::PreparedOperation::acceptBase(size_t transferred, int error) noexcept {
+	if (_stage != Stage::RecordsAccepted) return -EINVAL;
+	if (error || transferred != sizeof(uint64_t)) { _stage = Stage::Failed; return -EFAULT; }
+	_stage = Stage::BaseAccepted;
+	return 0;
+}
+
+int DirectoryOpenDescription::PreparedOperation::commit() noexcept {
+	if (_stage == Stage::SeekPrepared) {
+		_description._issuedCookies.set(_next);
+	} else if (_stage == Stage::BaseAccepted) {
+		_description._issuedCookies.set(_begin);
+		if (_layout == DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE)
+			for (uint64_t cookie = _begin + 1; cookie <= _next; ++cookie)
+				_description._issuedCookies.set(cookie);
+	} else return -EINVAL;
+	_description._position = _next;
+	_stage = Stage::Committed;
+	return 0;
+}
 
 RegularOpenDescription::RegularOpenDescription(FilesystemAuthority authority, DataAccess access):
 	_authority(std::move(authority)), _access(access) {}

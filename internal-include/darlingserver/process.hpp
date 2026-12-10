@@ -274,6 +274,13 @@ namespace DarlingServer {
 			std::shared_ptr<const RetainedImageMemory> image,
 			std::vector<Filesystem::ReadDestination> destinations, bool positional, uint64_t offset,
 			size_t& transferred, FD capturedWriter, bool publishedOwner);
+		int _directoryFilesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
+		int _enumerateFilesystemToMemory(Filesystem::ProcessOperation operation,
+			std::shared_ptr<const RetainedImageMemory> image, uint64_t destination, uint64_t requested,
+			uint64_t baseAddress, uint32_t layout, uint64_t& transferred, FD capturedDescriptor,
+			bool publishedOwner);
+		int _seekFilesystemDirectory(const Filesystem::ProcessOperation& operation, int64_t offset,
+			Filesystem::SeekOrigin origin, uint64_t& position, bool publishedOwner);
 		void _retireReadonlyFilesystemLease(const std::shared_ptr<Filesystem::ReadonlyDescriptorLease>& lease);
 		int _prepareFilesystemOpen(const Filesystem::ProcessOperation& operation, const std::string& path,
 			Filesystem::DataAccess access, const Filesystem::RecordedReference* directory,
@@ -567,6 +574,14 @@ namespace DarlingServer {
 			int descriptor, Filesystem::ReadonlyDescriptorDisposition& route, uint32_t& kind, uint32_t& access);
 		int readonlyFilesystemDescriptorFlags(const std::shared_ptr<Thread>& thread, int descriptor,
 			uint32_t operation, uint32_t flags, uint32_t& kind, uint32_t& access, uint32_t& output);
+		int readonlyFilesystemDirectoryRead(const std::shared_ptr<Thread>& thread, int descriptor,
+			uint64_t destination, uint64_t requested, uint64_t baseAddress, uint32_t layout, uint64_t& actual);
+		int readonlyFilesystemDirectorySeek(const std::shared_ptr<Thread>& thread, int descriptor,
+			int64_t offset, Filesystem::SeekOrigin origin, uint64_t& position);
+		int readonlyFilesystemStatfsPath(const std::shared_ptr<Thread>& thread, const std::string& path,
+			darling_recorded_statfs& output);
+		int readonlyFilesystemStatfsDescriptor(const std::shared_ptr<Thread>& thread, int descriptor,
+			darling_recorded_statfs& output);
 		// Server-created blocking native pipe, with CLOEXEC endpoint ownership
 		// published together. One existing bounded table slot retains an O_PATH
 		// identity until Process/image retirement; endpoint close does not reclaim

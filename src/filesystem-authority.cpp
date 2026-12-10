@@ -880,6 +880,82 @@ int FilesystemAuthority::directoryPath(const RecordedReference& directory, size_
 		return 0;
 	});
 }
+
+int FilesystemAuthority::directoryEntries(const RecordedReference& directory, uint64_t position, size_t limit,
+	std::vector<ReadonlyDirectoryEntry>& output, uint64_t& total) {
+	if (!_state) return -EBADF;
+	if (limit > maxEdges + 2) return -EINVAL;
+	return _state->perform([&] {
+		std::shared_ptr<Node> node;
+		int error = _state->reference(directory, node); if (error) return error;
+		if (node->kind != Kind::Directory) return -ENOTDIR;
+		if (!_state->configuration.readOnly || !_state->snapshot.readOnly) return -EOPNOTSUPP;
+		if (!_state->readOnlyGuestDevice) return -ENODATA;
+		const auto* self = record(_state->snapshot, node->key);
+		const auto* parent = self;
+		if (node->key != _state->snapshot.root) {
+			const auto* link = parentEdge(_state->snapshot, node->key);
+			if (!link || !(parent = record(_state->snapshot, link->parent)) ||
+				parent->metadata.kind != Kind::Directory) return _state->poison();
+		}
+		uint64_t count = 2;
+		for (const auto& link : _state->snapshot.edges) if (link.parent == node->key) ++count;
+		if (position > count) return -EINVAL;
+		std::vector<ReadonlyDirectoryEntry> candidate;
+		candidate.reserve(std::min<uint64_t>(limit, count - position));
+		uint64_t index = 0;
+		auto append = [&](const Record& value, const std::string& name) {
+			if (index++ < position || candidate.size() == limit) return;
+			candidate.push_back({static_cast<uint64_t>(&value - _state->snapshot.records.data()) + 1,
+				value.metadata.kind, name});
+		};
+		append(*self, "."); append(*parent, "..");
+		for (const auto& link : _state->snapshot.edges) {
+			if (link.parent != node->key) continue;
+			const auto* child = record(_state->snapshot, link.target);
+			if (!child || !validName(link.name)) return _state->poison();
+			append(*child, link.name);
+		}
+		total = count;
+		output.swap(candidate);
+		return 0;
+	});
+}
+
+int FilesystemAuthority::filesystemStatus(const RecordedReference& object, darling_recorded_statfs& output) {
+	if (!_state) return -EBADF;
+	return _state->perform([&] {
+		std::shared_ptr<Node> node;
+		int error = _state->reference(object, node); if (error) return error;
+		if (!_state->configuration.readOnly || !_state->snapshot.readOnly) return -EOPNOTSUPP;
+		if (!_state->readOnlyGuestDevice) return -ENODATA;
+		darling_recorded_statfs candidate{};
+		candidate.present = DARLING_RECORDED_STATFS_REQUIRED | DARLING_RECORDED_STATFS_FILES;
+		candidate.files = _state->snapshot.records.size();
+		candidate.fsid0 = *_state->readOnlyGuestDevice;
+		candidate.flags = DARLING_RECORDED_STATFS_READONLY;
+		const char type[] = "recorded", mount[] = "/", source[] = "recorded:";
+		candidate.type_name_length = sizeof(type);
+		std::memcpy(candidate.type_name, type, sizeof(type));
+		candidate.mount_name_length = sizeof(mount);
+		std::memcpy(candidate.mount_name, mount, sizeof(mount));
+		std::memcpy(candidate.source_name, source, sizeof(source) - 1);
+		const char hex[] = "0123456789abcdef";
+		size_t index = sizeof(source) - 1;
+		for (uint8_t byte : _state->snapshot.volume) {
+			candidate.source_name[index++] = hex[byte >> 4];
+			candidate.source_name[index++] = hex[byte & 15];
+		}
+		candidate.source_name_length = static_cast<uint32_t>(index + 1);
+		// This logical view has no authored allocation geometry, mounting uid,
+		// numeric filesystem type or subtype. Their availability stays absent;
+		// public projection uses the documented undefined-field sentinel.
+		if (!darling_recorded_statfs_valid_transport(&candidate)) return -EIO;
+		output = candidate;
+		return 0;
+	});
+}
+
 int FilesystemAuthority::lookupRetained(const RecordedReference& directory, const std::string& name,
 	const OperationCredentials& credentials, CredentialBasis basis, RecordedReference& output) {
 	if (!_state) return -EBADF;

@@ -131,6 +131,7 @@ add_executable(darlingserver
 	src/process-filesystem.cpp
 	src/process-readonly-filesystem.cpp
 	src/process-read-delivery.cpp
+	src/process-directory-delivery.cpp
 	src/retained-image-memory.cpp
 	src/process-fork.cpp
 	src/fork-reservation.cpp

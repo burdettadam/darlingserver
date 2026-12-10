@@ -39,6 +39,8 @@ public:
 	uint64_t identity = 7, _lastExecAttempt = 0, _activeExecAttempt = 0;
 	pid_t nativeID = 1901;
 	uint64_t namespaceID = 1;
+	enum class Architecture { i386 = dserver_rpc_architecture_i386, x86_64 = dserver_rpc_architecture_x86_64 };
+	Architecture _architecture = Architecture::x86_64;
 	enum class ForkCheckinState { NotForkChild, Pending, Complete };
 	ForkCheckinState _forkCheckinState = ForkCheckinState::NotForkChild;
 	bool _execReplacementReady = false;
@@ -119,6 +121,39 @@ public:
 		}
 		if (lease) _retireReadonlyFilesystemLease(lease);
 	}
+	// Component-only directory descriptions and prepared-state access. These
+	// do not populate a selected lease or synthesize startup admission.
+	static std::shared_ptr<Filesystem::DirectoryOpenDescription> directoryDescriptionControl() {
+		return std::shared_ptr<Filesystem::DirectoryOpenDescription>(new Filesystem::DirectoryOpenDescription);
+	}
+	static void directoryOperationControl(Filesystem::ProcessOperation& operation,
+		std::shared_ptr<Filesystem::DirectoryOpenDescription> description) {
+		operation.directoryDescription = std::move(description);
+	}
+	static int directoryEntriesControl(Filesystem::ProcessOperation& operation, size_t limit,
+		std::vector<Filesystem::ReadonlyDirectoryEntry>& output, uint64_t& total) {
+		return operation.session->authority.directoryEntries(operation.object, 0, limit, output, total);
+	}
+	static bool tryDirectoryDescriptionLock(Filesystem::DirectoryOpenDescription& description) {
+		std::unique_lock lock(description._mutex, std::try_to_lock);
+		return lock.owns_lock();
+	}
+	class PreparedDirectoryControl {
+		Filesystem::DirectoryOpenDescription::PreparedOperation _prepared;
+	public:
+		explicit PreparedDirectoryControl(Filesystem::DirectoryOpenDescription& description): _prepared(description) {}
+		int prepare(Filesystem::FilesystemAuthority& authority, const Filesystem::RecordedReference& object,
+			uint32_t layout, uint64_t requested, std::vector<uint8_t>& output) {
+			return _prepared.prepare(authority, object, layout, requested, output);
+		}
+		int seek(Filesystem::FilesystemAuthority& authority, const Filesystem::RecordedReference& object,
+			int64_t offset, Filesystem::SeekOrigin origin, uint64_t& output) {
+			return _prepared.seek(authority, object, offset, origin, output);
+		}
+		int records(size_t count, int error = 0) noexcept { return _prepared.acceptRecords(count, error); }
+		int base(size_t count, int error = 0) noexcept { return _prepared.acceptBase(count, error); }
+		int commit() noexcept { return _prepared.commit(); }
+	};
 	// Retirement-only seam, parallel to the lease seam above. The real native
 	// component is created by the Server-side owner; no startup identity is
 	// supplied and successful selected-session routing is not modeled here.

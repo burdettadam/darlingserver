@@ -89,9 +89,12 @@ int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& threa
 		if (int error = readonlyFilesystemStatus(thread); error) return error;
 		capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
 		std::shared_lock lock(_rwlock);
-		if (_imageMemory && _imageMemory->matches(eternalID(), _lastExecAttempt))
+		if (_imageMemory && _imageMemory->matches(eternalID(), _lastExecAttempt)) {
 			capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_GUEST_READ_DELIVERY |
 				DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS;
+			if (_architecture == Architecture::x86_64)
+				capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_ENUMERATION;
+		}
 	} else {
 		// Legacy callers can negotiate the appended dispatcher without being
 		// told that managed open/read or descriptor operations were admitted.
@@ -487,6 +490,58 @@ int Process::readonlyFilesystemDescriptorFlags(const std::shared_ptr<Thread>& th
 	access = DSERVER_READONLY_FILESYSTEM_ACCESS_READ;
 	output = (append == DescriptionFlags::Append ? DSERVER_READONLY_FILESYSTEM_FLAG_APPEND : 0) |
 		(nonblocking ? DSERVER_READONLY_FILESYSTEM_FLAG_NONBLOCK : 0);
+	return 0;
+}
+
+int Process::readonlyFilesystemDirectoryRead(const std::shared_ptr<Thread>& thread, int descriptor,
+	uint64_t destination, uint64_t requested, uint64_t baseAddress, uint32_t layout, uint64_t& actual) {
+	ProcessOperation operation; FD captured;
+	if (int error = _selectReadonlyFilesystemNode(thread, descriptor, captured, operation, true)) return error;
+	std::shared_ptr<const RetainedImageMemory> image;
+	{
+		std::shared_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
+		if (int error = _directoryFilesystemPublicationStatusLocked(operation)) return error;
+		image = _imageMemory;
+	}
+	return _enumerateFilesystemToMemory(std::move(operation), std::move(image), destination, requested,
+		baseAddress, layout, actual, std::move(captured), true);
+}
+
+int Process::readonlyFilesystemDirectorySeek(const std::shared_ptr<Thread>& thread, int descriptor,
+	int64_t offset, SeekOrigin origin, uint64_t& position) {
+	ProcessOperation operation; FD captured;
+	if (int error = _selectReadonlyFilesystemNode(thread, descriptor, captured, operation, true)) return error;
+	return _seekFilesystemDirectory(operation, offset, origin, position, true);
+}
+
+int Process::readonlyFilesystemStatfsPath(const std::shared_ptr<Thread>& thread, const std::string& path,
+	darling_recorded_statfs& output) {
+	if (path.size() >= readonlyDescriptorPathCapacity) return -ENAMETOOLONG;
+	if (path.empty() || path.find('\0') != std::string::npos) return -EINVAL;
+	ProcessOperation operation;
+	if (int error = _selectReadonlyFilesystem(thread, nullptr, operation, true)) return error;
+	PathSelection selected; darling_recorded_statfs candidate{};
+	if (int error = PathResolver(operation.context).resolve(path, operation.credentials, {}, selected)) return error;
+	if (int error = operation.session->authority.filesystemStatus(selected.object, candidate)) return error;
+	std::shared_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
+	if (int error = _directoryFilesystemPublicationStatusLocked(operation)) return error;
+	output = candidate;
+	return 0;
+}
+
+int Process::readonlyFilesystemStatfsDescriptor(const std::shared_ptr<Thread>& thread, int descriptor,
+	darling_recorded_statfs& output) {
+	ProcessOperation operation; FD captured;
+	if (int error = _selectReadonlyFilesystemNode(thread, descriptor, captured, operation)) return error;
+	if (operation.nativePipe) return -EOPNOTSUPP;
+	darling_recorded_statfs candidate{};
+	if (int error = operation.session->authority.filesystemStatus(operation.object, candidate)) return error;
+	std::shared_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
+	if (int error = _directoryFilesystemPublicationStatusLocked(operation)) return error;
+	output = candidate;
 	return 0;
 }
 

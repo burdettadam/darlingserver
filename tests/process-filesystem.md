@@ -228,6 +228,18 @@ startup identity or initial-image owner. Successful selected transport and
 public directory operations still require the hosted guest profile. The old
 Process controls and their admission refusals remain unchanged.
 
+The separately negotiated enumeration increment derives only immediate
+children and rooted dot entries from the same immutable snapshot. Focused
+authority controls compare every reported kind and identity with stat, preserve
+hard-link identity, check bounded positions and reject mutable or unreported
+authorities. Legacy/wide record controls check field offsets, alignment,
+terminators, zero padding and overflow before output. Selected-volume metadata
+reports the logical filesystem identity and distinct object count. Unavailable
+allocation geometry and free capacity remain absent on its typed wire rather
+than being taken from the native backing filesystem. The counted directory
+worker and its shared cursor are controlled separately by the
+[open-description fixture](open-file-description.md).
+
 The existing public Darling implementation supplies the Process/task lifecycle,
 credential selection and retained component APIs. Independently written tests
 use caller-owned native files. Primary public contracts used for the behavior
@@ -238,6 +250,7 @@ and its explicit limits are:
 - [dup](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/dup.2.html): retained open description and independent descriptor flag; shared sequential offsets are covered by the subsequent regular-file description unit.
 - [truncate/ftruncate](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/ftruncate.2.html) and [FileDescriptor resize](https://developer.apple.com/documentation/system/filedescriptor/resize(to:retryoninterrupt:)): writable grants, resizing and preservation of open-file offsets.
 - [access](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/access.2.html), [stat/lstat](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/stat.2.html) and [readlink](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/readlink.2.html): real-ID access and explicit final-symlink behavior. The existing resolver/authority contract remains the source of internal policy refusals.
+- [getdirentries](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/getdirentries.2.html) and [statfs](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/statfs.2.html): whole records, issued directory positions and explicit undefined filesystem fields.
 
 - [fork](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fork.2.html): copied process attributes and shared open-file descriptions.
 - [execve](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/execve.2.html): close-on-exec descriptors, surviving open files and retained cwd, root and mask. Clearing development Thread overrides follows replacement of their exact internal identities; no Darwin per-thread fork policy is inferred.

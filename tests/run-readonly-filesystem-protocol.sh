@@ -34,7 +34,9 @@ for name in ('ReadonlyFilesystemStatus', 'ReadonlyFilesystemOpen', 'ReadonlyFile
              'ReadonlyFilesystemOpenPolicy', 'ReadonlyFilesystemRegularStat', 'ReadonlyFilesystemRegularPathStat', 'ReadonlyFilesystemPathStat', 'ReadonlyFilesystemPathStatDispatch', 'ReadonlyFilesystemPathStatCwd', 'ReadonlyFilesystemCwd', 'ReadonlyFilesystemOpenCwd', 'ReadonlyFilesystemClassifyDispatch', 'ReadonlyFilesystemClassifyOwnedPipe', 'ReadonlyFilesystemReadGuest', 'ReadonlyFilesystemReadvGuest',
              'ReadonlyFilesystemOpenPath', 'ReadonlyFilesystemOpenAt', 'ReadonlyFilesystemStatAt',
              'ReadonlyFilesystemDescriptorStat', 'ReadonlyFilesystemDescriptorCwd', 'ReadonlyFilesystemDescriptorPath',
-             'ReadonlyFilesystemClassifyNode', 'ReadonlyFilesystemDescriptorFlags'):
+             'ReadonlyFilesystemClassifyNode', 'ReadonlyFilesystemDescriptorFlags',
+             'ReadonlyFilesystemDirectoryRead', 'ReadonlyFilesystemDirectorySeek',
+             'ReadonlyFilesystemStatfsPath', 'ReadonlyFilesystemStatfsDescriptor'):
     first = source.index('class Call::' + name + ':')
     opening = source.index('{', first)
     depth, end = 1, opening + 1
@@ -50,6 +52,7 @@ sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
     openReadonlyFilesystem \
     openReadonlyFilesystemNode \
     dispatchReadonlyFilesystemPathStat \
+    selectedReadonlyFilesystemStatfs \
     DarlingServer::Call::ReadonlyFilesystemStatus::processCall \
     DarlingServer::Call::ReadonlyFilesystemOpen::processCall \
     DarlingServer::Call::ReadonlyFilesystemOpenPolicy::processCall \
@@ -77,6 +80,10 @@ sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
     DarlingServer::Call::ReadonlyFilesystemDescriptorPath::processCall \
     DarlingServer::Call::ReadonlyFilesystemClassifyNode::processCall \
     DarlingServer::Call::ReadonlyFilesystemDescriptorFlags::processCall \
+    DarlingServer::Call::ReadonlyFilesystemDirectoryRead::processCall \
+    DarlingServer::Call::ReadonlyFilesystemDirectorySeek::processCall \
+    DarlingServer::Call::ReadonlyFilesystemStatfsPath::processCall \
+    DarlingServer::Call::ReadonlyFilesystemStatfsDescriptor::processCall \
     DarlingServer::Call::ReadonlyFilesystemSetFlags::processCall \
     DarlingServer::Call::NativePipeCreate::processCall > "$work/readonly-methods.inc"
 python3 -I "$root/tests/host/extract-function.py" "$source_root/src/call.cpp" "$work/call.inc"

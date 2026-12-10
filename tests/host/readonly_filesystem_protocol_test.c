@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <darlingserver/readonly-filesystem-protocol.h>
 #include <darlingserver/recorded-regular-stat.h>
+#include <darlingserver/recorded-statfs.h>
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wattributes"
 #pragma GCC diagnostic ignored "-Wunused-variable"
@@ -150,6 +151,32 @@ static void drain_request(struct peer* peer, dserver_callnum_t number,
             request.body.slice1_length == 4096 && request.body.slice2_length == 4096 && request.body.slice3_length == 4096 &&
             count == 1 && same_object(descriptors[0], peer->pipe[1]),
             "one native request carries the complete 1024-vector snapshot through four bounded slices");
+    } else if (number == dserver_callnum_readonly_filesystem_directory_read) {
+        dserver_rpc_call_readonly_filesystem_directory_read_t request;
+        memcpy(&request, bytes, sizeof(request));
+        CHECK(request.body.destination == UINT64_C(0x1234000001) &&
+            request.body.base_address == UINT64_C(0x2345000003) && request.body.requested == requested &&
+            request.body.layout == offset && count == 1 && same_object(descriptors[0], peer->pipe[1]) &&
+            fcntl(peer->pipe[1], F_GETFD) >= 0,
+            "directory read packs two wide guest addresses, requested bytes and ABI with one borrowed descriptor capture");
+    } else if (number == dserver_callnum_readonly_filesystem_directory_seek) {
+        dserver_rpc_call_readonly_filesystem_directory_seek_t request;
+        memcpy(&request, bytes, sizeof(request));
+        CHECK((uint64_t)request.body.offset == offset && request.body.origin == requested &&
+            count == 1 && same_object(descriptors[0], peer->pipe[1]) && fcntl(peer->pipe[1], F_GETFD) >= 0,
+            "directory seek transports an opaque wide cookie and explicit origin without replacing its captured object");
+    } else if (number == dserver_callnum_readonly_filesystem_statfs_path) {
+        dserver_rpc_call_readonly_filesystem_statfs_path_t request;
+        memcpy(&request, bytes, sizeof(request));
+        CHECK(count == 0 && request.body.path_length == 2 && !memcmp(request.body.path, "x/", 2) &&
+            request.body.type_capacity == requested && request.body.mount_capacity == 1024 && request.body.source_capacity == 1024,
+            "statfs path transports relative text and three distinct output capacities without descriptor rights");
+    } else if (number == dserver_callnum_readonly_filesystem_statfs_descriptor) {
+        dserver_rpc_call_readonly_filesystem_statfs_descriptor_t request;
+        memcpy(&request, bytes, sizeof(request));
+        CHECK(count == 1 && same_object(descriptors[0], peer->pipe[1]) && fcntl(peer->pipe[1], F_GETFD) >= 0 &&
+            request.body.type_capacity == requested && request.body.mount_capacity == 1024 && request.body.source_capacity == 1024,
+            "statfs descriptor transports one captured object and independently bounded logical-name capacities");
     } else if (number == dserver_callnum_readonly_filesystem_open_path) {
         dserver_rpc_call_readonly_filesystem_open_path_t request;
         memcpy(&request, bytes, sizeof(request));
@@ -265,6 +292,12 @@ static void status_controls(void) {
     CHECK(dserver_rpc_readonly_filesystem_status(&version, &path, &read, &capabilities) == HOOK_BAD_MESSAGE && capabilities == 131071,
         "a status error carrying nonzero capability data is malformed and unpublished");
     drain_request(&peer, dserver_callnum_readonly_filesystem_status, 0, 0);
+    CHECK(DSERVER_READONLY_FILESYSTEM_CAPABILITIES == 131071 &&
+        DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_ENUMERATION == 524288 &&
+        (DSERVER_READONLY_FILESYSTEM_DELIVERY_CAPABILITIES | DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS |
+         DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_ENUMERATION) == 1048575 &&
+        DSERVER_READONLY_FILESYSTEM_DIRECTORY_BATCH_LIMIT == 65536,
+        "enumeration adds a separate capability and bounded batch without changing the historical base mask");
     peer_close(&peer);
 }
 static void open_controls(void) {
@@ -1245,11 +1278,160 @@ static void descriptor_state_controls(void) {
     peer_close(&peer);
 }
 
+static void directory_delivery_controls(void) {
+    struct peer peer = peer_create(); const unsigned before = fd_count();
+    const uint64_t requested = UINT64_C(0x100000005);
+    for (uint32_t layout = 1; layout <= 2; ++layout) {
+        dserver_rpc_reply_readonly_filesystem_directory_read_t reply = {0};
+        reply.header.number = dserver_callnum_readonly_filesystem_directory_read;
+        reply.body.actual = 65536;
+        uint64_t actual = 71;
+        queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+        CHECK(dserver_rpc_readonly_filesystem_directory_read(peer.pipe[1], UINT64_C(0x1234000001), requested,
+            UINT64_C(0x2345000003), layout, &actual) == 0 && actual == 65536,
+            "directory read preserves a wide request and the actual bounded whole-batch count for either ABI");
+        drain_request(&peer, reply.header.number, layout, requested);
+        reply.header.code = -EFAULT; reply.body.actual = 0;
+        queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+        CHECK(dserver_rpc_readonly_filesystem_directory_read(peer.pipe[1], UINT64_C(0x1234000001), requested,
+            UINT64_C(0x2345000003), layout, &actual) == -EFAULT && actual == 65536,
+            "directory data or base-output failure preserves the caller count rather than reporting partial progress");
+        drain_request(&peer, reply.header.number, layout, requested);
+        for (unsigned malformed = 0; malformed < 4; ++malformed) {
+            reply.header.code = malformed == 0 ? -EFAULT : malformed == 1 ? 1 : 0; reply.body.actual = 32;
+            queue_bytes(&peer, &reply, sizeof(reply) - (malformed == 3), &peer.pipe[1], malformed == 2);
+            const int code = dserver_rpc_readonly_filesystem_directory_read(peer.pipe[1], UINT64_C(0x1234000001), requested,
+                UINT64_C(0x2345000003), layout, &actual);
+            CHECK((code == HOOK_BAD_MESSAGE || code == HOOK_COMM_ERROR) && actual == 65536,
+                "malformed directory read errors, positive status, extra rights and short envelopes preserve output");
+            drain_request(&peer, reply.header.number, layout, requested);
+            CHECK(fd_count() == before, "directory reply rejection releases any unexpected descriptor rights");
+        }
+        reply.header.code = 0; reply.body.actual = 0;
+        queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+        CHECK(dserver_rpc_readonly_filesystem_directory_read(peer.pipe[1], UINT64_C(0x1234000001), requested,
+            UINT64_C(0x2345000003), layout, &actual) == 0 && actual == 0,
+            "directory EOF is an actual successful zero result on the unchanged transport");
+        drain_request(&peer, reply.header.number, layout, requested);
+    }
+    dserver_rpc_reply_readonly_filesystem_directory_seek_t seek = {0};
+    seek.header.number = dserver_callnum_readonly_filesystem_directory_seek;
+    seek.body.position = UINT64_C(0x100000007);
+    uint64_t position = 77;
+    queue_bytes(&peer, &seek, sizeof(seek), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_directory_seek(peer.pipe[1], INT64_C(0x100000007), 0, &position) == 0 &&
+        position == seek.body.position, "directory seek preserves a wide opaque cookie in both directions");
+    drain_request(&peer, seek.header.number, UINT64_C(0x100000007), 0);
+    seek.header.code = -EINVAL; seek.body.position = 0;
+    queue_bytes(&peer, &seek, sizeof(seek), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_directory_seek(peer.pipe[1], -1, 0, &position) == -EINVAL &&
+        position == UINT64_C(0x100000007), "directory seek forwards signed invalid-cookie input and preserves output on refusal");
+    drain_request(&peer, seek.header.number, UINT64_MAX, 0);
+    seek.body.position = 1;
+    queue_bytes(&peer, &seek, sizeof(seek), NULL, 0);
+    CHECK(dserver_rpc_readonly_filesystem_directory_seek(peer.pipe[1], 0, 1, &position) == HOOK_BAD_MESSAGE &&
+        position == UINT64_C(0x100000007), "a failed seek cannot publish a contradictory cursor");
+    drain_request(&peer, seek.header.number, 0, 1);
+    CHECK(fd_count() == before && fcntl(peer.pipe[1], F_GETFD) >= 0,
+        "directory read and seek keep the caller descriptor and restore captured-right inventory");
+    peer_close(&peer);
+}
+
+#define STATFS_OUTPUTS(value) \
+    &(value)->present, &(value)->block_size, &(value)->io_size, &(value)->blocks, \
+    &(value)->free_blocks, &(value)->available_blocks, &(value)->files, &(value)->free_files, \
+    &(value)->fsid0, &(value)->fsid1, &(value)->owner, &(value)->filesystem_type, &(value)->flags, &(value)->subtype, \
+    &(value)->type_name_length, (value)->type_name, &(value)->mount_name_length, (value)->mount_name, \
+    &(value)->source_name_length, (value)->source_name
+static int statfs_call(int descriptor, int by_descriptor, uint32_t type, uint32_t mount, uint32_t source,
+        struct darling_recorded_statfs* value) {
+    return by_descriptor ?
+        dserver_rpc_readonly_filesystem_statfs_descriptor(descriptor, type, mount, source, STATFS_OUTPUTS(value)) :
+        dserver_rpc_readonly_filesystem_statfs_path(2, (const uint8_t*)"x/", type, mount, source, STATFS_OUTPUTS(value));
+}
+#undef STATFS_OUTPUTS
+static dserver_rpc_reply_readonly_filesystem_statfs_path_t statfs_reply(dserver_callnum_t number) {
+    dserver_rpc_reply_readonly_filesystem_statfs_path_t reply = {0};
+    reply.header.number = number;
+    reply.body.present = DARLING_RECORDED_STATFS_REQUIRED | DARLING_RECORDED_STATFS_FILES;
+    reply.body.fsid0 = -301; reply.body.files = 117; reply.body.flags = DARLING_RECORDED_STATFS_READONLY;
+    reply.body.type_name_length = 9; memcpy(reply.body.type_name, "recorded", 9);
+    reply.body.mount_name_length = 2; memcpy(reply.body.mount_name, "/", 2);
+    reply.body.source_name_length = 42; memcpy(reply.body.source_name, "recorded:0123456789abcdef0123456789abcdef", 42);
+    return reply;
+}
+static void statfs_controls(void) {
+    _Static_assert(sizeof(dserver_rpc_reply_readonly_filesystem_statfs_path_t) ==
+        sizeof(dserver_rpc_reply_readonly_filesystem_statfs_descriptor_t), "both generated statfs replies have the same frozen field order");
+    for (int descriptor = 0; descriptor < 2; ++descriptor) {
+        struct peer peer = peer_create(); const unsigned before = fd_count();
+        const dserver_callnum_t number = descriptor ? dserver_callnum_readonly_filesystem_statfs_descriptor :
+            dserver_callnum_readonly_filesystem_statfs_path;
+        dserver_rpc_reply_readonly_filesystem_statfs_path_t reply = statfs_reply(number);
+        struct { uint64_t left; struct darling_recorded_statfs value; uint64_t right; } guarded;
+        memset(&guarded, 0x6d, sizeof(guarded));
+        queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+        CHECK(statfs_call(peer.pipe[1], descriptor, 16, 1024, 1024, &guarded.value) == 0 &&
+            guarded.value.present == reply.body.present && guarded.value.files == 117 &&
+            guarded.value.fsid0 == -301 && guarded.value.fsid1 == 0 && guarded.value.block_size == 0 &&
+            guarded.value.flags == DARLING_RECORDED_STATFS_READONLY &&
+            guarded.value.type_name_length == 9 && !memcmp(guarded.value.type_name, "recorded", 9) &&
+            guarded.value.mount_name_length == 2 && !memcmp(guarded.value.mount_name, "/", 2) &&
+            guarded.value.source_name_length == 42 && !memcmp(guarded.value.source_name, reply.body.source_name, 42),
+            "both statfs wrappers preserve presence groups, signed filesystem ID and actual lengths of all logical names");
+        CHECK(guarded.left == UINT64_C(0x6d6d6d6d6d6d6d6d) && guarded.right == guarded.left &&
+            guarded.value.type_name[9] == 0x6d && guarded.value.mount_name[2] == 0x6d && guarded.value.source_name[42] == 0x6d,
+            "statfs copies only each actual name and leaves guards and unused caller buffer bytes intact");
+        drain_request(&peer, number, 0, 16);
+        struct darling_recorded_statfs prior;
+        memcpy(&prior, &guarded.value, sizeof(prior));
+        for (unsigned malformed = 0; malformed < 9; ++malformed) {
+            reply = statfs_reply(number); unsigned rights = 0; size_t length = sizeof(reply);
+            uint32_t capacity = 16;
+            switch (malformed) {
+                case 0: reply.body.type_name_length = 17; break;
+                case 1: reply.body.mount_name_length = 1025; break;
+                case 2: reply.body.source_name_length = 1025; break;
+                case 3: reply.body.source_name[42] = 1; break;
+                case 4: capacity = 8; break;
+                case 5: reply.header.code = -EIO; break;
+                case 6: reply.header.code = 1; break;
+                case 7: rights = 1; break;
+                case 8: --length; break;
+            }
+            queue_bytes(&peer, &reply, length, &peer.pipe[1], rights);
+            const int code = statfs_call(peer.pipe[1], descriptor, capacity, 1024, 1024, &guarded.value);
+            CHECK((code == HOOK_BAD_MESSAGE || code == HOOK_COMM_ERROR) &&
+                !memcmp(&guarded.value, &prior, sizeof(prior)) && guarded.left == guarded.right,
+                "statfs rejects oversized names, nonzero tails, insufficient output, malformed status and unexpected rights before any output");
+            drain_request(&peer, number, 0, capacity);
+            CHECK(fd_count() == before, "rejected statfs replies release received ancillary rights without losing the input descriptor");
+        }
+        reply = statfs_reply(number); memset(&reply.body, 0, sizeof(reply.body)); reply.header.code = -ENOENT;
+        queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+        CHECK(statfs_call(peer.pipe[1], descriptor, 16, 1024, 1024, &guarded.value) == -ENOENT &&
+            !memcmp(&guarded.value, &prior, sizeof(prior)), "ordinary statfs refusal preserves every scalar, length and name buffer");
+        drain_request(&peer, number, 0, 16);
+        rpc_test_send = rejected_send; sent_calls = 0;
+        CHECK(statfs_call(peer.pipe[1], descriptor, 17, 1024, 1024, &guarded.value) == HOOK_BAD_MESSAGE &&
+            statfs_call(peer.pipe[1], descriptor, 16, 1025, 1024, &guarded.value) == HOOK_BAD_MESSAGE &&
+            statfs_call(peer.pipe[1], descriptor, 16, 1024, 1025, &guarded.value) == HOOK_BAD_MESSAGE &&
+            !memcmp(&guarded.value, &prior, sizeof(prior)) && sent_calls == 0 && rpc_test_atomic_depth == 0,
+            "all statfs name-capacity overruns refuse locally before sending or modifying any output");
+        rpc_test_send = NULL;
+        CHECK(fd_count() == before && fcntl(peer.pipe[1], F_GETFD) >= 0,
+            "statfs transport controls restore descriptor ownership and leave the original borrowed object live");
+        peer_close(&peer);
+    }
+}
+
 struct caller_fd_outputs {
     int writer;
     uint32_t kind, uid, gid, mode, route, access;
     uint64_t size, links, revision;
     struct darling_recorded_path_stat metadata;
+    struct darling_recorded_statfs filesystem;
+    uint64_t actual, position;
 };
 static int caller_fd_call(dserver_callnum_t number, int descriptor, struct caller_fd_outputs* output) {
     switch (number) {
@@ -1263,6 +1445,13 @@ static int caller_fd_call(dserver_callnum_t number, int descriptor, struct calle
             return dserver_rpc_readonly_filesystem_descriptor_cwd(descriptor, DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR);
         case dserver_callnum_readonly_filesystem_classify_node:
             return dserver_rpc_readonly_filesystem_classify_node(descriptor, &output->route, &output->kind, &output->access);
+        case dserver_callnum_readonly_filesystem_directory_read:
+            return dserver_rpc_readonly_filesystem_directory_read(descriptor, UINT64_C(0x1234000001), 8192,
+                UINT64_C(0x2345000003), DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE, &output->actual);
+        case dserver_callnum_readonly_filesystem_directory_seek:
+            return dserver_rpc_readonly_filesystem_directory_seek(descriptor, 0, DSERVER_READONLY_FILESYSTEM_SEEK_CURRENT, &output->position);
+        case dserver_callnum_readonly_filesystem_statfs_descriptor:
+            return statfs_call(descriptor, 1, 16, 1024, 1024, &output->filesystem);
         default: abort();
     }
 }
@@ -1291,6 +1480,8 @@ static void caller_fd_send_controls(void) {
     const dserver_callnum_t calls[] = {
         dserver_callnum_readonly_filesystem_open_at, dserver_callnum_readonly_filesystem_stat_at,
         dserver_callnum_readonly_filesystem_descriptor_cwd, dserver_callnum_readonly_filesystem_classify_node,
+        dserver_callnum_readonly_filesystem_directory_read, dserver_callnum_readonly_filesystem_directory_seek,
+        dserver_callnum_readonly_filesystem_statfs_descriptor,
     };
     struct peer peer = peer_create();
     const int closed = fcntl(peer.pipe[1], F_DUPFD_CLOEXEC, 64);
@@ -1368,6 +1559,54 @@ static void directory_request_validation(void) {
         "relative typed open refuses an over-capacity path before dispatch");
 }
 
+static void enumeration_request_rights(dserver_callnum_t number, void* bytes, size_t length, int* descriptor) {
+    CHECK(dserver_rpc_bounded_request_valid(number, bytes, length, 1),
+        "each enumeration descriptor request accepts exactly its one initialized mandatory right");
+    CHECK(!dserver_rpc_bounded_request_valid(number, bytes, length, 0) &&
+        !dserver_rpc_bounded_request_valid(number, bytes, length, 2) &&
+        !dserver_rpc_bounded_request_valid(number, bytes, length - 1, 1) &&
+        !dserver_rpc_bounded_request_valid(number, bytes, length + 1, 1),
+        "enumeration requests reject missing or surplus rights and nonexact envelope lengths");
+    *descriptor = -1;
+    CHECK(!dserver_rpc_bounded_request_valid(number, bytes, length, 1),
+        "an enumeration object cannot be replaced by an absent mandatory descriptor index");
+    *descriptor = 1;
+    CHECK(!dserver_rpc_bounded_request_valid(number, bytes, length, 1),
+        "an enumeration object cannot name a nonexistent captured descriptor index");
+    *descriptor = 0;
+}
+static void enumeration_request_validation(void) {
+    dserver_rpc_call_readonly_filesystem_directory_read_t read = {0};
+    read.header.number = dserver_callnum_readonly_filesystem_directory_read;
+    read.body.destination = UINT64_C(0x1234000001); read.body.base_address = UINT64_C(0x2345000003);
+    read.body.requested = 8192; read.body.layout = DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE;
+    enumeration_request_rights(read.header.number, &read, sizeof(read), &read.body.descriptor);
+    ((unsigned char*)&read.body)[offsetof(dserver_call_readonly_filesystem_directory_read_t, destination) - 1] = 1;
+    CHECK(!dserver_rpc_bounded_request_valid(read.header.number, &read, sizeof(read), 1),
+        "directory read descriptor-to-address alignment padding must remain canonical");
+    dserver_rpc_call_readonly_filesystem_directory_seek_t seek = {0};
+    seek.header.number = dserver_callnum_readonly_filesystem_directory_seek;
+    seek.body.offset = INT64_C(0x100000007);
+    enumeration_request_rights(seek.header.number, &seek, sizeof(seek), &seek.body.descriptor);
+    dserver_rpc_call_readonly_filesystem_statfs_descriptor_t descriptor = {0};
+    descriptor.header.number = dserver_callnum_readonly_filesystem_statfs_descriptor;
+    descriptor.body.type_capacity = 16; descriptor.body.mount_capacity = descriptor.body.source_capacity = 1024;
+    enumeration_request_rights(descriptor.header.number, &descriptor, sizeof(descriptor), &descriptor.body.descriptor);
+    dserver_rpc_call_readonly_filesystem_statfs_path_t path = {0};
+    path.header.number = dserver_callnum_readonly_filesystem_statfs_path;
+    path.body.path_length = 2; memcpy(path.body.path, "x/", 2);
+    path.body.type_capacity = 16; path.body.mount_capacity = path.body.source_capacity = 1024;
+    CHECK(dserver_rpc_bounded_request_valid(path.header.number, &path, sizeof(path), 0) &&
+        !dserver_rpc_bounded_request_valid(path.header.number, &path, sizeof(path), 1),
+        "statfs path requires its initialized inline request without descriptor imports");
+    path.body.path[2] = 1;
+    CHECK(!dserver_rpc_bounded_request_valid(path.header.number, &path, sizeof(path), 0),
+        "statfs path rejects nonzero unused bytes before resolving a pathname");
+    path.body.path[2] = 0; path.body.path_length = 4097;
+    CHECK(!dserver_rpc_bounded_request_valid(path.header.number, &path, sizeof(path), 0),
+        "statfs path rejects an over-capacity input before reading its inline array");
+}
+
 static void push_reply(int socket, const struct msghdr* message, size_t size) {
     (void)socket;
     ++pushed_replies;
@@ -1428,8 +1667,9 @@ int main(void) {
     native_pipe_controls(); malformed_native_pipe_controls();
     native_pipe_transport_failures();
     node_open_controls(); node_stat_controls(); descriptor_path_controls(); descriptor_state_controls();
+    directory_delivery_controls(); statfs_controls();
     caller_fd_send_controls();
-    directory_request_validation();
+    directory_request_validation(); enumeration_request_validation();
 #endif
     CHECK(fd_count() == before, "all bounded generated transport controls restore their original descriptor count");
     printf("readonly filesystem protocol controls: %u checks, %u failures\n", checks, failures);

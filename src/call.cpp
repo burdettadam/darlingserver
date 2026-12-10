@@ -904,6 +904,93 @@ void DarlingServer::Call::ReadonlyFilesystemDescriptorFlags::processCall() {
 	_sendReply(code > 0 ? -EIO : code, code == 0 ? kind : 0, code == 0 ? access : 0, code == 0 ? flags : 0);
 };
 
+void DarlingServer::Call::ReadonlyFilesystemDirectoryRead::processCall() {
+	int code = -ESRCH;
+	uint64_t actual = 0;
+	try {
+		const bool legacy = _body.layout == DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY;
+		if ((!legacy && _body.layout != DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE) ||
+			!_body.requested || _body.requested > INT64_MAX) code = -EINVAL;
+		else if (auto thread = _thread.lock()) {
+			if (auto process = thread->process())
+				code = process->readonlyFilesystemDirectoryRead(thread, _body.descriptor,
+					_body.destination, _body.requested, _body.base_address, _body.layout, actual);
+		}
+		if (code == 0 && (actual > _body.requested || actual > DSERVER_READONLY_FILESYSTEM_DIRECTORY_BATCH_LIMIT ||
+			(actual && (actual < (legacy ? 12U : 24U) || actual % (legacy ? 4U : 8U))))) code = -EIO;
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { code = -EIO; }
+	_sendReply(code > 0 ? -EIO : code, code == 0 ? actual : 0);
+};
+
+void DarlingServer::Call::ReadonlyFilesystemDirectorySeek::processCall() {
+	int code = -ESRCH;
+	uint64_t position = 0;
+	try {
+		const bool current = _body.origin == DSERVER_READONLY_FILESYSTEM_SEEK_CURRENT;
+		if ((!current && _body.origin != DSERVER_READONLY_FILESYSTEM_SEEK_BEGIN) ||
+			_body.offset < 0 || (current && _body.offset)) code = -EINVAL;
+		else if (auto thread = _thread.lock()) {
+			if (auto process = thread->process())
+				code = process->readonlyFilesystemDirectorySeek(thread, _body.descriptor, _body.offset,
+					current ? Filesystem::SeekOrigin::Current : Filesystem::SeekOrigin::Begin, position);
+		}
+		if (code == 0 && position > INT64_MAX) code = -EIO;
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { code = -EIO; }
+	_sendReply(code > 0 ? -EIO : code, code == 0 ? position : 0);
+};
+
+static int selectedReadonlyFilesystemStatfs(const std::weak_ptr<DarlingServer::Thread>& threadReference,
+	const int* descriptor, uint32_t pathLength, const uint8_t* pathBytes,
+	uint32_t typeCapacity, uint32_t mountCapacity, uint32_t sourceCapacity,
+	darling_recorded_statfs& output) {
+	int code = -ESRCH;
+	try {
+		if (!typeCapacity || typeCapacity > DARLING_RECORDED_STATFS_TYPE_CAPACITY ||
+			!mountCapacity || mountCapacity > DARLING_RECORDED_STATFS_MOUNT_CAPACITY ||
+			!sourceCapacity || sourceCapacity > DARLING_RECORDED_STATFS_SOURCE_CAPACITY) code = -EINVAL;
+		else if (!descriptor && pathLength >= DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY) code = -ENAMETOOLONG;
+		else if (!descriptor && (!pathLength || std::memchr(pathBytes, 0, pathLength))) code = -EINVAL;
+		else if (auto thread = threadReference.lock()) {
+			if (auto process = thread->process()) {
+				if (descriptor) code = process->readonlyFilesystemStatfsDescriptor(thread, *descriptor, output);
+				else code = process->readonlyFilesystemStatfsPath(thread,
+					std::string(reinterpret_cast<const char*>(pathBytes), pathLength), output);
+			}
+		}
+		if (code == 0 && !darling_recorded_statfs_valid_transport(&output)) code = -EIO;
+		if (code == 0 && (output.type_name_length > typeCapacity ||
+			output.mount_name_length > mountCapacity || output.source_name_length > sourceCapacity)) code = -ERANGE;
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { code = -EIO; }
+	if (code) output = {};
+	return code > 0 ? -EIO : code;
+}
+
+void DarlingServer::Call::ReadonlyFilesystemStatfsPath::processCall() {
+	darling_recorded_statfs value{};
+	const int code = selectedReadonlyFilesystemStatfs(_thread, nullptr, _body.path_length, _body.path,
+		_body.type_capacity, _body.mount_capacity, _body.source_capacity, value);
+	_sendReply(code, value.present, value.block_size, value.io_size, value.blocks, value.free_blocks,
+		value.available_blocks, value.files, value.free_files, value.fsid0, value.fsid1, value.owner,
+		value.filesystem_type, value.flags, value.subtype, value.type_name_length, value.type_name,
+		value.mount_name_length, value.mount_name, value.source_name_length, value.source_name);
+};
+
+void DarlingServer::Call::ReadonlyFilesystemStatfsDescriptor::processCall() {
+	darling_recorded_statfs value{};
+	const int code = selectedReadonlyFilesystemStatfs(_thread, &_body.descriptor, 0, nullptr,
+		_body.type_capacity, _body.mount_capacity, _body.source_capacity, value);
+	_sendReply(code, value.present, value.block_size, value.io_size, value.blocks, value.free_blocks,
+		value.available_blocks, value.files, value.free_files, value.fsid0, value.fsid1, value.owner,
+		value.filesystem_type, value.flags, value.subtype, value.type_name_length, value.type_name,
+		value.mount_name_length, value.mount_name, value.source_name_length, value.source_name);
+};
+
 void DarlingServer::Call::ReadonlyFilesystemReadAt::processCall() {
 	int code = -ESRCH;
 	std::vector<uint8_t> bytes;

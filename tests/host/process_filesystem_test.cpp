@@ -1,4 +1,5 @@
 #include <darlingserver/process.hpp>
+#include <darlingserver/recorded-dirent.h>
 #include <darlingserver/image-generation.hpp>
 #include <darlingserver/startup-filesystem.hpp>
 #include <darlingserver/readonly-filesystem-protocol.h>
@@ -273,6 +274,127 @@ void retainedCwdPublication(const std::string& base, ComponentVolume config) {
     closeHandle(process, thread, value); captured = {};
     okay(process.detachDevelopmentFilesystem(), "retire cwd publication attachment");
     okay(authority.close(), "close cwd publication authority");
+}
+
+void directoryProjectionControls() {
+	std::string name(255, 'n');
+	darling_recorded_dirent value{UINT32_MAX, 41, DARLING_RECORDED_KIND_REGULAR, name.size(),
+		reinterpret_cast<const uint8_t*>(name.data())};
+	std::vector<uint8_t> output(1100, 0x5a), before = output;
+	size_t size = 777;
+	check(darling_recorded_dirent_encode(DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY,
+		&value, output.data(), output.size(), &size) == 0 && size == 264 &&
+		output[0] == 255 && output[3] == 255 && output[4] == 8 && output[5] == 1 &&
+		output[6] == 8 && output[7] == 255 && !std::memcmp(output.data() + 8, name.data(), name.size()) &&
+		output[263] == 0 && output[264] == 0x5a,
+		"legacy directory records preserve maximum name and inode widths, four-byte alignment and guard bytes");
+	value.file_id = UINT64_C(0x100000007); output = before; size = 777;
+	check(darling_recorded_dirent_encode(DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY,
+		&value, output.data(), output.size(), &size) == DARLING_RECORDED_DIRENT_OVERFLOW &&
+		size == 777 && output == before, "legacy inode overflow refuses before any directory output");
+	value.kind = DARLING_RECORDED_KIND_DIRECTORY;
+	check(darling_recorded_dirent_encode(DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE,
+		&value, output.data(), output.size(), &size) == 0 && size == 280 && output[0] == 7 &&
+		output[4] == 1 && output[8] == 41 && output[16] == 24 && output[17] == 1 &&
+		output[18] == 255 && output[19] == 0 && output[20] == 4 &&
+		!std::memcmp(output.data() + 21, name.data(), name.size()) &&
+		output[276] == 0 && output[279] == 0 && output[280] == 0x5a,
+		"wide directory records preserve wide identity, next cookie, public offsets, terminator and zero padding");
+	output = before; size = 777;
+	check(darling_recorded_dirent_encode(DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE,
+		&value, output.data(), 279, &size) == DARLING_RECORDED_DIRENT_NO_SPACE &&
+		size == 777 && output == before, "an undersized directory record destination remains untouched");
+	value.file_id = 1; value.name_length = 256;
+	check(darling_recorded_dirent_size(DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY,
+		&value, &size) == DARLING_RECORDED_DIRENT_OVERFLOW && size == 777,
+		"legacy name-length overflow is checked before reading name bytes");
+	value.name_length = name.size(); value.next_cookie = UINT64_MAX;
+	check(darling_recorded_dirent_size(DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE,
+		&value, &size) == DARLING_RECORDED_DIRENT_OVERFLOW, "directory cookies must fit the public signed seek result");
+	value.next_cookie = 1; value.kind = 99;
+	check(darling_recorded_dirent_size(DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE,
+		&value, &size) == DARLING_RECORDED_DIRENT_INVALID, "unsupported directory kinds cannot become public type values");
+}
+
+void immutableDirectoryMetadata(const std::string& base, ComponentVolume config) {
+	config.readOnly = true;
+	Fixture fixture(base, "immutable-directory-metadata");
+	fixture.dir("empty"); fixture.dir("nested"); fixture.file("nested/leaf", "LEAF");
+	fixture.file("first", "DATA"); fixture.alias("first", "hard"); fixture.symlink("link", "nested");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "immutable metadata authority");
+	okay(authority.bindReadonlyGuestDevice(49152), "bind directory reporting identity");
+	RecordedReference root, nested, regular;
+	okay(authority.root(root), "immutable metadata root");
+	okay(authority.lookup(root, "nested", credentials(), nested), "immutable nested directory");
+	okay(authority.lookup(root, "first", credentials(), regular), "immutable regular object");
+	std::vector<ReadonlyDirectoryEntry> entries; uint64_t total = 77;
+	okay(authority.directoryEntries(root, 0, 100, entries, total), "recorded root enumeration");
+	check(total == 7 && entries.size() == 7 && entries[0].name == "." && entries[1].name == ".." &&
+		entries[2].name == "empty" && entries[3].name == "first" && entries[4].name == "hard" &&
+		entries[5].name == "link" && entries[6].name == "nested",
+		"immutable enumeration contains rooted dot entries and exactly the immediate graph edges in stable name order");
+	const uint64_t rootIdentity = status(authority, root).readOnlyGuestIdentity->fileId;
+	check(entries[0].fileId == rootIdentity && entries[1].fileId == rootIdentity &&
+		entries[3].fileId == entries[4].fileId && entries[3].kind == Kind::Regular &&
+		entries[5].kind == Kind::Symlink && entries[6].kind == Kind::Directory,
+		"dot, hard-link and typed child identities agree with selected immutable objects");
+	for (const auto& entry : entries) {
+		RecordedReference object;
+		if (entry.name == "." || entry.name == "..") object = root;
+		else okay(authority.lookup(root, entry.name, credentials(), object), "entry identity lookup");
+		const auto observed = status(authority, object);
+		check(entry.fileId == observed.readOnlyGuestIdentity->fileId && entry.kind == observed.metadata.kind,
+			"enumerated identity and type match the same authority stat");
+	}
+	okay(authority.directoryEntries(nested, 0, 10, entries, total), "nested graph enumeration");
+	check(total == 3 && entries.size() == 3 && entries[1].fileId == rootIdentity &&
+		entries[2].name == "leaf", "nested dot-dot is the actual recorded parent and descendants are not flattened");
+	okay(authority.directoryEntries(root, 3, 2, entries, total), "bounded graph slice");
+	check(total == 7 && entries.size() == 2 && entries[0].name == "first" && entries[1].name == "hard",
+		"bounded entry positions preserve the immutable order across batches");
+	okay(authority.directoryEntries(root, 7, 100, entries, total), "graph EOF");
+	check(entries.empty() && total == 7, "an exact graph end position returns an empty batch");
+	entries.push_back({77, Kind::Regular, "sentinel"}); total = 88;
+	check(authority.directoryEntries(root, 8, 1, entries, total) == -EINVAL && total == 88 &&
+		entries.size() == 1 && entries[0].name == "sentinel",
+		"positions beyond the immutable directory preserve output and count");
+	check(authority.directoryEntries(regular, 0, 1, entries, total) == -ENOTDIR &&
+		authority.directoryEntries({}, 0, 1, entries, total) == -EBADF && entries[0].name == "sentinel",
+		"graph enumeration refuses non-directory and foreign retained operands");
+	darling_recorded_statfs volumeStatus{}, regularStatus{};
+	okay(authority.filesystemStatus(root, volumeStatus), "selected filesystem metadata");
+	okay(authority.filesystemStatus(regular, regularStatus), "same selected volume through regular object");
+	check(darling_recorded_statfs_valid_transport(&volumeStatus) &&
+		volumeStatus.present == (DARLING_RECORDED_STATFS_REQUIRED | DARLING_RECORDED_STATFS_FILES) &&
+		volumeStatus.files == 6 && volumeStatus.fsid0 == 49152 && volumeStatus.fsid1 == 0 &&
+		volumeStatus.flags == DARLING_RECORDED_STATFS_READONLY &&
+		regularStatus.present == volumeStatus.present && regularStatus.files == volumeStatus.files &&
+		regularStatus.fsid0 == volumeStatus.fsid0 && !std::strcmp(reinterpret_cast<char*>(volumeStatus.type_name), "recorded") &&
+		!std::strcmp(reinterpret_cast<char*>(volumeStatus.mount_name), "/") &&
+		!std::strcmp(reinterpret_cast<char*>(volumeStatus.source_name), "recorded:a1000000000000000000000000000000"),
+		"filesystem metadata reports logical identity, unique object count and names without backing capacity claims");
+	auto invalid = volumeStatus; invalid.blocks = 1;
+	check(!darling_recorded_statfs_valid_transport(&invalid), "absent filesystem capacity cannot carry invented nonzero data");
+	invalid = volumeStatus; invalid.present |= UINT32_C(0x80000000);
+	check(!darling_recorded_statfs_valid_transport(&invalid), "unknown filesystem availability bits are refused");
+	invalid = volumeStatus; invalid.type_name[invalid.type_name_length] = 'x';
+	check(!darling_recorded_statfs_valid_transport(&invalid), "filesystem names require a canonical unused zero tail");
+	root.reset(); nested.reset(); regular.reset(); entries.clear();
+	okay(authority.close(), "immutable metadata close");
+	for (bool readonly : {false, true}) {
+		Fixture unavailable(base, readonly ? "unbound-directory-metadata" : "mutable-directory-metadata");
+		config.readOnly = readonly;
+		FilesystemAuthority absent; okay(unavailable.admit(absent, {}, config), "metadata refusal authority");
+		RecordedReference retained; okay(absent.root(retained), "metadata refusal root");
+		darling_recorded_statfs unchanged = volumeStatus;
+		entries = {{77, Kind::Regular, "sentinel"}}; total = 88;
+		const int expected = readonly ? -ENODATA : -EOPNOTSUPP;
+		check(absent.directoryEntries(retained, 0, 1, entries, total) == expected &&
+			absent.filesystemStatus(retained, unchanged) == expected && entries[0].name == "sentinel" &&
+			total == 88 && unchanged.present == volumeStatus.present && unchanged.files == volumeStatus.files,
+			"mutable or unreported authorities cannot synthesize selected directory or filesystem metadata");
+		retained.reset(); okay(absent.close(), "metadata refusal close");
+	}
 }
 
 void directoryAdmissionAndPaths(const std::string& base, ComponentVolume config) {
@@ -1520,11 +1642,13 @@ int main(int argc, char** argv) {
 	const size_t baseline = descriptors();
 	try {
 		pathNativePrerequisite(argv[1]);
+		directoryProjectionControls();
 		for (auto profile : {NativeHandleProfile::Export, NativeHandleProfile::IdentityOnly}) {
 			auto config = volume(); config.handleProfile = profile;
 			nativePathNamespace(argv[1], config);
 			retainedCwdPublication(argv[1], config);
 			directoryAdmissionAndPaths(argv[1], config);
+			immutableDirectoryMetadata(argv[1], config);
 			retainedDirectoryCwdAndRetirement(argv[1], config);
 			regularNonblockingCompatibility(argv[1], config);
 			readonlyTransportRefusals(argv[1], config);

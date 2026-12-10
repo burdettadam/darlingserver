@@ -10,6 +10,7 @@
 #include <darlingserver/filesystem-path-resolver.hpp>
 #include <darlingserver/readonly-filesystem-protocol.h>
 #include <darlingserver/recorded-regular-stat.h>
+#include <darlingserver/recorded-statfs.h>
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wattributes"
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -28,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -62,6 +64,16 @@ __attribute__((noinline)) void operator delete(void* pointer) noexcept { std::fr
 __attribute__((noinline)) void operator delete(void* pointer, size_t) noexcept { std::free(pointer); }
 
 namespace DarlingServer {
+static darling_recorded_statfs fixtureStatfs() {
+    darling_recorded_statfs value{};
+    value.present = DARLING_RECORDED_STATFS_REQUIRED | DARLING_RECORDED_STATFS_FILES;
+    value.fsid0 = -301; value.files = 117; value.flags = DARLING_RECORDED_STATFS_READONLY;
+    const char type[] = "recorded", mount[] = "/", source[] = "recorded:0123456789abcdef0123456789abcdef";
+    value.type_name_length = sizeof(type); std::memcpy(value.type_name, type, sizeof(type));
+    value.mount_name_length = sizeof(mount); std::memcpy(value.mount_name, mount, sizeof(mount));
+    value.source_name_length = sizeof(source); std::memcpy(value.source_name, source, sizeof(source));
+    return value;
+}
 struct StartupFilesystem {};
 struct Server {
     static Server& sharedInstance() { static Server owner; return owner; }
@@ -77,6 +89,12 @@ struct Process {
     unsigned classifyCalls = 0, sequentialCalls = 0, seekCalls = 0, describeCalls = 0, flagsCalls = 0, pipeCalls = 0;
     uint64_t observedOffset = 0;
     unsigned guestReadCalls = 0; uint32_t guestOperation = 0;
+    unsigned directoryReadCalls = 0, directorySeekCalls = 0, statfsPathCalls = 0, statfsDescriptorCalls = 0;
+    int directoryReadCode = 0, directorySeekCode = 0, statfsCode = 0;
+    uint64_t directoryActual = 32, directoryPosition = UINT64_C(0x100000007);
+    uint64_t observedDestination = 0, observedBase = 0;
+    uint32_t observedLayout = 0;
+    darling_recorded_statfs statfsOutput = fixtureStatfs();
     std::vector<Filesystem::ReadDestination> observedDestinations;
     uint64_t sharedOffset = 12, soughtOffset = 31;
     int64_t observedDisplacement = 0;
@@ -187,6 +205,28 @@ struct Process {
         output = soughtOffset;
         if (!seekCode) sharedOffset = soughtOffset;
         return seekCode;
+    }
+    int readonlyFilesystemDirectoryRead(const std::shared_ptr<Thread>& thread, int descriptor,
+            uint64_t destination, uint64_t count, uint64_t base, uint32_t layout, uint64_t& actual) {
+        ++directoryReadCalls; observedThread = thread; observedWriter = descriptor;
+        observedDestination = destination; requested = count; observedBase = base; observedLayout = layout;
+        throwRequested(); actual = directoryActual; return directoryReadCode;
+    }
+    int readonlyFilesystemDirectorySeek(const std::shared_ptr<Thread>& thread, int descriptor,
+            int64_t offset, Filesystem::SeekOrigin origin, uint64_t& position) {
+        ++directorySeekCalls; observedThread = thread; observedWriter = descriptor;
+        observedDisplacement = offset; observedOrigin = origin;
+        throwRequested(); position = directoryPosition; return directorySeekCode;
+    }
+    int readonlyFilesystemStatfsPath(const std::shared_ptr<Thread>& thread,
+            const std::string& path, darling_recorded_statfs& value) {
+        ++statfsPathCalls; observedThread = thread; observedPath = path;
+        throwRequested(); value = statfsOutput; return statfsCode;
+    }
+    int readonlyFilesystemStatfsDescriptor(const std::shared_ptr<Thread>& thread,
+            int descriptor, darling_recorded_statfs& value) {
+        ++statfsDescriptorCalls; observedThread = thread; observedWriter = descriptor;
+        throwRequested(); value = statfsOutput; return statfsCode;
     }
     int readonlyFilesystemDescriptionStatus(const std::shared_ptr<Thread>& thread, int writer,
             Filesystem::ReadonlyDescriptorMetadata& metadata, Filesystem::OpenDescriptionStatus& status) {
@@ -323,7 +363,9 @@ struct Call {
         ReadonlyFilesystemDescribe, ReadonlyFilesystemSetFlags, NativePipeCreate, ReadonlyFilesystemOpenPolicy, ReadonlyFilesystemRegularStat, ReadonlyFilesystemRegularPathStat, ReadonlyFilesystemPathStat, ReadonlyFilesystemPathStatDispatch, ReadonlyFilesystemPathStatCwd, ReadonlyFilesystemCwd, ReadonlyFilesystemOpenCwd, ReadonlyFilesystemClassifyDispatch, ReadonlyFilesystemClassifyOwnedPipe, ReadonlyFilesystemReadGuest, ReadonlyFilesystemReadvGuest,
         ReadonlyFilesystemOpenPath, ReadonlyFilesystemOpenAt, ReadonlyFilesystemStatAt,
         ReadonlyFilesystemDescriptorStat, ReadonlyFilesystemDescriptorCwd, ReadonlyFilesystemDescriptorPath,
-        ReadonlyFilesystemClassifyNode, ReadonlyFilesystemDescriptorFlags };
+        ReadonlyFilesystemClassifyNode, ReadonlyFilesystemDescriptorFlags,
+        ReadonlyFilesystemDirectoryRead, ReadonlyFilesystemDirectorySeek,
+        ReadonlyFilesystemStatfsPath, ReadonlyFilesystemStatfsDescriptor };
     std::weak_ptr<Thread> _thread;
     Address _replyAddress;
     dserver_rpc_callhdr_t _header;
@@ -362,6 +404,10 @@ struct Call {
     class ReadonlyFilesystemDescriptorPath;
     class ReadonlyFilesystemClassifyNode;
     class ReadonlyFilesystemDescriptorFlags;
+    class ReadonlyFilesystemDirectoryRead;
+    class ReadonlyFilesystemDirectorySeek;
+    class ReadonlyFilesystemStatfsPath;
+    class ReadonlyFilesystemStatfsDescriptor;
     class ReadonlyFilesystemSetFlags;
     class NativePipeCreate;
 };
@@ -1430,6 +1476,194 @@ static void directoryClassificationAndFlagsDispatch() {
         "typed flags failure clears all successful metadata");
 }
 
+static void directoryReadDispatch() {
+    for (uint32_t layout : {DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY,
+                            DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE}) {
+        Fixture fixture;
+        dserver_rpc_call_readonly_filesystem_directory_read_t request{};
+        request.header.number = dserver_callnum_readonly_filesystem_directory_read;
+        request.body.destination = UINT64_C(0x1234000001);
+        request.body.base_address = UINT64_C(0x2345000003);
+        request.body.requested = 100000; request.body.layout = layout;
+        fixture.process->directoryActual = DSERVER_READONLY_FILESYSTEM_DIRECTORY_BATCH_LIMIT;
+        auto call = capturedCall<Call::ReadonlyFilesystemDirectoryRead>(fixture, request);
+        call->processCall(); auto wire = reply<dserver_rpc_reply_readonly_filesystem_directory_read_t>();
+        const int captured = fixture.process->observedWriter;
+        CHECK(wire.header.code == 0 && wire.body.actual == 65536 && delivered->descriptors().empty() &&
+            fixture.process->directoryReadCalls == 1 && fixture.process->observedThread == fixture.thread &&
+            fixture.process->observedDestination == request.body.destination &&
+            fixture.process->observedBase == request.body.base_address &&
+            fixture.process->requested == 100000 && fixture.process->observedLayout == layout &&
+            fcntl(captured, F_GETFD) >= 0,
+            "directory delivery passes both wide addresses and the layout to one captured operation and permits a bounded short batch");
+        fixture.process->directoryActual = 0; call->processCall();
+        CHECK(reply<dserver_rpc_reply_readonly_filesystem_directory_read_t>().body.actual == 0 &&
+            reply<dserver_rpc_reply_readonly_filesystem_directory_read_t>().header.code == 0,
+            "directory EOF returns the backend's actual zero count without inventing records");
+        for (uint64_t actual : {UINT64_C(1), UINT64_C(8), UINT64_C(65537), UINT64_C(100004)}) {
+            fixture.process->directoryActual = actual; call->processCall();
+            expectEmptyError<dserver_rpc_reply_readonly_filesystem_directory_read_t>(-EIO,
+                "directory replies reject incomplete or over-limit backend byte counts");
+        }
+        fixture.process->directoryActual = 32;
+        for (int code : {-EFAULT, -EBADF, -ENOTDIR, 1}) {
+            fixture.process->directoryReadCode = code; call->processCall();
+            expectEmptyError<dserver_rpc_reply_readonly_filesystem_directory_read_t>(code > 0 ? -EIO : code,
+                "directory delivery failures expose no speculative count and retain exact ordinary errors");
+        }
+        fixture.process->directoryReadCode = 0;
+        for (int exception : {1, 2, 3}) {
+            fixture.process->exception = exception; call->processCall();
+            expectEmptyError<dserver_rpc_reply_readonly_filesystem_directory_read_t>(exception == 1 ? -ENOMEM : exception == 2 ? -EPERM : -EIO,
+                "directory backend exceptions map to canonical empty failure replies");
+        }
+        fixture.process->exception = 0;
+        const unsigned admitted = fixture.process->directoryReadCalls;
+        for (const auto& input : {std::pair<uint64_t, uint32_t>{0, layout},
+                {static_cast<uint64_t>(INT64_MAX) + 1, layout}, {8192, 0}, {8192, 3}}) {
+            request.body.requested = input.first; request.body.layout = input.second;
+            auto invalid = capturedCall<Call::ReadonlyFilesystemDirectoryRead>(fixture, request);
+            invalid->processCall();
+            expectEmptyError<dserver_rpc_reply_readonly_filesystem_directory_read_t>(-EINVAL,
+                "zero or unrepresentable directory sizes and unknown layouts refuse before Process delivery");
+        }
+        CHECK(fixture.process->directoryReadCalls == admitted, "invalid directory delivery requests do not reach the memory owner");
+        call->sendBasicReply(-ESTALE);
+        expectEmptyError<dserver_rpc_reply_readonly_filesystem_directory_read_t>(-ESTALE,
+            "a directory read basic error carries no data count");
+        fixture.thread->owner.reset(); call->processCall();
+        expectEmptyError<dserver_rpc_reply_readonly_filesystem_directory_read_t>(-ESRCH,
+            "directory read without a live Process refuses before delivery");
+        call.reset();
+        CHECK(fcntl(captured, F_GETFD) < 0 && errno == EBADF && fcntl(fixture.pipe[1], F_GETFD) >= 0,
+            "directory read retires its captured descriptor exactly with the Call and preserves the caller alias");
+    }
+}
+
+static void directorySeekDispatch() {
+    Fixture fixture;
+    dserver_rpc_call_readonly_filesystem_directory_seek_t request{};
+    request.header.number = dserver_callnum_readonly_filesystem_directory_seek;
+    request.body.offset = INT64_C(0x100000007); request.body.origin = DSERVER_READONLY_FILESYSTEM_SEEK_BEGIN;
+    auto call = capturedCall<Call::ReadonlyFilesystemDirectorySeek>(fixture, request);
+    call->processCall(); auto wire = reply<dserver_rpc_reply_readonly_filesystem_directory_seek_t>();
+    const int captured = fixture.process->observedWriter;
+    CHECK(wire.header.code == 0 && wire.body.position == UINT64_C(0x100000007) &&
+        fixture.process->observedDisplacement == request.body.offset &&
+        fixture.process->observedOrigin == Filesystem::SeekOrigin::Begin &&
+        fixture.process->observedThread == fixture.thread && fcntl(captured, F_GETFD) >= 0,
+        "directory seek preserves a wide opaque cookie and captured authenticated object");
+    request.body.offset = 0; request.body.origin = DSERVER_READONLY_FILESYSTEM_SEEK_CURRENT;
+    auto current = capturedCall<Call::ReadonlyFilesystemDirectorySeek>(fixture, request); current->processCall();
+    CHECK(reply<dserver_rpc_reply_readonly_filesystem_directory_seek_t>().body.position == wire.body.position &&
+        fixture.process->observedDisplacement == 0 && fixture.process->observedOrigin == Filesystem::SeekOrigin::Current,
+        "directory current-position query selects its distinct zero-displacement operation");
+    for (int code : {-EINVAL, -EBADF, -ENOTDIR, 1}) {
+        fixture.process->directorySeekCode = code; call->processCall();
+        expectEmptyError<dserver_rpc_reply_readonly_filesystem_directory_seek_t>(code > 0 ? -EIO : code,
+            "directory seek errors do not disclose a position or convert an unissued cookie to success");
+    }
+    fixture.process->directorySeekCode = 0; fixture.process->directoryPosition = static_cast<uint64_t>(INT64_MAX) + 1;
+    call->processCall(); expectEmptyError<dserver_rpc_reply_readonly_filesystem_directory_seek_t>(-EIO,
+        "unrepresentable directory backend positions cannot escape the signed public seek result");
+    const unsigned admitted = fixture.process->directorySeekCalls;
+    for (const auto& input : {std::pair<int64_t, uint32_t>{-1, 0}, {0, 2}, {0, 3}, {1, 1}}) {
+        request.body.offset = input.first; request.body.origin = input.second;
+        auto invalid = capturedCall<Call::ReadonlyFilesystemDirectorySeek>(fixture, request); invalid->processCall();
+        expectEmptyError<dserver_rpc_reply_readonly_filesystem_directory_seek_t>(-EINVAL,
+            "directory seek rejects negative cookies, END, unknown origin and nonzero CURRENT before dispatch");
+    }
+    CHECK(fixture.process->directorySeekCalls == admitted, "invalid directory seeks cannot reach description state");
+    call.reset();
+    CHECK(fcntl(captured, F_GETFD) < 0 && errno == EBADF && fcntl(fixture.pipe[1], F_GETFD) >= 0,
+        "directory seek releases only its own captured descriptor");
+}
+
+template<bool Descriptor> static void statfsDispatch() {
+    using Request = std::conditional_t<Descriptor, dserver_rpc_call_readonly_filesystem_statfs_descriptor_t,
+        dserver_rpc_call_readonly_filesystem_statfs_path_t>;
+    using Reply = std::conditional_t<Descriptor, dserver_rpc_reply_readonly_filesystem_statfs_descriptor_t,
+        dserver_rpc_reply_readonly_filesystem_statfs_path_t>;
+    Fixture fixture; Request request{};
+    request.header.number = Descriptor ? dserver_callnum_readonly_filesystem_statfs_descriptor : dserver_callnum_readonly_filesystem_statfs_path;
+    request.body.type_capacity = 16; request.body.mount_capacity = request.body.source_capacity = 1024;
+    if constexpr (!Descriptor) { request.body.path_length = 2; std::memcpy(request.body.path, "x/", 2); }
+    auto make = [&]() -> std::shared_ptr<Call> {
+        if constexpr (Descriptor) return capturedCall<Call::ReadonlyFilesystemStatfsDescriptor>(fixture, request);
+        else return construct<Call::ReadonlyFilesystemStatfsPath>(fixture.thread, request);
+    };
+    auto call = make(); call->processCall(); const auto wire = reply<Reply>();
+    const int captured = fixture.process->observedWriter;
+    CHECK(wire.header.code == 0 && wire.body.present == fixture.process->statfsOutput.present &&
+        wire.body.files == 117 && wire.body.fsid0 == -301 && wire.body.fsid1 == 0 &&
+        wire.body.flags == DARLING_RECORDED_STATFS_READONLY && wire.body.block_size == 0 &&
+        wire.body.type_name_length == 9 && !std::memcmp(wire.body.type_name, "recorded", 9) &&
+        wire.body.mount_name_length == 2 && !std::memcmp(wire.body.mount_name, "/", 2) &&
+        wire.body.source_name_length == 42 && !std::memcmp(wire.body.source_name, fixture.process->statfsOutput.source_name, 42) &&
+        allZero(wire.body.type_name + 9, sizeof(wire.body.type_name) - 9) &&
+        allZero(wire.body.mount_name + 2, sizeof(wire.body.mount_name) - 2) &&
+        allZero(wire.body.source_name + 42, sizeof(wire.body.source_name) - 42) && delivered->descriptors().empty(),
+        "statfs dispatch publishes the exact available scalar groups and three bounded logical names with zero wire tails");
+    CHECK(fixture.process->observedThread == fixture.thread &&
+        (Descriptor ? fixture.process->statfsDescriptorCalls == 1 && fixture.process->statfsPathCalls == 0 && fcntl(captured, F_GETFD) >= 0 :
+            fixture.process->statfsPathCalls == 1 && fixture.process->statfsDescriptorCalls == 0 && fixture.process->observedPath == "x/"),
+        "statfs chooses exactly the authenticated descriptor or effective relative-path Process method");
+    for (int malformed = 0; malformed < 7; ++malformed) {
+        fixture.process->statfsOutput = fixtureStatfs(); auto& value = fixture.process->statfsOutput;
+        if (malformed == 0) value.present |= UINT32_C(0x80000000);
+        if (malformed == 1) value.block_size = 4096;
+        if (malformed == 2) value.present &= ~DARLING_RECORDED_STATFS_FSID;
+        if (malformed == 3) value.type_name[2] = 0;
+        if (malformed == 4) value.mount_name[0] = 'x';
+        if (malformed == 5) value.source_name[sizeof(value.source_name) - 1] = 1;
+        if (malformed == 6) value.flags = 3;
+        call->processCall(); expectEmptyError<Reply>(-EIO,
+            "statfs rejects unknown presence, unavailable nonzero fields and malformed logical names before publication");
+    }
+    fixture.process->statfsOutput = fixtureStatfs();
+    for (int code : {-EBADF, -ENOENT, -EOPNOTSUPP, 1}) {
+        fixture.process->statfsCode = code; call->processCall();
+        expectEmptyError<Reply>(code > 0 ? -EIO : code, "statfs operation errors clear all scalar and name output fields");
+    }
+    fixture.process->statfsCode = 0;
+    for (int exception : {1, 2, 3}) {
+        fixture.process->exception = exception; call->processCall();
+        expectEmptyError<Reply>(exception == 1 ? -ENOMEM : exception == 2 ? -EPERM : -EIO,
+            "statfs exceptions cannot expose a partially populated volume reply");
+    }
+    fixture.process->exception = 0;
+    for (unsigned which = 0; which < 3; ++which) {
+        uint32_t* capacity = which == 0 ? &request.body.type_capacity : which == 1 ? &request.body.mount_capacity : &request.body.source_capacity;
+        const uint32_t limit = which == 0 ? 16 : 1024;
+        for (uint32_t invalid : {UINT32_C(0), limit + 1}) {
+            *capacity = invalid; const unsigned admitted = fixture.process->statfsDescriptorCalls + fixture.process->statfsPathCalls;
+            auto bad = make(); bad->processCall(); expectEmptyError<Reply>(-EINVAL,
+                "each statfs output capacity must be nonzero and within its distinct bound");
+            CHECK(fixture.process->statfsDescriptorCalls + fixture.process->statfsPathCalls == admitted,
+                "invalid statfs capacities refuse before any backend metadata operation");
+        }
+        *capacity = 1; auto shortOutput = make(); shortOutput->processCall();
+        expectEmptyError<Reply>(-ERANGE, "each statfs logical name independently respects the supplied output capacity");
+        *capacity = limit;
+    }
+    if constexpr (!Descriptor) {
+        for (unsigned malformed : {0U, 1U, 2U}) {
+            request.body.path_length = malformed == 0 ? 0 : malformed == 1 ? 4096 : 2;
+            request.body.path[0] = malformed == 2 ? 0 : 'x';
+            const auto admitted = fixture.process->statfsPathCalls;
+            auto bad = make(); bad->processCall(); expectEmptyError<Reply>(malformed == 1 ? -ENAMETOOLONG : -EINVAL,
+                "statfs refuses empty, overlong and embedded-NUL paths before resolution");
+            CHECK(fixture.process->statfsPathCalls == admitted, "invalid statfs text does not enter path resolution");
+        }
+    }
+    call->sendBasicReply(-ESTALE); expectEmptyError<Reply>(-ESTALE, "statfs basic failures have empty scalar and byte output");
+    fixture.thread->owner.reset(); call->processCall();
+    expectEmptyError<Reply>(-ESRCH, "statfs without a live Process returns a canonical empty refusal");
+    call.reset();
+    if constexpr (Descriptor) CHECK(fcntl(captured, F_GETFD) < 0 && errno == EBADF && fcntl(fixture.pipe[1], F_GETFD) >= 0,
+        "descriptor statfs retains its input through reply construction and releases only that capture");
+}
+
 int main() {
     alarm(30); const unsigned before = fdCount();
     openDispatch(); openPolicyDispatch(); malformedPaths(); readDispatch(); basicAndMissingThread();
@@ -1441,6 +1675,7 @@ int main() {
     nativePipeDispatch(); nativePipeReplyFailures();
     nodeOpenDispatch(); nodeOpenReplyFailures(); directoryStatDispatch();
     directoryCwdAndPathDispatch(); directoryClassificationAndFlagsDispatch();
+    directoryReadDispatch(); directorySeekDispatch(); statfsDispatch<false>(); statfsDispatch<true>();
     CHECK(fdCount() == before, "all actual Message/generated dispatch controls restore their descriptor count");
     std::printf("readonly filesystem dispatch controls: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

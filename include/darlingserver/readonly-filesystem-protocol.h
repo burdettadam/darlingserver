@@ -27,7 +27,11 @@
 #define DSERVER_READONLY_FILESYSTEM_CAP_OWNED_PIPE_DISPATCH UINT32_C(65536)
 #define DSERVER_READONLY_FILESYSTEM_CAP_GUEST_READ_DELIVERY UINT32_C(131072)
 #define DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS UINT32_C(262144)
+#define DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_ENUMERATION UINT32_C(524288)
 #define DSERVER_READONLY_FILESYSTEM_DESCRIPTOR_PATH_CAPACITY UINT32_C(1024)
+#define DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY UINT32_C(1)
+#define DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE UINT32_C(2)
+#define DSERVER_READONLY_FILESYSTEM_DIRECTORY_BATCH_LIMIT UINT32_C(65536)
 /* The base mask remains available without a guest destination owner. Appended
  * delivery and directory capabilities require an admitted initial image. */
 #define DSERVER_READONLY_FILESYSTEM_CAPABILITIES \
@@ -86,13 +90,23 @@
 /* DIRECTORY_DESCRIPTORS appends typed open/stat, captured relative directory
  * anchors, retained fchdir, bounded canonical paths, classification and flags.
  * One Process table entry has either a regular or a directory description.
- * Regular descriptions keep their cursor and directory descriptions have no
- * data or enumeration operation. New status includes APPEND and NONBLOCK;
+ * Regular descriptions keep their cursor; enumeration requires the separate
+ * appended capability below. New status includes APPEND and NONBLOCK;
  * older describe/set_flags retain their APPEND-only view and preserve NONBLOCK.
  * The direct SCM_RIGHTS input captures a relative anchor once. Absolute paths
  * use the no-descriptor operation and do not inspect an unused caller dirfd.
  * Descriptor paths include their NUL in the count/capacity and are directory
  * only in this increment. They do not admit imports or later fork/exec. */
+
+/* DIRECTORY_ENUMERATION adds immutable graph records, issued-cookie seeks
+ * and typed selected-volume statfs. Initial public qualification is x86_64:
+ * both layouts have an eight-byte basep. One worker prepares <=65536 complete
+ * record bytes, delivers that exact batch then the exact base cookie, and
+ * commits only after both succeed. A short/faulted copy may leave bytes but
+ * does not advance or issue cookies. EOF touches basep, not the record buffer.
+ * No optional wide EOF footer is written. Zero/undersized requests are EINVAL;
+ * larger requests can return a bounded short batch. This grants no mutable
+ * enumeration, native backing view, arbitrary import, fork or later exec. */
 
 /* CWD capability covers both appended cwd and cwd-aware stat operations.
  * Chdir consumes a bounded path; clear and native-only require no path bytes.
