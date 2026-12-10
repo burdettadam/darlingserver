@@ -6,7 +6,7 @@ root=$(CDPATH= cd -- "${1:-$here/..}" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/darling-filesystem-path.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 compiler=${CXX:-c++}
-set -- -std=c++17 -g -O1 -Wall -Wextra -Werror -I"$root/internal-include" -pthread
+set -- -std=c++17 -g -O1 -Wall -Wextra -Werror -I"$root/internal-include" -I"$root/include" -pthread
 if [ "${FILESYSTEM_PATH_SANITIZE:-0}" = 1 ]; then
 	set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
 fi

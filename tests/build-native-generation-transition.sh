@@ -10,4 +10,4 @@ set -- "$root/tests/host/native_generation_native.cpp"
 for unit in image-generation guest-metadata startup-directories protected-installation filesystem-object readable-object filesystem-authority filesystem-records filesystem-path-context filesystem-path-resolver utility; do
     set -- "$@" "$root/src/$unit.cpp"
 done
-"$compiler" -std=c++17 -O1 -Wall -Wextra -Werror -pthread -I"$root/internal-include" "$@" -lcrypto -o "$output"
+"$compiler" -std=c++17 -O1 -Wall -Wextra -Werror -pthread -I"$root/internal-include" -I"$root/include" "$@" -lcrypto -o "$output"

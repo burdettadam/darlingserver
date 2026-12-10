@@ -35,7 +35,8 @@ def main():
                        'filesystem-object', 'readable-object', 'filesystem-authority',
                        'filesystem-records', 'filesystem-path-context', 'filesystem-path-resolver', 'utility']
             command = [os.environ.get('CXX', 'c++'), '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
-                       '-pthread', '-I' + str(server / 'internal-include'), str(server / 'tests/host/protected_generation_test.cpp')]
+                       '-pthread', '-I' + str(server / 'internal-include'), '-I' + str(server / 'include'),
+                       str(server / 'tests/host/protected_generation_test.cpp')]
             command += [str(server / ('src/' + name + '.cpp')) for name in sources]
             command += ['-lcrypto', '-Wl,--wrap=openat,--wrap=open', '-o', str(consumer)]
             if not args.consumer:
