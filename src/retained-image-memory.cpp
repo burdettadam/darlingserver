@@ -126,11 +126,18 @@ int nonforcingMemoryPolicy() {
 
 int RetainedImageMemory::exchangeCapture(FD channel, const struct ucred& supervisor,
 	const CaptureBinding& selected, int lifetimeDescriptor, FD& output) {
-	if (int error = InitialImageMemoryCapture::prepareChannel(channel.fd(), supervisor)) return error;
+	// The initial protocol consumes this owner on every return. Replacement
+	// capture borrows its independently configured, serialised channel below.
+	return exchangeCaptureOnChannel(channel.fd(), supervisor, selected, lifetimeDescriptor, output);
+}
+
+int RetainedImageMemory::exchangeCaptureOnChannel(int channel, const struct ucred& supervisor,
+	const CaptureBinding& selected, int lifetimeDescriptor, FD& output) {
+	if (int error = InitialImageMemoryCapture::prepareChannel(channel, supervisor)) return error;
 	const auto deadline = Clock::now() + std::chrono::seconds(15);
 	for (;;) {
-		if (int error = waitCapture(channel.fd(), lifetimeDescriptor, POLLOUT, deadline)) return error;
-		const ssize_t sent = send(channel.fd(), &selected, sizeof(selected), MSG_NOSIGNAL | MSG_DONTWAIT);
+		if (int error = waitCapture(channel, lifetimeDescriptor, POLLOUT, deadline)) return error;
+		const ssize_t sent = send(channel, &selected, sizeof(selected), MSG_NOSIGNAL | MSG_DONTWAIT);
 		if (sent < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; return -errno; }
 		if (sent != static_cast<ssize_t>(sizeof(selected))) return -EPROTO;
 		break;
@@ -141,11 +148,11 @@ int RetainedImageMemory::exchangeCapture(FD channel, const struct ucred& supervi
 	struct msghdr message{};
 	ssize_t count;
 	for (;;) {
-		if (int error = waitCapture(channel.fd(), lifetimeDescriptor, POLLIN, deadline)) return error;
+		if (int error = waitCapture(channel, lifetimeDescriptor, POLLIN, deadline)) return error;
 		message = {};
 		message.msg_iov = &payload; message.msg_iovlen = 1;
 		message.msg_control = ancillary; message.msg_controllen = sizeof(ancillary);
-		count = recvmsg(channel.fd(), &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+		count = recvmsg(channel, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
 		if (count < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; return -errno; }
 		break;
 	}
@@ -170,7 +177,6 @@ int RetainedImageMemory::exchangeCapture(FD channel, const struct ucred& supervi
 			std::memcpy(&sender, CMSG_DATA(header), sizeof(sender));
 		} else shape = false;
 	}
-	channel = FD();
 	if (count != static_cast<ssize_t>(sizeof(received)) || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
 		!shape || descriptors != 1 || credentials != 1 ||
 		sender.pid != supervisor.pid || sender.uid != supervisor.uid || sender.gid != supervisor.gid ||
@@ -223,4 +229,65 @@ int InitialImageMemoryCapture::capture(const RetainedImageMemory::CaptureBinding
 		output = std::move(image);
 	} catch (const std::bad_alloc&) { return _error = -ENOMEM; }
 	return 0;
+}
+
+int ReplacementImageMemoryCapture::prepare(pid_t process, FD channel, const struct ucred& supervisor,
+	std::shared_ptr<ReplacementImageMemoryCapture>& output) {
+	if (process <= 0) return -EINVAL;
+	if (int error = InitialImageMemoryCapture::prepareChannel(channel.fd(), supervisor)) return error;
+	try {
+		if (int error = nonforcingMemoryPolicy()) return error;
+		auto candidate = std::shared_ptr<ReplacementImageMemoryCapture>(
+			new ReplacementImageMemoryCapture(process, std::move(channel), supervisor));
+		output = std::move(candidate);
+		return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int ReplacementImageMemoryCapture::bindInitial(const std::shared_ptr<const RetainedImageMemory>& image) {
+	if (!image || !image->_processIdentity || image->_processIdentity == UINT64_MAX ||
+		!image->matches(image->_processIdentity, 0)) return -ESTALE;
+	// First attachment runs on the Server worker. Do not wait there behind a
+	// replacement exchange that is running on the blocking lane.
+	std::unique_lock lock(_mutex, std::try_to_lock);
+	if (!lock.owns_lock()) return -EBUSY;
+	if (_attempted || (_processIdentity && _processIdentity != image->_processIdentity)) return -ESTALE;
+	_processIdentity = image->_processIdentity;
+	return 0;
+}
+
+int ReplacementImageMemoryCapture::capture(const RetainedImageMemory::CaptureBinding& selected,
+	int lifetimeDescriptor, std::shared_ptr<const RetainedImageMemory>& output) {
+	std::lock_guard lock(_mutex);
+	if (selected.format != 2 || selected.nativeProcess != _nativeProcess ||
+		!_processIdentity || selected.processIdentity != _processIdentity || !selected.imageSequence)
+		return -ESTALE;
+	if (_attempted && selected.imageSequence <= _binding.imageSequence) {
+		if (std::memcmp(&_binding, &selected, sizeof(selected))) return -ESTALE;
+		if (_error) return _error;
+		auto retained = _image.lock();
+		if (!retained) return -ESTALE;
+		output = std::move(retained);
+		return 0;
+	}
+	// A failed exchange can leave an unread reply. Retire the channel instead
+	// of retrying it or attributing that reply to another replacement image.
+	if (_error) return _error;
+	_attempted = true;
+	_binding = selected;
+	_image.reset();
+	_error = lifetimeStatus(lifetimeDescriptor);
+	FD memory;
+	if (!_error) _error = RetainedImageMemory::exchangeCaptureOnChannel(_channel.fd(), _supervisor,
+		selected, lifetimeDescriptor, memory);
+	if (!_error) {
+		try {
+			auto image = std::shared_ptr<const RetainedImageMemory>(
+				new RetainedImageMemory(std::move(memory), selected.processIdentity, selected.imageSequence));
+			_image = image;
+			output = std::move(image);
+		} catch (const std::bad_alloc&) { _error = -ENOMEM; }
+	}
+	if (_error) _channel = FD();
+	return _error;
 }

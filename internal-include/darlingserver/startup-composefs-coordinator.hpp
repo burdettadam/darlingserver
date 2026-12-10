@@ -67,6 +67,7 @@ class StartupComposefsChild {
 	int _pidfd = -1;
 	std::shared_ptr<const std::array<std::shared_ptr<NativePipe>, 3>> _pipeStreams;
 	std::shared_ptr<InitialImageMemoryCapture> _imageMemoryCapture;
+	std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
 	friend class StartupComposefsCoordinator;
 	friend class StartupFilesystem;
 public:
@@ -86,6 +87,10 @@ public:
 	// supervisor. The channel is consumed on every path. This neither accepts
 	// a memory descriptor nor captures the child's pre-exec address space.
 	int prepareImageMemory(FD channel, const struct ucred& supervisor);
+	// Optional separate channel for subsequent images of this exact child.
+	// Initial capture must already be configured with the same supervisor.
+	// The initial one-shot channel and its retirement contract are unchanged.
+	int prepareReplacementImageMemory(FD channel, const struct ucred& supervisor);
 	// Native child half, before its first loader exec. The private readiness
 	// socket must be above the standard slots. Receive atomically CLOEXEC,
 	// remap all three endpoints collision-safely, and acknowledge installation.

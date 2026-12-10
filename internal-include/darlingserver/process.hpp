@@ -58,6 +58,7 @@ namespace DarlingServer {
 	class Server;
 	class StartupFilesystem;
 	class RetainedImageMemory;
+	class ReplacementImageMemoryCapture;
 	class RetainedImageMemoryFixture;
 	class Call;
 	struct ForkCredentials;
@@ -221,6 +222,9 @@ namespace DarlingServer {
 		// Published atomically with the first selected filesystem attachment.
 		// Accepted I/O retains its own reference; retirement removes this grant.
 		std::shared_ptr<const RetainedImageMemory> _imageMemory;
+		// Optional trusted startup channel bound to this Process's accepted
+		// initial image. It never moves to a fork child or another Process.
+		std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
 		uint64_t _lastFilesystemAttachment = 0;
 		int _attachStartupFilesystem(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup);
 		int _captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const Filesystem::ProcessState>& output);
@@ -596,7 +600,8 @@ namespace DarlingServer {
 			FD& image, uint64_t& imageSize);
 		// Server-created blocking native pipe, with CLOEXEC endpoint ownership
 		// published together. One existing bounded table slot retains an O_PATH
-		// identity until Process/image retirement; endpoint close does not reclaim
+		// identity until Process retirement, including across selected exec;
+		// endpoint close does not reclaim
 		// that slot. No client-supplied import or fork inheritance is admitted.
 		int createNativePipe(const std::shared_ptr<Thread>& thread, FD& reader, FD& writer);
 		int developmentFilesystemUmask(const std::shared_ptr<Thread>& thread, uint16_t mask, uint16_t& previous);

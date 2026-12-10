@@ -48,6 +48,7 @@ StartupFilesystem::StartupFilesystem(Filesystem::StartupDirectories directories,
 		_initialProcess = startupChild->_process;
 		_initialPipes = startupChild->_pipeStreams;
 		_initialImageMemory = startupChild->_imageMemoryCapture;
+		_replacementImageMemory = startupChild->_replacementImageMemoryCapture;
 		error = liveProcess(_initialProcessFD.fd());
 		if (error) throw std::system_error(-error, std::generic_category(), "Selected startup child already exited");
 		// Reuse the consuming typed join. It validates the selected generation
@@ -79,7 +80,8 @@ StartupFilesystem::StartupFilesystem(StartupFilesystem&& other) noexcept:
 	_initialProcess(std::exchange(other._initialProcess, -1)),
 	_initialProcessFD(std::move(other._initialProcessFD)),
 	_initialPipes(std::move(other._initialPipes)),
-	_initialImageMemory(std::move(other._initialImageMemory)) {}
+	_initialImageMemory(std::move(other._initialImageMemory)),
+	_replacementImageMemory(std::move(other._replacementImageMemory)) {}
 
 StartupFilesystem& StartupFilesystem::operator=(StartupFilesystem&& other) noexcept {
 	if (this != &other) {
@@ -94,6 +96,7 @@ StartupFilesystem& StartupFilesystem::operator=(StartupFilesystem&& other) noexc
 		_initialProcessFD = std::move(other._initialProcessFD);
 		_initialPipes = std::move(other._initialPipes);
 		_initialImageMemory = std::move(other._initialImageMemory);
+		_replacementImageMemory = std::move(other._replacementImageMemory);
 	}
 	return *this;
 }

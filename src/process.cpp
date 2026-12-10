@@ -514,6 +514,10 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	std::shared_ptr<Thread> mainThread;
 	std::shared_ptr<Filesystem::ReadableObject> sourceImage;
 	std::shared_ptr<const RetainedImageMemory> retiredMemory;
+	std::shared_ptr<const RetainedImageMemory> replacementMemory;
+	std::shared_ptr<ReplacementImageMemoryCapture> memoryCapture;
+	std::shared_ptr<Filesystem::ProcessState> memoryFilesystem;
+	std::shared_ptr<FD> memoryLifetime;
 	Filesystem::ReadableObject presentedImage;
 	decltype(_pendingExecAttempts) retiredAttempts;
 	TaskOwner retainedTask(nullptr, dtape_task_release);
@@ -573,13 +577,85 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	_execReplacementReady = false;
 	_pendingExecAttempts.swap(retiredAttempts);
 	retiredMemory = std::move(_imageMemory);
+	if (_hasSelectedStartupFilesystemLocked()) {
+		memoryCapture = _replacementImageMemoryCapture;
+		memoryFilesystem = _developmentFilesystem;
+		memoryLifetime = _pidfd;
+	}
 	dtape_task_retain(_dtapeTask);
 	retainedTask.reset(_dtapeTask);
 	auto expectedThread = mainThread->_dtapeThread;
 	threadLock.unlock();
 	lock.unlock();
 	retiredAttempts.clear();
+	// Release the retired table's bucket allocation as well as its entries
+	// before the following wait can discard this microthread stack.
+	decltype(_pendingExecAttempts){}.swap(retiredAttempts);
 	retiredMemory.reset();
+
+	// The loader is blocked in this exact replacement check-in. Capture its
+	// new native address space using the independently retained supervisor
+	// channel; neither a guest FD nor the retired image owner can supply it.
+	if (memoryFilesystem) {
+		if (architecture != Architecture::x86_64 || !memoryCapture) return -EOPNOTSUPP;
+		if (!memoryLifetime || memoryLifetime->fd() < 0) return -ESRCH;
+		struct CaptureOwners {
+			std::shared_ptr<Thread> mainThread;
+			std::shared_ptr<ReplacementImageMemoryCapture> capture;
+			std::shared_ptr<Filesystem::ProcessState> filesystem;
+			std::shared_ptr<FD> lifetime;
+			Filesystem::ReadableObject presentedImage;
+			TaskOwner task{nullptr, dtape_task_release};
+		};
+		struct CaptureWork {
+			std::shared_ptr<CaptureOwners> owners;
+			std::unique_ptr<PreparedKernelWork> cleanup;
+			RetainedImageMemory::CaptureBinding binding;
+			std::shared_ptr<const RetainedImageMemory> image;
+			int error = 0;
+			~CaptureWork() {
+				// Let the prepared job own the final references before it can
+				// run concurrently with this native destructor.
+				owners.reset();
+				Thread::postKernelCleanup(std::move(cleanup));
+			}
+		};
+		try {
+			auto work = std::make_shared<CaptureWork>();
+			work->owners = std::make_shared<CaptureOwners>();
+			work->binding = {2, id(), processIdentity, attempt};
+			// Abandoned work can be destroyed by the native blocking worker.
+			// Prepare its kernel release before transferring the task retain,
+			// and keep the Process context and every owner alive on that lane.
+			work->cleanup = Thread::prepareKernelCleanup([process = shared_from_this(), owners = work->owners] {
+				owners->task.reset();
+			});
+			work->owners->mainThread = std::move(mainThread);
+			work->owners->capture = std::move(memoryCapture);
+			work->owners->filesystem = std::move(memoryFilesystem);
+			work->owners->lifetime = std::move(memoryLifetime);
+			work->owners->presentedImage = std::move(presentedImage);
+			work->owners->task = std::move(retainedTask);
+			auto* result = work.get();
+			auto completed = Thread::runBlocking([work = std::move(work)] {
+				work->error = work->owners->capture->capture(work->binding,
+					work->owners->lifetime->fd(), work->image);
+			});
+			// Only this completed token permits recovering owners onto the
+			// resumed stack. No ownership remains there during the actual wait.
+			mainThread = std::move(result->owners->mainThread);
+			memoryCapture = std::move(result->owners->capture);
+			memoryFilesystem = std::move(result->owners->filesystem);
+			memoryLifetime = std::move(result->owners->lifetime);
+			presentedImage = std::move(result->owners->presentedImage);
+			retainedTask = std::move(result->owners->task);
+			result->cleanup.reset();
+			if (result->error) return result->error;
+			replacementMemory = std::move(result->image);
+		} catch (const std::bad_alloc&) { return -ENOMEM; }
+		catch (const std::system_error& error) { return error.code().value() > 0 ? -error.code().value() : -EIO; }
+		if (!replacementMemory || !replacementMemory->matches(processIdentity, attempt)) return -ESTALE;
+	}
 
 	// The native image has already changed. On preparation failure the loader
 	// must exit; the prior committed credentials remain observable, but the
@@ -685,7 +761,13 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	retainedTask.reset();
 
 	lock.lock();
-	if (_dead || _activeExecAttempt != attempt) return -ESRCH;
+	if (_dead || _activeExecAttempt != attempt || _execImageSequence != attempt) return -ESRCH;
+	if (memoryFilesystem) {
+		if (_developmentFilesystem != memoryFilesystem || _replacementImageMemoryCapture != memoryCapture ||
+			_pidfd != memoryLifetime || !replacementMemory ||
+			!replacementMemory->matches(processIdentity, _execImageSequence)) return -ESTALE;
+		_imageMemory = std::move(replacementMemory);
+	}
 	_execReplacementReady = true;
 	lock.unlock();
 	IOSurfaceRegistry::sharedInstance().forgetProcess(id());
@@ -705,6 +787,9 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 			if (processIdentity != eternalID()) return -ESRCH;
 			if (_activeExecAttempt != attempt) return -ESTALE;
 			if (!_execReplacementReady) return -EBUSY;
+			if (_hasSelectedStartupFilesystemLocked() &&
+				(!_imageMemory || !_imageMemory->matches(processIdentity, _execImageSequence) ||
+				_execImageSequence != attempt)) return -ESTALE;
 			if (_developmentFilesystem && !retiredFilesystem) {
 				lock.unlock();
 				try { retiredFilesystem = std::make_unique<Filesystem::ProcessState::RetiredEntries>(); }
@@ -1842,6 +1927,7 @@ void DarlingServer::Process::notifyDead() {
 	std::shared_ptr<Filesystem::ReadableObject> retiredImage;
 	std::shared_ptr<Filesystem::ProcessState> retiredFilesystem;
 	std::shared_ptr<const RetainedImageMemory> retiredMemory;
+	std::shared_ptr<ReplacementImageMemoryCapture> retiredMemoryCapture;
 	struct ReleaseOnExit {
 		std::unique_ptr<PreparedKernelWork> work;
 		~ReleaseOnExit() { Thread::postKernelCleanup(std::move(work)); }
@@ -1866,6 +1952,7 @@ void DarlingServer::Process::notifyDead() {
 		retiredImage = std::move(_activeExecImage);
 		retiredFilesystem = std::move(_developmentFilesystem);
 		retiredMemory = std::move(_imageMemory);
+		retiredMemoryCapture = std::move(_replacementImageMemoryCapture);
 		_execReplacementReady = false;
 		// A dead Process cannot accept a new Thread. Transfer the weak map
 		// without allocating; delayed Thread destructors accept retired slots.

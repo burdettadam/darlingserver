@@ -15,6 +15,7 @@ class Process;
 class RetainedImageMemoryFixture;
 class StartupComposefsChild;
 class InitialImageMemoryCapture;
+class ReplacementImageMemoryCapture;
 
 // One kernel-retained native address space. Initial startup admission uses the
 // explicitly configured, one-shot native capture below. Neither a guest address
@@ -34,6 +35,7 @@ private:
 	friend class Process;
 	friend class RetainedImageMemoryFixture;
 	friend class InitialImageMemoryCapture;
+	friend class ReplacementImageMemoryCapture;
 	struct Delivery {
 		size_t transferred = 0;
 		int error = 0;
@@ -52,6 +54,8 @@ private:
 	Delivery deliver(uintptr_t address, const uint8_t* bytes, size_t length) const noexcept;
 	static int validateMemory(int descriptor);
 	static int exchangeCapture(FD channel, const struct ucred& supervisor,
+		const CaptureBinding& selected, int lifetimeDescriptor, FD& output);
+	static int exchangeCaptureOnChannel(int channel, const struct ucred& supervisor,
 		const CaptureBinding& selected, int lifetimeDescriptor, FD& output);
 
 public:
@@ -86,6 +90,34 @@ public:
 	static int prepareChannel(int channel, const struct ucred& supervisor);
 	InitialImageMemoryCapture(const InitialImageMemoryCapture&) = delete;
 	InitialImageMemoryCapture& operator=(const InitialImageMemoryCapture&) = delete;
+};
+
+// A separately configured startup channel for later images of the same child.
+// It is bound to the accepted initial owner before Process publication. Each
+// successful replacement obtains a fresh kernel owner; an old owner is never
+// relabelled, and no guest request can supply this channel or a memory FD.
+class ReplacementImageMemoryCapture {
+	friend class StartupComposefsChild;
+	friend class Process;
+	std::mutex _mutex;
+	const pid_t _nativeProcess;
+	FD _channel;
+	const struct ucred _supervisor;
+	uint64_t _processIdentity = 0;
+	bool _attempted = false;
+	int _error = 0;
+	RetainedImageMemory::CaptureBinding _binding;
+	std::weak_ptr<const RetainedImageMemory> _image;
+	ReplacementImageMemoryCapture(pid_t process, FD channel, const struct ucred& supervisor):
+		_nativeProcess(process), _channel(std::move(channel)), _supervisor(supervisor) {}
+	static int prepare(pid_t process, FD channel, const struct ucred& supervisor,
+		std::shared_ptr<ReplacementImageMemoryCapture>& output);
+	int bindInitial(const std::shared_ptr<const RetainedImageMemory>& image);
+	int capture(const RetainedImageMemory::CaptureBinding& selected, int lifetimeDescriptor,
+		std::shared_ptr<const RetainedImageMemory>& output);
+public:
+	ReplacementImageMemoryCapture(const ReplacementImageMemoryCapture&) = delete;
+	ReplacementImageMemoryCapture& operator=(const ReplacementImageMemoryCapture&) = delete;
 };
 }
 #endif

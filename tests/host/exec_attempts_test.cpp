@@ -189,7 +189,22 @@ namespace DarlingServer {
 using EternalID = uint64_t;
 static EternalID nextIdentity = 100;
 struct Process;
-class RetainedImageMemory;
+// Ordinary lifecycle controls have no selected memory transport. Keep that
+// boundary explicit when compiling the production replacement body here.
+class RetainedImageMemory {
+public:
+    struct CaptureBinding {
+        uint32_t format;
+        int32_t nativeProcess;
+        uint64_t processIdentity, imageSequence;
+    };
+    bool matches(uint64_t, uint64_t) const noexcept { return false; }
+};
+class ReplacementImageMemoryCapture {
+public:
+    int capture(const RetainedImageMemory::CaptureBinding&, int,
+        std::shared_ptr<const RetainedImageMemory>&) { return -EOPNOTSUPP; }
+};
 struct KernelAsyncRunner;
 #if !EXEC_READABLE_OBJECT
 struct FD {
@@ -228,6 +243,14 @@ public:
     void _dispose(dtape_thread_t*);
     template<class T> void deactivateCall(T) { ++deactivations; }
     static void kernelAsync(std::function<void()> function) { function(); }
+    static std::shared_ptr<void> runBlocking(std::function<void()> function) {
+        auto work = std::make_shared<std::function<void()>>(std::move(function));
+        (*work)();
+        return work;
+    }
+    static std::unique_ptr<PreparedKernelWork> prepareKernelCleanup(std::function<void()> function) {
+        return std::make_unique<PreparedKernelWork>(std::move(function));
+    }
     static void postKernelCleanup(std::unique_ptr<PreparedKernelWork> work) noexcept {
         if (!work) return;
         // This synchronous fixture accepts an individually owned detached node.
@@ -272,6 +295,8 @@ struct Process: std::enable_shared_from_this<Process> {
     bool _execReplacementReady = false;
     std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
     std::shared_ptr<const RetainedImageMemory> _imageMemory;
+    std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
+    std::shared_ptr<FD> _pidfd;
     // Closed-condition seam only; this fixture creates no selected authority.
     bool selectedStartupFilesystem = false;
     bool _hasSelectedStartupFilesystemLocked() const noexcept { return selectedStartupFilesystem; }

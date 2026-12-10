@@ -90,6 +90,7 @@ namespace DarlingServer {
 struct FD {};
 struct Channel;
 class RetainedImageMemory;
+class ReplacementImageMemoryCapture;
 namespace Filesystem { struct ReadableObject {}; class ProcessState; }
 struct KernelAsyncRunner { std::unique_ptr<PreparedKernelWork> cleanup; };
 struct StackPool {
@@ -114,6 +115,7 @@ public:
 	std::shared_ptr<Filesystem::ReadableObject> _activeExecImage;
 	std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
 	std::shared_ptr<const RetainedImageMemory> _imageMemory;
+	std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
 	LockProbe probe{&_rwlock};
 	class PendingRegistration {
 		friend class Process;

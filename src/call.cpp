@@ -574,8 +574,11 @@ void DarlingServer::Call::Checkout::processCall() {
 void DarlingServer::Call::ExecCheckin::processCall() {
 	int code = -ESRCH;
 	try {
-		if (auto thread = _thread.lock()) {
-			if (auto process = thread->process()) {
+		// The scheduler owns the active Thread and its Process while this
+		// call runs. Keep no additional owning locals on the discardable
+		// stack: begin transfers its retained owners to the blocking work.
+		if (auto* thread = _thread.lock().get()) {
+			if (auto* process = thread->process().get()) {
 				code = process->beginExecReplacement(static_cast<Process::Architecture>(_header.architecture),
 					thread->nsid() == process->nsid(), _body.process_identity, _body.exec_attempt, _body.image_fd);
 			}

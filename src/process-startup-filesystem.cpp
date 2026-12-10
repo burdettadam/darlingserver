@@ -51,6 +51,7 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 	if (int error = startup.selectForProcess(context); error) return error;
 	std::shared_ptr<ProcessState> candidate;
 	std::shared_ptr<const RetainedImageMemory> imageMemory;
+	std::shared_ptr<ReplacementImageMemoryCapture> replacementCapture;
 	if (!selected) {
 		// A selected immutable context has no guest creation-mask import.
 		// Zero is an unused internal field: startup umask/create entry points
@@ -66,7 +67,9 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 			if (!(*pipes)[index]) return -EINVAL;
 			auto& entry = candidate->handles[index];
 			entry.serial = ++candidate->lastHandle;
-			entry.closeOnExec = true;
+			// The native aliases carry FD_CLOEXEC independently. The retained
+			// identity pin survives replacement without keeping an endpoint open.
+			entry.closeOnExec = false;
 			entry.nativePipe = (*pipes)[index];
 			entry.nativePipeAccess = index == 0 ? NativePipe::readAccess : NativePipe::writeAccess;
 		}
@@ -93,6 +96,10 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 			if (!imageMemory) return -EIO;
 			if (int error = startup.initialProcessStatus(id())) return error;
 		}
+		replacementCapture = std::atomic_load(&startup._replacementImageMemory);
+		if (replacementCapture) {
+			if (int error = replacementCapture->bindInitial(imageMemory)) return error;
+		}
 	}
 
 	{
@@ -115,11 +122,13 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 		candidate->attachment = ++_lastFilesystemAttachment;
 		_developmentFilesystem = std::move(candidate);
 		_imageMemory = std::move(imageMemory);
+		_replacementImageMemoryCapture = std::move(replacementCapture);
 	}
 	// After publication, only the Process table owns the channel inventory.
 	// The atomic snapshot above allows concurrent first check-ins to prepare
 	// safely; their attachment recheck preserves the already-published table.
 	std::atomic_store(&startup._initialPipes, decltype(startup._initialPipes){});
 	std::atomic_store(&startup._initialImageMemory, decltype(startup._initialImageMemory){});
+	std::atomic_store(&startup._replacementImageMemory, decltype(startup._replacementImageMemory){});
 	return 0;
 }

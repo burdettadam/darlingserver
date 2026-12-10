@@ -809,6 +809,7 @@ int StartupComposefsChild::adopt(pid_t process, int readiness, StartupComposefsC
 void StartupComposefsChild::retire() noexcept {
 	_pipeStreams = {};
 	_imageMemoryCapture = {};
+	_replacementImageMemoryCapture = {};
 	if (_pidfd < 0) return;
 	shutdown(_readiness, SHUT_RDWR);
 	killAndReap(_process, _pidfd);
@@ -831,6 +832,27 @@ int StartupComposefsChild::prepareImageMemory(FD channel, const struct ucred& su
 	if (ready || lifetime.revents) return refuse(-ESRCH);
 	if (int error = InitialImageMemoryCapture::prepare(_process, std::move(channel), supervisor,
 		_imageMemoryCapture)) return refuse(error);
+	return 0;
+}
+
+int StartupComposefsChild::prepareReplacementImageMemory(FD channel, const struct ucred& supervisor) {
+	if (_pidfd < 0) return -ENOENT;
+	auto refuse = [&](int error) { retire(); return error; };
+	if (_replacementImageMemoryCapture) return refuse(-EBUSY);
+	if (!_imageMemoryCapture || supervisor.pid != _imageMemoryCapture->_supervisor.pid ||
+		supervisor.uid != _imageMemoryCapture->_supervisor.uid ||
+		supervisor.gid != _imageMemoryCapture->_supervisor.gid) return refuse(-EINVAL);
+	struct stat initialChannel{}, replacementChannel{};
+	if (fstat(_imageMemoryCapture->_channel.fd(), &initialChannel) < 0 ||
+		fstat(channel.fd(), &replacementChannel) < 0) return refuse(-errno);
+	if (initialChannel.st_dev == replacementChannel.st_dev &&
+		initialChannel.st_ino == replacementChannel.st_ino) return refuse(-EINVAL);
+	struct pollfd lifetime{_pidfd, POLLIN | POLLHUP, 0};
+	const int ready = poll(&lifetime, 1, 0);
+	if (ready < 0) return refuse(-errno);
+	if (ready || lifetime.revents) return refuse(-ESRCH);
+	if (int error = ReplacementImageMemoryCapture::prepare(_process, std::move(channel), supervisor,
+		_replacementImageMemoryCapture)) return refuse(error);
 	return 0;
 }
 
@@ -958,6 +980,7 @@ int StartupComposefsChild::allowReady() {
 	if (sent != 1) { int error = sent < 0 ? -errno : -EIO; retire(); return error; }
 	_pipeStreams = {};
 	_imageMemoryCapture = {};
+	_replacementImageMemoryCapture = {};
 	close(_pidfd); _pidfd = -1; _process = -1; _readiness = -1; return 0;
 }
 
