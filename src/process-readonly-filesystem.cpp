@@ -53,8 +53,10 @@ int Process::_selectedExecAdmissionStatusLocked() const {
 	if (int error = _filesystemAdmissionStatusLocked()) return error;
 	if (!_hasSelectedStartupFilesystemLocked() || _architecture != Architecture::x86_64 ||
 		_forkCheckinState != ForkCheckinState::NotForkChild || !_replacementImageMemoryCapture ||
+		_csState.code_signing_policy != dserver_code_signing_policy_enforce ||
 		!Config::hasMldrPathOverride() || !_imageMemory ||
 		!_imageMemory->matches(eternalID(), _execImageSequence)) return -EOPNOTSUPP;
+	if (_pendingSelectedExec || _activeSelectedExec) return -ESTALE;
 	return 0;
 }
 
@@ -485,8 +487,7 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 	struct Preparation {
 		ProcessOperation operation;
 		std::string path;
-		ReadableObject image;
-		uint64_t size = 0;
+		std::shared_ptr<const ExecutableImage> image;
 		int error = 0;
 	};
 	// Copying and hashing a bounded image may block. The selected operation
@@ -505,15 +506,16 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 			PathSelection selected;
 			work->error = PathResolver(work->operation.context).resolve(work->path,
 				work->operation.credentials, {}, selected);
-			if (!work->error) work->error = work->operation.session->authority.prepareExecutable(selected.object,
-				work->operation.credentials, DSERVER_READONLY_FILESYSTEM_EXEC_IMAGE_LIMIT, work->image, work->size);
+			if (!work->error) work->error = work->operation.session->authority.prepareExecutableImage(selected.object,
+				work->operation.credentials, DSERVER_READONLY_FILESYSTEM_EXEC_IMAGE_LIMIT, work->image);
 		} catch (const std::bad_alloc&) { work->error = -ENOMEM; }
 		catch (const std::system_error& error) { work->error = error.code().value() > 0 ? -error.code().value() : -EIO; }
 		catch (...) { work->error = -EIO; }
 	});
 	if (result->error) return result->error;
 	auto admitted = std::make_shared<PreparedExec>();
-	admitted->image = std::make_shared<ReadableObject>(std::move(result->image));
+	admitted->executable = std::move(result->image);
+	admitted->image = admitted->executable->source();
 	admitted->session = result->operation.session;
 	admitted->thread = result->operation.thread;
 	admitted->threadIdentity = result->operation.threadIdentity;
@@ -532,7 +534,7 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 		// Swap without closing a previous caller-owned output under either
 		// native lock. candidate retires that old descriptor after unlock.
 		std::swap(image, candidate);
-		imageSize = result->size;
+		imageSize = _preparedExec->executable->payload().size;
 	}
 	return 0;
 }

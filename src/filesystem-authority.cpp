@@ -1011,6 +1011,17 @@ int FilesystemAuthority::accessRetained(const RecordedReference& object, const O
 }
 int FilesystemAuthority::prepareExecutable(const RecordedReference& object, const OperationCredentials& credentials,
 	uint64_t maximumSize, ReadableObject& output, uint64_t& imageSize) {
+	std::shared_ptr<const ExecutableImage> image;
+	int error = prepareExecutableImage(object, credentials, maximumSize, image);
+	if (error) return error;
+	ReadableObject candidate;
+	if ((error = ReadableObject::pin(image->source()->descriptor(), candidate))) return error;
+	output = std::move(candidate);
+	imageSize = image->payload().size;
+	return 0;
+}
+int FilesystemAuthority::prepareExecutableImage(const RecordedReference& object, const OperationCredentials& credentials,
+	uint64_t maximumSize, std::shared_ptr<const ExecutableImage>& output) {
 	if (!_state) return -EBADF;
 	return _state->perform([&] {
 		if (!maximumSize) return -EINVAL;
@@ -1033,8 +1044,12 @@ int FilesystemAuthority::prepareExecutable(const RecordedReference& object, cons
 		error = SealedPayload::capture(source, expected.size, expected.digest, maximumSize, candidate);
 		if (error) return error;
 		error = executablePreparationHeader(candidate, expected.size); if (error) return error;
-		output = std::move(candidate);
-		imageSize = expected.size;
+		// The source, record and payload are selected in the same authority
+		// transaction. No later path lookup or native stat can replace them.
+		auto held = std::make_shared<const ReadableObject>(std::move(candidate));
+		std::shared_ptr<const ExecutableImage> prepared(new ExecutableImage(std::move(held),
+			node->key, metadata, expected, ExecutablePrivilegePolicy::OrdinaryOnly));
+		output = std::move(prepared);
 		return 0;
 	});
 }

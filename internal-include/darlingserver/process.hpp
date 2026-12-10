@@ -194,12 +194,12 @@ namespace DarlingServer {
 		ExecAttemptID _execImageSequence = 0;
 		// A direct Mach-O attempt retains its opened source. Null retains the
 		// existing script/interpreter route without an image-identity claim.
-		std::unordered_map<ExecAttemptID, std::shared_ptr<Filesystem::ReadableObject>> _pendingExecAttempts;
+		std::unordered_map<ExecAttemptID, std::shared_ptr<const Filesystem::ReadableObject>> _pendingExecAttempts;
 		// A replacement has registered, but the loader has not completed its
 		// existing image policy and startup work. No candidate privilege is
 		// established here; ordinary saved-ID completion remains deferred.
 		ExecAttemptID _activeExecAttempt = 0;
-		std::shared_ptr<Filesystem::ReadableObject> _activeExecImage;
+		std::shared_ptr<const Filesystem::ReadableObject> _activeExecImage;
 		bool _execReplacementReady = false;
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
@@ -226,17 +226,28 @@ namespace DarlingServer {
 		// initial image. It never moves to a fork child or another Process.
 		std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
 		struct PreparedExec {
-			std::shared_ptr<Filesystem::ReadableObject> image;
+			std::shared_ptr<const Filesystem::ReadableObject> image;
+			std::shared_ptr<const Filesystem::ExecutableImage> executable;
 			std::shared_ptr<Filesystem::ProcessState> session;
 			std::weak_ptr<Thread> thread;
 			Filesystem::OperationCredentials credentials{};
 			uint64_t threadIdentity = 0, execSequence = 0, imageSequence = 0;
+			ExecAttemptID attempt = 0;
+			std::optional<dtape_exec_credential_plan_t> credentialPlan;
+			std::weak_ptr<const CodeSigning::Image> registeredImage;
+			uint64_t signingGeneration = 0;
 		};
 		// One unconsumed sealed source issued by this selected Process. A new
 		// successful preparation supersedes it; checkout consumes it exactly.
 		std::shared_ptr<PreparedExec> _preparedExec;
+		// These phase owners retain the same preparation and the same source
+		// already present in the existing pending/active image slots. There is
+		// no second descriptor registry or replacement pathname lookup.
+		std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec;
 		int _noteSelectedExecCheckout(Thread* thread, ExecAttemptID& attempt, int imageFD);
 		int _selectedExecAdmissionStatusLocked() const;
+		int _selectedExecCompletionStatusLocked(ExecAttemptID attempt) const;
+		int _applySelectedExecCredentialsLocked(ExecAttemptID attempt, bool& publish);
 		uint64_t _lastFilesystemAttachment = 0;
 		int _attachStartupFilesystem(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup);
 		int _captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const Filesystem::ProcessState>& output);
@@ -728,7 +739,9 @@ namespace DarlingServer {
 		 * @returns `false` if, under the `enforce` policy, the process may not register an image (a
 		 *          forked process, or one that already registered since it started).
 		 */
-		bool registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image);
+		bool registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image,
+			int sourceFD = -1, uint64_t imageOffset = 0, uint64_t observedGeneration = 0,
+			uint32_t observedPolicy = dserver_code_signing_policy_off);
 
 		/**
 		 * Sets and clears `CS_*` flags; the caller decides which ones may be changed.

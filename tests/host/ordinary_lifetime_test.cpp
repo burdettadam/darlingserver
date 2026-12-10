@@ -118,6 +118,7 @@ public:
 	std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
 	struct PreparedExec;
 	std::shared_ptr<PreparedExec> _preparedExec;
+	std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec;
 	LockProbe probe{&_rwlock};
 	class PendingRegistration {
 		friend class Process;

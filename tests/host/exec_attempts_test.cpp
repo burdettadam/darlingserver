@@ -262,6 +262,7 @@ namespace CodeSigning {
 static unsigned darlingFlagsKeptAcrossExec(unsigned flags) { return flags; }
 }
 namespace Filesystem {
+class ReadableObject;
 // This fixture observes exec sequencing. Actual managed table retirement is
 // covered with the same extracted completion body in process_filesystem_test.
 struct ProcessState { struct RetiredEntries {}; };
@@ -272,6 +273,11 @@ struct IOSurfaceRegistry {
 };
 struct Process: std::enable_shared_from_this<Process> {
     using ExecAttemptID = uint64_t;
+#if EXEC_AUTHORITY_EXECUTABLE
+    using ExecSource = const Filesystem::ReadableObject;
+#else
+    using ExecSource = Filesystem::ReadableObject;
+#endif
     enum class Architecture { Invalid, i386, x86_64, ARM32, ARM64, Native = x86_64 };
     std::shared_mutex _rwlock;
     int _nspid = 7;
@@ -296,16 +302,26 @@ struct Process: std::enable_shared_from_this<Process> {
     std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
     std::shared_ptr<const RetainedImageMemory> _imageMemory;
     std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
-    struct PreparedExec;
+    // Phase-owner declaration only. This fixture issues no authority metadata
+    // or selected credential plan; the selected completion seam stays closed.
+    struct PreparedExec {
+        ExecAttemptID attempt = 0;
+        std::shared_ptr<ExecSource> image;
+        std::shared_ptr<Filesystem::ProcessState> session;
+        bool credentialPlan = false;
+    };
     std::shared_ptr<PreparedExec> _preparedExec;
+    std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec;
     std::shared_ptr<FD> _pidfd;
     // Closed-condition seam only; this fixture creates no selected authority.
     bool selectedStartupFilesystem = false;
     bool _hasSelectedStartupFilesystemLocked() const noexcept { return selectedStartupFilesystem; }
+    int _selectedExecCompletionStatusLocked(ExecAttemptID) const { return -EOPNOTSUPP; }
+    int _applySelectedExecCredentialsLocked(ExecAttemptID, bool&) { return -EOPNOTSUPP; }
     void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries&) noexcept {}
 #if EXEC_IMAGE_PROTOCOL
-    std::unordered_map<ExecAttemptID, std::shared_ptr<Filesystem::ReadableObject>> _pendingExecAttempts;
-    std::shared_ptr<Filesystem::ReadableObject> _activeExecImage;
+    std::unordered_map<ExecAttemptID, std::shared_ptr<ExecSource>> _pendingExecAttempts;
+    std::shared_ptr<ExecSource> _activeExecImage;
 #else
     std::unordered_set<ExecAttemptID> _pendingExecAttempts;
 #endif
@@ -1252,7 +1268,7 @@ struct ImageFiles {
     }
 };
 
-static std::shared_ptr<Filesystem::ReadableObject> pendingImage(Process& process, Process::ExecAttemptID attempt) {
+static std::shared_ptr<const Filesystem::ReadableObject> pendingImage(Process& process, Process::ExecAttemptID attempt) {
 #if EXEC_IMAGE_PROTOCOL
     auto found = process._pendingExecAttempts.find(attempt);
     return found == process._pendingExecAttempts.end() ? nullptr : found->second;
@@ -1262,7 +1278,7 @@ static std::shared_ptr<Filesystem::ReadableObject> pendingImage(Process& process
 #endif
 }
 
-static std::shared_ptr<Filesystem::ReadableObject> activeImage(Process& process) {
+static std::shared_ptr<const Filesystem::ReadableObject> activeImage(Process& process) {
 #if EXEC_IMAGE_PROTOCOL
     return process._activeExecImage;
 #else
@@ -1271,7 +1287,7 @@ static std::shared_ptr<Filesystem::ReadableObject> activeImage(Process& process)
 #endif
 }
 
-static bool originalBytes(const std::shared_ptr<Filesystem::ReadableObject>& image) {
+static bool originalBytes(const std::shared_ptr<const Filesystem::ReadableObject>& image) {
     if (!image) return false;
     char bytes[16]{};
     size_t count = 0;
@@ -1312,7 +1328,7 @@ static void imageIdentityAndCompletion() {
         (fcntl(held->descriptor(), F_GETFD) & FD_CLOEXEC) && fcntl(caller, F_GETFL) == flags,
         "checkout pins the actual readable source independently of its borrowed descriptor");
     const int heldFD = held ? held->descriptor() : -1;
-    std::weak_ptr<Filesystem::ReadableObject> lifetime = held;
+    std::weak_ptr<const Filesystem::ReadableObject> lifetime = held;
     held.reset();
     int reused = files.first.extract();
     close(reused);
@@ -1414,8 +1430,8 @@ static void imageRetirementAndRPC() {
     Process::ExecAttemptID first = 0, second = 0;
     begin(*fixture.process, first, files.first.fd());
     begin(*fixture.process, second, files.second.fd());
-    std::weak_ptr<Filesystem::ReadableObject> firstLife = pendingImage(*fixture.process, first);
-    std::weak_ptr<Filesystem::ReadableObject> secondLife = pendingImage(*fixture.process, second);
+    std::weak_ptr<const Filesystem::ReadableObject> firstLife = pendingImage(*fixture.process, first);
+    std::weak_ptr<const Filesystem::ReadableObject> secondLife = pendingImage(*fixture.process, second);
     auto firstObject = firstLife.lock();
     const int firstFD = firstObject ? firstObject->descriptor() : -1;
     firstObject.reset();
@@ -1578,7 +1594,7 @@ static void acknowledgedImageRetirement() {
     ImageFiles files;
     Fixture fixture;
     Attempt attempt(fixture, true, files.first.fd());
-    std::weak_ptr<Filesystem::ReadableObject> life = pendingImage(*fixture.process, attempt.id);
+    std::weak_ptr<const Filesystem::ReadableObject> life = pendingImage(*fixture.process, attempt.id);
     auto image = life.lock();
     const int heldFD = image ? image->descriptor() : -1;
     image.reset();

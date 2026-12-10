@@ -27,6 +27,7 @@ void dtape_task_release(dtape_task_t*);
 
 namespace DarlingServer {
 class StartupFilesystem;
+namespace CodeSigning { struct Image; }
 using EternalID = uint64_t;
 constexpr EternalID EternalIDInvalid = std::numeric_limits<EternalID>::max();
 class Process: public std::enable_shared_from_this<Process> {
@@ -44,6 +45,7 @@ public:
 	enum class ForkCheckinState { NotForkChild, Pending, Complete };
 	ForkCheckinState _forkCheckinState = ForkCheckinState::NotForkChild;
 	bool _execReplacementReady = false;
+	dserver_cs_state_t _csState{};
 	unsigned execNotifications = 0;
 	std::shared_ptr<Filesystem::ReadableObject> _activeExecImage;
 	std::unordered_map<uint64_t, unsigned> _pendingExecAttempts;
@@ -269,4 +271,8 @@ public:
 		return error ? error : operation.session->authority.read(object, 0, 100, output);
 	}
 };
+
+// The ordinary component adapter has no selected image/signing admission.
+inline int Process::_selectedExecCompletionStatusLocked(ExecAttemptID) const { return -EOPNOTSUPP; }
+inline int Process::_applySelectedExecCredentialsLocked(ExecAttemptID, bool&) { return -EOPNOTSUPP; }
 }

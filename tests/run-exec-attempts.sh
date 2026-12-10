@@ -16,6 +16,7 @@ fi
 protocol=0
 image_protocol=0
 managed_checkout=0
+authority_executable=0
 readable_object=0
 cancel_protocol=0
 if grep -q 'int DarlingServer::Process::beginExecReplacement(' "$source_root/src/process.cpp"; then
@@ -32,6 +33,9 @@ if grep -q '_activeExecImage' "$source_root/src/process.cpp"; then
 fi
 if grep -q 'int DarlingServer::Process::_noteSelectedExecCheckout(' "$source_root/src/process.cpp"; then
     managed_checkout=1
+fi
+if grep -q 'int DarlingServer::Process::_selectedExecCompletionStatusLocked(' "$source_root/src/process.cpp"; then
+    authority_executable=1
 fi
 if grep -q 'int DarlingServer::Process::cancelExecCheckout(' "$source_root/src/process.cpp"; then
     cancel_protocol=1
@@ -57,7 +61,7 @@ set -- -DEXEC_CANCEL_PROTOCOL="$cancel_protocol" -std=c++17 -g -O1 -Wall -Wextra
     -Wno-unused-function -pthread -DEXEC_PROCESS_INC=\""$work/process.inc"\" \
     -DEXEC_CHECKOUT_INC=\""$work/checkout.inc"\" -DEXEC_PROTOCOL="$protocol" \
     -DEXEC_IMAGE_PROTOCOL="$image_protocol" -DEXEC_READABLE_OBJECT="$readable_object" \
-    -DEXEC_MANAGED_CHECKOUT="$managed_checkout"
+    -DEXEC_MANAGED_CHECKOUT="$managed_checkout" -DEXEC_AUTHORITY_EXECUTABLE="$authority_executable"
 if [ "$readable_object" = 1 ]; then
     set -- "$@" -I"$source_root/internal-include" \
         "$source_root/src/readable-object.cpp" "$source_root/src/filesystem-object.cpp" \

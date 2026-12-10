@@ -193,6 +193,55 @@ bool dtape_task_is_tainted(dtape_task_t* task) {
 	return tainted;
 }
 
+static bool exec_metadata_valid(uint32_t uid, uint32_t gid, uint32_t mode,
+	dtape_exec_credential_policy_t policy) {
+	if (uid == UINT32_MAX || gid == UINT32_MAX || (mode & ~07777u)) return false;
+	if (policy == dtape_exec_credential_policy_ordinary) return !(mode & 06000u);
+	return policy == dtape_exec_credential_policy_trusted_set_id;
+}
+
+bool dtape_task_plan_exec_credentials_locked(dtape_task_t* task, uint32_t uid,
+	uint32_t gid, uint32_t mode, dtape_exec_credential_policy_t policy,
+	dtape_exec_credential_plan_t* plan) {
+	if (!task || !plan || !exec_metadata_valid(uid, gid, mode, policy)) return false;
+	const dtape_exec_credential_plan_t candidate = {
+		.before = task->credentials,
+		.executable_uid = uid,
+		.executable_gid = gid,
+		.executable_mode = mode,
+		.policy = policy,
+		.before_tainted = task->credentials_tainted,
+	};
+	*plan = candidate;
+	return true;
+}
+
+bool dtape_task_apply_exec_credentials_locked(dtape_task_t* task,
+	const dtape_exec_credential_plan_t* plan, bool* publish) {
+	if (publish) *publish = false;
+	if (!task || !plan || !publish || !exec_metadata_valid(plan->executable_uid,
+		plan->executable_gid, plan->executable_mode, plan->policy)) return false;
+	if (credentials_differ(&task->credentials, &plan->before) ||
+		task->credentials_tainted != plan->before_tainted) return false;
+
+	dtape_credentials_t next = task->credentials;
+	if (plan->executable_mode & 04000u) next.effective_uid = plan->executable_uid;
+	if (plan->executable_mode & 02000u) next.effective_gid = plan->executable_gid;
+	// Executable mode processing changes effective IDs only, then records
+	// them as saved IDs. Real IDs and Process-owned groups remain unchanged.
+	// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/execve.2.html
+	next.saved_uid = next.effective_uid;
+	next.saved_gid = next.effective_gid;
+	// Keep ordinary exec's established sticky-taint behavior. A trusted
+	// executable identity change taints the new image; a reset needs a
+	// separately established clean-exec policy, never merely equal IDs.
+	task->credentials_tainted |= next.effective_uid != task->credentials.effective_uid ||
+		next.effective_gid != task->credentials.effective_gid;
+	task->credentials = next;
+	*publish = update_token_ids(task);
+	return true;
+}
+
 void dtape_task_credentials_on_exec_locked(dtape_task_t* task) {
 	// execve preserves real IDs and records the resulting effective IDs as saved
 	// IDs: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/execve.2.html

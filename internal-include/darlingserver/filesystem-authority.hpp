@@ -24,6 +24,29 @@ struct ImmutablePayload {
 	std::array<uint8_t, 32> digest{};
 };
 
+enum class ExecutablePrivilegePolicy : uint8_t { OrdinaryOnly = 1 };
+
+// One authority-issued image and the installation record that authorized it.
+// Only immutable executable preparation can construct this owner. Native file
+// ownership never supplies these guest IDs, mode bits or content identity.
+class ExecutableImage {
+	friend class FilesystemAuthority;
+	std::shared_ptr<const ReadableObject> _source;
+	Records::Key _key;
+	Records::Metadata _metadata;
+	ImmutablePayload _payload;
+	ExecutablePrivilegePolicy _policy;
+	ExecutableImage(std::shared_ptr<const ReadableObject> source, Records::Key key,
+		Records::Metadata metadata, ImmutablePayload payload, ExecutablePrivilegePolicy policy):
+		_source(std::move(source)), _key(std::move(key)), _metadata(metadata), _payload(payload), _policy(policy) {}
+public:
+	const std::shared_ptr<const ReadableObject>& source() const noexcept { return _source; }
+	const Records::Key& key() const noexcept { return _key; }
+	const Records::Metadata& metadata() const noexcept { return _metadata; }
+	const ImmutablePayload& payload() const noexcept { return _payload; }
+	ExecutablePrivilegePolicy policy() const noexcept { return _policy; }
+};
+
 // Internal inputs only. A later authenticated adapter must sample Process
 // credentials before acquiring the volume lock. No RPC accepts this struct.
 struct OperationCredentials {
@@ -247,6 +270,11 @@ public:
 	// set-ID images remain unsupported. No execution or credential grant occurs.
 	int prepareExecutable(const RecordedReference& object, const OperationCredentials& credentials,
 		uint64_t maximumSize, ReadableObject& output, uint64_t& imageSize);
+	// The Process adapter keeps the image and metadata together through the
+	// exact checkout and replacement. Only OrdinaryOnly is issued; set-ID
+	// activation requires a separate complete loader and privilege contract.
+	int prepareExecutableImage(const RecordedReference& object, const OperationCredentials& credentials,
+		uint64_t maximumSize, std::shared_ptr<const ExecutableImage>& output);
 	// Rechecks the directory, final permissions and expected identity under one
 	// volume lock. A different managed leaf returns ESTALE without poisoning;
 	// a missing name returns ENOENT. No descriptor or cached grant is exported.

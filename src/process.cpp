@@ -512,7 +512,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	// These owners outlive both native locks. Construction and final release
 	// may wait in duct-tape, so neither runs while a Process/Thread lock is held.
 	std::shared_ptr<Thread> mainThread;
-	std::shared_ptr<Filesystem::ReadableObject> sourceImage;
+	std::shared_ptr<const Filesystem::ReadableObject> sourceImage;
 	std::shared_ptr<const RetainedImageMemory> retiredMemory;
 	std::shared_ptr<const RetainedImageMemory> replacementMemory;
 	std::shared_ptr<ReplacementImageMemoryCapture> memoryCapture;
@@ -541,9 +541,14 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	if (processIdentity != eternalID()) return -ESRCH;
 	if (!fromMainThread) return -EPERM;
 	if (_activeExecAttempt != 0) return -EBUSY;
+	if (_activeSelectedExec) return -ESTALE;
 	auto pending = _pendingExecAttempts.find(attempt);
 	if (pending == _pendingExecAttempts.end()) return -ESTALE;
 	sourceImage = pending->second;
+	if (_hasSelectedStartupFilesystemLocked() &&
+		(!_pendingSelectedExec || _pendingSelectedExec->attempt != attempt ||
+		_pendingSelectedExec->image != sourceImage || !_pendingSelectedExec->credentialPlan ||
+		_pendingSelectedExec->session != _developmentFilesystem)) return -ESTALE;
 	auto mainEntry = _threads.find(_nspid);
 	if (mainEntry == _threads.end() || !(mainThread = mainEntry->second.lock())) return -ESRCH;
 	lock.unlock();
@@ -565,7 +570,12 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	std::lock(lock, threadLock);
 	if (_dead || !_dtapeTask || mainThread->_dead || !mainThread->_dtapeThread) return -ESRCH;
 	if (_activeExecAttempt != 0) return -EBUSY;
+	if (_activeSelectedExec) return -ESTALE;
 	if (_pendingExecAttempts.find(attempt) == _pendingExecAttempts.end()) return -ESTALE;
+	if (_hasSelectedStartupFilesystemLocked() &&
+		(!_pendingSelectedExec || _pendingSelectedExec->attempt != attempt ||
+		_pendingSelectedExec->image != sourceImage || !_pendingSelectedExec->credentialPlan ||
+		_pendingSelectedExec->session != _developmentFilesystem)) return -ESTALE;
 	mainEntry = _threads.find(_nspid);
 	if (mainEntry == _threads.end() || mainEntry->second.lock() != mainThread) return -ESRCH;
 
@@ -574,6 +584,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	_activeExecAttempt = attempt;
 	_execImageSequence = attempt;
 	_activeExecImage = std::move(sourceImage);
+	_activeSelectedExec = std::move(_pendingSelectedExec);
 	_execReplacementReady = false;
 	_pendingExecAttempts.swap(retiredAttempts);
 	retiredMemory = std::move(_imageMemory);
@@ -774,12 +785,44 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	return 0;
 };
 
+int DarlingServer::Process::_selectedExecCompletionStatusLocked(ExecAttemptID attempt) const {
+	const auto& selected = _activeSelectedExec;
+	if (!_hasSelectedStartupFilesystemLocked() || !selected || selected->attempt != attempt ||
+		_activeExecAttempt != attempt || _execImageSequence != attempt ||
+		selected->session != _developmentFilesystem || selected->image != _activeExecImage ||
+		!selected->executable || selected->executable->source() != _activeExecImage ||
+		!selected->credentialPlan) return -ESTALE;
+	const auto& metadata = selected->executable->metadata();
+	const auto& plan = *selected->credentialPlan;
+	// This route still admits ordinary execution only. Keeping metadata and a
+	// future-capable credential plan does not activate executable privilege.
+	if (selected->executable->policy() != Filesystem::ExecutablePrivilegePolicy::OrdinaryOnly ||
+		(metadata.mode & 06000) || plan.policy != dtape_exec_credential_policy_ordinary) return -EOPNOTSUPP;
+	if (plan.executable_uid != metadata.uid || plan.executable_gid != metadata.gid ||
+		plan.executable_mode != metadata.mode) return -ESTALE;
+	// A valid flag from another registration is not this source's completion.
+	// The exact source was matched at registration under this generation.
+	if (_csState.code_signing_policy != dserver_code_signing_policy_enforce ||
+		_csState.status != dserver_cs_status_valid || !(_csState.flags & CS_VALID) || !_csImage ||
+		selected->signingGeneration != _csState.generation ||
+		selected->registeredImage.owner_before(_csImage) || _csImage.owner_before(selected->registeredImage))
+		return -EPERM;
+	return 0;
+};
+
+int DarlingServer::Process::_applySelectedExecCredentialsLocked(ExecAttemptID attempt, bool& publish) {
+	if (int error = _selectedExecCompletionStatusLocked(attempt)) return error;
+	return dtape_task_apply_exec_credentials_locked(_dtapeTask, &*_activeSelectedExec->credentialPlan,
+		&publish) ? 0 : -ESTALE;
+};
+
 int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt) {
 	std::unique_ptr<Filesystem::ProcessState::RetiredEntries> retiredFilesystem;
 	for (;;) {
 		std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)> task(nullptr, dtape_task_release);
-		std::shared_ptr<Filesystem::ReadableObject> retiredImage;
-		bool completed = false;
+		std::shared_ptr<const Filesystem::ReadableObject> retiredImage;
+		std::shared_ptr<PreparedExec> retiredSelected;
+		bool completed = false, selected = false, publish = false;
 		{
 			std::unique_lock lock(_rwlock);
 			if (_dead || !_dtapeTask) return -ESRCH;
@@ -790,6 +833,10 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 			if (_hasSelectedStartupFilesystemLocked() &&
 				(!_imageMemory || !_imageMemory->matches(processIdentity, _execImageSequence) ||
 				_execImageSequence != attempt)) return -ESTALE;
+			selected = _hasSelectedStartupFilesystemLocked();
+			if (selected) {
+				if (int error = _selectedExecCompletionStatusLocked(attempt)) return error;
+			}
 			if (_developmentFilesystem && !retiredFilesystem) {
 				lock.unlock();
 				try { retiredFilesystem = std::make_unique<Filesystem::ProcessState::RetiredEntries>(); }
@@ -799,21 +846,33 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 			dtape_task_retain(_dtapeTask);
 			task.reset(_dtapeTask);
 			if (dtape_task_try_lock_credentials(task.get())) {
-				// Only the existing documented ordinary exec saved-ID effect.
-				// Trusted executable ownership and set-ID activation are separate.
-				dtape_task_credentials_on_exec_locked(task.get());
+				if (selected) {
+					int error = _applySelectedExecCredentialsLocked(attempt, publish);
+					if (error) {
+						dtape_task_unlock_credentials(task.get());
+						return error;
+					}
+				} else {
+					// Legacy completion retains its existing ordinary saved-ID effect.
+					dtape_task_credentials_on_exec_locked(task.get());
+				}
 				if (retiredFilesystem) _completeDevelopmentFilesystemExecLocked(*retiredFilesystem);
 				_activeExecAttempt = 0;
 				retiredImage = std::move(_activeExecImage);
+				retiredSelected = std::move(_activeSelectedExec);
 				_execReplacementReady = false;
 				dtape_task_unlock_credentials(task.get());
 				completed = true;
 			}
 		}
 		if (!completed) {
+			// Selected completion cannot suspend with these retirement owners
+			// on the caller's discardable stack. The exact attempt stays active.
+			if (selected) return -EAGAIN;
 			dtape_task_wait_for_credentials(task.get());
 			continue;
 		}
+		if (publish) dtape_task_publish_credentials(task.get());
 		_notifyListeningKqchannels(NOTE_EXEC, 0);
 		return 0;
 	}
@@ -822,7 +881,7 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, ExecAttemptID& attempt, int imageFD) {
 	if (!selectedThread || imageFD < 0) return -EINVAL;
 	std::shared_ptr<Thread> thread;
-	std::shared_ptr<PreparedExec> prepared, retiredPreparation;
+	std::shared_ptr<PreparedExec> prepared;
 	Filesystem::ReadableObject presented;
 	{
 		std::shared_lock lock(_rwlock);
@@ -832,7 +891,10 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 			return -EPERM;
 		prepared = _preparedExec;
 	}
-	if (!prepared || !prepared->image) return -ESTALE;
+	if (!prepared || !prepared->image || !prepared->executable ||
+		prepared->image != prepared->executable->source()) return -ESTALE;
+	if (prepared->executable->policy() != Filesystem::ExecutablePrivilegePolicy::OrdinaryOnly ||
+		(prepared->executable->metadata().mode & 06000)) return -EOPNOTSUPP;
 	int error = Filesystem::ReadableObject::pin(imageFD, presented);
 	if (error) return error;
 	bool matches = false;
@@ -868,10 +930,18 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 			ids.real_gid != admitted.realGid || ids.effective_gid != admitted.effectiveGid ||
 			_groups != admitted.supplementaryGroups) error = -ESTALE;
 		else {
-			_pendingExecAttempts.swap(candidate);
-			_lastExecAttempt = next;
-			retiredPreparation = std::move(_preparedExec);
-			attempt = next;
+			const auto& metadata = prepared->executable->metadata();
+			dtape_exec_credential_plan_t plan{};
+			if (!dtape_task_plan_exec_credentials_locked(_dtapeTask, metadata.uid, metadata.gid,
+				metadata.mode, dtape_exec_credential_policy_ordinary, &plan)) error = -EINVAL;
+			else {
+				prepared->credentialPlan = plan;
+				prepared->attempt = next;
+				_pendingExecAttempts.swap(candidate);
+				_lastExecAttempt = next;
+				_pendingSelectedExec = std::move(_preparedExec);
+				attempt = next;
+			}
 		}
 		dtape_task_unlock_credentials(_dtapeTask);
 	}
@@ -920,14 +990,18 @@ int DarlingServer::Process::noteExecCheckout(ExecAttemptID& attempt, int imageFD
 
 void DarlingServer::Process::noteExecFailed(ExecAttemptID attempt) {
 	decltype(_pendingExecAttempts)::node_type retired;
+	std::shared_ptr<PreparedExec> retiredSelected;
 	{
 		std::unique_lock lock(_rwlock);
 		retired = _pendingExecAttempts.extract(attempt);
+		if (_pendingSelectedExec && _pendingSelectedExec->attempt == attempt)
+			retiredSelected = std::move(_pendingSelectedExec);
 	}
 };
 
 int DarlingServer::Process::cancelExecCheckout(uint64_t processIdentity, ExecAttemptID attempt) {
 	decltype(_pendingExecAttempts)::node_type retired;
+	std::shared_ptr<PreparedExec> retiredSelected;
 	{
 		std::unique_lock lock(_rwlock);
 		if (_dead || !_dtapeTask) return -ESRCH;
@@ -939,6 +1013,8 @@ int DarlingServer::Process::cancelExecCheckout(uint64_t processIdentity, ExecAtt
 		// only that this issued ID is absent from the pending set; it makes
 		// no claim that native exec returned or that an older image can resume.
 		retired = _pendingExecAttempts.extract(attempt);
+		if (_pendingSelectedExec && _pendingSelectedExec->attempt == attempt)
+			retiredSelected = std::move(_pendingSelectedExec);
 	}
 	// Object destruction can close descriptors. Keep it outside the native
 	// Process lock and finish it before the caller sends its acknowledgement.
@@ -1784,8 +1860,40 @@ std::shared_ptr<const DarlingServer::CodeSigning::Image> DarlingServer::Process:
 	return _csImage;
 };
 
-bool DarlingServer::Process::registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image) {
+bool DarlingServer::Process::registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image,
+	int sourceFD, uint64_t imageOffset, uint64_t observedGeneration, uint32_t observedPolicy) {
+	std::shared_ptr<PreparedExec> selected;
+	ExecAttemptID attempt = 0;
+	{
+		std::shared_lock lock(_rwlock);
+		if (_dead || !image) return false;
+		if (_hasSelectedStartupFilesystemLocked() && _activeExecAttempt) {
+			selected = _activeSelectedExec;
+			attempt = _activeExecAttempt;
+			if (!selected || !selected->executable || selected->attempt != attempt ||
+				selected->session != _developmentFilesystem || selected->image != _activeExecImage ||
+				selected->executable->source() != _activeExecImage || _execImageSequence != attempt ||
+				!_execReplacementReady || sourceFD < 0 || imageOffset != 0 ||
+				observedPolicy != dserver_code_signing_policy_enforce ||
+				_csState.code_signing_policy != observedPolicy || _csState.generation != observedGeneration)
+				return false;
+		}
+	}
+	if (selected) {
+		bool matches = false;
+		if (selected->image->matches(sourceFD, matches) || !matches) return false;
+	}
 	std::unique_lock lock(_rwlock);
+	if (_dead) return false;
+	if (selected) {
+		if (!_hasSelectedStartupFilesystemLocked() || _activeSelectedExec != selected ||
+			_activeExecAttempt != attempt || _execImageSequence != attempt || !_execReplacementReady ||
+			selected->session != _developmentFilesystem || _activeExecImage != selected->image ||
+			_csState.generation != observedGeneration || _csState.code_signing_policy != observedPolicy)
+			return false;
+	} else if (_hasSelectedStartupFilesystemLocked() && _activeExecAttempt) {
+		return false;
+	}
 
 	// registering once per exec only matters when a code signing policy is in effect
 	if (!image || (!_csMayRegister && _csState.code_signing_policy == dserver_code_signing_policy_enforce)) {
@@ -1804,6 +1912,10 @@ bool DarlingServer::Process::registerCodeSigningImage(std::shared_ptr<const Code
 	_csState.generation = generation;
 	_csState.darling_flags = (image->state.darling_flags & DSERVER_CS_TRUST_STORE) | kept;
 	_csImage = (image->state.status == dserver_cs_status_valid) ? image : nullptr;
+	if (selected) {
+		selected->registeredImage = image;
+		selected->signingGeneration = generation;
+	}
 
 	return true;
 };
@@ -1985,11 +2097,12 @@ void DarlingServer::Process::notifyDead() {
 	decltype(_threads) threads;
 	decltype(_kqchannels) retiredChannels;
 	decltype(_pendingExecAttempts) retiredAttempts;
-	std::shared_ptr<Filesystem::ReadableObject> retiredImage;
+	std::shared_ptr<const Filesystem::ReadableObject> retiredImage;
 	std::shared_ptr<Filesystem::ProcessState> retiredFilesystem;
 	std::shared_ptr<const RetainedImageMemory> retiredMemory;
 	std::shared_ptr<ReplacementImageMemoryCapture> retiredMemoryCapture;
 	std::shared_ptr<PreparedExec> retiredPreparation;
+	std::shared_ptr<PreparedExec> retiredPendingSelected, retiredActiveSelected;
 	struct ReleaseOnExit {
 		std::unique_ptr<PreparedKernelWork> work;
 		~ReleaseOnExit() { Thread::postKernelCleanup(std::move(work)); }
@@ -2016,6 +2129,8 @@ void DarlingServer::Process::notifyDead() {
 		retiredMemory = std::move(_imageMemory);
 		retiredMemoryCapture = std::move(_replacementImageMemoryCapture);
 		retiredPreparation = std::move(_preparedExec);
+		retiredPendingSelected = std::move(_pendingSelectedExec);
+		retiredActiveSelected = std::move(_activeSelectedExec);
 		_execReplacementReady = false;
 		// A dead Process cannot accept a new Thread. Transfer the weak map
 		// without allocating; delayed Thread destructors accept retired slots.

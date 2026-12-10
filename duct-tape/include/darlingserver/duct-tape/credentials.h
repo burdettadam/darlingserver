@@ -63,6 +63,47 @@ dtape_credential_status_t dtape_task_credentials_locked(dtape_task_t* task, uint
 	uint32_t first, uint32_t second, dtape_credentials_t* credentials, bool* publish);
 void dtape_task_publish_credentials(dtape_task_t* task);
 
+// Internal executable policy, selected only from an authority-issued image.
+// Ordinary execution refuses set-ID mode bits; it never ignores them. The
+// trusted set-ID policy is reserved for a complete loader/identity contract,
+// not a guest credential operation or a property of a caller-supplied FD.
+typedef enum dtape_exec_credential_policy {
+	dtape_exec_credential_policy_ordinary,
+	dtape_exec_credential_policy_trusted_set_id,
+} dtape_exec_credential_policy_t;
+
+// Retain this value beside the exact executable source that supplied the
+// installation metadata. It is neither a wire format nor execution authority
+// by itself. The baseline prevents applying a plan to a different credential
+// state, including after a replacement task inherits the predecessor's IDs.
+typedef struct dtape_exec_credential_plan {
+	dtape_credentials_t before;
+	uint32_t executable_uid;
+	uint32_t executable_gid;
+	uint32_t executable_mode;
+	dtape_exec_credential_policy_t policy;
+	bool before_tainted;
+} dtape_exec_credential_plan_t;
+
+// Snapshot a plan without changing the task. UID/GID and permission bits must
+// come from the retained executable's trusted guest installation metadata.
+// Both operations require the caller to retain task and hold its credential
+// lock; neither allocates, waits, publishes tokens or changes native IDs/groups.
+// Invalid metadata/policy leaves plan unchanged and returns false.
+bool dtape_task_plan_exec_credentials_locked(dtape_task_t* task, uint32_t uid,
+	uint32_t gid, uint32_t mode, dtape_exec_credential_policy_t policy,
+	dtape_exec_credential_plan_t* plan);
+
+// Apply only after successful image/loader completion with the source binding
+// still retained. A changed six-ID/taint baseline or invalid plan returns false
+// without changing task state. Real IDs and supplementary groups are preserved;
+// resulting effective IDs become saved IDs. Ordinary exec keeps known taint;
+// an executable effective-ID change adds taint. No clean-exec reset is inferred.
+// publish is set false on failure; publish changed tokens after releasing task
+// and Process locks, using dtape_task_publish_credentials().
+bool dtape_task_apply_exec_credentials_locked(dtape_task_t* task,
+	const dtape_exec_credential_plan_t* plan, bool* publish);
+
 // Call only after a guest exec has succeeded and any set-ID transition is complete.
 // Failed exec attempts leave the saved IDs unchanged.
 void dtape_task_credentials_on_exec(dtape_task_t* task);

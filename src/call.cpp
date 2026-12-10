@@ -3091,10 +3091,12 @@ void DarlingServer::Call::CsRegisterImage::processCall() {
 		if (auto process = thread->process()) {
 			// read before anything is recorded; the descriptor stays ours (and is closed with the call).
 			// pages and the CMS signature are only checked when the process's policy asks for it.
-			auto policy = process->codeSigningState().code_signing_policy;
+			auto observed = process->codeSigningState();
+			auto policy = observed.code_signing_policy;
 			auto image = std::make_shared<CodeSigning::Image>(CodeSigning::verifyImage(_body.image, _body.image_offset, CodeSigning::checksForPolicy(policy), trustStoreContains));
 
-			if (!process->registerCodeSigningImage(image)) {
+			if (!process->registerCodeSigningImage(image, _body.image, _body.image_offset,
+				observed.generation, observed.code_signing_policy)) {
 				code = -EPERM;
 			} else {
 				flags = image->state.flags;
