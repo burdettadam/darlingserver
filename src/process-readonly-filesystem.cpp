@@ -202,11 +202,12 @@ int Process::createNativePipe(const std::shared_ptr<Thread>& thread, FD& reader,
 	catch (const std::system_error& error) { status = error.code().value() > 0 ? -error.code().value() : -EIO; }
 	catch (...) { status = -EIO; }
 	DevelopmentHandle internal;
-	status = _completeDevelopmentHandle(operation, slot, serial, {}, {}, true, status, internal, {}, std::move(nativePipe));
+	status = _completeDevelopmentHandle(operation, slot, serial, {}, {}, false, status, internal, {}, std::move(nativePipe));
 	if (status) return status;
 	// Only the O_PATH identity remains in the Process table. There is no
 	// reader/writer monitor and no claim that HUP identifies the last inode
-	// reference. This bounded slot is retired with the Process/image.
+	// reference. This bounded slot survives selected exec and is retired with
+	// the Process; closing either native alias does not retain an endpoint here.
 	reader = std::move(pendingReader);
 	writer = std::move(pendingWriter);
 	return 0;
@@ -268,10 +269,11 @@ int Process::_readonlyFilesystemOpen(const std::shared_ptr<Thread>& thread, cons
 	catch (const std::length_error&) { status = -EOVERFLOW; }
 
 	DevelopmentHandle internal;
-	// Every managed image completion retires transport leases. Native aliases'
-	// individual CLOEXEC bits are not a promise of transport exec inheritance.
+	// The returned alias starts CLOEXEC; the client can set its own descriptor
+	// flag or duplicate it. The shared lease survives selected exec while any
+	// writer remains, and its existing monitor retires the final-writer close.
 	status = _completeDevelopmentHandle(operation, slot, serial, std::move(opened), std::move(description),
-		true, status, internal, lease);
+		false, status, internal, lease);
 	if (status) return status;
 	writer = std::move(pendingWriter);
 	metadata = descriptorMetadata(recorded);
@@ -380,7 +382,7 @@ int Process::_readonlyFilesystemOpenNode(const std::shared_ptr<Thread>& thread, 
 	catch (const std::length_error&) { status = -EOVERFLOW; }
 	DevelopmentHandle internal;
 	status = _completeDevelopmentHandle(operation, slot, serial, std::move(opened), std::move(description),
-		true, status, internal, lease, {}, std::move(directoryDescription));
+		false, status, internal, lease, {}, std::move(directoryDescription));
 	if (status) return status;
 	writer = std::move(pendingWriter);
 	metadata = descriptorMetadata(recorded);

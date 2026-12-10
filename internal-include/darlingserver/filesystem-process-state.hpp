@@ -29,16 +29,19 @@ class ProcessState {
 	static constexpr size_t maximumThreadDirectories = 64;
 	struct Entry {
 		uint64_t serial = 0;
+		// closeOnExec belongs only to a DevelopmentHandle. Transport aliases
+		// carry independent native FD_CLOEXEC bits outside this shared entry.
 		bool reserved = false, closeOnExec = false;
 		RecordedReference object;
 		std::shared_ptr<RegularOpenDescription> description;
 		std::shared_ptr<DirectoryOpenDescription> directoryDescription;
 		// Present only for a selected readonly RPC lease. Its kernel aliases
-		// share this single entry; it is never named by DevelopmentHandle.
+		// share this single entry across selected exec; it is never named by
+		// DevelopmentHandle. Last-writer HUP, not image replacement, reaps it.
 		std::shared_ptr<ReadonlyDescriptorLease> lease;
 		// Server-created native pipes share the bounded reservation table, but
 		// carry no filesystem grant or development handle. One identity pin is
-		// retained until Process/image retirement, even after endpoint close.
+		// retained until Process retirement, even after exec or endpoint close.
 		std::shared_ptr<NativePipe> nativePipe;
 		uint32_t nativePipeAccess = NativePipe::readAccess | NativePipe::writeAccess;
 	};

@@ -98,9 +98,18 @@ int DarlingServer::Process::installDevelopmentForkFilesystem(ForkReservation::Co
 
 void DarlingServer::Process::_completeDevelopmentFilesystemExecLocked(ProcessState::RetiredEntries& retired) noexcept {
 	if (!_developmentFilesystem) return;
+	const bool selected = _hasSelectedStartupFilesystemLocked();
 	for (size_t index = 0; index < _developmentFilesystem->handles.size(); ++index) {
 		auto& entry = _developmentFilesystem->handles[index];
-		if (entry.closeOnExec || entry.reserved || entry.lease || entry.nativePipe) {
+		const bool transport = entry.lease || entry.nativePipe;
+		// Transport entries name shared kernel objects, not descriptor numbers.
+		// Native exec has already applied CLOEXEC to each client alias. Keep
+		// the selected entry, description and cursor for surviving aliases;
+		// the existing last-writer monitor reaps managed leases independently.
+		// Native pipe identity pins contain no endpoint and live with Process.
+		// Internal development handles retain their separate entry flag, and
+		// a development-only transport fixture gains no selected inheritance.
+		if (entry.reserved || (transport ? !selected : entry.closeOnExec)) {
 			std::swap(retired.handles[index], entry);
 		}
 	}
@@ -248,9 +257,11 @@ int DarlingServer::Process::_filesystemPublicationStatusLocked(const ProcessOper
 int DarlingServer::Process::_readonlyFilesystemPublicationStatusLocked(const ProcessOperation& operation) const {
 	if (int error = _filesystemPublicationStatusLocked(operation); error) return error;
 	if (!operation.session->startupIdentity) return -EOPNOTSUPP;
-	// This transport has no fork or exec inheritance contract. A canceled
-	// checkout also leaves a new epoch; it must not revive an old lease route.
-	if (_forkCheckinState != ForkCheckinState::NotForkChild || _lastExecAttempt != 0) return -EOPNOTSUPP;
+	// A completed exec retains this Process's selected namespace and transport
+	// entries. The checks above require the operation's exact admission epoch
+	// and current image, including after a canceled checkout; an earlier
+	// admitted operation cannot become valid again. Fork remains unsupported.
+	if (_forkCheckinState != ForkCheckinState::NotForkChild) return -EOPNOTSUPP;
 	if (operation.lease) {
 		for (const auto& entry : operation.session->handles)
 			if (!entry.reserved && entry.lease == operation.lease && entry.object &&
@@ -307,7 +318,9 @@ int DarlingServer::Process::_completeDevelopmentHandle(const ProcessOperation& o
 	entry.directoryDescription = std::move(directoryDescription);
 	entry.lease = std::move(lease);
 	entry.nativePipe = std::move(nativePipe);
-	entry.closeOnExec = closeOnExec;
+	// Native descriptor aliases own transport CLOEXEC bits. This flag only
+	// describes an internal DevelopmentHandle, never its shared pipe identity.
+	entry.closeOnExec = !entry.lease && !entry.nativePipe && closeOnExec;
 	entry.reserved = false;
 	output = {eternalID(), operation.session->attachment, serial};
 	return 0;
