@@ -1275,6 +1275,17 @@ calls.append(('readonly_filesystem_access_at', [('directory', '@fd')] + list(_ac
 calls.append(('readonly_filesystem_prepare_exec', list(_path_query),
     [('image_fd', '@fd'), ('image_size', 'uint64_t')], BOUNDED_CALL))
 
+# Selected startup uses the same exact checkout/source for both phases. The
+# environment descriptor supplies immutable caller data, never image authority.
+calls.append(('exec_startup', [
+    ('process_identity', 'uint64_t'), ('exec_attempt', 'uint64_t'),
+    ('image_fd', '@fd'), ('environment_fd', '@fd'), ('phase', 'uint32_t'),
+    ('runtime_root_capacity', 'uint32_t'),
+], [('contract_version', 'uint32_t'), ('disposition', 'uint32_t'),
+    ('runtime_root_length', 'uint32_t'),
+    ('runtime_root', '@bytes[4096]', 'runtime_root_length', 'runtime_root_capacity')],
+    BOUNDED_CALL | CALLER_FD_SEND_ERRORS))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',

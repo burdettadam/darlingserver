@@ -38,31 +38,31 @@ struct ForkReservation::State {
 };
 
 ForkReservation::Completion::Completion(std::shared_ptr<State> state,
-	std::shared_ptr<const Filesystem::ProcessState> filesystem) noexcept:
-	_state(std::move(state)), _filesystem(std::move(filesystem)) {}
+	std::shared_ptr<const ForkCredentials> credentials) noexcept:
+	_state(std::move(state)), _credentials(std::move(credentials)) {}
 
 ForkReservation::Completion::~Completion() noexcept {
 	if (_state) fail(ECANCELED);
 }
 
 ForkReservation::Completion::Completion(Completion&& other) noexcept:
-	_state(std::move(other._state)), _filesystem(std::move(other._filesystem)), _filesystemTaken(other._filesystemTaken) {}
+	_state(std::move(other._state)), _credentials(std::move(other._credentials)), _stateTaken(other._stateTaken) {}
 
 ForkReservation::Completion& ForkReservation::Completion::operator=(Completion&& other) noexcept {
 	if (this != &other) {
 		if (_state) fail(ECANCELED);
 		_state = std::move(other._state);
-		_filesystem = std::move(other._filesystem);
-		_filesystemTaken = other._filesystemTaken;
+		_credentials = std::move(other._credentials);
+		_stateTaken = other._stateTaken;
 	}
 	return *this;
 }
 
 int ForkReservation::Completion::finish(Phase phase, int error) noexcept {
-	// A caller cannot report complete installation while the captured managed
-	// table is still awaiting its Process-bound installation.
-	if (phase == Phase::Installed && _filesystem) return -EBUSY;
-	auto retiredFilesystem = std::move(_filesystem);
+	// Credentials and groups require the same exact-child installation even
+	// when the captured Process has no filesystem attachment.
+	if (phase == Phase::Installed && _state && !_stateTaken) return -EBUSY;
+	auto retiredCredentials = std::move(_credentials);
 	auto state = std::move(_state);
 	if (!state) return -EALREADY;
 	std::lock_guard lock(state->lock);
@@ -72,14 +72,32 @@ int ForkReservation::Completion::finish(Phase phase, int error) noexcept {
 	return state->notifyLocked();
 }
 
-int ForkReservation::Completion::takeFilesystem(pid_t child,
-	std::shared_ptr<const Filesystem::ProcessState>& output) {
-	if (!_state || _filesystemTaken) return -EALREADY;
+int ForkReservation::Completion::stateForInstallation(pid_t child,
+	std::shared_ptr<const ForkCredentials>& output) const {
+	if (!_state) return -EALREADY;
+	std::shared_ptr<const ForkCredentials> captured;
+	{
+		std::lock_guard lock(_state->lock);
+		if (_state->status.phase != Phase::Installing || _stateTaken || !_credentials) return -EALREADY;
+		if (child <= 0 || _state->status.child != child) return -ESRCH;
+		captured = _credentials;
+	}
+	output = std::move(captured);
+	return 0;
+}
+
+int ForkReservation::Completion::consumeState(pid_t child,
+	const std::shared_ptr<const ForkCredentials>& expected) {
+	if (!_state) return -EALREADY;
 	std::lock_guard lock(_state->lock);
-	if (_state->status.phase != Phase::Installing) return -EALREADY;
+	if (_state->status.phase != Phase::Installing || _stateTaken || !_credentials) return -EALREADY;
 	if (child <= 0 || _state->status.child != child) return -ESRCH;
-	_filesystemTaken = true;
-	output = std::move(_filesystem);
+	if (!expected || expected.get() != _credentials.get() ||
+		expected.owner_before(_credentials) || _credentials.owner_before(expected)) return -ESTALE;
+	_stateTaken = true;
+	// The installer's exact pin outlives its Process/credential locks. This
+	// cannot release the snapshot's final owner while the record is locked.
+	_credentials.reset();
 	return 0;
 }
 
@@ -125,7 +143,7 @@ ForkReservation::Consumption ForkReservation::consume(int descriptor, pid_t pid,
 	if (!_state->credentials->tainted.has_value()) return {ConsumeResult::IncompleteCredentials, {}, {}};
 	_state->status.phase = Phase::Installing;
 	_state->status.child = pid;
-	Completion completion(_state, _state->credentials->filesystem);
+	Completion completion(_state, _state->credentials);
 	return {ConsumeResult::Success, std::move(_state->credentials), std::move(completion)};
 }
 

@@ -114,7 +114,8 @@ int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& threa
 					DSERVER_READONLY_FILESYSTEM_CAP_PATH_QUERIES |
 					DSERVER_READONLY_FILESYSTEM_CAP_EXEC_PREPARE;
 			if (thread->id() == id() && thread->nsid() == nsid() && !_selectedExecAdmissionStatusLocked())
-				capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_MANAGED_EXEC;
+				capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_MANAGED_EXEC |
+					DSERVER_READONLY_FILESYSTEM_CAP_EXEC_STARTUP;
 		}
 	} else {
 		// Legacy callers can negotiate the appended dispatcher without being
@@ -256,6 +257,36 @@ int Process::_prepareReadonlyFilesystemLease(FD& writer, std::shared_ptr<Readonl
 			});
 		Server::sharedInstance().addMonitor(lease->_monitor);
 		lease->_registered = true;
+		return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+	catch (const std::system_error& error) { return error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (const std::length_error&) { return -EOVERFLOW; }
+}
+
+int Process::_inheritReadonlyFilesystemLease(const std::shared_ptr<ReadonlyDescriptorLease>& source,
+	std::shared_ptr<ReadonlyDescriptorLease>& lease) {
+	if (!source || !source->_pipe) return -EBADF;
+	std::weak_ptr<Process> owner = weak_from_this();
+	if (owner.expired()) return -ESRCH;
+	try {
+		// The kernel writer identity and open description are inherited, but
+		// each Process must reap its own table. A distinct reader descriptor
+		// lets epoll track the child's monitor independently of the parent's.
+		FD reader(fcntl(source->_pipe->reader()->fd(), F_DUPFD_CLOEXEC, 0));
+		if (reader.fd() < 0) return -errno;
+		auto watchedReader = std::make_shared<FD>(std::move(reader));
+		auto pending = std::shared_ptr<ReadonlyDescriptorLease>(new ReadonlyDescriptorLease(source->_pipe));
+		std::weak_ptr<ReadonlyDescriptorLease> weakLease = pending;
+		pending->_monitor = std::make_shared<Monitor>(std::move(watchedReader), Monitor::Event::HangUp,
+			false, false, [owner, weakLease](std::shared_ptr<Monitor>, Monitor::Event events) {
+				if (!(events & Monitor::Event::HangUp)) return;
+				auto process = owner.lock();
+				auto retained = weakLease.lock();
+				if (process && retained) process->_retireReadonlyFilesystemLease(retained);
+			});
+		Server::sharedInstance().addMonitor(pending->_monitor);
+		pending->_registered = true;
+		lease = std::move(pending);
 		return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 	catch (const std::system_error& error) { return error.code().value() > 0 ? -error.code().value() : -EIO; }

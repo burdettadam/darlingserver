@@ -10,3 +10,12 @@ void dtape_task_copy_fork_credentials_locked(dtape_task_t* task, dtape_fork_cred
 	memcpy(output->audit_token, task->xnu_task.audit_token.val, sizeof(output->audit_token));
 	*tainted = task->credentials_tainted;
 }
+
+void dtape_task_install_fork_credentials_locked(dtape_task_t* task,
+	const dtape_fork_credentials_t* captured, bool tainted) {
+	task->credentials = captured->ids;
+	task->credentials_tainted = tainted;
+	memcpy(task->xnu_task.sec_token.val, captured->security_token, sizeof(captured->security_token));
+	memcpy(task->xnu_task.audit_token.val, captured->audit_token, sizeof(captured->audit_token));
+	task->xnu_task.audit_token.val[5] = task->saved_pid;
+}

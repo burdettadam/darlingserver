@@ -47,7 +47,6 @@ int DarlingServer::Process::_captureDevelopmentFilesystemForForkLocked(std::shar
 	if (_developmentFilesystem->startupIdentity) return -EOPNOTSUPP;
 	for (const auto& entry : _developmentFilesystem->handles)
 		if (entry.reserved) return -EAGAIN;
-		else if (entry.nativePipe) return -EOPNOTSUPP;
 	// No authenticated forking Thread is supplied by this inactive protocol.
 	// Refuse that development-only state instead of guessing which cwd wins.
 	for (const auto& directory : _developmentFilesystem->threadDirectories)
@@ -62,29 +61,73 @@ int DarlingServer::Process::_captureDevelopmentFilesystemForForkLocked(std::shar
 
 int DarlingServer::Process::installDevelopmentForkFilesystem(ForkReservation::Completion& completion,
 	std::vector<DevelopmentHandle>& inherited) {
-	std::shared_ptr<const ProcessState> captured;
-	if (int error = completion.takeFilesystem(id(), captured); error) return error;
+	std::shared_ptr<const ForkCredentials> captured;
+	if (int error = completion.stateForInstallation(id(), captured); error) return error;
 	struct CancelOnFailure {
 		ForkReservation::Completion* completion;
 		int error = ECANCELED;
 		~CancelOnFailure() { if (completion) completion->fail(error); }
 	} cancel{&completion};
+	if (!captured->parentTask || !captured->parentProcess || !captured->tainted.has_value() ||
+		captured->groups.size() > DSERVER_GROUPS_MAX) {
+		cancel.error = EINVAL;
+		return -EINVAL;
+	}
 	std::shared_ptr<ProcessState> candidate;
 	std::vector<DevelopmentHandle> handles;
+	std::vector<uint32_t> groups;
 	try {
-		if (captured) {
-			candidate = std::make_shared<ProcessState>(*captured);
+		groups = captured->groups;
+		if (captured->filesystem) {
+			// A development reservation still supplies no native birth proof or
+			// fresh child memory/channel. Never import a protected startup origin.
+			if (captured->filesystem->startupIdentity) { cancel.error = EOPNOTSUPP; return -EOPNOTSUPP; }
+			candidate = std::make_shared<ProcessState>(*captured->filesystem);
 			handles.reserve(candidate->handleLimit);
-			for (const auto& entry : candidate->handles)
-				if (entry.serial) handles.push_back({eternalID(), 0, entry.serial});
+			for (auto& entry : candidate->handles) {
+				if (entry.reserved) { cancel.error = EINVAL; return -EINVAL; }
+				if (entry.lease) {
+					std::shared_ptr<ReadonlyDescriptorLease> lease;
+					if (int error = _inheritReadonlyFilesystemLease(entry.lease, lease); error) {
+						cancel.error = -error;
+						return error;
+					}
+					entry.lease = std::move(lease);
+				}
+				// Kernel aliases, including CLOEXEC aliases and native pipes,
+				// inherit as kernel objects. They are never development handles.
+				if (entry.serial && !entry.lease && !entry.nativePipe)
+					handles.push_back({eternalID(), 0, entry.serial});
+			}
+			// Capture currently refuses thread overrides without an authenticated
+			// forking Thread. No parent Thread identity may reach the child table.
+			candidate->threadDirectories = {};
 		}
 	} catch (const std::bad_alloc&) { cancel.error = ENOMEM; return -ENOMEM; }
 	{
 		std::unique_lock lock(_rwlock);
 		int error = _filesystemAdmissionStatusLocked();
-		if (!error && _developmentFilesystem) error = -EBUSY;
+		if (!error && (_developmentFilesystem || !_threads.empty() || _lastExecAttempt != 0 ||
+			_execImageSequence != 0 || _dtapeTask == captured->parentTask.get())) error = -EBUSY;
 		if (!error && candidate && _lastFilesystemAttachment == std::numeric_limits<uint64_t>::max()) error = -EOVERFLOW;
 		if (error) { cancel.error = -error; return error; }
+		if (!dtape_task_try_lock_credentials(_dtapeTask)) {
+			// Preparation is disposable; the exact snapshot/installation right
+			// remains available to retry once no native lock is held.
+			cancel.completion = nullptr;
+			return -EAGAIN;
+		}
+		struct UnlockCredentials {
+			dtape_task_t* task;
+			~UnlockCredentials() { dtape_task_unlock_credentials(task); }
+		} unlock{_dtapeTask};
+		if (int status = completion.consumeState(id(), captured); status) { cancel.error = -status; return status; }
+		// All allocation and monitor registration is complete. These writes do
+		// not throw or suspend, and the child has no published Thread. Install
+		// the captured IDs/tokens/taint and groups with its table in one commit;
+		// no later parent lookup or credential-change notification supplies them.
+		dtape_task_install_fork_credentials_locked(_dtapeTask, &captured->values, *captured->tainted);
+		_groups.swap(groups);
 		if (candidate) {
 			candidate->attachment = ++_lastFilesystemAttachment;
 			for (auto& handle : handles) handle.attachment = candidate->attachment;

@@ -225,6 +225,11 @@ namespace DarlingServer {
 		// Optional trusted startup channel bound to this Process's accepted
 		// initial image. It never moves to a fork child or another Process.
 		std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
+		struct ExecStartup {
+			std::shared_ptr<const Filesystem::ReadableObject> environment;
+			std::string runtimeRoot;
+			uint32_t version = 0, disposition = 0;
+		};
 		struct PreparedExec {
 			std::shared_ptr<const Filesystem::ReadableObject> image;
 			std::shared_ptr<const Filesystem::ExecutableImage> executable;
@@ -236,6 +241,8 @@ namespace DarlingServer {
 			std::optional<dtape_exec_credential_plan_t> credentialPlan;
 			std::weak_ptr<const CodeSigning::Image> registeredImage;
 			uint64_t signingGeneration = 0;
+			std::shared_ptr<const ExecStartup> startup;
+			bool startupAdmitted = false;
 		};
 		// One unconsumed sealed source issued by this selected Process. A new
 		// successful preparation supersedes it; checkout consumes it exactly.
@@ -248,6 +255,9 @@ namespace DarlingServer {
 		int _selectedExecAdmissionStatusLocked() const;
 		int _selectedExecCompletionStatusLocked(ExecAttemptID attempt) const;
 		int _applySelectedExecCredentialsLocked(ExecAttemptID attempt, bool& publish);
+		int _execStartupStatusLocked(const std::shared_ptr<Thread>& thread, uint64_t processIdentity,
+			ExecAttemptID attempt, uint32_t phase, const std::shared_ptr<PreparedExec>& selected) const;
+		int _execStartupCredentialsLocked(const PreparedExec& selected);
 		uint64_t _lastFilesystemAttachment = 0;
 		int _attachStartupFilesystem(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup);
 		int _captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const Filesystem::ProcessState>& output);
@@ -296,6 +306,8 @@ namespace DarlingServer {
 		int _selectReadonlyFilesystemPathQuery(const std::shared_ptr<Thread>& thread, const std::string& path,
 			const int* directory, FD& captured, Filesystem::ProcessOperation& output, bool waitForCredentials = true);
 		int _prepareReadonlyFilesystemLease(FD& writer,
+			std::shared_ptr<Filesystem::ReadonlyDescriptorLease>& lease);
+		int _inheritReadonlyFilesystemLease(const std::shared_ptr<Filesystem::ReadonlyDescriptorLease>& source,
 			std::shared_ptr<Filesystem::ReadonlyDescriptorLease>& lease);
 		int _selectReadonlyFilesystemDescriptor(const std::shared_ptr<Thread>& thread, int descriptor,
 			FD& captured, Filesystem::ProcessOperation& output);
@@ -455,6 +467,9 @@ namespace DarlingServer {
 		// Complete only the registered attempt after loader policy/startup work.
 		// This applies the existing ordinary exec rule, with no set-ID authority.
 		int completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt);
+		int execStartup(std::shared_ptr<Thread> thread, uint64_t processIdentity, ExecAttemptID attempt,
+			int imageFD, int environmentFD, uint32_t phase, uint32_t rootCapacity,
+			uint32_t& version, uint32_t& disposition, std::string& runtimeRoot);
 		// Record a managed checkout before replying. On failure return a negative
 		// Linux errno and leave attempt unchanged. A successful ID is Process-local.
 		int noteExecCheckout(ExecAttemptID& attempt, int imageFD = -1, Thread* selectedThread = nullptr);
@@ -711,9 +726,11 @@ namespace DarlingServer {
 		int developmentFilesystemClose(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle);
 		// Server-private prepared-state installation, before child publication.
 		// Completion binds the exact consumed child PID and allows one install.
-		// Returned handles use the child's identity/attachment; serials identify
-		// their corresponding captured parent entries. Failure preserves output
-		// and cancels this completion. This does not activate native fork checkin.
+		// Installs captured IDs, tokens, taint and groups with the filesystem
+		// table. Returned handles use the child's identity/attachment; serials
+		// identify their captured parent entries. EAGAIN preserves this completion
+		// for retry; other failures preserve output and cancel it. This does not
+		// activate selected native fork checkin.
 		int installDevelopmentForkFilesystem(ForkReservation::Completion& completion,
 			std::vector<Filesystem::DevelopmentHandle>& inherited);
 		// Capture the available fork credential state without suspending while

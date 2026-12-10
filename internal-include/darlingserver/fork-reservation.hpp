@@ -88,12 +88,16 @@ namespace DarlingServer {
 			friend class ForkReservation;
 			friend class Process;
 			explicit Completion(std::shared_ptr<State> state,
-				std::shared_ptr<const Filesystem::ProcessState> filesystem) noexcept;
-			int takeFilesystem(pid_t child, std::shared_ptr<const Filesystem::ProcessState>& output);
+				std::shared_ptr<const ForkCredentials> credentials) noexcept;
+			// Preparation pins the exact snapshot without spending installation.
+			// A busy child credential lock can therefore leave this operation
+			// intact. Consume only after all fallible preparation has finished.
+			int stateForInstallation(pid_t child, std::shared_ptr<const ForkCredentials>& output) const;
+			int consumeState(pid_t child, const std::shared_ptr<const ForkCredentials>& expected);
 			int finish(Phase phase, int error) noexcept;
 			std::shared_ptr<State> _state;
-			std::shared_ptr<const Filesystem::ProcessState> _filesystem;
-			bool _filesystemTaken = false;
+			std::shared_ptr<const ForkCredentials> _credentials;
+			bool _stateTaken = false;
 		};
 		struct Consumption {
 			ConsumeResult result;

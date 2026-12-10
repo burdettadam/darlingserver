@@ -309,6 +309,7 @@ struct Process: std::enable_shared_from_this<Process> {
         std::shared_ptr<ExecSource> image;
         std::shared_ptr<Filesystem::ProcessState> session;
         bool credentialPlan = false;
+        bool startup = false;
     };
     std::shared_ptr<PreparedExec> _preparedExec;
     std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec;

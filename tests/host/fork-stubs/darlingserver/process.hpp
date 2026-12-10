@@ -1,5 +1,6 @@
 #pragma once
 #include <darlingserver/duct-tape/task.h>
+#include <darlingserver/fork-reservation.hpp>
 #include <memory>
 #include <shared_mutex>
 #include <vector>
@@ -21,5 +22,12 @@ namespace DarlingServer {
 		// the actual capture helper and reservation installation instead.
 		int _captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const Filesystem::ProcessState>&) { return 0; }
 		int tryCaptureForkCredentials(std::shared_ptr<const ForkCredentials>& output);
+		// Completion-only fixture seam. The composed filesystem fixture calls
+		// the actual initializer; this opaque Process exercises record ownership.
+		static int consumeForkInstallationForFixture(ForkReservation::Completion& completion, pid_t child) {
+			std::shared_ptr<const ForkCredentials> captured;
+			int error = completion.stateForInstallation(child, captured);
+			return error ? error : completion.consumeState(child, captured);
+		}
 	};
 }

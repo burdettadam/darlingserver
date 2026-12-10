@@ -45,7 +45,7 @@ def digest(value):
 class GeneratorControls(unittest.TestCase):
     def test_exec_preparation_is_append_only(self):
         calls = scope['calls']
-        self.assertEqual(len(calls), 161)
+        self.assertEqual(len(calls), 162)
         self.assertEqual(digest(json.dumps(calls[:160], separators=(',', ':'))),
                          '31e8118535cb1c06d0142177e768f4e0697645323ae866184745d6640857677b')
         self.assertEqual(calls[160], ('readonly_filesystem_prepare_exec',
@@ -72,7 +72,7 @@ class GeneratorControls(unittest.TestCase):
     def test_previous_schemas_and_call_numbers_unchanged(self):
         # Frozen from server 6cea720693d667e5ec55ab7be7a8c2b06beb0db1.
         calls = scope['calls']
-        self.assertEqual(len(calls), 161)
+        self.assertEqual(len(calls), 162)
         # Complete enumeration protocol at e93824c is frozen.
         self.assertEqual(digest(json.dumps(calls[:156], separators=(',', ':'))),
             '25a5076bf1a77c4f177238229c2ecf7707de9b1ca0019bd6b880d0ca5259fe9d')
@@ -107,7 +107,8 @@ class GeneratorControls(unittest.TestCase):
         ]
         for expression, flags, count, expected in selections:
             actual = [line for line in re.findall(expression, header, flags)
-                      if 'readonly_filesystem_' not in line and 'native_pipe_create' not in line]
+                      if 'readonly_filesystem_' not in line and 'native_pipe_create' not in line
+                      and 'exec_startup' not in line]
             self.assertEqual(len(actual), count)
             self.assertEqual(digest('\n'.join(actual)), expected)
 

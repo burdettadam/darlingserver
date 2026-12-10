@@ -19,6 +19,14 @@ typedef struct dtape_fork_credentials {
 // tokens and stored sticky taint. Both output pointers are required.
 void dtape_task_copy_fork_credentials_locked(dtape_task_t* task, dtape_fork_credentials_t* output, bool* tainted);
 
+// Server-only initialization of an unpublished child from that exact captured
+// snapshot. The caller holds the child's credential lock and freezes its task
+// selection and supplementary groups. This does not allocate, wait, publish
+// tokens, reset taint or resample the parent. Only the child-specific audit PID
+// is derived from the receiving task; no guest request supplies these values.
+void dtape_task_install_fork_credentials_locked(dtape_task_t* task,
+	const dtape_fork_credentials_t* captured, bool tainted);
+
 #ifdef __cplusplus
 }
 #endif

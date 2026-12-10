@@ -339,8 +339,8 @@ static void privateCarrier(void) {
 
 static void privateImageCarrier(void) {
 #if EXEC_IMAGE_PROTOCOL
-    CHECK(DSERVER_EXEC_PROTOCOL_VERSION == 3,
-        "descriptor handoff and acknowledged cancellation use matched protocol three");
+    CHECK(DSERVER_EXEC_PROTOCOL_VERSION == 4,
+        "descriptor handoff, acknowledged cancellation and selected startup use matched protocol four");
     int descriptor = -1;
     char maximum[32];
     snprintf(maximum, sizeof(maximum), "%d", INT_MAX);

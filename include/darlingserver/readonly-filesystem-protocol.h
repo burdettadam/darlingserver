@@ -34,6 +34,8 @@
 /* Ordinary selected exec additionally requires its provisioned replacement
  * memory owner and exact Process-issued preparation at checkout. */
 #define DSERVER_READONLY_FILESYSTEM_CAP_MANAGED_EXEC UINT32_C(4194304)
+/* Two-phase sealed guest-environment and trusted runtime-root startup. */
+#define DSERVER_READONLY_FILESYSTEM_CAP_EXEC_STARTUP UINT32_C(8388608)
 #define DSERVER_READONLY_FILESYSTEM_EXEC_IMAGE_LIMIT UINT64_C(67108864)
 #define DSERVER_READONLY_FILESYSTEM_READLINK_LIMIT UINT32_C(4096)
 #define DSERVER_READONLY_FILESYSTEM_CREDENTIAL_REAL UINT32_C(0)

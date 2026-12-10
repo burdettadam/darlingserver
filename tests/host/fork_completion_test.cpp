@@ -94,7 +94,9 @@ static void identityAndInstallation() {
 		"consumption still transfers the original credential snapshot");
 	consumed.credentials.reset();
 	CHECK(reservation->completionStatus(issuer)->phase == Phase::Installing, "issuer completion survives snapshot transfer and release");
-	CHECK(consumed.completion.installed() == 0 && ready(notification), "explicit installation publishes and notifies this operation");
+	CHECK(consumed.completion.installed() == -EBUSY &&
+		Process::consumeForkInstallationForFixture(consumed.completion, 41) == 0 &&
+		consumed.completion.installed() == 0 && ready(notification), "exact snapshot consumption precedes installation notification");
 	status = reservation->completionStatus(issuer);
 	CHECK(status && status->installedAndNotified() && status->child == 41, "the issuer observes the complete terminal installation result");
 	CHECK(consumed.completion.installed() == -EALREADY && consumed.completion.fail(EIO) == -EALREADY &&
@@ -140,7 +142,8 @@ static void failureAndHandleOwnership() {
 		second->completionStatus(issuer)->phase == Phase::Installing && !ready(second->completionDescriptor(issuer)),
 		"move assignment cancels the displaced operation without completing its replacement");
 	moveHandle(one.completion, one.completion);
-	CHECK(one.completion.installed() == 0 && second->completionStatus(issuer)->installedAndNotified(),
+	CHECK(Process::consumeForkInstallationForFixture(one.completion, 62) == 0 &&
+		one.completion.installed() == 0 && second->completionStatus(issuer)->installedAndNotified(),
 		"self-move preserves the owned operation and completion reaches the replacement record");
 }
 
@@ -153,7 +156,8 @@ static void operationIsolationAndCompetition() {
 	// not native process-generation authentication, which is still unconnected.
 	auto one = first->consume(firstWriter.fd(), 71, false);
 	auto two = second->consume(secondWriter.fd(), 71, false);
-	CHECK(two.completion.installed() == 0 && ready(second->completionDescriptor(issuer)) && !ready(first->completionDescriptor(issuer)) &&
+	CHECK(Process::consumeForkInstallationForFixture(two.completion, 71) == 0 &&
+		two.completion.installed() == 0 && ready(second->completionDescriptor(issuer)) && !ready(first->completionDescriptor(issuer)) &&
 		first->completionStatus(issuer)->phase == Phase::Installing, "out-of-order completion cannot wake another operation with the same reported PID");
 	CHECK(one.completion.fail(ECHILD) == 0 && first->completionStatus(issuer)->error == -ECHILD && second->completionStatus(issuer)->installedAndNotified(),
 		"a late failure is confined to its original operation");
@@ -172,7 +176,8 @@ static void operationIsolationAndCompetition() {
 	CHECK(results[winner]->result == Result::Success && results[1 - winner]->result == Result::AlreadyConsumed &&
 		results[1 - winner]->completion.installed() == -EALREADY && !ready(competing->completionDescriptor(issuer)),
 		"competing consumption produces exactly one unfinished installation handle");
-	CHECK(results[winner]->completion.installed() == 0 && competing->completionStatus(issuer)->child == static_cast<pid_t>(81 + winner),
+	CHECK(Process::consumeForkInstallationForFixture(results[winner]->completion, 81 + winner) == 0 &&
+		results[winner]->completion.installed() == 0 && competing->completionStatus(issuer)->child == static_cast<pid_t>(81 + winner),
 		"only the successful consumer can finish the recorded operation");
 }
 
@@ -215,6 +220,8 @@ static void expiredIssuerAndRecordLifetime() {
 	auto reservation = ForkReservation::create(snapshot(issuer), writer);
 	auto consumed = reservation->consume(writer.fd(), 91, false);
 	auto notification = reservation->completionDescriptor(issuer);
+	CHECK(Process::consumeForkInstallationForFixture(consumed.completion, 91) == 0,
+		"the child consumes captured state before releasing its parent snapshot");
 	consumed.credentials.reset();
 	issuer.reset();
 	Issuer replacement(new (storage) Process(), destroy);
@@ -240,7 +247,8 @@ static void notificationFailure() {
 	if (write(notification->fd(), &saturated, sizeof(saturated)) != static_cast<ssize_t>(sizeof(saturated))) throw std::runtime_error("fill notification fault fixture");
 	CHECK(ready(notification) && !reservation->completionStatus(issuer)->installedAndNotified(), "readiness alone is not proof of installation");
 	auto consumed = reservation->consume(writer.fd(), 101, false);
-	CHECK(consumed.completion.installed() == -EAGAIN, "nonblocking notification failure is returned to the installing caller");
+	CHECK(Process::consumeForkInstallationForFixture(consumed.completion, 101) == 0 &&
+		consumed.completion.installed() == -EAGAIN, "nonblocking notification failure is returned to the installing caller");
 	auto status = reservation->completionStatus(issuer);
 	CHECK(status && status->phase == Phase::Installed && status->error == 0 && status->notificationError == -EAGAIN && !status->installedAndNotified(),
 		"notification failure preserves the installation outcome without claiming notified success");

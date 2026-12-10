@@ -28,6 +28,8 @@
 #include <darlingserver/iosurface.hpp>
 #include <darlingserver/readable-object.hpp>
 #include <darlingserver/retained-image-memory.hpp>
+#include <darlingserver/exec-startup.h>
+#include <darlingserver/config.hpp>
 #include <kern/cs_blobs.h>
 
 #include <fstream>
@@ -549,6 +551,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 		(!_pendingSelectedExec || _pendingSelectedExec->attempt != attempt ||
 		_pendingSelectedExec->image != sourceImage || !_pendingSelectedExec->credentialPlan ||
 		_pendingSelectedExec->session != _developmentFilesystem)) return -ESTALE;
+	if (_hasSelectedStartupFilesystemLocked() && !_pendingSelectedExec->startup) return -EPROTO;
 	auto mainEntry = _threads.find(_nspid);
 	if (mainEntry == _threads.end() || !(mainThread = mainEntry->second.lock())) return -ESRCH;
 	lock.unlock();
@@ -576,6 +579,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 		(!_pendingSelectedExec || _pendingSelectedExec->attempt != attempt ||
 		_pendingSelectedExec->image != sourceImage || !_pendingSelectedExec->credentialPlan ||
 		_pendingSelectedExec->session != _developmentFilesystem)) return -ESTALE;
+	if (_hasSelectedStartupFilesystemLocked() && !_pendingSelectedExec->startup) return -EPROTO;
 	mainEntry = _threads.find(_nspid);
 	if (mainEntry == _threads.end() || mainEntry->second.lock() != mainThread) return -ESRCH;
 
@@ -792,6 +796,9 @@ int DarlingServer::Process::_selectedExecCompletionStatusLocked(ExecAttemptID at
 		selected->session != _developmentFilesystem || selected->image != _activeExecImage ||
 		!selected->executable || selected->executable->source() != _activeExecImage ||
 		!selected->credentialPlan) return -ESTALE;
+	if (!selected->startup || !selected->startupAdmitted ||
+		selected->startup->version != DSERVER_EXEC_STARTUP_CONTRACT_VERSION ||
+		selected->startup->disposition != dserver_exec_startup_ordinary_restore) return -EPROTO;
 	const auto& metadata = selected->executable->metadata();
 	const auto& plan = *selected->credentialPlan;
 	// This route still admits ordinary execution only. Keeping metadata and a
@@ -1018,6 +1025,199 @@ int DarlingServer::Process::cancelExecCheckout(uint64_t processIdentity, ExecAtt
 	}
 	// Object destruction can close descriptors. Keep it outside the native
 	// Process lock and finish it before the caller sends its acknowledgement.
+	return 0;
+};
+
+namespace {
+int execRuntimeRoot(std::string& output) {
+	if (!DarlingServer::Config::hasMldrPathOverride()) return -EOPNOTSUPP;
+	auto loader = DarlingServer::Config::defaultMldrPath();
+	constexpr char suffix[] = "/usr/libexec/darling/mldr";
+	constexpr size_t suffixLength = sizeof(suffix) - 1;
+	if (loader.size() < suffixLength || loader.compare(loader.size() - suffixLength,
+		suffixLength, suffix) != 0) return -EINVAL;
+	loader.resize(loader.size() - suffixLength);
+	if (loader.empty()) loader = "/";
+	if (!dserver_exec_startup_root_valid(reinterpret_cast<const uint8_t*>(loader.data()), loader.size()))
+		return -EINVAL;
+	output.swap(loader);
+	return 0;
+}
+
+int validateExecEnvironment(const DarlingServer::Filesystem::ReadableObject& source) {
+#if defined(F_GET_SEALS) && defined(F_SEAL_WRITE) && defined(F_SEAL_GROW) && \
+	defined(F_SEAL_SHRINK) && defined(F_SEAL_SEAL)
+	constexpr int required = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+	int seals = fcntl(source.descriptor(), F_GET_SEALS);
+	if (seals < 0) return -errno;
+	if ((seals & required) != required) return -EPERM;
+	DarlingServer::Filesystem::NativeMetadata metadata{};
+	if (int error = source.nativeMetadata(metadata)) return error;
+	if (metadata.size < DSERVER_EXEC_ENVIRONMENT_HEADER_SIZE) return -EINVAL;
+	if (metadata.size > DSERVER_EXEC_ENVIRONMENT_STORAGE_LIMIT) return -E2BIG;
+	std::vector<uint8_t> bytes(static_cast<size_t>(metadata.size));
+	for (size_t offset = 0; offset < bytes.size();) {
+		size_t count = 0;
+		int error = source.readAt(bytes.data() + offset, bytes.size() - offset, offset, count);
+		if (error == -EINTR) continue;
+		if (error) return error;
+		if (!count) return -EIO;
+		offset += count;
+	}
+	dserver_exec_environment_layout_t layout{};
+	return dserver_exec_environment_validate(bytes.data(), bytes.size(), &layout) ? 0 : -EINVAL;
+#else
+	(void)source;
+	return -EOPNOTSUPP;
+#endif
+}
+}
+
+int DarlingServer::Process::_execStartupStatusLocked(const std::shared_ptr<Thread>& thread,
+	uint64_t processIdentity, ExecAttemptID attempt, uint32_t phase,
+	const std::shared_ptr<PreparedExec>& selected) const {
+	// The normal filesystem gate checks native lifetime before refusing the
+	// pending/active stages. This protocol admits only the exact stage below.
+	if (int error = _filesystemAdmissionStatusLocked(); error && error != -EBUSY) return error;
+	if (!processIdentity || !attempt || processIdentity != eternalID()) return -ESRCH;
+	if (!thread || thread->id() != id() || thread->nsid() != nsid()) return -EPERM;
+	if (!_hasSelectedStartupFilesystemLocked() || _architecture != Architecture::x86_64 ||
+		_forkCheckinState != ForkCheckinState::NotForkChild || !_replacementImageMemoryCapture ||
+		_csState.code_signing_policy != dserver_code_signing_policy_enforce)
+		return -EOPNOTSUPP;
+	if (!selected || selected->attempt != attempt || selected->session != _developmentFilesystem ||
+		!selected->image || !selected->executable || selected->executable->source() != selected->image ||
+		!selected->credentialPlan) return -ESTALE;
+	if (!_filesystemThreadMatchesLocked(thread, selected->threadIdentity) ||
+		selected->thread.owner_before(thread) || thread.owner_before(selected->thread)) return -ESRCH;
+	const auto& metadata = selected->executable->metadata();
+	const auto& plan = *selected->credentialPlan;
+	if (selected->executable->policy() != Filesystem::ExecutablePrivilegePolicy::OrdinaryOnly ||
+		(metadata.mode & 06000) || plan.policy != dtape_exec_credential_policy_ordinary) return -EOPNOTSUPP;
+	if (plan.executable_uid != metadata.uid || plan.executable_gid != metadata.gid ||
+		plan.executable_mode != metadata.mode) return -ESTALE;
+	if (phase == dserver_exec_startup_bind) {
+		auto pending = _pendingExecAttempts.find(attempt);
+		if (_activeExecAttempt || _pendingSelectedExec != selected || _lastExecAttempt != attempt ||
+			_execImageSequence != selected->imageSequence || pending == _pendingExecAttempts.end() ||
+			pending->second != selected->image) return -ESTALE;
+	} else if (phase == dserver_exec_startup_admit) {
+		if (_activeSelectedExec != selected || _activeExecAttempt != attempt ||
+			_execImageSequence != attempt || _activeExecImage != selected->image) return -ESTALE;
+		if (!_execReplacementReady) return -EBUSY;
+		if (!selected->startup) return -EPROTO;
+	} else return -EINVAL;
+	if (!_imageMemory || !_imageMemory->matches(processIdentity, _execImageSequence)) return -ESTALE;
+	if (selected->startup && (!selected->startup->environment ||
+		selected->startup->version != DSERVER_EXEC_STARTUP_CONTRACT_VERSION ||
+		selected->startup->disposition != dserver_exec_startup_ordinary_restore)) return -EPROTO;
+	return 0;
+};
+
+int DarlingServer::Process::_execStartupCredentialsLocked(const PreparedExec& selected) {
+	if (!dtape_task_try_lock_credentials(_dtapeTask)) return -EAGAIN;
+	dtape_credentials_t current{};
+	bool publish = false;
+	const auto status = dtape_task_credentials_locked(_dtapeTask, dserver_credential_get, 0, 0,
+		&current, &publish);
+	const auto& before = selected.credentialPlan->before;
+	const bool matches = status == dtape_credential_success &&
+		current.real_uid == before.real_uid && current.effective_uid == before.effective_uid &&
+		current.saved_uid == before.saved_uid && current.real_gid == before.real_gid &&
+		current.effective_gid == before.effective_gid && current.saved_gid == before.saved_gid &&
+		dtape_task_is_tainted_locked(_dtapeTask) == selected.credentialPlan->before_tainted &&
+		_groups == selected.credentials.supplementaryGroups;
+	dtape_task_unlock_credentials(_dtapeTask);
+	return matches ? 0 : -ESTALE;
+};
+
+int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t processIdentity,
+	ExecAttemptID attempt, int imageFD, int environmentFD, uint32_t phase, uint32_t rootCapacity,
+	uint32_t& version, uint32_t& disposition, std::string& runtimeRoot) {
+	if (imageFD < 0 || environmentFD < 0 || !rootCapacity || rootCapacity > DSERVER_EXEC_STARTUP_ROOT_CAPACITY ||
+		(phase != dserver_exec_startup_bind && phase != dserver_exec_startup_admit)) return -EINVAL;
+	if (!thread) return -ESRCH;
+	struct StartupWork {
+		std::shared_ptr<Process> process;
+		std::shared_ptr<Thread> thread;
+		std::shared_ptr<PreparedExec> selected;
+		std::shared_ptr<const ExecStartup> expected;
+		std::shared_ptr<ExecStartup> candidate;
+		FD imageInput, environmentInput;
+		Filesystem::ReadableObject image, environment;
+		int error = 0;
+	};
+	auto work = std::make_shared<StartupWork>();
+	work->process = shared_from_this();
+	work->thread = std::move(thread);
+	{
+		std::shared_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(work->thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
+		work->selected = phase == dserver_exec_startup_bind ? _pendingSelectedExec : _activeSelectedExec;
+		if (int error = _execStartupStatusLocked(work->thread, processIdentity, attempt, phase, work->selected))
+			return error;
+		work->expected = work->selected->startup;
+	}
+	// Take only native descriptor references on this microthread. Object
+	// metadata and type checks belong to the blocking worker below.
+	int retained;
+	do { retained = fcntl(imageFD, F_DUPFD_CLOEXEC, 0); } while (retained < 0 && errno == EINTR);
+	if (retained < 0) return -errno;
+	work->imageInput = FD(retained);
+	do { retained = fcntl(environmentFD, F_DUPFD_CLOEXEC, 0); } while (retained < 0 && errno == EINTR);
+	if (retained < 0) return -errno;
+	work->environmentInput = FD(retained);
+	if (!work->expected) {
+		work->candidate = std::make_shared<ExecStartup>();
+		work->candidate->version = DSERVER_EXEC_STARTUP_CONTRACT_VERSION;
+		work->candidate->disposition = dserver_exec_startup_ordinary_restore;
+		if (int error = execRuntimeRoot(work->candidate->runtimeRoot)) return error;
+	}
+	if ((work->expected ? work->expected->runtimeRoot.size() : work->candidate->runtimeRoot.size()) > rootCapacity)
+		return -ERANGE;
+	auto* result = work.get();
+	// The worker owns every retained reference and input descriptor before
+	// suspension. It never uses a descriptor owned only by an abandoned Call.
+	auto completed = Thread::runBlocking([work = std::move(work)] {
+		try {
+			work->error = Filesystem::ReadableObject::pin(work->imageInput.fd(), work->image);
+			if (work->error) return;
+			work->error = Filesystem::ReadableObject::pin(work->environmentInput.fd(), work->environment);
+			if (work->error) return;
+			work->imageInput = FD();
+			work->environmentInput = FD();
+			bool same = false;
+			work->error = work->selected->image->matches(work->image.descriptor(), same);
+			if (!work->error && !same) work->error = -ESTALE;
+			if (work->error) return;
+			if (work->expected) {
+				work->error = work->expected->environment->matches(work->environment.descriptor(), same);
+				if (!work->error && !same) work->error = -ESTALE;
+			} else {
+				work->error = validateExecEnvironment(work->environment);
+				if (!work->error) work->candidate->environment =
+					std::make_shared<const Filesystem::ReadableObject>(std::move(work->environment));
+			}
+		} catch (const std::bad_alloc&) { work->error = -ENOMEM; }
+		catch (const std::system_error& error) { work->error = error.code().value() > 0 ? -error.code().value() : -EIO; }
+		catch (...) { work->error = -EIO; }
+	});
+	if (result->error) return result->error;
+	std::shared_ptr<const ExecStartup> accepted = result->expected ? result->expected : result->candidate;
+	std::string outputRoot = accepted->runtimeRoot;
+	{
+		std::unique_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(result->thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
+		if (int error = _execStartupStatusLocked(result->thread, processIdentity, attempt, phase, result->selected))
+			return error;
+		if (result->selected->startup != result->expected) return -ESTALE;
+		if (int error = _execStartupCredentialsLocked(*result->selected)) return error;
+		if (!result->expected) result->selected->startup = accepted;
+		if (phase == dserver_exec_startup_admit) result->selected->startupAdmitted = true;
+		runtimeRoot.swap(outputRoot);
+		version = accepted->version;
+		disposition = accepted->disposition;
+	}
 	return 0;
 };
 

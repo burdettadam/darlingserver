@@ -21,6 +21,7 @@
 #include <darlingserver/call.hpp>
 #include <algorithm>
 #include <darlingserver/exec-transition.h>
+#include <darlingserver/exec-startup.h>
 #include <darlingserver/readonly-filesystem-protocol.h>
 #include <darlingserver/recorded-regular-stat.h>
 #include <darlingserver/filesystem-descriptor-lease.hpp>
@@ -635,6 +636,26 @@ void DarlingServer::Call::ExecCancel::processCall() {
 		code = -EIO;
 	}
 	_sendReply(code);
+};
+
+void DarlingServer::Call::ExecStartup::processCall() {
+	int code = -ESRCH;
+	uint32_t version = 0, disposition = 0;
+	std::string root;
+	try {
+		if (auto thread = _thread.lock()) {
+			if (auto* process = thread->process().get())
+				code = process->execStartup(std::move(thread), _body.process_identity, _body.exec_attempt,
+					_body.image_fd, _body.environment_fd, _body.phase, _body.runtime_root_capacity,
+					version, disposition, root);
+		}
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { code = -EIO; }
+	if (code > 0) code = -EIO;
+	if (code) { version = disposition = 0; root.clear(); }
+	_sendReply(code, version, disposition, static_cast<uint32_t>(root.size()),
+		reinterpret_cast<const uint8_t*>(root.data()));
 };
 
 static_assert(DarlingServer::Filesystem::readonlyDescriptorPathCapacity == DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY);

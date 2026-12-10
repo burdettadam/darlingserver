@@ -1367,7 +1367,7 @@ void preparedFork(const std::string& base, ComponentVolume config) {
 	Task parentTask, childTask;
 	auto parent = std::make_shared<Process>(&parentTask.value), child = std::make_shared<Process>(&childTask.value);
 	child->identity = 8; child->nativeID = 1902;
-	auto thread = parent->addThread(), childThread = child->addThread(2, 12);
+	auto thread = parent->addThread();
 	parent->_groups = {201, 202};
 	okay(parent->attachDevelopmentFilesystem(context(authority), 0027, 4), "fork parent attachment");
 	okay(parent->developmentFilesystemChdir(thread, "/work"), "fork parent cwd");
@@ -1395,7 +1395,6 @@ void preparedFork(const std::string& base, ComponentVolume config) {
 	okay(parent->developmentFilesystemSetCloseOnExec(thread, data, true), "change parent descriptor bit");
 	closeHandle(*parent, thread, flagged);
 	parent->_groups = {999}; parentTask.value.credentials.effective_uid = 707;
-	childTask.value.credentials = captured->values.ids; child->_groups = captured->groups;
 	Process stranger(&childTask.value); stranger.identity = 9; stranger.nativeID = 1999;
 	const DevelopmentHandle sentinel{99, 88, 77}; std::vector<DevelopmentHandle> inherited{sentinel};
 	check(stranger.installDevelopmentForkFilesystem(consumed.completion, inherited) == -ESRCH &&
@@ -1403,6 +1402,7 @@ void preparedFork(const std::string& base, ComponentVolume config) {
 		"an unbound child cannot take or consume the captured managed table");
 	check(child->installDevelopmentForkFilesystem(consumed.completion, inherited) == 0 && inherited.size() == 2,
 		"the bound child installs the captured table once without resampling its parent");
+	auto childThread = child->addThread(2, 12);
 	require(inherited.size() == 2, "two inherited entries");
 	auto inheritedFor = [&](const DevelopmentHandle& source) {
 		for (const auto& handle : inherited) if (handle.serial == source.serial) return handle;
@@ -1481,7 +1481,8 @@ void forkRefusalAndCancellation(const std::string& base, ComponentVolume config)
 	parent->_pendingExecAttempts.clear();
 	okay(parent->tryCaptureForkCredentials(captured), "captured state for failures");
 	for (int variant = 0; variant < 4; ++variant) {
-		Process child(&task.value); child.identity = 8; child.nativeID = 1902;
+		Task childTask;
+		Process child(&childTask.value); child.identity = 8; child.nativeID = 1902;
 		if (variant == 1) okay(child.attachDevelopmentFilesystem(context(authority), 0), "occupied child");
 		if (variant == 2) child._dead = true;
 		if (variant == 3) child._lastFilesystemAttachment = std::numeric_limits<uint64_t>::max();
