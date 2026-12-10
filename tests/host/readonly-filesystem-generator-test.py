@@ -43,13 +43,22 @@ def digest(value):
 
 
 class GeneratorControls(unittest.TestCase):
+    def test_exec_preparation_is_append_only(self):
+        calls = scope['calls']
+        self.assertEqual(len(calls), 161)
+        self.assertEqual(digest(json.dumps(calls[:160], separators=(',', ':'))),
+                         '31e8118535cb1c06d0142177e768f4e0697645323ae866184745d6640857677b')
+        self.assertEqual(calls[160], ('readonly_filesystem_prepare_exec',
+            [('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length')],
+            [('image_fd', '@fd'), ('image_size', 'uint64_t')], scope['BOUNDED_CALL']))
+
     def test_path_queries_are_bounded_append_only_operations(self):
         path = [('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length')]
         request = path + [('requested_count', 'uint32_t')]
         reply = [('actual_count', 'uint32_t'), ('target', '@bytes[4096]', 'actual_count', 'requested_count')]
         access = path + [('mode', 'uint32_t'), ('credential_basis', 'uint32_t'), ('final_symlink', 'uint32_t')]
         bounded, borrowed = scope['BOUNDED_CALL'], scope['CALLER_FD_SEND_ERRORS']
-        self.assertEqual(scope['calls'][156:], [
+        self.assertEqual(scope['calls'][156:160], [
             ('readonly_filesystem_readlink_path', request, reply, bounded),
             ('readonly_filesystem_readlink_at', [('directory', '@fd')] + request, reply, bounded | borrowed),
             ('readonly_filesystem_access_path', access, [], bounded),
@@ -63,7 +72,7 @@ class GeneratorControls(unittest.TestCase):
     def test_previous_schemas_and_call_numbers_unchanged(self):
         # Frozen from server 6cea720693d667e5ec55ab7be7a8c2b06beb0db1.
         calls = scope['calls']
-        self.assertEqual(len(calls), 160)
+        self.assertEqual(len(calls), 161)
         # Complete enumeration protocol at e93824c is frozen.
         self.assertEqual(digest(json.dumps(calls[:156], separators=(',', ':'))),
             '25a5076bf1a77c4f177238229c2ecf7707de9b1ca0019bd6b880d0ca5259fe9d')

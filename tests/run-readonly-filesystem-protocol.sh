@@ -11,6 +11,10 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
 python3 -I "$source_root/scripts/generate-rpc-wrappers.py" \
     "$work/include/darlingserver/rpc.h" "$work/internal-include/darlingserver/rpc.internal.h" \
     "$work/src/rpc.c" '"rpc_hooks.h"'
+if [ "${READONLY_PROTOCOL_EXEC_PREPARATION_ONLY:-0}" = 1 ]; then
+    python3 -I "$root/tests/host/readonly-filesystem-generator-test.py" "$source_root" "$work" \
+        GeneratorControls.test_exec_preparation_is_append_only
+else
 if [ "${READONLY_PROTOCOL_PATH_QUERIES_ONLY:-0}" = 1 ]; then
     python3 -I "$root/tests/host/readonly-filesystem-generator-test.py" "$source_root" "$work" \
         GeneratorControls.test_previous_schemas_and_call_numbers_unchanged \
@@ -34,6 +38,7 @@ if [ "${READONLY_PROTOCOL_PATH_QUERIES_ONLY:-0}" != 1 ]; then
 "$compiler" "$@" -DREADONLY_TEST_NO_CLOEXEC "$root/tests/host/readonly_filesystem_protocol_test.c" -o "$work/no-cloexec-test"
 "$work/no-cloexec-test"
 fi
+fi
 python3 -I - "$work/internal-include/darlingserver/rpc.internal.h" "$work/readonly-classes.inc" <<'PY'
 from pathlib import Path
 import sys
@@ -49,7 +54,7 @@ for name in ('ReadonlyFilesystemStatus', 'ReadonlyFilesystemOpen', 'ReadonlyFile
              'ReadonlyFilesystemDirectoryRead', 'ReadonlyFilesystemDirectorySeek',
              'ReadonlyFilesystemStatfsPath', 'ReadonlyFilesystemStatfsDescriptor',
              'ReadonlyFilesystemReadlinkPath', 'ReadonlyFilesystemReadlinkAt',
-             'ReadonlyFilesystemAccessPath', 'ReadonlyFilesystemAccessAt'):
+             'ReadonlyFilesystemAccessPath', 'ReadonlyFilesystemAccessAt', 'ReadonlyFilesystemPrepareExec'):
     first = source.index('class Call::' + name + ':')
     opening = source.index('{', first)
     depth, end = 1, opening + 1
@@ -104,6 +109,7 @@ sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
     DarlingServer::Call::ReadonlyFilesystemReadlinkAt::processCall \
     DarlingServer::Call::ReadonlyFilesystemAccessPath::processCall \
     DarlingServer::Call::ReadonlyFilesystemAccessAt::processCall \
+    DarlingServer::Call::ReadonlyFilesystemPrepareExec::processCall \
     DarlingServer::Call::ReadonlyFilesystemSetFlags::processCall \
     DarlingServer::Call::NativePipeCreate::processCall > "$work/readonly-methods.inc"
 python3 -I "$root/tests/host/extract-function.py" "$source_root/src/call.cpp" "$work/call.inc"
@@ -116,6 +122,9 @@ if [ "${READONLY_PROTOCOL_PATH_QUERIES_ONLY:-0}" = 1 ]; then
     set -- "$@" -DREADONLY_TEST_PATH_QUERIES_ONLY -Wno-unused-function
 fi
 # The existing MessageQueue int/size_t loop is outside this protocol change.
+if [ "${READONLY_PROTOCOL_EXEC_PREPARATION_ONLY:-0}" = 1 ]; then
+    set -- "$@" -DREADONLY_TEST_EXEC_PREPARATION_ONLY -Wno-unused-function
+fi
 "$cxx" "$@" -Wno-sign-compare -c "$source_root/src/message.cpp" -o "$work/message.o"
 "$cxx" "$@" -DREADONLY_GENERATED_CLASSES=\""$work/readonly-classes.inc"\" \
     -DREADONLY_DISPATCH_METHODS=\""$work/readonly-methods.inc"\" \
@@ -123,6 +132,7 @@ fi
     "$source_root/src/utility.cpp" "$root/tests/host/log_stub.cpp" \
     -Wl,--wrap=close -Wl,--wrap=malloc -o "$work/dispatch-test"
 "$work/dispatch-test"
+if [ "${READONLY_PROTOCOL_EXEC_PREPARATION_ONLY:-0}" = 1 ]; then exit 0; fi
 if [ "${READONLY_PROTOCOL_PATH_QUERIES_ONLY:-0}" = 1 ]; then exit 0; fi
 "$cxx" "$@" "$root/tests/host/readonly_filesystem_queue_test.cpp" "$work/message.o" \
     "$root/tests/host/log_stub.cpp" -o "$work/queue-test"

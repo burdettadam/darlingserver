@@ -1272,6 +1272,8 @@ _access_request = list(_path_query) + [('mode', 'uint32_t'), ('credential_basis'
 calls.append(('readonly_filesystem_access_path', list(_access_request), [], BOUNDED_CALL))
 calls.append(('readonly_filesystem_access_at', [('directory', '@fd')] + list(_access_request), [],
     BOUNDED_CALL | CALLER_FD_SEND_ERRORS))
+calls.append(('readonly_filesystem_prepare_exec', list(_path_query),
+    [('image_fd', '@fd'), ('image_size', 'uint64_t')], BOUNDED_CALL))
 
 ALLOWED_PRIVATE_TYPES = [
 	'bool',

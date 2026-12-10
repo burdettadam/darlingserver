@@ -1,4 +1,5 @@
 #include <darlingserver/filesystem-authority.hpp>
+#include <darlingserver/sealed-payload.hpp>
 #include <darlingserver/filesystem-object.hpp>
 #include <algorithm>
 #include <atomic>
@@ -220,6 +221,34 @@ bool validCredentials(const OperationCredentials& credentials) {
 		credentials.realGid != UINT32_MAX && credentials.effectiveGid != UINT32_MAX &&
 		std::find(credentials.supplementaryGroups.begin(), credentials.supplementaryGroups.end(), UINT32_MAX) == credentials.supplementaryGroups.end();
 }
+int executablePreparationPolicy(const Metadata& metadata, const OperationCredentials& credentials) {
+	if (!validCredentials(credentials)) return -EINVAL;
+	if (metadata.kind != Kind::Regular || !(metadata.mode & 0111)) return -EACCES;
+	// Ordinary preparation never suppresses set-ID bits and silently treats
+	// the result as ordinary execution; that independent contract is absent.
+	if (metadata.mode & 06000) return -EOPNOTSUPP;
+	if (int error = permission(metadata, credentials, X_OK, false)) return error;
+	// A returned read-only image descriptor exposes bytes. Execute-only
+	// programs need an opaque loader handoff, not an implicit read grant.
+	return permission(metadata, credentials, R_OK, false) ? -EOPNOTSUPP : 0;
+}
+int executablePreparationHeader(const ReadableObject& image, uint64_t size) {
+    // Recognize the bounded direct executable form only. The existing loader
+    // remains responsible for complete load-command validation.
+    if (size < 32) return -ENOEXEC;
+    uint8_t header[32]{}; size_t count = 0;
+    int error = image.readAt(header, sizeof(header), 0, count); if (error) return error;
+    if (count != sizeof(header)) return -ENOEXEC;
+    auto word = [&](size_t offset) {
+        return uint32_t(header[offset]) | uint32_t(header[offset + 1]) << 8 |
+            uint32_t(header[offset + 2]) << 16 | uint32_t(header[offset + 3]) << 24;
+    };
+    if (word(0) != UINT32_C(0xfeedfacf) || word(4) != UINT32_C(0x01000007) || word(12) != 2)
+        return -EOPNOTSUPP;
+    if (!word(16) || uint64_t(word(16)) * 8 > word(20) || word(20) > size - sizeof(header))
+        return -ENOEXEC;
+    return 0;
+}
 bool validRange(uint64_t offset, size_t length = 0) {
 	constexpr uint64_t maximum = std::numeric_limits<off_t>::max();
 	return offset <= maximum && length <= maximum - offset;
@@ -270,6 +299,7 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 	// contain identity and metadata only. An operation-local descriptor is
 	// reopened through the captured root and verified before it is used.
 	std::function<int(const Key&, bool, FD&)> openImmutableObject;
+	std::function<int(const Key&, ImmutablePayload&)> immutablePayload;
 	std::function<int()> immutableConfinement;
 
 	template<class Function> int perform(Function function, ComponentState* completedState = nullptr) {
@@ -595,12 +625,13 @@ int FilesystemAuthority::constructDevelopmentBound(int root, int stage, int stor
 
 int FilesystemAuthority::constructImmutableBound(const Snapshot& snapshot, uint64_t mountId,
 	std::function<int(const Key&, bool, FD&)> openObject,
+	std::function<int(const Key&, ImmutablePayload&)> payload,
 	std::function<int()> confinement, FilesystemAuthority& output,
 	std::optional<ReadonlyGuestReportingSelection> reporting) {
 	if (output._state && output._state->phase != ComponentState::Closed) return -EBUSY;
 	try {
 		if (!snapshot.readOnly || snapshot.handleProfile != NativeHandleProfile::IdentityOnly ||
-			snapshot.developmentGeneration || !mountId || !openObject || !confinement ||
+			snapshot.developmentGeneration || !mountId || !openObject || !payload || !confinement ||
 			(reporting && !reporting->valid())) return -EINVAL;
 		int error = validate(snapshot); if (error) return error;
 		error = confinement(); if (error) return error;
@@ -618,6 +649,7 @@ int FilesystemAuthority::constructImmutableBound(const Snapshot& snapshot, uint6
 		}
 		state->snapshot = snapshot; state->mountId = mountId;
 		state->openImmutableObject = std::move(openObject);
+		state->immutablePayload = std::move(payload);
 		state->immutableConfinement = std::move(confinement);
 		for (const auto& value : snapshot.records) {
 			auto node = std::make_shared<Node>(); node->key = value.key; node->kind = value.metadata.kind;
@@ -975,6 +1007,35 @@ int FilesystemAuthority::accessRetained(const RecordedReference& object, const O
 		if ((mask & ~7) || !validCredentials(credentials) || !validBasis(basis)) return -EINVAL;
 		std::shared_ptr<Node> node; int error = _state->reference(object, node); if (error) return error;
 		return _state->accessNode(node, credentials, mask, basis, literalSymlink);
+	});
+}
+int FilesystemAuthority::prepareExecutable(const RecordedReference& object, const OperationCredentials& credentials,
+	uint64_t maximumSize, ReadableObject& output, uint64_t& imageSize) {
+	if (!_state) return -EBADF;
+	return _state->perform([&] {
+		if (!maximumSize) return -EINVAL;
+		// The expected payload comes only from the typed immutable capture,
+		// never a development snapshot or a digest supplied by this caller.
+		if (!_state->configuration.readOnly || !_state->openImmutableObject || !_state->immutablePayload)
+			return -EOPNOTSUPP;
+		std::shared_ptr<Node> node;
+		int error = _state->reference(object, node); if (error) return error;
+		const auto& metadata = record(_state->snapshot, node->key)->metadata;
+		error = executablePreparationPolicy(metadata, credentials); if (error) return error;
+		ImmutablePayload expected;
+		error = _state->immutablePayload(node->key, expected); if (error) return error;
+		if (expected.size > maximumSize) return -EFBIG;
+		if (expected.size < 32) return -ENOEXEC;
+		FD native;
+		error = _state->openImmutableObject(node->key, true, native); if (error) return _state->poison(error);
+		ReadableObject source, candidate;
+		error = ReadableObject::pin(native.fd(), source); if (error) return error;
+		error = SealedPayload::capture(source, expected.size, expected.digest, maximumSize, candidate);
+		if (error) return error;
+		error = executablePreparationHeader(candidate, expected.size); if (error) return error;
+		output = std::move(candidate);
+		imageSize = expected.size;
+		return 0;
 	});
 }
 int FilesystemAuthority::openRetained(const RecordedReference& directory, const std::string& name,
@@ -1354,7 +1415,7 @@ int FilesystemAuthority::close() {
 		if (_state->issued) { _state->closeState = CloseStatus::ReferencesOutstanding; return -EBUSY; }
 		if (_state->openImmutableObject) {
 			_state->nodes.clear();
-			_state->openImmutableObject = {}; _state->immutableConfinement = {};
+			_state->openImmutableObject = {}; _state->immutablePayload = {}; _state->immutableConfinement = {};
 			_state->readOnlyGuestNamespaceReservation = FD();
 			_state->phase = ComponentState::Closed; _state->closeState = CloseStatus::Confirmed;
 			return 0;

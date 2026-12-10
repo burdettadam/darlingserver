@@ -1118,6 +1118,7 @@ struct ImmutableObjectObservation {
 	std::string path;
 	Records::Kind kind;
 	struct stat native{};
+	std::optional<ImmutablePayload> payload;
 };
 
 int erofsMount(int descriptor) {
@@ -1317,6 +1318,13 @@ struct ImmutableGenerationContents : private ProtectedCaptureLifetime {
 		error = confinement(); if (error) return error;
 		output = std::move(candidate); return 0;
 	}
+	int payloadFor(const Records::Key& key, ImmutablePayload& output) const {
+		auto found = objects.find(key);
+		if (found == objects.end() || found->second.kind != Records::Kind::Regular ||
+			!found->second.payload) return -ENODATA;
+		output = *found->second.payload;
+		return 0;
+	}
 };
 
 // Mounted roots have an OverlayFS type; their enclosing private native paths
@@ -1458,7 +1466,7 @@ int captureImmutableGeneration(int borrowedRoot, int borrowedImage, int borrowed
 			Records::Metadata guest{recordKind(declaration.kind), declaration.uid, declaration.gid, declaration.mode, 1};
 			auto previous = metadata.emplace(key, guest);
 			if (!previous.second && (!(previous.first->second == guest) || guest.kind != Records::Kind::Regular)) return -ESTALE;
-			auto retained = candidate->objects.emplace(key, ImmutableObjectObservation{declaration.path, guest.kind, native});
+			auto retained = candidate->objects.emplace(key, ImmutableObjectObservation{declaration.path, guest.kind, native, std::nullopt});
 			if (!retained.second && !sameObservation(retained.first->second.native, native)) return -ESTALE;
 			if (!paths.emplace(declaration.path, key).second) return -EINVAL;
 			if (!declaration.path.empty()) {
@@ -1479,6 +1487,12 @@ int captureImmutableGeneration(int borrowedRoot, int borrowedImage, int borrowed
 				Held held; status = heldRegular(descriptor.fd(), held); if (status) return status;
 				Hash hash{}; status = hashBytes(held, hash); if (status) return status;
 				if (hash != payload.digest) return -ESTALE;
+				// Preserve the admitted manifest content by complete object key.
+				// Hard-link aliases must agree; no later read creates this proof.
+				auto& expectedPayload = retained.first->second.payload;
+				if (expectedPayload && (expectedPayload->size != payload.size ||
+					expectedPayload->digest != payload.digest)) return -ESTALE;
+				expectedPayload = ImmutablePayload{payload.size, payload.digest};
 				aliases[key].push_back(declaration.path);
 			}
 			struct stat after{}; if (fstat(descriptor.fd(), &after) < 0) return -errno;
@@ -1611,6 +1625,7 @@ int FilesystemAuthority::constructErofsInvestigation(ErofsGeneration&& generatio
 		auto input = generation._contents;
 		int error = constructImmutableBound(input->snapshot, input->mount,
 			[input](const Records::Key& key, bool data, FD& descriptor) { return input->openObject(key, data, descriptor); },
+			[input](const Records::Key& key, ImmutablePayload& payload) { return input->payloadFor(key, payload); },
 			[input]() { return input->confinement(); }, output);
 		if (!error) generation._contents.reset();
 		return error;
@@ -1635,6 +1650,7 @@ int FilesystemAuthority::constructComposefsInvestigation(ComposefsGeneration&& g
 		auto input = generation._contents;
 		int error = constructImmutableBound(input->snapshot, input->mount,
 			[input](const Records::Key& key, bool data, FD& descriptor) { return input->openObject(key, data, descriptor); },
+			[input](const Records::Key& key, ImmutablePayload& payload) { return input->payloadFor(key, payload); },
 			[input]() { return input->confinement(); }, output, reporting);
 		if (!error) generation._contents.reset();
 		return error;

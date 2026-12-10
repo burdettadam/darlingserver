@@ -533,6 +533,10 @@ target_link_options(dserver_filesystem_identity_profile_test PRIVATE -Wl,--wrap=
 dserver_host_test(filesystem_path_mutations TEMP_DIR SOURCES ${host}/filesystem_path_mutation_test.cpp
 	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
 	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-object.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+foreach(topic filesystem_authority filesystem_path_bound filesystem_path_context
+	filesystem_path_resolver filesystem_identity_profile filesystem_path_mutations)
+	target_sources(dserver_${topic}_test PRIVATE ${root}/src/readable-object.cpp)
+endforeach()
 foreach(topic filesystem_records filesystem_account filesystem_authority filesystem_path_bound
 	filesystem_path_context filesystem_path_resolver filesystem_identity_profile filesystem_path_mutations)
 	target_compile_options(dserver_${topic}_test PRIVATE -Wall -Wextra -Werror)
@@ -770,6 +774,12 @@ set_tests_properties(darlingserver_startup_composefs_selection PROPERTIES TIMEOU
 add_test(NAME darlingserver_startup_filesystem
 	COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/run-startup-filesystem.sh ${CMAKE_CXX_COMPILER})
 set_tests_properties(darlingserver_startup_filesystem PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
+# Ordinary source preparation; no mounted authority or successful exec claim.
+add_test(NAME darlingserver_executable_preparation
+	COMMAND "${CMAKE_COMMAND}" -E env "CXX=${CMAKE_CXX_COMPILER}"
+		sh "${CMAKE_CURRENT_SOURCE_DIR}/run-executable-preparation.sh" "${root}")
+set_tests_properties(darlingserver_executable_preparation PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
 # Managed exec attempt accounting; native pipes with controlled monitor dispatch.
 add_test(NAME darlingserver_exec_attempts

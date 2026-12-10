@@ -12,7 +12,7 @@ if [ "${FILESYSTEM_IDENTITY_PROFILE_SANITIZE:-0}" = 1 ]; then
 fi
 "$compiler" "$@" "$here/host/filesystem_identity_profile_test.cpp" \
 	"$root/src/filesystem-path-resolver.cpp" "$root/src/filesystem-path-context.cpp" \
-	"$root/src/filesystem-authority.cpp" "$root/src/filesystem-object.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" \
+	"$root/src/filesystem-authority.cpp" "$root/src/readable-object.cpp" "$root/src/filesystem-object.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" \
 	-lcrypto -Wl,--wrap=name_to_handle_at -o "$work/profile"
 mkdir "$work/fixture"
 "$work/profile" "$work/fixture"

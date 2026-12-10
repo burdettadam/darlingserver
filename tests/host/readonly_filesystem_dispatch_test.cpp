@@ -284,6 +284,17 @@ struct Process {
     unsigned queryCalls = 0; int queryCode = 0, queryMask = 0; bool queryHasDirectory = false;
     Filesystem::CredentialBasis queryBasis = Filesystem::CredentialBasis::Real;
     std::string returnedLink = "abc";
+    uint64_t preparedSize = 40;
+    int readonlyFilesystemPrepareExec(const std::shared_ptr<Thread>& thread, std::string path,
+            FD& image, uint64_t& imageSize) {
+        ++queryCalls; observedThread = thread; observedPath = std::move(path);
+        int duplicate = fcntl(sourceWriter, F_DUPFD_CLOEXEC, 0);
+        if (duplicate < 0) throw std::system_error(errno, std::generic_category());
+        image = FD(duplicate); imageSize = preparedSize; watchedWriter = duplicate; writerCloses = 0;
+        if (allocationFailure == 1) failNextAllocation = true;
+        if (allocationFailure == 2) failRightsAllocation = true;
+        return queryCode;
+    }
     int readonlyFilesystemReadlink(const std::shared_ptr<Thread>& thread, const std::string& path,
             const int* directory, uint32_t count, std::string& target) {
         ++queryCalls; observedThread = thread; observedPath = path; observedCapacity = count;
@@ -381,7 +392,8 @@ struct Call {
         ReadonlyFilesystemClassifyNode, ReadonlyFilesystemDescriptorFlags,
         ReadonlyFilesystemDirectoryRead, ReadonlyFilesystemDirectorySeek,
         ReadonlyFilesystemStatfsPath, ReadonlyFilesystemStatfsDescriptor,
-        ReadonlyFilesystemReadlinkPath, ReadonlyFilesystemReadlinkAt, ReadonlyFilesystemAccessPath, ReadonlyFilesystemAccessAt };
+        ReadonlyFilesystemReadlinkPath, ReadonlyFilesystemReadlinkAt, ReadonlyFilesystemAccessPath, ReadonlyFilesystemAccessAt,
+        ReadonlyFilesystemPrepareExec };
     std::weak_ptr<Thread> _thread;
     Address _replyAddress;
     dserver_rpc_callhdr_t _header;
@@ -428,6 +440,7 @@ struct Call {
     class ReadonlyFilesystemReadlinkAt;
     class ReadonlyFilesystemAccessPath;
     class ReadonlyFilesystemAccessAt;
+    class ReadonlyFilesystemPrepareExec;
     class ReadonlyFilesystemSetFlags;
     class NativePipeCreate;
 };
@@ -1760,9 +1773,50 @@ template<bool At> static void accessDispatch() {
     }
 }
 
+static void executablePreparationDispatch() {
+    using Wire = dserver_rpc_call_readonly_filesystem_prepare_exec_t;
+    using Reply = dserver_rpc_reply_readonly_filesystem_prepare_exec_t;
+    Fixture fixture; Wire wire{};
+    wire.header.number = dserver_callnum_readonly_filesystem_prepare_exec;
+    wire.body.path_length = 2; std::memcpy(wire.body.path, "/x", 2);
+    auto call = construct<Call::ReadonlyFilesystemPrepareExec>(fixture.thread, wire);
+    call->processCall(); auto success = reply<Reply>();
+    CHECK(success.header.code == 0 && success.body.image_fd == 0 && success.body.image_size == 40 &&
+        delivered->descriptors().size() == 1 && fixture.process->observedPath == "/x" &&
+        fixture.process->observedThread == fixture.thread,
+        "new generated preparation handler transfers one owned image and exact size");
+    delivered.reset();
+    fixture.process->queryCode = -EACCES; call->processCall(); auto refused = reply<Reply>();
+    CHECK(refused.header.code == -EACCES && refused.body.image_fd == -1 && refused.body.image_size == 0 &&
+        delivered->descriptors().empty() && writerCloses == 1,
+        "rejected preparation closes candidate and clears descriptor and size");
+    delivered.reset(); fixture.process->queryCode = 0; fixture.process->preparedSize = 0;
+    call->processCall(); auto malformed = reply<Reply>();
+    CHECK(malformed.header.code == -EIO && malformed.body.image_fd == -1 && malformed.body.image_size == 0 &&
+        delivered->descriptors().empty() && writerCloses == 1,
+        "malformed successful Process result is not published");
+    delivered.reset(); fixture.process->preparedSize = 40;
+    for (int failure : {1, 2, 3}) {
+        fixture.process->allocationFailure = failure; fixture.thread->failDelivery = failure == 3;
+        const unsigned before = fdCount(); bool threw = false;
+        try { call->processCall(); } catch (const std::exception&) { threw = true; }
+        failNextAllocation = false; failRightsAllocation = false;
+        CHECK(threw && !delivered && writerCloses == 1 && fdCount() == before,
+            "failed generated reply construction or delivery retires the prepared descriptor once");
+    }
+    fixture.process->allocationFailure = 0; fixture.thread->failDelivery = false;
+    wire.body.path_length = 0; const auto before = fixture.process->queryCalls;
+    auto empty = construct<Call::ReadonlyFilesystemPrepareExec>(fixture.thread, wire);
+    empty->processCall(); auto invalid = reply<Reply>();
+    CHECK(invalid.header.code == -ENOENT && fixture.process->queryCalls == before &&
+        delivered->descriptors().empty(), "empty preparation pathname refuses before Process selection");
+}
+
 int main() {
     alarm(30); const unsigned before = fdCount();
-#ifdef READONLY_TEST_PATH_QUERIES_ONLY
+#ifdef READONLY_TEST_EXEC_PREPARATION_ONLY
+    executablePreparationDispatch();
+#elif defined(READONLY_TEST_PATH_QUERIES_ONLY)
     readlinkDispatch<false>(); readlinkDispatch<true>(); accessDispatch<false>(); accessDispatch<true>();
 #else
     openDispatch(); openPolicyDispatch(); malformedPaths(); readDispatch(); basicAndMissingThread();
@@ -1776,6 +1830,7 @@ int main() {
     directoryCwdAndPathDispatch(); directoryClassificationAndFlagsDispatch();
     directoryReadDispatch(); directorySeekDispatch(); statfsDispatch<false>(); statfsDispatch<true>();
     readlinkDispatch<false>(); readlinkDispatch<true>(); accessDispatch<false>(); accessDispatch<true>();
+    executablePreparationDispatch();
 #endif
     CHECK(fdCount() == before, "all actual Message/generated dispatch controls restore their descriptor count");
     std::printf("readonly filesystem dispatch controls: %u checks, %u failures\n", checks, failures);

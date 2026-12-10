@@ -592,6 +592,8 @@ namespace DarlingServer {
 			const int* directory, uint32_t requested, std::string& output);
 		int readonlyFilesystemAccess(const std::shared_ptr<Thread>& thread, const std::string& path,
 			const int* directory, int mask, Filesystem::CredentialBasis basis, Filesystem::PathFinalSymlink policy);
+		int readonlyFilesystemPrepareExec(const std::shared_ptr<Thread>& thread, std::string path,
+			FD& image, uint64_t& imageSize);
 		// Server-created blocking native pipe, with CLOEXEC endpoint ownership
 		// published together. One existing bounded table slot retains an O_PATH
 		// identity until Process/image retirement; endpoint close does not reclaim

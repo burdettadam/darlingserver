@@ -15,6 +15,14 @@ class PublishedGeneration;
 class ErofsGeneration;
 class ComposefsGeneration;
 class Object;
+class ReadableObject;
+
+// Size and SHA-256 retained from the authenticated immutable generation's
+// payload manifest. This is never synthesized by observing current file bytes.
+struct ImmutablePayload {
+	uint64_t size = 0;
+	std::array<uint8_t, 32> digest{};
+};
 
 // Internal inputs only. A later authenticated adapter must sample Process
 // credentials before acquiring the volume lock. No RPC accepts this struct.
@@ -137,6 +145,7 @@ class FilesystemAuthority {
 	// snapshots can enter this path through the public interface.
 	static int constructImmutableBound(const Records::Snapshot& snapshot, uint64_t mountId,
 		std::function<int(const Records::Key&, bool, FD&)> openObject,
+		std::function<int(const Records::Key&, ImmutablePayload&)> payload,
 		std::function<int()> confinement, FilesystemAuthority& output,
 		std::optional<ReadonlyGuestReportingSelection> reporting = std::nullopt);
 	int createImpl(const RecordedReference& directory, const std::string& name,
@@ -232,6 +241,12 @@ public:
 	// future open permission. Existing callers retain real-ID/non-link behavior.
 	int accessRetained(const RecordedReference& object, const OperationCredentials& credentials, int mask,
 		CredentialBasis basis = CredentialBasis::Real, bool literalSymlink = false);
+	// Prepare a bounded ordinary executable snapshot from a typed immutable
+	// source. Final execution uses effective IDs and at least one execute bit.
+	// The returned bytes additionally require read permission; execute-only and
+	// set-ID images remain unsupported. No execution or credential grant occurs.
+	int prepareExecutable(const RecordedReference& object, const OperationCredentials& credentials,
+		uint64_t maximumSize, ReadableObject& output, uint64_t& imageSize);
 	// Rechecks the directory, final permissions and expected identity under one
 	// volume lock. A different managed leaf returns ESTALE without poisoning;
 	// a missing name returns ENOENT. No descriptor or cached grant is exported.

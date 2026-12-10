@@ -1078,6 +1078,30 @@ void DarlingServer::Call::ReadonlyFilesystemAccessAt::processCall() {
 		_body.mode, _body.credential_basis, _body.final_symlink));
 };
 
+void DarlingServer::Call::ReadonlyFilesystemPrepareExec::processCall() {
+	int code = -ESRCH;
+	FD image;
+	uint64_t imageSize = 0;
+	try {
+		std::string path;
+		if ((code = readonlyFilesystemQueryPath(_body.path_length, _body.path, path)) == 0) {
+			code = -ESRCH;
+			if (auto thread = _thread.lock()) {
+				if (auto process = thread->process())
+					code = process->readonlyFilesystemPrepareExec(thread, std::move(path), image, imageSize);
+			}
+		}
+		if (!code && (image.fd() < 0 || !imageSize || imageSize > DSERVER_READONLY_FILESYSTEM_EXEC_IMAGE_LIMIT)) code = -EIO;
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { code = -EIO; }
+	if (code > 0) code = -EIO;
+	// Only the successful reply takes ownership. A rejected preparation leaves
+	// no checkout, image attempt, credential change or descriptor publication.
+	if (code) { image = FD(); imageSize = 0; }
+	_sendReply(code, std::move(image), imageSize);
+};
+
 void DarlingServer::Call::ReadonlyFilesystemReadAt::processCall() {
 	int code = -ESRCH;
 	std::vector<uint8_t> bytes;

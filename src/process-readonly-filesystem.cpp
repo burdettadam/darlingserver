@@ -1,5 +1,6 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/retained-image-memory.hpp>
+#include <darlingserver/readable-object.hpp>
 #include <darlingserver/recorded-stat-projection.hpp>
 #include <darlingserver/readonly-filesystem-protocol.h>
 #include <darlingserver/thread.hpp>
@@ -94,7 +95,8 @@ int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& threa
 				DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS;
 			if (_architecture == Architecture::x86_64)
 				capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_ENUMERATION |
-					DSERVER_READONLY_FILESYSTEM_CAP_PATH_QUERIES;
+					DSERVER_READONLY_FILESYSTEM_CAP_PATH_QUERIES |
+					DSERVER_READONLY_FILESYSTEM_CAP_EXEC_PREPARE;
 		}
 	} else {
 		// Legacy callers can negotiate the appended dispatcher without being
@@ -450,6 +452,54 @@ int Process::readonlyFilesystemAccess(const std::shared_ptr<Thread>& thread, con
 	std::shared_lock lock(_rwlock, std::defer_lock);
 	std::shared_lock threadLock(thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
 	return _readonlyFilesystemPublicationStatusLocked(operation);
+}
+
+int Process::readonlyFilesystemPrepareExec(const std::shared_ptr<Thread>& thread, std::string path,
+	FD& image, uint64_t& imageSize) {
+	ProcessOperation operation; FD unused;
+	int error = _selectReadonlyFilesystemPathQuery(thread, path, nullptr, unused, operation);
+	if (error) return error;
+	{
+		std::shared_lock lock(_rwlock);
+		if (_architecture != Architecture::x86_64) return -EOPNOTSUPP;
+	}
+	struct Preparation {
+		ProcessOperation operation;
+		std::string path;
+		ReadableObject image;
+		uint64_t size = 0;
+		int error = 0;
+	};
+	// Copying and hashing a bounded image may block. The selected operation
+	// retains its immutable authority and credentials without a Process lock.
+	auto work = std::make_shared<Preparation>();
+	work->operation = std::move(operation);
+	work->path = std::move(path);
+	auto* result = work.get();
+	auto completed = Thread::runBlocking([work = std::move(work)] {
+		try {
+			PathSelection selected;
+			work->error = PathResolver(work->operation.context).resolve(work->path,
+				work->operation.credentials, {}, selected);
+			if (!work->error) work->error = work->operation.session->authority.prepareExecutable(selected.object,
+				work->operation.credentials, DSERVER_READONLY_FILESYSTEM_EXEC_IMAGE_LIMIT, work->image, work->size);
+		} catch (const std::bad_alloc&) { work->error = -ENOMEM; }
+		catch (const std::system_error& error) { work->error = error.code().value() > 0 ? -error.code().value() : -EIO; }
+		catch (...) { work->error = -EIO; }
+	});
+	if (result->error) return result->error;
+	FD candidate;
+	if ((error = captureDescriptor(result->image.descriptor(), candidate))) return error;
+	{
+		std::shared_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
+		if ((error = _readonlyFilesystemPublicationStatusLocked(result->operation))) return error;
+		// Swap without closing a previous caller-owned output under either
+		// native lock. candidate retires that old descriptor after unlock.
+		std::swap(image, candidate);
+		imageSize = result->size;
+	}
+	return 0;
 }
 
 int Process::readonlyFilesystemDescriptorStat(const std::shared_ptr<Thread>& thread, int descriptor,
