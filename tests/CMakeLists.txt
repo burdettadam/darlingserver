@@ -533,7 +533,7 @@ target_link_options(dserver_filesystem_identity_profile_test PRIVATE -Wl,--wrap=
 dserver_host_test(filesystem_path_mutations TEMP_DIR SOURCES ${host}/filesystem_path_mutation_test.cpp
 	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
 	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-object.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
-foreach(topic filesystem_authority filesystem_path_bound filesystem_path_context
+foreach(topic filesystem_account filesystem_authority filesystem_path_bound filesystem_path_context
 	filesystem_path_resolver filesystem_identity_profile filesystem_path_mutations)
 	target_sources(dserver_${topic}_test PRIVATE ${root}/src/readable-object.cpp)
 endforeach()

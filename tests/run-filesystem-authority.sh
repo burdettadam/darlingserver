@@ -14,7 +14,7 @@ fi
 "$compiler" "$@" "$here/host/filesystem_records_test.cpp" \
 	"$root/src/filesystem-records.cpp" "$root/src/utility.cpp" -lcrypto -o "$work/records"
 "$compiler" "$@" "$here/host/filesystem_account_test.cpp" \
-	"$root/src/filesystem-object.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" -lcrypto -o "$work/account"
+	"$root/src/readable-object.cpp" "$root/src/filesystem-object.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" -lcrypto -o "$work/account"
 "$compiler" "$@" "$here/host/filesystem_authority_test.cpp" \
 	"$root/src/filesystem-authority.cpp" "$root/src/readable-object.cpp" "$root/src/filesystem-object.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" -lcrypto -o "$work/authority"
 "$compiler" "$@" "$here/host/filesystem_path_bound_test.cpp" \
