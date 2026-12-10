@@ -421,14 +421,16 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 		if (expected && (bool(pinned) != bool(output) || (pinned && pinned->key != output->key))) return -ESTALE;
 		return error;
 	}
-	int accessNode(const std::shared_ptr<Node>& node, const OperationCredentials& credentials, int mask) {
-		if (node->kind == Kind::Symlink) return -EOPNOTSUPP;
+	int accessNode(const std::shared_ptr<Node>& node, const OperationCredentials& credentials, int mask,
+		CredentialBasis basis = CredentialBasis::Real, bool literalSymlink = false) {
+		if (node->kind == Kind::Symlink && !literalSymlink) return -EOPNOTSUPP;
 		if ((mask & W_OK) && configuration.readOnly) return -EROFS;
-		int error = permission(record(snapshot, node->key)->metadata, credentials, mask, true); if (error) return error;
+		int error = permission(record(snapshot, node->key)->metadata, credentials, mask, basis == CredentialBasis::Real); if (error) return error;
 		// Guest permission cannot grant native rights to the ordinary process.
 		FD temporary; int descriptor;
 		error = nativeDescriptor(node, temporary, descriptor); if (error) return error;
-		return syscall(SYS_faccessat2, descriptor, "", mask, AT_EMPTY_PATH | AT_EACCESS) < 0 ? -errno : 0;
+		const int flags = AT_EMPTY_PATH | AT_EACCESS | (literalSymlink ? AT_SYMLINK_NOFOLLOW : 0);
+		return syscall(SYS_faccessat2, descriptor, "", mask, flags) < 0 ? -errno : 0;
 	}
 	int openNode(const std::shared_ptr<Node>& directory, const std::string& name, const std::shared_ptr<Node>& node,
 		const OperationCredentials& credentials, DataAccess access, RecordedReference& output) {
@@ -824,8 +826,8 @@ int FilesystemAuthority::openDirectoryRetained(const RecordedReference& director
 		std::shared_ptr<Node> node;
 		int error = _state->reference(directory, node); if (error) return error;
 		if (node->kind != Kind::Directory) return -ENOTDIR;
-		// Public open uses effective IDs. accessRetained intentionally serves
-		// the different real-ID access(2) contract and cannot supply this grant.
+		// Public open uses effective IDs. An access query grants no retained
+		// data or directory-read permission, regardless of its credential basis.
 		error = permission(record(_state->snapshot, node->key)->metadata, credentials, R_OK, false);
 		if (error) return error;
 		FD temporary; int descriptor;
@@ -966,12 +968,13 @@ int FilesystemAuthority::lookupRetained(const RecordedReference& directory, cons
 		auto value = _state->makeReference(node); output._reference = std::move(value); return 0;
 	});
 }
-int FilesystemAuthority::accessRetained(const RecordedReference& object, const OperationCredentials& credentials, int mask) {
+int FilesystemAuthority::accessRetained(const RecordedReference& object, const OperationCredentials& credentials, int mask,
+	CredentialBasis basis, bool literalSymlink) {
 	if (!_state) return -EBADF;
 	return _state->perform([&] {
-		if ((mask & ~7) || !validCredentials(credentials)) return -EINVAL;
+		if ((mask & ~7) || !validCredentials(credentials) || !validBasis(basis)) return -EINVAL;
 		std::shared_ptr<Node> node; int error = _state->reference(object, node); if (error) return error;
-		return _state->accessNode(node, credentials, mask);
+		return _state->accessNode(node, credentials, mask, basis, literalSymlink);
 	});
 }
 int FilesystemAuthority::openRetained(const RecordedReference& directory, const std::string& name,

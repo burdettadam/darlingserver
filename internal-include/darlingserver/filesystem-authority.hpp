@@ -228,8 +228,10 @@ public:
 	int lookupRetained(const RecordedReference& directory, const std::string& name,
 		const OperationCredentials& credentials, CredentialBasis basis, RecordedReference& output);
 	// The path layer already searched the selected prefix. Access checks the
-	// retained final object with real IDs; it grants no future open permission.
-	int accessRetained(const RecordedReference& object, const OperationCredentials& credentials, int mask);
+	// retained final object with the explicit credential basis; it grants no
+	// future open permission. Existing callers retain real-ID/non-link behavior.
+	int accessRetained(const RecordedReference& object, const OperationCredentials& credentials, int mask,
+		CredentialBasis basis = CredentialBasis::Real, bool literalSymlink = false);
 	// Rechecks the directory, final permissions and expected identity under one
 	// volume lock. A different managed leaf returns ESTALE without poisoning;
 	// a missing name returns ENOENT. No descriptor or cached grant is exported.

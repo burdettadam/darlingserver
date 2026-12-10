@@ -1259,6 +1259,20 @@ calls.append(('readonly_filesystem_statfs_path',
 calls.append(('readonly_filesystem_statfs_descriptor', [('descriptor', '@fd')] + list(_statfs_capacities),
     list(_statfs_fields), BOUNDED_CALL | CALLER_FD_SEND_ERRORS))
 
+# Literal-link output uses the same bounded counted bytes as ordinary reads.
+_path_query = [('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length')]
+_link_request = list(_path_query) + [('requested_count', 'uint32_t')]
+_link_reply = [('actual_count', 'uint32_t'),
+    ('target', '@bytes[4096]', 'actual_count', 'requested_count')]
+calls.append(('readonly_filesystem_readlink_path', list(_link_request), list(_link_reply), BOUNDED_CALL))
+calls.append(('readonly_filesystem_readlink_at', [('directory', '@fd')] + list(_link_request),
+    list(_link_reply), BOUNDED_CALL | CALLER_FD_SEND_ERRORS))
+_access_request = list(_path_query) + [('mode', 'uint32_t'), ('credential_basis', 'uint32_t'),
+    ('final_symlink', 'uint32_t')]
+calls.append(('readonly_filesystem_access_path', list(_access_request), [], BOUNDED_CALL))
+calls.append(('readonly_filesystem_access_at', [('directory', '@fd')] + list(_access_request), [],
+    BOUNDED_CALL | CALLER_FD_SEND_ERRORS))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',

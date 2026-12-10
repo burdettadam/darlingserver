@@ -93,7 +93,8 @@ int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& threa
 			capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_GUEST_READ_DELIVERY |
 				DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS;
 			if (_architecture == Architecture::x86_64)
-				capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_ENUMERATION;
+				capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_ENUMERATION |
+					DSERVER_READONLY_FILESYSTEM_CAP_PATH_QUERIES;
 		}
 	} else {
 		// Legacy callers can negotiate the appended dispatcher without being
@@ -403,6 +404,52 @@ int Process::readonlyFilesystemStatAt(const std::shared_ptr<Thread>& thread, int
 	if ((error = _readonlyFilesystemPublicationStatusLocked(operation))) return error;
 	output = candidate;
 	return 0;
+}
+
+int Process::_selectReadonlyFilesystemPathQuery(const std::shared_ptr<Thread>& thread,
+	const std::string& path, const int* directory, FD& captured, ProcessOperation& output) {
+	if (path.size() >= DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY) return -ENAMETOOLONG;
+	if (path.empty()) return -ENOENT;
+	if (path.find('\0') != std::string::npos) return -EINVAL;
+	// Only a relative explicit anchor consumes a descriptor. Absolute paths
+	// and retained Process/Thread cwd queries never inspect an unused dirfd.
+	return directory && path.front() != '/' ?
+		_selectReadonlyFilesystemNode(thread, *directory, captured, output, true) :
+		_selectReadonlyFilesystem(thread, nullptr, output, true);
+}
+
+int Process::readonlyFilesystemReadlink(const std::shared_ptr<Thread>& thread, const std::string& path,
+	const int* directory, uint32_t requested, std::string& output) {
+	if (requested > DSERVER_READONLY_FILESYSTEM_READLINK_LIMIT) return -EINVAL;
+	ProcessOperation operation; FD captured;
+	int error = _selectReadonlyFilesystemPathQuery(thread, path, directory, captured, operation);
+	if (error) return error;
+	std::string candidate;
+	if ((error = PathResolver(operation.context).readlink(path, operation.credentials, candidate,
+		directory && path.front() != '/' ? &operation.object : nullptr))) return error;
+	// A zero count still resolves the retained final link. No terminator is
+	// added, and truncation never changes a description or directory cursor.
+	if (candidate.size() > DSERVER_READONLY_FILESYSTEM_READLINK_LIMIT) return -ENAMETOOLONG;
+	if (candidate.size() > requested) candidate.resize(requested);
+	std::shared_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
+	if ((error = _readonlyFilesystemPublicationStatusLocked(operation))) return error;
+	output = std::move(candidate);
+	return 0;
+}
+
+int Process::readonlyFilesystemAccess(const std::shared_ptr<Thread>& thread, const std::string& path,
+	const int* directory, int mask, CredentialBasis basis, PathFinalSymlink policy) {
+	if ((mask & ~7) || (basis != CredentialBasis::Real && basis != CredentialBasis::Effective) ||
+		(policy != PathFinalSymlink::Follow && policy != PathFinalSymlink::Retain)) return -EINVAL;
+	ProcessOperation operation; FD captured;
+	int error = _selectReadonlyFilesystemPathQuery(thread, path, directory, captured, operation);
+	if (error) return error;
+	if ((error = PathResolver(operation.context).access(path, operation.credentials, mask,
+		directory && path.front() != '/' ? &operation.object : nullptr, basis, policy))) return error;
+	std::shared_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
+	return _readonlyFilesystemPublicationStatusLocked(operation);
 }
 
 int Process::readonlyFilesystemDescriptorStat(const std::shared_ptr<Thread>& thread, int descriptor,

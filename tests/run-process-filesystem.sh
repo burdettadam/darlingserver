@@ -13,6 +13,9 @@ sh "$here/host/process-filesystem-lifecycle-inc.sh" "$root" "$work/lifecycle.inc
 set -- -g -O1 -Wall -Wextra -Werror -Wno-attributes -pthread \
     -isystem "$work/include" -I"$here/host/process-filesystem-stubs" -I"$root/tests/host/credentials-stubs" \
     -I"$root/duct-tape/include" -I"$root/include" -I"$root/internal-include"
+if [ "${PROCESS_FILESYSTEM_PATH_QUERIES_ONLY:-0}" = 1 ]; then
+    set -- "$@" -DPROCESS_FILESYSTEM_PATH_QUERIES_ONLY -Wno-unused-function
+fi
 if [ "${PROCESS_FILESYSTEM_SANITIZE:-0}" = 1 ]; then
     set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
 fi

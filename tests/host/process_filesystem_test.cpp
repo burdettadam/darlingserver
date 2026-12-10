@@ -1597,6 +1597,37 @@ void successfulExecFilesystem(const std::string& base, ComponentVolume config) {
 	okay(authority.close(), "exec authority close");
 }
 
+void pathQueryAdmissionRefusals(const std::string& base) {
+    Fixture fixture(base, "query-admission-refusals");
+    fixture.file("data", "bytes"); fixture.symlink("link", "data");
+    auto config = volume(); config.handleProfile = NativeHandleProfile::IdentityOnly;
+    FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "query refusal authority");
+    Task task(501, 504); Process process(&task.value); auto thread = process.addThread();
+    okay(process.attachDevelopmentFilesystem(context(authority), 0022), "ordinary query fixture");
+    std::string output = "unchanged"; const int closed = -1;
+    check(process.readonlyFilesystemReadlink(thread, "/link", nullptr, 3, output) == -EOPNOTSUPP && output == "unchanged",
+        "ordinary attachment cannot supply selected public readlink or alter output");
+    check(process.readonlyFilesystemReadlink(thread, "/link", &closed, 0, output) == -EOPNOTSUPP && output == "unchanged" &&
+        process.readonlyFilesystemReadlink(thread, "link", &closed, 3, output) == -EBADF,
+        "absolute zero-count link query omits unused anchor while relative query captures it");
+    check(process.readonlyFilesystemReadlink(thread, "/link", nullptr, 4097, output) == -EINVAL && output == "unchanged" &&
+        process.readonlyFilesystemReadlink(thread, "", nullptr, 0, output) == -ENOENT &&
+        process.readonlyFilesystemReadlink(thread, std::string("a\0b", 3), nullptr, 1, output) == -EINVAL,
+        "new readlink count and text checks are bounded and keep output intact");
+    check(process.readonlyFilesystemAccess(thread, "/data", &closed, R_OK, CredentialBasis::Effective, PathFinalSymlink::Follow) == -EOPNOTSUPP &&
+        process.readonlyFilesystemAccess(thread, "data", &closed, R_OK, CredentialBasis::Real, PathFinalSymlink::Retain) == -EBADF,
+        "ordinary access attachment never authorizes selected namespace or unrelated anchor");
+    check(process.readonlyFilesystemAccess(thread, "/data", nullptr, 8, CredentialBasis::Real, PathFinalSymlink::Follow) == -EINVAL &&
+        process.readonlyFilesystemAccess(thread, "/data", nullptr, R_OK, static_cast<CredentialBasis>(99), PathFinalSymlink::Follow) == -EINVAL &&
+        process.readonlyFilesystemAccess(thread, "/data", nullptr, R_OK, CredentialBasis::Real, PathFinalSymlink::Reject) == -EINVAL,
+        "new access mode, basis and final-link contracts reject unknown values");
+    process._dead = true;
+    check(process.readonlyFilesystemReadlink(thread, "/link", nullptr, 3, output) == -ESRCH && output == "unchanged" &&
+        process.readonlyFilesystemAccess(thread, "/data", nullptr, F_OK, CredentialBasis::Real, PathFinalSymlink::Follow) == -ESRCH,
+        "retired Process cannot publish either path query");
+    process._dead = false; okay(process.detachDevelopmentFilesystem(), "detach query refusal fixture");
+}
+
 void typedReadonly(const std::string& base, const std::string& generationPath, const std::string& identifier,
 	NativeHandleProfile profile) {
 	Fixture fixture(base, "process-published-readonly");
@@ -1641,6 +1672,9 @@ int main(int argc, char** argv) {
 	if (argc != 4) return 2;
 	const size_t baseline = descriptors();
 	try {
+#ifdef PROCESS_FILESYSTEM_PATH_QUERIES_ONLY
+        pathQueryAdmissionRefusals(argv[1]);
+#else
 		pathNativePrerequisite(argv[1]);
 		directoryProjectionControls();
 		for (auto profile : {NativeHandleProfile::Export, NativeHandleProfile::IdentityOnly}) {
@@ -1662,6 +1696,8 @@ int main(int argc, char** argv) {
 			preparedFork(argv[1], config); forkRefusalAndCancellation(argv[1], config); successfulExecFilesystem(argv[1], config);
 			typedReadonly(argv[1], argv[2], argv[3], profile);
 		}
+        pathQueryAdmissionRefusals(argv[1]);
+#endif
 	} catch (const std::exception& error) {
 		std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1;
 	}

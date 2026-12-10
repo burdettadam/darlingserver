@@ -281,6 +281,21 @@ struct Process {
             Filesystem::ReadonlyDescriptorDisposition& selectedRoute, darling_recorded_path_stat& result) {
         return readonlyFilesystemPathStatDispatch(thread, startup, path, policy, selectedRoute, result);
     }
+    unsigned queryCalls = 0; int queryCode = 0, queryMask = 0; bool queryHasDirectory = false;
+    Filesystem::CredentialBasis queryBasis = Filesystem::CredentialBasis::Real;
+    std::string returnedLink = "abc";
+    int readonlyFilesystemReadlink(const std::shared_ptr<Thread>& thread, const std::string& path,
+            const int* directory, uint32_t count, std::string& target) {
+        ++queryCalls; observedThread = thread; observedPath = path; observedCapacity = count;
+        queryHasDirectory = directory != nullptr; observedWriter = directory ? *directory : -1;
+        throwRequested(); target = returnedLink; return queryCode;
+    }
+    int readonlyFilesystemAccess(const std::shared_ptr<Thread>& thread, const std::string& path,
+            const int* directory, int mask, Filesystem::CredentialBasis basis, Filesystem::PathFinalSymlink policy) {
+        ++queryCalls; observedThread = thread; observedPath = path; queryMask = mask;
+        queryHasDirectory = directory != nullptr; observedWriter = directory ? *directory : -1;
+        queryBasis = basis; observedPolicy = policy; throwRequested(); return queryCode;
+    }
     int readonlyFilesystemStatAt(const std::shared_ptr<Thread>& thread, int directory,
             const std::string& path, Filesystem::PathFinalSymlink policy, darling_recorded_path_stat& output) {
         observedPath = path; observedPolicy = policy; output.kind = kind;
@@ -365,7 +380,8 @@ struct Call {
         ReadonlyFilesystemDescriptorStat, ReadonlyFilesystemDescriptorCwd, ReadonlyFilesystemDescriptorPath,
         ReadonlyFilesystemClassifyNode, ReadonlyFilesystemDescriptorFlags,
         ReadonlyFilesystemDirectoryRead, ReadonlyFilesystemDirectorySeek,
-        ReadonlyFilesystemStatfsPath, ReadonlyFilesystemStatfsDescriptor };
+        ReadonlyFilesystemStatfsPath, ReadonlyFilesystemStatfsDescriptor,
+        ReadonlyFilesystemReadlinkPath, ReadonlyFilesystemReadlinkAt, ReadonlyFilesystemAccessPath, ReadonlyFilesystemAccessAt };
     std::weak_ptr<Thread> _thread;
     Address _replyAddress;
     dserver_rpc_callhdr_t _header;
@@ -408,6 +424,10 @@ struct Call {
     class ReadonlyFilesystemDirectorySeek;
     class ReadonlyFilesystemStatfsPath;
     class ReadonlyFilesystemStatfsDescriptor;
+    class ReadonlyFilesystemReadlinkPath;
+    class ReadonlyFilesystemReadlinkAt;
+    class ReadonlyFilesystemAccessPath;
+    class ReadonlyFilesystemAccessAt;
     class ReadonlyFilesystemSetFlags;
     class NativePipeCreate;
 };
@@ -1664,8 +1684,87 @@ template<bool Descriptor> static void statfsDispatch() {
         "descriptor statfs retains its input through reply construction and releases only that capture");
 }
 
+template<bool At> static void readlinkDispatch() {
+    using Wire = std::conditional_t<At, dserver_rpc_call_readonly_filesystem_readlink_at_t, dserver_rpc_call_readonly_filesystem_readlink_path_t>;
+    using Reply = std::conditional_t<At, dserver_rpc_reply_readonly_filesystem_readlink_at_t, dserver_rpc_reply_readonly_filesystem_readlink_path_t>;
+    using Class = std::conditional_t<At, Call::ReadonlyFilesystemReadlinkAt, Call::ReadonlyFilesystemReadlinkPath>;
+    Fixture fixture; Wire wire{}; wire.body.path_length = 2; std::memcpy(wire.body.path, "/x", 2); wire.body.requested_count = 3;
+    wire.header.number = At ? dserver_callnum_readonly_filesystem_readlink_at : dserver_callnum_readonly_filesystem_readlink_path;
+    auto make = [&] {
+        if constexpr (At) { wire.body.directory = 0; return construct<Class>(fixture.thread, wire, dup(fixture.pipe[1])); }
+        else return construct<Class>(fixture.thread, wire);
+    };
+    auto call = make(); call->processCall(); auto value = reply<Reply>();
+    CHECK(value.header.code == 0 && value.body.actual_count == 3 && !std::memcmp(value.body.target, "abc", 3) &&
+        allZero(value.body.target + 3, sizeof(value.body.target) - 3) && fixture.process->queryHasDirectory == At &&
+        fixture.process->observedThread == fixture.thread && fixture.process->observedPath == "/x",
+        "readlink handler keeps counted literal bytes, authenticated caller and optional anchor");
+    fixture.process->returnedLink.clear(); wire.body.requested_count = 0;
+    auto zero = make(); zero->processCall(); expectEmptyError<Reply>(0, "zero link count still enters Process resolution");
+    CHECK(fixture.process->queryCalls == 2, "zero requested count does not bypass selected link checks");
+    fixture.process->returnedLink = "abcd"; call->processCall();
+    expectEmptyError<Reply>(-EIO, "backend cannot publish more link bytes than requested");
+    fixture.process->returnedLink = "abc";
+    for (int code : {-ENOENT, -ESTALE, 1}) {
+        fixture.process->queryCode = code; call->processCall();
+        expectEmptyError<Reply>(code > 0 ? -EIO : code, "link refusal empties every byte even after backend output");
+    }
+    fixture.process->queryCode = 0;
+    for (int exception : {1, 2, 3}) {
+        fixture.process->exception = exception; call->processCall();
+        expectEmptyError<Reply>(exception == 1 ? -ENOMEM : exception == 2 ? -EPERM : -EIO, "link exceptions keep canonical replies");
+    }
+    fixture.process->exception = 0;
+    for (unsigned bad : {0U, 1U, 2U, 3U}) {
+        wire.body.path_length = bad == 0 ? 0 : bad == 1 ? 4096 : 2;
+        wire.body.path[0] = bad == 2 ? 0 : '/'; wire.body.requested_count = bad == 3 ? 4097 : 3;
+        unsigned before = fixture.process->queryCalls; auto invalid = make(); invalid->processCall();
+        expectEmptyError<Reply>(bad == 0 ? -ENOENT : bad == 1 ? -ENAMETOOLONG : -EINVAL, "invalid link text/count refuses before resolution");
+        CHECK(fixture.process->queryCalls == before, "malformed link request never invokes Process");
+    }
+}
+
+template<bool At> static void accessDispatch() {
+    using Wire = std::conditional_t<At, dserver_rpc_call_readonly_filesystem_access_at_t, dserver_rpc_call_readonly_filesystem_access_path_t>;
+    using Reply = std::conditional_t<At, dserver_rpc_reply_readonly_filesystem_access_at_t, dserver_rpc_reply_readonly_filesystem_access_path_t>;
+    using Class = std::conditional_t<At, Call::ReadonlyFilesystemAccessAt, Call::ReadonlyFilesystemAccessPath>;
+    Fixture fixture; Wire wire{}; wire.body.path_length = 2; std::memcpy(wire.body.path, "/x", 2);
+    wire.header.number = At ? dserver_callnum_readonly_filesystem_access_at : dserver_callnum_readonly_filesystem_access_path;
+    wire.body.mode = 4; wire.body.credential_basis = DSERVER_READONLY_FILESYSTEM_CREDENTIAL_EFFECTIVE;
+    wire.body.final_symlink = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN;
+    auto make = [&] {
+        if constexpr (At) { wire.body.directory = 0; return construct<Class>(fixture.thread, wire, dup(fixture.pipe[1])); }
+        else return construct<Class>(fixture.thread, wire);
+    };
+    auto status = [&](int code, const char* label) {
+        auto observed = reply<Reply>();
+        CHECK(observed.header.code == code && sizeof(observed) == sizeof(dserver_rpc_replyhdr_t) &&
+            delivered->descriptors().empty(), label);
+    };
+    auto call = make(); call->processCall(); status(0, "access success transfers no bytes or descriptors");
+    CHECK(fixture.process->queryMask == 4 && fixture.process->queryBasis == Filesystem::CredentialBasis::Effective &&
+        fixture.process->observedPolicy == Filesystem::PathFinalSymlink::Retain && fixture.process->queryHasDirectory == At,
+        "access passes explicit mask, credential basis, final link policy and optional anchor");
+    for (int code : {-EACCES, -EROFS, -ESTALE, 1}) {
+        fixture.process->queryCode = code; call->processCall(); status(code > 0 ? -EIO : code, "access propagates exact operation refusal");
+    }
+    fixture.process->queryCode = 0;
+    for (unsigned bad : {0U, 1U, 2U}) {
+        auto saved = wire;
+        if (bad == 0) wire.body.mode = 8;
+        if (bad == 1) wire.body.credential_basis = 2;
+        if (bad == 2) wire.body.final_symlink = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT;
+        auto before = fixture.process->queryCalls; auto invalid = make(); invalid->processCall();
+        status(-EINVAL, "access rejects unknown mask, basis and final-link values");
+        CHECK(fixture.process->queryCalls == before, "invalid access options never select a backend operation"); wire = saved;
+    }
+}
+
 int main() {
     alarm(30); const unsigned before = fdCount();
+#ifdef READONLY_TEST_PATH_QUERIES_ONLY
+    readlinkDispatch<false>(); readlinkDispatch<true>(); accessDispatch<false>(); accessDispatch<true>();
+#else
     openDispatch(); openPolicyDispatch(); malformedPaths(); readDispatch(); basicAndMissingThread();
     for (int failure : {1, 2, 3}) replyFailureOwnership(false, failure);
     for (int failure : {1, 3}) replyFailureOwnership(true, failure);
@@ -1676,6 +1775,8 @@ int main() {
     nodeOpenDispatch(); nodeOpenReplyFailures(); directoryStatDispatch();
     directoryCwdAndPathDispatch(); directoryClassificationAndFlagsDispatch();
     directoryReadDispatch(); directorySeekDispatch(); statfsDispatch<false>(); statfsDispatch<true>();
+    readlinkDispatch<false>(); readlinkDispatch<true>(); accessDispatch<false>(); accessDispatch<true>();
+#endif
     CHECK(fdCount() == before, "all actual Message/generated dispatch controls restore their descriptor count");
     std::printf("readonly filesystem dispatch controls: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

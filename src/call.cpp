@@ -991,6 +991,93 @@ void DarlingServer::Call::ReadonlyFilesystemStatfsDescriptor::processCall() {
 		value.mount_name_length, value.mount_name, value.source_name_length, value.source_name);
 };
 
+static int readonlyFilesystemQueryPath(uint32_t length, const uint8_t* bytes, std::string& output) {
+	if (length >= DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY) return -ENAMETOOLONG;
+	if (!length) return -ENOENT;
+	if (std::memchr(bytes, 0, length)) return -EINVAL;
+	output.assign(reinterpret_cast<const char*>(bytes), length);
+	return 0;
+}
+
+static int readlinkReadonlyFilesystem(const std::weak_ptr<DarlingServer::Thread>& threadReference,
+	const int* directory, uint32_t pathLength, const uint8_t* pathBytes, uint32_t requested, std::string& output) {
+	int code = -ESRCH;
+	try {
+		std::string path;
+		if (requested > DSERVER_READONLY_FILESYSTEM_READLINK_LIMIT) code = -EINVAL;
+		else if ((code = readonlyFilesystemQueryPath(pathLength, pathBytes, path)) == 0) {
+			code = -ESRCH;
+			if (auto thread = threadReference.lock()) {
+				if (auto process = thread->process())
+					code = process->readonlyFilesystemReadlink(thread, path, directory, requested, output);
+			}
+		}
+		if (!code && output.size() > requested) code = -EIO;
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { code = -EIO; }
+	if (code) output.clear();
+	return code > 0 ? -EIO : code;
+}
+
+void DarlingServer::Call::ReadonlyFilesystemReadlinkPath::processCall() {
+	std::string target;
+	const int code = readlinkReadonlyFilesystem(_thread, nullptr, _body.path_length, _body.path,
+		_body.requested_count, target);
+	_sendReply(code, static_cast<uint32_t>(target.size()), reinterpret_cast<const uint8_t*>(target.data()));
+};
+
+void DarlingServer::Call::ReadonlyFilesystemReadlinkAt::processCall() {
+	std::string target;
+	const int code = readlinkReadonlyFilesystem(_thread, &_body.directory, _body.path_length, _body.path,
+		_body.requested_count, target);
+	_sendReply(code, static_cast<uint32_t>(target.size()), reinterpret_cast<const uint8_t*>(target.data()));
+};
+
+static int accessReadonlyFilesystem(const std::weak_ptr<DarlingServer::Thread>& threadReference,
+	const int* directory, uint32_t pathLength, const uint8_t* pathBytes, uint32_t mode,
+	uint32_t credentialBasis, uint32_t finalSymlink) {
+	using DarlingServer::Filesystem::CredentialBasis;
+	using DarlingServer::Filesystem::PathFinalSymlink;
+	if (mode & ~UINT32_C(7)) return -EINVAL;
+	CredentialBasis basis;
+	switch (credentialBasis) {
+	case DSERVER_READONLY_FILESYSTEM_CREDENTIAL_REAL: basis = CredentialBasis::Real; break;
+	case DSERVER_READONLY_FILESYSTEM_CREDENTIAL_EFFECTIVE: basis = CredentialBasis::Effective; break;
+	default: return -EINVAL;
+	}
+	PathFinalSymlink policy;
+	switch (finalSymlink) {
+	case DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW: policy = PathFinalSymlink::Follow; break;
+	case DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN: policy = PathFinalSymlink::Retain; break;
+	default: return -EINVAL;
+	}
+	int code = -ESRCH;
+	try {
+		std::string path;
+		if ((code = readonlyFilesystemQueryPath(pathLength, pathBytes, path)) == 0) {
+			code = -ESRCH;
+			if (auto thread = threadReference.lock()) {
+				if (auto process = thread->process())
+					code = process->readonlyFilesystemAccess(thread, path, directory, static_cast<int>(mode), basis, policy);
+			}
+		}
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { code = -EIO; }
+	return code > 0 ? -EIO : code;
+}
+
+void DarlingServer::Call::ReadonlyFilesystemAccessPath::processCall() {
+	_sendReply(accessReadonlyFilesystem(_thread, nullptr, _body.path_length, _body.path,
+		_body.mode, _body.credential_basis, _body.final_symlink));
+};
+
+void DarlingServer::Call::ReadonlyFilesystemAccessAt::processCall() {
+	_sendReply(accessReadonlyFilesystem(_thread, &_body.directory, _body.path_length, _body.path,
+		_body.mode, _body.credential_basis, _body.final_symlink));
+};
+
 void DarlingServer::Call::ReadonlyFilesystemReadAt::processCall() {
 	int code = -ESRCH;
 	std::vector<uint8_t> bytes;

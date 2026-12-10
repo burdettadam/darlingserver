@@ -259,6 +259,8 @@ namespace DarlingServer {
 		int _readonlyFilesystemOpenNode(const std::shared_ptr<Thread>& thread, const std::string& path,
 			const int* directory, uint32_t options, Filesystem::PathFinalSymlink policy,
 			FD& writer, Filesystem::ReadonlyDescriptorMetadata& metadata);
+		int _selectReadonlyFilesystemPathQuery(const std::shared_ptr<Thread>& thread, const std::string& path,
+			const int* directory, FD& captured, Filesystem::ProcessOperation& output);
 		int _prepareReadonlyFilesystemLease(FD& writer,
 			std::shared_ptr<Filesystem::ReadonlyDescriptorLease>& lease);
 		int _selectReadonlyFilesystemDescriptor(const std::shared_ptr<Thread>& thread, int descriptor,
@@ -582,6 +584,10 @@ namespace DarlingServer {
 			darling_recorded_statfs& output);
 		int readonlyFilesystemStatfsDescriptor(const std::shared_ptr<Thread>& thread, int descriptor,
 			darling_recorded_statfs& output);
+		int readonlyFilesystemReadlink(const std::shared_ptr<Thread>& thread, const std::string& path,
+			const int* directory, uint32_t requested, std::string& output);
+		int readonlyFilesystemAccess(const std::shared_ptr<Thread>& thread, const std::string& path,
+			const int* directory, int mask, Filesystem::CredentialBasis basis, Filesystem::PathFinalSymlink policy);
 		// Server-created blocking native pipe, with CLOEXEC endpoint ownership
 		// published together. One existing bounded table slot retains an O_PATH
 		// identity until Process/image retirement; endpoint close does not reclaim

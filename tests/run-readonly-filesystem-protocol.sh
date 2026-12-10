@@ -11,7 +11,13 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
 python3 -I "$source_root/scripts/generate-rpc-wrappers.py" \
     "$work/include/darlingserver/rpc.h" "$work/internal-include/darlingserver/rpc.internal.h" \
     "$work/src/rpc.c" '"rpc_hooks.h"'
-python3 -I "$root/tests/host/readonly-filesystem-generator-test.py" "$source_root" "$work"
+if [ "${READONLY_PROTOCOL_PATH_QUERIES_ONLY:-0}" = 1 ]; then
+    python3 -I "$root/tests/host/readonly-filesystem-generator-test.py" "$source_root" "$work" \
+        GeneratorControls.test_previous_schemas_and_call_numbers_unchanged \
+        GeneratorControls.test_path_queries_are_bounded_append_only_operations
+else
+    python3 -I "$root/tests/host/readonly-filesystem-generator-test.py" "$source_root" "$work"
+fi
 set -- -D_GNU_SOURCE -std=gnu11 -g -O1 -Wall -Wextra -Werror \
     -Wno-unused-function -Wno-unused-label -Wno-sign-compare \
     -I"$work/include" -I"$work/internal-include" -I"$source_root/include" -I"$root/tests/host" \
@@ -19,10 +25,15 @@ set -- -D_GNU_SOURCE -std=gnu11 -g -O1 -Wall -Wextra -Werror \
 if [ "${READONLY_PROTOCOL_SANITIZE:-0}" = 1 ]; then
     set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
 fi
+if [ "${READONLY_PROTOCOL_PATH_QUERIES_ONLY:-0}" = 1 ]; then
+    set -- "$@" -DREADONLY_TEST_PATH_QUERIES_ONLY
+fi
 "$compiler" "$@" "$root/tests/host/readonly_filesystem_protocol_test.c" -o "$work/client-test"
 "$work/client-test"
+if [ "${READONLY_PROTOCOL_PATH_QUERIES_ONLY:-0}" != 1 ]; then
 "$compiler" "$@" -DREADONLY_TEST_NO_CLOEXEC "$root/tests/host/readonly_filesystem_protocol_test.c" -o "$work/no-cloexec-test"
 "$work/no-cloexec-test"
+fi
 python3 -I - "$work/internal-include/darlingserver/rpc.internal.h" "$work/readonly-classes.inc" <<'PY'
 from pathlib import Path
 import sys
@@ -36,7 +47,9 @@ for name in ('ReadonlyFilesystemStatus', 'ReadonlyFilesystemOpen', 'ReadonlyFile
              'ReadonlyFilesystemDescriptorStat', 'ReadonlyFilesystemDescriptorCwd', 'ReadonlyFilesystemDescriptorPath',
              'ReadonlyFilesystemClassifyNode', 'ReadonlyFilesystemDescriptorFlags',
              'ReadonlyFilesystemDirectoryRead', 'ReadonlyFilesystemDirectorySeek',
-             'ReadonlyFilesystemStatfsPath', 'ReadonlyFilesystemStatfsDescriptor'):
+             'ReadonlyFilesystemStatfsPath', 'ReadonlyFilesystemStatfsDescriptor',
+             'ReadonlyFilesystemReadlinkPath', 'ReadonlyFilesystemReadlinkAt',
+             'ReadonlyFilesystemAccessPath', 'ReadonlyFilesystemAccessAt'):
     first = source.index('class Call::' + name + ':')
     opening = source.index('{', first)
     depth, end = 1, opening + 1
@@ -53,6 +66,9 @@ sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
     openReadonlyFilesystemNode \
     dispatchReadonlyFilesystemPathStat \
     selectedReadonlyFilesystemStatfs \
+    readonlyFilesystemQueryPath \
+    readlinkReadonlyFilesystem \
+    accessReadonlyFilesystem \
     DarlingServer::Call::ReadonlyFilesystemStatus::processCall \
     DarlingServer::Call::ReadonlyFilesystemOpen::processCall \
     DarlingServer::Call::ReadonlyFilesystemOpenPolicy::processCall \
@@ -84,6 +100,10 @@ sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
     DarlingServer::Call::ReadonlyFilesystemDirectorySeek::processCall \
     DarlingServer::Call::ReadonlyFilesystemStatfsPath::processCall \
     DarlingServer::Call::ReadonlyFilesystemStatfsDescriptor::processCall \
+    DarlingServer::Call::ReadonlyFilesystemReadlinkPath::processCall \
+    DarlingServer::Call::ReadonlyFilesystemReadlinkAt::processCall \
+    DarlingServer::Call::ReadonlyFilesystemAccessPath::processCall \
+    DarlingServer::Call::ReadonlyFilesystemAccessAt::processCall \
     DarlingServer::Call::ReadonlyFilesystemSetFlags::processCall \
     DarlingServer::Call::NativePipeCreate::processCall > "$work/readonly-methods.inc"
 python3 -I "$root/tests/host/extract-function.py" "$source_root/src/call.cpp" "$work/call.inc"
@@ -91,6 +111,9 @@ set -- -std=c++17 -g -O1 -Wall -Wextra -Werror -pthread \
     -I"$work/include" -I"$source_root/include" -I"$source_root/internal-include" -I"$root/tests/host"
 if [ "${READONLY_PROTOCOL_SANITIZE:-0}" = 1 ]; then
     set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
+fi
+if [ "${READONLY_PROTOCOL_PATH_QUERIES_ONLY:-0}" = 1 ]; then
+    set -- "$@" -DREADONLY_TEST_PATH_QUERIES_ONLY -Wno-unused-function
 fi
 # The existing MessageQueue int/size_t loop is outside this protocol change.
 "$cxx" "$@" -Wno-sign-compare -c "$source_root/src/message.cpp" -o "$work/message.o"
@@ -100,6 +123,7 @@ fi
     "$source_root/src/utility.cpp" "$root/tests/host/log_stub.cpp" \
     -Wl,--wrap=close -Wl,--wrap=malloc -o "$work/dispatch-test"
 "$work/dispatch-test"
+if [ "${READONLY_PROTOCOL_PATH_QUERIES_ONLY:-0}" = 1 ]; then exit 0; fi
 "$cxx" "$@" "$root/tests/host/readonly_filesystem_queue_test.cpp" "$work/message.o" \
     "$root/tests/host/log_stub.cpp" -o "$work/queue-test"
 "$work/queue-test"

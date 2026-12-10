@@ -10,7 +10,7 @@ import unittest
 
 
 root, generated = map(Path, sys.argv[1:3])
-sys.argv = sys.argv[:1]
+sys.argv = sys.argv[:1] + sys.argv[3:]
 script = root / 'scripts/generate-rpc-wrappers.py'
 tree = ast.parse(script.read_text())
 prefix = []
@@ -27,13 +27,15 @@ readonly_names = ('status', 'open', 'read_at', 'classify', 'read', 'seek', 'desc
 directory_names = ('open_path', 'open_at', 'stat_at', 'descriptor_stat', 'descriptor_cwd',
                    'descriptor_path', 'classify_node', 'descriptor_flags')
 enumeration_names = ('directory_read', 'directory_seek', 'statfs_path', 'statfs_descriptor')
+query_names = ('readlink_path', 'readlink_at', 'access_path', 'access_at')
 caller_fd_names = tuple('readonly_filesystem_' + name for name in
                         ('open_at', 'stat_at', 'descriptor_cwd', 'classify_node',
-                         'directory_read', 'directory_seek', 'statfs_descriptor'))
+                         'directory_read', 'directory_seek', 'statfs_descriptor', 'readlink_at', 'access_at'))
 readonly_classes = ('Status', 'Open', 'ReadAt', 'Classify', 'Read', 'Seek', 'Describe', 'SetFlags', 'OpenPolicy', 'RegularStat', 'RegularPathStat', 'PathStat', 'PathStatDispatch', 'PathStatCwd', 'Cwd', 'OpenCwd', 'ClassifyDispatch', 'ClassifyOwnedPipe', 'ReadGuest', 'ReadvGuest',
                     'OpenPath', 'OpenAt', 'StatAt', 'DescriptorStat', 'DescriptorCwd',
                     'DescriptorPath', 'ClassifyNode', 'DescriptorFlags',
-                    'DirectoryRead', 'DirectorySeek', 'StatfsPath', 'StatfsDescriptor')
+                    'DirectoryRead', 'DirectorySeek', 'StatfsPath', 'StatfsDescriptor',
+                    'ReadlinkPath', 'ReadlinkAt', 'AccessPath', 'AccessAt')
 
 
 def digest(value):
@@ -41,6 +43,18 @@ def digest(value):
 
 
 class GeneratorControls(unittest.TestCase):
+    def test_path_queries_are_bounded_append_only_operations(self):
+        path = [('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length')]
+        request = path + [('requested_count', 'uint32_t')]
+        reply = [('actual_count', 'uint32_t'), ('target', '@bytes[4096]', 'actual_count', 'requested_count')]
+        access = path + [('mode', 'uint32_t'), ('credential_basis', 'uint32_t'), ('final_symlink', 'uint32_t')]
+        bounded, borrowed = scope['BOUNDED_CALL'], scope['CALLER_FD_SEND_ERRORS']
+        self.assertEqual(scope['calls'][156:], [
+            ('readonly_filesystem_readlink_path', request, reply, bounded),
+            ('readonly_filesystem_readlink_at', [('directory', '@fd')] + request, reply, bounded | borrowed),
+            ('readonly_filesystem_access_path', access, [], bounded),
+            ('readonly_filesystem_access_at', [('directory', '@fd')] + access, [], bounded | borrowed)])
+
     def validate(self, request=(), reply=(), flags=None):
         if flags is None:
             flags = scope['BOUNDED_CALL']
@@ -49,7 +63,10 @@ class GeneratorControls(unittest.TestCase):
     def test_previous_schemas_and_call_numbers_unchanged(self):
         # Frozen from server 6cea720693d667e5ec55ab7be7a8c2b06beb0db1.
         calls = scope['calls']
-        self.assertEqual(len(calls), 156)
+        self.assertEqual(len(calls), 160)
+        # Complete enumeration protocol at e93824c is frozen.
+        self.assertEqual(digest(json.dumps(calls[:156], separators=(',', ':'))),
+            '25a5076bf1a77c4f177238229c2ecf7707de9b1ca0019bd6b880d0ca5259fe9d')
         # Complete directory protocol and caller-FD flags at b4a3c840 are frozen.
         self.assertEqual(digest(json.dumps(calls[:152], separators=(',', ':'))),
             '33298d32ccb572d991ae11fc743f3389eca8e2b954a2a94ce0c95c1b2d8d35ba')
@@ -90,7 +107,7 @@ class GeneratorControls(unittest.TestCase):
         # prototypes and complete field order as this slice appends operations.
         self.assertEqual(digest(json.dumps(scope['calls'][:126], separators=(',', ':'))),
             '30b336051d10a65b5f642904f69745efdd9902f22bed2ab345c98bf7f06b4879')
-        new_names = ['readonly_filesystem_' + name for name in readonly_names[3:] + directory_names + enumeration_names] + [
+        new_names = ['readonly_filesystem_' + name for name in readonly_names[3:] + directory_names + enumeration_names + query_names] + [
             'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_regular_stat', 'readonly_filesystem_regular_path_stat', 'readonly_filesystem_path_stat', 'readonly_filesystem_path_stat_dispatch', 'readonly_filesystem_path_stat_cwd', 'readonly_filesystem_cwd', 'readonly_filesystem_open_cwd', 'readonly_filesystem_classify_dispatch', 'readonly_filesystem_classify_owned_pipe', 'readonly_filesystem_read_guest', 'readonly_filesystem_readv_guest']
         selections = [
             (r'^struct dserver_(?:rpc_)?(?:call|reply)_\w+ \{\n.*?^\};', re.M | re.S, 410,
@@ -259,13 +276,13 @@ class GeneratorControls(unittest.TestCase):
             actual = [line for line in re.findall(expression, header, flags)
                       if 'native_pipe_create' not in line and 'readonly_filesystem_open_policy' not in line
                       and 'readonly_filesystem_regular_stat' not in line and 'readonly_filesystem_regular_path_stat' not in line and 'readonly_filesystem_path_stat' not in line and 'readonly_filesystem_cwd' not in line and 'readonly_filesystem_open_cwd' not in line and 'readonly_filesystem_classify_dispatch' not in line and 'readonly_filesystem_classify_owned_pipe' not in line and 'readonly_filesystem_read_guest' not in line and 'readonly_filesystem_readv_guest' not in line
-                      and not any('readonly_filesystem_' + name in line for name in directory_names + enumeration_names)]
+                      and not any('readonly_filesystem_' + name in line for name in directory_names + enumeration_names + query_names)]
             self.assertEqual(len(actual), count)
             self.assertEqual(digest('\n'.join(actual)), expected)
 
     def test_enumeration_calls_append_counted_delivery_and_opaque_seek(self):
         flags = scope['BOUNDED_CALL'] | scope['CALLER_FD_SEND_ERRORS']
-        self.assertEqual([call[0] for call in scope['calls'][152:]],
+        self.assertEqual([call[0] for call in scope['calls'][152:156]],
                          ['readonly_filesystem_' + name for name in enumeration_names])
         self.assertEqual(scope['calls'][152], ('readonly_filesystem_directory_read', [
             ('descriptor', '@fd'), ('destination', 'uint64_t'), ('requested', 'uint64_t'),

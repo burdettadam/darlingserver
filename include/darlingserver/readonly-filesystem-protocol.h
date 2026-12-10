@@ -28,6 +28,10 @@
 #define DSERVER_READONLY_FILESYSTEM_CAP_GUEST_READ_DELIVERY UINT32_C(131072)
 #define DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS UINT32_C(262144)
 #define DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_ENUMERATION UINT32_C(524288)
+#define DSERVER_READONLY_FILESYSTEM_CAP_PATH_QUERIES UINT32_C(1048576)
+#define DSERVER_READONLY_FILESYSTEM_READLINK_LIMIT UINT32_C(4096)
+#define DSERVER_READONLY_FILESYSTEM_CREDENTIAL_REAL UINT32_C(0)
+#define DSERVER_READONLY_FILESYSTEM_CREDENTIAL_EFFECTIVE UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_DESCRIPTOR_PATH_CAPACITY UINT32_C(1024)
 #define DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE UINT32_C(2)
@@ -79,13 +83,22 @@
 #define DSERVER_READONLY_FILESYSTEM_FLAGS_SET UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW UINT32_C(0)
 #define DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT UINT32_C(1)
-/* Retain is accepted only by the typed stat RPC; open still refuses it. */
+/* Retain is accepted by typed stat and access queries; open still refuses it. */
 #define DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN UINT32_C(2)
 #define DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR UINT32_C(1)
 #define DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR UINT32_C(2)
 #define DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR UINT32_C(3)
 #define DSERVER_READONLY_FILESYSTEM_CWD_NATIVE_ONLY UINT32_C(4)
 #define DSERVER_READONLY_FILESYSTEM_CWD_ROUTE_QUERY UINT32_C(5)
+
+/* PATH_QUERIES adds readlink and access for retained cwd or captured directory
+ * anchors. Readlink returns 0..requested_count literal bytes, never a NUL;
+ * requested_count is 0..READLINK_LIMIT and zero still resolves/type-checks the
+ * link. Access carries REAL/EFFECTIVE explicitly through traversal and final
+ * permissions, with Follow/Retain final links. Its result grants no open or
+ * execute authority. Absolute/default-cwd requests carry no descriptor. Only
+ * selected initial images advertise the capability; Legacy uses the existing
+ * positive namespace query and never sends these managed-only operations. */
 
 /* DIRECTORY_DESCRIPTORS appends typed open/stat, captured relative directory
  * anchors, retained fchdir, bounded canonical paths, classification and flags.

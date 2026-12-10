@@ -202,6 +202,32 @@ static void drain_request(struct peer* peer, dserver_callnum_t number,
     } else if (number == dserver_callnum_native_pipe_create) {
         CHECK(count == 0 && size == sizeof(dserver_rpc_call_native_pipe_create_t),
             "native pipe creation carries no descriptor import or claimed pipe identity");
+    } else if (number == dserver_callnum_readonly_filesystem_readlink_path ||
+            number == dserver_callnum_readonly_filesystem_readlink_at) {
+        uint32_t length, wanted; const uint8_t* path;
+        dserver_rpc_call_readonly_filesystem_readlink_path_t plain;
+        dserver_rpc_call_readonly_filesystem_readlink_at_t relative;
+        const int at = number == dserver_callnum_readonly_filesystem_readlink_at;
+        if (at) { memcpy(&relative, bytes, sizeof(relative)); length = relative.body.path_length;
+            path = relative.body.path; wanted = relative.body.requested_count; }
+        else { memcpy(&plain, bytes, sizeof(plain)); length = plain.body.path_length;
+            path = plain.body.path; wanted = plain.body.requested_count; }
+        CHECK(length == 2 && !memcmp(path, "/x", 2) && wanted == requested && count == (unsigned)at &&
+            (!at || same_object(descriptors[0], peer->pipe[1])),
+            "readlink carries exact count/text and only its optional captured directory");
+    } else if (number == dserver_callnum_readonly_filesystem_access_path ||
+            number == dserver_callnum_readonly_filesystem_access_at) {
+        uint32_t length, mode, basis, policy; const uint8_t* path;
+        dserver_rpc_call_readonly_filesystem_access_path_t plain;
+        dserver_rpc_call_readonly_filesystem_access_at_t relative;
+        const int at = number == dserver_callnum_readonly_filesystem_access_at;
+        if (at) { memcpy(&relative, bytes, sizeof(relative)); length = relative.body.path_length;
+            path = relative.body.path; mode = relative.body.mode; basis = relative.body.credential_basis; policy = relative.body.final_symlink; }
+        else { memcpy(&plain, bytes, sizeof(plain)); length = plain.body.path_length;
+            path = plain.body.path; mode = plain.body.mode; basis = plain.body.credential_basis; policy = plain.body.final_symlink; }
+        CHECK(length == 2 && !memcmp(path, "/x", 2) && mode == 4 && basis == 1 && policy == 2 &&
+            count == (unsigned)at && (!at || same_object(descriptors[0], peer->pipe[1])),
+            "access carries explicit basis/final policy and only its optional captured directory");
     } else if (number != dserver_callnum_readonly_filesystem_status) {
         CHECK(count == 1 && same_object(descriptors[0], peer->pipe[1]) &&
             fcntl(peer->pipe[1], F_GETFD) >= 0,
@@ -1607,6 +1633,69 @@ static void enumeration_request_validation(void) {
         "statfs path rejects an over-capacity input before reading its inline array");
 }
 
+static void path_query_controls(void) {
+    struct peer peer = peer_create();
+    for (int at = 0; at != 2; ++at) {
+        for (uint32_t requested = 0; requested <= 3; requested += 3) {
+            dserver_rpc_reply_readonly_filesystem_readlink_path_t reply = {0};
+            reply.header.number = at ? dserver_callnum_readonly_filesystem_readlink_at : dserver_callnum_readonly_filesystem_readlink_path;
+            reply.body.actual_count = requested;
+            if (requested) memcpy(reply.body.target, "abc", requested);
+            queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+            uint32_t actual = 99; uint8_t target[8]; memset(target, 0xa5, sizeof(target));
+            int code = at ? dserver_rpc_readonly_filesystem_readlink_at(peer.pipe[1], 2, (const uint8_t*)"/x", requested, &actual, target) :
+                dserver_rpc_readonly_filesystem_readlink_path(2, (const uint8_t*)"/x", requested, &actual, target);
+            CHECK(code == 0 && actual == requested && (!requested || !memcmp(target, "abc", requested)) && target[requested] == 0xa5,
+                "link reply copies exactly its bounded count without a terminator, including zero");
+            drain_request(&peer, reply.header.number, 0, requested);
+        }
+        for (unsigned bad = 0; bad != 5; ++bad) {
+            dserver_rpc_reply_readonly_filesystem_readlink_path_t reply = {0};
+            reply.header.number = at ? dserver_callnum_readonly_filesystem_readlink_at : dserver_callnum_readonly_filesystem_readlink_path;
+            reply.body.actual_count = bad == 0 ? 4 : bad == 1 ? 4097 : 3;
+            memcpy(reply.body.target, "abc", 3);
+            if (bad == 2) reply.body.target[3] = 1;
+            if (bad == 3) reply.header.code = -EIO;
+            if (bad == 4) reply.header.code = 1;
+            queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+            uint32_t actual = 99; uint8_t target[8]; memset(target, 0xa5, sizeof(target));
+            int code = at ? dserver_rpc_readonly_filesystem_readlink_at(peer.pipe[1], 2, (const uint8_t*)"/x", 3, &actual, target) :
+                dserver_rpc_readonly_filesystem_readlink_path(2, (const uint8_t*)"/x", 3, &actual, target);
+            CHECK(code == HOOK_BAD_MESSAGE && actual == 99 && target[0] == 0xa5 && target[7] == 0xa5,
+                "oversized, uninitialized-tail and noncanonical error replies preserve link outputs");
+            drain_request(&peer, reply.header.number, 0, 3);
+        }
+        for (int error = 0; error >= -EACCES; error -= EACCES) {
+            dserver_rpc_reply_readonly_filesystem_access_path_t reply = {0};
+            reply.header.number = at ? dserver_callnum_readonly_filesystem_access_at : dserver_callnum_readonly_filesystem_access_path;
+            reply.header.code = error;
+            queue_bytes(&peer, &reply, sizeof(reply), NULL, 0);
+            const int code = at ? dserver_rpc_readonly_filesystem_access_at(peer.pipe[1], 2, (const uint8_t*)"/x", 4,
+                DSERVER_READONLY_FILESYSTEM_CREDENTIAL_EFFECTIVE, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN) :
+                dserver_rpc_readonly_filesystem_access_path(2, (const uint8_t*)"/x", 4,
+                DSERVER_READONLY_FILESYSTEM_CREDENTIAL_EFFECTIVE, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN);
+            CHECK(code == error, "access status propagates its exact success or permission refusal");
+            drain_request(&peer, reply.header.number, 0, 0);
+        }
+    }
+    int closed = dup(peer.pipe[1]); require(closed >= 0, "duplicate caller query anchor"); close(closed);
+    uint32_t actual = 99; uint8_t target[4] = {1, 2, 3, 4};
+    CHECK(dserver_rpc_readonly_filesystem_readlink_at(closed, 2, (const uint8_t*)"/x", 3, &actual, target) == -EBADF &&
+        actual == 99 && target[0] == 1, "closed readlink anchor reports ordinary EBADF without output change");
+    CHECK(dserver_rpc_readonly_filesystem_access_at(closed, 2, (const uint8_t*)"/x", 0, 0, 0) == -EBADF,
+        "closed access anchor reports ordinary EBADF without fallback");
+    dserver_rpc_call_readonly_filesystem_readlink_at_t request = {0};
+    request.header.number = dserver_callnum_readonly_filesystem_readlink_at;
+    request.body.directory = 0; request.body.path_length = 2; memcpy(request.body.path, "/x", 2); request.body.requested_count = 3;
+    CHECK(dserver_rpc_bounded_request_valid(request.header.number, &request, sizeof(request), 1) &&
+        !dserver_rpc_bounded_request_valid(request.header.number, &request, sizeof(request), 0),
+        "query at request requires one exact captured descriptor");
+    request.body.path[2] = 1;
+    CHECK(!dserver_rpc_bounded_request_valid(request.header.number, &request, sizeof(request), 1),
+        "query envelope rejects nonzero unused path bytes");
+    peer_close(&peer);
+}
+
 static void push_reply(int socket, const struct msghdr* message, size_t size) {
     (void)socket;
     ++pushed_replies;
@@ -1629,7 +1718,9 @@ static void interrupted_reply_controls(void) {
 int main(void) {
     alarm(30);
     const unsigned before = fd_count();
-#ifdef READONLY_TEST_NO_CLOEXEC
+#if defined(READONLY_TEST_PATH_QUERIES_ONLY)
+    path_query_controls();
+#elif defined(READONLY_TEST_NO_CLOEXEC)
     struct peer peer = peer_create();
     const unsigned opened = fd_count();
     rpc_test_send = rejected_send; sent_calls = 0;
@@ -1667,7 +1758,7 @@ int main(void) {
     native_pipe_controls(); malformed_native_pipe_controls();
     native_pipe_transport_failures();
     node_open_controls(); node_stat_controls(); descriptor_path_controls(); descriptor_state_controls();
-    directory_delivery_controls(); statfs_controls();
+    directory_delivery_controls(); statfs_controls(); path_query_controls();
     caller_fd_send_controls();
     directory_request_validation(); enumeration_request_validation();
 #endif

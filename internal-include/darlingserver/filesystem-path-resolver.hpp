@@ -44,7 +44,8 @@ public:
 	int readlink(const std::string& path, const OperationCredentials& credentials,
 		std::string& output, const RecordedReference* dirfd = nullptr) const;
 	int access(const std::string& path, const OperationCredentials& credentials,
-		int mask, const RecordedReference* dirfd = nullptr) const;
+		int mask, const RecordedReference* dirfd = nullptr,
+		CredentialBasis basis = CredentialBasis::Real, PathFinalSymlink finalSymlink = PathFinalSymlink::Follow) const;
 	// Regular data opening only. Retain selects the literal link but cannot
 	// grant data access to it. Reject models a final no-follow refusal.
 	int open(const std::string& path, const OperationCredentials& credentials,

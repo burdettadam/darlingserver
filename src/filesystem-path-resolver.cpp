@@ -134,13 +134,14 @@ int PathResolver::readlink(const std::string& path, const OperationCredentials& 
 }
 
 int PathResolver::access(const std::string& path, const OperationCredentials& credentials,
-	int mask, const RecordedReference* dirfd) const {
-	if (mask & ~7) return -EINVAL;
+	int mask, const RecordedReference* dirfd, CredentialBasis basis, PathFinalSymlink finalSymlink) const {
+	if ((mask & ~7) || (finalSymlink != PathFinalSymlink::Follow && finalSymlink != PathFinalSymlink::Retain))
+		return -EINVAL;
 	PathSelection selected;
-	int error = resolve(path, credentials, {PathFinalSymlink::Follow, MissingFinal::Reject, CredentialBasis::Real}, selected, dirfd);
+	int error = resolve(path, credentials, {finalSymlink, MissingFinal::Reject, basis}, selected, dirfd);
 	if (error) return error;
 	auto authority = _context._authority;
-	return authority.accessRetained(selected.object, credentials, mask);
+	return authority.accessRetained(selected.object, credentials, mask, basis, finalSymlink == PathFinalSymlink::Retain);
 }
 
 int PathResolver::open(const std::string& path, const OperationCredentials& credentials,
