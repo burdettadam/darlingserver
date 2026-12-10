@@ -46,6 +46,8 @@ public:
 	ForkCheckinState _forkCheckinState = ForkCheckinState::NotForkChild;
 	bool _execReplacementReady = false;
 	dserver_cs_state_t _csState{};
+	std::shared_ptr<const CodeSigning::Image> _csImage;
+	bool _csMayRegister = false;
 	unsigned execNotifications = 0;
 	std::shared_ptr<Filesystem::ReadableObject> _activeExecImage;
 	std::unordered_map<uint64_t, unsigned> _pendingExecAttempts;

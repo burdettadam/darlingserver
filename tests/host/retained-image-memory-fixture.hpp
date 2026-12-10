@@ -3,6 +3,8 @@
 
 #include <darlingserver/process.hpp>
 #include <darlingserver/retained-image-memory.hpp>
+#include <darlingserver/duct-tape/credentials.h>
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -149,6 +151,70 @@ public:
 		candidate.memoryDescriptor = image->_memory.fd();
 		candidate.memoryDevice = static_cast<uint64_t>(metadata.st_dev);
 		candidate.memoryInode = static_cast<uint64_t>(metadata.st_ino);
+		output = candidate;
+		lifetime = image;
+		return 0;
+	}
+
+	struct SelectedExecObservation {
+		InitialOwnerObservation memory;
+		uint64_t lastExecAttempt = 0;
+		dserver_cs_state_t signing{};
+		bool acceptedSigningImage = false;
+		dserver_process_info_t credentials{};
+		bool tainted = false;
+	};
+
+	// Read-only observation for the explicitly selected replacement fixture.
+	// Its existing stream peers hold the guest before checkout and again after
+	// guest entry. Observe the current owner, admission epoch and signing state
+	// together; never import an owner, clear a phase, or grant an execution.
+	// Success requires all preparation/checkout/completion owners to be idle.
+	// Credential contention returns EAGAIN without suspending or changing output.
+	static int observeSelectedExecIdle(Process& process, SelectedExecObservation& output,
+		std::weak_ptr<const RetainedImageMemory>& lifetime) {
+		std::shared_ptr<const RetainedImageMemory> image;
+		SelectedExecObservation candidate;
+		{
+			std::shared_lock lock(process._rwlock);
+			if (process._dead || !process._dtapeTask) return -ESRCH;
+			if (!process._hasSelectedStartupFilesystemLocked() || !process._replacementImageMemoryCapture)
+				return -EOPNOTSUPP;
+			if (!process._pendingExecAttempts.empty() || process._activeExecAttempt ||
+				process._execReplacementReady || process._preparedExec || process._pendingSelectedExec ||
+				process._activeSelectedExec || process._activeExecImage) return -EBUSY;
+			image = process._imageMemory;
+			if (!image || !image->matches(process.eternalID(), process._execImageSequence)) return -ENOENT;
+			if (process._groups.size() > DSERVER_GROUPS_MAX) return -EOVERFLOW;
+			if (!dtape_task_try_lock_credentials(process._dtapeTask)) return -EAGAIN;
+			dtape_credentials_t ids{};
+			bool publish = false;
+			const auto status = dtape_task_credentials_locked(process._dtapeTask, dserver_credential_get,
+				0, 0, &ids, &publish);
+			if (status == dtape_credential_success)
+				candidate.tainted = dtape_task_is_tainted_locked(process._dtapeTask);
+			dtape_task_unlock_credentials(process._dtapeTask);
+			if (status != dtape_credential_success || publish) return -EINVAL;
+			candidate.credentials.eternal_id = process.eternalID();
+			candidate.credentials.real_uid = ids.real_uid;
+			candidate.credentials.effective_uid = ids.effective_uid;
+			candidate.credentials.saved_uid = ids.saved_uid;
+			candidate.credentials.real_gid = ids.real_gid;
+			candidate.credentials.effective_gid = ids.effective_gid;
+			candidate.credentials.saved_gid = ids.saved_gid;
+			candidate.credentials.group_count = process._groups.size();
+			std::copy(process._groups.begin(), process._groups.end(), candidate.credentials.groups);
+			candidate.memory.binding = {process._execImageSequence ? 2u : 1u, process.id(),
+				image->_processIdentity, image->_imageSequence};
+			candidate.lastExecAttempt = process._lastExecAttempt;
+			candidate.signing = process._csState;
+			candidate.acceptedSigningImage = process._csImage && !process._csMayRegister;
+		}
+		struct stat metadata{};
+		if (fstat(image->_memory.fd(), &metadata)) return -errno;
+		candidate.memory.memoryDescriptor = image->_memory.fd();
+		candidate.memory.memoryDevice = static_cast<uint64_t>(metadata.st_dev);
+		candidate.memory.memoryInode = static_cast<uint64_t>(metadata.st_ino);
 		output = candidate;
 		lifetime = image;
 		return 0;
