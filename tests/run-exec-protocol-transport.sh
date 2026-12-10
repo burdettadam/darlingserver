@@ -12,6 +12,7 @@ python3 -I "$source_root/scripts/generate-rpc-wrappers.py" \
 protocol=0
 image_protocol=0
 cancel_protocol=0
+startup_protocol=0
 if grep -q 'out_exec_protocol_version' "$work/include/darlingserver/rpc.h" &&
         grep -q 'out_exec_attempt' "$work/include/darlingserver/rpc.h" &&
         [ -f "$source_root/include/darlingserver/exec-transition.h" ]; then
@@ -23,7 +24,12 @@ fi
 if grep -q 'dserver_rpc_exec_cancel(' "$work/include/darlingserver/rpc.h"; then
     cancel_protocol=1
 fi
-set -- -DEXEC_CANCEL_PROTOCOL="$cancel_protocol" -D_GNU_SOURCE -std=gnu11 -g -O0 -Wall -Wextra -Werror \
+if grep -q 'dserver_rpc_exec_startup(' "$work/include/darlingserver/rpc.h" &&
+        [ -f "$source_root/include/darlingserver/exec-startup.h" ]; then
+    startup_protocol=1
+fi
+set -- -DEXEC_CANCEL_PROTOCOL="$cancel_protocol" -DEXEC_STARTUP_PROTOCOL="$startup_protocol" \
+    -D_GNU_SOURCE -std=gnu11 -g -O0 -Wall -Wextra -Werror \
     -Wno-unused-function -Wno-unused-label -Wno-sign-compare \
     -I"$work/include" -I"$work/internal-include" -I"$source_root/include" -I"$root/tests/host" \
     -DEXEC_PROTOCOL_V1="$protocol" -DEXEC_IMAGE_PROTOCOL="$image_protocol" \

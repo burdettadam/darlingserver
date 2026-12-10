@@ -40,6 +40,9 @@ typedef struct {
     struct { uint64_t exec_attempt, process_identity; } body;
 } CheckoutReply;
 #endif
+#if EXEC_STARTUP_PROTOCOL
+#include <darlingserver/exec-startup.h>
+#endif
 
 int hook_socket = -1;
 static unsigned checks, failures;
@@ -76,8 +79,13 @@ static void queueBytes(int socket, const void* bytes, size_t length, bool descri
     if (descriptor) { close(pipefds[0]); close(pipefds[1]); }
 }
 
-static void drainRequest(int socket, dserver_callnum_t expected, unsigned descriptors) {
-    unsigned char bytes[sizeof(dserver_rpc_call_mldr_path_t) + sizeof(dserver_rpc_call_checkout_t)];
+static void drainRequestWithPhase(int socket, dserver_callnum_t expected, unsigned descriptors,
+    uint32_t startupPhase) {
+    unsigned char bytes[sizeof(dserver_rpc_call_mldr_path_t) + sizeof(dserver_rpc_call_checkout_t)
+#if EXEC_STARTUP_PROTOCOL
+        + sizeof(dserver_rpc_call_exec_startup_t)
+#endif
+    ];
     char control[CMSG_SPACE(sizeof(int) * 4)] = {0};
     struct iovec vector = {bytes, sizeof(bytes)};
     struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
@@ -102,6 +110,21 @@ static void drainRequest(int socket, dserver_callnum_t expected, unsigned descri
     }
     CHECK(attached == descriptors,
         "the request transfers exactly its intended descriptor references");
+#if EXEC_STARTUP_PROTOCOL
+    if (expected == dserver_callnum_exec_startup) {
+        dserver_rpc_call_exec_startup_t call;
+        if (length != (ssize_t)sizeof(call)) abort();
+        memcpy(&call, bytes, sizeof(call));
+        CHECK(descriptors == 2 && call.body.process_identity == UINT64_MAX - 1 &&
+            call.body.exec_attempt == UINT64_MAX && call.body.image_fd == 0 &&
+            call.body.environment_fd == 1 && call.body.phase == startupPhase &&
+            call.body.runtime_root_capacity == 32,
+            "startup sends exact full-width identities, phase, capacity and independent ancillary indices");
+        return;
+    }
+#else
+    (void)startupPhase;
+#endif
 #if EXEC_CANCEL_PROTOCOL
     if (expected == dserver_callnum_exec_cancel) {
         dserver_rpc_call_exec_cancel_t call;
@@ -137,6 +160,10 @@ static void drainRequest(int socket, dserver_callnum_t expected, unsigned descri
         CHECK(length == (ssize_t)sizeof(dserver_rpc_call_mldr_path_t),
             "loader protocol discovery retains the known mldr_path request schema");
     }
+}
+
+static void drainRequest(int socket, dserver_callnum_t expected, unsigned descriptors) {
+    drainRequestWithPhase(socket, expected, descriptors, 0);
 }
 
 static int callMldr(uint64_t* length, uint32_t* version) {
@@ -481,6 +508,170 @@ static void cancellationReplies(void) {
 #endif
 }
 
+static void environmentFraming(void) {
+#if EXEC_STARTUP_PROTOCOL
+    /* Independent literal bytes pin the specified little-endian ENV1 framing,
+     * including one empty entry between two ordinary environment strings. */
+    const uint8_t blob[] = {'E', 'N', 'V', '1', 1, 0, 0, 0, 3, 0, 0, 0, 9, 0, 0, 0,
+        'A', '=', '1', 0, 0, 'B', '=', '2', 0};
+    dserver_exec_environment_layout_t layout = {0};
+    CHECK(dserver_exec_environment_validate(blob, sizeof(blob), &layout) &&
+        layout.count == 3 && layout.string_bytes == 9 && layout.blob_size == 25 &&
+        layout.storage_size == 57,
+        "ENV1 validates literal little-endian framing, empty entries and x86_64 pointer accounting");
+    uint8_t encoded[DSERVER_EXEC_ENVIRONMENT_HEADER_SIZE + 1];
+    memset(encoded, 0xa5, sizeof(encoded));
+    CHECK(dserver_exec_environment_encode(encoded, sizeof(encoded) - 1, 3, 9) &&
+        !memcmp(encoded, blob, sizeof(encoded) - 1) && encoded[sizeof(encoded) - 1] == 0xa5,
+        "the environment header encoder matches the literal framing without touching its next byte");
+    uint8_t before[sizeof(encoded)];
+    memcpy(before, encoded, sizeof(encoded));
+    CHECK(!dserver_exec_environment_encode(encoded, DSERVER_EXEC_ENVIRONMENT_HEADER_SIZE - 1, 3, 9) &&
+        !memcmp(encoded, before, sizeof(encoded)), "a short environment header output remains untouched");
+
+    bool rejected = true;
+    for (unsigned variant = 0; variant < 7; ++variant) {
+        uint8_t malformed[sizeof(blob) + 1];
+        memcpy(malformed, blob, sizeof(blob));
+        malformed[sizeof(blob)] = 0;
+        size_t size = sizeof(blob);
+        switch (variant) {
+            case 0: malformed[0] = 'X'; break;
+            case 1: malformed[4] = 2; break;
+            case 2: malformed[8] = 2; break;
+            case 3: malformed[12] = 8; break;
+            case 4: malformed[sizeof(blob) - 1] = 'x'; break;
+            case 5: --size; break;
+            case 6: ++size; break;
+        }
+        layout = (dserver_exec_environment_layout_t){7, 11, 13, 17};
+        if (dserver_exec_environment_validate(malformed, size, &layout) ||
+            layout.count != 7 || layout.string_bytes != 11 || layout.blob_size != 13 ||
+            layout.storage_size != 17) rejected = false;
+    }
+    CHECK(rejected, "malformed, truncated, unterminated and non-exhaustive ENV1 inputs preserve layout outputs");
+    CHECK(dserver_exec_environment_measure(1, DSERVER_EXEC_ENVIRONMENT_STORAGE_LIMIT - 32, &layout) &&
+        layout.storage_size == DSERVER_EXEC_ENVIRONMENT_STORAGE_LIMIT &&
+        !dserver_exec_environment_measure(1, DSERVER_EXEC_ENVIRONMENT_STORAGE_LIMIT - 31, &layout) &&
+        !dserver_exec_environment_measure(DSERVER_EXEC_ENVIRONMENT_COUNT_LIMIT + 1,
+            DSERVER_EXEC_ENVIRONMENT_COUNT_LIMIT + 1, &layout) &&
+        !dserver_exec_environment_measure(1, UINT32_MAX, &layout),
+        "environment storage includes the header and terminating pointer and rejects every oversized boundary");
+    CHECK(dserver_exec_environment_measure(DSERVER_EXEC_ENVIRONMENT_COUNT_LIMIT,
+        DSERVER_EXEC_ENVIRONMENT_COUNT_LIMIT, &layout) &&
+        !dserver_exec_environment_measure(0, 1, &layout) &&
+        dserver_exec_environment_encode(encoded, sizeof(encoded), 0, 0) &&
+        dserver_exec_environment_validate(encoded, DSERVER_EXEC_ENVIRONMENT_HEADER_SIZE, &layout) &&
+        layout.count == 0 && layout.storage_size == 24,
+        "the entry-count boundary and empty environment retain exact count and pointer semantics");
+
+    const char* environment[] = {"A=1", DSERVER_EXEC_ENVIRONMENT_ENV_PREFIX "17", NULL};
+    const char* duplicate[] = {environment[1], environment[1], NULL};
+    int descriptor = -1;
+    bool present = false;
+    CHECK(dserver_exec_environment_from_env(environment, &descriptor, &present) &&
+        present && descriptor == 17 &&
+        !dserver_exec_environment_from_env(duplicate, &descriptor, &present) &&
+        present && descriptor == 17,
+        "the environment descriptor carrier is canonical and duplicate rejection preserves outputs");
+    CHECK(dserver_exec_startup_root_valid((const uint8_t*)"/", 1) &&
+        dserver_exec_startup_root_valid((const uint8_t*)"/native/runtime", 15),
+        "startup roots admit the native root and canonical absolute component paths");
+    const char* invalid[] = {"", "relative", "//native", "/native/", "/./native", "/a/../native"};
+    rejected = true;
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+        if (dserver_exec_startup_root_valid((const uint8_t*)invalid[i], strlen(invalid[i]))) rejected = false;
+    const uint8_t embedded[] = {'/', 'a', 0, 'b'};
+    CHECK(rejected && !dserver_exec_startup_root_valid(embedded, sizeof(embedded)) &&
+        !dserver_exec_startup_root_valid((const uint8_t*)"/", DSERVER_EXEC_STARTUP_ROOT_CAPACITY),
+        "startup roots reject ambiguous components, embedded terminators and over-capacity lengths");
+#else
+    CHECK(false, "the selected historical source lacks the bounded ENV1 startup contract");
+#endif
+}
+
+static void startupReplies(void) {
+#if EXEC_STARTUP_PROTOCOL
+    int sockets[2], image[2], environment[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sockets) ||
+        pipe2(image, O_CLOEXEC) || pipe2(environment, O_CLOEXEC)) abort();
+    hook_socket = sockets[0];
+    const int before = fdCount();
+    dserver_rpc_reply_exec_startup_t reply = {0};
+    reply.header.number = dserver_callnum_exec_startup;
+    reply.body.contract_version = DSERVER_EXEC_STARTUP_CONTRACT_VERSION;
+    reply.body.disposition = dserver_exec_startup_ordinary_restore;
+    reply.body.runtime_root_length = 15;
+    memcpy(reply.body.runtime_root, "/native/runtime", 15);
+    uint8_t root[32];
+    uint32_t version, disposition, length;
+    for (uint32_t phase = dserver_exec_startup_bind; phase <= dserver_exec_startup_admit; ++phase) {
+        memset(root, 0xa5, sizeof(root));
+        version = disposition = length = 77;
+        queueBytes(sockets[1], &reply, sizeof(reply), false);
+        int code = dserver_rpc_exec_startup(UINT64_MAX - 1, UINT64_MAX, image[0], environment[0],
+            phase, sizeof(root), &version, &disposition, &length, root);
+        CHECK(code == 0 && version == 1 && disposition == dserver_exec_startup_ordinary_restore &&
+            length == 15 && !memcmp(root, "/native/runtime", length) && root[length] == 0xa5,
+            "the actual Bind and Admit wrappers publish only the counted startup root and disposition");
+        drainRequestWithPhase(sockets[1], dserver_callnum_exec_startup, 2, phase);
+    }
+
+    for (unsigned variant = 0; variant < 6; ++variant) {
+        dserver_rpc_reply_exec_startup_t invalid = reply;
+        /* Exceed both possible receive-union members, including alignment
+         * padding, to exercise native datagram truncation deterministically. */
+        uint8_t oversized[sizeof(reply) + sizeof(dserver_s2c_call_t) + 1];
+        const void* bytes = &invalid;
+        size_t size = sizeof(invalid);
+        int expected = HOOK_BAD_MESSAGE;
+        bool attached = false;
+        switch (variant) {
+            case 0: --size; expected = HOOK_COMM_ERROR; break;
+            case 1:
+                memset(oversized, 0, sizeof(oversized));
+                memcpy(oversized, &reply, sizeof(reply));
+                bytes = oversized; size = sizeof(oversized); break;
+            case 2: invalid.body.runtime_root_length = sizeof(root) + 1; break;
+            case 3: attached = true; break;
+            case 4:
+                invalid.header.code = -ESTALE;
+                memset(&invalid.body, 0, sizeof(invalid.body));
+                expected = -ESTALE; break;
+            case 5: invalid.body.runtime_root_length = DSERVER_EXEC_STARTUP_ROOT_CAPACITY + 1; break;
+        }
+        memset(root, 0xa5, sizeof(root));
+        uint8_t original[sizeof(root)];
+        memcpy(original, root, sizeof(root));
+        version = 71; disposition = 72; length = 73;
+        queueBytes(sockets[1], bytes, size, attached);
+        int code = dserver_rpc_exec_startup(UINT64_MAX - 1, UINT64_MAX, image[0], environment[0],
+            dserver_exec_startup_admit, sizeof(root), &version, &disposition, &length, root);
+        CHECK(code == expected && version == 71 && disposition == 72 && length == 73 &&
+            !memcmp(root, original, sizeof(root)) && fdCount() == before,
+            "startup reply refusal preserves every output and retires unexpected received descriptors");
+        drainRequestWithPhase(sockets[1], dserver_callnum_exec_startup, 2, dserver_exec_startup_admit);
+    }
+    CHECK(dserver_rpc_exec_startup(1, 2, -1, environment[0], dserver_exec_startup_bind,
+            sizeof(root), &version, &disposition, &length, root) == HOOK_BAD_MESSAGE &&
+        dserver_rpc_exec_startup(1, 2, image[0], -1, dserver_exec_startup_bind,
+            sizeof(root), &version, &disposition, &length, root) == HOOK_BAD_MESSAGE &&
+        dserver_rpc_exec_startup(1, 2, image[0], environment[0], dserver_exec_startup_bind,
+            DSERVER_EXEC_STARTUP_ROOT_CAPACITY + 1, &version, &disposition, &length, root) == HOOK_BAD_MESSAGE &&
+        dserver_rpc_exec_startup(1, 2, image[0], environment[0], dserver_exec_startup_bind,
+            sizeof(root), &version, &disposition, &length, NULL) == HOOK_BAD_MESSAGE,
+        "invalid startup input descriptors and reply capacities are refused before sending");
+    uint8_t untouched;
+    CHECK(recv(sockets[1], &untouched, sizeof(untouched), MSG_DONTWAIT) < 0 && errno == EAGAIN &&
+        fdCount() == before && rpc_test_atomic_depth == 0 &&
+        fcntl(image[0], F_GETFD) == FD_CLOEXEC && fcntl(environment[0], F_GETFD) == FD_CLOEXEC,
+        "startup transfers borrow both descriptors and restore native flags, counts and transport scope");
+    for (size_t i = 0; i < 2; ++i) { close(image[i]); close(environment[i]); close(sockets[i]); }
+#else
+    CHECK(false, "the selected historical wrappers lack the two-phase startup RPC");
+#endif
+}
+
 int main(void) {
     alarm(15);
     int before = fdCount();
@@ -490,6 +681,8 @@ int main(void) {
     checkoutReplies();
     imageRequestTransfers();
     cancellationReplies();
+    environmentFraming();
+    startupReplies();
     CHECK(fdCount() == before, "the complete wire control restores its original descriptor count");
     printf("exec protocol transport controls: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

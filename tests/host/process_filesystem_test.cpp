@@ -833,8 +833,8 @@ void nativePipePublicationAndRetirement(const std::string& base, ComponentVolume
 		std::shared_ptr<const ProcessState> inherited;
 		int inheritance;
 		{ std::unique_lock lock(process._rwlock); inheritance = process._captureDevelopmentFilesystemForForkLocked(inherited); }
-		check(inheritance == -EOPNOTSUPP && !inherited,
-			"native pipe provenance cannot acquire an unauthenticated fork inheritance route");
+		check(inheritance == 0 && inherited && !process._hasSelectedStartupFilesystemLocked(),
+			"development fork snapshot retains exact native pipe provenance without selected startup authority");
 		Process foreign(&task.value); auto foreignThread = foreign.addThread();
 		check(foreign.readonlyFilesystemClassify(foreignThread, endpointReader.fd(), route) == -EBADF &&
 			foreign.readonlyFilesystemClassify(foreignThread, endpointWriter.fd(), route) == -EBADF,
@@ -852,8 +852,10 @@ void nativePipePublicationAndRetirement(const std::string& base, ComponentVolume
 			!provenance.expired(), "final endpoint close retains the explicitly bounded identity slot");
 		check(!process.closeOnExec(handle), "retirement control deliberately leaves its entry close-on-exec flag clear");
 		process._lastExecAttempt = 1; process._activeExecAttempt = 1; process._execReplacementReady = true;
-		check(process.completeExecReplacement(process.eternalID(), 1) == 0 && provenance.expired(),
-			"exact image retirement releases native provenance independently of endpoint descriptor flags");
+		check(process.completeExecReplacement(process.eternalID(), 1) == 0 && !provenance.expired(),
+			"exact image retirement releases its table while the prepared child snapshot retains native provenance");
+		inherited.reset();
+		check(provenance.expired(), "retiring the final unused fork snapshot releases its native identity pin");
 		check(process.developmentFilesystemOpen(thread, "/data", DataAccess::Read, false, replacement) == 0 &&
 			replacement.serial > handle.serial, "retired native provenance frees capacity without reusing its serial");
 		closeHandle(process, thread, replacement); okay(process.detachDevelopmentFilesystem(), "retire native pipe context");
