@@ -16,6 +16,7 @@ if [ "${OPEN_DESCRIPTION_SANITIZE:-0}" = 1 ]; then
     set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
 fi
 "${CC:-cc}" "$@" -std=gnu11 -c "$root/duct-tape/src/task-credentials.c" -o "$work/task.o"
+"${CC:-cc}" "$@" -std=gnu11 -c "$root/duct-tape/src/task-fork-credentials.c" -o "$work/fork-task.o"
 "${CXX:-c++}" "$@" -std=c++17 -Wno-missing-field-initializers \
     -DPROCESS_FILESYSTEM_DECLARATIONS=\""$work/declarations.inc"\" \
     "$here/host/open_file_description_test.cpp" "$root/src/process-filesystem.cpp" "$root/src/filesystem-process-state.cpp" \
@@ -25,7 +26,7 @@ fi
     "$root/src/filesystem-open-description.cpp" \
     "$root/src/process-read-delivery.cpp" "$root/src/process-directory-delivery.cpp" "$root/src/retained-image-memory.cpp" \
     "$root/src/filesystem-path-resolver.cpp" "$root/src/filesystem-path-context.cpp" \
-    "$root/src/filesystem-authority.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" "$work/task.o" \
+    "$root/src/filesystem-authority.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" "$work/task.o" "$work/fork-task.o" \
     "$root/src/image-generation.cpp" "$root/src/guest-metadata.cpp" "$root/src/startup-directories.cpp" \
     "$root/src/protected-installation.cpp" "$root/src/filesystem-object.cpp" "$root/src/readable-object.cpp" \
     -Wl,--wrap=dtape_task_try_lock_credentials,--wrap=dtape_task_unlock_credentials,--wrap=dtape_task_wait_for_credentials \

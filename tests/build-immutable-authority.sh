@@ -36,6 +36,7 @@ set -- -g -O1 -Wall -Wextra -Werror -Wno-attributes -pthread \
     -isystem "$work/include" -I"$here/host/process-filesystem-stubs" -I"$here/host/credentials-stubs" \
     -I"$root/duct-tape/include" -I"$root/include" -I"$root/internal-include"
 "${CC:-cc}" "$@" -std=gnu11 -c "$root/duct-tape/src/task-credentials.c" -o "$work/task.o"
+"${CC:-cc}" "$@" -std=gnu11 -c "$root/duct-tape/src/task-fork-credentials.c" -o "$work/fork-task.o"
 if [ "$profile" = composefs ]; then
     set -- "$@" "$root/src/startup-composefs-generation.cpp" "$root/src/startup-composefs-coordinator.cpp" \
         "$root/src/retained-image-memory.cpp" \
@@ -48,7 +49,7 @@ fi
     "$root/src/process-filesystem.cpp" "$root/src/filesystem-process-state.cpp" "$root/src/fork-reservation.cpp" \
     "$root/src/filesystem-open-description.cpp" "$root/src/filesystem-path-resolver.cpp" \
     "$root/src/filesystem-path-context.cpp" "$root/src/filesystem-authority.cpp" \
-    "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" "$work/task.o" \
+    "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" "$work/task.o" "$work/fork-task.o" \
     "$root/src/image-generation.cpp" "$root/src/guest-metadata.cpp" "$root/src/startup-directories.cpp" \
     "$root/src/protected-installation.cpp" "$root/src/filesystem-object.cpp" "$root/src/readable-object.cpp" \
     -lcrypto -o "$output"

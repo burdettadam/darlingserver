@@ -685,7 +685,8 @@ add_executable(dserver_open_file_description_test ${host}/open_file_description_
 	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp
 	${root}/src/image-generation.cpp ${root}/src/guest-metadata.cpp ${root}/src/startup-directories.cpp
 	${root}/src/protected-installation.cpp ${root}/src/filesystem-object.cpp ${root}/src/readable-object.cpp
-	${root}/duct-tape/src/task-credentials.c ${gen}/process_filesystem_declarations.inc)
+	${root}/duct-tape/src/task-credentials.c ${root}/duct-tape/src/task-fork-credentials.c
+	${gen}/process_filesystem_declarations.inc)
 target_include_directories(dserver_open_file_description_test BEFORE PRIVATE
 	${host}/process-filesystem-stubs ${host}/credentials-stubs
 	${root}/duct-tape/include ${root}/include ${root}/internal-include)
@@ -731,7 +732,8 @@ add_executable(dserver_composefs_authority_test ${host}/composefs_authority_test
 	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp
 	${root}/src/image-generation.cpp ${root}/src/guest-metadata.cpp ${root}/src/startup-directories.cpp
 	${root}/src/protected-installation.cpp ${root}/src/filesystem-object.cpp ${root}/src/readable-object.cpp
-	${root}/duct-tape/src/task-credentials.c ${gen}/process_filesystem_declarations.inc)
+	${root}/duct-tape/src/task-credentials.c ${root}/duct-tape/src/task-fork-credentials.c
+	${gen}/process_filesystem_declarations.inc)
 target_include_directories(dserver_composefs_authority_test BEFORE PRIVATE
 	${host}/process-filesystem-stubs ${host}/credentials-stubs
 	${root}/duct-tape/include ${root}/include ${root}/internal-include)

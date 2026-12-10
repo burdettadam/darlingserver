@@ -44,6 +44,14 @@ void dtape_task_release(dtape_task_t* task) {
 	__atomic_sub_fetch(&task->references, 1, __ATOMIC_RELAXED);
 }
 extern "C" void dtape_sq_task_tokens_changed(dtape_task_t* task) { ++task->notifications; }
+
+// This component has no monitor-owning Server. Fork lease transport remains
+// refused here; the Process filesystem fixture links the actual helper.
+int Process::_inheritReadonlyFilesystemLease(const std::shared_ptr<Filesystem::ReadonlyDescriptorLease>&,
+	std::shared_ptr<Filesystem::ReadonlyDescriptorLease>&) {
+	return -EOPNOTSUPP;
+}
+
 extern "C" bool __real_dtape_task_try_lock_credentials(dtape_task_t*);
 extern "C" bool __wrap_dtape_task_try_lock_credentials(dtape_task_t* task) {
 	bool result = __real_dtape_task_try_lock_credentials(task);

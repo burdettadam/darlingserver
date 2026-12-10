@@ -41,6 +41,13 @@ void dtape_task_retain(dtape_task_t* task) { __atomic_add_fetch(&task->reference
 void dtape_task_release(dtape_task_t* task) { __atomic_sub_fetch(&task->references, 1, __ATOMIC_RELAXED); }
 extern "C" void dtape_sq_task_tokens_changed(dtape_task_t* task) { ++task->notifications; }
 
+// This component has no monitor-owning Server. Fork lease transport remains
+// refused here; the Process filesystem fixture links the actual helper.
+int Process::_inheritReadonlyFilesystemLease(const std::shared_ptr<ReadonlyDescriptorLease>&,
+    std::shared_ptr<ReadonlyDescriptorLease>&) {
+    return -EOPNOTSUPP;
+}
+
 namespace {
 unsigned checks = 0;
 constexpr const char* configurationBytes = "explicitly declared private configuration\n";
