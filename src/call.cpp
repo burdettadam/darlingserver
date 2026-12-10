@@ -460,11 +460,13 @@ void DarlingServer::Call::Checkout::processCall() {
 		_sendReply(-EINVAL, 0, 0);
 		return;
 	}
-	// The selected source is immutable from Server construction onward.
-	// This also closes native-exec and pre-attachment races: no selected
-	// transport image may pass checkout before its Process has attached.
-	if (_body.exec_listener_pipe >= 0 &&
-		Server::sharedInstance().startupFilesystem().source() == StartupFilesystem::Source::Composefs) {
+	const bool selectedNamespace = Server::sharedInstance().startupFilesystem().source() ==
+		StartupFilesystem::Source::Composefs;
+	// The selected namespace admits only its prepared ordinary Mach-O source.
+	// Process admission below also requires the exact startup attachment;
+	// neither pre-attachment nor native/script checkout gains a fallback.
+	if (_body.exec_listener_pipe >= 0 && selectedNamespace &&
+		(!_body.executing_macho || _body.image_fd < 0)) {
 		_sendReply(-EOPNOTSUPP, 0, 0);
 		return;
 	}
@@ -493,7 +495,8 @@ void DarlingServer::Call::Checkout::processCall() {
 						// record it before the reply lets the client exec: the new image's main-thread check-in
 						// then always finds it, however late the pipe's hangup is handled (Process::notifyCheckin)
 						if (replacingWithDarlingProcess) {
-							code = process->noteExecCheckout(execAttempt, _body.image_fd);
+							code = process->noteExecCheckout(execAttempt, _body.image_fd,
+								selectedNamespace ? thread.get() : nullptr);
 							if (code == 0) processIdentity = process->eternalID();
 						}
 
@@ -1090,8 +1093,8 @@ void DarlingServer::Call::ReadonlyFilesystemPrepareExec::processCall() {
 		if ((code = readonlyFilesystemQueryPath(_body.path_length, _body.path, path)) == 0) {
 			code = -ESRCH;
 			if (auto thread = _thread.lock()) {
-				if (auto process = thread->process())
-					code = process->readonlyFilesystemPrepareExec(thread, std::move(path), image, imageSize);
+				if (auto* process = thread->process().get())
+					code = process->readonlyFilesystemPrepareExec(std::move(thread), std::move(path), image, imageSize);
 			}
 		}
 		if (!code && (image.fd() < 0 || !imageSize || imageSize > DSERVER_READONLY_FILESYSTEM_EXEC_IMAGE_LIMIT)) code = -EIO;
@@ -1099,8 +1102,8 @@ void DarlingServer::Call::ReadonlyFilesystemPrepareExec::processCall() {
 	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
 	catch (...) { code = -EIO; }
 	if (code > 0) code = -EIO;
-	// Only the successful reply takes ownership. A rejected preparation leaves
-	// no checkout, image attempt, credential change or descriptor publication.
+	// Only the successful reply takes output ownership. The bounded retained
+	// preparation still creates no checkout, attempt or credential change.
 	if (code) { image = FD(); imageSize = 0; }
 	_sendReply(code, std::move(image), imageSize);
 };
@@ -1809,21 +1812,32 @@ void DarlingServer::Call::Vchroot::processCall() {
 void DarlingServer::Call::MldrPath::processCall() {
 	int code = 0;
 	uint64_t fullLength = 0;
-	if (auto thread = _thread.lock()) {
-		if (auto process = thread->process()) {
-			auto mldrPath = Config::defaultMldrPath();
-			fullLength = mldrPath.length();
-			if (_body.buffer_size > 0) {
-				auto tmpstr = mldrPath.substr(0, _body.buffer_size - 1);
-				auto len = std::min(tmpstr.length() + 1, _body.buffer_size);
-				if (!process->writeMemory(_body.buffer, tmpstr.c_str(), len, &code)) code = -code;
+	try {
+		if (auto thread = _thread.lock()) {
+			if (auto* process = thread->process().get()) {
+				auto mldrPath = Config::defaultMldrPath();
+				fullLength = mldrPath.length();
+				// The loader negotiates with NULL/0 before initial attachment and
+				// before replacement check-in. That query performs no memory I/O.
+				if (_body.buffer_size > 0) {
+					if (Server::sharedInstance().startupFilesystem().source() == StartupFilesystem::Source::Composefs) {
+						code = process->readonlyFilesystemMldrPath(std::move(thread), std::move(mldrPath),
+							_body.buffer, _body.buffer_size);
+					} else {
+						auto tmpstr = mldrPath.substr(0, _body.buffer_size - 1);
+						auto len = std::min(tmpstr.length() + 1, _body.buffer_size);
+						if (!process->writeMemory(_body.buffer, tmpstr.c_str(), len, &code)) code = -code;
+					}
+				}
+			} else {
+				code = -ESRCH;
 			}
 		} else {
 			code = -ESRCH;
 		}
-	} else {
-		code = -ESRCH;
-	}
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { code = -EIO; }
 	_sendReply(code, fullLength, DSERVER_EXEC_PROTOCOL_VERSION);
 };
 

@@ -34,6 +34,12 @@
 #define DSERVER_EXEC_IMAGE_ENV_NAME "__mldr_exec_fd"
 #define DSERVER_EXEC_IMAGE_ENV_PREFIX DSERVER_EXEC_IMAGE_ENV_NAME "="
 #define DSERVER_EXEC_IMAGE_TEXT_SIZE 12
+/* Selected exec already supplies a guest pathname spelling. This optional
+ * metadata marker prevents host-root translation; it grants no source or
+ * credential authority and requires the existing transition and image. */
+#define DSERVER_EXEC_GUEST_PATH_ENV_NAME "__mldr_exec_guest_path"
+#define DSERVER_EXEC_GUEST_PATH_ENV_PREFIX DSERVER_EXEC_GUEST_PATH_ENV_NAME "="
+#define DSERVER_EXEC_GUEST_PATH_ENV_VALUE "1"
 
 typedef struct dserver_exec_transition {
 	uint64_t process_identity;

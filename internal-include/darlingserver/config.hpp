@@ -25,7 +25,25 @@ namespace DarlingServer {
 			libexecPathStorage() = std::move(path);
 		};
 
+		// Optional source-bound native loader supplied by trusted startup
+		// before any thread is started. Keep its location independent of the
+		// system-image root, which also selects other installation resources.
+		// This setter is internal startup configuration, never guest input.
+		inline std::string& mldrPathOverrideStorage() {
+			static std::string path;
+			return path;
+		};
+
+		inline void setMldrPath(std::string path) {
+			mldrPathOverrideStorage() = std::move(path);
+		};
+
+		inline bool hasMldrPathOverride() {
+			return !mldrPathOverrideStorage().empty();
+		};
+
 		inline std::string defaultMldrPath() {
+			if (hasMldrPathOverride()) return mldrPathOverrideStorage();
 			return libexecPath() + "/usr/libexec/darling/mldr";
 		};
 

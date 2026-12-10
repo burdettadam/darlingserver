@@ -6,6 +6,7 @@
 #include <darlingserver/thread.hpp>
 #include <darlingserver/server.hpp>
 #include <darlingserver/startup-filesystem.hpp>
+#include <darlingserver/config.hpp>
 #include <darlingserver/filesystem-descriptor-lease.hpp>
 #include <cerrno>
 #include <limits>
@@ -48,10 +49,19 @@ ReadonlyDescriptorLease::~ReadonlyDescriptorLease() noexcept {
 	if (_registered) Server::sharedInstance().retireMonitor(std::move(_monitor));
 }
 
+int Process::_selectedExecAdmissionStatusLocked() const {
+	if (int error = _filesystemAdmissionStatusLocked()) return error;
+	if (!_hasSelectedStartupFilesystemLocked() || _architecture != Architecture::x86_64 ||
+		_forkCheckinState != ForkCheckinState::NotForkChild || !_replacementImageMemoryCapture ||
+		!Config::hasMldrPathOverride() || !_imageMemory ||
+		!_imageMemory->matches(eternalID(), _execImageSequence)) return -EOPNOTSUPP;
+	return 0;
+}
+
 int Process::_selectReadonlyFilesystem(const std::shared_ptr<Thread>& thread,
-	const InertPipe::WriterIdentity* writer, ProcessOperation& output, bool directoryProtocol) {
+	const InertPipe::WriterIdentity* writer, ProcessOperation& output, bool directoryProtocol, bool waitForCredentials) {
 	ProcessOperation operation;
-	if (int error = _selectDevelopmentFilesystem(thread, nullptr, operation); error) return error;
+	if (int error = _selectDevelopmentFilesystem(thread, nullptr, operation, waitForCredentials); error) return error;
 	{
 		std::shared_lock lock(_rwlock, std::defer_lock);
 		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
@@ -87,9 +97,13 @@ int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& threa
 	ReadonlyDescriptorDisposition route;
 	if (int error = _readonlyFilesystemNamespace(thread, startup, route); error) return error;
 	if (route == ReadonlyDescriptorDisposition::Managed) {
-		if (int error = readonlyFilesystemStatus(thread); error) return error;
+		ProcessOperation operation;
+		if (int error = _selectReadonlyFilesystem(thread, nullptr, operation, false, false); error) return error;
+		std::shared_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+		std::lock(lock, threadLock);
+		if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
 		capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
-		std::shared_lock lock(_rwlock);
 		if (_imageMemory && _imageMemory->matches(eternalID(), _execImageSequence)) {
 			capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_GUEST_READ_DELIVERY |
 				DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS;
@@ -97,6 +111,8 @@ int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& threa
 				capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_ENUMERATION |
 					DSERVER_READONLY_FILESYSTEM_CAP_PATH_QUERIES |
 					DSERVER_READONLY_FILESYSTEM_CAP_EXEC_PREPARE;
+			if (thread->id() == id() && thread->nsid() == nsid() && !_selectedExecAdmissionStatusLocked())
+				capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_MANAGED_EXEC;
 		}
 	} else {
 		// Legacy callers can negotiate the appended dispatcher without being
@@ -281,10 +297,10 @@ int Process::_readonlyFilesystemOpen(const std::shared_ptr<Thread>& thread, cons
 }
 
 int Process::_selectReadonlyFilesystemNode(const std::shared_ptr<Thread>& thread, int descriptor,
-	FD& captured, ProcessOperation& output, bool requireDirectory) {
+	FD& captured, ProcessOperation& output, bool requireDirectory, bool waitForCredentials) {
 	if (int error = captureDescriptor(descriptor, captured); error) return error;
 	ProcessOperation operation;
-	if (int error = _selectReadonlyFilesystem(thread, nullptr, operation, true); error) return error;
+	if (int error = _selectReadonlyFilesystem(thread, nullptr, operation, true, waitForCredentials); error) return error;
 	struct stat observed{};
 	const int flags = fcntl(captured.fd(), F_GETFL);
 	if (flags < 0 || fstat(captured.fd(), &observed) < 0) return -errno;
@@ -411,15 +427,15 @@ int Process::readonlyFilesystemStatAt(const std::shared_ptr<Thread>& thread, int
 }
 
 int Process::_selectReadonlyFilesystemPathQuery(const std::shared_ptr<Thread>& thread,
-	const std::string& path, const int* directory, FD& captured, ProcessOperation& output) {
+	const std::string& path, const int* directory, FD& captured, ProcessOperation& output, bool waitForCredentials) {
 	if (path.size() >= DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY) return -ENAMETOOLONG;
 	if (path.empty()) return -ENOENT;
 	if (path.find('\0') != std::string::npos) return -EINVAL;
 	// Only a relative explicit anchor consumes a descriptor. Absolute paths
 	// and retained Process/Thread cwd queries never inspect an unused dirfd.
 	return directory && path.front() != '/' ?
-		_selectReadonlyFilesystemNode(thread, *directory, captured, output, true) :
-		_selectReadonlyFilesystem(thread, nullptr, output, true);
+		_selectReadonlyFilesystemNode(thread, *directory, captured, output, true, waitForCredentials) :
+		_selectReadonlyFilesystem(thread, nullptr, output, true, waitForCredentials);
 }
 
 int Process::readonlyFilesystemReadlink(const std::shared_ptr<Thread>& thread, const std::string& path,
@@ -456,14 +472,15 @@ int Process::readonlyFilesystemAccess(const std::shared_ptr<Thread>& thread, con
 	return _readonlyFilesystemPublicationStatusLocked(operation);
 }
 
-int Process::readonlyFilesystemPrepareExec(const std::shared_ptr<Thread>& thread, std::string path,
+int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::string&& path,
 	FD& image, uint64_t& imageSize) {
 	ProcessOperation operation; FD unused;
-	int error = _selectReadonlyFilesystemPathQuery(thread, path, nullptr, unused, operation);
+	int error = _selectReadonlyFilesystemPathQuery(thread, path, nullptr, unused, operation, false);
 	if (error) return error;
 	{
 		std::shared_lock lock(_rwlock);
 		if (_architecture != Architecture::x86_64) return -EOPNOTSUPP;
+		if (thread->id() != id() || thread->nsid() != nsid()) return -EOPNOTSUPP;
 	}
 	struct Preparation {
 		ProcessOperation operation;
@@ -477,6 +494,11 @@ int Process::readonlyFilesystemPrepareExec(const std::shared_ptr<Thread>& thread
 	auto work = std::make_shared<Preparation>();
 	work->operation = std::move(operation);
 	work->path = std::move(path);
+	operation = ProcessOperation{};
+	// path aliases the caller's string, so even its moved-from allocation
+	// is gone before this call can suspend the entire microthread stack.
+	std::string{}.swap(path);
+	thread.reset();
 	auto* result = work.get();
 	auto completed = Thread::runBlocking([work = std::move(work)] {
 		try {
@@ -490,18 +512,73 @@ int Process::readonlyFilesystemPrepareExec(const std::shared_ptr<Thread>& thread
 		catch (...) { work->error = -EIO; }
 	});
 	if (result->error) return result->error;
+	auto admitted = std::make_shared<PreparedExec>();
+	admitted->image = std::make_shared<ReadableObject>(std::move(result->image));
+	admitted->session = result->operation.session;
+	admitted->thread = result->operation.thread;
+	admitted->threadIdentity = result->operation.threadIdentity;
+	admitted->execSequence = result->operation.execSequence;
+	admitted->imageSequence = result->operation.imageSequence;
+	admitted->credentials = std::move(result->operation.credentials);
 	FD candidate;
-	if ((error = captureDescriptor(result->image.descriptor(), candidate))) return error;
+	if ((error = captureDescriptor(admitted->image->descriptor(), candidate))) return error;
 	{
-		std::shared_lock lock(_rwlock, std::defer_lock);
-		std::shared_lock threadLock(thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
+		std::unique_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(result->operation.thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
 		if ((error = _readonlyFilesystemPublicationStatusLocked(result->operation))) return error;
+		// Keep one Process-issued source, not a cache of arbitrary incoming
+		// descriptors. Replaced preparation owners retire after unlocking.
+		_preparedExec.swap(admitted);
 		// Swap without closing a previous caller-owned output under either
 		// native lock. candidate retires that old descriptor after unlock.
 		std::swap(image, candidate);
 		imageSize = result->size;
 	}
 	return 0;
+}
+
+int Process::readonlyFilesystemMldrPath(std::shared_ptr<Thread> thread, std::string&& path,
+	uint64_t destination, uint64_t capacity) {
+	if (!capacity || path.empty() || path.front() != '/' || path.find('\0') != std::string::npos) return -EINVAL;
+	if (path.size() >= DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY) return -ENAMETOOLONG;
+	ProcessOperation operation;
+	if (int error = _selectReadonlyFilesystem(thread, nullptr, operation, true, false)) return error;
+	std::shared_ptr<const RetainedImageMemory> image;
+	{
+		std::shared_lock lock(_rwlock);
+		if (int error = _selectedExecAdmissionStatusLocked()) return error;
+		image = _imageMemory;
+	}
+	if (capacity <= path.size()) path.resize(static_cast<size_t>(capacity - 1));
+	struct Delivery {
+		ProcessOperation operation;
+		std::shared_ptr<const RetainedImageMemory> image;
+		std::string path;
+		uint64_t destination;
+		int error = 0;
+	};
+	auto work = std::make_shared<Delivery>(Delivery{std::move(operation), std::move(image),
+		std::move(path), destination});
+	operation = ProcessOperation{};
+	std::string{}.swap(path);
+	thread.reset();
+	auto* result = work.get();
+	auto completed = Thread::runBlocking([process = shared_from_this(), work = std::move(work)] {
+		{
+			std::shared_lock lock(process->_rwlock, std::defer_lock);
+			std::shared_lock threadLock(work->operation.thread->_rwlock, std::defer_lock);
+			std::lock(lock, threadLock);
+			work->error = process->_readonlyFilesystemPublicationStatusLocked(work->operation);
+			if (!work->error && (process->_imageMemory != work->image ||
+				!work->image->matches(process->eternalID(), work->operation.imageSequence))) work->error = -ESTALE;
+			if (work->error) return;
+		}
+		const size_t length = work->path.size() + 1;
+		const auto delivered = work->image->deliver(work->destination,
+			reinterpret_cast<const uint8_t*>(work->path.c_str()), length);
+		work->error = delivered.error ? delivered.error : delivered.transferred == length ? 0 : -EFAULT;
+	});
+	return result->error;
 }
 
 int Process::readonlyFilesystemDescriptorStat(const std::shared_ptr<Thread>& thread, int descriptor,

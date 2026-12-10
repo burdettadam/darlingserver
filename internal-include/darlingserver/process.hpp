@@ -225,6 +225,18 @@ namespace DarlingServer {
 		// Optional trusted startup channel bound to this Process's accepted
 		// initial image. It never moves to a fork child or another Process.
 		std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
+		struct PreparedExec {
+			std::shared_ptr<Filesystem::ReadableObject> image;
+			std::shared_ptr<Filesystem::ProcessState> session;
+			std::weak_ptr<Thread> thread;
+			Filesystem::OperationCredentials credentials{};
+			uint64_t threadIdentity = 0, execSequence = 0, imageSequence = 0;
+		};
+		// One unconsumed sealed source issued by this selected Process. A new
+		// successful preparation supersedes it; checkout consumes it exactly.
+		std::shared_ptr<PreparedExec> _preparedExec;
+		int _noteSelectedExecCheckout(Thread* thread, ExecAttemptID& attempt, int imageFD);
+		int _selectedExecAdmissionStatusLocked() const;
 		uint64_t _lastFilesystemAttachment = 0;
 		int _attachStartupFilesystem(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup);
 		int _captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const Filesystem::ProcessState>& output);
@@ -233,9 +245,11 @@ namespace DarlingServer {
 		bool _hasSelectedStartupFilesystemLocked() const noexcept;
 		bool _filesystemThreadMatchesLocked(const std::shared_ptr<Thread>& thread, uint64_t identity) const;
 		int _selectDevelopmentFilesystem(const std::shared_ptr<Thread>& thread,
-			const Filesystem::DevelopmentHandle* handle, Filesystem::ProcessOperation& output);
+			const Filesystem::DevelopmentHandle* handle, Filesystem::ProcessOperation& output,
+			bool waitForCredentials = true);
 		int _selectDevelopmentFilesystemAnchors(const std::shared_ptr<Thread>& thread,
-			const std::array<const Filesystem::DevelopmentHandle*, 2>& handles, Filesystem::ProcessOperation& output);
+			const std::array<const Filesystem::DevelopmentHandle*, 2>& handles, Filesystem::ProcessOperation& output,
+			bool waitForCredentials = true);
 		int _filesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
 		int _readonlyFilesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
 		int _readonlyFilesystemNamespace(const std::shared_ptr<Thread>& thread,
@@ -261,14 +275,15 @@ namespace DarlingServer {
 			bool threadOnly, bool readonly);
 		int _selectReadonlyFilesystem(const std::shared_ptr<Thread>& thread,
 			const InertPipe::WriterIdentity* writer, Filesystem::ProcessOperation& output,
-			bool directoryProtocol = false);
+			bool directoryProtocol = false, bool waitForCredentials = true);
 		int _selectReadonlyFilesystemNode(const std::shared_ptr<Thread>& thread, int descriptor,
-			FD& captured, Filesystem::ProcessOperation& output, bool requireDirectory = false);
+			FD& captured, Filesystem::ProcessOperation& output, bool requireDirectory = false,
+			bool waitForCredentials = true);
 		int _readonlyFilesystemOpenNode(const std::shared_ptr<Thread>& thread, const std::string& path,
 			const int* directory, uint32_t options, Filesystem::PathFinalSymlink policy,
 			FD& writer, Filesystem::ReadonlyDescriptorMetadata& metadata);
 		int _selectReadonlyFilesystemPathQuery(const std::shared_ptr<Thread>& thread, const std::string& path,
-			const int* directory, FD& captured, Filesystem::ProcessOperation& output);
+			const int* directory, FD& captured, Filesystem::ProcessOperation& output, bool waitForCredentials = true);
 		int _prepareReadonlyFilesystemLease(FD& writer,
 			std::shared_ptr<Filesystem::ReadonlyDescriptorLease>& lease);
 		int _selectReadonlyFilesystemDescriptor(const std::shared_ptr<Thread>& thread, int descriptor,
@@ -431,7 +446,7 @@ namespace DarlingServer {
 		int completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt);
 		// Record a managed checkout before replying. On failure return a negative
 		// Linux errno and leave attempt unchanged. A successful ID is Process-local.
-		int noteExecCheckout(ExecAttemptID& attempt, int imageFD = -1);
+		int noteExecCheckout(ExecAttemptID& attempt, int imageFD = -1, Thread* selectedThread = nullptr);
 		// Retire only this checkout; an unknown, completed or duplicate ID is harmless.
 		void noteExecFailed(ExecAttemptID attempt);
 		// Acknowledge that an issued checkout is no longer pending. This is
@@ -596,8 +611,10 @@ namespace DarlingServer {
 			const int* directory, uint32_t requested, std::string& output);
 		int readonlyFilesystemAccess(const std::shared_ptr<Thread>& thread, const std::string& path,
 			const int* directory, int mask, Filesystem::CredentialBasis basis, Filesystem::PathFinalSymlink policy);
-		int readonlyFilesystemPrepareExec(const std::shared_ptr<Thread>& thread, std::string path,
+		int readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::string&& path,
 			FD& image, uint64_t& imageSize);
+		int readonlyFilesystemMldrPath(std::shared_ptr<Thread> thread, std::string&& path,
+			uint64_t destination, uint64_t capacity);
 		// Server-created blocking native pipe, with CLOEXEC endpoint ownership
 		// published together. One existing bounded table slot retains an O_PATH
 		// identity until Process retirement, including across selected exec;

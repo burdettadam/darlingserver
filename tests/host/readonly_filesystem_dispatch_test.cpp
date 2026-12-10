@@ -285,7 +285,7 @@ struct Process {
     Filesystem::CredentialBasis queryBasis = Filesystem::CredentialBasis::Real;
     std::string returnedLink = "abc";
     uint64_t preparedSize = 40;
-    int readonlyFilesystemPrepareExec(const std::shared_ptr<Thread>& thread, std::string path,
+    int readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::string&& path,
             FD& image, uint64_t& imageSize) {
         ++queryCalls; observedThread = thread; observedPath = std::move(path);
         int duplicate = fcntl(sourceWriter, F_DUPFD_CLOEXEC, 0);

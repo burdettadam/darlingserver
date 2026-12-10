@@ -15,6 +15,7 @@ if grep -q '^void DarlingServer::Process::_releasePrimaryResources(' "$source_ro
 fi
 protocol=0
 image_protocol=0
+managed_checkout=0
 readable_object=0
 cancel_protocol=0
 if grep -q 'int DarlingServer::Process::beginExecReplacement(' "$source_root/src/process.cpp"; then
@@ -28,6 +29,9 @@ if grep -q 'int DarlingServer::Process::beginExecReplacement(' "$source_root/src
 fi
 if grep -q '_activeExecImage' "$source_root/src/process.cpp"; then
     image_protocol=1
+fi
+if grep -q 'int DarlingServer::Process::_noteSelectedExecCheckout(' "$source_root/src/process.cpp"; then
+    managed_checkout=1
 fi
 if grep -q 'int DarlingServer::Process::cancelExecCheckout(' "$source_root/src/process.cpp"; then
     cancel_protocol=1
@@ -52,7 +56,8 @@ fi
 set -- -DEXEC_CANCEL_PROTOCOL="$cancel_protocol" -std=c++17 -g -O1 -Wall -Wextra -Werror -Wno-unused-parameter \
     -Wno-unused-function -pthread -DEXEC_PROCESS_INC=\""$work/process.inc"\" \
     -DEXEC_CHECKOUT_INC=\""$work/checkout.inc"\" -DEXEC_PROTOCOL="$protocol" \
-    -DEXEC_IMAGE_PROTOCOL="$image_protocol" -DEXEC_READABLE_OBJECT="$readable_object"
+    -DEXEC_IMAGE_PROTOCOL="$image_protocol" -DEXEC_READABLE_OBJECT="$readable_object" \
+    -DEXEC_MANAGED_CHECKOUT="$managed_checkout"
 if [ "$readable_object" = 1 ]; then
     set -- "$@" -I"$source_root/internal-include" \
         "$source_root/src/readable-object.cpp" "$source_root/src/filesystem-object.cpp" \

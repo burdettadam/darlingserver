@@ -116,6 +116,8 @@ public:
 	std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
 	std::shared_ptr<const RetainedImageMemory> _imageMemory;
 	std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
+	struct PreparedExec;
+	std::shared_ptr<PreparedExec> _preparedExec;
 	LockProbe probe{&_rwlock};
 	class PendingRegistration {
 		friend class Process;

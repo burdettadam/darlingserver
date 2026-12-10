@@ -819,13 +819,73 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 	}
 };
 
-int DarlingServer::Process::noteExecCheckout(ExecAttemptID& attempt, int imageFD) {
+int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, ExecAttemptID& attempt, int imageFD) {
+	if (!selectedThread || imageFD < 0) return -EINVAL;
+	std::shared_ptr<Thread> thread;
+	std::shared_ptr<PreparedExec> prepared, retiredPreparation;
+	Filesystem::ReadableObject presented;
+	{
+		std::shared_lock lock(_rwlock);
+		if (int error = _selectedExecAdmissionStatusLocked()) return error;
+		auto entry = _threads.find(_nspid);
+		if (entry == _threads.end() || !(thread = entry->second.lock()) || thread.get() != selectedThread)
+			return -EPERM;
+		prepared = _preparedExec;
+	}
+	if (!prepared || !prepared->image) return -ESTALE;
+	int error = Filesystem::ReadableObject::pin(imageFD, presented);
+	if (error) return error;
+	bool matches = false;
+	if ((error = prepared->image->matches(presented.descriptor(), matches))) return error;
+	if (!matches) return -ESTALE;
+	if (prepared->execSequence == std::numeric_limits<ExecAttemptID>::max()) return -EOVERFLOW;
+	const auto next = prepared->execSequence + 1;
+	// Prepare the singleton attempt outside all native and credential locks.
+	// Selected admission requires an empty pending set, so publication swaps
+	// this ready node without allocating while credentials are held stable.
+	decltype(_pendingExecAttempts) candidate;
+	try { candidate.emplace(next, prepared->image); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+	{
+		std::unique_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+		std::lock(lock, threadLock);
+		if ((error = _selectedExecAdmissionStatusLocked())) return error;
+		if (!_filesystemThreadMatchesLocked(thread, prepared->threadIdentity) ||
+			prepared->thread.owner_before(thread) || thread.owner_before(prepared->thread)) return -ESRCH;
+		if (_preparedExec != prepared || _developmentFilesystem != prepared->session ||
+			_lastExecAttempt != prepared->execSequence || _execImageSequence != prepared->imageSequence)
+			return -ESTALE;
+		// This admission does not wait with resource owners on a discardable
+		// stack. A busy credential snapshot leaves the preparation unconsumed.
+		if (!dtape_task_try_lock_credentials(_dtapeTask)) return -EAGAIN;
+		dtape_credentials_t ids{};
+		bool publish = false;
+		const auto status = dtape_task_credentials_locked(_dtapeTask, dserver_credential_get, 0, 0, &ids, &publish);
+		const auto& admitted = prepared->credentials;
+		if (status != dtape_credential_success) error = -EINVAL;
+		else if (ids.real_uid != admitted.realUid || ids.effective_uid != admitted.effectiveUid ||
+			ids.real_gid != admitted.realGid || ids.effective_gid != admitted.effectiveGid ||
+			_groups != admitted.supplementaryGroups) error = -ESTALE;
+		else {
+			_pendingExecAttempts.swap(candidate);
+			_lastExecAttempt = next;
+			retiredPreparation = std::move(_preparedExec);
+			attempt = next;
+		}
+		dtape_task_unlock_credentials(_dtapeTask);
+	}
+	return error;
+};
+
+int DarlingServer::Process::noteExecCheckout(ExecAttemptID& attempt, int imageFD, Thread* selectedThread) {
+	if (selectedThread) return _noteSelectedExecCheckout(selectedThread, attempt, imageFD);
 	if (imageFD < -1) return -EINVAL;
 	{
 		std::shared_lock lock(_rwlock);
 		if (_dead) return -ESRCH;
-		// Selected readonly transport has no image-inheritance contract.
-		// Refuse before pinning a source or publishing any attempt state.
+		// Selected checkout must use the authenticated Thread and the source
+		// issued by preparation. The legacy descriptor-only entry stays closed.
 		if (_hasSelectedStartupFilesystemLocked()) return -EOPNOTSUPP;
 	}
 	std::shared_ptr<Filesystem::ReadableObject> image;
@@ -1622,7 +1682,8 @@ int DarlingServer::Process::credentials(uint32_t operation, uint32_t first, uint
 		{
 			std::shared_lock lock(_rwlock);
 			if (_dead || !_dtapeTask) return -ESRCH;
-			if (_activeExecAttempt != 0 && operation != dserver_credential_get) return -EBUSY;
+			if ((_activeExecAttempt != 0 || (_hasSelectedStartupFilesystemLocked() &&
+				!_pendingExecAttempts.empty())) && operation != dserver_credential_get) return -EBUSY;
 			dtape_task_retain(_dtapeTask);
 			task.reset(_dtapeTask);
 			if (dtape_task_try_lock_credentials(task.get())) {
@@ -1928,6 +1989,7 @@ void DarlingServer::Process::notifyDead() {
 	std::shared_ptr<Filesystem::ProcessState> retiredFilesystem;
 	std::shared_ptr<const RetainedImageMemory> retiredMemory;
 	std::shared_ptr<ReplacementImageMemoryCapture> retiredMemoryCapture;
+	std::shared_ptr<PreparedExec> retiredPreparation;
 	struct ReleaseOnExit {
 		std::unique_ptr<PreparedKernelWork> work;
 		~ReleaseOnExit() { Thread::postKernelCleanup(std::move(work)); }
@@ -1953,6 +2015,7 @@ void DarlingServer::Process::notifyDead() {
 		retiredFilesystem = std::move(_developmentFilesystem);
 		retiredMemory = std::move(_imageMemory);
 		retiredMemoryCapture = std::move(_replacementImageMemoryCapture);
+		retiredPreparation = std::move(_preparedExec);
 		_execReplacementReady = false;
 		// A dead Process cannot accept a new Thread. Transfer the weak map
 		// without allocating; delayed Thread destructors accept retired slots.
@@ -2040,7 +2103,8 @@ int DarlingServer::Process::setGroups(std::vector<uint32_t> groups) {
 			// A failed task-lock attempt waits only after releasing this lock.
 			std::unique_lock lock(_rwlock);
 			if (_dead || !_dtapeTask) return -ESRCH;
-			if (_activeExecAttempt != 0) return -EBUSY;
+			if (_activeExecAttempt != 0 || (_hasSelectedStartupFilesystemLocked() &&
+				!_pendingExecAttempts.empty())) return -EBUSY;
 			dtape_task_retain(_dtapeTask);
 			task.reset(_dtapeTask);
 			if (dtape_task_try_lock_credentials(task.get())) {

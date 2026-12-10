@@ -161,12 +161,12 @@ int DarlingServer::Process::detachDevelopmentFilesystem() {
 }
 
 int DarlingServer::Process::_selectDevelopmentFilesystem(const std::shared_ptr<Thread>& thread,
-	const DevelopmentHandle* handle, ProcessOperation& output) {
-	return _selectDevelopmentFilesystemAnchors(thread, {handle, nullptr}, output);
+	const DevelopmentHandle* handle, ProcessOperation& output, bool waitForCredentials) {
+	return _selectDevelopmentFilesystemAnchors(thread, {handle, nullptr}, output, waitForCredentials);
 }
 
 int DarlingServer::Process::_selectDevelopmentFilesystemAnchors(const std::shared_ptr<Thread>& thread,
-	const std::array<const DevelopmentHandle*, 2>& handles, ProcessOperation& output) {
+	const std::array<const DevelopmentHandle*, 2>& handles, ProcessOperation& output, bool waitForCredentials) {
 	if (!thread) return -ESRCH;
 	for (;;) {
 		std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)> task(nullptr, dtape_task_release);
@@ -233,6 +233,9 @@ int DarlingServer::Process::_selectDevelopmentFilesystemAnchors(const std::share
 			}
 		}
 		if (!complete) {
+			// Callers that will transfer their owners to blocking-work state
+			// cannot suspend during selection with those owners still local.
+			if (!waitForCredentials) return -EAGAIN;
 			// An old retained task is only a readiness hint. Reselect task,
 			// groups, cwd, mask and table entry together after the wait.
 			dtape_task_wait_for_credentials(task.get());

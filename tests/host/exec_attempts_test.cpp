@@ -296,6 +296,8 @@ struct Process: std::enable_shared_from_this<Process> {
     std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
     std::shared_ptr<const RetainedImageMemory> _imageMemory;
     std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
+    struct PreparedExec;
+    std::shared_ptr<PreparedExec> _preparedExec;
     std::shared_ptr<FD> _pidfd;
     // Closed-condition seam only; this fixture creates no selected authority.
     bool selectedStartupFilesystem = false;
@@ -329,7 +331,13 @@ struct Process: std::enable_shared_from_this<Process> {
     void noteExecFailed();
 #else
 #if EXEC_IMAGE_PROTOCOL
+#if EXEC_MANAGED_CHECKOUT
+    int noteExecCheckout(ExecAttemptID&, int = -1, Thread* = nullptr);
+    // This lifecycle fixture provisions no selected filesystem authority.
+    int _noteSelectedExecCheckout(Thread*, ExecAttemptID&, int) { return -EOPNOTSUPP; }
+#else
     int noteExecCheckout(ExecAttemptID&, int = -1);
+#endif
 #else
     int noteExecCheckout(ExecAttemptID&);
 #endif

@@ -27,6 +27,9 @@ struct Process {
 	dtape_task_t* _dtapeTask;
 	bool _dead = false;
 	uint64_t _activeExecAttempt = 0;
+	// Credential-only adapter: no selected startup or pending exec is issued.
+	std::vector<uint64_t> _pendingExecAttempts;
+	bool _hasSelectedStartupFilesystemLocked() const noexcept { return false; }
 	std::vector<uint32_t> _groups;
 	int memoryError = 0;
 	unsigned reads = 0, writes = 0;
