@@ -15,7 +15,7 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 
 	std::shared_ptr<ProcessState> selected;
 	std::shared_ptr<FD> lifetime;
-	uint64_t threadIdentity = EternalIDInvalid, execSequence = 0, attachmentSequence = 0;
+	uint64_t threadIdentity = EternalIDInvalid, execSequence = 0, imageSequence = 0, attachmentSequence = 0;
 	{
 		std::shared_lock lock(_rwlock, std::defer_lock);
 		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
@@ -38,6 +38,7 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 			if (thread->id() != id() || thread->nsid() != nsid()) return -EPERM;
 		}
 		execSequence = _lastExecAttempt;
+		imageSequence = _execImageSequence;
 		attachmentSequence = _lastFilesystemAttachment;
 		lifetime = _pidfd;
 	}
@@ -80,7 +81,7 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 			};
 			try {
 				auto work = std::make_shared<CaptureWork>(CaptureWork{std::move(capture), lifetime,
-					{1, id(), eternalID(), execSequence}, {}});
+					{1, id(), eternalID(), imageSequence}, {}});
 				auto* result = work.get();
 				auto completed = Thread::runBlocking([work = std::move(work)] {
 					work->error = work->capture->capture(work->binding, work->lifetime->fd(), work->image);
@@ -100,7 +101,7 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 		std::lock(lock, threadLock);
 		if (int error = _filesystemAdmissionStatusLocked(); error) return error;
 		if (!_filesystemThreadMatchesLocked(thread, threadIdentity)) return -ESRCH;
-		if (_lastExecAttempt != execSequence) return -ESTALE;
+		if (_lastExecAttempt != execSequence || _execImageSequence != imageSequence) return -ESTALE;
 		if (_developmentFilesystem != selected || _lastFilesystemAttachment != attachmentSequence) {
 			// Concurrent initial check-ins may have published the same owned
 			// origin. Preserve its current cwd and every existing table entry.

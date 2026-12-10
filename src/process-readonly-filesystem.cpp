@@ -56,7 +56,7 @@ int Process::_selectReadonlyFilesystem(const std::shared_ptr<Thread>& thread,
 		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
 		std::lock(lock, threadLock);
 		if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
-		if (directoryProtocol && (!_imageMemory || !_imageMemory->matches(eternalID(), _lastExecAttempt)))
+		if (directoryProtocol && (!_imageMemory || !_imageMemory->matches(eternalID(), _execImageSequence)))
 			return -EOPNOTSUPP;
 		if (writer) {
 			for (const auto& entry : operation.session->handles) {
@@ -89,7 +89,7 @@ int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& threa
 		if (int error = readonlyFilesystemStatus(thread); error) return error;
 		capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
 		std::shared_lock lock(_rwlock);
-		if (_imageMemory && _imageMemory->matches(eternalID(), _lastExecAttempt)) {
+		if (_imageMemory && _imageMemory->matches(eternalID(), _execImageSequence)) {
 			capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_GUEST_READ_DELIVERY |
 				DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS;
 			if (_architecture == Architecture::x86_64)
@@ -672,7 +672,7 @@ int Process::readonlyFilesystemReadGuest(const std::shared_ptr<Thread>& thread, 
 		if (int error = _readonlyFilesystemPublicationStatusLocked(selected)) return error;
 		image = _imageMemory;
 		if (!image) return -EOPNOTSUPP;
-		if (!image->matches(eternalID(), selected.execSequence)) return -ESTALE;
+		if (!image->matches(eternalID(), selected.imageSequence)) return -ESTALE;
 	}
 	size_t actual = 0;
 	if (int error = _readFilesystemToMemory(std::move(selected), std::move(image),

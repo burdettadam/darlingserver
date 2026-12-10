@@ -568,6 +568,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	// Every pending checkout belongs to the replaced image. Select exactly
 	// this attempt before any suspending work, retiring the entire old cohort.
 	_activeExecAttempt = attempt;
+	_execImageSequence = attempt;
 	_activeExecImage = std::move(sourceImage);
 	_execReplacementReady = false;
 	_pendingExecAttempts.swap(retiredAttempts);

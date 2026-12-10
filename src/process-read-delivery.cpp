@@ -16,7 +16,7 @@ int Process::_readFilesystemToMemory(ProcessOperation operation,
 	size_t requested, size_t& transferred, FD capturedWriter) {
 	if (requested > readonlyDescriptorReadLimit) return -EINVAL;
 	if (!operation.description || !operation.thread || !operation.session) return -EBADF;
-	if (!image || !image->matches(eternalID(), operation.execSequence)) return -ESTALE;
+	if (!image || !image->matches(eternalID(), operation.imageSequence)) return -ESTALE;
 	struct Work {
 		ProcessOperation operation;
 		std::shared_ptr<const RetainedImageMemory> image;
@@ -51,7 +51,7 @@ int Process::_readFilesystemToMemory(ProcessOperation operation,
 				work->error = work->operation.session->startupIdentity ?
 					process->_readonlyFilesystemPublicationStatusLocked(work->operation) :
 					process->_filesystemPublicationStatusLocked(work->operation);
-				if (!work->error && !work->image->matches(process->eternalID(), work->operation.execSequence))
+				if (!work->error && !work->image->matches(process->eternalID(), work->operation.imageSequence))
 					work->error = -ESTALE;
 				if (work->error) return;
 			}
@@ -79,7 +79,7 @@ int Process::_readFilesystemToMemory(ProcessOperation operation,
 	std::shared_ptr<const RetainedImageMemory> image, std::vector<ReadDestination> destinations,
 	bool positional, uint64_t offset, size_t& transferred, FD capturedWriter, bool publishedOwner) {
 	if (!operation.description || !operation.thread || !operation.session) return -EBADF;
-	if (!image || !image->matches(eternalID(), operation.execSequence)) return -ESTALE;
+	if (!image || !image->matches(eternalID(), operation.imageSequence)) return -ESTALE;
 	if (destinations.size() > DSERVER_READONLY_FILESYSTEM_IOV_MAX) return -EINVAL;
 	uint64_t requested = 0;
 	for (const auto& destination : destinations) {
@@ -115,7 +115,7 @@ int Process::_readFilesystemToMemory(ProcessOperation operation,
 				int error = work->operation.session->startupIdentity ?
 					process->_readonlyFilesystemPublicationStatusLocked(work->operation) :
 					process->_filesystemPublicationStatusLocked(work->operation);
-				if (!error && (!work->image->matches(process->eternalID(), work->operation.execSequence) ||
+				if (!error && (!work->image->matches(process->eternalID(), work->operation.imageSequence) ||
 					(work->publishedOwner && process->_imageMemory != work->image))) error = -ESTALE;
 				return error;
 			};

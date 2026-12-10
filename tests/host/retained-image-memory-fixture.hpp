@@ -33,11 +33,12 @@ public:
 		return image ? image->_memory.fd() : -1;
 	}
 
-	static int select(Process& process, CaptureBinding& output) {
+	static int select(Process& process, CaptureBinding& output, uint64_t* admission = nullptr) {
 		std::shared_lock lock(process._rwlock);
 		if (process._dead || !process._dtapeTask || process.id() <= 0) return -ESRCH;
 		if (!process._pendingExecAttempts.empty() || process._activeExecAttempt) return -EBUSY;
-		output = {1, process.id(), process.eternalID(), process._lastExecAttempt};
+		output = {1, process.id(), process.eternalID(), process._execImageSequence};
+		if (admission) *admission = process._lastExecAttempt;
 		return 0;
 	}
 
@@ -45,7 +46,7 @@ public:
 	// this with an externally captured owner. A proc-looking FD alone supplies
 	// no target provenance; the held-child/channel checks belong to that caller.
 	// Consume the candidate on every path and preserve output on refusal.
-	static int adoptSupervisorCapture(Process& process, const CaptureBinding& selected,
+	static int adoptSupervisorCapture(Process& process, const CaptureBinding& selected, uint64_t admission,
 		FD memory, std::shared_ptr<const RetainedImageMemory>& output) {
 		if (selected.format != 1 || selected.nativeProcess <= 0) return -EINVAL;
 		if (selected.imageSequence) return -ESTALE;
@@ -62,7 +63,7 @@ public:
 			std::shared_lock lock(process._rwlock);
 			if (process._dead || !process._dtapeTask) return -ESRCH;
 			if (process.id() != selected.nativeProcess || process.eternalID() != selected.processIdentity ||
-				process._lastExecAttempt != selected.imageSequence) return -ESTALE;
+				process._execImageSequence != selected.imageSequence || process._lastExecAttempt != admission) return -ESTALE;
 			if (!process._pendingExecAttempts.empty() || process._activeExecAttempt) return -EBUSY;
 		}
 		output = std::move(candidate);
@@ -71,12 +72,13 @@ public:
 
 	static int capture(Process& process, int borrowedProcessDirectory,
 		std::shared_ptr<const RetainedImageMemory>& output) {
-		uint64_t identity, sequence;
+		uint64_t identity, sequence, admission;
 		{
 			std::shared_lock lock(process._rwlock);
 			if (process._dead || !process._dtapeTask) return -ESRCH;
 			identity = process.eternalID();
-			sequence = process._lastExecAttempt;
+			sequence = process._execImageSequence;
+			admission = process._lastExecAttempt;
 		}
 		FD directory(fcntl(borrowedProcessDirectory, F_DUPFD_CLOEXEC, 0));
 		if (directory.fd() < 0) return -errno;
@@ -92,7 +94,8 @@ public:
 		{
 			std::shared_lock lock(process._rwlock);
 			if (process._dead || !process._dtapeTask) return -ESRCH;
-			if (process.eternalID() != identity || process._lastExecAttempt != sequence) return -ESTALE;
+			if (process.eternalID() != identity || process._execImageSequence != sequence ||
+				process._lastExecAttempt != admission) return -ESTALE;
 		}
 		output = std::move(candidate);
 		return 0;
@@ -111,12 +114,13 @@ public:
 	static int captureFromSupervisor(Process& process, FD channel, const struct ucred& supervisor,
 		std::shared_ptr<const RetainedImageMemory>& output) {
 		CaptureBinding selected;
-		if (int error = select(process, selected)) return error;
+		uint64_t admission = 0;
+		if (int error = select(process, selected, &admission)) return error;
 		if (selected.imageSequence) return -ESTALE;
 		FD memory;
 		if (int error = RetainedImageMemory::exchangeCapture(std::move(channel), supervisor, selected, -1, memory))
 			return error;
-		return adoptSupervisorCapture(process, selected, std::move(memory), output);
+		return adoptSupervisorCapture(process, selected, admission, std::move(memory), output);
 	}
 
 	struct InitialOwnerObservation {
@@ -136,7 +140,7 @@ public:
 			std::shared_lock lock(process._rwlock);
 			if (process._dead || !process._dtapeTask) return -ESRCH;
 			image = process._imageMemory;
-			if (!image || !image->matches(process.eternalID(), process._lastExecAttempt)) return -ENOENT;
+			if (!image || !image->matches(process.eternalID(), process._execImageSequence)) return -ENOENT;
 			if (!process._pendingExecAttempts.empty() || process._activeExecAttempt) return -EBUSY;
 			candidate.binding = {1, process.id(), image->_processIdentity, image->_imageSequence};
 		}

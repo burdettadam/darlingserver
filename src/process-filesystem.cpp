@@ -187,6 +187,7 @@ int DarlingServer::Process::_selectDevelopmentFilesystemAnchors(const std::share
 					selected.thread = thread;
 					selected.threadIdentity = thread->eternalID();
 					selected.execSequence = _lastExecAttempt;
+					selected.imageSequence = _execImageSequence;
 					selected.context = selected.session->context;
 					for (const auto& directory : selected.session->threadDirectories) {
 						if (directory.identity == selected.threadIdentity && sameThreadOwner(directory.thread, thread)) {
@@ -238,7 +239,8 @@ int DarlingServer::Process::_selectDevelopmentFilesystemAnchors(const std::share
 
 int DarlingServer::Process::_filesystemPublicationStatusLocked(const ProcessOperation& operation) const {
 	if (int error = _filesystemAdmissionStatusLocked(); error) return error;
-	if (_developmentFilesystem != operation.session || _lastExecAttempt != operation.execSequence) return -ESTALE;
+	if (_developmentFilesystem != operation.session || _lastExecAttempt != operation.execSequence ||
+		_execImageSequence != operation.imageSequence) return -ESTALE;
 	if (!_filesystemThreadMatchesLocked(operation.thread, operation.threadIdentity)) return -ESRCH;
 	return 0;
 }

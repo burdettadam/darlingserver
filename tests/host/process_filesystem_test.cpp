@@ -4,6 +4,7 @@
 #include <darlingserver/startup-filesystem.hpp>
 #include <darlingserver/readonly-filesystem-protocol.h>
 #include "filesystem_path_support.hpp"
+#include "retained-image-memory-fixture.hpp"
 #include <condition_variable>
 #include <csignal>
 #include <dirent.h>
@@ -1667,12 +1668,55 @@ void typedReadonly(const std::string& base, const std::string& generationPath, c
 }
 }
 
+void imageAndAdmissionSequences(const std::string& base) {
+	auto config = volume(); config.handleProfile = NativeHandleProfile::IdentityOnly;
+	Fixture fixture(base, "image-admission-sequences");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "sequence authority");
+	Task task; Process process(&task.value); process.nativeID = getpid(); auto thread = process.addThread();
+	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "sequence development context");
+	FD directory(open("/proc/self", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+	require(directory.fd() >= 0, "retain this fixture's own native process directory");
+	std::shared_ptr<const RetainedImageMemory> image;
+	okay(RetainedImageMemoryFixture::capture(process, directory.fd(), image), "capture this fixture's unchanged address space");
+	process._imageMemory = image;
+	ProcessOperation before, after;
+	okay(process._selectDevelopmentFilesystem(thread, nullptr, before), "admit operation before checkout epoch");
+	check(process.operationImageSequence(before) == 0 && process.operationAdmissionSequence(before) == 0,
+		"initial operation captures independent image and admission sequences");
+	{
+		std::unique_lock lock(process._rwlock);
+		++process._lastExecAttempt;
+		process._pendingExecAttempts.emplace(process._lastExecAttempt, 0);
+	}
+	check(process._filesystemPublicationStatusLocked(before) == -EBUSY,
+		"pending checkout still blocks an already admitted operation");
+	okay(process.cancelExecCheckout(process.eternalID(), 1), "cancel the exact issued attempt");
+	RetainedImageMemoryFixture::InitialOwnerObservation observed;
+	std::weak_ptr<const RetainedImageMemory> lifetime;
+	check(RetainedImageMemoryFixture::observeInitialOwner(process, observed, lifetime) == 0 &&
+		observed.binding.imageSequence == 0 && lifetime.lock() == image && process._lastExecAttempt == 1,
+		"cancelled checkout preserves the same retained native memory owner and its image identity");
+	check(process._filesystemPublicationStatusLocked(before) == -ESTALE,
+		"cancellation does not revive an operation admitted before its issued-attempt epoch");
+	okay(process._selectDevelopmentFilesystem(thread, nullptr, after), "admit operation after cancellation");
+	check(process.operationImageSequence(after) == 0 && process.operationAdmissionSequence(after) == 1 &&
+		process._filesystemPublicationStatusLocked(after) == 0,
+		"a fresh development operation uses the unchanged image with the new admission epoch");
+	check(process._readonlyFilesystemPublicationStatusLocked(after) == -EOPNOTSUPP,
+		"sequence separation supplies no selected startup or exec-inheritance authority");
+	before = {}; after = {}; process._imageMemory.reset(); image.reset();
+	okay(process.detachDevelopmentFilesystem(), "sequence filesystem detach");
+	okay(authority.close(), "sequence authority close");
+}
+
 int main(int argc, char** argv) {
 	alarm(60);
 	if (argc != 4) return 2;
 	const size_t baseline = descriptors();
 	try {
-#ifdef PROCESS_FILESYSTEM_PATH_QUERIES_ONLY
+#if defined(PROCESS_FILESYSTEM_IMAGE_SEQUENCE_ONLY)
+		imageAndAdmissionSequences(argv[1]);
+#elif defined(PROCESS_FILESYSTEM_PATH_QUERIES_ONLY)
         pathQueryAdmissionRefusals(argv[1]);
 #else
 		pathNativePrerequisite(argv[1]);
@@ -1697,6 +1741,7 @@ int main(int argc, char** argv) {
 			typedReadonly(argv[1], argv[2], argv[3], profile);
 		}
         pathQueryAdmissionRefusals(argv[1]);
+        imageAndAdmissionSequences(argv[1]);
 #endif
 	} catch (const std::exception& error) {
 		std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1;

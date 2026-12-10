@@ -187,6 +187,10 @@ namespace DarlingServer {
 		// within this Process, including after replacement; late pipe callbacks
 		// must not cancel a later image's attempt. Protected by _rwlock.
 		ExecAttemptID _lastExecAttempt = 0;
+		// Identity of the current native address space. Issuing or cancelling
+		// a checkout does not replace it; beginExecReplacement advances it at
+		// the existing irreversible replacement-selection boundary.
+		ExecAttemptID _execImageSequence = 0;
 		// A direct Mach-O attempt retains its opened source. Null retains the
 		// existing script/interpreter route without an image-identity claim.
 		std::unordered_map<ExecAttemptID, std::shared_ptr<Filesystem::ReadableObject>> _pendingExecAttempts;

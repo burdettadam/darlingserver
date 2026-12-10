@@ -13,7 +13,7 @@ using namespace DarlingServer::Filesystem;
 int Process::_directoryFilesystemPublicationStatusLocked(const ProcessOperation& operation) const {
 	if (int error = _readonlyFilesystemPublicationStatusLocked(operation)) return error;
 	if (_architecture != Architecture::x86_64 || !_imageMemory) return -EOPNOTSUPP;
-	return _imageMemory->matches(eternalID(), operation.execSequence) ? 0 : -ESTALE;
+	return _imageMemory->matches(eternalID(), operation.imageSequence) ? 0 : -ESTALE;
 }
 
 int Process::_seekFilesystemDirectory(const ProcessOperation& operation, int64_t offset,
@@ -38,7 +38,7 @@ int Process::_enumerateFilesystemToMemory(ProcessOperation operation,
 	std::shared_ptr<const RetainedImageMemory> image, uint64_t destination, uint64_t requested,
 	uint64_t baseAddress, uint32_t layout, uint64_t& transferred, FD capturedDescriptor, bool publishedOwner) {
 	if (!operation.directoryDescription || !operation.session || !operation.thread) return -ENOTDIR;
-	if (!image || !image->matches(eternalID(), operation.execSequence)) return -ESTALE;
+	if (!image || !image->matches(eternalID(), operation.imageSequence)) return -ESTALE;
 	if (!requested || requested > INT64_MAX ||
 		(layout != DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY &&
 		 layout != DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE)) return -EINVAL;
@@ -66,7 +66,7 @@ int Process::_enumerateFilesystemToMemory(ProcessOperation operation,
 					process->_directoryFilesystemPublicationStatusLocked(work->operation) :
 					process->_filesystemPublicationStatusLocked(work->operation);
 				if (!error && process->_architecture != Architecture::x86_64) error = -EOPNOTSUPP;
-				if (!error && (!work->image->matches(process->eternalID(), work->operation.execSequence) ||
+				if (!error && (!work->image->matches(process->eternalID(), work->operation.imageSequence) ||
 					(work->publishedOwner && process->_imageMemory != work->image))) error = -ESTALE;
 				return error;
 			};

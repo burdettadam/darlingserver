@@ -36,7 +36,7 @@ public:
 	dtape_task_t* _dtapeTask = nullptr;
 	std::shared_ptr<FD> _pidfd, lifetimeWriter;
 	bool _dead = false;
-	uint64_t identity = 7, _lastExecAttempt = 0, _activeExecAttempt = 0;
+	uint64_t identity = 7, _lastExecAttempt = 0, _execImageSequence = 0, _activeExecAttempt = 0;
 	pid_t nativeID = 1901;
 	uint64_t namespaceID = 1;
 	enum class Architecture { i386 = dserver_rpc_architecture_i386, x86_64 = dserver_rpc_architecture_x86_64 };
@@ -59,6 +59,8 @@ public:
 	uint64_t eternalID() const { return identity; }
 	pid_t id() const { return nativeID; }
 	uint64_t nsid() const { return namespaceID; }
+	static uint64_t operationImageSequence(const Filesystem::ProcessOperation& operation) { return operation.imageSequence; }
+	static uint64_t operationAdmissionSequence(const Filesystem::ProcessOperation& operation) { return operation.execSequence; }
 	void _notifyListeningKqchannels(uint32_t, int64_t) { ++execNotifications; }
 	int completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt);
 	int cancelExecCheckout(uint64_t processIdentity, ExecAttemptID attempt);

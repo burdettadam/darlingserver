@@ -267,6 +267,7 @@ struct Process: std::enable_shared_from_this<Process> {
     std::unique_ptr<PreparedKernelWork> _primaryRelease;
     std::vector<int> _kqchannels;
     ExecAttemptID _lastExecAttempt = 0;
+    ExecAttemptID _execImageSequence = 0;
     ExecAttemptID _activeExecAttempt = 0;
     bool _execReplacementReady = false;
     std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
@@ -1565,8 +1566,52 @@ static void acknowledgedImageRetirement() {
 #endif
 }
 
+static void currentImageSequence() {
+    Fixture fixture;
+    const auto identity = fixture.process->eternalID();
+    Process::ExecAttemptID failed = 0, cancelled = 0, selected = 0, peer = 0;
+    CHECK(begin(*fixture.process, failed) == 0 && failed == 1 && fixture.process->_execImageSequence == 0,
+        "issuing an attempt leaves the initial native image identity unchanged");
+    cancel(*fixture.process, failed);
+    CHECK(pending(*fixture.process) == 0 && fixture.process->_lastExecAttempt == failed &&
+        fixture.process->_execImageSequence == 0,
+        "a returning-failure callback preserves image identity without reusing its issued attempt");
+    CHECK(begin(*fixture.process, cancelled) == 0 &&
+        fixture.process->cancelExecCheckout(identity, cancelled) == 0 &&
+        fixture.process->_execImageSequence == 0 && fixture.process->_lastExecAttempt == cancelled,
+        "acknowledged cancellation preserves the current image identity");
+    CHECK(activate(*fixture.process, identity, cancelled) == -ESTALE && fixture.process->_execImageSequence == 0,
+        "a cancelled check-in cannot advance native image identity");
+    CHECK(begin(*fixture.process, selected) == 0 && begin(*fixture.process, peer) == 0 && peer > selected,
+        "two independently issued attempts retain distinct monotonic IDs");
+    CHECK(activate(*fixture.process, identity + 1, selected) == -ESRCH && fixture.process->_execImageSequence == 0,
+        "an identity-mismatched check-in preserves the prior image identity");
+    CHECK(activate(*fixture.process, identity, selected) == 0 &&
+        fixture.process->_execImageSequence == selected && fixture.process->_lastExecAttempt == peer,
+        "replacement selects its own attempt as image identity even when a newer peer was issued");
+    CHECK(complete(*fixture.process, identity, selected) == 0 && fixture.process->_execImageSequence == selected,
+        "loader completion retains the image identity selected at replacement");
+    Process::ExecAttemptID next = 0;
+    CHECK(begin(*fixture.process, next) == 0 && fixture.process->cancelExecCheckout(identity, next) == 0 &&
+        fixture.process->_execImageSequence == selected && fixture.process->_lastExecAttempt == next,
+        "a later cancelled checkout preserves the replacement image identity");
+
+    Fixture preparationFailure;
+    Process::ExecAttemptID replacement = 0;
+    CHECK(begin(*preparationFailure.process, replacement) == 0, "prepare failed native-replacement boundary");
+    failNativeCreateAt = nativeCreateCalls + 1;
+    CHECK(activate(*preparationFailure.process, preparationFailure.process->eternalID(), replacement) == -ENOMEM &&
+        preparationFailure.process->_execImageSequence == replacement &&
+        preparationFailure.process->_activeExecAttempt == replacement && !preparationFailure.process->_execReplacementReady,
+        "failure after irreversible replacement selection cannot relabel the old native image as current");
+    failNativeCreateAt = 0;
+}
+
 int main() {
     alarm(15);
+#if defined(EXEC_IMAGE_SEQUENCE_ONLY)
+    currentImageSequence();
+#else
     delayedFailureAcrossReplacement();
     currentAndRetiredTokens();
     replacementUnlockWindow();
@@ -1584,6 +1629,7 @@ int main() {
     stagedResourceFailures();
     threadDisposalIdentity();
     acknowledgedCancellation();
+    currentImageSequence();
 #if EXEC_READABLE_OBJECT && EXEC_PROTOCOL
     const unsigned beforeImages = nativeFDCount();
     imageIdentityAndCompletion();
@@ -1591,6 +1637,7 @@ int main() {
     imageRetirementAndRPC();
     acknowledgedImageRetirement();
     CHECK(nativeFDCount() == beforeImages, "all connected image controls restore their native descriptor count");
+#endif
 #endif
     std::printf("exec attempt controls: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

@@ -87,7 +87,9 @@ class ProcessOperation {
 	std::shared_ptr<NativePipe> nativePipe;
 	uint32_t nativePipeAccess = 0;
 	OperationCredentials credentials{};
-	uint64_t threadIdentity = 0, execSequence = 0;
+	// Issued-attempt epoch invalidates admitted operations even if checkout
+	// returns failure. Image identity changes only at native replacement.
+	uint64_t threadIdentity = 0, execSequence = 0, imageSequence = 0;
 };
 }
 #endif

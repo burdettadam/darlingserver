@@ -66,5 +66,8 @@ fi
 if [ "${EXEC_ATTEMPTS_SANITIZE:-0}" = 1 ]; then
     set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer
 fi
+if [ "${EXEC_IMAGE_SEQUENCE_ONLY:-0}" = 1 ]; then
+    set -- "$@" -DEXEC_IMAGE_SEQUENCE_ONLY
+fi
 "$compiler" "$@" "$root/tests/host/exec_attempts_test.cpp" -o "$work/test"
 "$work/test"

@@ -16,6 +16,9 @@ set -- -g -O1 -Wall -Wextra -Werror -Wno-attributes -pthread \
 if [ "${PROCESS_FILESYSTEM_PATH_QUERIES_ONLY:-0}" = 1 ]; then
     set -- "$@" -DPROCESS_FILESYSTEM_PATH_QUERIES_ONLY -Wno-unused-function
 fi
+if [ "${PROCESS_FILESYSTEM_IMAGE_SEQUENCE_ONLY:-0}" = 1 ]; then
+    set -- "$@" -DPROCESS_FILESYSTEM_IMAGE_SEQUENCE_ONLY -Wno-unused-function
+fi
 if [ "${PROCESS_FILESYSTEM_SANITIZE:-0}" = 1 ]; then
     set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
 fi
@@ -37,4 +40,10 @@ fi
     "$root/src/protected-installation.cpp" "$root/src/filesystem-object.cpp" "$root/src/readable-object.cpp" \
     -Wl,--wrap=dtape_task_try_lock_credentials,--wrap=dtape_task_unlock_credentials,--wrap=dtape_task_wait_for_credentials \
     -Wl,--wrap=name_to_handle_at,--wrap=close -lcrypto -o "$work/test"
-python3 -I -B "$here/process-filesystem-generation.py" "$work/test"
+if [ "${PROCESS_FILESYSTEM_IMAGE_SEQUENCE_ONLY:-0}" = 1 ]; then
+    # This case has no published-image input. Keep the existing full runner
+    # unchanged and avoid unrelated publisher work for the focused selection.
+    "$work/test" "$work/fixture" unused-generation unused-digest
+else
+    python3 -I -B "$here/process-filesystem-generation.py" "$work/test"
+fi
