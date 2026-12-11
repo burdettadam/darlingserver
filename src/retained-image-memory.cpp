@@ -77,18 +77,36 @@ int InitialImageMemoryCapture::prepareChannel(int channel, const struct ucred& s
 
 namespace {
 using Clock = std::chrono::steady_clock;
+constexpr auto captureTimeout = std::chrono::seconds(15);
 
-int waitCapture(int channel, int lifetimeDescriptor, short events, const Clock::time_point& deadline) {
+// The old integer entry points have no cancellation predicate. Keep their
+// existing timeout errno while the new entry points preserve a typed stop.
+int uncancelledTransportStatus(const NativeWorkOutcome& outcome) noexcept {
+	return outcome.stop == NativeWorkStop::TimedOut ? -ETIMEDOUT : outcome.error;
+}
+
+// This describes an unusable transport for a later call, not the cancellation
+// result returned to the stopped caller. No canceled exchange is cached as 0.
+int retiredTransportStatus(const NativeWorkOutcome& outcome) noexcept {
+	if (outcome.error) return outcome.error;
+	if (outcome.stop == NativeWorkStop::TimedOut) return -ETIMEDOUT;
+	return outcome.stop == NativeWorkStop::Cancelled ? -EPIPE : 0;
+}
+
+NativeWorkOutcome waitCapture(const NativeWorkContext& context, int channel,
+	int lifetimeDescriptor, short events) {
 	for (;;) {
-		const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-		if (remaining <= 0) return -ETIMEDOUT;
+		if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 		struct pollfd pending[2]{{channel, events, 0}, {lifetimeDescriptor, POLLIN | POLLHUP, 0}};
-		const int ready = poll(pending, 2, static_cast<int>(remaining));
-		if (ready < 0) { if (errno == EINTR) continue; return -errno; }
-		if (!ready) return -ETIMEDOUT;
-		if (pending[1].revents) return -ESRCH;
-		if (pending[0].revents & events) return 0;
-		if (pending[0].revents) return -EPIPE;
+		const int ready = poll(pending, 2, context.pollTimeoutMilliseconds());
+		if (ready < 0) { if (errno == EINTR) continue; return {-errno}; }
+		if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
+		// A slice timeout is a chance to observe retirement. Only the single
+		// entry deadline ends the operation, including across interrupted polls.
+		if (!ready) continue;
+		if (pending[1].revents) return {-ESRCH};
+		if (pending[0].revents & events) return {};
+		if (pending[0].revents) return {-EPIPE};
 	}
 }
 
@@ -135,23 +153,27 @@ int RetainedImageMemory::exchangeCapture(FD channel, const struct ucred& supervi
 namespace {
 // The two private packet shapes share only native transport mechanics. Legacy
 // memory replies still carry one owner; metadata replies carry no rights.
-int exchangeSupervisorPacket(int channel, const struct ucred& supervisor,
+NativeWorkOutcome exchangeSupervisorPacket(const NativeWorkContext& context,
+	int channel, const struct ucred& supervisor,
 	const void* request, size_t requestSize, void* response, size_t responseSize,
 	unsigned expectedDescriptors, int lifetimeDescriptor, FD& output, bool& exchangeStarted) {
 	exchangeStarted = false;
 	if (!request || !response || !requestSize || !responseSize ||
 		requestSize > SupervisorStandardObservation::requestSize ||
-		responseSize > SupervisorStandardObservation::responseSize || expectedDescriptors > 1) return -EINVAL;
-	if (int error = InitialImageMemoryCapture::prepareChannel(channel, supervisor)) return error;
-	const auto deadline = Clock::now() + std::chrono::seconds(15);
+		responseSize > SupervisorStandardObservation::responseSize || expectedDescriptors > 1) return {-EINVAL};
+	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
+	if (int error = InitialImageMemoryCapture::prepareChannel(channel, supervisor)) return {error};
+	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	for (;;) {
-		if (int error = waitCapture(channel, lifetimeDescriptor, POLLOUT, deadline)) return error;
+		if (auto outcome = waitCapture(context, channel, lifetimeDescriptor, POLLOUT); !outcome.succeeded())
+			return outcome;
+		if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 		// Once a send is attempted, any failure is conservatively uncertain.
 		// Never retry the higher-level operation on this channel after refusal.
 		exchangeStarted = true;
 		const ssize_t sent = send(channel, request, requestSize, MSG_NOSIGNAL | MSG_DONTWAIT);
-		if (sent < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; return -errno; }
-		if (sent != static_cast<ssize_t>(requestSize)) return -EPROTO;
+		if (sent < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; return {-errno}; }
+		if (sent != static_cast<ssize_t>(requestSize)) return {-EPROTO};
 		break;
 	}
 	struct iovec payload{response, responseSize};
@@ -159,14 +181,18 @@ int exchangeSupervisorPacket(int channel, const struct ucred& supervisor,
 	struct msghdr message{};
 	ssize_t count;
 	for (;;) {
-		if (int error = waitCapture(channel, lifetimeDescriptor, POLLIN, deadline)) return error;
+		if (auto outcome = waitCapture(context, channel, lifetimeDescriptor, POLLIN); !outcome.succeeded())
+			return outcome;
 		message = {};
 		message.msg_iov = &payload; message.msg_iovlen = 1;
 		message.msg_control = ancillary; message.msg_controllen = sizeof(ancillary);
+		if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 		count = recvmsg(channel, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
-		if (count < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; return -errno; }
+		if (count < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; return {-errno}; }
 		break;
 	}
+	// recvmsg has installed any received rights in this process. Own and close
+	// all of them before a stop checkpoint can return from the packet exchange.
 	FD memory;
 	unsigned descriptors = 0, credentials = 0, rightsRecords = 0;
 	bool shape = true;
@@ -191,9 +217,10 @@ int exchangeSupervisorPacket(int channel, const struct ucred& supervisor,
 	}
 	if (count != static_cast<ssize_t>(responseSize) || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
 		!shape || descriptors != expectedDescriptors || (!expectedDescriptors && rightsRecords) || credentials != 1 ||
-		sender.pid != supervisor.pid || sender.uid != supervisor.uid || sender.gid != supervisor.gid) return -EPROTO;
+		sender.pid != supervisor.pid || sender.uid != supervisor.uid || sender.gid != supervisor.gid) return {-EPROTO};
+	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	if (expectedDescriptors) output = std::move(memory);
-	return 0;
+	return {};
 }
 
 bool validStandardBinding(const SupervisorStandardObservation::Binding& selected) noexcept {
@@ -241,23 +268,46 @@ bool validStandardSlot(const SupervisorStandardObservation::Slot& slot) noexcept
 
 int RetainedImageMemory::exchangeCaptureOnChannel(int channel, const struct ucred& supervisor,
 	const CaptureBinding& selected, int lifetimeDescriptor, FD& output) {
+	bool exchangeStarted = false;
+	return uncancelledTransportStatus(exchangeCaptureOnChannel(
+		NativeWorkContext{}.withDeadline(Clock::now() + captureTimeout), channel, supervisor,
+		selected, lifetimeDescriptor, output, exchangeStarted));
+}
+
+NativeWorkOutcome RetainedImageMemory::exchangeCaptureOnChannel(const NativeWorkContext& context,
+	int channel, const struct ucred& supervisor, const CaptureBinding& selected,
+	int lifetimeDescriptor, FD& output, bool& exchangeStarted) {
+	exchangeStarted = false;
 	CaptureBinding received{};
 	FD memory;
-	bool exchangeStarted = false;
-	if (int error = exchangeSupervisorPacket(channel, supervisor, &selected, sizeof(selected),
-		&received, sizeof(received), 1, lifetimeDescriptor, memory, exchangeStarted)) return error;
-	if (std::memcmp(&received, &selected, sizeof(selected))) return -EPROTO;
-	if (int error = validateMemory(memory.fd())) return error;
-	if (lifetimeDescriptor >= 0) if (int error = lifetimeStatus(lifetimeDescriptor)) return error;
+	if (auto outcome = exchangeSupervisorPacket(context, channel, supervisor, &selected, sizeof(selected),
+		&received, sizeof(received), 1, lifetimeDescriptor, memory, exchangeStarted); !outcome.succeeded())
+		return outcome;
+	if (std::memcmp(&received, &selected, sizeof(selected))) return {-EPROTO};
+	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
+	if (int error = validateMemory(memory.fd())) return {error};
+	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
+	if (lifetimeDescriptor >= 0) if (int error = lifetimeStatus(lifetimeDescriptor)) return {error};
+	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	output = std::move(memory);
-	return 0;
+	return {};
 }
 
 int RetainedImageMemory::exchangeStandardsOnChannel(int channel, const struct ucred& supervisor,
 	const SupervisorStandardObservation::Binding& selected, int lifetimeDescriptor,
 	SupervisorStandardObservation::Slots& output, bool& exchangeStarted) {
+	return uncancelledTransportStatus(exchangeStandardsOnChannel(
+		NativeWorkContext{}.withDeadline(Clock::now() + captureTimeout), channel, supervisor,
+		selected, lifetimeDescriptor, output, exchangeStarted));
+}
+
+NativeWorkOutcome RetainedImageMemory::exchangeStandardsOnChannel(const NativeWorkContext& context,
+	int channel, const struct ucred& supervisor,
+	const SupervisorStandardObservation::Binding& selected, int lifetimeDescriptor,
+	SupervisorStandardObservation::Slots& output, bool& exchangeStarted) {
 	exchangeStarted = false;
-	if (!validStandardBinding(selected)) return -EINVAL;
+	if (!validStandardBinding(selected)) return {-EINVAL};
+	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	std::array<uint8_t, SupervisorStandardObservation::requestSize> request{};
 	store32(request.data(), selected.format);
 	store32(request.data() + 4, static_cast<uint32_t>(selected.nativeProcess));
@@ -268,11 +318,13 @@ int RetainedImageMemory::exchangeStandardsOnChannel(int channel, const struct uc
 	store32(request.data() + 36, selected.reserved);
 	std::array<uint8_t, SupervisorStandardObservation::responseSize> response{};
 	FD unexpectedOwner;
-	if (int error = exchangeSupervisorPacket(channel, supervisor, request.data(), request.size(),
-		response.data(), response.size(), 0, lifetimeDescriptor, unexpectedOwner, exchangeStarted)) return error;
-	if (std::memcmp(request.data(), response.data(), request.size())) return -EPROTO;
+	if (auto outcome = exchangeSupervisorPacket(context, channel, supervisor, request.data(), request.size(),
+		response.data(), response.size(), 0, lifetimeDescriptor, unexpectedOwner, exchangeStarted); !outcome.succeeded())
+		return outcome;
+	if (std::memcmp(request.data(), response.data(), request.size())) return {-EPROTO};
 	SupervisorStandardObservation::Slots candidate{};
 	for (size_t index = 0; index < candidate.size(); ++index) {
+		if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 		const uint8_t* row = response.data() + request.size() + index * 40;
 		auto& slot = candidate[index];
 		slot.present = load32(row);
@@ -282,11 +334,12 @@ int RetainedImageMemory::exchangeStandardsOnChannel(int channel, const struct uc
 		slot.device = load64(row + 16);
 		slot.inode = load64(row + 24);
 		slot.specialDevice = load64(row + 32);
-		if (!validStandardSlot(slot)) return -EPROTO;
+		if (!validStandardSlot(slot)) return {-EPROTO};
 	}
-	if (int error = lifetimeStatus(lifetimeDescriptor)) return error;
+	if (int error = lifetimeStatus(lifetimeDescriptor)) return {error};
+	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	output = candidate;
-	return 0;
+	return {};
 }
 
 int InitialImageMemoryCapture::prepare(pid_t process, FD channel, const struct ucred& supervisor,
@@ -304,33 +357,53 @@ int InitialImageMemoryCapture::prepare(pid_t process, FD channel, const struct u
 
 int InitialImageMemoryCapture::capture(const RetainedImageMemory::CaptureBinding& selected,
 	int lifetimeDescriptor, std::shared_ptr<const RetainedImageMemory>& output) {
+	return uncancelledTransportStatus(capture(NativeWorkContext{}, selected, lifetimeDescriptor, output));
+}
+
+NativeWorkOutcome InitialImageMemoryCapture::capture(const NativeWorkContext& context,
+	const RetainedImageMemory::CaptureBinding& selected, int lifetimeDescriptor,
+	std::shared_ptr<const RetainedImageMemory>& output) {
+	const auto budget = context.withDeadline(Clock::now() + captureTimeout);
 	if (selected.format != 1 || selected.nativeProcess != _nativeProcess ||
-		!selected.processIdentity || selected.processIdentity == UINT64_MAX || selected.imageSequence) return -ESTALE;
-	std::lock_guard lock(_mutex);
+		!selected.processIdentity || selected.processIdentity == UINT64_MAX || selected.imageSequence) return {-ESTALE};
+	std::unique_lock lock(_mutex, std::defer_lock);
+	if (auto outcome = budget.lock(lock); !outcome.succeeded()) return outcome;
 	if (_attempted) {
-		if (std::memcmp(&_binding, &selected, sizeof(selected))) return -ESTALE;
+		if (std::memcmp(&_binding, &selected, sizeof(selected))) return {-ESTALE};
 		if (!_error) {
 			auto retained = _image.lock();
-			if (!retained) return -ESTALE;
+			if (!retained) return {-ESTALE};
+			if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
 			output = std::move(retained);
 		}
-		return _error;
+		return {_error};
 	}
+	if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
+	NativeWorkOutcome outcome{lifetimeStatus(lifetimeDescriptor)};
+	FD memory;
+	bool exchangeStarted = false;
+	if (outcome.succeeded())
+		outcome = RetainedImageMemory::exchangeCaptureOnChannel(budget, _channel.fd(), _supervisor,
+			selected, lifetimeDescriptor, memory, exchangeStarted);
+	// A caller that stopped before sending did not consume the one-shot
+	// transaction. Keep its exact channel available for a later admitted call.
+	if (!outcome.succeeded() && outcome.stop != NativeWorkStop::None && !exchangeStarted) return outcome;
 	_attempted = true;
 	_binding = selected;
-	_error = lifetimeStatus(lifetimeDescriptor);
-	FD channel = std::move(_channel), memory;
-	if (_error) return _error;
-	_error = RetainedImageMemory::exchangeCapture(std::move(channel), _supervisor,
-		selected, lifetimeDescriptor, memory);
-	if (_error) return _error;
+	_error = retiredTransportStatus(outcome);
+	_channel = FD();
+	if (!outcome.succeeded()) return outcome;
 	try {
 		auto image = std::shared_ptr<const RetainedImageMemory>(
 			new RetainedImageMemory(std::move(memory), selected.processIdentity, selected.imageSequence));
+		if (auto stopped = budget.checkpoint(); !stopped.succeeded()) {
+			_error = retiredTransportStatus(stopped);
+			return stopped;
+		}
 		_image = image;
 		output = std::move(image);
-	} catch (const std::bad_alloc&) { return _error = -ENOMEM; }
-	return 0;
+	} catch (const std::bad_alloc&) { return {_error = -ENOMEM}; }
+	return {};
 }
 
 int ReplacementImageMemoryCapture::prepare(pid_t process, FD channel, const struct ucred& supervisor,
@@ -362,64 +435,92 @@ int ReplacementImageMemoryCapture::bindInitial(const std::shared_ptr<const Retai
 
 int ReplacementImageMemoryCapture::capture(const RetainedImageMemory::CaptureBinding& selected,
 	int lifetimeDescriptor, std::shared_ptr<const RetainedImageMemory>& output) {
-	std::lock_guard lock(_mutex);
+	return uncancelledTransportStatus(capture(NativeWorkContext{}, selected, lifetimeDescriptor, output));
+}
+
+NativeWorkOutcome ReplacementImageMemoryCapture::capture(const NativeWorkContext& context,
+	const RetainedImageMemory::CaptureBinding& selected, int lifetimeDescriptor,
+	std::shared_ptr<const RetainedImageMemory>& output) {
+	const auto budget = context.withDeadline(Clock::now() + captureTimeout);
+	std::unique_lock lock(_mutex, std::defer_lock);
+	if (auto outcome = budget.lock(lock); !outcome.succeeded()) return outcome;
 	if (selected.format != 2 || selected.nativeProcess != _nativeProcess ||
 		!_processIdentity || selected.processIdentity != _processIdentity || !selected.imageSequence)
-		return -ESTALE;
+		return {-ESTALE};
 	if (_attempted && selected.imageSequence <= _binding.imageSequence) {
-		if (std::memcmp(&_binding, &selected, sizeof(selected))) return -ESTALE;
-		if (_error) return _error;
+		if (std::memcmp(&_binding, &selected, sizeof(selected))) return {-ESTALE};
+		if (_error) return {_error};
 		auto retained = _image.lock();
-		if (!retained) return -ESTALE;
+		if (!retained) return {-ESTALE};
+		if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
 		output = std::move(retained);
-		return 0;
+		return {};
 	}
 	// A failed exchange can leave an unread reply. Retire the channel instead
 	// of retrying it or attributing that reply to another replacement image.
-	if (_error) return _error;
-	if (_channelError) return _channelError;
+	if (_error) return {_error};
+	if (_channelError) return {_channelError};
+	if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
+	NativeWorkOutcome outcome{lifetimeStatus(lifetimeDescriptor)};
+	FD memory;
+	bool exchangeStarted = false;
+	if (outcome.succeeded())
+		outcome = RetainedImageMemory::exchangeCaptureOnChannel(budget, _channel.fd(), _supervisor,
+			selected, lifetimeDescriptor, memory, exchangeStarted);
+	if (!outcome.succeeded() && outcome.stop != NativeWorkStop::None && !exchangeStarted) return outcome;
 	_attempted = true;
 	_binding = selected;
 	_image.reset();
-	_error = lifetimeStatus(lifetimeDescriptor);
-	FD memory;
-	if (!_error) _error = RetainedImageMemory::exchangeCaptureOnChannel(_channel.fd(), _supervisor,
-		selected, lifetimeDescriptor, memory);
-	if (!_error) {
+	if (outcome.succeeded()) {
 		try {
 			auto image = std::shared_ptr<const RetainedImageMemory>(
 				new RetainedImageMemory(std::move(memory), selected.processIdentity, selected.imageSequence));
-			_image = image;
-			output = std::move(image);
-		} catch (const std::bad_alloc&) { _error = -ENOMEM; }
+			outcome = budget.checkpoint();
+			if (outcome.succeeded()) {
+				_image = image;
+				output = std::move(image);
+			}
+		} catch (const std::bad_alloc&) { outcome = {-ENOMEM}; }
 	}
+	_error = retiredTransportStatus(outcome);
 	if (_error) {
 		_channelError = _error;
 		_channel = FD();
 	}
-	return _error;
+	return outcome;
 }
 
 int ReplacementImageMemoryCapture::observeStandards(const SupervisorStandardObservation::Binding& selected,
 	const std::shared_ptr<const RetainedImageMemory>& image, int lifetimeDescriptor,
 	std::shared_ptr<const SupervisorStandardObservation>& output) {
-	std::lock_guard lock(_mutex);
-	if (!_standardObservationEnabled) return -EOPNOTSUPP;
-	if (!validStandardBinding(selected)) return -EINVAL;
+	return uncancelledTransportStatus(observeStandards(NativeWorkContext{}, selected, image, lifetimeDescriptor, output));
+}
+
+NativeWorkOutcome ReplacementImageMemoryCapture::observeStandards(const NativeWorkContext& context,
+	const SupervisorStandardObservation::Binding& selected,
+	const std::shared_ptr<const RetainedImageMemory>& image, int lifetimeDescriptor,
+	std::shared_ptr<const SupervisorStandardObservation>& output) {
+	const auto budget = context.withDeadline(Clock::now() + captureTimeout);
+	std::unique_lock lock(_mutex, std::defer_lock);
+	if (auto outcome = budget.lock(lock); !outcome.succeeded()) return outcome;
+	if (!_standardObservationEnabled) return {-EOPNOTSUPP};
+	if (!validStandardBinding(selected)) return {-EINVAL};
 	const bool confirm = selected.phase == dserver_exec_startup_confirm;
-	if (confirm && !_standardDispositionEnabled) return -EOPNOTSUPP;
+	if (confirm && !_standardDispositionEnabled) return {-EOPNOTSUPP};
 	if (selected.nativeProcess != _nativeProcess || !_processIdentity || selected.processIdentity != _processIdentity ||
 		!_attempted || _binding.format != 2 || _binding.nativeProcess != selected.nativeProcess ||
 		_binding.processIdentity != selected.processIdentity || _binding.imageSequence != selected.imageSequence)
-		return -ESTALE;
-	if (_error) return _error;
-	if (_channelError) return _channelError;
+		return {-ESTALE};
+	if (_error) return {_error};
+	if (_channelError) return {_channelError};
 	auto current = _image.lock();
 	if (!current || !image || current != image || current.owner_before(image) || image.owner_before(current))
-		return -ESTALE;
-	if (int error = lifetimeStatus(lifetimeDescriptor)) return error;
+		return {-ESTALE};
+	if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
+	if (int error = lifetimeStatus(lifetimeDescriptor)) return {error};
+	if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
 	auto self = weak_from_this().lock();
-	if (!self) return -EINVAL;
+	if (!self) return {-EINVAL};
 	// Keep the checked prerequisite alive through the blocking exchange and
 	// receipt construction, independently of the caller's retained plan.
 	std::shared_ptr<const SupervisorStandardObservation> before;
@@ -427,37 +528,41 @@ int ReplacementImageMemoryCapture::observeStandards(const SupervisorStandardObse
 		before = _standardPhases[0].observation.lock();
 		auto binding = selected;
 		binding.phase = dserver_exec_startup_admit;
-		if (!before || !before->matches(self, image, binding)) return -ESTALE;
+		if (!before || !before->matches(self, image, binding)) return {-ESTALE};
 	}
 	auto& phase = _standardPhases[confirm ? 1 : 0];
 	if (phase.attempted && selected.imageSequence <= phase.binding.imageSequence) {
-		if (!SupervisorStandardObservation::sameBinding(selected, phase.binding)) return -ESTALE;
+		if (!SupervisorStandardObservation::sameBinding(selected, phase.binding)) return {-ESTALE};
 		auto accepted = phase.observation.lock();
-		if (!accepted || !accepted->matches(self, image, selected)) return -ESTALE;
+		if (!accepted || !accepted->matches(self, image, selected)) return {-ESTALE};
+		if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
 		output = std::move(accepted);
-		return 0;
+		return {};
 	}
 	SupervisorStandardObservation::Slots slots{};
 	bool exchangeStarted = false;
-	int error = RetainedImageMemory::exchangeStandardsOnChannel(_channel.fd(), _supervisor,
+	auto outcome = RetainedImageMemory::exchangeStandardsOnChannel(budget, _channel.fd(), _supervisor,
 		selected, lifetimeDescriptor, slots, exchangeStarted);
-	if (error && !exchangeStarted) return error;
+	if (!outcome.succeeded() && !exchangeStarted) return outcome;
 	// Each completed or uncertain transaction consumes this exact phase tuple.
 	// A lost receipt must never cause a fresh observation of later slot state.
 	phase.attempted = true;
 	phase.binding = selected;
 	phase.observation.reset();
-	if (!error) {
+	if (outcome.succeeded()) {
 		try {
 			auto accepted = std::shared_ptr<const SupervisorStandardObservation>(
 				new SupervisorStandardObservation(selected, std::move(slots), std::move(self), image));
-			phase.observation = accepted;
-			output = std::move(accepted);
-		} catch (const std::bad_alloc&) { error = -ENOMEM; }
+			outcome = budget.checkpoint();
+			if (outcome.succeeded()) {
+				phase.observation = accepted;
+				output = std::move(accepted);
+			}
+		} catch (const std::bad_alloc&) { outcome = {-ENOMEM}; }
 	}
-	if (error) {
-		_channelError = error;
+	if (!outcome.succeeded()) {
+		_channelError = retiredTransportStatus(outcome);
 		_channel = FD();
 	}
-	return error;
+	return outcome;
 }

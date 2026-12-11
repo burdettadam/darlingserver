@@ -21,7 +21,7 @@ struct OpenDescriptionStatus {
 // aliases share flags, record position and issued cookies in this description.
 class DirectoryOpenDescription {
 	friend class DarlingServer::Process;
-	std::mutex _mutex;
+	std::timed_mutex _mutex;
 	DescriptionFlags _flags = DescriptionFlags::None;
 	bool _nonblocking = false;
 	uint64_t _position = 0;
@@ -30,17 +30,24 @@ class DirectoryOpenDescription {
 		friend class DarlingServer::Process;
 		enum class Stage { Empty, RecordsPrepared, RecordsAccepted, BaseAccepted, SeekPrepared, Failed, Committed };
 		DirectoryOpenDescription& _description;
-		std::unique_lock<std::mutex> _lock;
-		const uint64_t _begin;
-		uint64_t _next;
+		std::unique_lock<std::timed_mutex> _lock;
+		NativeWorkOutcome _admission;
+		uint64_t _begin = 0, _next = 0;
+		int _readyStatus() const noexcept;
 		size_t _expectedBytes = 0;
 		uint32_t _layout = 0;
 		Stage _stage = Stage::Empty;
 		explicit PreparedOperation(DirectoryOpenDescription& description);
+		PreparedOperation(const NativeWorkContext& work, DirectoryOpenDescription& description);
+		NativeWorkOutcome admission() const noexcept { return _admission; }
 		int prepare(FilesystemAuthority& authority, const RecordedReference& object,
 			uint32_t layout, uint64_t requested, std::vector<uint8_t>& output);
+		NativeWorkOutcome prepare(const NativeWorkContext& work, FilesystemAuthority& authority,
+			const RecordedReference& object, uint32_t layout, uint64_t requested, std::vector<uint8_t>& output);
 		int seek(FilesystemAuthority& authority, const RecordedReference& object,
 			int64_t offset, SeekOrigin origin, uint64_t& output);
+		NativeWorkOutcome seek(const NativeWorkContext& work, FilesystemAuthority& authority,
+			const RecordedReference& object, int64_t offset, SeekOrigin origin, uint64_t& output);
 		int acceptRecords(size_t transferred, int error) noexcept;
 		int acceptBase(size_t transferred, int error) noexcept;
 		int commit() noexcept;
@@ -55,7 +62,7 @@ class RegularOpenDescription {
 	FilesystemAuthority _authority;
 	RecordedReference _object;
 	const DataAccess _access;
-	mutable std::mutex _mutex;
+	mutable std::timed_mutex _mutex;
 	uint64_t _offset = 0;
 	DescriptionFlags _flags = DescriptionFlags::None;
 	// Kept separate so older APPEND-only status and mutation APIs retain their
@@ -75,17 +82,22 @@ class RegularOpenDescription {
 		friend class DarlingServer::Process;
 		enum class Kind { Empty, ReadPending, ReadAccepted, OtherMutation };
 		RegularOpenDescription& _description;
-		std::unique_lock<std::mutex> _lock;
-		uint64_t _offset;
-		DescriptionFlags _flags;
+		std::unique_lock<std::timed_mutex> _lock;
+		NativeWorkOutcome _admission;
+		uint64_t _offset = 0;
+		DescriptionFlags _flags = DescriptionFlags::None;
+		int _readyStatus() const noexcept;
 		Kind _kind = Kind::Empty;
 		size_t _availableRead = 0;
 		explicit PreparedOperation(RegularOpenDescription& description);
+		PreparedOperation(const NativeWorkContext& work, RegularOpenDescription& description);
+		NativeWorkOutcome admission() const noexcept { return _admission; }
 		// Preparation fetches trusted bytes without selecting cursor progress.
 		// A trusted owner may accept at most that vector's size, exactly once.
 		// This count is not a guest acknowledgment or proof of memory delivery.
 		// Invalid acceptance preserves the pending read for a valid correction.
 		int prepareRead(size_t size, std::vector<uint8_t>& output);
+		NativeWorkOutcome prepareRead(const NativeWorkContext& work, size_t size, std::vector<uint8_t>& output);
 		int acceptRead(size_t transferred) noexcept;
 		int seek(int64_t offset, SeekOrigin origin, uint64_t& output);
 		int status(OpenDescriptionStatus& output) const;
@@ -99,12 +111,18 @@ class RegularOpenDescription {
 	class CountedReadOperation {
 		friend class DarlingServer::Process;
 		RegularOpenDescription& _description;
-		std::unique_lock<std::mutex> _lock;
+		std::unique_lock<std::timed_mutex> _lock;
+		NativeWorkOutcome _admission;
 		const bool _positional;
-		uint64_t _offset;
+		uint64_t _offset = 0;
+		int _readyStatus() const noexcept;
 		size_t _remaining = 0;
 		CountedReadOperation(RegularOpenDescription& description, bool positional, uint64_t offset);
+		CountedReadOperation(const NativeWorkContext& work, RegularOpenDescription& description,
+			bool positional, uint64_t offset);
+		NativeWorkOutcome admission() const noexcept { return _admission; }
 		int prepareChunk(size_t size, std::vector<uint8_t>& output);
+		NativeWorkOutcome prepareChunk(const NativeWorkContext& work, size_t size, std::vector<uint8_t>& output);
 		int acceptDelivery(size_t transferred) noexcept;
 		void commit() noexcept;
 	};

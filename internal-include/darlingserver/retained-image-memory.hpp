@@ -2,6 +2,7 @@
 #define _DARLINGSERVER_RETAINED_IMAGE_MEMORY_HPP_
 
 #include <darlingserver/utility.hpp>
+#include <darlingserver/native-work.hpp>
 #include <darlingserver/supervisor-standard-observation.hpp>
 #include <cstddef>
 #include <cstdint>
@@ -58,7 +59,14 @@ private:
 		const CaptureBinding& selected, int lifetimeDescriptor, FD& output);
 	static int exchangeCaptureOnChannel(int channel, const struct ucred& supervisor,
 		const CaptureBinding& selected, int lifetimeDescriptor, FD& output);
+	static NativeWorkOutcome exchangeCaptureOnChannel(const NativeWorkContext& context,
+		int channel, const struct ucred& supervisor, const CaptureBinding& selected,
+		int lifetimeDescriptor, FD& output, bool& exchangeStarted);
 	static int exchangeStandardsOnChannel(int channel, const struct ucred& supervisor,
+		const SupervisorStandardObservation::Binding& selected, int lifetimeDescriptor,
+		SupervisorStandardObservation::Slots& output, bool& exchangeStarted);
+	static NativeWorkOutcome exchangeStandardsOnChannel(const NativeWorkContext& context,
+		int channel, const struct ucred& supervisor,
 		const SupervisorStandardObservation::Binding& selected, int lifetimeDescriptor,
 		SupervisorStandardObservation::Slots& output, bool& exchangeStarted);
 
@@ -74,7 +82,7 @@ public:
 class InitialImageMemoryCapture {
 	friend class StartupComposefsChild;
 	friend class Process;
-	std::mutex _mutex;
+	std::timed_mutex _mutex;
 	const pid_t _nativeProcess;
 	FD _channel;
 	const struct ucred _supervisor;
@@ -87,6 +95,9 @@ class InitialImageMemoryCapture {
 	static int prepare(pid_t process, FD channel, const struct ucred& supervisor,
 		std::shared_ptr<InitialImageMemoryCapture>& output);
 	int capture(const RetainedImageMemory::CaptureBinding& selected, int lifetimeDescriptor,
+		std::shared_ptr<const RetainedImageMemory>& output);
+	NativeWorkOutcome capture(const NativeWorkContext& context,
+		const RetainedImageMemory::CaptureBinding& selected, int lifetimeDescriptor,
 		std::shared_ptr<const RetainedImageMemory>& output);
 public:
 	// Call before clone/helper exec when a channel was inherited across native
@@ -104,7 +115,7 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 	friend class StartupComposefsChild;
 	friend class Process;
 	friend class RetainedImageMemoryFixture;
-	std::mutex _mutex;
+	std::timed_mutex _mutex;
 	const pid_t _nativeProcess;
 	FD _channel;
 	const struct ucred _supervisor;
@@ -136,12 +147,19 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 	int bindInitial(const std::shared_ptr<const RetainedImageMemory>& image);
 	int capture(const RetainedImageMemory::CaptureBinding& selected, int lifetimeDescriptor,
 		std::shared_ptr<const RetainedImageMemory>& output);
+	NativeWorkOutcome capture(const NativeWorkContext& context,
+		const RetainedImageMemory::CaptureBinding& selected, int lifetimeDescriptor,
+		std::shared_ptr<const RetainedImageMemory>& output);
 public:
 	bool standardObservationEnabled() const noexcept { return _standardObservationEnabled; }
 	bool standardDispositionEnabled() const noexcept { return _standardDispositionEnabled; }
 	// Blocking-lane only. A local preflight refusal sends nothing; uncertain
 	// exchanges retire this shared channel for memory and metadata operations.
 	int observeStandards(const SupervisorStandardObservation::Binding& selected,
+		const std::shared_ptr<const RetainedImageMemory>& image, int lifetimeDescriptor,
+		std::shared_ptr<const SupervisorStandardObservation>& output);
+	NativeWorkOutcome observeStandards(const NativeWorkContext& context,
+		const SupervisorStandardObservation::Binding& selected,
 		const std::shared_ptr<const RetainedImageMemory>& image, int lifetimeDescriptor,
 		std::shared_ptr<const SupervisorStandardObservation>& output);
 	ReplacementImageMemoryCapture(const ReplacementImageMemoryCapture&) = delete;

@@ -63,6 +63,20 @@ enum class BlockingCancellationReason : uint32_t {
 	ProcessDied = 1u << 8,
 };
 
+// Guest-facing work can stop on lifecycle retirement because those requests
+// follow authoritative identity invalidation (or loss of its exact recipient).
+// An explicit request alone does not choose an error for an otherwise live
+// guest operation. Keep it observable without treating it as retirement.
+inline constexpr uint32_t blockingRetirementReasons =
+	static_cast<uint32_t>(BlockingCancellationReason::StackRetired) |
+	static_cast<uint32_t>(BlockingCancellationReason::ThreadDied) |
+	static_cast<uint32_t>(BlockingCancellationReason::ImageRetired) |
+	static_cast<uint32_t>(BlockingCancellationReason::AttemptRetired) |
+	static_cast<uint32_t>(BlockingCancellationReason::OriginUnavailable) |
+	static_cast<uint32_t>(BlockingCancellationReason::AdmissionRetired) |
+	static_cast<uint32_t>(BlockingCancellationReason::PhaseRetired) |
+	static_cast<uint32_t>(BlockingCancellationReason::ProcessDied);
+
 struct BlockingWorkProvenance {
 	uint64_t processIdentity = 0;
 	uint64_t threadIdentity = 0;
@@ -145,6 +159,8 @@ public:
 		return _control ? _control->observeCancellation() : 0;
 	}
 	bool cancellationRequested() const noexcept { return cancellationReasons() != 0; }
+	uint32_t retirementReasons() const noexcept { return cancellationReasons() & blockingRetirementReasons; }
+	bool retirementRequested() const noexcept { return retirementReasons() != 0; }
 };
 
 // The attachment links and the separate accepted-work links use the Thread's

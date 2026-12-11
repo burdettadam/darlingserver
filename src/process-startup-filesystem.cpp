@@ -129,8 +129,10 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 						return (reasons & unavailable) ? -ESRCH : 0;
 					};
 					if ((work->error = publicationStatus())) return;
-					work->error = work->capture->capture(work->binding, work->lifetime->fd(), work->image);
-					if (!work->error) work->error = publicationStatus();
+					NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
+					const auto outcome = work->capture->capture(context, work->binding,
+						work->lifetime->fd(), work->image);
+					work->error = Process::_nativeWorkStatus(outcome, publicationStatus());
 				});
 				if (result->error) return result->error;
 				thread = std::move(result->thread);

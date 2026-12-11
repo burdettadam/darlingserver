@@ -561,9 +561,10 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 			work->error = PathResolver(work->operation.context).resolve(work->path,
 				work->operation.credentials, {}, selected);
 			if (work->error || (work->error = publicationStatus())) return;
-			work->error = work->operation.session->authority.prepareExecutableImage(selected.object,
+			NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
+			const auto outcome = work->operation.session->authority.prepareExecutableImage(context, selected.object,
 				work->operation.credentials, DSERVER_READONLY_FILESYSTEM_EXEC_IMAGE_LIMIT, work->image);
-			if (!work->error) work->error = publicationStatus();
+			work->error = Process::_nativeWorkStatus(outcome, publicationStatus());
 		} catch (const std::bad_alloc&) { work->error = -ENOMEM; }
 		catch (const std::system_error& error) { work->error = error.code().value() > 0 ? -error.code().value() : -EIO; }
 		catch (...) { work->error = -EIO; }

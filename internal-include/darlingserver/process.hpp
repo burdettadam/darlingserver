@@ -40,6 +40,7 @@
 #include <darlingserver/rpc-supplement.h>
 #include <darlingserver/prepared-kernel-work.hpp>
 #include <darlingserver/blocking-work.hpp>
+#include <darlingserver/native-work.hpp>
 #include <darlingserver/filesystem-process-state.hpp>
 #include <darlingserver/filesystem-descriptor-lease.hpp>
 #include <darlingserver/recorded-regular-stat.h>
@@ -146,7 +147,7 @@ namespace DarlingServer {
 
 		// `/proc/<pid>/maps`, kept open for PROCMAP_QUERY region lookups; guarded by its own mutex
 		// so a lookup never issues the ioctl on a descriptor that another thread closed.
-		mutable std::mutex _mapsMutex;
+		mutable std::timed_mutex _mapsMutex;
 		mutable int _mapsFd = -1;
 		// what a PROCMAP_QUERY lookup answered: a region, "no such region" (the kernel looked), or nothing (it could not be asked)
 		enum class RegionQuery {
@@ -176,7 +177,7 @@ namespace DarlingServer {
 			// the mapping's counts were returned to a caller (a later query for it must read the file afresh)
 			bool regionServed = false;
 		};
-		mutable std::mutex _smapsMutex;
+		mutable std::timed_mutex _smapsMutex;
 		mutable SmapsCursor _smaps;
 		// set by an exec: `_smaps` reads the replaced address space
 		mutable std::atomic<bool> _smapsStale{false};
@@ -208,6 +209,9 @@ namespace DarlingServer {
 			std::make_shared<BlockingCancellationDomain>();
 		int _selectBlockingImageWork(BlockingWorkKind kind, BlockingWorkOptions& output) const;
 		bool _blockingImageWorkCurrentLocked(const BlockingWorkProvenance& provenance) const noexcept;
+		// Native helpers cannot choose a guest cancellation error. Resolve their
+		// outcome only after the caller has rechecked its authoritative selection.
+		static int _nativeWorkStatus(const NativeWorkOutcome& outcome, int publicationStatus) noexcept;
 		// A direct Mach-O attempt retains its opened source. Null retains the
 		// existing script/interpreter route without an image-identity claim.
 		std::unordered_map<ExecAttemptID, std::shared_ptr<const Filesystem::ReadableObject>> _pendingExecAttempts;

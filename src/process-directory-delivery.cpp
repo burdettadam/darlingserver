@@ -87,7 +87,9 @@ int Process::_enumerateFilesystemToMemory(ProcessOperation operation,
 				return error;
 			};
 			if ((work->error = publicationStatus())) return;
-			DirectoryOpenDescription::PreparedOperation prepared(*work->operation.directoryDescription);
+			NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
+			DirectoryOpenDescription::PreparedOperation prepared(context, *work->operation.directoryDescription);
+			if ((work->error = Process::_nativeWorkStatus(prepared.admission(), publicationStatus()))) return;
 			auto validDestination = [](uint64_t address, size_t length) {
 				constexpr uint64_t maximum = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
 				return address <= maximum && address <= std::numeric_limits<uintptr_t>::max() &&
@@ -95,8 +97,9 @@ int Process::_enumerateFilesystemToMemory(ProcessOperation operation,
 			};
 			std::vector<uint8_t> bytes;
 			if ((work->error = publicationStatus())) return;
-			if ((work->error = prepared.prepare(work->operation.session->authority, work->operation.object,
-				work->layout, work->requested, bytes))) return;
+			const auto source = prepared.prepare(context, work->operation.session->authority,
+				work->operation.object, work->layout, work->requested, bytes);
+			if ((work->error = Process::_nativeWorkStatus(source, publicationStatus()))) return;
 			if (!validDestination(work->baseAddress, sizeof(uint64_t)) ||
 				(!bytes.empty() && !validDestination(work->destination, bytes.size()))) {
 				work->error = -EFAULT; return;

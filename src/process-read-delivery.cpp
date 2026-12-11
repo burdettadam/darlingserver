@@ -64,10 +64,10 @@ int Process::_readFilesystemToMemory(ProcessOperation operation,
 				return error;
 			};
 			if ((work->error = publicationStatus())) return;
-			// std::mutex ownership belongs to this native worker throughout.
-			RegularOpenDescription::PreparedOperation prepared(*work->operation.description);
-			// Acquiring the description can block; recheck before native I/O.
-			if ((work->error = publicationStatus())) return;
+			// The native worker owns the shared-description mutex throughout.
+			NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
+			RegularOpenDescription::PreparedOperation prepared(context, *work->operation.description);
+			if ((work->error = Process::_nativeWorkStatus(prepared.admission(), publicationStatus()))) return;
 			OpenDescriptionStatus before;
 			if ((work->error = prepared.status(before))) return;
 			constexpr uint64_t maximum = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
@@ -76,8 +76,8 @@ int Process::_readFilesystemToMemory(ProcessOperation operation,
 				return;
 			}
 			std::vector<uint8_t> bytes;
-			if ((work->error = prepared.prepareRead(work->requested, bytes))) return;
-			if ((work->error = publicationStatus())) return;
+			const auto source = prepared.prepareRead(context, work->requested, bytes);
+			if ((work->error = Process::_nativeWorkStatus(source, publicationStatus()))) return;
 			// No Process/Thread locks cross native delivery. Once progress exists,
 			// neither caller retirement nor a later admission change can undo it.
 			auto delivered = work->image->deliver(work->address, bytes);
@@ -152,8 +152,10 @@ int Process::_readFilesystemToMemory(ProcessOperation operation,
 			if ((work->error = publicationStatus())) return;
 			// The native worker owns this one shared-description lock throughout
 			// all bounded source chunks and all captured destination vectors.
+			NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
 			RegularOpenDescription::CountedReadOperation prepared(
-				*work->operation.description, work->positional, work->offset);
+				context, *work->operation.description, work->positional, work->offset);
+			if ((work->error = Process::_nativeWorkStatus(prepared.admission(), publicationStatus()))) return;
 			try {
 				size_t vectorIndex = 0;
 				uint64_t vectorOffset = 0;
@@ -162,7 +164,8 @@ int Process::_readFilesystemToMemory(ProcessOperation operation,
 					const size_t wanted = std::min(work->requested - work->transferred,
 						static_cast<size_t>(readonlyDescriptorReadLimit));
 					std::vector<uint8_t> bytes;
-					if ((work->error = prepared.prepareChunk(wanted, bytes))) break;
+					const auto source = prepared.prepareChunk(context, wanted, bytes);
+					if ((work->error = Process::_nativeWorkStatus(source, publicationStatus()))) break;
 					if (bytes.empty()) break; // Zero/EOF never inspect the destination.
 					size_t used = 0;
 					while (used < bytes.size()) {

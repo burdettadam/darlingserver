@@ -272,7 +272,7 @@ struct AuthorityReference {
 	~AuthorityReference();
 };
 struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
-	std::mutex mutex;
+	std::timed_mutex mutex;
 	std::atomic<ComponentState> phase{ComponentState::ActiveDevelopment};
 	std::atomic<CloseStatus> closeState{CloseStatus::NotAttempted};
 	std::atomic<size_t> issued{0};
@@ -302,26 +302,47 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 	std::function<int(const Key&, ImmutablePayload&)> immutablePayload;
 	std::function<int()> immutableConfinement;
 
-	template<class Function> int perform(Function function, ComponentState* completedState = nullptr) {
-		std::lock_guard<std::mutex> lock(mutex);
-		auto completed = [&](int error) {
+	template<class Function> NativeWorkOutcome performLocked(const NativeWorkContext& work,
+		Function function, ComponentState* completedState) {
+		auto completed = [&](NativeWorkOutcome outcome) {
 			if (completedState) *completedState = phase.load();
-			return error;
+			return outcome;
 		};
-		if (phase != ComponentState::ActiveDevelopment) return completed(phase == ComponentState::Poisoned ? -EUCLEAN : -EBADF);
+		if (phase != ComponentState::ActiveDevelopment)
+			return completed({phase == ComponentState::Poisoned ? -EUCLEAN : -EBADF});
 		mutating = false;
 		try {
+			auto outcome = work.checkpoint(); if (!outcome.succeeded()) return completed(outcome);
 			if (immutableConfinement) {
 				int error = immutableConfinement();
-				if (error) return completed(poison(error));
+				if (error) return completed({poison(error)});
 			}
-			int error = function();
-			if (error && mutating) phase = ComponentState::Poisoned;
-			mutating = false; return completed(error);
+			outcome = work.checkpoint(); if (!outcome.succeeded()) return completed(outcome);
+			outcome = function();
+			if (!outcome.succeeded() && mutating) phase = ComponentState::Poisoned;
+			// Each controlled operation checks before publishing its candidate.
+			// A later checkpoint here could incorrectly stop an output already
+			// committed by that operation, so completion does not poll again.
+			mutating = false; return completed(outcome);
 		} catch (const std::bad_alloc&) {
 			if (mutating) phase = ComponentState::Poisoned;
-			mutating = false; return completed(-ENOMEM);
+			mutating = false; return completed({-ENOMEM});
 		}
+	}
+	template<class Function> int perform(Function function, ComponentState* completedState = nullptr) {
+		std::lock_guard<std::timed_mutex> lock(mutex);
+		return performLocked(NativeWorkContext(), [&]() -> NativeWorkOutcome { return {function()}; },
+			completedState).error;
+	}
+	template<class Function> NativeWorkOutcome perform(const NativeWorkContext& work,
+		Function function, ComponentState* completedState = nullptr) {
+		std::unique_lock<std::timed_mutex> lock(mutex, std::defer_lock);
+		auto admitted = work.lock(lock);
+		if (!admitted.succeeded()) {
+			if (completedState) *completedState = phase.load();
+			return admitted;
+		}
+		return performLocked(work, std::move(function), completedState);
 	}
 	int poison(int error = -ESTALE) { phase = ComponentState::Poisoned; return error; }
 	int nativeDescriptor(const std::shared_ptr<Node>& node, FD& temporary, int& output) {
@@ -917,24 +938,33 @@ int FilesystemAuthority::directoryPath(const RecordedReference& directory, size_
 
 int FilesystemAuthority::directoryEntries(const RecordedReference& directory, uint64_t position, size_t limit,
 	std::vector<ReadonlyDirectoryEntry>& output, uint64_t& total) {
-	if (!_state) return -EBADF;
-	if (limit > maxEdges + 2) return -EINVAL;
-	return _state->perform([&] {
+	return directoryEntries(NativeWorkContext(), directory, position, limit, output, total).error;
+}
+
+NativeWorkOutcome FilesystemAuthority::directoryEntries(const NativeWorkContext& work,
+	const RecordedReference& directory, uint64_t position, size_t limit,
+	std::vector<ReadonlyDirectoryEntry>& output, uint64_t& total) {
+	if (!_state) return {-EBADF};
+	if (limit > maxEdges + 2) return {-EINVAL};
+	return _state->perform(work, [&]() -> NativeWorkOutcome {
 		std::shared_ptr<Node> node;
-		int error = _state->reference(directory, node); if (error) return error;
-		if (node->kind != Kind::Directory) return -ENOTDIR;
-		if (!_state->configuration.readOnly || !_state->snapshot.readOnly) return -EOPNOTSUPP;
-		if (!_state->readOnlyGuestDevice) return -ENODATA;
+		int error = _state->reference(directory, node); if (error) return {error};
+		if (node->kind != Kind::Directory) return {-ENOTDIR};
+		if (!_state->configuration.readOnly || !_state->snapshot.readOnly) return {-EOPNOTSUPP};
+		if (!_state->readOnlyGuestDevice) return {-ENODATA};
 		const auto* self = record(_state->snapshot, node->key);
 		const auto* parent = self;
 		if (node->key != _state->snapshot.root) {
 			const auto* link = parentEdge(_state->snapshot, node->key);
 			if (!link || !(parent = record(_state->snapshot, link->parent)) ||
-				parent->metadata.kind != Kind::Directory) return _state->poison();
+				parent->metadata.kind != Kind::Directory) return {_state->poison()};
 		}
 		uint64_t count = 2;
-		for (const auto& link : _state->snapshot.edges) if (link.parent == node->key) ++count;
-		if (position > count) return -EINVAL;
+		for (const auto& link : _state->snapshot.edges) {
+			auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+			if (link.parent == node->key) ++count;
+		}
+		if (position > count) return {-EINVAL};
 		std::vector<ReadonlyDirectoryEntry> candidate;
 		candidate.reserve(std::min<uint64_t>(limit, count - position));
 		uint64_t index = 0;
@@ -945,14 +975,16 @@ int FilesystemAuthority::directoryEntries(const RecordedReference& directory, ui
 		};
 		append(*self, "."); append(*parent, "..");
 		for (const auto& link : _state->snapshot.edges) {
+			auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 			if (link.parent != node->key) continue;
 			const auto* child = record(_state->snapshot, link.target);
-			if (!child || !validName(link.name)) return _state->poison();
+			if (!child || !validName(link.name)) return {_state->poison()};
 			append(*child, link.name);
 		}
+		auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		total = count;
 		output.swap(candidate);
-		return 0;
+		return {};
 	});
 }
 
@@ -1022,35 +1054,46 @@ int FilesystemAuthority::prepareExecutable(const RecordedReference& object, cons
 }
 int FilesystemAuthority::prepareExecutableImage(const RecordedReference& object, const OperationCredentials& credentials,
 	uint64_t maximumSize, std::shared_ptr<const ExecutableImage>& output) {
-	if (!_state) return -EBADF;
-	return _state->perform([&] {
-		if (!maximumSize) return -EINVAL;
+	return prepareExecutableImage(NativeWorkContext(), object, credentials, maximumSize, output).error;
+}
+
+NativeWorkOutcome FilesystemAuthority::prepareExecutableImage(const NativeWorkContext& work,
+	const RecordedReference& object, const OperationCredentials& credentials,
+	uint64_t maximumSize, std::shared_ptr<const ExecutableImage>& output) {
+	if (!_state) return {-EBADF};
+	return _state->perform(work, [&]() -> NativeWorkOutcome {
+		if (!maximumSize) return {-EINVAL};
 		// The expected payload comes only from the typed immutable capture,
 		// never a development snapshot or a digest supplied by this caller.
 		if (!_state->configuration.readOnly || !_state->openImmutableObject || !_state->immutablePayload)
-			return -EOPNOTSUPP;
+			return {-EOPNOTSUPP};
 		std::shared_ptr<Node> node;
-		int error = _state->reference(object, node); if (error) return error;
+		int error = _state->reference(object, node); if (error) return {error};
 		const auto& metadata = record(_state->snapshot, node->key)->metadata;
-		error = executablePreparationPolicy(metadata, credentials); if (error) return error;
+		error = executablePreparationPolicy(metadata, credentials); if (error) return {error};
 		ImmutablePayload expected;
-		error = _state->immutablePayload(node->key, expected); if (error) return error;
-		if (expected.size > maximumSize) return -EFBIG;
-		if (expected.size < 32) return -ENOEXEC;
+		error = _state->immutablePayload(node->key, expected); if (error) return {error};
+		if (expected.size > maximumSize) return {-EFBIG};
+		if (expected.size < 32) return {-ENOEXEC};
+		auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		FD native;
-		error = _state->openImmutableObject(node->key, true, native); if (error) return _state->poison(error);
+		error = _state->openImmutableObject(node->key, true, native); if (error) return {_state->poison(error)};
+		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		ReadableObject source, candidate;
-		error = ReadableObject::pin(native.fd(), source); if (error) return error;
-		error = SealedPayload::capture(source, expected.size, expected.digest, maximumSize, candidate);
-		if (error) return error;
-		error = executablePreparationHeader(candidate, expected.size); if (error) return error;
+		error = ReadableObject::pin(native.fd(), source); if (error) return {error};
+		outcome = SealedPayload::capture(work, source, expected.size, expected.digest, maximumSize, candidate);
+		if (!outcome.succeeded()) return outcome;
+		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+		error = executablePreparationHeader(candidate, expected.size); if (error) return {error};
+		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		// The source, record and payload are selected in the same authority
 		// transaction. No later path lookup or native stat can replace them.
 		auto held = std::make_shared<const ReadableObject>(std::move(candidate));
 		std::shared_ptr<const ExecutableImage> prepared(new ExecutableImage(std::move(held),
 			node->key, metadata, expected, ExecutablePrivilegePolicy::OrdinaryOnly));
+		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		output = std::move(prepared);
-		return 0;
+		return {};
 	});
 }
 int FilesystemAuthority::openRetained(const RecordedReference& directory, const std::string& name,
@@ -1068,17 +1111,26 @@ int FilesystemAuthority::openRetained(const RecordedReference& directory, const 
 	});
 }
 int FilesystemAuthority::read(const RecordedReference& object, uint64_t offset, size_t size, std::vector<uint8_t>& output) {
-	if (!_state) return -EBADF;
-	return _state->perform([&] {
-		if (size > maxTransfer || !validRange(offset, size)) return -EFBIG;
-		std::shared_ptr<Node> node; int error = _state->reference(object, node); if (error) return error;
+	return read(NativeWorkContext(), object, offset, size, output).error;
+}
+
+NativeWorkOutcome FilesystemAuthority::read(const NativeWorkContext& work, const RecordedReference& object,
+	uint64_t offset, size_t size, std::vector<uint8_t>& output) {
+	if (!_state) return {-EBADF};
+	return _state->perform(work, [&]() -> NativeWorkOutcome {
+		if (size > maxTransfer || !validRange(offset, size)) return {-EFBIG};
+		std::shared_ptr<Node> node; int error = _state->reference(object, node); if (error) return {error};
 		const auto& held = *object._reference;
-		if (node->kind != Kind::Regular || held.data.fd() < 0 || !readable(held.access)) return -EBADF;
+		if (node->kind != Kind::Regular || held.data.fd() < 0 || !readable(held.access)) return {-EBADF};
 		std::vector<uint8_t> candidate(size);
 		ssize_t count;
-		do { count = pread(held.data.fd(), candidate.data(), size, static_cast<off_t>(offset)); } while (count < 0 && errno == EINTR);
-		if (count < 0) return -errno;
-		candidate.resize(count); output = std::move(candidate); return 0;
+		do {
+			auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+			count = pread(held.data.fd(), candidate.data(), size, static_cast<off_t>(offset));
+		} while (count < 0 && errno == EINTR);
+		if (count < 0) return {-errno};
+		auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+		candidate.resize(count); output = std::move(candidate); return {};
 	});
 }
 int FilesystemAuthority::write(const RecordedReference& object, const OperationCredentials& credentials,

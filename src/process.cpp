@@ -56,6 +56,18 @@
 
 static DarlingServer::Log processLog("process");
 
+int DarlingServer::Process::_nativeWorkStatus(const NativeWorkOutcome& outcome,
+	int publicationStatus) noexcept {
+	if (outcome.error) return outcome.error;
+	if (outcome.stop == NativeWorkStop::None) return publicationStatus;
+	if (publicationStatus) return publicationStatus;
+	if (outcome.stop == NativeWorkStop::TimedOut) return -ETIMEDOUT;
+	// Guest operation contexts stop only for lifecycle retirement. A stopped
+	// operation whose selection is still current is an internal failure, never
+	// an empty successful result or a new guest cancellation errno.
+	return -EIO;
+}
+
 DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD pipe, bool forkChild, NSID):
 	_pid(id),
 	_nspid(nsid),
@@ -712,12 +724,12 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 					return 0;
 				};
 				if ((work->error = status())) return;
-				work->error = work->owners->capture->capture(work->binding,
+				NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
+				const auto outcome = work->owners->capture->capture(context, work->binding,
 					work->owners->lifetime->fd(), work->image);
-				// A transport exchange already in progress must finish its own
-				// protocol. Cancellation cannot release its captures or publish
-				// the resulting address-space owner under a retired transition.
-				if (!work->error) work->error = status();
+				// The transport consumes or retires any attempted exchange before
+				// returning. Only this current transition can publish its result.
+				work->error = Process::_nativeWorkStatus(outcome, status());
 			});
 			// Only this completed token permits recovering owners onto the
 			// resumed stack. No ownership remains there during the actual wait.
@@ -1457,8 +1469,10 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 			if (work->expectedSupervisorStandards) {
 				work->supervisorStandards = work->expectedSupervisorStandards;
 			} else {
-				work->error = work->capture->observeStandards(work->supervisorBinding,
+				NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
+				const auto outcome = work->capture->observeStandards(context, work->supervisorBinding,
 					work->imageMemory, work->lifetime->fd(), work->supervisorStandards);
+				work->error = Process::_nativeWorkStatus(outcome, publicationStatus());
 				if (work->error) return;
 			}
 			if ((work->error = publicationStatus())) return;
@@ -1942,7 +1956,9 @@ DarlingServer::Process::RegionQuery DarlingServer::Process::_queryRegion(const B
 		return RegionQuery::unavailable;
 	}
 
-	std::unique_lock lock(_mapsMutex);
+	NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
+	std::unique_lock lock(_mapsMutex, std::defer_lock);
+	if (!context.lock(lock).succeeded()) return RegionQuery::unavailable;
 	if (cancellation.cancellationRequested()) return RegionQuery::unavailable;
 
 	// a cached descriptor can go stale (e.g. its address space is gone after an exec); retry once with a fresh one
@@ -2134,7 +2150,9 @@ bool DarlingServer::Process::regionResidency(uintptr_t startAddress, uint64_t& p
 		// Exec takes the Process lock before closing its map descriptor. Never
 		// reacquire that lock while a map or smaps cursor lock is owned here.
 		if (cancellation.cancellationRequested()) return;
-		std::unique_lock lock(_smapsMutex);
+		NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
+		std::unique_lock lock(_smapsMutex, std::defer_lock);
+		if (!context.lock(lock).succeeded()) return;
 		if (cancellation.cancellationRequested()) return;
 		auto discardCursor = [&] {
 			if (_smaps.fd >= 0) close(_smaps.fd);

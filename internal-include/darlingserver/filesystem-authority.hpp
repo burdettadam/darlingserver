@@ -4,6 +4,7 @@
 #include <darlingserver/filesystem-records.hpp>
 #include <darlingserver/readonly-guest-stat-policy.hpp>
 #include <darlingserver/recorded-statfs.h>
+#include <darlingserver/native-work.hpp>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -254,6 +255,8 @@ public:
 	// A zero limit queries the total without materializing any names.
 	int directoryEntries(const RecordedReference& directory, uint64_t position, size_t limit,
 		std::vector<ReadonlyDirectoryEntry>& output, uint64_t& total);
+	NativeWorkOutcome directoryEntries(const NativeWorkContext& work, const RecordedReference& directory,
+		uint64_t position, size_t limit, std::vector<ReadonlyDirectoryEntry>& output, uint64_t& total);
 	int filesystemStatus(const RecordedReference& object, darling_recorded_statfs& output);
 	int parentRetainedDirectory(const RecordedReference& directory,
 		const OperationCredentials& credentials, CredentialBasis basis, RecordedReference& output);
@@ -275,6 +278,11 @@ public:
 	// activation requires a separate complete loader and privilege contract.
 	int prepareExecutableImage(const RecordedReference& object, const OperationCredentials& credentials,
 		uint64_t maximumSize, std::shared_ptr<const ExecutableImage>& output);
+	// Controlled native work retains the same authority transaction and output
+	// rules. Its stop outcome is internal; the Process adapter chooses its
+	// existing admission/publication status rather than a cancellation errno.
+	NativeWorkOutcome prepareExecutableImage(const NativeWorkContext& work, const RecordedReference& object,
+		const OperationCredentials& credentials, uint64_t maximumSize, std::shared_ptr<const ExecutableImage>& output);
 	// Rechecks the directory, final permissions and expected identity under one
 	// volume lock. A different managed leaf returns ESTALE without poisoning;
 	// a missing name returns ENOENT. No descriptor or cached grant is exported.
@@ -282,6 +290,8 @@ public:
 		const RecordedReference& expectedObject, const OperationCredentials& credentials,
 		DataAccess access, RecordedReference& output);
 	int read(const RecordedReference& object, uint64_t offset, size_t size, std::vector<uint8_t>& output);
+	NativeWorkOutcome read(const NativeWorkContext& work, const RecordedReference& object,
+		uint64_t offset, size_t size, std::vector<uint8_t>& output);
 	int write(const RecordedReference& object, const OperationCredentials& credentials,
 		uint64_t offset, const std::vector<uint8_t>& bytes);
 	// One counted native transfer, retaining positive short-write progress.
