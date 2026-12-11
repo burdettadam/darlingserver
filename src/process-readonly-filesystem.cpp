@@ -20,6 +20,10 @@ static_assert(NativePipe::readAccess == DSERVER_READONLY_FILESYSTEM_ACCESS_READ)
 static_assert(NativePipe::writeAccess == DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE);
 
 namespace {
+constexpr uint32_t retiredCallerReasons =
+	static_cast<uint32_t>(BlockingCancellationReason::StackRetired) |
+	static_cast<uint32_t>(BlockingCancellationReason::ThreadDied);
+
 int captureDescriptor(int descriptor, FD& output) {
 	int retained;
 	do { retained = fcntl(descriptor, F_DUPFD_CLOEXEC, 0); } while (retained < 0 && errno == EINTR);
@@ -532,18 +536,46 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 	std::string{}.swap(path);
 	thread.reset();
 	auto* result = work.get();
-	auto completed = Thread::runBlocking([work = std::move(work)] {
+	BlockingWorkOptions options;
+	options.provenance.processIdentity = eternalID();
+	options.provenance.threadIdentity = result->operation.threadIdentity;
+	options.provenance.imageSequence = result->operation.imageSequence;
+	options.provenance.execSequence = result->operation.execSequence;
+	options.provenance.phase = BlockingWorkPhase::ExecPreparation;
+	options.provenance.kind = BlockingWorkKind::PrepareExec;
+	options.cancellationDomain = result->operation.blockingDomain;
+	auto completed = Thread::runBlocking(std::move(options),
+		[process = shared_from_this(), work = std::move(work)](const BlockingCancellation& cancellation) {
 		try {
+			auto publicationStatus = [&] {
+				std::shared_lock lock(process->_rwlock, std::defer_lock);
+				std::shared_lock threadLock(work->operation.thread->_rwlock, std::defer_lock);
+				std::lock(lock, threadLock);
+				int error = process->_readonlyFilesystemPublicationStatusLocked(work->operation);
+				const bool requested = cancellation.cancellationRequested();
+				if (!error && requested && (cancellation.cancellationReasons() & retiredCallerReasons)) error = -ESRCH;
+				return error;
+			};
+			if ((work->error = publicationStatus())) return;
 			PathSelection selected;
 			work->error = PathResolver(work->operation.context).resolve(work->path,
 				work->operation.credentials, {}, selected);
-			if (!work->error) work->error = work->operation.session->authority.prepareExecutableImage(selected.object,
+			if (work->error || (work->error = publicationStatus())) return;
+			work->error = work->operation.session->authority.prepareExecutableImage(selected.object,
 				work->operation.credentials, DSERVER_READONLY_FILESYSTEM_EXEC_IMAGE_LIMIT, work->image);
+			if (!work->error) work->error = publicationStatus();
 		} catch (const std::bad_alloc&) { work->error = -ENOMEM; }
 		catch (const std::system_error& error) { work->error = error.code().value() > 0 ? -error.code().value() : -EIO; }
 		catch (...) { work->error = -EIO; }
 	});
 	if (result->error) return result->error;
+	if (completed.cancellationRequested()) {
+		std::shared_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(result->operation.thread->_rwlock, std::defer_lock);
+		std::lock(lock, threadLock);
+		if ((error = _readonlyFilesystemPublicationStatusLocked(result->operation))) return error;
+		if (completed.cancellationReasons() & retiredCallerReasons) return -ESRCH;
+	}
 	auto admitted = std::make_shared<PreparedExec>();
 	admitted->executable = std::move(result->image);
 	admitted->image = admitted->executable->source();
@@ -559,6 +591,7 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 		std::unique_lock lock(_rwlock, std::defer_lock);
 		std::shared_lock threadLock(result->operation.thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
 		if ((error = _readonlyFilesystemPublicationStatusLocked(result->operation))) return error;
+		if (completed.cancellationRequested() && (completed.cancellationReasons() & retiredCallerReasons)) return -ESRCH;
 		// Keep one Process-issued source, not a cache of arbitrary incoming
 		// descriptors. Replaced preparation owners retire after unlocking.
 		_preparedExec.swap(admitted);
@@ -596,7 +629,16 @@ int Process::readonlyFilesystemMldrPath(std::shared_ptr<Thread> thread, std::str
 	std::string{}.swap(path);
 	thread.reset();
 	auto* result = work.get();
-	auto completed = Thread::runBlocking([process = shared_from_this(), work = std::move(work)] {
+	BlockingWorkOptions options;
+	options.provenance.processIdentity = eternalID();
+	options.provenance.threadIdentity = result->operation.threadIdentity;
+	options.provenance.imageSequence = result->operation.imageSequence;
+	options.provenance.execSequence = result->operation.execSequence;
+	options.provenance.phase = BlockingWorkPhase::ImageOperation;
+	options.provenance.kind = BlockingWorkKind::LoaderPath;
+	options.cancellationDomain = result->operation.blockingDomain;
+	auto completed = Thread::runBlocking(std::move(options),
+		[process = shared_from_this(), work = std::move(work)](const BlockingCancellation& cancellation) {
 		{
 			std::shared_lock lock(process->_rwlock, std::defer_lock);
 			std::shared_lock threadLock(work->operation.thread->_rwlock, std::defer_lock);
@@ -604,6 +646,8 @@ int Process::readonlyFilesystemMldrPath(std::shared_ptr<Thread> thread, std::str
 			work->error = process->_readonlyFilesystemPublicationStatusLocked(work->operation);
 			if (!work->error && (process->_imageMemory != work->image ||
 				!work->image->matches(process->eternalID(), work->operation.imageSequence))) work->error = -ESTALE;
+			const bool requested = cancellation.cancellationRequested();
+			if (!work->error && requested && (cancellation.cancellationReasons() & retiredCallerReasons)) work->error = -ESRCH;
 			if (work->error) return;
 		}
 		const size_t length = work->path.size() + 1;

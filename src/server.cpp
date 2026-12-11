@@ -749,12 +749,14 @@ const DarlingServer::StartupFilesystem& DarlingServer::Server::startupFilesystem
 	return _startupFilesystem;
 }
 
-int DarlingServer::Server::attachStartupFilesystem(const std::shared_ptr<Thread>& thread) {
+int DarlingServer::Server::attachStartupFilesystem(std::shared_ptr<Thread> thread) {
 	if (_startupFilesystem.source() == StartupFilesystem::Source::Legacy) return 0;
 	if (!thread) return -ESRCH;
-	auto process = thread->process();
+	// The active Thread owns its Process. Transfer the Thread owner onward;
+	// the capture path retains both objects before it can suspend this stack.
+	auto* process = thread->process().get();
 	if (!process) return -ESRCH;
-	return process->_attachStartupFilesystem(thread, _startupFilesystem);
+	return process->_attachStartupFilesystem(std::move(thread), _startupFilesystem);
 }
 
 void DarlingServer::Server::start() {

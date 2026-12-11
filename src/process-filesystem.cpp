@@ -355,6 +355,7 @@ int DarlingServer::Process::_selectDevelopmentFilesystemAnchors(const std::share
 					selected.threadIdentity = thread->eternalID();
 					selected.execSequence = _lastExecAttempt;
 					selected.imageSequence = _execImageSequence;
+					selected.blockingDomain = _blockingImageDomain;
 					selected.context = selected.session->context;
 					for (const auto& directory : selected.session->threadDirectories) {
 						if (directory.identity == selected.threadIdentity && sameThreadOwner(directory.thread, thread)) {

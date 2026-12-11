@@ -8,7 +8,7 @@
 #include <darlingserver/native-null.hpp>
 #include <array>
 
-namespace DarlingServer { class Process; class Thread; class StartupFilesystemIdentity; }
+namespace DarlingServer { class Process; class Thread; class StartupFilesystemIdentity; class BlockingCancellationDomain; }
 namespace DarlingServer::Filesystem {
 
 class ReadonlyDescriptorLease;
@@ -98,6 +98,10 @@ class ProcessOperation {
 	// Issued-attempt epoch invalidates admitted operations even if checkout
 	// returns failure. Image identity changes only at native replacement.
 	uint64_t threadIdentity = 0, execSequence = 0, imageSequence = 0;
+	// Retained at the same selection point as the identities above. A late
+	// queue admission observes retirement through this shared owner without
+	// relying on a one-time scan of a Thread's accepted work list.
+	std::shared_ptr<BlockingCancellationDomain> blockingDomain;
 };
 }
 #endif

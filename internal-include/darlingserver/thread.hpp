@@ -90,6 +90,7 @@ namespace DarlingServer {
 		mutable std::shared_mutex _rwlock;
 		StackPool::Stack _stack;
 		BlockingWorkList _blockingWorks;
+		static BlockingCompletion _runBlocking(std::shared_ptr<BlockingWork> owned);
 		StackPool::Stack _preparedStartupStack;
 		// Set once before a prepared kernel worker is started. Its native
 		// work-queue slot and wakeup callable are already allocated.
@@ -434,6 +435,22 @@ namespace DarlingServer {
 		// Move heap-result ownership into fn and keep the returned completion
 		// token until those results have been copied, without another suspension.
 		static BlockingCompletion runBlocking(std::function<void()> fn);
+		// Move options, including its domain owner, into this call. Cooperative
+		// callbacks always run, including when cancellation was requested while
+		// queued, and must establish their real result through existing admission
+		// and publication checks. A request never interrupts a native syscall.
+		static BlockingCompletion runBlocking(BlockingWorkOptions options,
+			std::function<void(const BlockingCancellation&)> fn);
+
+		// These observations include accepted native work whose originating stack
+		// has detached. They do not seal admission or prove all image work stopped;
+		// completion removes a record only after the actual callback returns.
+		BlockingWorkSnapshot snapshotBlockingWork(const BlockingWorkScope& scope = {}) const;
+		BlockingWorkCounts countBlockingWork(const BlockingWorkScope& scope = {}) const;
+		// Requests only work already accepted by this Thread. A shared domain in
+		// options is needed when later acceptance must see the same invalidation.
+		uint64_t requestBlockingWorkCancellation(const BlockingWorkScope& scope,
+			BlockingCancellationReason reason);
 
 		static void interruptDisable();
 		static void interruptEnable();

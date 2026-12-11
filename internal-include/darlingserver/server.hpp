@@ -83,7 +83,7 @@ namespace DarlingServer {
 		const Filesystem::InstallationDeclarations& installationDeclarations() const;
 		int protectedGeneration(const Filesystem::ProtectedGeneration*& output) const;
 		const StartupFilesystem& startupFilesystem() const noexcept;
-		int attachStartupFilesystem(const std::shared_ptr<Thread>& thread);
+		int attachStartupFilesystem(std::shared_ptr<Thread> thread);
 
 		static Server& sharedInstance();
 

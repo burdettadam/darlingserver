@@ -8,7 +8,7 @@
 
 using namespace DarlingServer::Filesystem;
 
-int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Thread>& thread,
+int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thread,
 	const StartupFilesystem& startup) {
 	if (!thread) return -ESRCH;
 	if (startup._source != StartupFilesystem::Source::Composefs || !startup._identity) return -ENOENT;
@@ -16,6 +16,7 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 	std::shared_ptr<ProcessState> selected;
 	std::shared_ptr<FD> lifetime;
 	uint64_t threadIdentity = EternalIDInvalid, execSequence = 0, imageSequence = 0, attachmentSequence = 0;
+	BlockingWorkOptions captureOptions;
 	{
 		std::shared_lock lock(_rwlock, std::defer_lock);
 		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
@@ -41,6 +42,13 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 		imageSequence = _execImageSequence;
 		attachmentSequence = _lastFilesystemAttachment;
 		lifetime = _pidfd;
+		captureOptions.cancellationDomain = _blockingImageDomain;
+		captureOptions.provenance.processIdentity = eternalID();
+		captureOptions.provenance.threadIdentity = threadIdentity;
+		captureOptions.provenance.imageSequence = imageSequence;
+		captureOptions.provenance.execSequence = execSequence;
+		captureOptions.provenance.phase = BlockingWorkPhase::InitialCapture;
+		captureOptions.provenance.kind = BlockingWorkKind::CaptureMemory;
 	}
 
 	// The exact native child was retained from the parent's real startup
@@ -76,21 +84,58 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 		if (auto capture = std::atomic_load(&startup._initialImageMemory)) {
 			if (!lifetime || lifetime->fd() < 0) return -ESRCH;
 			struct CaptureWork {
+				std::shared_ptr<Process> process;
+				std::shared_ptr<Thread> thread;
+				std::shared_ptr<ProcessState> filesystem;
 				std::shared_ptr<InitialImageMemoryCapture> capture;
 				std::shared_ptr<FD> lifetime;
 				RetainedImageMemory::CaptureBinding binding;
+				uint64_t threadIdentity = EternalIDInvalid, execSequence = 0;
 				std::shared_ptr<const RetainedImageMemory> image;
 				int error = 0;
 			};
 			try {
-				auto work = std::make_shared<CaptureWork>(CaptureWork{std::move(capture), lifetime,
-					{1, id(), eternalID(), imageSequence}, {}});
+				auto work = std::make_shared<CaptureWork>();
+				work->process = shared_from_this();
+				work->thread = std::move(thread);
+				work->filesystem = std::move(candidate);
+				work->capture = std::move(capture);
+				work->lifetime = std::move(lifetime);
+				work->binding = {1, id(), eternalID(), imageSequence};
+				work->threadIdentity = threadIdentity;
+				work->execSequence = execSequence;
+				// The candidate already owns each pipe identity. Leave no extra
+				// candidate/channel owners on a stack that suspension may discard.
+				pipes.reset();
 				auto* result = work.get();
-				auto completed = Thread::runBlocking([work = std::move(work)] {
+				auto completed = Thread::runBlocking(std::move(captureOptions),
+					[work = std::move(work)](const BlockingCancellation& cancellation) {
+					auto publicationStatus = [&] {
+						const auto reasons = cancellation.cancellationReasons();
+						std::shared_lock lock(work->process->_rwlock, std::defer_lock);
+						std::shared_lock threadLock(work->thread->_rwlock, std::defer_lock);
+						std::lock(lock, threadLock);
+						if (int error = work->process->_filesystemAdmissionStatusLocked()) return error;
+						if (!work->process->_filesystemThreadMatchesLocked(work->thread, work->threadIdentity))
+							return -ESRCH;
+						if (work->process->_lastExecAttempt != work->execSequence ||
+							work->process->_execImageSequence != work->binding.imageSequence ||
+							work->process->_pidfd != work->lifetime) return -ESTALE;
+						// A retired stack has no recipient even if its containing
+						// Thread still describes this image. Other cancellation
+						// reasons rely on the existing lifecycle checks above.
+						constexpr auto unavailable = static_cast<uint32_t>(BlockingCancellationReason::StackRetired) |
+							static_cast<uint32_t>(BlockingCancellationReason::OriginUnavailable);
+						return (reasons & unavailable) ? -ESRCH : 0;
+					};
+					if ((work->error = publicationStatus())) return;
 					work->error = work->capture->capture(work->binding, work->lifetime->fd(), work->image);
+					if (!work->error) work->error = publicationStatus();
 				});
 				if (result->error) return result->error;
-				imageMemory = result->image;
+				thread = std::move(result->thread);
+				candidate = std::move(result->filesystem);
+				imageMemory = std::move(result->image);
 			} catch (const std::bad_alloc&) { return -ENOMEM; }
 			catch (const std::system_error& error) { return error.code().value() > 0 ? -error.code().value() : -EIO; }
 			if (!imageMemory) return -EIO;

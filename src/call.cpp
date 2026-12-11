@@ -431,18 +431,19 @@ void DarlingServer::Call::Checkin::processCall() {
 
 	int code = 0;
 
-	if (auto thread = _thread.lock()) {
-		if (auto process = thread->process()) {
-			// The selected startup image may bind only the parent's retained
-			// initial native child, using this already registered Process and
-			// Thread. Legacy startup is inert. Refusal must precede consuming a
-			// fork check-in or waking its parent; no inheritance is fabricated.
-			code = Server::sharedInstance().attachStartupFilesystem(thread);
-			// the process needs to know when the checkin occurs, in case it has a pending replacement
-			// and also to notify its parent about when the fork is complete
-			if (code == 0) code = process->notifyCheckin(static_cast<Process::Architecture>(_header.architecture), _body.is_fork, thread->nsid() == process->nsid());
-		} else {
-			code = -ESRCH;
+	if (auto* thread = _thread.lock().get()) {
+		// As in ExecCheckin, the scheduler owns the active Thread. Initial
+		// capture may discard this stack, so pass its temporary owner onward
+		// without keeping a Thread or Process reference in this Call frame.
+		// Refusal still precedes consuming a fork check-in or waking its parent.
+		code = Server::sharedInstance().attachStartupFilesystem(thread->shared_from_this());
+		if (code == 0) {
+			if (auto process = thread->process()) {
+				code = process->notifyCheckin(static_cast<Process::Architecture>(_header.architecture),
+					_body.is_fork, thread->nsid() == process->nsid());
+			} else {
+				code = -ESRCH;
+			}
 		}
 	} else {
 		code = -ESRCH;

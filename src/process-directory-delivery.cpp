@@ -10,6 +10,12 @@
 using namespace DarlingServer;
 using namespace DarlingServer::Filesystem;
 
+namespace {
+constexpr uint32_t retiredCallerReasons =
+	static_cast<uint32_t>(BlockingCancellationReason::StackRetired) |
+	static_cast<uint32_t>(BlockingCancellationReason::ThreadDied);
+}
+
 int Process::_directoryFilesystemPublicationStatusLocked(const ProcessOperation& operation) const {
 	if (int error = _readonlyFilesystemPublicationStatusLocked(operation)) return error;
 	if (_architecture != Architecture::x86_64 || !_imageMemory) return -EOPNOTSUPP;
@@ -56,8 +62,16 @@ int Process::_enumerateFilesystemToMemory(ProcessOperation operation,
 		auto owner = std::make_shared<Work>(Work{std::move(operation), std::move(image), std::move(capturedDescriptor),
 			destination, requested, baseAddress, layout, publishedOwner});
 		auto* result = owner.get();
-		auto completed = Thread::runBlocking([process = shared_from_this(), work = std::move(owner)] {
-			DirectoryOpenDescription::PreparedOperation prepared(*work->operation.directoryDescription);
+		BlockingWorkOptions options;
+		options.provenance.processIdentity = eternalID();
+		options.provenance.threadIdentity = result->operation.threadIdentity;
+		options.provenance.imageSequence = result->operation.imageSequence;
+		options.provenance.execSequence = result->operation.execSequence;
+		options.provenance.phase = BlockingWorkPhase::ImageOperation;
+		options.provenance.kind = BlockingWorkKind::DirectoryRead;
+		options.cancellationDomain = result->operation.blockingDomain;
+		auto completed = Thread::runBlocking(std::move(options),
+			[process = shared_from_this(), work = std::move(owner)](const BlockingCancellation& cancellation) {
 			auto publicationStatus = [&] {
 				std::shared_lock lock(process->_rwlock, std::defer_lock);
 				std::shared_lock threadLock(work->operation.thread->_rwlock, std::defer_lock);
@@ -68,8 +82,12 @@ int Process::_enumerateFilesystemToMemory(ProcessOperation operation,
 				if (!error && process->_architecture != Architecture::x86_64) error = -EOPNOTSUPP;
 				if (!error && (!work->image->matches(process->eternalID(), work->operation.imageSequence) ||
 					(work->publishedOwner && process->_imageMemory != work->image))) error = -ESTALE;
+				const bool requested = cancellation.cancellationRequested();
+				if (!error && requested && (cancellation.cancellationReasons() & retiredCallerReasons)) error = -ESRCH;
 				return error;
 			};
+			if ((work->error = publicationStatus())) return;
+			DirectoryOpenDescription::PreparedOperation prepared(*work->operation.directoryDescription);
 			auto validDestination = [](uint64_t address, size_t length) {
 				constexpr uint64_t maximum = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
 				return address <= maximum && address <= std::numeric_limits<uintptr_t>::max() &&
@@ -94,8 +112,9 @@ int Process::_enumerateFilesystemToMemory(ProcessOperation operation,
 			if ((work->error = publicationStatus())) return;
 			const auto cookie = work->image->deliver(static_cast<uintptr_t>(work->baseAddress), base, sizeof(base));
 			if ((work->error = prepared.acceptBase(cookie.transferred, cookie.error))) return;
-			// Exact data and basep acceptance is the commit boundary. The lock
-			// stays owned and this final step cannot allocate or perform I/O.
+			// Exact data and basep acceptance is the commit boundary. No later
+			// cancellation check may undo it. The lock stays owned and this final
+			// step cannot allocate, block on another lock or perform I/O.
 			if ((work->error = prepared.commit())) return;
 			work->transferred = bytes.size();
 		});

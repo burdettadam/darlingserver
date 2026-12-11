@@ -11,6 +11,12 @@
 using namespace DarlingServer;
 using namespace DarlingServer::Filesystem;
 
+namespace {
+constexpr uint32_t retiredCallerReasons =
+	static_cast<uint32_t>(BlockingCancellationReason::StackRetired) |
+	static_cast<uint32_t>(BlockingCancellationReason::ThreadDied);
+}
+
 int Process::_readFilesystemToMemory(ProcessOperation operation,
 	std::shared_ptr<const RetainedImageMemory> image, uintptr_t address,
 	size_t requested, size_t& transferred, FD capturedWriter) {
@@ -30,11 +36,38 @@ int Process::_readFilesystemToMemory(ProcessOperation operation,
 		auto owner = std::make_shared<Work>(Work{std::move(operation), std::move(image),
 			std::move(capturedWriter), address, requested});
 		auto* result = owner.get();
+		BlockingWorkOptions options;
+		options.provenance.processIdentity = eternalID();
+		options.provenance.threadIdentity = result->operation.threadIdentity;
+		options.provenance.imageSequence = result->operation.imageSequence;
+		options.provenance.execSequence = result->operation.execSequence;
+		options.provenance.phase = BlockingWorkPhase::ImageOperation;
+		options.provenance.kind = BlockingWorkKind::Read;
+		options.cancellationDomain = result->operation.blockingDomain;
 		// Move every owning input/result into the existing accepted-work owner.
 		// Only the result pointer remains on the discardable caller stack.
-		auto completed = Thread::runBlocking([process = shared_from_this(), work = std::move(owner)] {
+		auto completed = Thread::runBlocking(std::move(options),
+			[process = shared_from_this(), work = std::move(owner)](const BlockingCancellation& cancellation) {
+			auto publicationStatus = [&] {
+				std::shared_lock lock(process->_rwlock, std::defer_lock);
+				std::shared_lock threadLock(work->operation.thread->_rwlock, std::defer_lock);
+				std::lock(lock, threadLock);
+				int error = work->operation.session->startupIdentity ?
+					process->_readonlyFilesystemPublicationStatusLocked(work->operation) :
+					process->_filesystemPublicationStatusLocked(work->operation);
+				if (!error && !work->image->matches(process->eternalID(), work->operation.imageSequence))
+					error = -ESTALE;
+				// Domain retirement invalidates publication first. Only a discarded
+				// caller may need a refusal while its Process selection is current.
+				const bool requested = cancellation.cancellationRequested();
+				if (!error && requested && (cancellation.cancellationReasons() & retiredCallerReasons)) error = -ESRCH;
+				return error;
+			};
+			if ((work->error = publicationStatus())) return;
 			// std::mutex ownership belongs to this native worker throughout.
 			RegularOpenDescription::PreparedOperation prepared(*work->operation.description);
+			// Acquiring the description can block; recheck before native I/O.
+			if ((work->error = publicationStatus())) return;
 			OpenDescriptionStatus before;
 			if ((work->error = prepared.status(before))) return;
 			constexpr uint64_t maximum = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
@@ -44,17 +77,7 @@ int Process::_readFilesystemToMemory(ProcessOperation operation,
 			}
 			std::vector<uint8_t> bytes;
 			if ((work->error = prepared.prepareRead(work->requested, bytes))) return;
-			{
-				std::shared_lock lock(process->_rwlock, std::defer_lock);
-				std::shared_lock threadLock(work->operation.thread->_rwlock, std::defer_lock);
-				std::lock(lock, threadLock);
-				work->error = work->operation.session->startupIdentity ?
-					process->_readonlyFilesystemPublicationStatusLocked(work->operation) :
-					process->_filesystemPublicationStatusLocked(work->operation);
-				if (!work->error && !work->image->matches(process->eternalID(), work->operation.imageSequence))
-					work->error = -ESTALE;
-				if (work->error) return;
-			}
+			if ((work->error = publicationStatus())) return;
 			// No Process/Thread locks cross native delivery. Once progress exists,
 			// neither caller retirement nor a later admission change can undo it.
 			auto delivered = work->image->deliver(work->address, bytes);
@@ -103,11 +126,16 @@ int Process::_readFilesystemToMemory(ProcessOperation operation,
 			std::move(capturedWriter), std::move(destinations), positional, publishedOwner,
 			offset, static_cast<size_t>(requested)});
 		auto* result = owner.get();
-		auto completed = Thread::runBlocking([process = shared_from_this(), work = std::move(owner)] {
-			// The native worker owns this one shared-description lock throughout
-			// all bounded source chunks and all captured destination vectors.
-			RegularOpenDescription::CountedReadOperation prepared(
-				*work->operation.description, work->positional, work->offset);
+		BlockingWorkOptions options;
+		options.provenance.processIdentity = eternalID();
+		options.provenance.threadIdentity = result->operation.threadIdentity;
+		options.provenance.imageSequence = result->operation.imageSequence;
+		options.provenance.execSequence = result->operation.execSequence;
+		options.provenance.phase = BlockingWorkPhase::ImageOperation;
+		options.provenance.kind = positional ? BlockingWorkKind::PositionedRead : BlockingWorkKind::Read;
+		options.cancellationDomain = result->operation.blockingDomain;
+		auto completed = Thread::runBlocking(std::move(options),
+			[process = shared_from_this(), work = std::move(owner)](const BlockingCancellation& cancellation) {
 			auto publicationStatus = [&] {
 				std::shared_lock lock(process->_rwlock, std::defer_lock);
 				std::shared_lock threadLock(work->operation.thread->_rwlock, std::defer_lock);
@@ -117,8 +145,15 @@ int Process::_readFilesystemToMemory(ProcessOperation operation,
 					process->_filesystemPublicationStatusLocked(work->operation);
 				if (!error && (!work->image->matches(process->eternalID(), work->operation.imageSequence) ||
 					(work->publishedOwner && process->_imageMemory != work->image))) error = -ESTALE;
+				const bool requested = cancellation.cancellationRequested();
+				if (!error && requested && (cancellation.cancellationReasons() & retiredCallerReasons)) error = -ESRCH;
 				return error;
 			};
+			if ((work->error = publicationStatus())) return;
+			// The native worker owns this one shared-description lock throughout
+			// all bounded source chunks and all captured destination vectors.
+			RegularOpenDescription::CountedReadOperation prepared(
+				*work->operation.description, work->positional, work->offset);
 			try {
 				size_t vectorIndex = 0;
 				uint64_t vectorOffset = 0;
@@ -165,8 +200,8 @@ int Process::_readFilesystemToMemory(ProcessOperation operation,
 			}
 			catch (...) { work->error = -EIO; }
 			// Commit once, including a prefix followed by a fault, interruption,
-			// source refusal or retirement. Positional completion never changes
-			// the shared offset. A zero-progress error leaves both outputs intact.
+			// source refusal or observed cancellation. Positional completion never
+			// changes the shared offset. A zero-progress error leaves both outputs intact.
 			prepared.commit();
 			if (work->transferred) work->error = 0;
 		});

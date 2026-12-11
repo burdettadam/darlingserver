@@ -1457,7 +1457,6 @@ struct DarlingServer::BlockingWork : BlockingWorkState {
 	dtape_thread_t* native = nullptr;
 	std::function<void()> wake;
 	libsimple_lock_t gate = LIBSIMPLE_LOCK_INITIALIZER;
-	bool done = false;
 };
 
 static DarlingServer::WorkQueue<std::shared_ptr<std::function<void()>>>& blockingWorkQueue() {
@@ -1473,29 +1472,78 @@ DarlingServer::BlockingCompletion DarlingServer::Thread::runBlocking(std::functi
 		fn();
 		return BlockingCompletion(std::move(fn));
 	}
+	// Finish wrapping the legacy function before any suspension. The only
+	// caller-stack owner passed to the common path is a moved-from shared_ptr.
+	BlockingWorkOptions options;
+	options.provenance.threadIdentity = self->eternalID();
+	auto owned = std::make_shared<BlockingWork>();
+	owned->control = std::make_shared<BlockingWorkControl>(std::move(options));
+	owned->function = [function = std::exchange(fn, nullptr)](const BlockingCancellation&) { function(); };
+	return _runBlocking(std::move(owned));
+};
+
+DarlingServer::BlockingCompletion DarlingServer::Thread::runBlocking(BlockingWorkOptions options,
+	std::function<void(const BlockingCancellation&)> fn) {
+	if (auto* self = currentThread().get()) {
+		// A supplied identity describes the exact originating guest Thread,
+		// never a worker host or a replacement native context.
+		if (options.provenance.threadIdentity && options.provenance.threadIdentity != self->eternalID())
+			throw std::logic_error("Blocking work provenance has a different originating thread");
+		options.provenance.threadIdentity = self->eternalID();
+	}
+	auto owned = std::make_shared<BlockingWork>();
+	owned->control = std::make_shared<BlockingWorkControl>(std::move(options));
+	owned->function = std::move(fn);
+	fn = nullptr;
+	return _runBlocking(std::move(owned));
+};
+
+DarlingServer::BlockingCompletion DarlingServer::Thread::_runBlocking(std::shared_ptr<BlockingWork> owned) {
+	Thread* self = currentThread().get();
+	if (!self || interruptDisableCount > 0) {
+		// Synchronous callers have no offloaded accepted entry. Still preserve
+		// the domain and real completion state for result-publication checks.
+		owned->control->execution.store(BlockingWorkExecution::Running, std::memory_order_release);
+		BlockingCancellation cancellation(owned->control);
+		try { owned->function(cancellation); }
+		catch (...) {
+			owned->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
+			throw;
+		}
+		owned->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
+		return BlockingCompletion(std::move(owned));
+	}
 
 	// Prepare every allocating owner, queue entry and wake before accepting the
 	// operation or locking its completion gate. The prepared queue copies only
 	// shared_ptr values and never creates a temporary worker after admission.
 	auto& queue = blockingWorkQueue();
-	auto owned = std::make_shared<BlockingWork>();
-	owned->function = std::move(fn);
-	fn = nullptr;
 	owned->thread = self->weak_from_this();
-	owned->wake = [wake = Server::sharedInstance().prepareThreadWake(self->shared_from_this())] {
+	owned->wake = [wake = Server::sharedInstance().prepareThreadWake(self->shared_from_this())]() noexcept {
 		Server::sharedInstance().postThreadWake(wake);
 	};
 	auto accepted = std::make_shared<std::function<void()>>([work = owned]() {
-		try { work->function(); }
+		auto expected = BlockingWorkExecution::Queued;
+		if (!work->control->execution.compare_exchange_strong(expected, BlockingWorkExecution::Running,
+			std::memory_order_acq_rel, std::memory_order_acquire)) std::terminate();
+		BlockingCancellation cancellation(work->control);
+		// A cancellation request never skips invocation: the operation owns its
+		// authoritative refusal, real result and any partial-progress handling.
+		try { work->function(cancellation); }
 		catch (...) { work->error = std::current_exception(); }
 
 		libsimple_lock_lock(&work->gate);
-		work->done = true;
+		expected = BlockingWorkExecution::Running;
+		if (!work->control->execution.compare_exchange_strong(expected, BlockingWorkExecution::Completed,
+			std::memory_order_release, std::memory_order_relaxed)) std::terminate();
 		auto thread = work->thread.lock();
 		auto wake = std::move(work->wake);
+		std::shared_ptr<BlockingWorkState> completed;
 		bool deliver = false;
 		if (thread) {
 			std::unique_lock lock(thread->_rwlock);
+			completed = thread->_blockingWorks.finishAccepted(work.get());
+			if (!completed) std::terminate();
 			deliver = work->attached && !thread->_releaseScheduled && thread->_dtapeThread == work->native;
 			if (deliver) {
 				// Death can still leave an accepted active call to finish before
@@ -1505,12 +1553,15 @@ DarlingServer::BlockingCompletion DarlingServer::Thread::runBlocking(std::functi
 			} else {
 				thread->_blockingWorks.retire(work.get());
 			}
+		} else {
+			work->control->requestCancellation(BlockingCancellationReason::OriginUnavailable);
 		}
 		libsimple_lock_unlock(&work->gate);
 		if (!deliver) {
 			work->function = nullptr;
 			work->error = nullptr;
 		}
+		completed.reset();
 		if (thread) thread->_blockingWorks.drain(thread->_rwlock);
 		// Release the prepared wake outside all native locks. It retains Thread
 		// only through acceptance/completion, never as a permanent owner cycle.
@@ -1521,6 +1572,8 @@ DarlingServer::BlockingCompletion DarlingServer::Thread::runBlocking(std::functi
 		std::unique_lock lock(self->_rwlock);
 		if (self->_dead || self->_releaseScheduled || !self->_dtapeThread || !self->_running)
 			throw std::system_error(ESRCH, std::generic_category(), "Blocking work has no live originating thread");
+		if (!self->_blockingWorks.canAccept())
+			throw std::overflow_error("Blocking work identifiers exhausted for originating thread");
 		owned->native = self->_dtapeThread;
 		owned->stack = self->_handlingInterruptedCall ? self->_interrupts.top().savedStack.base : self->_stack.base;
 		if (!owned->stack) throw std::logic_error("Blocking work has no originating stack");
@@ -1529,14 +1582,13 @@ DarlingServer::BlockingCompletion DarlingServer::Thread::runBlocking(std::functi
 	}
 	queue.pushPrepared(queued);
 	queued.reset();
-	// fn, owned, accepted and queued are now empty. Only raw pointers remain
+	// owned, accepted and queued are now empty. Only raw pointers remain
 	// on the discardable stack; Thread and the accepted worker own the wait.
-	while (!work->done) {
+	while (work->control->execution.load(std::memory_order_acquire) != BlockingWorkExecution::Completed) {
 		self->suspend(nullptr, &work->gate);
 		libsimple_lock_lock(&work->gate);
 	}
 
-	BlockingCompletion completion(std::move(work->function));
 	auto error = std::move(work->error);
 	std::shared_ptr<BlockingWorkState> retired;
 	{
@@ -1545,9 +1597,25 @@ DarlingServer::BlockingCompletion DarlingServer::Thread::runBlocking(std::functi
 		if (!retired) std::terminate();
 	}
 	libsimple_lock_unlock(&work->gate);
-	retired.reset();
+	BlockingCompletion completion(std::move(retired));
 	if (error) std::rethrow_exception(error);
 	return completion;
+};
+
+DarlingServer::BlockingWorkSnapshot DarlingServer::Thread::snapshotBlockingWork(const BlockingWorkScope& scope) const {
+	std::shared_lock lock(_rwlock);
+	return _blockingWorks.snapshot(scope);
+};
+
+DarlingServer::BlockingWorkCounts DarlingServer::Thread::countBlockingWork(const BlockingWorkScope& scope) const {
+	std::shared_lock lock(_rwlock);
+	return _blockingWorks.counts(scope);
+};
+
+uint64_t DarlingServer::Thread::requestBlockingWorkCancellation(const BlockingWorkScope& scope,
+	BlockingCancellationReason reason) {
+	std::unique_lock lock(_rwlock);
+	return _blockingWorks.requestCancellation(scope, reason);
 };
 
 std::shared_ptr<DarlingServer::Thread> DarlingServer::Thread::threadForPort(uint32_t thread_port) {
@@ -2377,6 +2445,10 @@ void DarlingServer::Thread::notifyDead() {
 		} catch (...) {
 		}
 		_dead = true;
+		// Invalidate first, then request cancellation of every accepted callback,
+		// including those whose stacks already detached. Native callbacks keep
+		// their owners and report completion only when they actually return.
+		_blockingWorks.requestCancellation({}, BlockingCancellationReason::ThreadDied);
 		_selfReference = self;
 		native = _dtapeThread;
 		_deathNotificationPending = true;

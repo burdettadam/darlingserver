@@ -39,6 +39,7 @@
 #include <darlingserver/registry.hpp>
 #include <darlingserver/rpc-supplement.h>
 #include <darlingserver/prepared-kernel-work.hpp>
+#include <darlingserver/blocking-work.hpp>
 #include <darlingserver/filesystem-process-state.hpp>
 #include <darlingserver/filesystem-descriptor-lease.hpp>
 #include <darlingserver/recorded-regular-stat.h>
@@ -153,7 +154,9 @@ namespace DarlingServer {
 			absent,
 			unavailable,
 		};
-		RegionQuery _queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset, uint64_t* device = nullptr, uint64_t* inode = nullptr) const;
+		RegionQuery _queryRegion(const BlockingCancellation& cancellation, uintptr_t address,
+			bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared,
+			uint64_t& offset, uint64_t* device = nullptr, uint64_t* inode = nullptr) const;
 		void _closeMapsDescriptor();
 
 		// `/proc/<pid>/smaps`, read front to back by regionResidency(). The kernel produces the text of one mapping
@@ -177,7 +180,8 @@ namespace DarlingServer {
 		mutable SmapsCursor _smaps;
 		// set by an exec: `_smaps` reads the replaced address space
 		mutable std::atomic<bool> _smapsStale{false};
-		bool _scanSmaps(uintptr_t startAddress, uint64_t& privateKiB, uint64_t& sharedKiB, bool& found) const;
+		bool _scanSmaps(const BlockingCancellation& cancellation, uintptr_t startAddress,
+			uint64_t& privateKiB, uint64_t& sharedKiB, bool& found) const;
 		void _closeSmapsDescriptor();
 		std::weak_ptr<Process> _parentProcess;
 		// a fork child whose forking process was gone when it checked in; no one waits for it in fork()
@@ -196,6 +200,14 @@ namespace DarlingServer {
 		// a checkout does not replace it; beginExecReplacement advances it at
 		// the existing irreversible replacement-selection boundary.
 		ExecAttemptID _execImageSequence = 0;
+		// A request-only owner for the current image and admission generation.
+		// Selections carry this owner into the native queue, so retirement also
+		// reaches work accepted after the Process changed generations. It is
+		// never a native completion fence or permission to release captures.
+		std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain =
+			std::make_shared<BlockingCancellationDomain>();
+		int _selectBlockingImageWork(BlockingWorkKind kind, BlockingWorkOptions& output) const;
+		bool _blockingImageWorkCurrentLocked(const BlockingWorkProvenance& provenance) const noexcept;
 		// A direct Mach-O attempt retains its opened source. Null retains the
 		// existing script/interpreter route without an image-identity claim.
 		std::unordered_map<ExecAttemptID, std::shared_ptr<const Filesystem::ReadableObject>> _pendingExecAttempts;
@@ -250,6 +262,13 @@ namespace DarlingServer {
 			Filesystem::OperationCredentials credentials{};
 			uint64_t threadIdentity = 0, execSequence = 0, imageSequence = 0;
 			ExecAttemptID attempt = 0;
+			// Transition work belongs to this exact attempt, independently of
+			// the predecessor image. Bind alone retires when replacement begins;
+			// its child still observes later cancellation of the whole attempt.
+			std::shared_ptr<BlockingCancellationDomain> blockingDomain =
+				std::make_shared<BlockingCancellationDomain>();
+			std::shared_ptr<BlockingCancellationDomain> bindBlockingDomain =
+				std::make_shared<BlockingCancellationDomain>(blockingDomain);
 			std::optional<dtape_exec_credential_plan_t> credentialPlan;
 			std::weak_ptr<const CodeSigning::Image> registeredImage;
 			uint64_t signingGeneration = 0;
@@ -287,7 +306,7 @@ namespace DarlingServer {
 		int _captureExecStandardDescriptorsLocked(const Filesystem::ExecStandardDescriptors::Observation& observation,
 			ExecAttemptID attempt, Filesystem::ExecStandardDescriptors& output) const noexcept;
 		uint64_t _lastFilesystemAttachment = 0;
-		int _attachStartupFilesystem(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup);
+		int _attachStartupFilesystem(std::shared_ptr<Thread> thread, const StartupFilesystem& startup);
 		int _captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const Filesystem::ProcessState>& output);
 		void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries& retired) noexcept;
 		int _filesystemAdmissionStatusLocked() const;
