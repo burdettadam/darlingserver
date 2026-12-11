@@ -471,6 +471,41 @@ static void checkInterruptsDisabled() {
 	std::puts("PASS runBlocking() with interrupts disabled runs in place");
 }
 
+static void checkOriginProvenance() {
+	using namespace DarlingServer;
+	std::atomic<unsigned> invoked{0};
+	std::atomic<bool> done{false};
+	auto thread = threadWithCall([&] {
+		auto* origin = Thread::currentThread().get();
+		check(origin != nullptr, "provenance admission runs on an actual scheduled microthread");
+		const auto before = origin->snapshotBlockingWork();
+		BlockingWorkOptions wrong;
+		wrong.provenance.threadIdentity = origin->eternalID() == 1 ? 2 : 1;
+		bool refused = false;
+		try {
+			auto completion = Thread::runBlocking(std::move(wrong),
+				[&](const BlockingCancellation&) { ++invoked; });
+		} catch (const std::logic_error&) { refused = true; }
+		const auto rejected = origin->snapshotBlockingWork();
+		check(refused && invoked == 0 && rejected.entries.empty() &&
+			rejected.totalAccepted == before.totalAccepted && rejected.totalCompleted == before.totalCompleted,
+			"a different nonzero originating identity is refused before invocation or accepted-work accounting");
+		BlockingWorkOptions matching;
+		matching.provenance.threadIdentity = origin->eternalID();
+		auto completion = Thread::runBlocking(std::move(matching),
+			[&](const BlockingCancellation&) { ++invoked; });
+		const auto completed = origin->snapshotBlockingWork();
+		check(invoked == 1 && completion.provenance().threadIdentity == origin->eternalID() &&
+			completed.entries.empty() && completed.totalAccepted == before.totalAccepted + 1 &&
+			completed.totalCompleted == before.totalCompleted + 1,
+			"matching origin still invokes and completes exactly once after the refused admission");
+		done = true;
+	});
+	dispatch(thread);
+	check(waitFor([&] { return done.load(); }, std::chrono::seconds(5)), "the originating-identity control completes");
+	std::puts("PASS mismatched originating identity refuses before acceptance and matching origin still completes");
+}
+
 static void checkScopedCancellation() {
 	using namespace DarlingServer;
 	auto domain = std::make_shared<BlockingCancellationDomain>();
@@ -559,6 +594,7 @@ int main(int argc, char** argv) {
 	checkDiscardedStack();
 	checkReusedStackCompletion();
 	checkInterruptsDisabled();
+	checkOriginProvenance();
 	checkScopedCancellation();
 
 	if (argc > 1 && std::strcmp(argv[1], "bench") == 0) {

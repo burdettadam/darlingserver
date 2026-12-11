@@ -3,6 +3,7 @@
 // retain the existing internal observer and exercise the real private read-only
 // descriptor transport. No Darwin wrapper or substitute runtime object exists.
 #include <darlingserver/server.hpp>
+#include <darlingserver/call.hpp>
 #include <darlingserver/process.hpp>
 #include <darlingserver/thread.hpp>
 #include <darlingserver/registry.hpp>
@@ -20,16 +21,20 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <exception>
 #include <fcntl.h>
 #include <grp.h>
 #include <iterator>
 #include <linux/capability.h>
 #include <linux/magic.h>
 #include <linux/memfd.h>
+#include <memory>
+#include <mutex>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -1041,6 +1046,114 @@ struct CountedReadDestination {
     uint64_t address = 0;
 };
 
+struct CountedReadWork {
+    std::shared_ptr<Process> process;
+    std::shared_ptr<Thread> thread;
+    std::shared_ptr<const RetainedImageMemory> image;
+    FD writer;
+    uintptr_t address = 0;
+    size_t requested = 0, transferred = 0;
+    uint64_t acceptedBefore = 0, completedBefore = 0;
+    int error = -EIO;
+    bool actualWorker = false, done = false;
+    std::exception_ptr failure;
+    std::mutex mutex;
+    std::condition_variable completed;
+};
+
+// The native client is held on its fixture control socket with no RPC in
+// flight. Use its real registered microthread for this internal observation,
+// so accepted work belongs to the same Thread as the selected description.
+// This Call has no wire number, reply, guest entry point or production hook.
+class CountedReadCall final: public Call {
+    std::shared_ptr<CountedReadWork> _work;
+public:
+    explicit CountedReadCall(std::shared_ptr<CountedReadWork> work, dserver_rpc_callhdr_t header = {}):
+        Call(work->thread, Address(), &header), _work(std::move(work)) {}
+    Number number() const override { return Number::Invalid; }
+    void processCall() override {
+        try {
+            require(Thread::currentThread().get() == _work->thread.get(),
+                "private read runs on the exact registered client microthread");
+            require(_work->thread->activeCall().get() == this,
+                "private read owns its exact active fixture Call");
+            {
+                const auto before = _work->thread->snapshotBlockingWork();
+                require(before.entries.empty(), "private read has no predecessor native work");
+                _work->acceptedBefore = before.totalAccepted;
+                _work->completedBefore = before.totalCompleted;
+            }
+            // All inputs and results remain in this heap owner while the real
+            // production reader suspends and resumes the client microthread.
+            _work->error = RetainedImageMemoryFixture::read(*_work->process, _work->thread,
+                _work->writer.fd(), _work->image, _work->address, _work->requested, _work->transferred);
+            const auto after = _work->thread->snapshotBlockingWork();
+            require(after.entries.empty() && after.totalAccepted == _work->acceptedBefore + 1 &&
+                after.totalCompleted == _work->completedBefore + 1,
+                "private read completes exactly one actual accepted native worker");
+            _work->actualWorker = true;
+        } catch (...) {
+            _work->failure = std::current_exception();
+        }
+        try {
+            auto active = _work->thread->activeCall();
+            require(active.get() == this, "private read deactivates only its exact fixture Call");
+            _work->thread->deactivateCall(std::move(active));
+        } catch (...) {
+            if (!_work->failure) _work->failure = std::current_exception();
+        }
+        {
+            std::lock_guard lock(_work->mutex);
+            _work->done = true;
+        }
+        _work->completed.notify_one();
+    }
+};
+
+int countedReadOnClient(const std::shared_ptr<Process>& process, const std::shared_ptr<Thread>& thread,
+    int writer, const std::shared_ptr<const RetainedImageMemory>& image, uintptr_t address,
+    size_t requested, size_t& transferred, bool& actualWorker) {
+    auto work = std::make_shared<CountedReadWork>();
+    work->process = process; work->thread = thread; work->image = image;
+    work->writer = FD(fcntl(writer, F_DUPFD_CLOEXEC, 0));
+    require(work->writer.fd() >= 0, "fixture Call independently owns its selected writer");
+    work->address = address; work->requested = requested; work->transferred = transferred;
+    auto call = std::make_shared<CountedReadCall>(work);
+    thread->defer(true);
+    try {
+        require(!thread->isDead() && !thread->activeCall() && !thread->pendingCall(),
+            "held native client has an inactive fixture Call slot");
+        thread->setPendingCall(call);
+        // Queue while deferred: an early worker parks, and undefer supplies
+        // its wake; otherwise this queued item runs after deferral retires.
+        Server::sharedInstance().scheduleThread(thread);
+    } catch (...) {
+        if (thread->pendingCall().get() == call.get()) thread->setPendingCall(nullptr);
+        thread->undefer();
+        throw;
+    }
+    thread->undefer();
+    {
+        std::unique_lock lock(work->mutex);
+        work->completed.wait(lock, [&] { return work->done; });
+    }
+    // Completion notification occurs inside processCall. Fence the actual
+    // scheduler return before releasing its owners or queuing another Call.
+    thread->defer(true);
+    try {
+        require(!thread->activeCall() && !thread->pendingCall(),
+            "completed fixture Call retires before its next admission");
+    } catch (...) {
+        thread->undefer();
+        throw;
+    }
+    thread->undefer();
+    if (work->failure) std::rethrow_exception(work->failure);
+    transferred = work->transferred;
+    actualWorker = work->actualWorker;
+    return work->error;
+}
+
 // Only the held original native child supplies this fixture destination. It
 // is not a guest-memory RPC, import mechanism, or production provider factory.
 void countedReadClient(int control) {
@@ -1129,13 +1242,7 @@ std::string countedReadObserver(const std::shared_ptr<Process>& process,
     require(cursor() == 0, "counted fixture owns a separate initial source cursor");
     bool actualWorker = false;
     auto readInto = [&](uintptr_t address, size_t requested, size_t& count) {
-        int result = -EIO;
-        Thread::kernelSync([&] {
-            require(Thread::currentThread() != nullptr, "private read enters an actual kernel microthread");
-            result = RetainedImageMemoryFixture::read(*process, thread, writer.fd(), image, address, requested, count);
-            actualWorker = true;
-        });
-        return result;
+        return countedReadOnClient(process, thread, writer.fd(), image, address, requested, count, actualWorker);
     };
     size_t full = 97, shortened = 97, zero = 97, eof = 97, fault = 97;
     okay(readInto(destination.address + 64, 6, full), "actual worker full counted delivery");
