@@ -29,6 +29,7 @@ void dtape_task_release(dtape_task_t*);
 
 namespace DarlingServer {
 class StartupFilesystem;
+class SupervisorStandardObservation;
 namespace CodeSigning { struct Image; }
 using EternalID = uint64_t;
 constexpr EternalID EternalIDInvalid = std::numeric_limits<EternalID>::max();

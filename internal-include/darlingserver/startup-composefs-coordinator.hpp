@@ -97,7 +97,10 @@ public:
 	// Optional separate channel for subsequent images of this exact child.
 	// Initial capture must already be configured with the same supervisor.
 	// The initial one-shot channel and its retirement contract are unchanged.
-	int prepareReplacementImageMemory(FD channel, const struct ucred& supervisor);
+	// Metadata observation is an immutable trusted-startup opt-in. The default
+	// retains the existing memory-only protocol without a capability probe.
+	int prepareReplacementImageMemory(FD channel, const struct ucred& supervisor,
+		bool observeStandardDescriptors = false);
 	// Native child half, before its first loader exec. The private readiness
 	// socket must be above the standard slots. Receive atomically CLOEXEC,
 	// remap all three endpoints collision-safely, and acknowledge installation.

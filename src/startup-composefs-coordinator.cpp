@@ -857,7 +857,8 @@ int StartupComposefsChild::prepareImageMemory(FD channel, const struct ucred& su
 	return 0;
 }
 
-int StartupComposefsChild::prepareReplacementImageMemory(FD channel, const struct ucred& supervisor) {
+int StartupComposefsChild::prepareReplacementImageMemory(FD channel, const struct ucred& supervisor,
+	bool observeStandardDescriptors) {
 	if (_pidfd < 0) return -ENOENT;
 	auto refuse = [&](int error) { retire(); return error; };
 	if (_replacementImageMemoryCapture) return refuse(-EBUSY);
@@ -874,7 +875,7 @@ int StartupComposefsChild::prepareReplacementImageMemory(FD channel, const struc
 	if (ready < 0) return refuse(-errno);
 	if (ready || lifetime.revents) return refuse(-ESRCH);
 	if (int error = ReplacementImageMemoryCapture::prepare(_process, std::move(channel), supervisor,
-		_replacementImageMemoryCapture)) return refuse(error);
+		_replacementImageMemoryCapture, observeStandardDescriptors)) return refuse(error);
 	return 0;
 }
 

@@ -28,6 +28,7 @@
 #include <darlingserver/iosurface.hpp>
 #include <darlingserver/readable-object.hpp>
 #include <darlingserver/retained-image-memory.hpp>
+#include <darlingserver/supervisor-standard-observation.hpp>
 #include <darlingserver/exec-startup.h>
 #include <darlingserver/config.hpp>
 #include <kern/cs_blobs.h>
@@ -803,6 +804,20 @@ int DarlingServer::Process::_selectedExecStartupStatusLocked(const PreparedExec&
 		*selected.credentialPlan, selected.startup->disposition);
 };
 
+int DarlingServer::Process::_selectedExecStandardObservationStatusLocked(const PreparedExec& selected) const {
+	const auto& observed = selected.admittedSupervisorStandards;
+	const auto& lifetime = selected.admittedSupervisorLifetime;
+	// The trusted startup option is immutable on the retained capture owner.
+	// Memory-only startup keeps its existing ordinary completion behavior.
+	if (!_replacementImageMemoryCapture || !_replacementImageMemoryCapture->standardObservationEnabled())
+		return observed || lifetime ? -ESTALE : 0;
+	if (!observed || !lifetime) return -EPROTO;
+	if (_pidfd != lifetime || !observed->matches(_replacementImageMemoryCapture, _imageMemory,
+		{3, id(), eternalID(), _execImageSequence, selected.attempt, dserver_exec_startup_admit, 0}))
+		return -ESTALE;
+	return 0;
+};
+
 int DarlingServer::Process::_selectedExecCompletionStatusLocked(ExecAttemptID attempt) const {
 	const auto& selected = _activeSelectedExec;
 	if (!_hasSelectedStartupFilesystemLocked() || !selected || selected->attempt != attempt ||
@@ -814,6 +829,7 @@ int DarlingServer::Process::_selectedExecCompletionStatusLocked(ExecAttemptID at
 	if (int error = _selectedExecStartupStatusLocked(*selected)) return error;
 	if (!selected->admittedStandardDescriptors->matches(selected->session, eternalID(),
 		selected->session->attachment, _execImageSequence, attempt)) return -ESTALE;
+	if (int error = _selectedExecStandardObservationStatusLocked(*selected)) return error;
 	const auto& metadata = selected->executable->metadata();
 	const auto& plan = *selected->credentialPlan;
 	// This route still admits ordinary execution only. Keeping metadata and a
@@ -1121,6 +1137,9 @@ int DarlingServer::Process::_execStartupStatusLocked(const std::shared_ptr<Threa
 			_execImageSequence != attempt || _activeExecImage != selected->image) return -ESTALE;
 		if (!_execReplacementReady) return -EBUSY;
 		if (!selected->startup) return -EPROTO;
+		if (selected->startupAdmitted) {
+			if (int error = _selectedExecStandardObservationStatusLocked(*selected)) return error;
+		}
 	} else return -EINVAL;
 	if (!_imageMemory || !_imageMemory->matches(processIdentity, _execImageSequence)) return -ESTALE;
 	if (selected->startup) {
@@ -1165,10 +1184,17 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		std::shared_ptr<ExecStartup> candidate;
 		std::shared_ptr<const Filesystem::ExecStandardDescriptors> expectedStandards;
 		std::shared_ptr<Filesystem::ExecStandardDescriptors> standards;
+		std::shared_ptr<ReplacementImageMemoryCapture> capture;
+		std::shared_ptr<FD> lifetime, expectedSupervisorLifetime;
+		std::shared_ptr<const RetainedImageMemory> imageMemory;
+		std::shared_ptr<const SupervisorStandardObservation> expectedSupervisorStandards, supervisorStandards;
+		std::shared_ptr<Filesystem::ExecStandardDescriptors> classifiedSupervisorStandards;
+		SupervisorStandardObservation::Binding supervisorBinding{};
 		FD imageInput, environmentInput;
 		std::array<FD, 3> standardInputs;
 		std::array<uint32_t, 3> standardFlags{};
 		Filesystem::ExecStandardDescriptors::Observation standardObservation{};
+		Filesystem::ExecStandardDescriptors::Observation supervisorObservation{};
 		Filesystem::ReadableObject image, environment;
 		int error = 0;
 	};
@@ -1185,8 +1211,20 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		work->expectedStandards = phase == dserver_exec_startup_bind ?
 			(work->expected ? work->expected->standardDescriptors : nullptr) :
 			work->selected->admittedStandardDescriptors;
+		if (phase == dserver_exec_startup_admit &&
+			_replacementImageMemoryCapture->standardObservationEnabled()) {
+			work->capture = _replacementImageMemoryCapture;
+			work->lifetime = _pidfd;
+			work->imageMemory = _imageMemory;
+			work->expectedSupervisorStandards = work->selected->admittedSupervisorStandards;
+			work->expectedSupervisorLifetime = work->selected->admittedSupervisorLifetime;
+			if (bool(work->expectedSupervisorStandards) != bool(work->expectedSupervisorLifetime)) return -EPROTO;
+			work->supervisorBinding = {3, id(), processIdentity, _execImageSequence, attempt, phase, 0};
+		}
 	}
 	work->standards = std::make_shared<Filesystem::ExecStandardDescriptors>();
+	if (work->capture)
+		work->classifiedSupervisorStandards = std::make_shared<Filesystem::ExecStandardDescriptors>();
 	work->standardFlags = standardFlags;
 	// Take only native descriptor references on this microthread. Object
 	// metadata and type checks belong to the blocking worker below.
@@ -1241,6 +1279,34 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 				if (!work->error) work->candidate->environment =
 					std::make_shared<const Filesystem::ReadableObject>(std::move(work->environment));
 			}
+			if (work->error || !work->capture) return;
+			// The native loader waits in Admit after its format-2 capture. Only
+			// this separately configured channel can issue the bounded sample.
+			// Repeated Admit retains its first receipt instead of resampling.
+			if (work->expectedSupervisorStandards) {
+				work->supervisorStandards = work->expectedSupervisorStandards;
+			} else {
+				work->error = work->capture->observeStandards(work->supervisorBinding,
+					work->imageMemory, work->lifetime->fd(), work->supervisorStandards);
+				if (work->error) return;
+			}
+			if (!work->supervisorStandards || !work->supervisorStandards->matches(
+				work->capture, work->imageMemory, work->supervisorBinding)) {
+				work->error = -ESTALE;
+				return;
+			}
+			const auto& slots = work->supervisorStandards->slots();
+			for (size_t index = 0; index < slots.size(); ++index) {
+				const auto& native = slots[index];
+				auto& observed = work->supervisorObservation.slots[index];
+				observed.open = native.present != 0;
+				observed.descriptorFlags = native.descriptorFlags;
+				observed.statusFlags = static_cast<int>(native.statusFlags);
+				observed.device = static_cast<dev_t>(native.device);
+				observed.inode = static_cast<ino_t>(native.inode);
+				observed.mode = static_cast<mode_t>(native.mode);
+				observed.specialDevice = static_cast<dev_t>(native.specialDevice);
+			}
 		} catch (const std::bad_alloc&) { work->error = -ENOMEM; }
 		catch (const std::system_error& error) { work->error = error.code().value() > 0 ? -error.code().value() : -EIO; }
 		catch (...) { work->error = -EIO; }
@@ -1256,9 +1322,20 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		if (result->selected->startup != result->expected) return -ESTALE;
 		if (phase == dserver_exec_startup_admit &&
 			result->selected->admittedStandardDescriptors != result->expectedStandards) return -ESTALE;
+		if (result->capture && (_replacementImageMemoryCapture != result->capture ||
+			_pidfd != result->lifetime || _imageMemory != result->imageMemory ||
+			result->selected->admittedSupervisorStandards != result->expectedSupervisorStandards ||
+			result->selected->admittedSupervisorLifetime != result->expectedSupervisorLifetime ||
+			!result->supervisorStandards || !result->supervisorStandards->matches(
+				result->capture, result->imageMemory, result->supervisorBinding))) return -ESTALE;
 		if (int error = _execStartupCredentialsLocked(*result->selected)) return error;
 		if (int error = _captureExecStandardDescriptorsLocked(result->standardObservation, attempt,
 			*result->standards)) return error;
+		if (result->capture) {
+			if (int error = _captureExecStandardDescriptorsLocked(result->supervisorObservation, attempt,
+				*result->classifiedSupervisorStandards)) return error;
+			if (!result->classifiedSupervisorStandards->sameObservation(*result->standards)) return -ESTALE;
+		}
 		if (result->expectedStandards && !result->expectedStandards->sameObservation(*result->standards))
 			return -ESTALE;
 		if (!result->expected) {
@@ -1267,6 +1344,10 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		}
 		if (phase == dserver_exec_startup_admit) {
 			if (!result->expectedStandards) result->selected->admittedStandardDescriptors = result->standards;
+			if (result->capture && !result->expectedSupervisorStandards) {
+				result->selected->admittedSupervisorStandards = result->supervisorStandards;
+				result->selected->admittedSupervisorLifetime = result->lifetime;
+			}
 			result->selected->startupAdmitted = true;
 		}
 		runtimeRoot.swap(outputRoot);

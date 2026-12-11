@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Real admission policy and shared Process phase gate, with bounded owner-state
-// fixtures. No selected authority, native slot observation, or IPC reset is
-// manufactured or qualified by these controls.
+// fixtures and the real supervisor channel. Local /proc ownership models a
+// completed capture only; no selected native exec or IPC reset is qualified.
 #include <darlingserver/exec-admission.hpp>
 #include <darlingserver/exec-standard-descriptors.hpp>
 #include <darlingserver/filesystem-process-state.hpp>
+#include <darlingserver/retained-image-memory.hpp>
+#include <darlingserver/supervisor-standard-observation.hpp>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <memory>
 #include <optional>
+#include <sys/syscall.h>
+#include <thread>
+#include <unistd.h>
 
 namespace DarlingServer {
 class Process {
@@ -24,10 +32,19 @@ public:
 		std::optional<dtape_exec_credential_plan_t> credentialPlan;
 		std::shared_ptr<ExecStartup> startup;
 		std::shared_ptr<Filesystem::ProcessState> session;
+		std::shared_ptr<const SupervisorStandardObservation> admittedSupervisorStandards;
+		std::shared_ptr<FD> admittedSupervisorLifetime;
 		ExecAttemptID attempt = 3, imageSequence = 2;
 	};
-	uint64_t eternalID() const { return 17; }
+	std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
+	std::shared_ptr<const RetainedImageMemory> _imageMemory;
+	std::shared_ptr<FD> _pidfd;
+	uint64_t identity = 17, _execImageSequence = 3;
+	pid_t nativeProcess = getpid();
+	uint64_t eternalID() const { return identity; }
+	pid_t id() const { return nativeProcess; }
 	int _selectedExecStartupStatusLocked(const PreparedExec& selected) const;
+	int _selectedExecStandardObservationStatusLocked(const PreparedExec& selected) const;
 
 	// Only binding data is supplied. The actual descriptor classifier is
 	// tested by the filesystem fixture; this creates no native authority.
@@ -48,6 +65,30 @@ public:
 		return result;
 	}
 };
+
+// The phase controls do not run a native replacement. This fixture seeds the
+// already-completed capture cache using a validated owner of this test's own
+// address space. The real authenticated exchange alone constructs its receipt.
+class RetainedImageMemoryFixture {
+public:
+	static std::shared_ptr<const RetainedImageMemory> image(uint64_t process, uint64_t sequence) {
+		FD memory(open("/proc/self/mem", O_WRONLY | O_CLOEXEC));
+		if (RetainedImageMemory::validateMemory(memory.fd())) std::abort();
+		return std::shared_ptr<const RetainedImageMemory>(
+			new RetainedImageMemory(std::move(memory), process, sequence));
+	}
+	static std::shared_ptr<ReplacementImageMemoryCapture> capture(FD channel, bool enabled,
+		const SupervisorStandardObservation::Binding& binding,
+		const std::shared_ptr<const RetainedImageMemory>& image) {
+		auto result = std::shared_ptr<ReplacementImageMemoryCapture>(new ReplacementImageMemoryCapture(
+			binding.nativeProcess, std::move(channel), {getpid(), getuid(), getgid()}, enabled));
+		result->_processIdentity = binding.processIdentity;
+		result->_attempted = true;
+		result->_binding = {2, binding.nativeProcess, binding.processIdentity, binding.imageSequence};
+		result->_image = image;
+		return result;
+	}
+};
 }
 
 #include EXEC_ADMISSION_PROCESS_GATE
@@ -61,6 +102,110 @@ static void check(bool condition, const char* label) {
 static dtape_exec_credential_plan_t ordinaryPlan() {
 	return {{501, 502, 503, 504, 505, 506}, 501, 502, 0755,
 		dtape_exec_credential_policy_ordinary, true};
+}
+
+static void supervisorPhaseControls() {
+	Process process;
+	Process::PreparedExec selected;
+	check(process._selectedExecStandardObservationStatusLocked(selected) == 0,
+		"unconfigured ordinary completion keeps its existing behavior");
+	const SupervisorStandardObservation::Binding binding{
+		3, getpid(), process.eternalID(), process._execImageSequence, selected.attempt,
+		dserver_exec_startup_admit, 0};
+	process._imageMemory = RetainedImageMemoryFixture::image(binding.processIdentity, binding.imageSequence);
+	process._pidfd = std::make_shared<FD>(static_cast<int>(syscall(SYS_pidfd_open, getpid(), 0)));
+	check(process._pidfd->fd() >= 0, "phase fixture retains its actual native process lifetime");
+	process._replacementImageMemoryCapture = RetainedImageMemoryFixture::capture(
+		FD(), false, binding, process._imageMemory);
+	check(process._selectedExecStandardObservationStatusLocked(selected) == 0,
+		"memory-only capture does not acquire a standard-observation requirement");
+
+	int sockets[2];
+	check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) == 0,
+		"phase fixture uses an actual credential-bearing supervisor channel");
+	process._replacementImageMemoryCapture = RetainedImageMemoryFixture::capture(
+		FD(sockets[0]), true, binding, process._imageMemory);
+	check(process._selectedExecStandardObservationStatusLocked(selected) == -EPROTO,
+		"enabled completion cannot accept a missing supervisor receipt");
+	bool exchanged = false;
+	std::thread supervisor([peer = FD(sockets[1]), &exchanged] {
+		std::array<uint8_t, SupervisorStandardObservation::requestSize> request{};
+		if (recv(peer.fd(), request.data(), request.size(), 0) != static_cast<ssize_t>(request.size())) return;
+		std::array<uint8_t, SupervisorStandardObservation::responseSize> response{};
+		std::memcpy(response.data(), request.data(), request.size());
+		// Three canonical closed rows exercise a valid ordinary observation.
+		exchanged = send(peer.fd(), response.data(), response.size(), MSG_NOSIGNAL) ==
+			static_cast<ssize_t>(response.size());
+	});
+	std::shared_ptr<const SupervisorStandardObservation> observed;
+	const int status = process._replacementImageMemoryCapture->observeStandards(binding,
+		process._imageMemory, process._pidfd->fd(), observed);
+	supervisor.join();
+	check(exchanged && !status && observed,
+		"real bounded exchange creates the immutable exact-image receipt");
+	selected.admittedSupervisorStandards = observed;
+	check(process._selectedExecStandardObservationStatusLocked(selected) == -EPROTO,
+		"receipt publication requires its retained lifetime owner");
+	selected.admittedSupervisorStandards.reset();
+	selected.admittedSupervisorLifetime = process._pidfd;
+	check(process._selectedExecStandardObservationStatusLocked(selected) == -EPROTO,
+		"lifetime publication alone cannot replace the receipt");
+	selected.admittedSupervisorStandards = observed;
+	check(process._selectedExecStandardObservationStatusLocked(selected) == 0,
+		"completion accepts the exact configured receipt and lifetime pair");
+	std::shared_ptr<const SupervisorStandardObservation> repeated;
+	check(process._replacementImageMemoryCapture->observeStandards(binding, process._imageMemory,
+		process._pidfd->fd(), repeated) == 0 && repeated == observed &&
+		process._selectedExecStandardObservationStatusLocked(selected) == 0,
+		"repeated admission retains the original receipt after its peer has closed");
+
+	for (unsigned field = 0; field < 4; ++field) {
+		if (field == 0) ++process.nativeProcess;
+		else if (field == 1) ++process.identity;
+		else if (field == 2) ++process._execImageSequence;
+		else ++selected.attempt;
+		check(process._selectedExecStandardObservationStatusLocked(selected) == -ESTALE,
+			"accepted receipt cannot move between native process, Process, image or attempt");
+		if (field == 0) --process.nativeProcess;
+		else if (field == 1) --process.identity;
+		else if (field == 2) --process._execImageSequence;
+		else --selected.attempt;
+	}
+	auto capture = process._replacementImageMemoryCapture;
+	process._replacementImageMemoryCapture = RetainedImageMemoryFixture::capture(
+		FD(), true, binding, process._imageMemory);
+	check(process._selectedExecStandardObservationStatusLocked(selected) == -ESTALE,
+		"an equivalent numeric binding cannot substitute another capture capability");
+	process._replacementImageMemoryCapture = RetainedImageMemoryFixture::capture(
+		FD(), false, binding, process._imageMemory);
+	check(process._selectedExecStandardObservationStatusLocked(selected) == -ESTALE,
+		"a published receipt cannot downgrade to a memory-only capture capability");
+	process._replacementImageMemoryCapture = capture;
+	auto image = process._imageMemory;
+	process._imageMemory = RetainedImageMemoryFixture::image(binding.processIdentity, binding.imageSequence);
+	check(process._selectedExecStandardObservationStatusLocked(selected) == -ESTALE,
+		"a second memory owner with identical numeric identity cannot replace the accepted owner");
+	process._imageMemory = image;
+	auto lifetime = process._pidfd;
+	process._pidfd = std::make_shared<FD>(fcntl(lifetime->fd(), F_DUPFD_CLOEXEC, 3));
+	check(process._pidfd->fd() >= 0 && process._selectedExecStandardObservationStatusLocked(selected) == -ESTALE,
+		"a duplicate native lifetime descriptor is still a different phase owner");
+	process._pidfd = lifetime;
+	check(process._selectedExecStandardObservationStatusLocked(selected) == 0 &&
+		selected.admittedSupervisorStandards == observed,
+		"all refusals preserve the original accepted immutable receipt");
+
+	std::weak_ptr<ReplacementImageMemoryCapture> weakCapture = capture;
+	std::weak_ptr<const RetainedImageMemory> weakImage = image;
+	process._replacementImageMemoryCapture.reset();
+	process._imageMemory.reset();
+	capture.reset(); image.reset(); repeated.reset(); observed.reset();
+	check(!weakCapture.expired() && !weakImage.expired(),
+		"the accepted receipt retains its exact capture and memory owners");
+	selected.admittedSupervisorStandards.reset();
+	selected.admittedSupervisorLifetime.reset();
+	check(weakCapture.expired() && weakImage.expired(),
+		"retiring the phase receipt releases its owners without a capture-cache cycle");
 }
 
 int main() {
@@ -149,6 +294,7 @@ int main() {
 	selected.startup->disposition = dserver_exec_startup_restricted;
 	check(process._selectedExecStartupStatusLocked(selected) == -EOPNOTSUPP,
 		"a matching standard snapshot does not satisfy restricted observer requirements");
+	supervisorPhaseControls();
 	std::printf("PASS exec_admission %u controls (no native execution or restricted qualification)\n", checks);
 	return 0;
 }

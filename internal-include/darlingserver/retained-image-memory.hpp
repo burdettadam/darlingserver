@@ -2,6 +2,7 @@
 #define _DARLINGSERVER_RETAINED_IMAGE_MEMORY_HPP_
 
 #include <darlingserver/utility.hpp>
+#include <darlingserver/supervisor-standard-observation.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -57,6 +58,9 @@ private:
 		const CaptureBinding& selected, int lifetimeDescriptor, FD& output);
 	static int exchangeCaptureOnChannel(int channel, const struct ucred& supervisor,
 		const CaptureBinding& selected, int lifetimeDescriptor, FD& output);
+	static int exchangeStandardsOnChannel(int channel, const struct ucred& supervisor,
+		const SupervisorStandardObservation::Binding& selected, int lifetimeDescriptor,
+		SupervisorStandardObservation::Slots& output, bool& exchangeStarted);
 
 public:
 	~RetainedImageMemory() = default;
@@ -96,26 +100,41 @@ public:
 // It is bound to the accepted initial owner before Process publication. Each
 // successful replacement obtains a fresh kernel owner; an old owner is never
 // relabelled, and no guest request can supply this channel or a memory FD.
-class ReplacementImageMemoryCapture {
+class ReplacementImageMemoryCapture: public std::enable_shared_from_this<ReplacementImageMemoryCapture> {
 	friend class StartupComposefsChild;
 	friend class Process;
+	friend class RetainedImageMemoryFixture;
 	std::mutex _mutex;
 	const pid_t _nativeProcess;
 	FD _channel;
 	const struct ucred _supervisor;
+	const bool _standardObservationEnabled;
 	uint64_t _processIdentity = 0;
 	bool _attempted = false;
 	int _error = 0;
+	// Transport retirement is independent of a completed memory result.
+	int _channelError = 0;
 	RetainedImageMemory::CaptureBinding _binding;
 	std::weak_ptr<const RetainedImageMemory> _image;
-	ReplacementImageMemoryCapture(pid_t process, FD channel, const struct ucred& supervisor):
-		_nativeProcess(process), _channel(std::move(channel)), _supervisor(supervisor) {}
+	bool _standardAttempted = false;
+	SupervisorStandardObservation::Binding _standardBinding;
+	std::weak_ptr<const SupervisorStandardObservation> _standardObservation;
+	ReplacementImageMemoryCapture(pid_t process, FD channel, const struct ucred& supervisor,
+		bool observeStandardDescriptors = false):
+		_nativeProcess(process), _channel(std::move(channel)), _supervisor(supervisor),
+		_standardObservationEnabled(observeStandardDescriptors) {}
 	static int prepare(pid_t process, FD channel, const struct ucred& supervisor,
-		std::shared_ptr<ReplacementImageMemoryCapture>& output);
+		std::shared_ptr<ReplacementImageMemoryCapture>& output, bool observeStandardDescriptors = false);
 	int bindInitial(const std::shared_ptr<const RetainedImageMemory>& image);
 	int capture(const RetainedImageMemory::CaptureBinding& selected, int lifetimeDescriptor,
 		std::shared_ptr<const RetainedImageMemory>& output);
 public:
+	bool standardObservationEnabled() const noexcept { return _standardObservationEnabled; }
+	// Blocking-lane only. A local preflight refusal sends nothing; uncertain
+	// exchanges retire this shared channel for memory and metadata operations.
+	int observeStandards(const SupervisorStandardObservation::Binding& selected,
+		const std::shared_ptr<const RetainedImageMemory>& image, int lifetimeDescriptor,
+		std::shared_ptr<const SupervisorStandardObservation>& output);
 	ReplacementImageMemoryCapture(const ReplacementImageMemoryCapture&) = delete;
 	ReplacementImageMemoryCapture& operator=(const ReplacementImageMemoryCapture&) = delete;
 };

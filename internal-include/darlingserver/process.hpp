@@ -61,6 +61,7 @@ namespace DarlingServer {
 	class StartupFilesystem;
 	class RetainedImageMemory;
 	class ReplacementImageMemoryCapture;
+	class SupervisorStandardObservation;
 	class RetainedImageMemoryFixture;
 	class Call;
 	struct ForkCredentials;
@@ -247,6 +248,11 @@ namespace DarlingServer {
 			uint64_t signingGeneration = 0;
 			std::shared_ptr<const ExecStartup> startup;
 			std::shared_ptr<const Filesystem::ExecStandardDescriptors> admittedStandardDescriptors;
+			// Optional trusted supervisor sample for this exact admitted image.
+			// It retains the capture and memory owners; the native lifetime owner
+			// is kept alongside it. Neither record authorizes restricted startup.
+			std::shared_ptr<const SupervisorStandardObservation> admittedSupervisorStandards;
+			std::shared_ptr<FD> admittedSupervisorLifetime;
 			bool startupAdmitted = false;
 		};
 		// One unconsumed sealed source issued by this selected Process. A new
@@ -260,6 +266,7 @@ namespace DarlingServer {
 		int _selectedExecAdmissionStatusLocked() const;
 		int _selectedExecCompletionStatusLocked(ExecAttemptID attempt) const;
 		int _selectedExecStartupStatusLocked(const PreparedExec& selected) const;
+		int _selectedExecStandardObservationStatusLocked(const PreparedExec& selected) const;
 		int _applySelectedExecCredentialsLocked(ExecAttemptID attempt, bool& publish);
 		int _execStartupStatusLocked(const std::shared_ptr<Thread>& thread, uint64_t processIdentity,
 			ExecAttemptID attempt, uint32_t phase, const std::shared_ptr<PreparedExec>& selected) const;

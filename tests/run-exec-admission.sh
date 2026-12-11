@@ -1,14 +1,16 @@
 #!/bin/sh
-# Bounded admission policy and actual Process phase-validation helper only.
+# Bounded admission policy, actual Process phase gates and native channel owners.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "${1:-$here/..}" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/darling-exec-admission.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 sh "$here/host/extract-static.sh" "$root/src/process.cpp" \
-    DarlingServer::Process::_selectedExecStartupStatusLocked > "$work/process.inc"
+    DarlingServer::Process::_selectedExecStartupStatusLocked \
+    DarlingServer::Process::_selectedExecStandardObservationStatusLocked > "$work/process.inc"
 "${CXX:-c++}" -std=c++17 -g -O1 -Wall -Wextra -Werror -Wno-attributes -Wno-unused-private-field -pthread \
     -I"$root/internal-include" -I"$root/include" -I"$root/duct-tape/include" \
     -DEXEC_ADMISSION_PROCESS_GATE=\""$work/process.inc"\" \
-    "$here/host/exec_admission_test.cpp" -o "$work/test"
+    "$here/host/exec_admission_test.cpp" "$root/src/retained-image-memory.cpp" \
+    "$root/src/utility.cpp" -o "$work/test"
 "$work/test"
