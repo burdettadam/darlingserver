@@ -199,7 +199,8 @@ int exchangeSupervisorPacket(int channel, const struct ucred& supervisor,
 bool validStandardBinding(const SupervisorStandardObservation::Binding& selected) noexcept {
 	return selected.format == 3 && selected.nativeProcess > 0 && selected.processIdentity &&
 		selected.processIdentity != UINT64_MAX && selected.imageSequence && selected.imageSequence == selected.attempt &&
-		selected.phase == dserver_exec_startup_admit && !selected.reserved;
+		(selected.phase == dserver_exec_startup_admit || selected.phase == dserver_exec_startup_confirm) &&
+		!selected.reserved;
 }
 
 uint32_t load32(const uint8_t* bytes) noexcept {
@@ -333,13 +334,15 @@ int InitialImageMemoryCapture::capture(const RetainedImageMemory::CaptureBinding
 }
 
 int ReplacementImageMemoryCapture::prepare(pid_t process, FD channel, const struct ucred& supervisor,
-	std::shared_ptr<ReplacementImageMemoryCapture>& output, bool observeStandardDescriptors) {
-	if (process <= 0) return -EINVAL;
+	std::shared_ptr<ReplacementImageMemoryCapture>& output, bool observeStandardDescriptors,
+	bool disposeStandardDescriptors) {
+	if (process <= 0 || (disposeStandardDescriptors && !observeStandardDescriptors)) return -EINVAL;
 	if (int error = InitialImageMemoryCapture::prepareChannel(channel.fd(), supervisor)) return error;
 	try {
 		if (int error = nonforcingMemoryPolicy()) return error;
 		auto candidate = std::shared_ptr<ReplacementImageMemoryCapture>(
-			new ReplacementImageMemoryCapture(process, std::move(channel), supervisor, observeStandardDescriptors));
+			new ReplacementImageMemoryCapture(process, std::move(channel), supervisor,
+				observeStandardDescriptors, disposeStandardDescriptors));
 		output = std::move(candidate);
 		return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -403,6 +406,8 @@ int ReplacementImageMemoryCapture::observeStandards(const SupervisorStandardObse
 	std::lock_guard lock(_mutex);
 	if (!_standardObservationEnabled) return -EOPNOTSUPP;
 	if (!validStandardBinding(selected)) return -EINVAL;
+	const bool confirm = selected.phase == dserver_exec_startup_confirm;
+	if (confirm && !_standardDispositionEnabled) return -EOPNOTSUPP;
 	if (selected.nativeProcess != _nativeProcess || !_processIdentity || selected.processIdentity != _processIdentity ||
 		!_attempted || _binding.format != 2 || _binding.nativeProcess != selected.nativeProcess ||
 		_binding.processIdentity != selected.processIdentity || _binding.imageSequence != selected.imageSequence)
@@ -415,9 +420,19 @@ int ReplacementImageMemoryCapture::observeStandards(const SupervisorStandardObse
 	if (int error = lifetimeStatus(lifetimeDescriptor)) return error;
 	auto self = weak_from_this().lock();
 	if (!self) return -EINVAL;
-	if (_standardAttempted && selected.imageSequence <= _standardBinding.imageSequence) {
-		if (!SupervisorStandardObservation::sameBinding(selected, _standardBinding)) return -ESTALE;
-		auto accepted = _standardObservation.lock();
+	// Keep the checked prerequisite alive through the blocking exchange and
+	// receipt construction, independently of the caller's retained plan.
+	std::shared_ptr<const SupervisorStandardObservation> before;
+	if (confirm) {
+		before = _standardPhases[0].observation.lock();
+		auto binding = selected;
+		binding.phase = dserver_exec_startup_admit;
+		if (!before || !before->matches(self, image, binding)) return -ESTALE;
+	}
+	auto& phase = _standardPhases[confirm ? 1 : 0];
+	if (phase.attempted && selected.imageSequence <= phase.binding.imageSequence) {
+		if (!SupervisorStandardObservation::sameBinding(selected, phase.binding)) return -ESTALE;
+		auto accepted = phase.observation.lock();
 		if (!accepted || !accepted->matches(self, image, selected)) return -ESTALE;
 		output = std::move(accepted);
 		return 0;
@@ -429,14 +444,14 @@ int ReplacementImageMemoryCapture::observeStandards(const SupervisorStandardObse
 	if (error && !exchangeStarted) return error;
 	// Each completed or uncertain transaction consumes this exact phase tuple.
 	// A lost receipt must never cause a fresh observation of later slot state.
-	_standardAttempted = true;
-	_standardBinding = selected;
-	_standardObservation.reset();
+	phase.attempted = true;
+	phase.binding = selected;
+	phase.observation.reset();
 	if (!error) {
 		try {
 			auto accepted = std::shared_ptr<const SupervisorStandardObservation>(
 				new SupervisorStandardObservation(selected, std::move(slots), std::move(self), image));
-			_standardObservation = accepted;
+			phase.observation = accepted;
 			output = std::move(accepted);
 		} catch (const std::bad_alloc&) { error = -ENOMEM; }
 	}

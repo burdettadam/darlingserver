@@ -640,7 +640,8 @@ void DarlingServer::Call::ExecCancel::processCall() {
 
 void DarlingServer::Call::ExecStartup::processCall() {
 	int code = -ESRCH;
-	uint32_t version = 0, disposition = 0;
+	uint32_t version = 0, disposition = 0, planKind = 0, planMask = 0;
+	std::array<FD, 3> planDescriptors;
 	std::string root;
 	try {
 		if (auto thread = _thread.lock()) {
@@ -650,15 +651,20 @@ void DarlingServer::Call::ExecStartup::processCall() {
 					{{_body.standard_input, _body.standard_output, _body.standard_error}},
 					{{_body.input_flags, _body.output_flags, _body.error_flags}},
 					_body.phase, _body.runtime_root_capacity,
-					version, disposition, root);
+					version, disposition, root, planKind, planMask, planDescriptors);
 		}
 	} catch (const std::bad_alloc&) { code = -ENOMEM; }
 	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
 	catch (...) { code = -EIO; }
 	if (code > 0) code = -EIO;
-	if (code) { version = disposition = 0; root.clear(); }
+	if (code) {
+		version = disposition = planKind = planMask = 0;
+		root.clear();
+		for (auto& descriptor : planDescriptors) descriptor = FD();
+	}
 	_sendReply(code, version, disposition, static_cast<uint32_t>(root.size()),
-		reinterpret_cast<const uint8_t*>(root.data()));
+		reinterpret_cast<const uint8_t*>(root.data()), planKind, planMask,
+		std::move(planDescriptors[0]), std::move(planDescriptors[1]), std::move(planDescriptors[2]));
 };
 
 static_assert(DarlingServer::Filesystem::readonlyDescriptorPathCapacity == DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY);

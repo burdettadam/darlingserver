@@ -99,8 +99,10 @@ public:
 	// The initial one-shot channel and its retirement contract are unchanged.
 	// Metadata observation is an immutable trusted-startup opt-in. The default
 	// retains the existing memory-only protocol without a capability probe.
+	// Ordinary disposition additionally requires a separately observed Confirm
+	// phase. It grants no restricted credential or native-exec-event authority.
 	int prepareReplacementImageMemory(FD channel, const struct ucred& supervisor,
-		bool observeStandardDescriptors = false);
+		bool observeStandardDescriptors = false, bool disposeStandardDescriptors = false);
 	// Native child half, before its first loader exec. The private readiness
 	// socket must be above the standard slots. Receive atomically CLOEXEC,
 	// remap all three endpoints collision-safely, and acknowledge installation.

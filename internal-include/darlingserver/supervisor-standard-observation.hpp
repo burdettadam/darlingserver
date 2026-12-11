@@ -13,10 +13,11 @@ class RetainedImageMemory;
 class ReplacementImageMemoryCapture;
 
 // Metadata returned by the already-configured native startup supervisor for
-// one exact admitted image. This retains its private capture capability and
+// one exact image and phase. This retains its private capture capability and
 // memory owner; labels or copied metadata cannot construct another receipt.
-// It is an observation, not proof of descriptor-table quiescence or authority
-// to repair slots, reset observers, or admit restricted credentials.
+// Separate Admit and Confirm observations may surround an ordinary owned plan.
+// Neither proves descriptor-table quiescence or authorizes restricted repair,
+// observer reset, or a credential transition.
 class SupervisorStandardObservation final {
 	friend class ReplacementImageMemoryCapture;
 public:

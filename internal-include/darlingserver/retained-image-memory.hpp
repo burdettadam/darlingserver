@@ -109,6 +109,7 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 	FD _channel;
 	const struct ucred _supervisor;
 	const bool _standardObservationEnabled;
+	const bool _standardDispositionEnabled;
 	uint64_t _processIdentity = 0;
 	bool _attempted = false;
 	int _error = 0;
@@ -116,20 +117,28 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 	int _channelError = 0;
 	RetainedImageMemory::CaptureBinding _binding;
 	std::weak_ptr<const RetainedImageMemory> _image;
-	bool _standardAttempted = false;
-	SupervisorStandardObservation::Binding _standardBinding;
-	std::weak_ptr<const SupervisorStandardObservation> _standardObservation;
+	struct StandardPhase {
+		bool attempted = false;
+		SupervisorStandardObservation::Binding binding;
+		std::weak_ptr<const SupervisorStandardObservation> observation;
+	};
+	// Admit and Confirm each consume one exact tuple. Neither phase may
+	// resample after its receipt expires or replace the other phase's cache.
+	std::array<StandardPhase, 2> _standardPhases;
 	ReplacementImageMemoryCapture(pid_t process, FD channel, const struct ucred& supervisor,
-		bool observeStandardDescriptors = false):
+		bool observeStandardDescriptors = false, bool disposeStandardDescriptors = false):
 		_nativeProcess(process), _channel(std::move(channel)), _supervisor(supervisor),
-		_standardObservationEnabled(observeStandardDescriptors) {}
+		_standardObservationEnabled(observeStandardDescriptors),
+		_standardDispositionEnabled(disposeStandardDescriptors) {}
 	static int prepare(pid_t process, FD channel, const struct ucred& supervisor,
-		std::shared_ptr<ReplacementImageMemoryCapture>& output, bool observeStandardDescriptors = false);
+		std::shared_ptr<ReplacementImageMemoryCapture>& output, bool observeStandardDescriptors = false,
+		bool disposeStandardDescriptors = false);
 	int bindInitial(const std::shared_ptr<const RetainedImageMemory>& image);
 	int capture(const RetainedImageMemory::CaptureBinding& selected, int lifetimeDescriptor,
 		std::shared_ptr<const RetainedImageMemory>& output);
 public:
 	bool standardObservationEnabled() const noexcept { return _standardObservationEnabled; }
+	bool standardDispositionEnabled() const noexcept { return _standardDispositionEnabled; }
 	// Blocking-lane only. A local preflight refusal sends nothing; uncertain
 	// exchanges retire this shared channel for memory and metadata operations.
 	int observeStandards(const SupervisorStandardObservation::Binding& selected,

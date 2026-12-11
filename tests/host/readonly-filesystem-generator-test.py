@@ -63,15 +63,20 @@ class GeneratorControls(unittest.TestCase):
             ('runtime_root_capacity', 'uint32_t'),
         ], [('contract_version', 'uint32_t'), ('disposition', 'uint32_t'),
             ('runtime_root_length', 'uint32_t'),
-            ('runtime_root', '@bytes[4096]', 'runtime_root_length', 'runtime_root_capacity')],
+            ('runtime_root', '@bytes[4096]', 'runtime_root_length', 'runtime_root_capacity'),
+            ('standard_plan_kind', 'uint32_t'), ('standard_plan_mask', 'uint32_t'),
+            ('plan_input', '@optional_fd'), ('plan_output', '@optional_fd'),
+            ('plan_error', '@optional_fd')],
             scope['BOUNDED_CALL'] | scope['CALLER_FD_SEND_ERRORS']))
         self.assertIn('dserver_callnum_exec_startup = 162U,', header)
 
-    def test_optional_rights_require_bounded_request_fields(self):
+    def test_optional_rights_require_bounded_fields(self):
         self.validate([('maybe', '@optional_fd')])
+        self.validate([], [('maybe', '@optional_fd')], scope['BOUNDED_CALL'])
         for request, reply, flags in [
                 ([('maybe', '@optional_fd')], [], 0),
-                ([], [('maybe', '@optional_fd')], scope['BOUNDED_CALL']),
+                ([], [('maybe', '@optional_fd')], 0),
+                ([], [('maybe', '@optional_fd', 'int32_t')], scope['BOUNDED_CALL']),
                 ([('maybe', '@optional_fd', 'int32_t')], [], scope['BOUNDED_CALL'])]:
             with self.subTest(request=request, reply=reply, flags=flags), self.assertRaises(ValueError):
                 self.validate(request, reply, flags)
@@ -395,13 +400,13 @@ class GeneratorControls(unittest.TestCase):
 
     def test_atomic_descriptor_receive_is_scoped_to_bounded_descriptor_outputs(self):
         for name in ('readonly_filesystem_open', 'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_open_cwd',
-                     'readonly_filesystem_open_path', 'readonly_filesystem_open_at', 'readonly_filesystem_prepare_exec'):
+                     'readonly_filesystem_open_path', 'readonly_filesystem_open_at', 'readonly_filesystem_prepare_exec', 'exec_startup'):
             block = library.split('int dserver_rpc_explicit_' + name + '(', 1)[1].split('\n};', 1)[0]
             self.assertIn('#ifdef dserver_rpc_hooks_receive_message_cloexec', block)
             self.assertIn('dserver_rpc_hooks_receive_message_cloexec(server_socket,', block)
             self.assertIn('return dserver_rpc_hooks_get_unsupported_status();', block)
         # No legacy wrapper silently adopts a different descriptor flag policy.
-        self.assertEqual(library.count('dserver_rpc_hooks_receive_message_cloexec(server_socket,'), 7)
+        self.assertEqual(library.count('dserver_rpc_hooks_receive_message_cloexec(server_socket,'), 8)
 
     def test_native_pipe_reply_owns_both_descriptors_before_allocation(self):
         block = internal.split('class Call::NativePipeCreate:', 1)[1].split('\n\tclass Call::', 1)[0]

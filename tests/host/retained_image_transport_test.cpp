@@ -43,9 +43,9 @@ public:
 		return std::shared_ptr<const RetainedImageMemory>(new RetainedImageMemory(std::move(memory), identity, sequence));
 	}
 	static std::shared_ptr<ReplacementImageMemoryCapture> replacement(FD channel, const ucred& peer,
-		bool enabled, const std::shared_ptr<const RetainedImageMemory>& initial) {
+		bool enabled, const std::shared_ptr<const RetainedImageMemory>& initial, bool disposition = false) {
 		auto owner = std::shared_ptr<ReplacementImageMemoryCapture>(
-			new ReplacementImageMemoryCapture(getpid(), std::move(channel), peer, enabled));
+			new ReplacementImageMemoryCapture(getpid(), std::move(channel), peer, enabled, disposition));
 		if (owner->bindInitial(initial)) throw std::runtime_error("fixture initial binding");
 		return owner;
 	}
@@ -210,8 +210,8 @@ struct OwnerFixture {
 		FD(fcntl(memory.fd(), F_DUPFD_CLOEXEC, 3)), binding().processIdentity, 0);
 	std::shared_ptr<ReplacementImageMemoryCapture> owner;
 	std::shared_ptr<const RetainedImageMemory> image;
-	explicit OwnerFixture(bool enabled = true): owner(RetainedImageMemoryFixture::replacement(
-		std::move(pair.client), supervisor(), enabled, initial)) {}
+	explicit OwnerFixture(bool enabled = true, bool disposition = false): owner(RetainedImageMemoryFixture::replacement(
+		std::move(pair.client), supervisor(), enabled, initial, disposition)) {}
 	void capture() {
 		auto selected = memoryBinding(2); bool served = false;
 		std::thread broker([&] { served = receiveExact(pair.peer.fd(), &selected, sizeof(selected)) &&
@@ -304,6 +304,101 @@ void retiredLifetime() {
 	broker.join(); require(served && error == -ESRCH && !output && RetainedImageMemoryFixture::retired(*fixture.owner),
 		"lifetime readiness during an outstanding exchange retires the channel");
 }
+
+std::shared_ptr<const Observation> observePhase(OwnerFixture& fixture, const Binding& selected,
+	const Slots& slots) {
+	auto expected = requestBytes(selected);
+	auto response = replyBytes(selected, slots);
+	bool served = false;
+	std::thread broker([&] {
+		served = receiveExact(fixture.pair.peer.fd(), expected.data(), expected.size()) &&
+			sendReply(fixture.pair.peer.fd(), response.data(), 160);
+	});
+	std::shared_ptr<const Observation> result;
+	int error = fixture.owner->observeStandards(selected, fixture.image, fixture.live.fd(), result);
+	broker.join();
+	require(served && !error && result && result->matches(fixture.owner, fixture.image, selected),
+		"each phase obtains its own exact native-channel receipt");
+	return result;
+}
+
+void confirmationPrerequisites() {
+	auto confirm = binding(); confirm.phase = dserver_exec_startup_confirm;
+	OwnerFixture observationOnly; observationOnly.capture();
+	std::shared_ptr<const Observation> output;
+	require(!observationOnly.owner->standardDispositionEnabled() &&
+		observationOnly.owner->observeStandards(confirm, observationOnly.image, observationOnly.live.fd(), output) == -EOPNOTSUPP &&
+		!output && noPacket(observationOnly.pair.peer.fd()), "observe-only startup cannot issue Confirm");
+	OwnerFixture disposition(true, true); disposition.capture();
+	require(disposition.owner->standardDispositionEnabled() &&
+		disposition.owner->observeStandards(confirm, disposition.image, disposition.live.fd(), output) == -ESTALE &&
+		!output && noPacket(disposition.pair.peer.fd()) && !RetainedImageMemoryFixture::retired(*disposition.owner),
+		"Confirm before a completed Admit sends nothing and preserves the channel");
+	observePhase(disposition, binding(), rows()).reset();
+	require(disposition.owner->observeStandards(confirm, disposition.image, disposition.live.fd(), output) == -ESTALE &&
+		!output && noPacket(disposition.pair.peer.fd()), "expired Admit cannot authorize a fresh Confirm");
+}
+
+void confirmationCache() {
+	OwnerFixture fixture(true, true); fixture.capture();
+	auto before = observePhase(fixture, binding(), rows());
+	auto confirm = binding(); confirm.phase = dserver_exec_startup_confirm;
+	Slots changed{};
+	// The transport preserves observed facts. Process owns comparison to the
+	// accepted ordinary plan, so changed rows must not be silently copied from Admit.
+	auto after = observePhase(fixture, confirm, changed);
+	require(before != after && equal(before->slots(), rows()) && equal(after->slots(), changed),
+		"Confirm has an independent response and leaves the Admit receipt immutable");
+	std::shared_ptr<const Observation> repeated;
+	require(fixture.owner->observeStandards(binding(), fixture.image, fixture.live.fd(), repeated) == 0 && repeated == before,
+		"Admit can retrieve its original receipt after Confirm");
+	require(fixture.owner->observeStandards(confirm, fixture.image, fixture.live.fd(), repeated) == 0 && repeated == after &&
+		noPacket(fixture.pair.peer.fd()), "Confirm repeats return the exact accepted receipt without resampling");
+	std::weak_ptr<const Observation> retired = after; after.reset(); repeated.reset();
+	require(retired.expired() && fixture.owner->observeStandards(confirm, fixture.image, fixture.live.fd(), repeated) == -ESTALE &&
+		!repeated && noPacket(fixture.pair.peer.fd()), "expired Confirm is consumed independently of live Admit");
+}
+
+void confirmationFailure() {
+	OwnerFixture fixture(true, true); fixture.capture();
+	auto before = observePhase(fixture, binding(), rows());
+	auto confirm = binding(); confirm.phase = dserver_exec_startup_confirm;
+	auto expected = requestBytes(confirm); auto response = replyBytes(confirm, rows());
+	response[32] = dserver_exec_startup_admit;
+	bool served = false;
+	std::thread broker([&] {
+		served = receiveExact(fixture.pair.peer.fd(), expected.data(), expected.size()) &&
+			sendReply(fixture.pair.peer.fd(), response.data(), 160);
+	});
+	std::shared_ptr<const Observation> output;
+	int error = fixture.owner->observeStandards(confirm, fixture.image, fixture.live.fd(), output);
+	broker.join();
+	require(served && error == -EPROTO && !output && RetainedImageMemoryFixture::retired(*fixture.owner) &&
+		before->matches(fixture.owner, fixture.image, binding()), "wrong-phase Confirm retires transport without rewriting Admit");
+	std::shared_ptr<const RetainedImageMemory> memory;
+	require(!RetainedImageMemoryFixture::capture(fixture.owner, memoryBinding(2), fixture.live.fd(), memory) &&
+		memory == fixture.image, "failed Confirm preserves the original successful memory owner");
+}
+
+void confirmationPrerequisiteLifetime() {
+	OwnerFixture fixture(true, true); fixture.capture();
+	auto before = observePhase(fixture, binding(), rows());
+	std::weak_ptr<const Observation> retained = before;
+	auto confirm = binding(); confirm.phase = dserver_exec_startup_confirm;
+	auto expected = requestBytes(confirm); auto response = replyBytes(confirm, rows());
+	std::shared_ptr<const Observation> after;
+	int error = -1;
+	std::thread caller([&] {
+		error = fixture.owner->observeStandards(confirm, fixture.image, fixture.live.fd(), after);
+	});
+	const bool requested = receiveExact(fixture.pair.peer.fd(), expected.data(), expected.size());
+	before.reset();
+	const bool pinned = !retained.expired();
+	const bool replied = sendReply(fixture.pair.peer.fd(), response.data(), 160);
+	caller.join();
+	require(requested && pinned && replied && !error && after && retained.expired(),
+		"Confirm pins Admit until completion without adding a cache ownership cycle");
+}
 }
 
 int main() {
@@ -332,6 +427,10 @@ int main() {
 		control("default-off provisioning and local owner refusals", ownerRefusals);
 		control("uncertain metadata failure poisons shared transport", terminalFailure);
 		control("outstanding exchange lifetime retirement", retiredLifetime);
+		control("Confirm requires trusted opt-in and live Admit", confirmationPrerequisites);
+		control("separate immutable Admit and Confirm caches", confirmationCache);
+		control("failed Confirm retires channel but preserves prior owners", confirmationFailure);
+		control("Confirm retains Admit throughout its blocking exchange", confirmationPrerequisiteLifetime);
 		std::cout << controls << " retained-image native transport controls passed\n";
 		return 0;
 	} catch (const std::exception& error) { std::cerr << "FAIL " << error.what() << '\n'; return 1; }

@@ -4,7 +4,9 @@
 // completed capture only; no selected native exec or IPC reset is qualified.
 #include <darlingserver/exec-admission.hpp>
 #include <darlingserver/exec-standard-descriptors.hpp>
+#include <darlingserver/exec-standard-plan.hpp>
 #include <darlingserver/filesystem-process-state.hpp>
+#include <darlingserver/native-pipe.hpp>
 #include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/supervisor-standard-observation.hpp>
 #include <array>
@@ -28,12 +30,22 @@ public:
 		uint32_t version = DSERVER_EXEC_STARTUP_CONTRACT_VERSION;
 		uint32_t disposition = dserver_exec_startup_ordinary_restore;
 	};
+	struct ExecStandardConfirmation {
+		std::shared_ptr<const ExecStandardPlan> plan;
+		std::shared_ptr<const Filesystem::ExecStandardDescriptors> standards;
+		std::shared_ptr<const SupervisorStandardObservation> supervisor;
+		std::shared_ptr<FD> lifetime;
+	};
 	struct PreparedExec {
 		std::optional<dtape_exec_credential_plan_t> credentialPlan;
 		std::shared_ptr<ExecStartup> startup;
 		std::shared_ptr<Filesystem::ProcessState> session;
 		std::shared_ptr<const SupervisorStandardObservation> admittedSupervisorStandards;
 		std::shared_ptr<FD> admittedSupervisorLifetime;
+		std::shared_ptr<const Filesystem::ExecStandardDescriptors> admittedStandardDescriptors;
+		std::shared_ptr<const ExecStandardPlan> standardPlan;
+		std::shared_ptr<const ExecStandardConfirmation> standardConfirmation;
+		bool startupAdmitted = false;
 		ExecAttemptID attempt = 3, imageSequence = 2;
 	};
 	std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
@@ -45,6 +57,7 @@ public:
 	pid_t id() const { return nativeProcess; }
 	int _selectedExecStartupStatusLocked(const PreparedExec& selected) const;
 	int _selectedExecStandardObservationStatusLocked(const PreparedExec& selected) const;
+	int _selectedExecStandardPlanStatusLocked(const PreparedExec& selected, bool requireConfirmation) const;
 
 	// Only binding data is supplied. The actual descriptor classifier is
 	// tested by the filesystem fixture; this creates no native authority.
@@ -52,6 +65,9 @@ public:
 		auto result = std::make_shared<Filesystem::ProcessState>();
 		result->attachment = attachment;
 		return result;
+	}
+	static void setAttachment(const std::shared_ptr<Filesystem::ProcessState>& session, uint64_t attachment) {
+		session->attachment = attachment;
 	}
 	static std::shared_ptr<const Filesystem::ExecStandardDescriptors> snapshot(
 		const std::shared_ptr<Filesystem::ProcessState>& session, uint64_t process,
@@ -63,6 +79,41 @@ public:
 		result->_image = image;
 		result->_attempt = attempt;
 		return result;
+	}
+	static std::shared_ptr<Filesystem::ExecStandardDescriptors> pipeSnapshot(
+		const std::shared_ptr<Filesystem::ProcessState>& session, uint64_t process,
+		uint64_t image, uint64_t attempt, const Filesystem::ExecStandardDescriptors::Observation& observed,
+		const std::shared_ptr<NativePipe>& pipe) {
+		auto result = std::make_shared<Filesystem::ExecStandardDescriptors>();
+		result->_session = session;
+		result->_process = process;
+		result->_attachment = session->attachment;
+		result->_image = image;
+		result->_attempt = attempt;
+		for (size_t index = 0; index < result->_slots.size(); ++index) {
+			auto& slot = result->_slots[index];
+			slot.native = observed.slots[index];
+			if (!slot.native.open) continue;
+			if (!pipe->matches(slot.native.device, slot.native.inode)) std::abort();
+			slot.kind = Filesystem::ExecStandardDescriptors::Kind::NativePipe;
+			slot.nativePipe = pipe;
+			slot.access = (slot.native.statusFlags & O_ACCMODE) == O_RDONLY ?
+				NativePipe::readAccess : NativePipe::writeAccess;
+			slot.serial = index + 1;
+		}
+		return result;
+	}
+	static void changeSlot(Filesystem::ExecStandardDescriptors& snapshot, size_t index,
+		Filesystem::ExecStandardDescriptors::Kind kind, uint32_t flags) {
+		snapshot._slots[index].kind = kind;
+		snapshot._slots[index].native.descriptorFlags = flags;
+	}
+	static std::shared_ptr<const ExecStandardPlan> preservePlan(
+		std::shared_ptr<const Filesystem::ExecStandardDescriptors> standards,
+		std::shared_ptr<const SupervisorStandardObservation> supervisor, std::shared_ptr<FD> lifetime,
+		std::array<FD, 3> sources) {
+		return std::shared_ptr<const ExecStandardPlan>(new ExecStandardPlan(std::move(standards),
+			std::move(supervisor), std::move(lifetime), std::move(sources)));
 	}
 };
 
@@ -79,9 +130,9 @@ public:
 	}
 	static std::shared_ptr<ReplacementImageMemoryCapture> capture(FD channel, bool enabled,
 		const SupervisorStandardObservation::Binding& binding,
-		const std::shared_ptr<const RetainedImageMemory>& image) {
+		const std::shared_ptr<const RetainedImageMemory>& image, bool disposition = false) {
 		auto result = std::shared_ptr<ReplacementImageMemoryCapture>(new ReplacementImageMemoryCapture(
-			binding.nativeProcess, std::move(channel), {getpid(), getuid(), getgid()}, enabled));
+			binding.nativeProcess, std::move(channel), {getpid(), getuid(), getgid()}, enabled, disposition));
 		result->_processIdentity = binding.processIdentity;
 		result->_attempted = true;
 		result->_binding = {2, binding.nativeProcess, binding.processIdentity, binding.imageSequence};
@@ -208,6 +259,173 @@ static void supervisorPhaseControls() {
 		"retiring the phase receipt releases its owners without a capture-cache cycle");
 }
 
+static void standardDispositionControls() {
+	Process process;
+	Process::PreparedExec selected;
+	selected.session = Process::session(12);
+	check(process._selectedExecStandardPlanStatusLocked(selected, true) == 0,
+		"unconfigured completion does not gain a standard disposition requirement");
+	const SupervisorStandardObservation::Binding admitBinding{
+		3, getpid(), process.eternalID(), process._execImageSequence, selected.attempt,
+		dserver_exec_startup_admit, 0};
+	auto confirmBinding = admitBinding;
+	confirmBinding.phase = dserver_exec_startup_confirm;
+	process._imageMemory = RetainedImageMemoryFixture::image(admitBinding.processIdentity, admitBinding.imageSequence);
+	process._pidfd = std::make_shared<FD>(static_cast<int>(syscall(SYS_pidfd_open, getpid(), 0)));
+	check(process._pidfd->fd() >= 0, "disposition fixture retains its actual native lifetime");
+	FD reader, writer;
+	auto pipe = NativePipe::create(reader, writer);
+	auto duplicateInputs = [&] {
+		std::array<FD, 3> descriptors;
+		descriptors[0] = FD(fcntl(reader.fd(), F_DUPFD_CLOEXEC, 3));
+		descriptors[1] = FD(fcntl(writer.fd(), F_DUPFD_CLOEXEC, 3));
+		if (descriptors[0].fd() < 3 || descriptors[1].fd() < 3) std::abort();
+		return descriptors;
+	};
+	auto inputs = duplicateInputs();
+	Filesystem::ExecStandardDescriptors::Observation observed;
+	check(Filesystem::ExecStandardDescriptors::observe(inputs, {}, observed) == 0,
+		"native input inspection observes two actual pipe objects and a closed slot");
+	selected.admittedStandardDescriptors = Process::pipeSnapshot(selected.session, process.eternalID(),
+		process._execImageSequence, selected.attempt, observed, pipe);
+	int sockets[2];
+	check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) == 0,
+		"preservation phases use one actual authenticated native channel");
+	process._replacementImageMemoryCapture = RetainedImageMemoryFixture::capture(
+		FD(sockets[0]), true, admitBinding, process._imageMemory, true);
+	unsigned exchanges = 0;
+	std::thread supervisor([peer = FD(sockets[1]), &observed, &exchanges] {
+		for (uint32_t phase : {uint32_t(dserver_exec_startup_admit), uint32_t(dserver_exec_startup_confirm)}) {
+			std::array<uint8_t, SupervisorStandardObservation::requestSize> request{};
+			if (recv(peer.fd(), request.data(), request.size(), 0) != static_cast<ssize_t>(request.size())) return;
+			SupervisorStandardObservation::Binding binding{};
+			std::memcpy(&binding, request.data(), sizeof(binding));
+			if (binding.phase != phase) return;
+			std::array<uint8_t, SupervisorStandardObservation::responseSize> response{};
+			std::memcpy(response.data(), request.data(), request.size());
+			for (size_t index = 0; index < observed.slots.size(); ++index) {
+				const auto& native = observed.slots[index];
+				const SupervisorStandardObservation::Slot slot{
+					uint32_t(native.open), native.descriptorFlags, uint32_t(native.statusFlags), uint32_t(native.mode),
+					uint64_t(native.device), uint64_t(native.inode), uint64_t(native.specialDevice)};
+				std::memcpy(response.data() + request.size() + index * sizeof(slot), &slot, sizeof(slot));
+			}
+			if (send(peer.fd(), response.data(), response.size(), MSG_NOSIGNAL) !=
+				static_cast<ssize_t>(response.size())) return;
+			++exchanges;
+		}
+	});
+	check(process._replacementImageMemoryCapture->observeStandards(admitBinding, process._imageMemory,
+		process._pidfd->fd(), selected.admittedSupervisorStandards) == 0,
+		"Admit creates the first immutable independent source-bound observation");
+	selected.admittedSupervisorLifetime = process._pidfd;
+	selected.startupAdmitted = true;
+	check(process._selectedExecStandardPlanStatusLocked(selected, false) == -EPROTO,
+		"the opted phase cannot omit its source-owning plan");
+	selected.standardPlan = Process::preservePlan(selected.admittedStandardDescriptors,
+		selected.admittedSupervisorStandards, process._pidfd, std::move(inputs));
+	check(selected.standardPlan->status() == 0 && selected.standardPlan->openMask() == 3 &&
+		process._selectedExecStandardPlanStatusLocked(selected, false) == 0,
+		"an accepted ordinary plan contains exactly the two open sources");
+	check(process._selectedExecStandardPlanStatusLocked(selected, true) == -EPROTO,
+		"completion requires Confirm even after successful Admit and plan issuance");
+	std::array<FD, 3> reply;
+	check(selected.standardPlan->duplicate(reply) == 0 && reply[0].fd() >= 3 && reply[1].fd() >= 3 &&
+		reply[2].fd() == -1 && (fcntl(reply[0].fd(), F_GETFD) & FD_CLOEXEC) &&
+		(fcntl(reply[1].fd(), F_GETFD) & FD_CLOEXEC),
+		"plan reply references stay private and preserve the closed slot");
+	const int originalFlags = fcntl(writer.fd(), F_GETFL);
+	check(originalFlags >= 0 && fcntl(reply[1].fd(), F_SETFL, originalFlags | O_NONBLOCK) == 0 &&
+		(fcntl(writer.fd(), F_GETFL) & O_NONBLOCK),
+		"a reply reference retains the original open-file-description status state");
+	check(fcntl(reply[1].fd(), F_SETFL, originalFlags) == 0,
+		"the native shared-state control restores its original flags before Confirm");
+	const int firstReply = reply[0].fd(), secondReply = reply[1].fd();
+	check(selected.standardPlan->duplicate(reply) == -EBUSY && reply[0].fd() == firstReply &&
+		reply[1].fd() == secondReply && reply[2].fd() == -1,
+		"a nonempty output is preserved instead of partially replaced");
+	for (unsigned variant = 0; variant < 2; ++variant) {
+		auto unsupported = Process::pipeSnapshot(selected.session, process.eternalID(),
+			process._execImageSequence, selected.attempt, observed, pipe);
+		Process::changeSlot(*unsupported, 0, variant ? Filesystem::ExecStandardDescriptors::Kind::NativePipe :
+			Filesystem::ExecStandardDescriptors::Kind::UnsupportedNative, variant ? DSERVER_EXEC_STANDARD_CLOEXEC : 0);
+		auto refused = Process::preservePlan(unsupported, selected.admittedSupervisorStandards,
+			process._pidfd, duplicateInputs());
+		check(refused->status() == -EOPNOTSUPP,
+			"opted preservation refuses unknown native objects and post-exec CLOEXEC aliases");
+	}
+	{
+		auto incomplete = duplicateInputs();
+		incomplete[1] = FD();
+		auto refused = Process::preservePlan(selected.admittedStandardDescriptors,
+			selected.admittedSupervisorStandards, process._pidfd, std::move(incomplete));
+		check(refused->status() == -ESTALE, "an open observation cannot substitute a missing source reference");
+	}
+	auto confirmation = std::make_shared<Process::ExecStandardConfirmation>();
+	confirmation->plan = selected.standardPlan;
+	confirmation->standards = Process::pipeSnapshot(selected.session, process.eternalID(),
+		process._execImageSequence, selected.attempt, observed, pipe);
+	confirmation->lifetime = process._pidfd;
+	check(process._replacementImageMemoryCapture->observeStandards(confirmBinding, process._imageMemory,
+		process._pidfd->fd(), confirmation->supervisor) == 0,
+		"Confirm obtains a separate immutable post-install observation");
+	supervisor.join();
+	check(exchanges == 2 && confirmation->supervisor != selected.admittedSupervisorStandards,
+		"the channel performs one exchange for each phase without replacing Admit");
+	selected.standardConfirmation = confirmation;
+	check(process._selectedExecStandardPlanStatusLocked(selected, true) == 0,
+		"completion accepts an exact plan and matching confirmed phase owner");
+	const auto acceptedConfirmation = confirmation->supervisor;
+	confirmation->supervisor = selected.admittedSupervisorStandards;
+	check(process._selectedExecStandardPlanStatusLocked(selected, true) == -ESTALE,
+		"an Admit receipt cannot stand in for Confirm");
+	confirmation->supervisor = acceptedConfirmation;
+	confirmation->plan = Process::preservePlan(selected.admittedStandardDescriptors,
+		selected.admittedSupervisorStandards, process._pidfd, duplicateInputs());
+	check(process._selectedExecStandardPlanStatusLocked(selected, true) == -ESTALE,
+		"equivalent numeric objects cannot replace the exact confirmed plan owner");
+	confirmation->plan = selected.standardPlan;
+	auto altered = observed;
+	altered.slots[1].statusFlags ^= O_NONBLOCK;
+	confirmation->standards = Process::pipeSnapshot(selected.session, process.eternalID(),
+		process._execImageSequence, selected.attempt, altered, pipe);
+	check(process._selectedExecStandardPlanStatusLocked(selected, true) == -ESTALE,
+		"Confirm cannot replace an admitted slot's native status flags");
+	confirmation->standards = Process::pipeSnapshot(selected.session, process.eternalID(),
+		process._execImageSequence, selected.attempt, observed, pipe);
+	confirmation->lifetime = std::make_shared<FD>(fcntl(process._pidfd->fd(), F_DUPFD_CLOEXEC, 3));
+	check(process._selectedExecStandardPlanStatusLocked(selected, true) == -ESTALE,
+		"Confirm retains the exact accepted native lifetime owner");
+	confirmation->lifetime = process._pidfd;
+	Process::setAttachment(selected.session, 13);
+	check(process._selectedExecStandardPlanStatusLocked(selected, true) == -ESTALE,
+		"a changed filesystem attachment invalidates the plan and its confirmation");
+	Process::setAttachment(selected.session, 12);
+	std::shared_ptr<const SupervisorStandardObservation> repeatedAdmit, repeatedConfirm;
+	check(process._replacementImageMemoryCapture->observeStandards(admitBinding, process._imageMemory,
+		process._pidfd->fd(), repeatedAdmit) == 0 && repeatedAdmit == selected.admittedSupervisorStandards &&
+		process._replacementImageMemoryCapture->observeStandards(confirmBinding, process._imageMemory,
+			process._pidfd->fd(), repeatedConfirm) == 0 && repeatedConfirm == confirmation->supervisor,
+		"accepted phase repeats reuse their separate receipts after the supervisor exits");
+	check(process._selectedExecStandardPlanStatusLocked(selected, true) == 0,
+		"all refusal controls preserve the accepted plan and Confirm state");
+	for (auto& descriptor : reply) descriptor = FD();
+	writer = FD();
+	check(fcntl(reader.fd(), F_SETFL, O_NONBLOCK) == 0, "retirement control uses a nonblocking pipe reader");
+	char byte;
+	errno = 0;
+	check(read(reader.fd(), &byte, 1) == -1 && errno == EAGAIN,
+		"the active attempt alone retains the exact preserved writer");
+	selected.standardPlan.reset();
+	errno = 0;
+	check(read(reader.fd(), &byte, 1) == -1 && errno == EAGAIN,
+		"the immutable confirmation keeps its exact plan alive until attempt retirement");
+	selected.standardConfirmation.reset();
+	confirmation.reset();
+	check(read(reader.fd(), &byte, 1) == 0,
+		"retiring the last attempt owner releases endpoints while provenance snapshots remain");
+}
+
 int main() {
 	const auto plan = ordinaryPlan();
 	auto admission = ExecAdmission::prepare(17, 3, plan);
@@ -295,6 +513,7 @@ int main() {
 	check(process._selectedExecStartupStatusLocked(selected) == -EOPNOTSUPP,
 		"a matching standard snapshot does not satisfy restricted observer requirements");
 	supervisorPhaseControls();
+	standardDispositionControls();
 	std::printf("PASS exec_admission %u controls (no native execution or restricted qualification)\n", checks);
 	return 0;
 }

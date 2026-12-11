@@ -1275,7 +1275,7 @@ calls.append(('readonly_filesystem_access_at', [('directory', '@fd')] + list(_ac
 calls.append(('readonly_filesystem_prepare_exec', list(_path_query),
     [('image_fd', '@fd'), ('image_size', 'uint64_t')], BOUNDED_CALL))
 
-# Selected startup uses the same exact checkout/source for both phases. The
+# Selected startup uses the same exact checkout/source for every phase. The
 # environment descriptor supplies immutable caller data, never image authority.
 calls.append(('exec_startup', [
     ('process_identity', 'uint64_t'), ('exec_attempt', 'uint64_t'),
@@ -1287,7 +1287,10 @@ calls.append(('exec_startup', [
     ('runtime_root_capacity', 'uint32_t'),
 ], [('contract_version', 'uint32_t'), ('disposition', 'uint32_t'),
     ('runtime_root_length', 'uint32_t'),
-    ('runtime_root', '@bytes[4096]', 'runtime_root_length', 'runtime_root_capacity')],
+    ('runtime_root', '@bytes[4096]', 'runtime_root_length', 'runtime_root_capacity'),
+    ('standard_plan_kind', 'uint32_t'), ('standard_plan_mask', 'uint32_t'),
+    ('plan_input', '@optional_fd'), ('plan_output', '@optional_fd'),
+    ('plan_error', '@optional_fd')],
     BOUNDED_CALL | CALLER_FD_SEND_ERRORS))
 
 ALLOWED_PRIVATE_TYPES = [
@@ -1379,10 +1382,10 @@ def validate_calls(definitions):
 			for param in parameters:
 				if param[0] in previous:
 					raise ValueError('Duplicate parameter: ' + param[0])
-				# Optional rights use canonical -1 or dense present indices only
-				# in bounded requests. Reply and legacy ownership stay unchanged.
-				if is_optional_fd(param) and (output or not bounded or len(param) != 2):
-					raise ValueError('Optional descriptors require a bounded request field')
+				# Optional rights use canonical -1 or dense present indices in
+				# bounded messages. Legacy ownership remains unchanged.
+				if is_optional_fd(param) and (not bounded or len(param) != 2):
+					raise ValueError('Optional descriptors require a bounded field')
 				if is_inline_bytes(param):
 					if not bounded or len(param) != (4 if output else 3):
 						raise ValueError('Inline bytes require a bounded call and explicit lengths')
@@ -1669,7 +1672,11 @@ for call in calls:
 		library_source.write("        dserver_rpc_hooks_memcpy(&reply, data, sizeof(reply));\n")
 	if bounded:
 		library_source.write("        if (header.code > 0) return false;\n")
-		library_source.write("        if (received_count != (header.code == 0 ? " + str(len(fd_parameters)) + "U : 0U)) return false;\n")
+		optional_reply_fds = any(is_optional_fd(param) for param in fd_parameters)
+		if optional_reply_fds:
+			library_source.write("        int reply_fd_index = 0;\n")
+		else:
+			library_source.write("        if (received_count != (header.code == 0 ? " + str(len(fd_parameters)) + "U : 0U)) return false;\n")
 		library_source.write("        dserver_rpc_reply_" + call_name + "_t canonical;\n")
 		library_source.write("        dserver_rpc_bounded_clear(&canonical, sizeof(canonical));\n")
 		library_source.write("        canonical.header = header;\n")
@@ -1677,13 +1684,18 @@ for call in calls:
 		for param in call[2]:
 			name = param[0]
 			if is_fd(param):
-				library_source.write("        canonical.body." + name + " = header.code == 0 ? " + str(fd_index) + " : -1;\n")
+				value = str(fd_index)
+				if optional_reply_fds:
+					value = "(reply.body." + name + " == -1 ? -1 : reply_fd_index++)" if is_optional_fd(param) else "reply_fd_index++"
+				library_source.write("        canonical.body." + name + " = header.code == 0 ? " + value + " : -1;\n")
 				fd_index += 1
 			elif is_inline_bytes(param):
 				library_source.write("        if (reply.body." + param[2] + " > " + str(inline_bytes_capacity(param)) + "U) return false;\n")
 				library_source.write("        if (header.code == 0) dserver_rpc_hooks_memcpy(canonical.body." + name + ", reply.body." + name + ", reply.body." + param[2] + ");\n")
 			else:
 				library_source.write("        if (header.code == 0) canonical.body." + name + " = reply.body." + name + ";\n")
+		if optional_reply_fds:
+			library_source.write("        if (received_count != (size_t)reply_fd_index) return false;\n")
 		library_source.write("        return dserver_rpc_bounded_bytes_equal(data, &canonical, sizeof(canonical));\n")
 	elif fd_parameters:
 		library_source.write("        const int32_t indices[] = {" + ", ".join("reply.body." + param[0] for param in fd_parameters) + "};\n")
@@ -1824,7 +1836,7 @@ for call in calls:
 		for param in reply_parameters:
 			if is_inline_bytes(param):
 				internal_header.write("\t\t\tif (resultCode == 0 && (" + param[2] + " > " + str(inline_bytes_capacity(param)) + "U || (" + param[2] + " != 0 && !" + param[0] + "))) throw std::invalid_argument(\"Invalid bounded reply length\"); \\\n")
-			elif is_fd(param):
+			elif is_fd(param) and not is_optional_fd(param):
 				internal_header.write("\t\t\tif (resultCode == 0 && !" + param[0] + ") throw std::invalid_argument(\"Missing bounded reply descriptor\"); \\\n")
 
 	internal_header.write("\t\t\trpcReplyLog.debug() << \"Replying to call #\" << dserver_callnum_" + call_name + " << \" (dserver_callnum_" + call_name + ") from PID \" << _header.pid << \", TID \" << _header.tid << \" with result code \" << resultCode ")
@@ -1855,7 +1867,8 @@ for call in calls:
 
 		if bounded and is_fd(param):
 			internal_header.write("\t\t\treplyStruct->body." + param_name + " = -1; \\\n")
-			internal_header.write("\t\t\tif (resultCode == 0) { \\\n")
+			condition = "resultCode == 0" + (" && " + param_name if is_optional_fd(param) else "")
+			internal_header.write("\t\t\tif (" + condition + ") { \\\n")
 			internal_header.write("\t\t\t\treply.pushDescriptor(" + param_name + ".fd()); \\\n")
 			internal_header.write("\t\t\t\t" + param_name + ".extract(); \\\n")
 			internal_header.write("\t\t\t\treplyStruct->body." + param_name + " = fdIndex++; \\\n")

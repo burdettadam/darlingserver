@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* Existing generated declarations have an always_inline annotation without
@@ -20,6 +21,11 @@
 #pragma GCC diagnostic ignored "-Wattributes"
 #pragma GCC diagnostic ignored "-Wunused-variable"
 #include "rpc_hooks.h"
+static long exec_receive_cloexec(int socket, struct msghdr* message) {
+    long result = recvmsg(socket, message, MSG_CMSG_CLOEXEC);
+    return result < 0 ? -errno : result;
+}
+#define dserver_rpc_hooks_receive_message_cloexec exec_receive_cloexec
 #include RPC_GENERATED_SOURCE
 #pragma GCC diagnostic pop
 #if EXEC_PROTOCOL_V1
@@ -392,8 +398,8 @@ static void privateCarrier(void) {
 
 static void privateImageCarrier(void) {
 #if EXEC_IMAGE_PROTOCOL
-    CHECK(DSERVER_EXEC_PROTOCOL_VERSION == 5,
-        "descriptor handoff, cancellation and standard-slot startup use matched protocol five");
+    CHECK(DSERVER_EXEC_PROTOCOL_VERSION == 6,
+        "descriptor handoff, cancellation and confirmed standard plans use matched protocol six");
     int descriptor = -1;
     char maximum[32];
     snprintf(maximum, sizeof(maximum), "%d", INT_MAX);
@@ -629,10 +635,12 @@ static void startupReplies(void) {
     reply.body.disposition = dserver_exec_startup_ordinary_restore;
     reply.body.runtime_root_length = 15;
     memcpy(reply.body.runtime_root, "/native/runtime", 15);
+    reply.body.plan_input = reply.body.plan_output = reply.body.plan_error = -1;
     uint8_t root[32];
-    uint32_t version, disposition, length;
+    uint32_t version, disposition, length, planKind = 0, planMask = 0;
+    int plan[3] = {-1, -1, -1};
     for (startupStandardMask = 0; startupStandardMask < 8; ++startupStandardMask)
-    for (uint32_t phase = dserver_exec_startup_bind; phase <= dserver_exec_startup_admit; ++phase) {
+    for (uint32_t phase = dserver_exec_startup_bind; phase <= dserver_exec_startup_confirm; ++phase) {
         memset(root, 0xa5, sizeof(root));
         version = disposition = length = 77;
         queueBytes(sockets[1], &reply, sizeof(reply), false);
@@ -642,10 +650,11 @@ static void startupReplies(void) {
             (startupStandardMask & 4) ? image[1] : -1,
             (startupStandardMask & 1) ? DSERVER_EXEC_STANDARD_CLOEXEC : 0, 0,
             (startupStandardMask & 4) ? DSERVER_EXEC_STANDARD_CLOEXEC : 0,
-            phase, sizeof(root), &version, &disposition, &length, root);
+            phase, sizeof(root), &version, &disposition, &length, root, &planKind, &planMask, &plan[0], &plan[1], &plan[2]);
         CHECK(code == 0 && version == DSERVER_EXEC_STARTUP_CONTRACT_VERSION && disposition == dserver_exec_startup_ordinary_restore &&
-            length == 15 && !memcmp(root, "/native/runtime", length) && root[length] == 0xa5,
-            "the actual Bind and Admit wrappers publish only the counted startup root and disposition");
+            length == 15 && !memcmp(root, "/native/runtime", length) && root[length] == 0xa5 &&
+            planKind == 0 && planMask == 0 && plan[0] == -1 && plan[1] == -1 && plan[2] == -1,
+            "all startup phases carry the counted root and canonical absent optional plan");
         drainRequestWithPhase(sockets[1], dserver_callnum_exec_startup,
             2 + !!(startupStandardMask & 1) + !!(startupStandardMask & 2) + !!(startupStandardMask & 4), phase);
     }
@@ -671,6 +680,7 @@ static void startupReplies(void) {
             case 4:
                 invalid.header.code = -ESTALE;
                 memset(&invalid.body, 0, sizeof(invalid.body));
+                invalid.body.plan_input = invalid.body.plan_output = invalid.body.plan_error = -1;
                 expected = -ESTALE; break;
             case 5: invalid.body.runtime_root_length = DSERVER_EXEC_STARTUP_ROOT_CAPACITY + 1; break;
         }
@@ -685,23 +695,23 @@ static void startupReplies(void) {
             (startupStandardMask & 4) ? image[1] : -1,
             (startupStandardMask & 1) ? DSERVER_EXEC_STANDARD_CLOEXEC : 0, 0,
             (startupStandardMask & 4) ? DSERVER_EXEC_STANDARD_CLOEXEC : 0,
-            dserver_exec_startup_admit, sizeof(root), &version, &disposition, &length, root);
+            dserver_exec_startup_admit, sizeof(root), &version, &disposition, &length, root, &planKind, &planMask, &plan[0], &plan[1], &plan[2]);
         CHECK(code == expected && version == 71 && disposition == 72 && length == 73 &&
             !memcmp(root, original, sizeof(root)) && fdCount() == before,
             "startup reply refusal preserves every output and retires unexpected received descriptors");
         drainRequestWithPhase(sockets[1], dserver_callnum_exec_startup, 4, dserver_exec_startup_admit);
     }
     CHECK(dserver_rpc_exec_startup(1, 2, -1, environment[0], -1, -1, -1, 0, 0, 0, dserver_exec_startup_bind,
-            sizeof(root), &version, &disposition, &length, root) == HOOK_BAD_MESSAGE &&
+            sizeof(root), &version, &disposition, &length, root, &planKind, &planMask, &plan[0], &plan[1], &plan[2]) == HOOK_BAD_MESSAGE &&
         dserver_rpc_exec_startup(1, 2, image[0], -1, -1, -1, -1, 0, 0, 0, dserver_exec_startup_bind,
-            sizeof(root), &version, &disposition, &length, root) == HOOK_BAD_MESSAGE &&
+            sizeof(root), &version, &disposition, &length, root, &planKind, &planMask, &plan[0], &plan[1], &plan[2]) == HOOK_BAD_MESSAGE &&
         dserver_rpc_exec_startup(1, 2, image[0], environment[0], -1, -1, -1, 0, 0, 0, dserver_exec_startup_bind,
-            DSERVER_EXEC_STARTUP_ROOT_CAPACITY + 1, &version, &disposition, &length, root) == HOOK_BAD_MESSAGE &&
+            DSERVER_EXEC_STARTUP_ROOT_CAPACITY + 1, &version, &disposition, &length, root, &planKind, &planMask, &plan[0], &plan[1], &plan[2]) == HOOK_BAD_MESSAGE &&
         dserver_rpc_exec_startup(1, 2, image[0], environment[0], -1, -1, -1, 0, 0, 0, dserver_exec_startup_bind,
-            sizeof(root), &version, &disposition, &length, NULL) == HOOK_BAD_MESSAGE,
+            sizeof(root), &version, &disposition, &length, NULL, &planKind, &planMask, &plan[0], &plan[1], &plan[2]) == HOOK_BAD_MESSAGE,
         "invalid startup input descriptors and reply capacities are refused before sending");
     CHECK(dserver_rpc_exec_startup(1, 2, image[0], environment[0], -2, -1, -1, 0, 0, 0,
-            dserver_exec_startup_bind, sizeof(root), &version, &disposition, &length, root) == HOOK_BAD_MESSAGE,
+            dserver_exec_startup_bind, sizeof(root), &version, &disposition, &length, root, &planKind, &planMask, &plan[0], &plan[1], &plan[2]) == HOOK_BAD_MESSAGE,
         "a negative optional value other than minus one refuses before transport");
     CHECK(dserver_exec_standard_descriptor_valid(-1, 0) &&
         dserver_exec_standard_descriptor_valid(0, DSERVER_EXEC_STANDARD_CLOEXEC) &&
@@ -720,6 +730,104 @@ static void startupReplies(void) {
 #endif
 }
 
+#if EXEC_STARTUP_PROTOCOL
+static void queuePlan(int socket, const dserver_rpc_reply_exec_startup_t* reply,
+    const int* rights, size_t count) {
+    if (count > 4) abort();
+    char control[CMSG_SPACE(sizeof(int) * 4)] = {0};
+    struct iovec payload = {(void*)reply, sizeof(*reply)};
+    struct msghdr message = {.msg_iov = &payload, .msg_iovlen = 1};
+    if (count) {
+        message.msg_control = control;
+        message.msg_controllen = CMSG_SPACE(sizeof(int) * count);
+        struct cmsghdr* header = CMSG_FIRSTHDR(&message);
+        header->cmsg_level = SOL_SOCKET; header->cmsg_type = SCM_RIGHTS;
+        header->cmsg_len = CMSG_LEN(sizeof(int) * count);
+        memcpy(CMSG_DATA(header), rights, sizeof(int) * count);
+    }
+    if (sendmsg(socket, &message, 0) != (ssize_t)sizeof(*reply)) abort();
+}
+
+static int callStartupPlan(int image, int environment, uint8_t* root,
+    uint32_t* version, uint32_t* disposition, uint32_t* length,
+    uint32_t* kind, uint32_t* mask, int* input, int* output, int* error) {
+    return dserver_rpc_exec_startup(UINT64_MAX - 1, UINT64_MAX, image, environment,
+        -1, -1, -1, 0, 0, 0, dserver_exec_startup_admit, 32,
+        version, disposition, length, root, kind, mask, input, output, error);
+}
+
+static void startupPlanReplies(void) {
+    int sockets[2], pipes[6];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sockets)) abort();
+    for (unsigned index = 0; index < 3; ++index) if (pipe2(pipes + index * 2, O_CLOEXEC)) abort();
+    hook_socket = sockets[0]; startupStandardMask = 0;
+    const int before = fdCount();
+    dserver_rpc_reply_exec_startup_t reply = {0};
+    reply.header.number = dserver_callnum_exec_startup;
+    reply.body.contract_version = DSERVER_EXEC_STARTUP_CONTRACT_VERSION;
+    reply.body.disposition = dserver_exec_startup_ordinary_restore;
+    reply.body.runtime_root_length = 1; reply.body.runtime_root[0] = '/';
+    reply.body.standard_plan_kind = dserver_exec_standard_plan_preserve;
+    uint8_t root[32]; uint32_t version = 0, disposition = 0, length = 0, kind = 0, mask = 0;
+    int plan[3];
+    for (unsigned selected = 0; selected < 8; ++selected) {
+        reply.body.standard_plan_mask = selected;
+        int rights[3], indices[3], count = 0;
+        for (unsigned index = 0; index < 3; ++index) {
+            indices[index] = (selected & (1U << index)) ? count++ : -1;
+            if (indices[index] >= 0) rights[indices[index]] = pipes[index * 2];
+            plan[index] = -77;
+        }
+        reply.body.plan_input = indices[0]; reply.body.plan_output = indices[1]; reply.body.plan_error = indices[2];
+        queuePlan(sockets[1], &reply, rights, count);
+        int code = callStartupPlan(pipes[0], pipes[2], root, &version, &disposition, &length,
+            &kind, &mask, &plan[0], &plan[1], &plan[2]);
+        bool valid = !code && kind == dserver_exec_standard_plan_preserve && mask == selected;
+        for (unsigned index = 0; index < 3; ++index) {
+            if (!(selected & (1U << index))) { valid &= plan[index] == -1; continue; }
+            struct stat expected, actual;
+            valid &= plan[index] >= 0 && !fstat(pipes[index * 2], &expected) && !fstat(plan[index], &actual) &&
+                expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino &&
+                fcntl(plan[index], F_GETFD) == FD_CLOEXEC;
+            if (plan[index] >= 0) close(plan[index]);
+        }
+        CHECK(valid && fdCount() == before, "all optional reply masks preserve fixed slots and atomically CLOEXEC-owned rights");
+        drainRequestWithPhase(sockets[1], dserver_callnum_exec_startup, 2, dserver_exec_startup_admit);
+    }
+    for (unsigned variant = 0; variant < 6; ++variant) {
+        dserver_rpc_reply_exec_startup_t invalid = reply;
+        invalid.body.plan_input = invalid.body.plan_output = invalid.body.plan_error = -1;
+        int rights[4] = {pipes[0], pipes[2], pipes[4], pipes[0]}; size_t count = 0;
+        switch (variant) {
+            case 0: invalid.body.plan_input = 0; break;
+            case 1: count = 1; break;
+            case 2: invalid.body.plan_input = invalid.body.plan_output = 0; count = 2; break;
+            case 3: invalid.body.plan_input = 1; invalid.body.plan_output = 0; count = 2; break;
+            case 4: invalid.body.plan_input = -2; break;
+            case 5: invalid.header.code = -ESTALE; count = 1; break;
+        }
+        version = disposition = length = kind = mask = 77;
+        plan[0] = plan[1] = plan[2] = -77; memset(root, 0xa5, sizeof(root));
+        queuePlan(sockets[1], &invalid, rights, count);
+        int code = callStartupPlan(pipes[0], pipes[2], root, &version, &disposition, &length,
+            &kind, &mask, &plan[0], &plan[1], &plan[2]);
+        bool unchanged = true; for (unsigned i = 0; i < sizeof(root); ++i) unchanged &= root[i] == 0xa5;
+        CHECK(code == HOOK_BAD_MESSAGE && version == 77 && disposition == 77 && length == 77 && kind == 77 && mask == 77 &&
+            plan[0] == -77 && plan[1] == -77 && plan[2] == -77 && unchanged && fdCount() == before,
+            "noncanonical optional reply indices/counts refuse atomically and retire all received owners");
+        drainRequestWithPhase(sockets[1], dserver_callnum_exec_startup, 2, dserver_exec_startup_admit);
+    }
+    CHECK(callStartupPlan(pipes[0], pipes[2], root, &version, &disposition, &length,
+        &kind, &mask, &plan[0], &plan[0], &plan[2]) == HOOK_BAD_MESSAGE,
+        "aliased plan output storage refuses before transmitting an ownership-losing reply");
+    uint8_t byte;
+    CHECK(recv(sockets[1], &byte, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN && fdCount() == before,
+        "optional plan controls leave no queued request or leaked descriptor");
+    for (unsigned i = 0; i < 6; ++i) close(pipes[i]);
+    close(sockets[0]); close(sockets[1]);
+}
+#endif
+
 int main(void) {
     alarm(15);
     int before = fdCount();
@@ -731,6 +839,9 @@ int main(void) {
     cancellationReplies();
     environmentFraming();
     startupReplies();
+#if EXEC_STARTUP_PROTOCOL
+    startupPlanReplies();
+#endif
     CHECK(fdCount() == before, "the complete wire control restores its original descriptor count");
     printf("exec protocol transport controls: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

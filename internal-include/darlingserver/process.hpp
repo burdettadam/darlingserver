@@ -62,6 +62,7 @@ namespace DarlingServer {
 	class RetainedImageMemory;
 	class ReplacementImageMemoryCapture;
 	class SupervisorStandardObservation;
+	class ExecStandardPlan;
 	class RetainedImageMemoryFixture;
 	class Call;
 	struct ForkCredentials;
@@ -235,6 +236,12 @@ namespace DarlingServer {
 			std::string runtimeRoot;
 			uint32_t version = 0, disposition = 0;
 		};
+		struct ExecStandardConfirmation {
+			std::shared_ptr<const ExecStandardPlan> plan;
+			std::shared_ptr<const Filesystem::ExecStandardDescriptors> standards;
+			std::shared_ptr<const SupervisorStandardObservation> supervisor;
+			std::shared_ptr<FD> lifetime;
+		};
 		struct PreparedExec {
 			std::shared_ptr<const Filesystem::ReadableObject> image;
 			std::shared_ptr<const Filesystem::ExecutableImage> executable;
@@ -253,6 +260,11 @@ namespace DarlingServer {
 			// is kept alongside it. Neither record authorizes restricted startup.
 			std::shared_ptr<const SupervisorStandardObservation> admittedSupervisorStandards;
 			std::shared_ptr<FD> admittedSupervisorLifetime;
+			// Optional ordinary preservation owns exact received sources until
+			// this attempt retires. Confirm joins the same immutable plan and a
+			// separate post-install observation; neither is restricted authority.
+			std::shared_ptr<const ExecStandardPlan> standardPlan;
+			std::shared_ptr<const ExecStandardConfirmation> standardConfirmation;
 			bool startupAdmitted = false;
 		};
 		// One unconsumed sealed source issued by this selected Process. A new
@@ -267,6 +279,7 @@ namespace DarlingServer {
 		int _selectedExecCompletionStatusLocked(ExecAttemptID attempt) const;
 		int _selectedExecStartupStatusLocked(const PreparedExec& selected) const;
 		int _selectedExecStandardObservationStatusLocked(const PreparedExec& selected) const;
+		int _selectedExecStandardPlanStatusLocked(const PreparedExec& selected, bool requireConfirmation) const;
 		int _applySelectedExecCredentialsLocked(ExecAttemptID attempt, bool& publish);
 		int _execStartupStatusLocked(const std::shared_ptr<Thread>& thread, uint64_t processIdentity,
 			ExecAttemptID attempt, uint32_t phase, const std::shared_ptr<PreparedExec>& selected) const;
@@ -485,7 +498,8 @@ namespace DarlingServer {
 		int execStartup(std::shared_ptr<Thread> thread, uint64_t processIdentity, ExecAttemptID attempt,
 			int imageFD, int environmentFD, const std::array<int, 3>& standardDescriptors,
 			const std::array<uint32_t, 3>& standardFlags, uint32_t phase, uint32_t rootCapacity,
-			uint32_t& version, uint32_t& disposition, std::string& runtimeRoot);
+			uint32_t& version, uint32_t& disposition, std::string& runtimeRoot,
+			uint32_t& standardPlanKind, uint32_t& standardPlanMask, std::array<FD, 3>& standardPlanDescriptors);
 		// Record a managed checkout before replying. On failure return a negative
 		// Linux errno and leave attempt unchanged. A successful ID is Process-local.
 		int noteExecCheckout(ExecAttemptID& attempt, int imageFD = -1, Thread* selectedThread = nullptr);

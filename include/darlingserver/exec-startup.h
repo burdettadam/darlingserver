@@ -5,7 +5,7 @@
 
 #include <darlingserver/exec-transition.h>
 
-#define DSERVER_EXEC_STARTUP_CONTRACT_VERSION UINT32_C(2)
+#define DSERVER_EXEC_STARTUP_CONTRACT_VERSION UINT32_C(3)
 #define DSERVER_EXEC_STARTUP_ROOT_CAPACITY UINT32_C(4096)
 #define DSERVER_EXEC_STANDARD_CLOEXEC UINT32_C(1)
 #define DSERVER_EXEC_ENVIRONMENT_MAGIC UINT32_C(0x31564e45) /* ENV1 */
@@ -22,11 +22,20 @@
 enum dserver_exec_startup_phase {
 	dserver_exec_startup_bind = 1,
 	dserver_exec_startup_admit = 2,
+	dserver_exec_startup_confirm = 3,
 };
 enum dserver_exec_startup_disposition {
 	dserver_exec_startup_ordinary_restore = 1,
 	/* Reserved for a complete privilege contract; no current issuer uses it. */
 	dserver_exec_startup_restricted = 2,
+};
+
+/* Optional ordinary post-exec installation. Every open slot receives an owned
+ * reference to the same accepted object; closed slots stay closed. This is
+ * distinct from restricted admission or evidence of native exec completion. */
+enum dserver_exec_standard_plan {
+	dserver_exec_standard_plan_none = 0,
+	dserver_exec_standard_plan_preserve = 1,
 };
 
 /* Fixed input/output/error positions describe the sender's current slots.
