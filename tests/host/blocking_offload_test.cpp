@@ -321,6 +321,10 @@ static void checkDiscardedStack() {
 		std::shared_lock lock(thread->_rwlock);
 		return newCallEntered && thread->_suspended && !thread->_running;
 	}, std::chrono::seconds(5)), "the unrelated replacement call is suspended");
+	const auto retired = thread->countBlockingWork();
+	check(retired.running == 1 && retired.detached == 1 && retired.completed == 0 &&
+		retired.cancellationRequested == 1,
+		"discarding a stack retains its running accepted callback and requests retirement");
 
 	{
 		std::lock_guard lock(mutex);
@@ -341,6 +345,9 @@ static void checkDiscardedStack() {
 	check(waitFor([&] { return watchedWorkDeletes == previousDeletes + 1; }, std::chrono::seconds(5)),
 		"the entire Work allocation is freed although its call's stack was discarded");
 	check(captured.expired() && resultDestroyed == 1, "discarded captures and retained exception owners are released once");
+	const auto completed = thread->snapshotBlockingWork();
+	check(completed.entries.empty() && completed.totalAccepted == 1 && completed.totalCompleted == 1,
+		"only actual callback return removes the retired accepted operation");
 	thread->resume();
 	check(waitFor([&] { return newCallDone.load(); }, std::chrono::seconds(5)), "the replacement resumes only on its own wake");
 	std::puts("PASS discarded Work, result and exception retire without a stale wake");
@@ -464,6 +471,76 @@ static void checkInterruptsDisabled() {
 	std::puts("PASS runBlocking() with interrupts disabled runs in place");
 }
 
+static void checkScopedCancellation() {
+	using namespace DarlingServer;
+	auto domain = std::make_shared<BlockingCancellationDomain>();
+	std::atomic<bool> entered{false}, explicitObserved{false}, retirementObserved{false};
+	std::atomic<bool> release{false}, done{false};
+	BlockingWorkProvenance returned;
+	auto thread = threadWithCall([&] {
+		BlockingWorkOptions options;
+		options.provenance.processIdentity = 93;
+		options.provenance.imageSequence = 4;
+		options.provenance.execSequence = 5;
+		options.provenance.attempt = 6;
+		options.provenance.phase = BlockingWorkPhase::ReplacementCapture;
+		options.provenance.kind = BlockingWorkKind::CaptureMemory;
+		options.cancellationDomain = domain;
+		auto completion = Thread::runBlocking(std::move(options), [&](const BlockingCancellation& cancellation) {
+			entered = true;
+			while (!cancellation.cancellationRequested()) std::this_thread::yield();
+			check(!cancellation.retirementRequested(), "an explicit request does not retire live guest work");
+			explicitObserved = true;
+			while (!cancellation.retirementRequested()) std::this_thread::yield();
+			retirementObserved = true;
+			while (!release) std::this_thread::yield();
+		});
+		returned = completion.provenance();
+		check(completion.cancellationRequested(), "completed ownership retains the observed cancellation");
+		done = true;
+	});
+	dispatch(thread);
+	check(waitFor([&] { return entered.load(); }, std::chrono::seconds(5)), "typed native work enters");
+	BlockingWorkScope selected;
+	selected.processIdentity = 93; selected.threadIdentity = thread->eternalID();
+	selected.imageSequence = 4; selected.execSequence = 5; selected.attempt = 6;
+	selected.phase = BlockingWorkPhase::ReplacementCapture; selected.kind = BlockingWorkKind::CaptureMemory;
+	auto wrong = selected; wrong.imageSequence = 5;
+	check(thread->requestBlockingWorkCancellation(wrong, BlockingCancellationReason::ExplicitRequest) == 0,
+		"an unrelated image cannot select this accepted callback");
+	check(thread->requestBlockingWorkCancellation(selected, BlockingCancellationReason::ExplicitRequest) == 1,
+		"exact provenance selects the one accepted callback");
+	check(waitFor([&] { return explicitObserved.load(); }, std::chrono::seconds(5)), "the callback observes the explicit request");
+	domain->requestCancellation(BlockingCancellationReason::ImageRetired);
+	check(waitFor([&] { return retirementObserved.load(); }, std::chrono::seconds(5)), "the retained domain propagates image retirement");
+	const auto running = thread->countBlockingWork(selected);
+	check(running.running == 1 && running.completed == 0 && running.detached == 0 && running.cancellationRequested == 1 &&
+		running.cancellationObserved == 1 && !done,
+		"observed cancellation does not complete or detach a native callback still running");
+	release = true;
+	check(waitFor([&] { return done.load(); }, std::chrono::seconds(5)), "the typed call resumes after actual callback return");
+	check(selected.matches(returned), "completion retains exact provenance for the accepted operation");
+	const auto finished = thread->snapshotBlockingWork(selected);
+	check(finished.entries.empty() && finished.totalAccepted == 1 && finished.totalCompleted == 1,
+		"the completed callback leaves the accepted set exactly once");
+
+	std::atomic<unsigned> invoked{0};
+	std::atomic<bool> lateDone{false};
+	auto phaseDomain = std::make_shared<BlockingCancellationDomain>(domain);
+	auto late = threadWithCall([&] {
+		BlockingWorkOptions options; options.cancellationDomain = phaseDomain;
+		auto completion = Thread::runBlocking(std::move(options), [&](const BlockingCancellation& cancellation) {
+			check(cancellation.retirementRequested(), "late admission inherits its retired parent domain");
+			++invoked;
+		});
+		lateDone = true;
+	});
+	dispatch(late);
+	check(waitFor([&] { return lateDone.load(); }, std::chrono::seconds(5)) && invoked == 1,
+		"preexisting cancellation preserves one callback invocation and its own refusal decision");
+	std::puts("PASS exact accepted-work scope, cooperative retirement and late admission");
+}
+
 int main(int argc, char** argv) {
 	discoverAllocationSize = true;
 	auto sizeProbe = std::make_shared<DarlingServer::BlockingWork>();
@@ -482,6 +559,7 @@ int main(int argc, char** argv) {
 	checkDiscardedStack();
 	checkReusedStackCompletion();
 	checkInterruptsDisabled();
+	checkScopedCancellation();
 
 	if (argc > 1 && std::strcmp(argv[1], "bench") == 0) {
 		long seconds = (argc > 2) ? std::stol(argv[2]) : 5;

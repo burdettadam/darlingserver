@@ -11,4 +11,6 @@ awk '
 	END { exit found ? 0 : 1 }
 ' "$root/src/thread.cpp" >> "$out"
 sh "$here/extract-static.sh" "$root/src/thread.cpp" blockingWorkQueue \
-	DarlingServer::Thread::runBlocking DarlingServer::Thread::resume >> "$out"
+	DarlingServer::Thread::runBlocking DarlingServer::Thread::_runBlocking \
+	DarlingServer::Thread::snapshotBlockingWork DarlingServer::Thread::countBlockingWork \
+	DarlingServer::Thread::requestBlockingWorkCancellation DarlingServer::Thread::resume >> "$out"

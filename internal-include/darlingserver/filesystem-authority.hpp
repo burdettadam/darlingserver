@@ -233,7 +233,9 @@ public:
 	int lookup(const RecordedReference& directory, const std::string& name,
 		const OperationCredentials& credentials, RecordedReference& output);
 	int status(const RecordedReference& object, RecordedStatus& output);
+	NativeWorkOutcome status(const NativeWorkContext& work, const RecordedReference& object, RecordedStatus& output);
 	int readlink(const RecordedReference& object, std::string& output);
+	NativeWorkOutcome readlink(const NativeWorkContext& work, const RecordedReference& object, std::string& output);
 	int access(const RecordedReference& directory, const std::string& name,
 		const OperationCredentials& credentials, int mask);
 	int open(const RecordedReference& directory, const std::string& name,
@@ -242,6 +244,8 @@ public:
 	// traversed, using this operation's credentials. Legacy component-name entry
 	// points above retain their conservative whole-ancestry policy.
 	int searchRetainedDirectory(const RecordedReference& directory,
+		const OperationCredentials& credentials, CredentialBasis basis);
+	NativeWorkOutcome searchRetainedDirectory(const NativeWorkContext& work, const RecordedReference& directory,
 		const OperationCredentials& credentials, CredentialBasis basis);
 	// Final-directory read admission uses effective guest credentials and the
 	// ordinary native rights of the owner. It exports only a retained record.
@@ -260,12 +264,19 @@ public:
 	int filesystemStatus(const RecordedReference& object, darling_recorded_statfs& output);
 	int parentRetainedDirectory(const RecordedReference& directory,
 		const OperationCredentials& credentials, CredentialBasis basis, RecordedReference& output);
+	NativeWorkOutcome parentRetainedDirectory(const NativeWorkContext& work, const RecordedReference& directory,
+		const OperationCredentials& credentials, CredentialBasis basis, RecordedReference& output);
 	int lookupRetained(const RecordedReference& directory, const std::string& name,
 		const OperationCredentials& credentials, CredentialBasis basis, RecordedReference& output);
+	NativeWorkOutcome lookupRetained(const NativeWorkContext& work, const RecordedReference& directory,
+		const std::string& name, const OperationCredentials& credentials, CredentialBasis basis, RecordedReference& output);
 	// The path layer already searched the selected prefix. Access checks the
 	// retained final object with the explicit credential basis; it grants no
 	// future open permission. Existing callers retain real-ID/non-link behavior.
 	int accessRetained(const RecordedReference& object, const OperationCredentials& credentials, int mask,
+		CredentialBasis basis = CredentialBasis::Real, bool literalSymlink = false);
+	NativeWorkOutcome accessRetained(const NativeWorkContext& work, const RecordedReference& object,
+		const OperationCredentials& credentials, int mask,
 		CredentialBasis basis = CredentialBasis::Real, bool literalSymlink = false);
 	// Prepare a bounded ordinary executable snapshot from a typed immutable
 	// source. Final execution uses effective IDs and at least one execute bit.
@@ -289,6 +300,9 @@ public:
 	int openRetained(const RecordedReference& directory, const std::string& name,
 		const RecordedReference& expectedObject, const OperationCredentials& credentials,
 		DataAccess access, RecordedReference& output);
+	NativeWorkOutcome openRetained(const NativeWorkContext& work, const RecordedReference& directory,
+		const std::string& name, const RecordedReference& expectedObject,
+		const OperationCredentials& credentials, DataAccess access, RecordedReference& output);
 	int read(const RecordedReference& object, uint64_t offset, size_t size, std::vector<uint8_t>& output);
 	NativeWorkOutcome read(const NativeWorkContext& work, const RecordedReference& object,
 		uint64_t offset, size_t size, std::vector<uint8_t>& output);

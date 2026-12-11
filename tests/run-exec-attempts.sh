@@ -9,6 +9,15 @@ for method in notifyCheckin noteExecCheckout noteExecFailed notifyDead credentia
     sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
         "DarlingServer::Process::$method" >> "$work/process.inc"
 done
+if grep -q '^int DarlingServer::Process::_nativeWorkStatus(' "$source_root/src/process.cpp"; then
+    sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
+        DarlingServer::Process::_nativeWorkStatus >> "$work/process.inc"
+fi
+if [ -f "$source_root/src/process-filesystem.cpp" ] && \
+        grep -q '^bool DarlingServer::Process::_filesystemThreadMatchesLocked(' "$source_root/src/process-filesystem.cpp"; then
+    sh "$root/tests/host/extract-static.sh" "$source_root/src/process-filesystem.cpp" \
+        sameThreadOwner DarlingServer::Process::_filesystemThreadMatchesLocked >> "$work/process.inc"
+fi
 if grep -q '^void DarlingServer::Process::_releasePrimaryResources(' "$source_root/src/process.cpp"; then
     sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
         DarlingServer::Process::_releasePrimaryResources >> "$work/process.inc"

@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <darlingserver/registry.hpp>
 #include <darlingserver/prepared-kernel-work.hpp>
+#include <darlingserver/blocking-work.hpp>
 
 static bool denyAllocation = false, refuseGeneral = false, failLog = false, failExit = false, failWake = false;
 static bool inKernel = false, destructionUnlocked = true;
@@ -104,6 +105,7 @@ public:
 	ID _pid; NSID _nspid; EternalID _eid = 0;
 	std::shared_mutex _rwlock;
 	bool _dead = false, _execReplacementReady = false;
+	std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain = std::make_shared<BlockingCancellationDomain>();
 	uint64_t _activeExecAttempt = 0;
 	dtape_task_t* _dtapeTask = nullptr;
 	dtape_semaphore_t* _dtapeForkWaitSemaphore = nullptr;
@@ -116,7 +118,9 @@ public:
 	std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
 	std::shared_ptr<const RetainedImageMemory> _imageMemory;
 	std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
-	struct PreparedExec;
+	struct PreparedExec {
+		std::shared_ptr<BlockingCancellationDomain> blockingDomain = std::make_shared<BlockingCancellationDomain>();
+	};
 	std::shared_ptr<PreparedExec> _preparedExec;
 	std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec;
 	LockProbe probe{&_rwlock};
@@ -164,6 +168,7 @@ public:
 	std::shared_ptr<Process> _process;
 	std::shared_mutex _rwlock;
 	bool _registeredWithProcess = false, _dead = false, _terminating = false, _primaryReleasePrepared = false;
+	BlockingWorkList _blockingWorks;
 	bool _running = false, _deathNotificationPending = false, _releaseDeferred = false, _releaseScheduled = false;
 	uintptr_t _cancelMarkedAddress = 0;
 	std::shared_ptr<int> _activeCall;

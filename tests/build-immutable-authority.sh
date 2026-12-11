@@ -32,6 +32,8 @@ mkdir -p "$work/include/darlingserver"
 python3 -I -B "$root/scripts/generate-rpc-wrappers.py" "$work/include/darlingserver/rpc.h" \
     "$work/rpc.internal.h" "$work/rpc.c" darlingserver/rpc.h
 python3 -I -B "$here/host/process-filesystem-declarations.py" "$root/internal-include/darlingserver/process.hpp" > "$work/declarations.inc"
+sh "$here/host/extract-static.sh" "$root/src/process.cpp" \
+    DarlingServer::Process::_nativeWorkStatus > "$work/native-work-status.inc"
 set -- -g -O1 -Wall -Wextra -Werror -Wno-attributes -pthread \
     -isystem "$work/include" -I"$here/host/process-filesystem-stubs" -I"$here/host/credentials-stubs" \
     -I"$root/duct-tape/include" -I"$root/include" -I"$root/internal-include"
@@ -45,6 +47,7 @@ if [ "$profile" = composefs ]; then
 fi
 "${CXX:-c++}" "$@" -std=c++17 -Wno-missing-field-initializers \
     -DPROCESS_FILESYSTEM_DECLARATIONS=\""$work/declarations.inc"\" \
+    -DPROCESS_NATIVE_WORK_STATUS=\""$work/native-work-status.inc"\" \
     "$here/host/${profile}_authority_test.cpp" \
     "$root/src/process-filesystem.cpp" "$root/src/filesystem-process-state.cpp" "$root/src/fork-reservation.cpp" \
     "$root/src/filesystem-open-description.cpp" "$root/src/filesystem-path-resolver.cpp" \

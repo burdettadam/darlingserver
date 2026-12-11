@@ -29,6 +29,26 @@ public:
 		work(); return BlockingCompletion(std::move(work));
 	}
 #endif
+	// Preserve the production token/capture lifetime across the existing
+	// explicit synchronous or owned-native-worker seam. This adapter does not
+	// model microthread admission; blocking_offload exercises that real path.
+	static BlockingCompletion runBlocking(BlockingWorkOptions options,
+		std::function<void(const BlockingCancellation&)> function) {
+		auto state = std::make_shared<BlockingWorkState>();
+		state->control = std::make_shared<BlockingWorkControl>(std::move(options));
+		state->function = std::move(function);
+		auto completed = runBlocking([state] {
+			state->control->execution.store(BlockingWorkExecution::Running, std::memory_order_release);
+			BlockingCancellation cancellation(state->control);
+			try { state->function(cancellation); }
+			catch (...) {
+				state->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
+				throw;
+			}
+			state->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
+		});
+		return BlockingCompletion(std::move(state));
+	}
 	static void runPrepared(std::unique_ptr<PreparedKernelWork> work) {
 		// Each fixture slot owns one detached node, never an intrusive chain.
 		if (!work || work->_next) std::terminate();

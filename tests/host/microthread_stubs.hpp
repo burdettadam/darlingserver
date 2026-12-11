@@ -201,6 +201,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 		std::shared_ptr<Call> interruptedCall;
 	};
 	int _tid = 1, _nstid = 1;
+	uint64_t eternalID() const { return static_cast<uint64_t>(_tid); }
 	mutable std::shared_mutex _rwlock;
 	StackPool::Stack _stack;
 	BlockingWorkList _blockingWorks;
@@ -299,6 +300,13 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	void jumpToResume(void*, size_t);
 	void makePendingCallActive() { _activeCall = std::move(_pendingCall); }
 	static BlockingCompletion runBlocking(std::function<void()> fn);
+	static BlockingCompletion runBlocking(BlockingWorkOptions options,
+		std::function<void(const BlockingCancellation&)> fn);
+	static BlockingCompletion _runBlocking(std::shared_ptr<BlockingWork> owned);
+	BlockingWorkSnapshot snapshotBlockingWork(const BlockingWorkScope& scope = {}) const;
+	BlockingWorkCounts countBlockingWork(const BlockingWorkScope& scope = {}) const;
+	uint64_t requestBlockingWorkCancellation(const BlockingWorkScope& scope,
+		BlockingCancellationReason reason);
 #if !KERNEL_CLEANUP_CONTROL
 	void resume();
 #endif

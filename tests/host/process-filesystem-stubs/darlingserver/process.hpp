@@ -41,6 +41,8 @@ public:
 	dtape_task_t* _dtapeTask = nullptr;
 	std::shared_ptr<FD> _pidfd, lifetimeWriter;
 	bool _dead = false;
+	std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain = std::make_shared<BlockingCancellationDomain>();
+	static int _nativeWorkStatus(const NativeWorkOutcome& outcome, int publicationStatus) noexcept;
 	uint64_t identity = 7, _lastExecAttempt = 0, _execImageSequence = 0, _activeExecAttempt = 0;
 	pid_t nativeID = 1901;
 	uint64_t namespaceID = 1;

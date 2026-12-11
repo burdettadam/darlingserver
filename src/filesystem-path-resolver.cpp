@@ -34,134 +34,193 @@ int substituteSymlink(const std::string& target, const std::string& remaining, s
 int PathResolver::resolveWith(FilesystemAuthority& authority, const std::string& path,
 	const OperationCredentials& credentials, const ResolveOptions& options, PathSelection& output,
 	const RecordedReference* dirfd, size_t reservedSuffix) const {
-	if (!validOptions(options)) return -EINVAL;
-	int error = validPath(path); if (error) return error;
+	return resolveWith(NativeWorkContext(), authority, path, credentials, options, output, dirfd, reservedSuffix).error;
+}
+
+NativeWorkOutcome PathResolver::resolveWith(const NativeWorkContext& work, FilesystemAuthority& authority,
+	const std::string& path, const OperationCredentials& credentials, const ResolveOptions& options,
+	PathSelection& output, const RecordedReference* dirfd, size_t reservedSuffix) const {
+	if (!validOptions(options)) return {-EINVAL};
+	int error = validPath(path); if (error) return {error};
+	auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 	// Validate the explicit credentials and live authority without asking for
 	// root search permission: resolving '/' alone has no searched prefix.
-	error = authority.accessRetained(_context._root, credentials, F_OK); if (error) return error;
+	outcome = authority.accessRetained(work, _context._root, credentials, F_OK);
+	if (!outcome.succeeded()) return outcome;
 	RecordedReference current = path.front() == '/' ? _context._root :
 		dirfd ? *dirfd : _context._currentDirectory;
 	std::string remaining = path;
 	size_t offset = 0;
 	unsigned links = 0;
 	for (;;) {
+		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		size_t begin = remaining.find_first_not_of('/', offset);
 		if (begin == std::string::npos) {
 			RecordedStatus state;
-			error = authority.status(current, state); if (error) return error;
-			if (state.metadata.kind != Records::Kind::Directory) return -ENOTDIR;
+			outcome = authority.status(work, current, state); if (!outcome.succeeded()) return outcome;
+			if (state.metadata.kind != Records::Kind::Directory) return {-ENOTDIR};
 			PathSelection candidate; candidate.object = current; candidate.requiresDirectory = true;
-			output = std::move(candidate); return 0;
+			outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+			output = std::move(candidate); return {};
 		}
 		size_t end = remaining.find('/', begin);
 		if (end == std::string::npos) end = remaining.size();
-		if (end - begin > maxComponentBytes) return -ENAMETOOLONG;
+		if (end - begin > maxComponentBytes) return {-ENAMETOOLONG};
 		bool last = remaining.find_first_not_of('/', end) == std::string::npos;
 		bool trailing = last && end < remaining.size();
 		std::string name = remaining.substr(begin, end - begin);
 		PathSelection candidate;
 		if (name == ".") {
-			error = authority.searchRetainedDirectory(current, credentials, options.credentialBasis);
-			if (error) return error;
+			outcome = authority.searchRetainedDirectory(work, current, credentials, options.credentialBasis);
+			if (!outcome.succeeded()) return outcome;
 			candidate.object = current;
 		} else if (name == "..") {
-			error = authority.parentRetainedDirectory(current, credentials, options.credentialBasis, candidate.object);
-			if (error) return error;
+			outcome = authority.parentRetainedDirectory(work, current, credentials, options.credentialBasis, candidate.object);
+			if (!outcome.succeeded()) return outcome;
 		} else {
 			candidate.parent = current; candidate.name = std::move(name);
-			error = authority.lookupRetained(current, candidate.name, credentials, options.credentialBasis, candidate.object);
-			if (error) {
-				if (error != -ENOENT || !last || options.missingFinal == MissingFinal::Reject ||
-					(trailing && options.missingFinal != MissingFinal::AllowDirectory)) return error;
+			outcome = authority.lookupRetained(work, current, candidate.name, credentials, options.credentialBasis, candidate.object);
+			if (!outcome.succeeded()) {
+				if (outcome.stop != NativeWorkStop::None || outcome.error != -ENOENT || !last ||
+					options.missingFinal == MissingFinal::Reject ||
+					(trailing && options.missingFinal != MissingFinal::AllowDirectory)) return outcome;
 				candidate.requiresDirectory = trailing;
 				// This is a selected name only. Creation still needs the authority's
 				// parent write/search, read-only, kind and atomic existence checks.
-				output = std::move(candidate); return 0;
+				outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+				output = std::move(candidate); return {};
 			}
 		}
 		RecordedStatus state;
-		error = authority.status(candidate.object, state); if (error) return error;
+		outcome = authority.status(work, candidate.object, state); if (!outcome.succeeded()) return outcome;
 		if (state.metadata.kind == Records::Kind::Symlink) {
-			if (last && !trailing && options.finalSymlink == PathFinalSymlink::Reject) return -ELOOP;
+			if (last && !trailing && options.finalSymlink == PathFinalSymlink::Reject) return {-ELOOP};
 			if (!last || trailing || options.finalSymlink == PathFinalSymlink::Follow) {
-				if (links == maxSymbolicLinks) return -ELOOP;
+				if (links == maxSymbolicLinks) return {-ELOOP};
 				++links;
 				std::string target;
-				error = authority.readlink(candidate.object, target); if (error) return error;
+				outcome = authority.readlink(work, candidate.object, target); if (!outcome.succeeded()) return outcome;
 				// POSIX permits ENOENT for an empty link target. This component
 				// chooses that conservative result rather than inventing a name.
+				outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 				std::string next;
-				error = substituteSymlink(target, remaining, end, next, reservedSuffix); if (error) return error;
+				error = substituteSymlink(target, remaining, end, next, reservedSuffix); if (error) return {error};
 				if (target.front() == '/') current = _context._root;
 				// Otherwise current is still the retained containing directory.
 				remaining = std::move(next); offset = 0; continue;
 			}
 		}
 		if (last) {
-			if (trailing && state.metadata.kind != Records::Kind::Directory) return -ENOTDIR;
+			if (trailing && state.metadata.kind != Records::Kind::Directory) return {-ENOTDIR};
 			candidate.requiresDirectory = trailing;
-			output = std::move(candidate); return 0;
+			outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+			output = std::move(candidate); return {};
 		}
-		if (state.metadata.kind != Records::Kind::Directory) return -ENOTDIR;
+		if (state.metadata.kind != Records::Kind::Directory) return {-ENOTDIR};
 		current = std::move(candidate.object); offset = end;
 	}
 }
 
 int PathResolver::resolve(const std::string& path, const OperationCredentials& credentials,
 	const ResolveOptions& options, PathSelection& output, const RecordedReference* dirfd) const {
+	return resolve(NativeWorkContext(), path, credentials, options, output, dirfd).error;
+}
+
+NativeWorkOutcome PathResolver::resolve(const NativeWorkContext& work, const std::string& path,
+	const OperationCredentials& credentials, const ResolveOptions& options,
+	PathSelection& output, const RecordedReference* dirfd) const {
 	try {
 		auto authority = _context._authority;
-		return resolveWith(authority, path, credentials, options, output, dirfd);
-	} catch (const std::bad_alloc&) { return -ENOMEM; }
+		return resolveWith(work, authority, path, credentials, options, output, dirfd);
+	} catch (const std::bad_alloc&) { return {-ENOMEM}; }
 }
 
 int PathResolver::status(const std::string& path, const OperationCredentials& credentials,
 	PathFinalSymlink finalSymlink, RecordedStatus& output, const RecordedReference* dirfd) const {
+	return status(NativeWorkContext(), path, credentials, finalSymlink, output, dirfd).error;
+}
+
+NativeWorkOutcome PathResolver::status(const NativeWorkContext& work, const std::string& path,
+	const OperationCredentials& credentials, PathFinalSymlink finalSymlink,
+	RecordedStatus& output, const RecordedReference* dirfd) const {
 	PathSelection selected;
-	int error = resolve(path, credentials, {finalSymlink, MissingFinal::Reject, CredentialBasis::Effective}, selected, dirfd);
-	if (error) return error;
+	auto outcome = resolve(work, path, credentials, {finalSymlink, MissingFinal::Reject, CredentialBasis::Effective}, selected, dirfd);
+	if (!outcome.succeeded()) return outcome;
 	auto authority = _context._authority;
-	return authority.status(selected.object, output);
+	RecordedStatus candidate;
+	outcome = authority.status(work, selected.object, candidate); if (!outcome.succeeded()) return outcome;
+	outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+	output = std::move(candidate); return {};
 }
 
 int PathResolver::readlink(const std::string& path, const OperationCredentials& credentials,
 	std::string& output, const RecordedReference* dirfd) const {
+	return readlink(NativeWorkContext(), path, credentials, output, dirfd).error;
+}
+
+NativeWorkOutcome PathResolver::readlink(const NativeWorkContext& work, const std::string& path,
+	const OperationCredentials& credentials, std::string& output, const RecordedReference* dirfd) const {
 	PathSelection selected;
-	int error = resolve(path, credentials, {PathFinalSymlink::Retain, MissingFinal::Reject, CredentialBasis::Effective}, selected, dirfd);
-	if (error) return error;
+	auto outcome = resolve(work, path, credentials, {PathFinalSymlink::Retain, MissingFinal::Reject, CredentialBasis::Effective}, selected, dirfd);
+	if (!outcome.succeeded()) return outcome;
 	auto authority = _context._authority;
-	return authority.readlink(selected.object, output);
+	std::string candidate;
+	outcome = authority.readlink(work, selected.object, candidate); if (!outcome.succeeded()) return outcome;
+	outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+	output = std::move(candidate); return {};
 }
 
 int PathResolver::access(const std::string& path, const OperationCredentials& credentials,
 	int mask, const RecordedReference* dirfd, CredentialBasis basis, PathFinalSymlink finalSymlink) const {
+	return access(NativeWorkContext(), path, credentials, mask, dirfd, basis, finalSymlink).error;
+}
+
+NativeWorkOutcome PathResolver::access(const NativeWorkContext& work, const std::string& path,
+	const OperationCredentials& credentials, int mask, const RecordedReference* dirfd,
+	CredentialBasis basis, PathFinalSymlink finalSymlink) const {
 	if ((mask & ~7) || (finalSymlink != PathFinalSymlink::Follow && finalSymlink != PathFinalSymlink::Retain))
-		return -EINVAL;
+		return {-EINVAL};
 	PathSelection selected;
-	int error = resolve(path, credentials, {finalSymlink, MissingFinal::Reject, basis}, selected, dirfd);
-	if (error) return error;
+	auto outcome = resolve(work, path, credentials, {finalSymlink, MissingFinal::Reject, basis}, selected, dirfd);
+	if (!outcome.succeeded()) return outcome;
 	auto authority = _context._authority;
-	return authority.accessRetained(selected.object, credentials, mask, basis, finalSymlink == PathFinalSymlink::Retain);
+	outcome = authority.accessRetained(work, selected.object, credentials, mask, basis, finalSymlink == PathFinalSymlink::Retain);
+	return outcome.succeeded() ? work.checkpoint() : outcome;
 }
 
 int PathResolver::open(const std::string& path, const OperationCredentials& credentials,
 	DataAccess accessValue, PathFinalSymlink finalSymlink, RecordedReference& output, const RecordedReference* dirfd) const {
-	if (accessValue != DataAccess::Read && accessValue != DataAccess::Write && accessValue != DataAccess::ReadWrite) return -EINVAL;
+	return open(NativeWorkContext(), path, credentials, accessValue, finalSymlink, output, dirfd).error;
+}
+
+NativeWorkOutcome PathResolver::open(const NativeWorkContext& work, const std::string& path,
+	const OperationCredentials& credentials, DataAccess accessValue, PathFinalSymlink finalSymlink,
+	RecordedReference& output, const RecordedReference* dirfd) const {
+	if (accessValue != DataAccess::Read && accessValue != DataAccess::Write && accessValue != DataAccess::ReadWrite) return {-EINVAL};
 	PathSelection selected;
-	int error = resolve(path, credentials, {finalSymlink, MissingFinal::Reject, CredentialBasis::Effective}, selected, dirfd);
-	return error ? error : openSelected(selected, credentials, accessValue, output);
+	auto outcome = resolve(work, path, credentials, {finalSymlink, MissingFinal::Reject, CredentialBasis::Effective}, selected, dirfd);
+	return outcome.succeeded() ? openSelected(work, selected, credentials, accessValue, output) : outcome;
 }
 
 int PathResolver::openSelected(const PathSelection& selected, const OperationCredentials& credentials,
 	DataAccess accessValue, RecordedReference& output) const {
-	if (accessValue != DataAccess::Read && accessValue != DataAccess::Write && accessValue != DataAccess::ReadWrite) return -EINVAL;
-	if (!selected.object) return -ENOENT;
+	return openSelected(NativeWorkContext(), selected, credentials, accessValue, output).error;
+}
+
+NativeWorkOutcome PathResolver::openSelected(const NativeWorkContext& work, const PathSelection& selected,
+	const OperationCredentials& credentials, DataAccess accessValue, RecordedReference& output) const {
+	if (accessValue != DataAccess::Read && accessValue != DataAccess::Write && accessValue != DataAccess::ReadWrite) return {-EINVAL};
+	if (!selected.object) return {-ENOENT};
 	auto authority = _context._authority;
 	RecordedStatus state;
-	int error = authority.status(selected.object, state); if (error) return error;
-	if (selected.requiresDirectory && state.metadata.kind != Records::Kind::Directory) return -ENOTDIR;
-	if (!selected.hasNamedLeaf()) return state.metadata.kind == Records::Kind::Directory ? -EISDIR : -EINVAL;
-	return authority.openRetained(selected.parent, selected.name, selected.object, credentials, accessValue, output);
+	auto outcome = authority.status(work, selected.object, state); if (!outcome.succeeded()) return outcome;
+	if (selected.requiresDirectory && state.metadata.kind != Records::Kind::Directory) return {-ENOTDIR};
+	if (!selected.hasNamedLeaf()) return {state.metadata.kind == Records::Kind::Directory ? -EISDIR : -EINVAL};
+	RecordedReference candidate;
+	outcome = authority.openRetained(work, selected.parent, selected.name, selected.object, credentials, accessValue, candidate);
+	if (!outcome.succeeded()) return outcome;
+	outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+	output = std::move(candidate); return {};
 }
 
 int PathResolver::namespaceLeaf(const std::string& path, const OperationCredentials& credentials,

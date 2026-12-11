@@ -557,11 +557,11 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 				return error;
 			};
 			if ((work->error = publicationStatus())) return;
-			PathSelection selected;
-			work->error = PathResolver(work->operation.context).resolve(work->path,
-				work->operation.credentials, {}, selected);
-			if (work->error || (work->error = publicationStatus())) return;
 			NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
+			PathSelection selected;
+			const auto resolved = PathResolver(work->operation.context).resolve(context, work->path,
+				work->operation.credentials, {}, selected);
+			if ((work->error = Process::_nativeWorkStatus(resolved, publicationStatus()))) return;
 			const auto outcome = work->operation.session->authority.prepareExecutableImage(context, selected.object,
 				work->operation.credentials, DSERVER_READONLY_FILESYSTEM_EXEC_IMAGE_LIMIT, work->image);
 			work->error = Process::_nativeWorkStatus(outcome, publicationStatus());

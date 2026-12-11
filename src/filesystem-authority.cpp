@@ -362,6 +362,17 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 		issuedReference = true;
 		return reference;
 	}
+	NativeWorkOutcome issueReference(const NativeWorkContext& work, const std::shared_ptr<Node>& node,
+		RecordedReference& output, FD data = FD(), DataAccess access = DataAccess::Read) {
+		auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+		auto reference = std::make_shared<AuthorityReference>(shared_from_this(), node, std::move(data), access);
+		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+		// A stopped candidate releases its temporary count and native owner.
+		// Mark issuance only with publication, never for an abandoned candidate.
+		issuedReference = true;
+		output._reference = std::move(reference);
+		return {};
+	}
 	int capture(int borrowed, std::shared_ptr<Node>& output) {
 		FD owned(fcntl(borrowed, F_DUPFD_CLOEXEC, 0)); if (owned.fd() < 0) return -errno;
 		struct stat state{}; if (fstat(owned.fd(), &state) < 0) return -errno;
@@ -485,20 +496,27 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 	}
 	int openNode(const std::shared_ptr<Node>& directory, const std::string& name, const std::shared_ptr<Node>& node,
 		const OperationCredentials& credentials, DataAccess access, RecordedReference& output) {
-		if (node->kind != Kind::Regular) return node->kind == Kind::Symlink ? -EOPNOTSUPP : -EISDIR;
-		if (writable(access) && configuration.readOnly) return -EROFS;
+		return openNode(NativeWorkContext(), directory, name, node, credentials, access, output).error;
+	}
+	NativeWorkOutcome openNode(const NativeWorkContext& work, const std::shared_ptr<Node>& directory,
+		const std::string& name, const std::shared_ptr<Node>& node, const OperationCredentials& credentials,
+		DataAccess access, RecordedReference& output) {
+		if (node->kind != Kind::Regular) return {node->kind == Kind::Symlink ? -EOPNOTSUPP : -EISDIR};
+		if (writable(access) && configuration.readOnly) return {-EROFS};
 		int mask = (readable(access) ? R_OK : 0) | (writable(access) ? W_OK : 0);
-		int error = permission(record(snapshot, node->key)->metadata, credentials, mask, false); if (error) return error;
+		int error = permission(record(snapshot, node->key)->metadata, credentials, mask, false); if (error) return {error};
+		auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		int mode = access == DataAccess::Read ? O_RDONLY : access == DataAccess::Write ? O_WRONLY : O_RDWR;
 		FD parent; int descriptor;
-		error = nativeDescriptor(directory, parent, descriptor); if (error) return error;
+		error = nativeDescriptor(directory, parent, descriptor); if (error) return {error};
+		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		FD data(openat(descriptor, name.c_str(), mode | O_NOFOLLOW | O_CLOEXEC));
-		if (data.fd() < 0) return -errno;
+		if (data.fd() < 0) return {-errno};
+		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		Key actual; uint64_t mount;
 		error = captureKey(data.fd(), configuration.volume, configuration.generation, configuration.handleProfile, actual, mount);
-		if (error || actual != node->key || mount != mountId) return poison(error ? error : -ESTALE);
-		auto value = makeReference(node, std::move(data), access);
-		output._reference = std::move(value); return 0;
+		if (error || actual != node->key || mount != mountId) return {poison(error ? error : -ESTALE)};
+		return issueReference(work, node, output, std::move(data), access);
 	}
 	int sticky(const std::shared_ptr<Node>& directory, const std::shared_ptr<Node>& target, const OperationCredentials& credentials) {
 		const auto& parent = record(snapshot, directory->key)->metadata;
@@ -771,14 +789,21 @@ static void observeBirthTime(int descriptor, BackingStatObservations& backing) {
 }
 
 int FilesystemAuthority::status(const RecordedReference& object, RecordedStatus& output) {
-	if (!_state) return -EBADF;
-	return _state->perform([&] {
-		std::shared_ptr<Node> node; int error = _state->reference(object, node); if (error) return error;
+	return status(NativeWorkContext(), object, output).error;
+}
+NativeWorkOutcome FilesystemAuthority::status(const NativeWorkContext& work,
+	const RecordedReference& object, RecordedStatus& output) {
+	if (!_state) return {-EBADF};
+	return _state->perform(work, [&]() -> NativeWorkOutcome {
+		std::shared_ptr<Node> node; int error = _state->reference(object, node); if (error) return {error};
+		auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		FD temporary; int descriptor;
-		error = _state->nativeDescriptor(node, temporary, descriptor); if (error) return error;
-		struct stat native{}; if (fstat(descriptor, &native) < 0) return -errno;
+		error = _state->nativeDescriptor(node, temporary, descriptor); if (error) return {error};
+		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+		struct stat native{}; if (fstat(descriptor, &native) < 0) return {-errno};
 		Kind kind; error = nativeKind(native.st_mode, kind);
-		if (error || kind != node->kind || native.st_size < 0) return _state->poison();
+		if (error || kind != node->kind || native.st_size < 0) return {_state->poison()};
+		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		const auto& value = *record(_state->snapshot, node->key);
 		// Preserve the observation we already made on this verified object.
 		// Keep its timestamps/allocation separate from the guest record.
@@ -788,6 +813,7 @@ int FilesystemAuthority::status(const RecordedReference& object, RecordedStatus&
 			{native.st_ctim.tv_sec, native.st_ctim.tv_nsec},
 			native.st_blocks, native.st_blksize};
 		if (_state->readOnlyGuestStatPolicy) observeBirthTime(descriptor, backing);
+		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		RecordedStatus candidate{node->key, value.metadata, value.logicalLinks,
 			static_cast<uint64_t>(native.st_size), backing};
 		// Reuse the index in the validated, unchanged canonical read-only
@@ -801,20 +827,30 @@ int FilesystemAuthority::status(const RecordedReference& object, RecordedStatus&
 					*_state->readOnlyGuestDevice, *candidate.readOnlyObjectOrdinal};
 			candidate.readOnlyGuestStatPolicy = _state->readOnlyGuestStatPolicy;
 		}
-		output = std::move(candidate); return 0;
+		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+		output = std::move(candidate); return {};
 	});
 }
 int FilesystemAuthority::readlink(const RecordedReference& object, std::string& output) {
-	if (!_state) return -EBADF;
-	return _state->perform([&] {
-		std::shared_ptr<Node> node; int error = _state->reference(object, node); if (error) return error;
-		if (node->kind != Kind::Symlink) return -EINVAL;
+	return readlink(NativeWorkContext(), object, output).error;
+}
+NativeWorkOutcome FilesystemAuthority::readlink(const NativeWorkContext& work,
+	const RecordedReference& object, std::string& output) {
+	if (!_state) return {-EBADF};
+	return _state->perform(work, [&]() -> NativeWorkOutcome {
+		std::shared_ptr<Node> node; int error = _state->reference(object, node); if (error) return {error};
+		if (node->kind != Kind::Symlink) return {-EINVAL};
+		auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		FD temporary; int descriptor;
-		error = _state->nativeDescriptor(node, temporary, descriptor); if (error) return error;
+		error = _state->nativeDescriptor(node, temporary, descriptor); if (error) return {error};
+		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		char bytes[4097]; ssize_t count = readlinkat(descriptor, "", bytes, sizeof(bytes));
-		if (count < 0) return -errno;
-		if (static_cast<size_t>(count) == sizeof(bytes)) return -ENAMETOOLONG;
-		std::string candidate(bytes, count); output = std::move(candidate); return 0;
+		if (count < 0) return {-errno};
+		if (static_cast<size_t>(count) == sizeof(bytes)) return {-ENAMETOOLONG};
+		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+		std::string candidate(bytes, count);
+		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+		output = std::move(candidate); return {};
 	});
 }
 int FilesystemAuthority::access(const RecordedReference& directory, const std::string& name,
@@ -841,34 +877,48 @@ int FilesystemAuthority::open(const RecordedReference& directory, const std::str
 }
 int FilesystemAuthority::searchRetainedDirectory(const RecordedReference& directory,
 	const OperationCredentials& credentials, CredentialBasis basis) {
-	if (!_state) return -EBADF;
-	return _state->perform([&] {
+	return searchRetainedDirectory(NativeWorkContext(), directory, credentials, basis).error;
+}
+NativeWorkOutcome FilesystemAuthority::searchRetainedDirectory(const NativeWorkContext& work,
+	const RecordedReference& directory, const OperationCredentials& credentials, CredentialBasis basis) {
+	if (!_state) return {-EBADF};
+	return _state->perform(work, [&]() -> NativeWorkOutcome {
 		std::shared_ptr<Node> node;
-		return _state->retainedDirectory(directory, credentials, basis, node);
+		int error = _state->retainedDirectory(directory, credentials, basis, node); if (error) return {error};
+		return work.checkpoint();
 	});
 }
 int FilesystemAuthority::parentRetainedDirectory(const RecordedReference& directory,
 	const OperationCredentials& credentials, CredentialBasis basis, RecordedReference& output) {
-	if (!_state) return -EBADF;
-	return _state->perform([&] {
+	return parentRetainedDirectory(NativeWorkContext(), directory, credentials, basis, output).error;
+}
+NativeWorkOutcome FilesystemAuthority::parentRetainedDirectory(const NativeWorkContext& work,
+	const RecordedReference& directory, const OperationCredentials& credentials, CredentialBasis basis,
+	RecordedReference& output) {
+	if (!_state) return {-EBADF};
+	return _state->perform(work, [&]() -> NativeWorkOutcome {
 		std::shared_ptr<Node> node;
-		int error = _state->retainedDirectory(directory, credentials, basis, node); if (error) return error;
+		int error = _state->retainedDirectory(directory, credentials, basis, node); if (error) return {error};
+		auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		if (node->key != _state->snapshot.root) {
 			// Removed directories retain their object, but the record graph does
 			// not retain their former parent. Do not invent a parent or use root.
-			if (!record(_state->snapshot, node->key)->logicalLinks) return -EOPNOTSUPP;
-			auto* parent = parentEdge(_state->snapshot, node->key); if (!parent) return _state->poison();
+			if (!record(_state->snapshot, node->key)->logicalLinks) return {-EOPNOTSUPP};
+			auto* parent = parentEdge(_state->snapshot, node->key); if (!parent) return {_state->poison()};
 			auto found = _state->nodes.find(parent->parent);
-			if (found == _state->nodes.end() || found->second->kind != Kind::Directory) return _state->poison();
+			if (found == _state->nodes.end() || found->second->kind != Kind::Directory) return {_state->poison()};
+			outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 			FD temporary; int descriptor;
-			error = _state->nativeDescriptor(node, temporary, descriptor); if (error) return error;
+			error = _state->nativeDescriptor(node, temporary, descriptor); if (error) return {error};
+			outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 			FD native(openat(descriptor, "..", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-			if (native.fd() < 0) return -errno;
-			std::shared_ptr<Node> actual; error = _state->capture(native.fd(), actual); if (error) return _state->poison(error);
-			if (actual->key != found->second->key) return _state->poison();
+			if (native.fd() < 0) return {-errno};
+			outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+			std::shared_ptr<Node> actual; error = _state->capture(native.fd(), actual); if (error) return {_state->poison(error)};
+			if (actual->key != found->second->key) return {_state->poison()};
 			node = found->second;
 		}
-		auto value = _state->makeReference(node); output._reference = std::move(value); return 0;
+		return _state->issueReference(work, node, output);
 	});
 }
 int FilesystemAuthority::openDirectoryRetained(const RecordedReference& directory,
@@ -1024,21 +1074,34 @@ int FilesystemAuthority::filesystemStatus(const RecordedReference& object, darli
 
 int FilesystemAuthority::lookupRetained(const RecordedReference& directory, const std::string& name,
 	const OperationCredentials& credentials, CredentialBasis basis, RecordedReference& output) {
-	if (!_state) return -EBADF;
-	return _state->perform([&] {
+	return lookupRetained(NativeWorkContext(), directory, name, credentials, basis, output).error;
+}
+NativeWorkOutcome FilesystemAuthority::lookupRetained(const NativeWorkContext& work,
+	const RecordedReference& directory, const std::string& name, const OperationCredentials& credentials,
+	CredentialBasis basis, RecordedReference& output) {
+	if (!_state) return {-EBADF};
+	return _state->perform(work, [&]() -> NativeWorkOutcome {
 		std::shared_ptr<Node> parent, node;
-		int error = _state->retainedDirectory(directory, credentials, basis, parent); if (error) return error;
-		error = _state->resolve(parent, name, node); if (error) return error;
-		auto value = _state->makeReference(node); output._reference = std::move(value); return 0;
+		int error = _state->retainedDirectory(directory, credentials, basis, parent); if (error) return {error};
+		auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+		error = _state->resolve(parent, name, node); if (error) return {error};
+		return _state->issueReference(work, node, output);
 	});
 }
 int FilesystemAuthority::accessRetained(const RecordedReference& object, const OperationCredentials& credentials, int mask,
 	CredentialBasis basis, bool literalSymlink) {
-	if (!_state) return -EBADF;
-	return _state->perform([&] {
-		if ((mask & ~7) || !validCredentials(credentials) || !validBasis(basis)) return -EINVAL;
-		std::shared_ptr<Node> node; int error = _state->reference(object, node); if (error) return error;
-		return _state->accessNode(node, credentials, mask, basis, literalSymlink);
+	return accessRetained(NativeWorkContext(), object, credentials, mask, basis, literalSymlink).error;
+}
+NativeWorkOutcome FilesystemAuthority::accessRetained(const NativeWorkContext& work,
+	const RecordedReference& object, const OperationCredentials& credentials, int mask,
+	CredentialBasis basis, bool literalSymlink) {
+	if (!_state) return {-EBADF};
+	return _state->perform(work, [&]() -> NativeWorkOutcome {
+		if ((mask & ~7) || !validCredentials(credentials) || !validBasis(basis)) return {-EINVAL};
+		std::shared_ptr<Node> node; int error = _state->reference(object, node); if (error) return {error};
+		auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+		error = _state->accessNode(node, credentials, mask, basis, literalSymlink); if (error) return {error};
+		return work.checkpoint();
 	});
 }
 int FilesystemAuthority::prepareExecutable(const RecordedReference& object, const OperationCredentials& credentials,
@@ -1099,15 +1162,22 @@ NativeWorkOutcome FilesystemAuthority::prepareExecutableImage(const NativeWorkCo
 int FilesystemAuthority::openRetained(const RecordedReference& directory, const std::string& name,
 	const RecordedReference& expectedObject, const OperationCredentials& credentials, DataAccess access,
 	RecordedReference& output) {
-	if (!_state) return -EBADF;
-	return _state->perform([&] {
-		if (!validAccess(access)) return -EINVAL;
+	return openRetained(NativeWorkContext(), directory, name, expectedObject, credentials, access, output).error;
+}
+NativeWorkOutcome FilesystemAuthority::openRetained(const NativeWorkContext& work,
+	const RecordedReference& directory, const std::string& name, const RecordedReference& expectedObject,
+	const OperationCredentials& credentials, DataAccess access, RecordedReference& output) {
+	if (!_state) return {-EBADF};
+	return _state->perform(work, [&]() -> NativeWorkOutcome {
+		if (!validAccess(access)) return {-EINVAL};
 		std::shared_ptr<Node> expected, parent, node;
-		int error = _state->reference(expectedObject, expected); if (error) return error;
-		error = _state->retainedDirectory(directory, credentials, CredentialBasis::Effective, parent); if (error) return error;
-		error = _state->resolve(parent, name, node); if (error) return error;
-		if (node->key != expected->key) return -ESTALE;
-		return _state->openNode(parent, name, node, credentials, access, output);
+		int error = _state->reference(expectedObject, expected); if (error) return {error};
+		auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+		error = _state->retainedDirectory(directory, credentials, CredentialBasis::Effective, parent); if (error) return {error};
+		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+		error = _state->resolve(parent, name, node); if (error) return {error};
+		if (node->key != expected->key) return {-ESTALE};
+		return _state->openNode(work, parent, name, node, credentials, access, output);
 	});
 }
 int FilesystemAuthority::read(const RecordedReference& object, uint64_t offset, size_t size, std::vector<uint8_t>& output) {

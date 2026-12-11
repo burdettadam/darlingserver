@@ -16,12 +16,15 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <limits>
 #include <optional>
 #include <ostream>
 #include <sstream>
+#include <shared_mutex>
 #include <string>
 #include <system_error>
 #include <vector>
+#include <unordered_map>
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <sys/ioctl.h>
@@ -30,6 +33,7 @@
 
 #include "procmap-query.h"
 #include "../../internal-include/darlingserver/blocking-work.hpp"
+#include "../../internal-include/darlingserver/native-work.hpp"
 
 static std::atomic<bool> procmapQueryUnsupported(false);
 #include REGION_CONSTS_INC
@@ -44,15 +48,36 @@ static struct {
 } processLog;
 
 namespace DarlingServer {
+	constexpr uint64_t EternalIDInvalid = std::numeric_limits<uint64_t>::max();
 	// the blocking work runs right on the calling thread here, as it does in the server outside a microthread;
 	// the count tells which lookups hand their work to it
 	class Thread {
 	public:
 		static inline int blockingRuns = 0;
+		static inline std::function<void()> beforeBlocking;
+		static std::shared_ptr<Thread> currentThread() { return {}; }
+		uint64_t eternalID() const { return 1; }
 		static BlockingCompletion runBlocking(std::function<void()> fn) {
 			++blockingRuns;
 			fn();
 			return BlockingCompletion(std::move(fn));
+		}
+		static BlockingCompletion runBlocking(BlockingWorkOptions options,
+			std::function<void(const BlockingCancellation&)> fn) {
+			++blockingRuns;
+			auto work = std::make_shared<BlockingWorkState>();
+			work->control = std::make_shared<BlockingWorkControl>(std::move(options));
+			work->function = std::move(fn);
+			if (auto before = std::exchange(beforeBlocking, {})) before();
+			work->control->execution.store(BlockingWorkExecution::Running, std::memory_order_release);
+			BlockingCancellation cancellation(work->control);
+			try { work->function(cancellation); }
+			catch (...) {
+				work->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
+				throw;
+			}
+			work->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
+			return BlockingCompletion(std::move(work));
 		}
 	};
 
@@ -77,14 +102,29 @@ namespace DarlingServer {
 
 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
 		uintptr_t getNextRegion(uintptr_t address) const;
+		uint64_t eternalID() const { return 1; }
+		void retireImageForControl() {
+			auto next = std::make_shared<BlockingCancellationDomain>();
+			std::unique_lock lock(_rwlock);
+			++_execImageSequence;
+			auto previous = std::exchange(_blockingImageDomain, std::move(next));
+			previous->requestCancellation(BlockingCancellationReason::ImageRetired);
+		}
 
 	private:
 		pid_t _pid;
-		mutable std::mutex _mapsMutex;
+		mutable std::shared_mutex _rwlock;
+		bool _dead = false, _execReplacementReady = false;
+		uint64_t _execImageSequence = 0, _lastExecAttempt = 0, _activeExecAttempt = 0;
+		std::unordered_map<uint64_t, unsigned> _pendingExecAttempts;
+		std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain = std::make_shared<BlockingCancellationDomain>();
+		mutable std::timed_mutex _mapsMutex;
 		mutable int _mapsFd = -1;
 		bool isDead() const { return false; }
 		enum class RegionQuery { found, absent, unavailable };
-		RegionQuery _queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset, uint64_t* device = nullptr, uint64_t* inode = nullptr) const;
+		int _selectBlockingImageWork(BlockingWorkKind, BlockingWorkOptions&) const;
+		bool _blockingImageWorkCurrentLocked(const BlockingWorkProvenance&) const noexcept;
+		RegionQuery _queryRegion(const BlockingCancellation&, uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset, uint64_t* device = nullptr, uint64_t* inode = nullptr) const;
 		friend std::ostream& operator<<(std::ostream& out, const Process&) { return out << "process"; }
 	};
 }
@@ -208,7 +248,8 @@ int main() {
 			std::chrono::duration<double, std::micro>(t1 - t0).count() / lookups, readBytes);
 		CHECK(allEfault, "every hole lookup is EFAULT");
 		CHECK(readBytes < 4096, "hole lookups read no maps text");
-		CHECK(Thread::blockingRuns == runsBefore, "hole lookups answered by PROCMAP_QUERY are not handed to runBlocking()");
+		CHECK(Thread::blockingRuns == runsBefore + static_cast<int>(lookups),
+			"each PROCMAP_QUERY hole lookup uses one owned worker without a maps-text fallback");
 	}
 
 	// where PROCMAP_QUERY is not available, the text still answers (found and not found)
@@ -236,7 +277,8 @@ int main() {
 	// the next region after a hole comes from PROCMAP_QUERY; past the last region, from the text, through runBlocking()
 	runsBefore = Thread::blockingRuns;
 	CHECK(process.getNextRegion(holes[0]) == holes[0] + page, "the region after a hole is the next mapping");
-	CHECK(Thread::blockingRuns == runsBefore, "a next-region lookup answered by PROCMAP_QUERY is not handed to runBlocking()");
+	CHECK(Thread::blockingRuns == runsBefore + 1,
+		"a next-region lookup answered by PROCMAP_QUERY uses one owned worker");
 	{
 		uintptr_t textNext = 0;
 		std::ifstream file("/proc/self/maps");
@@ -252,6 +294,15 @@ int main() {
 		CHECK(process.getNextRegion(regions.back().start) == textNext, "past the last region, the text answers");
 		CHECK(Thread::blockingRuns > runsBefore, "the next-region text lookup is handed to runBlocking()");
 	}
+
+	Thread::beforeBlocking = [&] { processReference->retireImageForControl(); };
+	CHECK(isEfault(process, regions.front().start),
+		"a region selected before image retirement cannot publish a mapping from its worker");
+	Thread::beforeBlocking = [&] { processReference->retireImageForControl(); };
+	CHECK(process.getNextRegion(holes.front()) == 0,
+		"next-region work selected before image retirement preserves the unavailable result");
+	CHECK(process.memoryRegionInfo(regions.front().start).startAddress == regions.front().start,
+		"fresh admission after retirement uses the new image domain");
 
 	std::printf("%s\n", fails ? "FAILED" : "all checks passed");
 	return fails ? 1 : 0;

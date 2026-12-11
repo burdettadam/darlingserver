@@ -31,6 +31,8 @@ using namespace DarlingServer;
 using namespace DarlingServer::Filesystem;
 using namespace DarlingServer::Filesystem::Records;
 
+#include PROCESS_NATIVE_WORK_STATUS
+
 // Existing Process/Thread fixture seams. The task credential implementation and
 // every filesystem method below are the normal production translation units.
 thread_local unsigned processLockDepth, threadLockDepth, credentialLockDepth;

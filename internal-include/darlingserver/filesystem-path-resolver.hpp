@@ -23,10 +23,15 @@ struct PathSelection {
 // supplies current explicit credentials; no context caches a permission grant.
 // A null dirfd selects cwd. An absolute path ignores even an invalid dirfd.
 // Outputs are replaced only on success. Errors are negative native errno values.
+// Controlled traversal keeps stops typed for its Process owner and only reads
+// the retained native-work token while an authority operation holds its lock.
 class PathResolver {
 	PathContext _context;
 	int resolveWith(FilesystemAuthority& authority, const std::string& path,
 		const OperationCredentials& credentials, const ResolveOptions& options,
+		PathSelection& output, const RecordedReference* dirfd, size_t reservedSuffix = 0) const;
+	NativeWorkOutcome resolveWith(const NativeWorkContext& work, FilesystemAuthority& authority,
+		const std::string& path, const OperationCredentials& credentials, const ResolveOptions& options,
 		PathSelection& output, const RecordedReference* dirfd, size_t reservedSuffix = 0) const;
 	int namespaceLeaf(const std::string& path, const OperationCredentials& credentials,
 		bool allowMissing, PathSelection& output, const RecordedReference* dirfd) const;
@@ -39,12 +44,24 @@ public:
 	int resolve(const std::string& path, const OperationCredentials& credentials,
 		const ResolveOptions& options, PathSelection& output,
 		const RecordedReference* dirfd = nullptr) const;
+	NativeWorkOutcome resolve(const NativeWorkContext& work, const std::string& path,
+		const OperationCredentials& credentials, const ResolveOptions& options,
+		PathSelection& output, const RecordedReference* dirfd = nullptr) const;
 	int status(const std::string& path, const OperationCredentials& credentials,
 		PathFinalSymlink finalSymlink, RecordedStatus& output, const RecordedReference* dirfd = nullptr) const;
+	NativeWorkOutcome status(const NativeWorkContext& work, const std::string& path,
+		const OperationCredentials& credentials, PathFinalSymlink finalSymlink,
+		RecordedStatus& output, const RecordedReference* dirfd = nullptr) const;
 	int readlink(const std::string& path, const OperationCredentials& credentials,
 		std::string& output, const RecordedReference* dirfd = nullptr) const;
+	NativeWorkOutcome readlink(const NativeWorkContext& work, const std::string& path,
+		const OperationCredentials& credentials, std::string& output,
+		const RecordedReference* dirfd = nullptr) const;
 	int access(const std::string& path, const OperationCredentials& credentials,
 		int mask, const RecordedReference* dirfd = nullptr,
+		CredentialBasis basis = CredentialBasis::Real, PathFinalSymlink finalSymlink = PathFinalSymlink::Follow) const;
+	NativeWorkOutcome access(const NativeWorkContext& work, const std::string& path,
+		const OperationCredentials& credentials, int mask, const RecordedReference* dirfd = nullptr,
 		CredentialBasis basis = CredentialBasis::Real, PathFinalSymlink finalSymlink = PathFinalSymlink::Follow) const;
 	// Regular data opening only. Retain selects the literal link but cannot
 	// grant data access to it. Reject models a final no-follow refusal.
@@ -53,6 +70,11 @@ public:
 		const RecordedReference* dirfd = nullptr) const;
 	int openSelected(const PathSelection& selected, const OperationCredentials& credentials,
 		DataAccess access, RecordedReference& output) const;
+	NativeWorkOutcome open(const NativeWorkContext& work, const std::string& path,
+		const OperationCredentials& credentials, DataAccess access, PathFinalSymlink finalSymlink,
+		RecordedReference& output, const RecordedReference* dirfd = nullptr) const;
+	NativeWorkOutcome openSelected(const NativeWorkContext& work, const PathSelection& selected,
+		const OperationCredentials& credentials, DataAccess access, RecordedReference& output) const;
 	// Exclusive creation and namespace mutations preserve the literal final
 	// name. Prefix symlinks still use the ordinary resolver; a trailing slash
 	// never turns a final namespace symlink into its target for these consumers.

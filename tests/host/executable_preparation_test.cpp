@@ -3,7 +3,39 @@
 // fixture entry to immutable admission; the complete authority also links below.
 #include "filesystem_authority_support.hpp"
 #include <darlingserver/sealed-payload.hpp>
+#include <atomic>
+#include <dirent.h>
 using namespace ComponentTest;
+using DarlingServer::NativeWorkContext;
+using DarlingServer::NativeWorkOutcome;
+using DarlingServer::NativeWorkStop;
+
+// Test-linker observation only. Forward the actual write unchanged, then retire
+// this operation after native progress without a production callback or probe.
+static std::atomic<bool> copyRetired{false};
+static bool retireAfterCopyWrite = false;
+static size_t observedCopyBytes = 0;
+extern "C" ssize_t __real_pwrite(int, const void*, size_t, off_t);
+extern "C" ssize_t __wrap_pwrite(int descriptor, const void* bytes, size_t size, off_t offset) {
+    const auto result = __real_pwrite(descriptor, bytes, size, offset);
+    if (retireAfterCopyWrite && result > 0) {
+        observedCopyBytes += static_cast<size_t>(result);
+        copyRetired.store(true, std::memory_order_release);
+    }
+    return result;
+}
+
+static size_t openDescriptorCount() {
+    DIR* directory = opendir("/proc/self/fd");
+    require(directory != nullptr, "descriptor inventory");
+    size_t count = 0;
+    errno = 0;
+    while (readdir(directory)) ++count;
+    const int error = errno;
+    require(closedir(directory) == 0 && !error, "descriptor inventory completion");
+    return count;
+}
+
 namespace DarlingServer::Filesystem {
 namespace {
 using namespace Records;
@@ -67,6 +99,38 @@ int main(int argc, char** argv) {
             "expected-content mismatch preserves previous output");
         check(SealedPayload::capture(source, bytes.size(), digest, 39, image) == -EFBIG && image.descriptor() == previous,
             "bounded preparation preserves previous output");
+        const NativeWorkContext retired([] { return true; });
+        const auto beforeStop = openDescriptorCount();
+        auto stopped = SealedPayload::capture(retired, source, bytes.size(), digest, 64, image);
+        check(stopped.stop == NativeWorkStop::Cancelled && !stopped.error &&
+            image.descriptor() == previous && openDescriptorCount() == beforeStop,
+            "pre-canceled capture preserves its output and native owners");
+        const auto expired = NativeWorkContext().withDeadline(NativeWorkContext::Clock::now());
+        stopped = SealedPayload::capture(expired, source, bytes.size(), digest, 64, image);
+        check(stopped.stop == NativeWorkStop::TimedOut && !stopped.error && image.descriptor() == previous,
+            "expired capture remains a typed stop and preserves output");
+        {
+            std::vector<uint8_t> large(65553, 0x5a);
+            auto largeSource = sourceAt(std::string(argv[1]) + "/large-source", large);
+            std::array<uint8_t, 32> largeDigest{};
+            if (EVP_Digest(large.data(), large.size(), largeDigest.data(), &size, EVP_sha256(), nullptr) != 1 ||
+                size != largeDigest.size()) throw std::runtime_error("large fixture digest");
+            const auto beforeCopy = openDescriptorCount();
+            const NativeWorkContext duringCopy([] { return copyRetired.load(std::memory_order_acquire); });
+            retireAfterCopyWrite = true;
+            stopped = SealedPayload::capture(duringCopy, largeSource, large.size(), largeDigest, large.size(), image);
+            retireAfterCopyWrite = false;
+            check(stopped.stop == NativeWorkStop::Cancelled && !stopped.error && observedCopyBytes > 0 &&
+                image.descriptor() == previous && openDescriptorCount() == beforeCopy,
+                "retirement after a real copy write drops the candidate without leaking owners");
+            copyRetired.store(false, std::memory_order_release);
+            ReadableObject retried;
+            const auto completed = SealedPayload::capture(duringCopy, largeSource, large.size(), largeDigest, large.size(), retried);
+            std::vector<uint8_t> retained(large.size()); size_t count = 0;
+            check(completed.succeeded() && retried.readAt(retained.data(), retained.size(), 0, count) == 0 &&
+                count == large.size() && retained == large && (fcntl(retried.descriptor(), F_GET_SEALS) & seals) == seals,
+                "a fresh controlled capture after retirement publishes only the sealed expected bytes");
+        }
         word(12, 6);
         auto library = sourceAt(std::string(argv[1]) + "/library", bytes);
         check(executablePreparationHeader(library, bytes.size()) == -EOPNOTSUPP,
@@ -78,14 +142,39 @@ int main(int argc, char** argv) {
 
         Fixture fixture(argv[1], "development");
         fixture.file("program", "untrusted", metadata(Kind::Regular, 0, 0, 0755));
+        fixture.symlink("link", "program");
         auto config = volume(true); config.handleProfile = NativeHandleProfile::IdentityOnly;
         FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "development authority");
-        RecordedReference root, program; okay(authority.root(root), "development root");
+        RecordedReference root, program, link; okay(authority.root(root), "development root");
         okay(authority.lookup(root, "program", user, program), "development program");
+        okay(authority.lookup(root, "link", user, link), "development link");
         uint64_t imageSize = 777;
         check(authority.prepareExecutable(program, user, 64, image, imageSize) == -EOPNOTSUPP &&
             image.descriptor() == previous && imageSize == 777,
             "read-only development source cannot manufacture admitted image content");
+        RecordedReference keptReference = root;
+        RecordedStatus keptStatus{}; keptStatus.nativeSize = 777;
+        std::string keptLink = "unchanged";
+        const std::array<NativeWorkOutcome, 7> canceledPathStages{{
+            authority.status(retired, program, keptStatus),
+            authority.readlink(retired, link, keptLink),
+            authority.searchRetainedDirectory(retired, root, user, CredentialBasis::Effective),
+            authority.parentRetainedDirectory(retired, root, user, CredentialBasis::Effective, keptReference),
+            authority.lookupRetained(retired, root, "program", user, CredentialBasis::Effective, keptReference),
+            authority.accessRetained(retired, program, user, R_OK),
+            authority.openRetained(retired, root, "program", program, user, DataAccess::Read, keptReference),
+        }};
+        check(std::all_of(canceledPathStages.begin(), canceledPathStages.end(), [](const auto& result) {
+                return !result.error && result.stop == NativeWorkStop::Cancelled;
+            }) && keptStatus.nativeSize == 777 && keptLink == "unchanged" &&
+            status(authority, keptReference).key == status(authority, root).key &&
+            authority.state() == ComponentState::ActiveDevelopment,
+            "retired authority pathname stages preserve outputs without poisoning the authority");
+        std::shared_ptr<const ExecutableImage> prepared;
+        stopped = authority.prepareExecutableImage(retired, program, user, 64, prepared);
+        check(!stopped.error && stopped.stop == NativeWorkStop::Cancelled && !prepared &&
+            authority.state() == ComponentState::ActiveDevelopment,
+            "retired executable authority admission cannot publish a candidate or poison state");
     } catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
     return finish("executable_preparation");
 }

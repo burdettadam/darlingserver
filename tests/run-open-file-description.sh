@@ -9,6 +9,8 @@ mkdir -p "$work/include/darlingserver" "$work/fixture"
 python3 "$root/scripts/generate-rpc-wrappers.py" "$work/include/darlingserver/rpc.h" \
     "$work/rpc.internal.h" "$work/rpc.c" darlingserver/rpc.h
 python3 "$here/host/process-filesystem-declarations.py" "$root/internal-include/darlingserver/process.hpp" > "$work/declarations.inc"
+sh "$here/host/extract-static.sh" "$root/src/process.cpp" \
+    DarlingServer::Process::_nativeWorkStatus > "$work/native-work-status.inc"
 set -- -g -O1 -Wall -Wextra -Werror -Wno-attributes -pthread -DPROCESS_FILESYSTEM_CONTROLLED_WORKER=1 \
     -isystem "$work/include" -I"$here/host/process-filesystem-stubs" -I"$root/tests/host/credentials-stubs" \
     -I"$root/duct-tape/include" -I"$root/include" -I"$root/internal-include"
@@ -19,6 +21,7 @@ fi
 "${CC:-cc}" "$@" -std=gnu11 -c "$root/duct-tape/src/task-fork-credentials.c" -o "$work/fork-task.o"
 "${CXX:-c++}" "$@" -std=c++17 -Wno-missing-field-initializers \
     -DPROCESS_FILESYSTEM_DECLARATIONS=\""$work/declarations.inc"\" \
+    -DPROCESS_NATIVE_WORK_STATUS=\""$work/native-work-status.inc"\" \
     "$here/host/open_file_description_test.cpp" "$root/src/process-filesystem.cpp" "$root/src/filesystem-process-state.cpp" \
     "$root/src/startup-filesystem.cpp" "$root/src/startup-composefs-generation.cpp" \
     "$root/src/startup-composefs-coordinator.cpp" "$root/src/startup-composefs-selection.cpp" \

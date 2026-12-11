@@ -10,6 +10,7 @@
 #include <endian.h>
 #include <fcntl.h>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <poll.h>
 #include <stdexcept>
@@ -52,6 +53,14 @@ public:
 	static int capture(const std::shared_ptr<ReplacementImageMemoryCapture>& owner,
 		const MemoryBinding& selected, int lifetime, std::shared_ptr<const RetainedImageMemory>& output) {
 		return owner->capture(selected, lifetime, output);
+	}
+	static NativeWorkOutcome capture(const NativeWorkContext& context,
+		const std::shared_ptr<ReplacementImageMemoryCapture>& owner,
+		const MemoryBinding& selected, int lifetime, std::shared_ptr<const RetainedImageMemory>& output) {
+		return owner->capture(context, selected, lifetime, output);
+	}
+	static std::unique_lock<std::timed_mutex> holdCapture(ReplacementImageMemoryCapture& owner) {
+		return std::unique_lock<std::timed_mutex>(owner._mutex);
 	}
 	static bool retired(const ReplacementImageMemoryCapture& owner) { return owner._channel.fd() == -1; }
 };
@@ -399,6 +408,83 @@ void confirmationPrerequisiteLifetime() {
 	require(requested && pinned && replied && !error && after && retained.expired(),
 		"Confirm pins Admit until completion without adding a cache ownership cycle");
 }
+
+void canceledBeforeSend() {
+	OwnerFixture fixture;
+	NativeWorkContext stopped([]() noexcept { return true; });
+	auto memory = fixture.initial;
+	const auto capture = RetainedImageMemoryFixture::capture(stopped, fixture.owner,
+		memoryBinding(2), fixture.live.fd(), memory);
+	require(capture.error == 0 && capture.stop == NativeWorkStop::Cancelled && memory == fixture.initial &&
+		!RetainedImageMemoryFixture::retired(*fixture.owner) && noPacket(fixture.pair.peer.fd()),
+		"pre-send cancellation preserves capture output and the unused channel");
+	fixture.capture();
+	std::shared_ptr<const Observation> output;
+	const auto observation = fixture.owner->observeStandards(stopped, binding(), fixture.image, fixture.live.fd(), output);
+	require(observation.error == 0 && observation.stop == NativeWorkStop::Cancelled && !output &&
+		!RetainedImageMemoryFixture::retired(*fixture.owner) && noPacket(fixture.pair.peer.fd()),
+		"pre-send cancellation preserves the unused observation phase");
+	auto accepted = observePhase(fixture, binding(), rows());
+	require(accepted && accepted->matches(fixture.owner, fixture.image, binding()),
+		"an admitted retry can use a transaction that never sent");
+}
+
+void canceledAfterSend() {
+	OwnerFixture fixture; fixture.capture();
+	auto selected = binding(); auto expected = requestBytes(selected);
+	std::atomic<bool> cancel{false}; bool received = false;
+	std::thread broker([&] {
+		received = receiveExact(fixture.pair.peer.fd(), expected.data(), expected.size());
+		cancel.store(true, std::memory_order_release);
+	});
+	NativeWorkContext context([&]() noexcept { return cancel.load(std::memory_order_acquire); });
+	std::shared_ptr<const Observation> output;
+	const auto outcome = fixture.owner->observeStandards(context, selected, fixture.image, fixture.live.fd(), output);
+	broker.join();
+	require(received && outcome.error == 0 && outcome.stop == NativeWorkStop::Cancelled && !output &&
+		RetainedImageMemoryFixture::retired(*fixture.owner), "cancellation after a real request retires the uncertain exchange");
+	require(fixture.owner->observeStandards(selected, fixture.image, fixture.live.fd(), output) == -EPIPE && !output,
+		"a canceled exchange cannot be cached as success or retried on its channel");
+	std::shared_ptr<const RetainedImageMemory> memory;
+	require(!RetainedImageMemoryFixture::capture(fixture.owner, memoryBinding(2), fixture.live.fd(), memory) && memory == fixture.image,
+		"later cancellation leaves an already completed memory capture intact");
+	char byte; require(recv(fixture.pair.peer.fd(), &byte, 1, 0) == 0, "canceled transaction closes its native channel");
+}
+
+void deadlineBeforeAdmission() {
+	using namespace std::chrono_literals;
+	OwnerFixture fixture; fixture.capture();
+	auto held = RetainedImageMemoryFixture::holdCapture(*fixture.owner);
+	const auto context = NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now() + 30ms);
+	auto result = std::async(std::launch::async, [&] {
+		std::shared_ptr<const Observation> output;
+		auto outcome = fixture.owner->observeStandards(context, binding(), fixture.image, fixture.live.fd(), output);
+		return std::make_pair(outcome, std::move(output));
+	});
+	const bool stoppedWhileHeld = result.wait_for(2s) == std::future_status::ready;
+	held.unlock();
+	const auto outcome = result.get();
+	require(stoppedWhileHeld && outcome.first.error == 0 && outcome.first.stop == NativeWorkStop::TimedOut &&
+		!outcome.second && !RetainedImageMemoryFixture::retired(*fixture.owner) && noPacket(fixture.pair.peer.fd()),
+		"a caller's earlier transport budget includes capture-mutex admission without consuming a phase");
+	require(bool(observePhase(fixture, binding(), rows())), "timed-out admission preserves a later valid transaction");
+}
+
+void deadlineAfterSend() {
+	using namespace std::chrono_literals;
+	OwnerFixture fixture; fixture.capture();
+	auto selected = binding(); auto expected = requestBytes(selected);
+	bool received = false;
+	std::thread broker([&] { received = receiveExact(fixture.pair.peer.fd(), expected.data(), expected.size()); });
+	const auto context = NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now() + 100ms);
+	std::shared_ptr<const Observation> output;
+	const auto outcome = fixture.owner->observeStandards(context, selected, fixture.image, fixture.live.fd(), output);
+	broker.join();
+	require(received && outcome.error == 0 && outcome.stop == NativeWorkStop::TimedOut && !output &&
+		RetainedImageMemoryFixture::retired(*fixture.owner), "poll retries preserve one budget and retire an unanswered request");
+	require(fixture.owner->observeStandards(selected, fixture.image, fixture.live.fd(), output) == -ETIMEDOUT && !output,
+		"a consumed timed-out phase retains its timeout cause");
+}
 }
 
 int main() {
@@ -431,6 +517,10 @@ int main() {
 		control("separate immutable Admit and Confirm caches", confirmationCache);
 		control("failed Confirm retires channel but preserves prior owners", confirmationFailure);
 		control("Confirm retains Admit throughout its blocking exchange", confirmationPrerequisiteLifetime);
+		control("canceled pre-send capture and observation remain reusable", canceledBeforeSend);
+		control("canceled post-send observation retires its exact exchange", canceledAfterSend);
+		control("transport budget includes capture-mutex admission", deadlineBeforeAdmission);
+		control("transport polling does not restart an outstanding budget", deadlineAfterSend);
 		std::cout << controls << " retained-image native transport controls passed\n";
 		return 0;
 	} catch (const std::exception& error) { std::cerr << "FAIL " << error.what() << '\n'; return 1; }

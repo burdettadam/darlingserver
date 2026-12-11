@@ -622,6 +622,14 @@ add_custom_command(
 	DEPENDS ${host}/process-filesystem-declarations.py ${root}/internal-include/darlingserver/process.hpp
 	VERBATIM
 )
+add_custom_command(
+	OUTPUT ${gen}/process_native_work_status.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_native_work_status.inc
+		${host}/extract-static.sh ${root}/src/process.cpp DarlingServer::Process::_nativeWorkStatus
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp
+	VERBATIM
+)
 add_executable(dserver_process_filesystem_test ${host}/process_filesystem_test.cpp
 	${root}/src/process-filesystem.cpp ${root}/src/process-readonly-filesystem.cpp ${root}/src/filesystem-process-state.cpp
 	${root}/src/process-read-delivery.cpp ${root}/src/process-directory-delivery.cpp ${root}/src/retained-image-memory.cpp
@@ -686,7 +694,7 @@ add_executable(dserver_open_file_description_test ${host}/open_file_description_
 	${root}/src/image-generation.cpp ${root}/src/guest-metadata.cpp ${root}/src/startup-directories.cpp
 	${root}/src/protected-installation.cpp ${root}/src/filesystem-object.cpp ${root}/src/readable-object.cpp
 	${root}/duct-tape/src/task-credentials.c ${root}/duct-tape/src/task-fork-credentials.c
-	${gen}/process_filesystem_declarations.inc)
+	${gen}/process_filesystem_declarations.inc ${gen}/process_native_work_status.inc)
 target_include_directories(dserver_open_file_description_test BEFORE PRIVATE
 	${host}/process-filesystem-stubs ${host}/credentials-stubs
 	${root}/duct-tape/include ${root}/include ${root}/internal-include)
@@ -699,7 +707,8 @@ target_compile_options(dserver_open_file_description_test PRIVATE -pthread -Wall
 	-Wno-missing-field-initializers $<$<COMPILE_LANGUAGE:CXX>:-std=c++17> $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
 target_compile_definitions(dserver_open_file_description_test PRIVATE
 	PROCESS_FILESYSTEM_CONTROLLED_WORKER=1
-	PROCESS_FILESYSTEM_DECLARATIONS="${gen}/process_filesystem_declarations.inc")
+	PROCESS_FILESYSTEM_DECLARATIONS="${gen}/process_filesystem_declarations.inc"
+	PROCESS_NATIVE_WORK_STATUS="${gen}/process_native_work_status.inc")
 target_link_options(dserver_open_file_description_test PRIVATE -pthread
 	-Wl,--wrap=dtape_task_try_lock_credentials,--wrap=dtape_task_unlock_credentials,--wrap=dtape_task_wait_for_credentials
 	-Wl,--wrap=name_to_handle_at,--wrap=close,--wrap=pread,--wrap=pwrite)
@@ -733,7 +742,7 @@ add_executable(dserver_composefs_authority_test ${host}/composefs_authority_test
 	${root}/src/image-generation.cpp ${root}/src/guest-metadata.cpp ${root}/src/startup-directories.cpp
 	${root}/src/protected-installation.cpp ${root}/src/filesystem-object.cpp ${root}/src/readable-object.cpp
 	${root}/duct-tape/src/task-credentials.c ${root}/duct-tape/src/task-fork-credentials.c
-	${gen}/process_filesystem_declarations.inc)
+	${gen}/process_filesystem_declarations.inc ${gen}/process_native_work_status.inc)
 target_include_directories(dserver_composefs_authority_test BEFORE PRIVATE
 	${host}/process-filesystem-stubs ${host}/credentials-stubs
 	${root}/duct-tape/include ${root}/include ${root}/internal-include)
@@ -744,7 +753,8 @@ endif()
 target_compile_options(dserver_composefs_authority_test PRIVATE -pthread -Wall -Wextra -Werror -Wno-attributes
 	-Wno-missing-field-initializers $<$<COMPILE_LANGUAGE:CXX>:-std=c++17> $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
 target_compile_definitions(dserver_composefs_authority_test PRIVATE
-	PROCESS_FILESYSTEM_DECLARATIONS="${gen}/process_filesystem_declarations.inc")
+	PROCESS_FILESYSTEM_DECLARATIONS="${gen}/process_filesystem_declarations.inc"
+	PROCESS_NATIVE_WORK_STATUS="${gen}/process_native_work_status.inc")
 target_link_options(dserver_composefs_authority_test PRIVATE -pthread)
 if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
 	target_include_directories(dserver_composefs_authority_test PRIVATE ${OPENSSL_INCLUDE_DIR})

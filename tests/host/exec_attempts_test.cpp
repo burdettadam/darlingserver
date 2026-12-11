@@ -30,6 +30,8 @@
 #include <dirent.h>
 #include <poll.h>
 #include <unistd.h>
+#include "../../internal-include/darlingserver/blocking-work.hpp"
+#include "../../internal-include/darlingserver/native-work.hpp"
 #include "../../internal-include/darlingserver/prepared-kernel-work.hpp"
 #if EXEC_READABLE_OBJECT
 #include <darlingserver/readable-object.hpp>
@@ -187,6 +189,7 @@ static Log threadLog;
 
 namespace DarlingServer {
 using EternalID = uint64_t;
+static constexpr EternalID EternalIDInvalid = std::numeric_limits<EternalID>::max();
 static EternalID nextIdentity = 100;
 struct Process;
 // Ordinary lifecycle controls have no selected memory transport. Keep that
@@ -204,6 +207,8 @@ class ReplacementImageMemoryCapture {
 public:
     int capture(const RetainedImageMemory::CaptureBinding&, int,
         std::shared_ptr<const RetainedImageMemory>&) { return -EOPNOTSUPP; }
+    NativeWorkOutcome capture(const NativeWorkContext&, const RetainedImageMemory::CaptureBinding&, int,
+        std::shared_ptr<const RetainedImageMemory>&) { return {-EOPNOTSUPP}; }
 };
 struct KernelAsyncRunner;
 #if !EXEC_READABLE_OBJECT
@@ -214,10 +219,11 @@ struct FD {
     int fd() const { return value; }
 };
 #endif
-class Thread {
+class Thread: public std::enable_shared_from_this<Thread> {
 public:
     int _nstid = 7;
-    bool _dead = false;
+    const EternalID _eid = nextIdentity++;
+    bool _dead = false, _releaseScheduled = false;
     std::shared_ptr<Process> _process;
     std::shared_ptr<Thread> _selfReference;
     std::shared_ptr<KernelAsyncRunner> _kernelAsyncRunner;
@@ -239,6 +245,7 @@ public:
     std::function<void()> onDeath;
     std::shared_ptr<Process> process() { return _process; }
     int nsid() const { return _nstid; }
+    EternalID eternalID() const { return _eid; }
     void notifyDead() { _dead = true; ++deaths; if (onDeath) onDeath(); }
     void _dispose(dtape_thread_t*);
     template<class T> void deactivateCall(T) { ++deactivations; }
@@ -247,6 +254,23 @@ public:
         auto work = std::make_shared<std::function<void()>>(std::move(function));
         (*work)();
         return work;
+    }
+    // This lifecycle fixture is synchronous, but retains the actual control,
+    // token and captures through the returned production completion owner.
+    static BlockingCompletion runBlocking(BlockingWorkOptions options,
+            std::function<void(const BlockingCancellation&)> function) {
+        auto state = std::make_shared<BlockingWorkState>();
+        state->control = std::make_shared<BlockingWorkControl>(std::move(options));
+        state->function = std::move(function);
+        state->control->execution.store(BlockingWorkExecution::Running, std::memory_order_release);
+        BlockingCancellation cancellation(state->control);
+        try { state->function(cancellation); }
+        catch (...) {
+            state->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
+            throw;
+        }
+        state->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
+        return BlockingCompletion(std::move(state));
     }
     static std::unique_ptr<PreparedKernelWork> prepareKernelCleanup(std::function<void()> function) {
         return std::make_unique<PreparedKernelWork>(std::move(function));
@@ -298,6 +322,8 @@ struct Process: std::enable_shared_from_this<Process> {
     ExecAttemptID _lastExecAttempt = 0;
     ExecAttemptID _execImageSequence = 0;
     ExecAttemptID _activeExecAttempt = 0;
+    std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain =
+        std::make_shared<BlockingCancellationDomain>();
     bool _execReplacementReady = false;
     std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
     std::shared_ptr<const RetainedImageMemory> _imageMemory;
@@ -308,6 +334,10 @@ struct Process: std::enable_shared_from_this<Process> {
         ExecAttemptID attempt = 0;
         std::shared_ptr<ExecSource> image;
         std::shared_ptr<Filesystem::ProcessState> session;
+        std::shared_ptr<BlockingCancellationDomain> blockingDomain =
+            std::make_shared<BlockingCancellationDomain>();
+        std::shared_ptr<BlockingCancellationDomain> bindBlockingDomain =
+            std::make_shared<BlockingCancellationDomain>(blockingDomain);
         bool credentialPlan = false;
         bool startup = false;
     };
@@ -344,6 +374,8 @@ struct Process: std::enable_shared_from_this<Process> {
 #endif
     int credentials(uint32_t, uint32_t, uint32_t, dtape_credentials_t&, bool* = nullptr);
     int setGroups(std::vector<uint32_t>);
+    static int _nativeWorkStatus(const NativeWorkOutcome&, int) noexcept;
+    bool _filesystemThreadMatchesLocked(const std::shared_ptr<Thread>&, uint64_t) const;
 #if EXEC_ATTEMPTS_LEGACY
     void noteExecCheckout();
     void noteExecFailed();
@@ -1413,7 +1445,7 @@ static void imageRefusalAndAllocation() {
     CHECK(activateImage(script, scriptAttempt, files.first.fd()) == -EINVAL &&
         pending(*script.process) == 1 && script.generation() == 0,
         "an unbound script attempt cannot acquire a source object at check-in");
-    for (unsigned failedAllocation : {1U, 2U}) {
+    for (unsigned failedAllocation : {1U, 2U, 3U}) {
         Fixture fixture;
         Process::ExecAttemptID output = 999;
         const auto descriptors = nativeFDCount();
@@ -1422,7 +1454,7 @@ static void imageRefusalAndAllocation() {
         allocationFailureCountdown = 0;
         CHECK(result == -ENOMEM && output == 999 && pending(*fixture.process) == 0 &&
             fixture.process->_lastExecAttempt == 0 && nativeFDCount() == descriptors,
-            "image-owner or pending-map allocation failure closes the unpublished pin and preserves the output");
+            "image-owner, cancellation-domain or pending-map allocation failure closes the unpublished pin and preserves the output");
     }
 }
 
