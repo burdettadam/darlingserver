@@ -3,6 +3,8 @@
 #include <darlingserver/startup-composefs-selection.hpp>
 #include <darlingserver/protected-installation.hpp>
 #include <darlingserver/utility.hpp>
+#include <darlingserver/native-null.hpp>
+#include <darlingserver/native-standard-descriptors.h>
 
 #include <algorithm>
 #include <array>
@@ -808,12 +810,32 @@ int StartupComposefsChild::adopt(pid_t process, int readiness, StartupComposefsC
 
 void StartupComposefsChild::retire() noexcept {
 	_pipeStreams = {};
+	_nullDevice = {};
 	_imageMemoryCapture = {};
 	_replacementImageMemoryCapture = {};
 	if (_pidfd < 0) return;
 	shutdown(_readiness, SHUT_RDWR);
 	killAndReap(_process, _pidfd);
 	close(_pidfd); _pidfd = -1; _process = -1; _readiness = -1;
+}
+
+int StartupComposefsChild::prepareNullDevice() {
+	if (_pidfd < 0) return -ENOENT;
+	auto refuse = [&](int error) { retire(); return error; };
+	if (_nullDevice) return refuse(-EBUSY);
+	uid_t real, effective, saved;
+	gid_t group, effectiveGroup, savedGroup;
+	if (getresuid(&real, &effective, &saved) < 0 || getresgid(&group, &effectiveGroup, &savedGroup) < 0)
+		return refuse(-errno);
+	if (!real || real != effective || real != saved || !group || group != effectiveGroup || group != savedGroup)
+		return refuse(-EPERM);
+	struct pollfd lifetime{_pidfd, POLLIN | POLLHUP, 0};
+	int ready;
+	do { ready = poll(&lifetime, 1, 0); } while (ready < 0 && errno == EINTR);
+	if (ready < 0) return refuse(-errno);
+	if (ready || lifetime.revents) return refuse(-ESRCH);
+	if (int error = NativeNull::capture(_nullDevice)) return refuse(error);
+	return 0;
 }
 
 int StartupComposefsChild::prepareImageMemory(FD channel, const struct ucred& supervisor) {
@@ -948,27 +970,21 @@ int StartupComposefsChild::receivePipeStreams(int readiness) {
 	}
 	if (received != 1 || marker != 'P' || malformed || headers != 1 || count != 3 ||
 		(message.msg_flags & (MSG_CTRUNC | MSG_TRUNC))) return refuse(-EPROTO);
-	std::array<FD, 3> retained;
-	for (size_t index = 0; index < retained.size(); ++index) {
+	auto validate = [](int descriptor, unsigned index, void*) -> int {
 		struct stat observed{};
-		const int flags = fcntl(incoming[index].fd(), F_GETFL);
-		if (flags < 0 || fstat(incoming[index].fd(), &observed) < 0) return refuse(-errno);
-		if (!S_ISFIFO(observed.st_mode) || (flags & (O_PATH | O_NONBLOCK)) ||
-			(flags & O_ACCMODE) != (index == 0 ? O_RDONLY : O_WRONLY)) return refuse(-EINVAL);
-		int descriptor;
-		do { descriptor = fcntl(incoming[index].fd(), F_DUPFD_CLOEXEC, 3); } while (descriptor < 0 && errno == EINTR);
-		if (descriptor < 0) return refuse(-errno);
-		retained[index] = FD(descriptor);
-	}
-	// Close received aliases before assigning 0/1/2, including aliases which
-	// occupied those slots because the native child's original streams closed.
-	incoming = {};
-	for (size_t index = 0; index < retained.size(); ++index) {
+		int flags;
+		do { flags = fcntl(descriptor, F_GETFL); } while (flags < 0 && errno == EINTR);
+		if (flags < 0) return -errno;
 		int result;
-		do { result = dup2(retained[index].fd(), static_cast<int>(index)); } while (result < 0 && errno == EINTR);
-		if (result < 0) return refuse(-errno);
-	}
-	retained = {};
+		do { result = fstat(descriptor, &observed); } while (result < 0 && errno == EINTR);
+		if (result < 0) return -errno;
+		if (!S_ISFIFO(observed.st_mode) || (flags & (O_PATH | O_NONBLOCK)) ||
+			(flags & O_ACCMODE) != (index == 0 ? O_RDONLY : O_WRONLY)) return -EINVAL;
+		return 0;
+	};
+	int owned[3] = { incoming[0].extract(), incoming[1].extract(), incoming[2].extract() };
+	if (int error = dserver_native_standard_install_owned(owned, DSERVER_NATIVE_STANDARD_MASK, validate, nullptr))
+		return refuse(error);
 	if (int error = streamByte(readiness, 'S', true, deadline); error) return refuse(error);
 	return 0;
 }
@@ -979,6 +995,7 @@ int StartupComposefsChild::allowReady() {
 	do { sent = send(_readiness, ".", 1, MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
 	if (sent != 1) { int error = sent < 0 ? -errno : -EIO; retire(); return error; }
 	_pipeStreams = {};
+	_nullDevice = {};
 	_imageMemoryCapture = {};
 	_replacementImageMemoryCapture = {};
 	close(_pidfd); _pidfd = -1; _process = -1; _readiness = -1; return 0;

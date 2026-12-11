@@ -5,6 +5,7 @@
 #include <darlingserver/filesystem-open-description.hpp>
 #include <darlingserver/filesystem-descriptor-lease.hpp>
 #include <darlingserver/native-pipe.hpp>
+#include <darlingserver/native-null.hpp>
 #include <array>
 
 namespace DarlingServer { class Process; class Thread; class StartupFilesystemIdentity; }
@@ -62,6 +63,10 @@ class ProcessState {
 	// one selected immutable origin through repeated check-in and exact exec
 	// completion; a development context cannot manufacture that provenance.
 	std::shared_ptr<const DarlingServer::StartupFilesystemIdentity> startupIdentity;
+	// One trusted startup resource, separate from issued descriptor entries.
+	// It consumes no handle capacity and ordinary exec keeps the same owner.
+	// Selected native fork has no authority to transfer this resource yet.
+	std::shared_ptr<const DarlingServer::NativeNull> startupNull;
 	uint16_t mask = 0;
 	uint64_t attachment = 0, lastHandle = 0;
 	size_t handleLimit = 0, threadDirectoryLimit = 0;

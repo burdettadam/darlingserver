@@ -144,6 +144,48 @@ static void malformedStreamHandoff(size_t rights) {
 	close(sockets[0]); close(endpoints[0]); close(endpoints[1]);
 }
 
+static void nullDeviceProducer() {
+	const auto before = descriptorCount();
+	StartupComposefsChild guard;
+	check(guard.prepareNullDevice() == -ENOENT && descriptorCount() == before,
+		"null preparation requires an already-owned original startup child");
+	int sockets[2];
+	pid_t child = waitingChild(sockets);
+	check(StartupComposefsChild::adopt(child, sockets[0], guard) == 0, "adopt child for selected null preparation");
+	const auto adopted = descriptorCount();
+	check(guard.prepareNullDevice() == 0 && guard && descriptorCount() == adopted + 1,
+		"explicit post-drop null preparation retains exactly one checked native owner");
+	check(guard.allowReady() == 0 && !guard && descriptorCount() == adopted - 1,
+		"readiness transfer retires producer null and pidfd references");
+	int status = statusOf(child);
+	check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		"null preparation does not change the original child readiness contract");
+	close(sockets[0]);
+	child = waitingChild(sockets);
+	check(StartupComposefsChild::adopt(child, sockets[0], guard) == 0 && guard.prepareNullDevice() == 0,
+		"prepare an owned null before the repeated-preparation refusal");
+	check(guard.prepareNullDevice() == -EBUSY && !guard,
+		"repeated null preparation retires the exact pending child and grant");
+	errno = 0;
+	check(waitpid(child, &status, WNOHANG) == -1 && errno == ECHILD,
+		"repeated null preparation leaves no unreaped child");
+	close(sockets[0]);
+	child = waitingChild(sockets);
+	check(StartupComposefsChild::adopt(child, sockets[0], guard) == 0,
+		"adopt child before terminal-lifetime null refusal");
+	check(send(sockets[0], ".", 1, MSG_NOSIGNAL) == 1, "retire original child before null capture");
+	siginfo_t ended{};
+	check(waitid(P_PID, child, &ended, WEXITED | WNOWAIT) == 0 && ended.si_pid == child,
+		"observe ended original child without consuming its guard-owned wait");
+	check(guard.prepareNullDevice() == -ESRCH && !guard,
+		"ended child cannot acquire a later null resource");
+	errno = 0;
+	check(waitpid(child, &status, WNOHANG) == -1 && errno == ECHILD,
+		"lifetime refusal reaps the original child");
+	close(sockets[0]);
+	check(descriptorCount() == before, "null producer success and refusals retire every local descriptor");
+}
+
 int main(int argc, char** argv) {
 	alarm(60);
 	check(argc == 2, "static process helper path supplied by test harness");
@@ -263,6 +305,7 @@ int main(int argc, char** argv) {
 	check(waitpid(waiting, &status, WNOHANG) == -1 && errno == ECHILD, "failed stream transfer reaps its exact original child");
 	close(sockets[0]);
 	check(descriptorCount() == streamsBefore, "all stream success and failure controls restore endpoint and identity descriptors");
+	nullDeviceProducer();
 	check(!captures, "local mechanics cannot manufacture captured filesystem authority");
 	printf("%u coordinator checks passed\n", checks);
 }

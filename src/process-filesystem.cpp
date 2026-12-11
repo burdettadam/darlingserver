@@ -62,6 +62,7 @@ int ExecStandardDescriptors::observe(const std::array<DarlingServer::FD, count>&
 		slot.device = metadata.st_dev;
 		slot.inode = metadata.st_ino;
 		slot.mode = metadata.st_mode;
+		slot.specialDevice = metadata.st_rdev;
 	}
 	output = candidate;
 	return 0;
@@ -75,10 +76,11 @@ bool ExecStandardDescriptors::sameObservation(const ExecStandardDescriptors& oth
 		if (left.native.open != right.native.open || left.native.descriptorFlags != right.native.descriptorFlags ||
 			left.native.statusFlags != right.native.statusFlags || left.native.device != right.native.device ||
 			left.native.inode != right.native.inode || left.native.mode != right.native.mode ||
+			left.native.specialDevice != right.native.specialDevice ||
 			left.kind != right.kind || left.access != right.access || left.serial != right.serial ||
 			bool(left.object) != bool(right.object) || left.description != right.description ||
 			left.directoryDescription != right.directoryDescription || left.lease != right.lease ||
-			left.nativePipe != right.nativePipe) return false;
+			left.nativePipe != right.nativePipe || left.nativeNull != right.nativeNull) return false;
 	}
 	return true;
 }
@@ -94,7 +96,7 @@ int DarlingServer::Process::_captureExecStandardDescriptorsLocked(
 	if (output.captured()) return -EALREADY;
 	for (const auto& slot : observed.slots) {
 		if (!dserver_exec_standard_descriptor_valid(slot.open ? 0 : -1, slot.descriptorFlags)) return -EINVAL;
-		if (!slot.open && (slot.statusFlags || slot.device || slot.inode || slot.mode)) return -EINVAL;
+		if (!slot.open && (slot.statusFlags || slot.device || slot.inode || slot.mode || slot.specialDevice)) return -EINVAL;
 	}
 	output._session = _developmentFilesystem;
 	output._process = eternalID();
@@ -106,6 +108,14 @@ int DarlingServer::Process::_captureExecStandardDescriptorsLocked(
 		target.native = observed.slots[index];
 		if (!target.native.open) continue;
 		target.kind = ExecStandardDescriptors::Kind::UnsupportedNative;
+		if (_developmentFilesystem->startupNull && _developmentFilesystem->startupNull->matches(
+			target.native.device, target.native.inode, target.native.mode, target.native.specialDevice,
+			target.native.statusFlags)) {
+			target.kind = ExecStandardDescriptors::Kind::NativeNull;
+			target.nativeNull = _developmentFilesystem->startupNull;
+			target.access = DarlingServer::NativePipe::readAccess | DarlingServer::NativePipe::writeAccess;
+			continue;
+		}
 		// Native files and foreign pipes remain ordinary inherited descriptors;
 		// no fallback source or authority is invented from their native metadata.
 		if (!S_ISFIFO(target.native.mode) || (target.native.statusFlags & O_PATH)) continue;
@@ -147,7 +157,7 @@ int DarlingServer::Process::_captureDevelopmentFilesystemForForkLocked(std::shar
 	// The existing dormant reservation does not authenticate a native fork
 	// boundary for the selected startup child. Never turn a later check-in
 	// into fresh root/cwd/descriptor inheritance for that protected origin.
-	if (_developmentFilesystem->startupIdentity) return -EOPNOTSUPP;
+	if (_developmentFilesystem->startupIdentity || _developmentFilesystem->startupNull) return -EOPNOTSUPP;
 	for (const auto& entry : _developmentFilesystem->handles)
 		if (entry.reserved) return -EAGAIN;
 	// No authenticated forking Thread is supplied by this inactive protocol.
@@ -184,7 +194,9 @@ int DarlingServer::Process::installDevelopmentForkFilesystem(ForkReservation::Co
 		if (captured->filesystem) {
 			// A development reservation still supplies no native birth proof or
 			// fresh child memory/channel. Never import a protected startup origin.
-			if (captured->filesystem->startupIdentity) { cancel.error = EOPNOTSUPP; return -EOPNOTSUPP; }
+			if (captured->filesystem->startupIdentity || captured->filesystem->startupNull) {
+				cancel.error = EOPNOTSUPP; return -EOPNOTSUPP;
+			}
 			candidate = std::make_shared<ProcessState>(*captured->filesystem);
 			handles.reserve(candidate->handleLimit);
 			for (auto& entry : candidate->handles) {

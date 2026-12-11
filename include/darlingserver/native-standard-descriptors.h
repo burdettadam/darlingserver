@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef DARLINGSERVER_NATIVE_STANDARD_DESCRIPTORS_H
+#define DARLINGSERVER_NATIVE_STANDARD_DESCRIPTORS_H
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <unistd.h>
+
+#define DSERVER_NATIVE_STANDARD_COUNT 3
+#define DSERVER_NATIVE_STANDARD_MASK UINT32_C(7)
+
+// This native-only helper executes an already-authorized fixed-slot plan. It
+// opens no pathname and does not establish descriptor or credential authority.
+// The validator must inspect, rather than mutate or close, its borrowed input.
+// The caller must serialize native descriptor-table changes throughout this
+// operation. Metadata checks and dup2 do not establish that quiescence.
+typedef int (*dserver_native_standard_validator)(int descriptor, unsigned slot, void* context);
+
+static inline void dserver_native_standard_discard_owned(int owned[DSERVER_NATIVE_STANDARD_COUNT]) {
+	if (!owned) return;
+	for (unsigned index = 0; index < DSERVER_NATIVE_STANDARD_COUNT; ++index) {
+		const int descriptor = owned[index];
+		owned[index] = -1;
+		if (descriptor < 0) continue;
+		// Invalid duplicate ownership must not close a subsequently reused FD.
+		for (unsigned later = index + 1; later < DSERVER_NATIVE_STANDARD_COUNT; ++later)
+			if (owned[later] == descriptor) owned[later] = -1;
+		// Linux has already retired the descriptor if close reports EINTR.
+		close(descriptor);
+	}
+}
+
+// Consume every supplied owner on every return, replacing array entries with
+// -1. Selected entries must contain distinct owned references; unselected
+// entries must be -1. Received rights may occupy formerly closed 0/1/2.
+// The caller must reject borrowed or predecessor-owned references: ownership
+// is a precondition, not something native metadata or a slot label can prove.
+// Relocate every selected input above those slots and validate the complete
+// plan before the first dup2. Preparation failure leaves predecessor slots
+// unchanged (formerly closed slots occupied by incoming rights close again).
+//
+// Successful dup2 clears CLOEXEC on exactly the selected standard aliases.
+// A failure after installation starts can leave a partially applied plan:
+// that caller must terminate the startup, not resume the predecessor image.
+static inline int dserver_native_standard_install_owned(
+	int owned[DSERVER_NATIVE_STANDARD_COUNT], uint32_t mask,
+	dserver_native_standard_validator validate, void* context) {
+	int prepared[DSERVER_NATIVE_STANDARD_COUNT] = { -1, -1, -1 };
+	int error = 0;
+	if (!owned) return -EINVAL;
+	if ((mask & ~DSERVER_NATIVE_STANDARD_MASK) || (mask && !validate)) {
+		error = -EINVAL;
+		goto done;
+	}
+	for (unsigned index = 0; index < DSERVER_NATIVE_STANDARD_COUNT; ++index) {
+		if ((mask & (UINT32_C(1) << index)) ? owned[index] < 0 : owned[index] != -1) {
+			error = -EINVAL;
+			goto done;
+		}
+		if (owned[index] < 0) continue;
+		for (unsigned earlier = 0; earlier < index; ++earlier) {
+			if (owned[earlier] == owned[index]) {
+				error = -EINVAL;
+				goto done;
+			}
+		}
+		// Validate all numeric inputs before allocating any duplicate, so an
+		// invalid later number cannot become valid through our own allocation.
+		int flags;
+		do { flags = fcntl(owned[index], F_GETFD); } while (flags < 0 && errno == EINTR);
+		if (flags < 0) {
+			error = -errno;
+			goto done;
+		}
+	}
+	for (unsigned index = 0; index < DSERVER_NATIVE_STANDARD_COUNT; ++index) {
+		if (!(mask & (UINT32_C(1) << index))) continue;
+		int descriptor;
+		do { descriptor = fcntl(owned[index], F_DUPFD_CLOEXEC, 3); }
+		while (descriptor < 0 && errno == EINTR);
+		if (descriptor < 0) {
+			error = -errno;
+			goto done;
+		}
+		prepared[index] = descriptor;
+	}
+	for (unsigned index = 0; index < DSERVER_NATIVE_STANDARD_COUNT; ++index) {
+		if (!(mask & (UINT32_C(1) << index))) continue;
+		error = validate(prepared[index], index, context);
+		if (error) {
+			if (error > 0) error = -EINVAL;
+			goto done;
+		}
+	}
+	// All received owners must retire before a destination slot is replaced.
+	// In particular, no late close of an incoming low FD may erase a new alias.
+	dserver_native_standard_discard_owned(owned);
+	for (unsigned index = 0; index < DSERVER_NATIVE_STANDARD_COUNT; ++index) {
+		if (!(mask & (UINT32_C(1) << index))) continue;
+		int result;
+		do { result = dup2(prepared[index], (int)index); } while (result < 0 && errno == EINTR);
+		if (result < 0) {
+			error = -errno;
+			break;
+		}
+	}
+done:
+	dserver_native_standard_discard_owned(owned);
+	dserver_native_standard_discard_owned(prepared);
+	return error;
+}
+
+#endif

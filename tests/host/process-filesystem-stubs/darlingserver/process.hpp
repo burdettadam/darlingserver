@@ -182,6 +182,13 @@ public:
 		}
 		std::abort();
 	}
+	// Retained-resource seam only: this supplies no startup identity, native
+	// slot installation, selected route or credential-transition authority.
+	void retirementOnlyNativeNull(std::shared_ptr<const NativeNull> resource) {
+		std::unique_lock lock(_rwlock);
+		if (!_developmentFilesystem || _developmentFilesystem->startupNull || !resource) std::abort();
+		_developmentFilesystem->startupNull = std::move(resource);
+	}
 	int stagedNativePipeRefusal(const std::shared_ptr<Thread>& thread, const std::function<void()>& between,
 		FD& reader, FD& writer) {
 		Filesystem::ProcessOperation operation;

@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef DARLINGSERVER_NATIVE_NULL_HPP
+#define DARLINGSERVER_NATIVE_NULL_HPP
+
+#include <darlingserver/utility.hpp>
+#include <cerrno>
+#include <fcntl.h>
+#include <memory>
+#include <new>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+#include <utility>
+
+namespace DarlingServer {
+class StartupComposefsChild;
+class NativeNullFixture;
+
+// A fixed native startup resource, not a managed pathname or a guest device
+// importer. Only the trusted startup producer can capture it. The retained
+// descriptor supplies later duplicates without reopening a native pathname.
+class NativeNull final {
+	friend class StartupComposefsChild;
+	friend class NativeNullFixture;
+	FD _descriptor;
+	const dev_t _device;
+	const ino_t _inode;
+	const dev_t _specialDevice;
+	NativeNull(FD descriptor, const struct stat& metadata):
+		_descriptor(std::move(descriptor)), _device(metadata.st_dev),
+		_inode(metadata.st_ino), _specialDevice(metadata.st_rdev) {}
+
+	// Validation alone never adopts an input or creates a capability. Keeping
+	// this separate also lets native controls exercise wrong types and flags.
+	static int inspect(int descriptor, struct stat& output) noexcept {
+		struct stat metadata{};
+		int result;
+		do { result = fstat(descriptor, &metadata); } while (result < 0 && errno == EINTR);
+		if (result < 0) return -errno;
+		int flags;
+		do { flags = fcntl(descriptor, F_GETFL); } while (flags < 0 && errno == EINTR);
+		if (flags < 0) return -errno;
+		do { result = fcntl(descriptor, F_GETFD); } while (result < 0 && errno == EINTR);
+		if (result < 0) return -errno;
+		if (!S_ISCHR(metadata.st_mode) || major(metadata.st_rdev) != 1 || minor(metadata.st_rdev) != 3 ||
+			(flags & O_PATH) || (flags & O_ACCMODE) != O_RDWR || !(result & FD_CLOEXEC)) return -EINVAL;
+		output = metadata;
+		return 0;
+	}
+
+	static int capture(std::shared_ptr<const NativeNull>& output) {
+		if (output) return -EBUSY;
+		int descriptor;
+		do { descriptor = open("/dev/null", O_RDWR | O_CLOEXEC | O_NOFOLLOW); } while (descriptor < 0 && errno == EINTR);
+		if (descriptor < 0) return -errno;
+		FD source(descriptor);
+		if (descriptor < 3) {
+			do { descriptor = fcntl(source.fd(), F_DUPFD_CLOEXEC, 3); } while (descriptor < 0 && errno == EINTR);
+			if (descriptor < 0) return -errno;
+			source = FD(descriptor);
+		}
+		struct stat metadata{};
+		if (int error = inspect(source.fd(), metadata)) return error;
+		try {
+			auto captured = std::shared_ptr<const NativeNull>(new NativeNull(std::move(source), metadata));
+			output = std::move(captured);
+			return 0;
+		} catch (const std::bad_alloc&) { return -ENOMEM; }
+	}
+
+public:
+	NativeNull(const NativeNull&) = delete;
+	NativeNull& operator=(const NativeNull&) = delete;
+
+	// The caller owns the returned reference. It never occupies a standard
+	// slot, and refusal preserves both the owner and an existing output.
+	int duplicate(FD& output) const noexcept {
+		if (output.fd() != -1) return -EBUSY;
+		int descriptor;
+		do { descriptor = fcntl(_descriptor.fd(), F_DUPFD_CLOEXEC, 3); } while (descriptor < 0 && errno == EINTR);
+		if (descriptor < 0) return -errno;
+		output = FD(descriptor);
+		return 0;
+	}
+
+	// This establishes the same pinned null-device node and issued access.
+	// It does not prove which alias was supplied or any native slot position.
+	bool matches(dev_t device, ino_t inode, mode_t mode, dev_t specialDevice, int flags) const noexcept {
+		return device == _device && inode == _inode && S_ISCHR(mode) && specialDevice == _specialDevice &&
+			!(flags & O_PATH) && (flags & O_ACCMODE) == O_RDWR;
+	}
+};
+}
+
+#endif

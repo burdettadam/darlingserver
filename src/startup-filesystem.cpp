@@ -47,6 +47,7 @@ StartupFilesystem::StartupFilesystem(Filesystem::StartupDirectories directories,
 		_initialProcessFD = FD(descriptor);
 		_initialProcess = startupChild->_process;
 		_initialPipes = startupChild->_pipeStreams;
+		_initialNullDevice = startupChild->_nullDevice;
 		_initialImageMemory = startupChild->_imageMemoryCapture;
 		_replacementImageMemory = startupChild->_replacementImageMemoryCapture;
 		error = liveProcess(_initialProcessFD.fd());
@@ -80,6 +81,7 @@ StartupFilesystem::StartupFilesystem(StartupFilesystem&& other) noexcept:
 	_initialProcess(std::exchange(other._initialProcess, -1)),
 	_initialProcessFD(std::move(other._initialProcessFD)),
 	_initialPipes(std::move(other._initialPipes)),
+	_initialNullDevice(std::move(other._initialNullDevice)),
 	_initialImageMemory(std::move(other._initialImageMemory)),
 	_replacementImageMemory(std::move(other._replacementImageMemory)) {}
 
@@ -95,6 +97,7 @@ StartupFilesystem& StartupFilesystem::operator=(StartupFilesystem&& other) noexc
 		_initialProcess = std::exchange(other._initialProcess, -1);
 		_initialProcessFD = std::move(other._initialProcessFD);
 		_initialPipes = std::move(other._initialPipes);
+		_initialNullDevice = std::move(other._initialNullDevice);
 		_initialImageMemory = std::move(other._initialImageMemory);
 		_replacementImageMemory = std::move(other._replacementImageMemory);
 	}

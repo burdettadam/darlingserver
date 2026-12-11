@@ -100,6 +100,11 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 		if (replacementCapture) {
 			if (int error = replacementCapture->bindInitial(imageMemory)) return error;
 		}
+		// Take the private resource only after the potentially suspending
+		// memory capture. It never occupies a pipe slot or authorizes a guest
+		// pathname. The exact first-attachment check below publishes it with
+		// this Process's existing filesystem owner, including across exec.
+		candidate->startupNull = std::atomic_load(&startup._initialNullDevice);
 	}
 
 	{
@@ -124,10 +129,11 @@ int DarlingServer::Process::_attachStartupFilesystem(const std::shared_ptr<Threa
 		_imageMemory = std::move(imageMemory);
 		_replacementImageMemoryCapture = std::move(replacementCapture);
 	}
-	// After publication, only the Process table owns the channel inventory.
+	// After publication, the Process filesystem owns the startup resources.
 	// The atomic snapshot above allows concurrent first check-ins to prepare
 	// safely; their attachment recheck preserves the already-published table.
 	std::atomic_store(&startup._initialPipes, decltype(startup._initialPipes){});
+	std::atomic_store(&startup._initialNullDevice, decltype(startup._initialNullDevice){});
 	std::atomic_store(&startup._initialImageMemory, decltype(startup._initialImageMemory){});
 	std::atomic_store(&startup._replacementImageMemory, decltype(startup._replacementImageMemory){});
 	return 0;

@@ -9,7 +9,7 @@
 #include <memory>
 #include <sys/types.h>
 
-namespace DarlingServer { class Process; class NativePipe; }
+namespace DarlingServer { class Process; class NativePipe; class NativeNull; }
 namespace DarlingServer::Filesystem {
 class ProcessState;
 class ReadonlyDescriptorLease;
@@ -28,7 +28,7 @@ class ExecStandardDescriptors {
 	friend class DarlingServer::Process;
 public:
 	static constexpr size_t count = 3;
-	enum class Kind { Closed, NativePipe, ReadonlyLease, UnsupportedNative };
+	enum class Kind { Closed, NativePipe, ReadonlyLease, UnsupportedNative, NativeNull };
 	struct NativeObservation {
 		bool open = false;
 		uint32_t descriptorFlags = 0;
@@ -36,6 +36,7 @@ public:
 		dev_t device = 0;
 		ino_t inode = 0;
 		mode_t mode = 0;
+		dev_t specialDevice = 0;
 	};
 	struct Observation { std::array<NativeObservation, count> slots{}; };
 	struct Slot {
@@ -48,6 +49,7 @@ public:
 		std::shared_ptr<DirectoryOpenDescription> directoryDescription;
 		std::shared_ptr<ReadonlyDescriptorLease> lease;
 		std::shared_ptr<DarlingServer::NativePipe> nativePipe;
+		std::shared_ptr<const DarlingServer::NativeNull> nativeNull;
 	};
 
 	// Metadata inspection may block and belongs on the existing blocking lane.

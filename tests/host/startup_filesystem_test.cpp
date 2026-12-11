@@ -158,12 +158,15 @@ int main(int argc, char** argv) {
 		if (!child) { char ready; _exit(read(childSocket.fd(), &ready, 1) == 1 ? 0 : 1); }
 		StartupComposefsChild guard;
 		require(StartupComposefsChild::adopt(child, parent.fd(), guard) == 0, "adopt actual waiting child");
+		const size_t beforeNull = descriptors();
+		check(guard.prepareNullDevice() == 0 && descriptors() == beforeNull + 1,
+			"waiting child owns one checked private null capability before startup selection");
 		const size_t guarded = descriptors();
 		bool refused = false;
 		try { StartupFilesystem inconsistent({}, {}, {}, nullptr, &guard); }
 		catch (const std::system_error& error) { refused = error.code().value() == EINVAL; }
 		check(refused && guard && descriptors() == guarded,
-			"legacy selection refuses a guarded selected child without consuming its lifetime");
+			"legacy selection refuses a guarded selected child without consuming its lifetime or null capability");
 		guard.retire();
 		int status = 0;
 		check(!guard && waitpid(child, &status, WNOHANG) < 0 && errno == ECHILD,

@@ -5,6 +5,7 @@
 #include <darlingserver/readonly-filesystem-protocol.h>
 #include <darlingserver/exec-standard-descriptors.hpp>
 #include <darlingserver/exec-startup.h>
+#include <darlingserver/native-null.hpp>
 #include "filesystem_path_support.hpp"
 #include "retained-image-memory-fixture.hpp"
 #include <condition_variable>
@@ -16,6 +17,16 @@
 
 using namespace DarlingServer;
 using namespace ComponentTest;
+
+namespace DarlingServer {
+// The real fixed-source producer and its validator, without creating a
+// selected startup origin or exposing any arbitrary-descriptor adoption API.
+class NativeNullFixture {
+public:
+	static int capture(std::shared_ptr<const NativeNull>& output) { return NativeNull::capture(output); }
+	static int inspect(int descriptor, struct stat& output) { return NativeNull::inspect(descriptor, output); }
+};
+}
 thread_local unsigned processLockDepth, threadLockDepth, credentialLockDepth;
 std::atomic<unsigned> lockedAllocations{0}, lockedNativeCalls{0}, lockedReleases{0}, lockedWaits{0};
 static thread_local bool failNextAllocation, allocationFailureObserved;
@@ -841,6 +852,111 @@ void execStandardDescriptorObservations(const std::string& base, ComponentVolume
 	foreignSnapshot = {};
 	okay(foreign.detachDevelopmentFilesystem(), "retire foreign observation table");
 	okay(authority.close(), "standard descriptor authority close");
+}
+
+void execNativeNullObservations(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "exec-native-null"); fixture.file("data", "DATA");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "native null authority");
+	std::shared_ptr<const NativeNull> resource;
+	okay(NativeNullFixture::capture(resource), "capture the real fixed native null resource");
+	FD alias;
+	okay(resource->duplicate(alias), "duplicate retained null above standard slots");
+	char byte = 'x';
+	check(alias.fd() > 2 && (fcntl(alias.fd(), F_GETFD) & FD_CLOEXEC) &&
+		(fcntl(alias.fd(), F_GETFL) & O_ACCMODE) == O_RDWR && read(alias.fd(), &byte, 1) == 0 &&
+		byte == 'x' && write(alias.fd(), "discard", 7) == 7 && read(alias.fd(), &byte, 1) == 0,
+		"retained native null duplicates read EOF and discard writes with private descriptor flags");
+	auto original = resource;
+	const int originalAlias = alias.fd();
+	const size_t beforeRepeat = descriptors();
+	check(NativeNullFixture::capture(resource) == -EBUSY && resource == original &&
+		resource->duplicate(alias) == -EBUSY && alias.fd() == originalAlias && descriptors() == beforeRepeat,
+		"repeated capture and occupied output preserve the existing capability and descriptors");
+	FD file(openat(fixture.root.fd(), "data", O_RDWR | O_CLOEXEC));
+	FD readonly(open("/dev/null", O_RDONLY | O_CLOEXEC));
+	FD path(open("/dev/null", O_PATH | O_CLOEXEC));
+	FD zero(open("/dev/zero", O_RDWR | O_CLOEXEC));
+	FD uncloexec(dup(alias.fd()));
+	require(file.fd() >= 0 && readonly.fd() >= 0 && path.fd() >= 0 && zero.fd() >= 0 && uncloexec.fd() >= 0,
+		"native null invalid-source controls");
+	struct stat refused{}; refused.st_ino = 73;
+	check(NativeNullFixture::inspect(file.fd(), refused) == -EINVAL &&
+		NativeNullFixture::inspect(readonly.fd(), refused) == -EINVAL &&
+		NativeNullFixture::inspect(path.fd(), refused) == -EINVAL &&
+		NativeNullFixture::inspect(zero.fd(), refused) == -EINVAL &&
+		NativeNullFixture::inspect(uncloexec.fd(), refused) == -EINVAL &&
+		NativeNullFixture::inspect(-1, refused) == -EBADF && refused.st_ino == 73,
+		"native null validation rejects other files devices access modes and missing CLOEXEC without importing them");
+	std::shared_ptr<const NativeNull> failed;
+	const size_t beforeFailure = descriptors();
+	failNextAllocation = true; allocationFailureObserved = false;
+	int failure = NativeNullFixture::capture(failed);
+	const bool allocationFailed = allocationFailureObserved; failNextAllocation = false;
+	check(failure == -ENOMEM && allocationFailed && !failed && descriptors() == beforeFailure,
+		"failed native null owner allocation retires its fixed-source descriptor");
+
+	Task task;
+	auto process = std::make_unique<Process>(&task.value); auto thread = process->addThread();
+	okay(process->attachDevelopmentFilesystem(context(authority), 0022, 1), "single-entry native null context");
+	using Snapshot = ExecStandardDescriptors;
+	std::array<FD, 3> inputs;
+	okay(resource->duplicate(inputs[0]), "native null observation input");
+	Snapshot::Observation observed;
+	okay(Snapshot::observe(inputs, {}, observed), "observe actual null metadata");
+	auto capture = [&](Process& owner, const std::shared_ptr<Thread>& caller,
+		const Snapshot::Observation& value, Snapshot& output) {
+		std::shared_lock processLock(owner._rwlock, std::defer_lock);
+		std::shared_lock threadLock(caller->_rwlock, std::defer_lock); std::lock(processLock, threadLock);
+		return owner._captureExecStandardDescriptorsLocked(value, 9, output);
+	};
+	Snapshot unknown, bound, repeated;
+	okay(capture(*process, thread, observed, unknown), "observe null without a startup resource");
+	check(unknown.slots()[0].kind == Snapshot::Kind::UnsupportedNative && !unknown.slots()[0].nativeNull,
+		"ordinary null possession stays an unsupported observation without the private startup grant");
+	process->retirementOnlyNativeNull(resource);
+	okay(capture(*process, thread, observed, bound), "observe null with retained startup resource");
+	okay(capture(*process, thread, observed, repeated), "repeat native null observation");
+	check(bound.slots()[0].kind == Snapshot::Kind::NativeNull && bound.slots()[0].nativeNull == resource &&
+		bound.slots()[0].access == (NativePipe::readAccess | NativePipe::writeAccess) &&
+		bound.slots()[0].serial == 0 && bound.sameObservation(repeated),
+		"native null observation joins the singleton resource without issuing a table handle");
+	DevelopmentHandle handle, extra;
+	okay(process->developmentFilesystemOpen(thread, "/data", DataAccess::Read, false, handle), "retain ordinary grant beside null resource");
+	check(handle.serial == 1 && process->developmentFilesystemOpen(thread, "/data", DataAccess::Read, false, extra) == -EMFILE,
+		"unissued null capability preserves the configured ordinary handle capacity and serials");
+	std::shared_ptr<const ProcessState> forkState;
+	{
+		std::shared_lock lock(process->_rwlock);
+		check(process->_captureDevelopmentFilesystemForForkLocked(forkState) == -EOPNOTSUPP && !forkState,
+			"dormant fork snapshot cannot propagate the startup null resource");
+	}
+	Process foreign(&task.value); auto foreignThread = foreign.addThread();
+	okay(foreign.attachDevelopmentFilesystem(context(authority), 0022), "foreign null observation context");
+	Snapshot foreignSnapshot;
+	okay(capture(foreign, foreignThread, observed, foreignSnapshot), "observe same null node in foreign session");
+	check(foreignSnapshot.slots()[0].kind == Snapshot::Kind::UnsupportedNative &&
+		!bound.sameObservation(foreignSnapshot), "null node identity does not import another session's grant");
+	process->_lastExecAttempt = 9; process->_activeExecAttempt = 9; process->_execReplacementReady = true;
+	okay(process->completeExecReplacement(process->eternalID(), 9), "ordinary development completion with null resource");
+	process->_execImageSequence = 9;
+	Snapshot admitted;
+	okay(capture(*process, thread, observed, admitted), "observe retained null after ordinary completion");
+	check(admitted.slots()[0].nativeNull == resource && !bound.sameObservation(admitted) &&
+		readHandle(*process, thread, handle) == "DATA" && read(alias.fd(), &byte, 1) == 0,
+		"ordinary completion preserves null ownership existing grants and descriptor behavior");
+	closeHandle(*process, thread, handle);
+	std::weak_ptr<const NativeNull> lifetime = resource;
+	resource.reset();
+	original.reset();
+	inputs = {};
+	foreignSnapshot = {};
+	okay(foreign.detachDevelopmentFilesystem(), "foreign native null context detach");
+	process.reset();
+	check(!lifetime.expired(), "phase observations retain the null resource after Process retirement");
+	unknown = {}; bound = {}; repeated = {}; admitted = {};
+	check(lifetime.expired() && read(alias.fd(), &byte, 1) == 0,
+		"final session retirement releases the null owner while an issued alias retains its own native lifetime");
+	okay(authority.close(), "native null authority close");
 }
 
 void readonlyPreparedPublication(const std::string& base, ComponentVolume config) {
@@ -1853,6 +1969,7 @@ int main(int argc, char** argv) {
 #elif defined(PROCESS_FILESYSTEM_EXEC_STANDARDS_ONLY)
 		auto config = volume(); config.handleProfile = NativeHandleProfile::IdentityOnly;
 		execStandardDescriptorObservations(argv[1], config);
+		execNativeNullObservations(argv[1], config);
 #elif defined(PROCESS_FILESYSTEM_PATH_QUERIES_ONLY)
         pathQueryAdmissionRefusals(argv[1]);
 #else
@@ -1869,6 +1986,7 @@ int main(int argc, char** argv) {
 			readonlyTransportRefusals(argv[1], config);
 			readonlyClassification(argv[1], config);
 			execStandardDescriptorObservations(argv[1], config);
+			execNativeNullObservations(argv[1], config);
 			readonlyPreparedPublication(argv[1], config);
 			readonlyLeaseEntryRetirement(argv[1], config);
 			nativePipePublicationAndRetirement(argv[1], config);

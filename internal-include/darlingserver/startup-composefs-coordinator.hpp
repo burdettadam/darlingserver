@@ -9,6 +9,7 @@
 #include <sys/types.h>
 
 namespace DarlingServer {
+class NativeNull;
 
 // A single-use, process-bound installation request. A protected authored
 // selector binds the generation/manifest/image/volume and permitted launcher;
@@ -66,6 +67,7 @@ class StartupComposefsChild {
 	int _readiness = -1;
 	int _pidfd = -1;
 	std::shared_ptr<const std::array<std::shared_ptr<NativePipe>, 3>> _pipeStreams;
+	std::shared_ptr<const NativeNull> _nullDevice;
 	std::shared_ptr<InitialImageMemoryCapture> _imageMemoryCapture;
 	std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
 	friend class StartupComposefsCoordinator;
@@ -83,6 +85,11 @@ public:
 	// retires that child and leaves output untouched. The guard retains only
 	// O_PATH pins; real endpoint lifetime belongs to child and supervisor.
 	int preparePipeStreams(StartupPipePeers& output);
+	// Optional selected-startup null resource, captured only after the native
+	// identity drop. No input descriptor or path is accepted. The Server's
+	// exact initial Process consumes its own reference during attachment;
+	// this does not install slots or authorize restricted startup.
+	int prepareNullDevice();
 	// Configure one post-loader capture by the already trusted native startup
 	// supervisor. The channel is consumed on every path. This neither accepts
 	// a memory descriptor nor captures the child's pre-exec address space.
