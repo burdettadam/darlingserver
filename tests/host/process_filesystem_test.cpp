@@ -3,6 +3,8 @@
 #include <darlingserver/image-generation.hpp>
 #include <darlingserver/startup-filesystem.hpp>
 #include <darlingserver/readonly-filesystem-protocol.h>
+#include <darlingserver/exec-standard-descriptors.hpp>
+#include <darlingserver/exec-startup.h>
 #include "filesystem_path_support.hpp"
 #include "retained-image-memory-fixture.hpp"
 #include <condition_variable>
@@ -10,6 +12,7 @@
 #include <dirent.h>
 #include <thread>
 #include <poll.h>
+#include <sys/socket.h>
 
 using namespace DarlingServer;
 using namespace ComponentTest;
@@ -710,6 +713,134 @@ void readonlyClassification(const std::string& base, ComponentVolume config) {
 	check(process.readonlyFilesystemClassify(thread, file.fd(), route) == -ESRCH &&
 		process.readonlyFilesystemClassify(thread, lease.fd(), route) == -ESRCH,
 		"native Process retirement refuses classification for both descriptor routes");
+}
+
+void execStandardDescriptorObservations(const std::string& base, ComponentVolume config) {
+	// Existing development table seams exercise classification and ownership;
+	// they do not create selected startup origin, native-slot authority or an
+	// execution. The live Bind/Admit caller supplies its own exact phase checks.
+	Fixture fixture(base, "exec-standard-descriptors"); fixture.file("data", "DATA");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "standard descriptor authority");
+	Task task; Process process(&task.value); auto thread = process.addThread();
+	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "standard descriptor table");
+	DevelopmentHandle regular, pipeSlot;
+	okay(process.developmentFilesystemOpen(thread, "/data", DataAccess::Read, false, regular), "standard descriptor regular grant");
+	okay(process.developmentFilesystemOpen(thread, "/data", DataAccess::Read, false, pipeSlot), "standard descriptor pipe slot");
+	FD lease = process.retirementOnlyLease(regular), reader, writer;
+	auto pipeLifetime = process.retirementOnlyNativePipe(pipeSlot, reader, writer);
+	using Snapshot = ExecStandardDescriptors;
+	using Kind = Snapshot::Kind;
+	std::array<FD, 3> inputs{FD(fcntl(lease.fd(), F_DUPFD_CLOEXEC, 0)),
+		FD(fcntl(writer.fd(), F_DUPFD_CLOEXEC, 0)), FD()};
+	require(inputs[0].fd() >= 0 && inputs[1].fd() >= 0, "standard descriptor owned inputs");
+	std::array<uint32_t, 3> flags{0, DSERVER_EXEC_STANDARD_CLOEXEC, 0};
+	Snapshot::Observation observed;
+	okay(Snapshot::observe(inputs, flags, observed), "inspect standard descriptor inputs outside locks");
+	auto capture = [&](const Snapshot::Observation& value, uint64_t attempt, Snapshot& output) {
+		std::shared_lock processLock(process._rwlock, std::defer_lock);
+		std::shared_lock threadLock(thread->_rwlock, std::defer_lock); std::lock(processLock, threadLock);
+		return process._captureExecStandardDescriptorsLocked(value, attempt, output);
+	};
+	Snapshot bound, repeated;
+	okay(capture(observed, 17, bound), "bind table-backed standard observations");
+	okay(capture(observed, 17, repeated), "repeat same phase observations");
+	check(bound.slots()[0].kind == Kind::ReadonlyLease && bound.slots()[0].lease &&
+		bound.slots()[0].description && bound.slots()[0].access == NativePipe::readAccess &&
+		bound.slots()[1].kind == Kind::NativePipe && bound.slots()[1].nativePipe &&
+		bound.slots()[1].access == NativePipe::writeAccess && bound.slots()[2].kind == Kind::Closed,
+		"standard observations distinguish a managed proxy, owned native pipe and closed slot");
+	check(bound.slots()[0].native.descriptorFlags == 0 &&
+		bound.slots()[1].native.descriptorFlags == DSERVER_EXEC_STANDARD_CLOEXEC &&
+		(fcntl(inputs[0].fd(), F_GETFD) & FD_CLOEXEC) && bound.sameObservation(repeated),
+		"producer alias flags stay distinct from receiver CLOEXEC and exact phase retries agree");
+	check(bound.matches(process._developmentFilesystem, process.eternalID(), regular.attachment, 0, 17) &&
+		!bound.matches(process._developmentFilesystem, process.eternalID(), regular.attachment, 1, 17) &&
+		!bound.matches(process._developmentFilesystem, process.eternalID(), regular.attachment, 0, 18),
+		"standard observations bind the exact session, Process, image and attempt");
+	check(capture(observed, 17, bound) == -EALREADY && bound.sameObservation(repeated),
+		"classification cannot replace a populated immutable phase snapshot under native locks");
+	Snapshot::Observation preserved = observed;
+	inputs[2] = FD(-2);
+	check(Snapshot::observe(inputs, flags, preserved) == -EINVAL &&
+		preserved.slots[0].inode == observed.slots[0].inode && !preserved.slots[2].open,
+		"invalid later optional descriptor preserves a previously observed result");
+	inputs[2] = FD(); flags[2] = DSERVER_EXEC_STANDARD_CLOEXEC;
+	check(Snapshot::observe(inputs, flags, preserved) == -EINVAL,
+		"closed standard inputs cannot carry descriptor flags");
+	flags[2] = 0; flags[0] = DSERVER_EXEC_STANDARD_CLOEXEC | 2;
+	check(Snapshot::observe(inputs, flags, preserved) == -EINVAL,
+		"unknown producer descriptor flags are refused");
+	flags[0] = DSERVER_EXEC_STANDARD_CLOEXEC;
+	Snapshot changedFlags;
+	okay(Snapshot::observe(inputs, flags, observed), "observe changed alias flag");
+	okay(capture(observed, 17, changedFlags), "capture changed alias flag");
+	check(!bound.sameObservation(changedFlags), "same-phase comparison detects changed per-alias flags");
+	flags[0] = 0;
+	inputs[0] = FD(fcntl(lease.fd(), F_DUPFD_CLOEXEC, 0));
+	okay(Snapshot::observe(inputs, flags, observed), "observe another proxy alias");
+	Snapshot alias;
+	okay(capture(observed, 17, alias), "capture same object through another alias");
+	check(bound.sameObservation(alias), "descriptor numbers do not replace the retained kernel and table identities");
+	FD file(openat(fixture.root.fd(), "data", O_RDONLY | O_CLOEXEC));
+	int sockets[2]; require(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) == 0,
+		"ordinary native socket control");
+	FD socketPeer(sockets[1]);
+	inputs = {FD(fcntl(file.fd(), F_DUPFD_CLOEXEC, 0)),
+		FD(fcntl(fixture.root.fd(), F_DUPFD_CLOEXEC, 0)), FD(sockets[0])};
+	flags = {};
+	okay(Snapshot::observe(inputs, flags, observed), "observe ordinary native file directory and socket");
+	Snapshot unsupported;
+	okay(capture(observed, 17, unsupported), "record unsupported provenance without rejecting ordinary descriptors");
+	check(unsupported.slots()[0].kind == Kind::UnsupportedNative &&
+		unsupported.slots()[1].kind == Kind::UnsupportedNative &&
+		unsupported.slots()[2].kind == Kind::UnsupportedNative &&
+		!unsupported.slots()[0].lease && !unsupported.slots()[1].nativePipe,
+		"ordinary files directories and sockets remain unprivileged observations without invented grants");
+	inputs = {FD(fcntl(lease.fd(), F_DUPFD_CLOEXEC, 0)), FD(), FD()};
+	okay(Snapshot::observe(inputs, flags, observed), "observe known proxy for a foreign table");
+	Process foreign(&task.value); auto foreignThread = foreign.addThread();
+	okay(foreign.attachDevelopmentFilesystem(context(authority), 0022), "foreign standard descriptor table");
+	Snapshot foreignSnapshot;
+	{
+		std::shared_lock lock(foreign._rwlock, std::defer_lock);
+		std::shared_lock threadLock(foreignThread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
+		okay(foreign._captureExecStandardDescriptorsLocked(observed, 17, foreignSnapshot), "classify foreign endpoint possession");
+	}
+	check(foreignSnapshot.slots()[0].kind == Kind::UnsupportedNative && !bound.sameObservation(foreignSnapshot),
+		"endpoint possession cannot import another Process table's managed provenance");
+	inputs = {};
+	okay(Snapshot::observe(inputs, flags, observed), "observe three closed standard slots");
+	Snapshot admitted;
+	process._execImageSequence = 17;
+	okay(capture(observed, 17, admitted), "record closed post-exec slots independently of Bind");
+	check(admitted.slots()[0].kind == Kind::Closed && admitted.slots()[1].kind == Kind::Closed &&
+		admitted.slots()[2].kind == Kind::Closed && !admitted.sameObservation(bound),
+		"ordinary post-exec closed state is captured without a null device or cross-phase rewrite");
+	Snapshot refused;
+	check(capture(observed, 0, refused) == -EINVAL && !refused.captured(), "zero attempt preserves empty snapshot");
+	process._dead = true;
+	check(capture(observed, 17, refused) == -ESRCH && !refused.captured(), "dead Process cannot publish observations");
+	process._dead = false;
+	writer = FD();
+	int readerFlags = fcntl(reader.fd(), F_GETFL);
+	require(readerFlags >= 0 && fcntl(reader.fd(), F_SETFL, readerFlags | O_NONBLOCK) == 0,
+		"make snapshot lifetime EOF control nonblocking");
+	char byte;
+	check(read(reader.fd(), &byte, 1) == 0 && !pipeLifetime.expired(),
+		"observations retain inert provenance without delaying actual native pipe EOF");
+	reader = FD();
+	// Use the existing development completion seam to retire table entries;
+	// this does not execute a guest or create a selected startup origin.
+	process._lastExecAttempt = 17; process._activeExecAttempt = 17; process._execReplacementReady = true;
+	okay(process.completeExecReplacement(process.eternalID(), 17), "retire observed development transport entries");
+	check(process.detachDevelopmentFilesystem() == -EBUSY && !pipeLifetime.expired(),
+		"attempt observations retain the exact table session after its entries retire");
+	bound = {}; repeated = {}; changedFlags = {}; alias = {}; unsupported = {}; admitted = {};
+	check(pipeLifetime.expired(), "retiring all phase observations releases the table's native identity pin");
+	okay(process.detachDevelopmentFilesystem(), "retire standard descriptor Process table after snapshots");
+	foreignSnapshot = {};
+	okay(foreign.detachDevelopmentFilesystem(), "retire foreign observation table");
+	okay(authority.close(), "standard descriptor authority close");
 }
 
 void readonlyPreparedPublication(const std::string& base, ComponentVolume config) {
@@ -1719,6 +1850,9 @@ int main(int argc, char** argv) {
 	try {
 #if defined(PROCESS_FILESYSTEM_IMAGE_SEQUENCE_ONLY)
 		imageAndAdmissionSequences(argv[1]);
+#elif defined(PROCESS_FILESYSTEM_EXEC_STANDARDS_ONLY)
+		auto config = volume(); config.handleProfile = NativeHandleProfile::IdentityOnly;
+		execStandardDescriptorObservations(argv[1], config);
 #elif defined(PROCESS_FILESYSTEM_PATH_QUERIES_ONLY)
         pathQueryAdmissionRefusals(argv[1]);
 #else
@@ -1734,6 +1868,7 @@ int main(int argc, char** argv) {
 			regularNonblockingCompatibility(argv[1], config);
 			readonlyTransportRefusals(argv[1], config);
 			readonlyClassification(argv[1], config);
+			execStandardDescriptorObservations(argv[1], config);
 			readonlyPreparedPublication(argv[1], config);
 			readonlyLeaseEntryRetirement(argv[1], config);
 			nativePipePublicationAndRetirement(argv[1], config);

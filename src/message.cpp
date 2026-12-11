@@ -697,6 +697,25 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 				messageLog.warning() << "Dropping incoming message that did not fit the receive buffer (flags " << mmsgs[i].msg_hdr.msg_flags << ")" << messageLog.endLog;
 				continue;
 			}
+			// Ancillary alignment (or unused credentials space) can fit more
+			// rights than the logical queue limit without setting MSG_CTRUNC.
+			// Count kernel-returned rights before publication, without allocating.
+			size_t descriptorCount = 0;
+			bool tooManyDescriptors = false;
+			auto& header = message.rawHeader();
+			for (auto* control = CMSG_FIRSTHDR(&header); control; control = CMSG_NXTHDR(&header, control)) {
+				if (control->cmsg_level != SOL_SOCKET || control->cmsg_type != SCM_RIGHTS) continue;
+				const size_t count = (control->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+				if (count > _receiveDescriptorSpace - descriptorCount) {
+					tooManyDescriptors = true;
+					break;
+				}
+				descriptorCount += count;
+			}
+			if (tooManyDescriptors) {
+				messageLog.warning() << "Dropping incoming message that exceeded the receive descriptor limit" << messageLog.endLog;
+				continue; // SlotRelease retires every installed descriptor.
+			}
 			message.data().resize(mmsgs[i].msg_len);
 			message.setAddress(Address(*(const struct sockaddr_un*)mmsgs[i].msg_hdr.msg_name, mmsgs[i].msg_hdr.msg_namelen));
 			_messages.push_back(std::move(message));

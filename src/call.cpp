@@ -646,7 +646,10 @@ void DarlingServer::Call::ExecStartup::processCall() {
 		if (auto thread = _thread.lock()) {
 			if (auto* process = thread->process().get())
 				code = process->execStartup(std::move(thread), _body.process_identity, _body.exec_attempt,
-					_body.image_fd, _body.environment_fd, _body.phase, _body.runtime_root_capacity,
+					_body.image_fd, _body.environment_fd,
+					{{_body.standard_input, _body.standard_output, _body.standard_error}},
+					{{_body.input_flags, _body.output_flags, _body.error_flags}},
+					_body.phase, _body.runtime_root_capacity,
 					version, disposition, root);
 		}
 	} catch (const std::bad_alloc&) { code = -ENOMEM; }

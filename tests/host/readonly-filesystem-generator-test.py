@@ -55,13 +55,26 @@ class GeneratorControls(unittest.TestCase):
     def test_exec_startup_is_bounded_and_appended_after_preparation(self):
         self.assertEqual(scope['calls'][161], ('exec_startup', [
             ('process_identity', 'uint64_t'), ('exec_attempt', 'uint64_t'),
-            ('image_fd', '@fd'), ('environment_fd', '@fd'), ('phase', 'uint32_t'),
+            ('image_fd', '@fd'), ('environment_fd', '@fd'),
+            ('standard_input', '@optional_fd'), ('standard_output', '@optional_fd'),
+            ('standard_error', '@optional_fd'),
+            ('input_flags', 'uint32_t'), ('output_flags', 'uint32_t'), ('error_flags', 'uint32_t'),
+            ('phase', 'uint32_t'),
             ('runtime_root_capacity', 'uint32_t'),
         ], [('contract_version', 'uint32_t'), ('disposition', 'uint32_t'),
             ('runtime_root_length', 'uint32_t'),
             ('runtime_root', '@bytes[4096]', 'runtime_root_length', 'runtime_root_capacity')],
             scope['BOUNDED_CALL'] | scope['CALLER_FD_SEND_ERRORS']))
         self.assertIn('dserver_callnum_exec_startup = 162U,', header)
+
+    def test_optional_rights_require_bounded_request_fields(self):
+        self.validate([('maybe', '@optional_fd')])
+        for request, reply, flags in [
+                ([('maybe', '@optional_fd')], [], 0),
+                ([], [('maybe', '@optional_fd')], scope['BOUNDED_CALL']),
+                ([('maybe', '@optional_fd', 'int32_t')], [], scope['BOUNDED_CALL'])]:
+            with self.subTest(request=request, reply=reply, flags=flags), self.assertRaises(ValueError):
+                self.validate(request, reply, flags)
 
     def test_path_queries_are_bounded_append_only_operations(self):
         path = [('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length')]

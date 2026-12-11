@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef _DARLINGSERVER_EXEC_STANDARD_DESCRIPTORS_HPP_
+#define _DARLINGSERVER_EXEC_STANDARD_DESCRIPTORS_HPP_
+
+#include <darlingserver/filesystem-authority.hpp>
+#include <darlingserver/utility.hpp>
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <sys/types.h>
+
+namespace DarlingServer { class Process; class NativePipe; }
+namespace DarlingServer::Filesystem {
+class ProcessState;
+class ReadonlyDescriptorLease;
+class RegularOpenDescription;
+class DirectoryOpenDescription;
+
+// One phase's bounded observation, retained by its existing exec attempt. The
+// producer labels native slots 0/1/2, while Server independently inspects each
+// received kernel object and joins only provenance already in its Process table.
+// Neither those labels nor the producer's per-alias flags independently prove
+// actual native slot ownership or authorize a restricted credential transition.
+// Native exec still applies per-alias CLOEXEC; these observations neither repair
+// closed slots nor alter surviving descriptors. Public descriptor contract:
+// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/execve.2.html
+class ExecStandardDescriptors {
+	friend class DarlingServer::Process;
+public:
+	static constexpr size_t count = 3;
+	enum class Kind { Closed, NativePipe, ReadonlyLease, UnsupportedNative };
+	struct NativeObservation {
+		bool open = false;
+		uint32_t descriptorFlags = 0;
+		int statusFlags = 0;
+		dev_t device = 0;
+		ino_t inode = 0;
+		mode_t mode = 0;
+	};
+	struct Observation { std::array<NativeObservation, count> slots{}; };
+	struct Slot {
+		NativeObservation native;
+		Kind kind = Kind::Closed;
+		uint32_t access = 0;
+		uint64_t serial = 0;
+		RecordedReference object;
+		std::shared_ptr<RegularOpenDescription> description;
+		std::shared_ptr<DirectoryOpenDescription> directoryDescription;
+		std::shared_ptr<ReadonlyDescriptorLease> lease;
+		std::shared_ptr<DarlingServer::NativePipe> nativePipe;
+	};
+
+	// Metadata inspection may block and belongs on the existing blocking lane.
+	// Inputs stay owned by the caller; no endpoint is retained by the snapshot.
+	// Any refusal preserves output, including failure in a later slot.
+	static int observe(const std::array<FD, count>& descriptors,
+		const std::array<uint32_t, count>& flags, Observation& output) noexcept;
+
+	const std::array<Slot, count>& slots() const noexcept { return _slots; }
+	bool captured() const noexcept { return bool(_session); }
+	bool matches(const std::shared_ptr<ProcessState>& session, uint64_t process,
+		uint64_t attachment, uint64_t image, uint64_t attempt) const noexcept {
+		return _session && _session == session && _process == process &&
+			_attachment == attachment && _image == image && _attempt == attempt;
+	}
+	bool sameObservation(const ExecStandardDescriptors& other) const noexcept;
+
+private:
+	std::shared_ptr<ProcessState> _session;
+	uint64_t _process = 0, _attachment = 0, _image = 0, _attempt = 0;
+	std::array<Slot, count> _slots{};
+};
+}
+#endif

@@ -5,8 +5,9 @@
 
 #include <darlingserver/exec-transition.h>
 
-#define DSERVER_EXEC_STARTUP_CONTRACT_VERSION UINT32_C(1)
+#define DSERVER_EXEC_STARTUP_CONTRACT_VERSION UINT32_C(2)
 #define DSERVER_EXEC_STARTUP_ROOT_CAPACITY UINT32_C(4096)
+#define DSERVER_EXEC_STANDARD_CLOEXEC UINT32_C(1)
 #define DSERVER_EXEC_ENVIRONMENT_MAGIC UINT32_C(0x31564e45) /* ENV1 */
 #define DSERVER_EXEC_ENVIRONMENT_VERSION UINT32_C(1)
 #define DSERVER_EXEC_ENVIRONMENT_HEADER_SIZE UINT32_C(16)
@@ -27,6 +28,14 @@ enum dserver_exec_startup_disposition {
 	/* Reserved for a complete privilege contract; no current issuer uses it. */
 	dserver_exec_startup_restricted = 2,
 };
+
+/* Fixed input/output/error positions describe the sender's current slots.
+ * Optional descriptor rights retain objects; neither the slot report nor its
+ * flags establish independent native-slot authority for restricted startup. */
+static inline bool dserver_exec_standard_descriptor_valid(int descriptor, uint32_t flags) {
+	return descriptor >= -1 && !(flags & ~DSERVER_EXEC_STANDARD_CLOEXEC) &&
+		(descriptor != -1 || flags == 0);
+}
 
 static inline bool dserver_exec_startup_root_valid(const uint8_t* root, size_t length) {
 	if (!root || !length || length >= DSERVER_EXEC_STARTUP_ROOT_CAPACITY || root[0] != '/') return false;

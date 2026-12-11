@@ -1279,7 +1279,11 @@ calls.append(('readonly_filesystem_prepare_exec', list(_path_query),
 # environment descriptor supplies immutable caller data, never image authority.
 calls.append(('exec_startup', [
     ('process_identity', 'uint64_t'), ('exec_attempt', 'uint64_t'),
-    ('image_fd', '@fd'), ('environment_fd', '@fd'), ('phase', 'uint32_t'),
+    ('image_fd', '@fd'), ('environment_fd', '@fd'),
+    ('standard_input', '@optional_fd'), ('standard_output', '@optional_fd'),
+    ('standard_error', '@optional_fd'),
+    ('input_flags', 'uint32_t'), ('output_flags', 'uint32_t'), ('error_flags', 'uint32_t'),
+    ('phase', 'uint32_t'),
     ('runtime_root_capacity', 'uint32_t'),
 ], [('contract_version', 'uint32_t'), ('disposition', 'uint32_t'),
     ('runtime_root_length', 'uint32_t'),
@@ -1313,7 +1317,7 @@ def is_inline_bytes(param_tuple):
 def parse_type(param_tuple, is_public):
 	type_str = param_tuple[1].strip()
 
-	if type_str == '@fd':
+	if type_str in ('@fd', '@optional_fd'):
 		type_str = 'int' if is_public else 'int32_t'
 	elif is_inline_bytes(param_tuple):
 		return 'uint8_t'
@@ -1344,7 +1348,10 @@ def alignment_str_for_type(type):
 		return ''
 
 def is_fd(param_tuple):
-	return param_tuple[1] == '@fd'
+	return param_tuple[1] in ('@fd', '@optional_fd')
+
+def is_optional_fd(param_tuple):
+	return param_tuple[1] == '@optional_fd'
 
 def public_parameter(param, output=False):
 	if is_inline_bytes(param):
@@ -1372,6 +1379,10 @@ def validate_calls(definitions):
 			for param in parameters:
 				if param[0] in previous:
 					raise ValueError('Duplicate parameter: ' + param[0])
+				# Optional rights use canonical -1 or dense present indices only
+				# in bounded requests. Reply and legacy ownership stay unchanged.
+				if is_optional_fd(param) and (output or not bounded or len(param) != 2):
+					raise ValueError('Optional descriptors require a bounded request field')
 				if is_inline_bytes(param):
 					if not bounded or len(param) != (4 if output else 3):
 						raise ValueError('Inline bytes require a bounded call and explicit lengths')
@@ -2140,7 +2151,8 @@ for call in calls:
 			if is_inline_bytes(param):
 				library_source.write("\tif (" + param[2] + " > " + str(inline_bytes_capacity(param)) + "U || (" + param[2] + " != 0 && !" + param[0] + ")) return dserver_rpc_hooks_get_bad_message_status();\n")
 			elif is_fd(param):
-				library_source.write("\tif (" + param[0] + " < 0) return dserver_rpc_hooks_get_bad_message_status();\n")
+				minimum = '-1' if is_optional_fd(param) else '0'
+				library_source.write("\tif (" + param[0] + " < " + minimum + ") return dserver_rpc_hooks_get_bad_message_status();\n")
 		for param in reply_parameters:
 			if is_inline_bytes(param):
 				library_source.write("\tif (" + param[3] + " > " + str(inline_bytes_capacity(param)) + "U || (" + param[3] + " != 0 && !out_" + param[0] + ")) return dserver_rpc_hooks_get_bad_message_status();\n")
@@ -2151,12 +2163,19 @@ for call in calls:
 		library_source.write("\tcall.header.tid = dserver_rpc_hooks_get_tid();\n")
 		library_source.write("\tcall.header.number = dserver_callnum_" + call_name + ";\n")
 		fd_index = 0
+		optional_fds = any(is_optional_fd(param) for param in call_parameters)
+		if optional_fds:
+			library_source.write("\tint request_fd_index = 0;\n")
 		for param in call_parameters:
 			param_name = param[0]
 			if is_inline_bytes(param):
 				library_source.write("\tif (" + param[2] + " != 0) dserver_rpc_hooks_memcpy(call.body." + param_name + ", " + param_name + ", " + param[2] + ");\n")
 			elif is_fd(param):
-				library_source.write("\tcall.body." + param_name + " = " + str(fd_index) + ";\n")
+				if optional_fds:
+					value = "(" + param_name + " == -1 ? -1 : request_fd_index++)" if is_optional_fd(param) else "request_fd_index++"
+				else:
+					value = str(fd_index)
+				library_source.write("\tcall.body." + param_name + " = " + value + ";\n")
 				fd_index += 1
 			else:
 				library_source.write("\tcall.body." + param_name + " = " + param_name + ";\n")
@@ -2241,7 +2260,7 @@ for call in calls:
 		library_source.write("\t\t.msg_controllen = 0,\n")
 	else:
 		library_source.write("\t\t.msg_control = (valid_fd_count > 0) ? controlbuf : NULL,\n")
-		library_source.write("\t\t.msg_controllen = (valid_fd_count > 0) ? sizeof(controlbuf) : 0,\n")
+		library_source.write("\t\t.msg_controllen = (valid_fd_count > 0) ? DSERVER_RPC_HOOKS_CMSG_SPACE(sizeof(int) * valid_fd_count) : 0,\n")
 
 	library_source.write("\t};\n")
 
@@ -2518,24 +2537,41 @@ for call in calls:
 		continue
 	name = call[0]
 	public_header.write("    case dserver_callnum_" + name + ": {\n")
-	public_header.write("        if (!data || size != sizeof(dserver_rpc_call_" + name + "_t) || descriptor_count != " + str(sum(is_fd(param) for param in call[1])) + "U) return false;\n")
+	optional_fds = any(is_optional_fd(param) for param in call[1])
+	maximum_fds = sum(is_fd(param) for param in call[1])
+	minimum_fds = sum(is_fd(param) and not is_optional_fd(param) for param in call[1])
+	if optional_fds:
+		count_condition = "descriptor_count > " + str(maximum_fds) + "U"
+		if minimum_fds:
+			count_condition = "descriptor_count < " + str(minimum_fds) + "U || " + count_condition
+	else:
+		count_condition = "descriptor_count != " + str(maximum_fds) + "U"
+	public_header.write("        if (!data || size != sizeof(dserver_rpc_call_" + name + "_t) || " + count_condition + ") return false;\n")
 	public_header.write("        dserver_rpc_call_" + name + "_t request, canonical;\n")
 	public_header.write("        for (size_t index = 0; index < sizeof(request); ++index) ((unsigned char*)&request)[index] = ((const unsigned char*)data)[index];\n")
 	public_header.write("        dserver_rpc_bounded_clear(&canonical, sizeof(canonical));\n")
 	public_header.write("        for (size_t index = 0; index < sizeof(request.header); ++index) ((unsigned char*)&canonical.header)[index] = ((const unsigned char*)&request.header)[index];\n")
 	fd_index = 0
+	if optional_fds:
+		public_header.write("        int32_t request_fd_index = 0;\n")
 	for param in call[1]:
 		if is_inline_bytes(param):
 			public_header.write("        if (request.body." + param[2] + " > " + str(inline_bytes_capacity(param)) + "U) return false;\n")
 			public_header.write("        for (uint32_t index = 0; index < request.body." + param[2] + "; ++index) canonical.body." + param[0] + "[index] = request.body." + param[0] + "[index];\n")
 		elif is_fd(param):
-			public_header.write("        canonical.body." + param[0] + " = " + str(fd_index) + ";\n")
+			if optional_fds:
+				value = "(request.body." + param[0] + " == -1 ? -1 : request_fd_index++)" if is_optional_fd(param) else "request_fd_index++"
+			else:
+				value = str(fd_index)
+			public_header.write("        canonical.body." + param[0] + " = " + value + ";\n")
 			fd_index += 1
 		else:
 			public_header.write("        canonical.body." + param[0] + " = request.body." + param[0] + ";\n")
 	for param in call[2]:
 		if is_inline_bytes(param):
 			public_header.write("        if (request.body." + param[3] + " > " + str(inline_bytes_capacity(param)) + "U) return false;\n")
+	if optional_fds:
+		public_header.write("        if (descriptor_count != (size_t)request_fd_index) return false;\n")
 	public_header.write("        return dserver_rpc_bounded_bytes_equal(data, &canonical, sizeof(canonical));\n")
 	public_header.write("    }\n")
 public_header.write("""\

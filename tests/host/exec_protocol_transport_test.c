@@ -79,6 +79,8 @@ static void queueBytes(int socket, const void* bytes, size_t length, bool descri
     if (descriptor) { close(pipefds[0]); close(pipefds[1]); }
 }
 
+static unsigned startupStandardMask = 7;
+
 static void drainRequestWithPhase(int socket, dserver_callnum_t expected, unsigned descriptors,
     uint32_t startupPhase) {
     unsigned char bytes[sizeof(dserver_rpc_call_mldr_path_t) + sizeof(dserver_rpc_call_checkout_t)
@@ -86,7 +88,7 @@ static void drainRequestWithPhase(int socket, dserver_callnum_t expected, unsign
         + sizeof(dserver_rpc_call_exec_startup_t)
 #endif
     ];
-    char control[CMSG_SPACE(sizeof(int) * 4)] = {0};
+    char control[CMSG_SPACE(sizeof(int) * 5)] = {0};
     struct iovec vector = {bytes, sizeof(bytes)};
     struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
         .msg_control = control, .msg_controllen = sizeof(control)};
@@ -115,11 +117,35 @@ static void drainRequestWithPhase(int socket, dserver_callnum_t expected, unsign
         dserver_rpc_call_exec_startup_t call;
         if (length != (ssize_t)sizeof(call)) abort();
         memcpy(&call, bytes, sizeof(call));
-        CHECK(descriptors == 2 && call.body.process_identity == UINT64_MAX - 1 &&
+        int next = 2;
+        int expected_input = startupStandardMask & 1 ? next++ : -1;
+        int expected_output = startupStandardMask & 2 ? next++ : -1;
+        int expected_error = startupStandardMask & 4 ? next++ : -1;
+        CHECK(descriptors == (unsigned)next && call.body.process_identity == UINT64_MAX - 1 &&
             call.body.exec_attempt == UINT64_MAX && call.body.image_fd == 0 &&
-            call.body.environment_fd == 1 && call.body.phase == startupPhase &&
+            call.body.environment_fd == 1 &&
+            call.body.standard_input == expected_input && call.body.standard_output == expected_output &&
+            call.body.standard_error == expected_error &&
+            call.body.input_flags == (startupStandardMask & 1 ? DSERVER_EXEC_STANDARD_CLOEXEC : 0) &&
+            call.body.output_flags == 0 &&
+            call.body.error_flags == (startupStandardMask & 4 ? DSERVER_EXEC_STANDARD_CLOEXEC : 0) &&
+            call.body.phase == startupPhase &&
             call.body.runtime_root_capacity == 32,
-            "startup sends exact full-width identities, phase, capacity and independent ancillary indices");
+            "startup preserves fixed slots, flags and dense optional descriptor indices");
+        CHECK(dserver_rpc_bounded_request_valid(expected, &call, sizeof(call), descriptors) &&
+            !dserver_rpc_bounded_request_valid(expected, &call, sizeof(call) - 1, descriptors) &&
+            !dserver_rpc_bounded_request_valid(expected, &call, sizeof(call), descriptors + 1),
+            "the generated request validator binds exact envelope size and actual rights count");
+        dserver_rpc_call_exec_startup_t invalid = call;
+        invalid.body.standard_input = -2;
+        CHECK(!dserver_rpc_bounded_request_valid(expected, &invalid, sizeof(invalid), descriptors),
+            "optional input accepts only the canonical absent value");
+        invalid = call; invalid.body.standard_error = 0;
+        CHECK(!dserver_rpc_bounded_request_valid(expected, &invalid, sizeof(invalid), descriptors),
+            "optional standard rights cannot reuse the image ancillary index");
+        invalid = call; invalid.body.environment_fd = -1;
+        CHECK(!dserver_rpc_bounded_request_valid(expected, &invalid, sizeof(invalid), descriptors),
+            "optional standard slots do not make the environment descriptor optional");
         return;
     }
 #else
@@ -366,8 +392,8 @@ static void privateCarrier(void) {
 
 static void privateImageCarrier(void) {
 #if EXEC_IMAGE_PROTOCOL
-    CHECK(DSERVER_EXEC_PROTOCOL_VERSION == 4,
-        "descriptor handoff, acknowledged cancellation and selected startup use matched protocol four");
+    CHECK(DSERVER_EXEC_PROTOCOL_VERSION == 5,
+        "descriptor handoff, cancellation and standard-slot startup use matched protocol five");
     int descriptor = -1;
     char maximum[32];
     snprintf(maximum, sizeof(maximum), "%d", INT_MAX);
@@ -605,18 +631,26 @@ static void startupReplies(void) {
     memcpy(reply.body.runtime_root, "/native/runtime", 15);
     uint8_t root[32];
     uint32_t version, disposition, length;
+    for (startupStandardMask = 0; startupStandardMask < 8; ++startupStandardMask)
     for (uint32_t phase = dserver_exec_startup_bind; phase <= dserver_exec_startup_admit; ++phase) {
         memset(root, 0xa5, sizeof(root));
         version = disposition = length = 77;
         queueBytes(sockets[1], &reply, sizeof(reply), false);
         int code = dserver_rpc_exec_startup(UINT64_MAX - 1, UINT64_MAX, image[0], environment[0],
+            (startupStandardMask & 1) ? image[1] : -1,
+            (startupStandardMask & 2) ? environment[1] : -1,
+            (startupStandardMask & 4) ? image[1] : -1,
+            (startupStandardMask & 1) ? DSERVER_EXEC_STANDARD_CLOEXEC : 0, 0,
+            (startupStandardMask & 4) ? DSERVER_EXEC_STANDARD_CLOEXEC : 0,
             phase, sizeof(root), &version, &disposition, &length, root);
-        CHECK(code == 0 && version == 1 && disposition == dserver_exec_startup_ordinary_restore &&
+        CHECK(code == 0 && version == DSERVER_EXEC_STARTUP_CONTRACT_VERSION && disposition == dserver_exec_startup_ordinary_restore &&
             length == 15 && !memcmp(root, "/native/runtime", length) && root[length] == 0xa5,
             "the actual Bind and Admit wrappers publish only the counted startup root and disposition");
-        drainRequestWithPhase(sockets[1], dserver_callnum_exec_startup, 2, phase);
+        drainRequestWithPhase(sockets[1], dserver_callnum_exec_startup,
+            2 + !!(startupStandardMask & 1) + !!(startupStandardMask & 2) + !!(startupStandardMask & 4), phase);
     }
 
+    startupStandardMask = 5;
     for (unsigned variant = 0; variant < 6; ++variant) {
         dserver_rpc_reply_exec_startup_t invalid = reply;
         /* Exceed both possible receive-union members, including alignment
@@ -646,21 +680,35 @@ static void startupReplies(void) {
         version = 71; disposition = 72; length = 73;
         queueBytes(sockets[1], bytes, size, attached);
         int code = dserver_rpc_exec_startup(UINT64_MAX - 1, UINT64_MAX, image[0], environment[0],
+            (startupStandardMask & 1) ? image[1] : -1,
+            (startupStandardMask & 2) ? environment[1] : -1,
+            (startupStandardMask & 4) ? image[1] : -1,
+            (startupStandardMask & 1) ? DSERVER_EXEC_STANDARD_CLOEXEC : 0, 0,
+            (startupStandardMask & 4) ? DSERVER_EXEC_STANDARD_CLOEXEC : 0,
             dserver_exec_startup_admit, sizeof(root), &version, &disposition, &length, root);
         CHECK(code == expected && version == 71 && disposition == 72 && length == 73 &&
             !memcmp(root, original, sizeof(root)) && fdCount() == before,
             "startup reply refusal preserves every output and retires unexpected received descriptors");
-        drainRequestWithPhase(sockets[1], dserver_callnum_exec_startup, 2, dserver_exec_startup_admit);
+        drainRequestWithPhase(sockets[1], dserver_callnum_exec_startup, 4, dserver_exec_startup_admit);
     }
-    CHECK(dserver_rpc_exec_startup(1, 2, -1, environment[0], dserver_exec_startup_bind,
+    CHECK(dserver_rpc_exec_startup(1, 2, -1, environment[0], -1, -1, -1, 0, 0, 0, dserver_exec_startup_bind,
             sizeof(root), &version, &disposition, &length, root) == HOOK_BAD_MESSAGE &&
-        dserver_rpc_exec_startup(1, 2, image[0], -1, dserver_exec_startup_bind,
+        dserver_rpc_exec_startup(1, 2, image[0], -1, -1, -1, -1, 0, 0, 0, dserver_exec_startup_bind,
             sizeof(root), &version, &disposition, &length, root) == HOOK_BAD_MESSAGE &&
-        dserver_rpc_exec_startup(1, 2, image[0], environment[0], dserver_exec_startup_bind,
+        dserver_rpc_exec_startup(1, 2, image[0], environment[0], -1, -1, -1, 0, 0, 0, dserver_exec_startup_bind,
             DSERVER_EXEC_STARTUP_ROOT_CAPACITY + 1, &version, &disposition, &length, root) == HOOK_BAD_MESSAGE &&
-        dserver_rpc_exec_startup(1, 2, image[0], environment[0], dserver_exec_startup_bind,
+        dserver_rpc_exec_startup(1, 2, image[0], environment[0], -1, -1, -1, 0, 0, 0, dserver_exec_startup_bind,
             sizeof(root), &version, &disposition, &length, NULL) == HOOK_BAD_MESSAGE,
         "invalid startup input descriptors and reply capacities are refused before sending");
+    CHECK(dserver_rpc_exec_startup(1, 2, image[0], environment[0], -2, -1, -1, 0, 0, 0,
+            dserver_exec_startup_bind, sizeof(root), &version, &disposition, &length, root) == HOOK_BAD_MESSAGE,
+        "a negative optional value other than minus one refuses before transport");
+    CHECK(dserver_exec_standard_descriptor_valid(-1, 0) &&
+        dserver_exec_standard_descriptor_valid(0, DSERVER_EXEC_STANDARD_CLOEXEC) &&
+        !dserver_exec_standard_descriptor_valid(-2, 0) &&
+        !dserver_exec_standard_descriptor_valid(-1, DSERVER_EXEC_STANDARD_CLOEXEC) &&
+        !dserver_exec_standard_descriptor_valid(0, 2),
+        "standard-slot shapes distinguish absent objects and portable close-on-exec flags");
     uint8_t untouched;
     CHECK(recv(sockets[1], &untouched, sizeof(untouched), MSG_DONTWAIT) < 0 && errno == EAGAIN &&
         fdCount() == before && rpc_test_atomic_depth == 0 &&

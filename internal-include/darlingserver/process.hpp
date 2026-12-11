@@ -43,6 +43,8 @@
 #include <darlingserver/filesystem-descriptor-lease.hpp>
 #include <darlingserver/recorded-regular-stat.h>
 #include <darlingserver/fork-reservation.hpp>
+#include <darlingserver/exec-admission.hpp>
+#include <darlingserver/exec-standard-descriptors.hpp>
 
 struct DTapeHooks;
 
@@ -227,6 +229,8 @@ namespace DarlingServer {
 		std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
 		struct ExecStartup {
 			std::shared_ptr<const Filesystem::ReadableObject> environment;
+			std::optional<ExecAdmission> admission;
+			std::shared_ptr<const Filesystem::ExecStandardDescriptors> standardDescriptors;
 			std::string runtimeRoot;
 			uint32_t version = 0, disposition = 0;
 		};
@@ -242,6 +246,7 @@ namespace DarlingServer {
 			std::weak_ptr<const CodeSigning::Image> registeredImage;
 			uint64_t signingGeneration = 0;
 			std::shared_ptr<const ExecStartup> startup;
+			std::shared_ptr<const Filesystem::ExecStandardDescriptors> admittedStandardDescriptors;
 			bool startupAdmitted = false;
 		};
 		// One unconsumed sealed source issued by this selected Process. A new
@@ -254,10 +259,13 @@ namespace DarlingServer {
 		int _noteSelectedExecCheckout(Thread* thread, ExecAttemptID& attempt, int imageFD);
 		int _selectedExecAdmissionStatusLocked() const;
 		int _selectedExecCompletionStatusLocked(ExecAttemptID attempt) const;
+		int _selectedExecStartupStatusLocked(const PreparedExec& selected) const;
 		int _applySelectedExecCredentialsLocked(ExecAttemptID attempt, bool& publish);
 		int _execStartupStatusLocked(const std::shared_ptr<Thread>& thread, uint64_t processIdentity,
 			ExecAttemptID attempt, uint32_t phase, const std::shared_ptr<PreparedExec>& selected) const;
 		int _execStartupCredentialsLocked(const PreparedExec& selected);
+		int _captureExecStandardDescriptorsLocked(const Filesystem::ExecStandardDescriptors::Observation& observation,
+			ExecAttemptID attempt, Filesystem::ExecStandardDescriptors& output) const noexcept;
 		uint64_t _lastFilesystemAttachment = 0;
 		int _attachStartupFilesystem(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup);
 		int _captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const Filesystem::ProcessState>& output);
@@ -468,7 +476,8 @@ namespace DarlingServer {
 		// This applies the existing ordinary exec rule, with no set-ID authority.
 		int completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt);
 		int execStartup(std::shared_ptr<Thread> thread, uint64_t processIdentity, ExecAttemptID attempt,
-			int imageFD, int environmentFD, uint32_t phase, uint32_t rootCapacity,
+			int imageFD, int environmentFD, const std::array<int, 3>& standardDescriptors,
+			const std::array<uint32_t, 3>& standardFlags, uint32_t phase, uint32_t rootCapacity,
 			uint32_t& version, uint32_t& disposition, std::string& runtimeRoot);
 		// Record a managed checkout before replying. On failure return a negative
 		// Linux errno and leave attempt unchanged. A successful ID is Process-local.

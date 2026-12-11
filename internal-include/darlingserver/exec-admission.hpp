@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef DARLINGSERVER_EXEC_ADMISSION_HPP
+#define DARLINGSERVER_EXEC_ADMISSION_HPP
+
+#include <darlingserver/duct-tape/credentials.h>
+#include <darlingserver/exec-startup.h>
+#include <cerrno>
+#include <cstdint>
+#include <limits>
+#include <optional>
+
+namespace DarlingServer {
+
+// Requirements accompany the exact PreparedExec owner. They do not grant
+// executable authority, prove native descriptor positions, or retire observers.
+class ExecAdmission final {
+public:
+	enum class Observers { PreserveExisting, ResetBeforeCredentials };
+	enum class StandardDescriptors { PreserveExisting, AuthoritativeSlots };
+
+private:
+	uint64_t _processIdentity, _attempt;
+	dtape_exec_credential_plan_t _credentials;
+	Observers _observers;
+	StandardDescriptors _standardDescriptors;
+	uint32_t _disposition;
+
+	ExecAdmission(uint64_t processIdentity, uint64_t attempt,
+		const dtape_exec_credential_plan_t& credentials, Observers observers,
+		StandardDescriptors standardDescriptors, uint32_t disposition):
+		_processIdentity(processIdentity), _attempt(attempt), _credentials(credentials),
+		_observers(observers), _standardDescriptors(standardDescriptors), _disposition(disposition) {}
+
+	static bool sameCredentials(const dtape_exec_credential_plan_t& a,
+		const dtape_exec_credential_plan_t& b) noexcept {
+		return a.before.real_uid == b.before.real_uid && a.before.effective_uid == b.before.effective_uid &&
+			a.before.saved_uid == b.before.saved_uid && a.before.real_gid == b.before.real_gid &&
+			a.before.effective_gid == b.before.effective_gid && a.before.saved_gid == b.before.saved_gid &&
+			a.before_tainted == b.before_tainted && a.executable_uid == b.executable_uid &&
+			a.executable_gid == b.executable_gid && a.executable_mode == b.executable_mode && a.policy == b.policy;
+	}
+
+public:
+	static std::optional<ExecAdmission> prepare(uint64_t processIdentity, uint64_t attempt,
+		const dtape_exec_credential_plan_t& credentials) noexcept {
+		if (!processIdentity || !attempt || credentials.executable_uid == std::numeric_limits<uint32_t>::max() ||
+			credentials.executable_gid == std::numeric_limits<uint32_t>::max() ||
+			(credentials.executable_mode & ~UINT32_C(07777))) return std::nullopt;
+		switch (credentials.policy) {
+			case dtape_exec_credential_policy_ordinary:
+				if (credentials.executable_mode & 06000) return std::nullopt;
+				// Ordinary completion preserves its existing saved-ID/taint
+				// behavior. This plan does not infer a clean credential reset.
+				return ExecAdmission(processIdentity, attempt, credentials, Observers::PreserveExisting,
+					StandardDescriptors::PreserveExisting, dserver_exec_startup_ordinary_restore);
+			case dtape_exec_credential_policy_trusted_set_id:
+				return ExecAdmission(processIdentity, attempt, credentials, Observers::ResetBeforeCredentials,
+					StandardDescriptors::AuthoritativeSlots, dserver_exec_startup_restricted);
+			default: return std::nullopt;
+		}
+	}
+
+	Observers observers() const noexcept { return _observers; }
+	StandardDescriptors standardDescriptors() const noexcept { return _standardDescriptors; }
+	uint32_t disposition() const noexcept { return _disposition; }
+
+	int status(uint64_t processIdentity, uint64_t attempt,
+		const dtape_exec_credential_plan_t& credentials, uint32_t disposition) const noexcept {
+		if (_processIdentity != processIdentity || _attempt != attempt || !sameCredentials(_credentials, credentials))
+			return -ESTALE;
+		if (_disposition != disposition) return -EPROTO;
+		// Replacing the task does not establish retirement of previous task
+		// rights, exception observers, or the Process's tracer. No current
+		// issuer supplies that transition or authoritative native std slots.
+		if (_observers != Observers::PreserveExisting ||
+			_standardDescriptors != StandardDescriptors::PreserveExisting) return -EOPNOTSUPP;
+		return 0;
+	}
+};
+
+} // namespace DarlingServer
+
+#endif

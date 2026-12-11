@@ -783,6 +783,11 @@ add_test(NAME darlingserver_executable_preparation
 		sh "${CMAKE_CURRENT_SOURCE_DIR}/run-executable-preparation.sh" "${root}")
 set_tests_properties(darlingserver_executable_preparation PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
+add_test(NAME darlingserver_exec_admission
+	COMMAND "${CMAKE_COMMAND}" -E env "CXX=${CMAKE_CXX_COMPILER}"
+		sh "${CMAKE_CURRENT_SOURCE_DIR}/run-exec-admission.sh" "${root}")
+set_tests_properties(darlingserver_exec_admission PROPERTIES TIMEOUT 20 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
 # Managed exec attempt accounting; native pipes with controlled monitor dispatch.
 add_test(NAME darlingserver_exec_attempts
 	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-exec-attempts.sh" "${CMAKE_CXX_COMPILER}")

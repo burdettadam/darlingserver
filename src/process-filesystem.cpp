@@ -1,10 +1,14 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/thread.hpp>
+#include <darlingserver/exec-standard-descriptors.hpp>
+#include <darlingserver/exec-startup.h>
 #include <algorithm>
 #include <cerrno>
+#include <fcntl.h>
 #include <limits>
 #include <new>
 #include <poll.h>
+#include <sys/stat.h>
 
 using namespace DarlingServer::Filesystem;
 
@@ -36,6 +40,105 @@ int DarlingServer::Process::_filesystemAdmissionStatusLocked() const {
 
 bool DarlingServer::Process::_hasSelectedStartupFilesystemLocked() const noexcept {
 	return _developmentFilesystem && static_cast<bool>(_developmentFilesystem->startupIdentity);
+}
+
+int ExecStandardDescriptors::observe(const std::array<DarlingServer::FD, count>& descriptors,
+	const std::array<uint32_t, count>& flags, Observation& output) noexcept {
+	Observation candidate;
+	for (size_t index = 0; index < count; ++index) {
+		const int descriptor = descriptors[index].fd();
+		if (!dserver_exec_standard_descriptor_valid(descriptor, flags[index])) return -EINVAL;
+		auto& slot = candidate.slots[index];
+		slot.descriptorFlags = flags[index];
+		if (descriptor == -1) continue;
+		struct stat metadata{};
+		int result;
+		do { result = fstat(descriptor, &metadata); } while (result < 0 && errno == EINTR);
+		if (result < 0) return -errno;
+		do { result = fcntl(descriptor, F_GETFL); } while (result < 0 && errno == EINTR);
+		if (result < 0) return -errno;
+		slot.open = true;
+		slot.statusFlags = result;
+		slot.device = metadata.st_dev;
+		slot.inode = metadata.st_ino;
+		slot.mode = metadata.st_mode;
+	}
+	output = candidate;
+	return 0;
+}
+
+bool ExecStandardDescriptors::sameObservation(const ExecStandardDescriptors& other) const noexcept {
+	if (!matches(other._session, other._process, other._attachment, other._image, other._attempt)) return false;
+	for (size_t index = 0; index < count; ++index) {
+		const auto& left = _slots[index];
+		const auto& right = other._slots[index];
+		if (left.native.open != right.native.open || left.native.descriptorFlags != right.native.descriptorFlags ||
+			left.native.statusFlags != right.native.statusFlags || left.native.device != right.native.device ||
+			left.native.inode != right.native.inode || left.native.mode != right.native.mode ||
+			left.kind != right.kind || left.access != right.access || left.serial != right.serial ||
+			bool(left.object) != bool(right.object) || left.description != right.description ||
+			left.directoryDescription != right.directoryDescription || left.lease != right.lease ||
+			left.nativePipe != right.nativePipe) return false;
+	}
+	return true;
+}
+
+int DarlingServer::Process::_captureExecStandardDescriptorsLocked(
+	const ExecStandardDescriptors::Observation& observed, ExecAttemptID attempt,
+	ExecStandardDescriptors& output) const noexcept {
+	// The caller already holds the exact startup phase's Process/Thread locks
+	// and has revalidated source, session, image, attempt and credentials. This
+	// helper classifies that table without waiting, syscalls or new allocations.
+	if (_dead || !_dtapeTask || eternalID() == EternalIDInvalid) return -ESRCH;
+	if (!_developmentFilesystem || !attempt) return -EINVAL;
+	if (output.captured()) return -EALREADY;
+	for (const auto& slot : observed.slots) {
+		if (!dserver_exec_standard_descriptor_valid(slot.open ? 0 : -1, slot.descriptorFlags)) return -EINVAL;
+		if (!slot.open && (slot.statusFlags || slot.device || slot.inode || slot.mode)) return -EINVAL;
+	}
+	output._session = _developmentFilesystem;
+	output._process = eternalID();
+	output._attachment = _developmentFilesystem->attachment;
+	output._image = _execImageSequence;
+	output._attempt = attempt;
+	for (size_t index = 0; index < ExecStandardDescriptors::count; ++index) {
+		auto& target = output._slots[index];
+		target.native = observed.slots[index];
+		if (!target.native.open) continue;
+		target.kind = ExecStandardDescriptors::Kind::UnsupportedNative;
+		// Native files and foreign pipes remain ordinary inherited descriptors;
+		// no fallback source or authority is invented from their native metadata.
+		if (!S_ISFIFO(target.native.mode) || (target.native.statusFlags & O_PATH)) continue;
+		const int direction = target.native.statusFlags & O_ACCMODE;
+		const uint32_t access = direction == O_RDONLY ? DarlingServer::NativePipe::readAccess :
+			direction == O_WRONLY ? DarlingServer::NativePipe::writeAccess : 0;
+		for (const auto& entry : _developmentFilesystem->handles) {
+			if (entry.reserved) continue;
+			if (entry.nativePipe && entry.nativePipe->matches(target.native.device, target.native.inode)) {
+				if (access && (entry.nativePipeAccess & access)) {
+					target.kind = ExecStandardDescriptors::Kind::NativePipe;
+					target.nativePipe = entry.nativePipe;
+					target.access = access;
+					target.serial = entry.serial;
+				}
+				break;
+			}
+			if (entry.lease && entry.lease->_pipe->matches({target.native.device, target.native.inode})) {
+				if (direction == O_WRONLY && entry.object &&
+					(bool(entry.description) != bool(entry.directoryDescription))) {
+					target.kind = ExecStandardDescriptors::Kind::ReadonlyLease;
+					target.object = entry.object;
+					target.description = entry.description;
+					target.directoryDescription = entry.directoryDescription;
+					target.lease = entry.lease;
+					target.access = entry.description ? DarlingServer::NativePipe::readAccess : 0;
+					target.serial = entry.serial;
+				}
+				break;
+			}
+		}
+	}
+	return 0;
 }
 
 int DarlingServer::Process::_captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const ProcessState>& output) {

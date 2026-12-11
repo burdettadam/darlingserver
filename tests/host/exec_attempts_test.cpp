@@ -317,6 +317,7 @@ struct Process: std::enable_shared_from_this<Process> {
     // Closed-condition seam only; this fixture creates no selected authority.
     bool selectedStartupFilesystem = false;
     bool _hasSelectedStartupFilesystemLocked() const noexcept { return selectedStartupFilesystem; }
+    int _selectedExecStartupStatusLocked(const PreparedExec&) const { return -EOPNOTSUPP; }
     int _selectedExecCompletionStatusLocked(ExecAttemptID) const { return -EOPNOTSUPP; }
     int _applySelectedExecCredentialsLocked(ExecAttemptID, bool&) { return -EOPNOTSUPP; }
     void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries&) noexcept {}
