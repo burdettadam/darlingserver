@@ -4,6 +4,7 @@
 // of a message are closed when receiving fails half-way. A Message whose data buffer cannot be
 // allocated does not leak its control buffer. src/message.cpp is compiled unchanged.
 #include <darlingserver/message.hpp>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,17 +49,18 @@ static int openFds() {
 	return n;
 }
 
-// sends `len` bytes, each `tag + index`, with `nfds` pipe read ends; the byte in pipe k is `tag + k`
-static bool sendTagged(int s, const sockaddr_un* to, unsigned char tag, size_t len, int nfds) {
+// Sends `len` bytes, each `tag + index`, with `nfds` pipe read ends; the byte in pipe k is `tag + k`.
+// A failed nonblocking send is a fixture failure, never a reason to wait for this same thread to receive.
+static void sendTagged(int s, const sockaddr_un* to, unsigned char tag, size_t len, int nfds) {
 	unsigned char data[512];
 	for (size_t i = 0; i < len; ++i) data[i] = tag + i;
 	iovec iov{data, len};
 	int fds[8];
 	for (int i = 0; i < nfds; ++i) {
 		int p[2];
-		if (pipe2(p, O_CLOEXEC) != 0) return false;
+		if (pipe2(p, O_CLOEXEC) != 0) { std::perror("pipe2"); std::exit(2); }
 		unsigned char b = tag + i;
-		if (write(p[1], &b, 1) != 1) return false;
+		if (write(p[1], &b, 1) != 1) { std::perror("write pipe tag"); std::exit(2); }
 		close(p[1]);
 		fds[i] = p[0];
 	}
@@ -77,9 +79,14 @@ static bool sendTagged(int s, const sockaddr_un* to, unsigned char tag, size_t l
 		c->cmsg_len = CMSG_LEN(sizeof(int) * nfds);
 		std::memcpy(CMSG_DATA(c), fds, sizeof(int) * nfds);
 	}
-	ssize_t r = sendmsg(s, &mh, 0);
+	ssize_t r = sendmsg(s, &mh, MSG_DONTWAIT | MSG_NOSIGNAL);
+	int error = errno;
 	for (int i = 0; i < nfds; ++i) close(fds[i]);
-	return r == (ssize_t)len;
+	if (r != (ssize_t)len) {
+		if (r < 0) { errno = error; std::perror("sendmsg tagged datagram"); }
+		else std::fprintf(stderr, "short tagged datagram: %zd of %zu bytes\n", r, len);
+		std::exit(2);
+	}
 }
 
 // pops one message and checks that it is the one sendTagged() sent
@@ -110,12 +117,23 @@ int main(int, char** argv) {
 	}
 	std::snprintf(serverAddr.sun_path, sizeof(serverAddr.sun_path), "%s/server.sock", dir.c_str());
 
-	// datagram listener as in Server::start, plus a raw sender
+	// Use real bound datagrams and credentials, with the two endpoints connected
+	// to each other. An unconnected receiver's max_dgram_qlen can be smaller than
+	// the 40-message batch below; blocking sends would prevent this thread from
+	// ever reaching receiveMany. Nonblocking checked sends also bound setup if
+	// native socket-buffer resources cannot accommodate the complete batch.
 	int server = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (server < 0) { std::perror("socket server"); return 2; }
 	int one = 1;
-	setsockopt(server, SOL_SOCKET, SO_PASSCRED, &one, sizeof(one));
+	if (setsockopt(server, SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)) != 0) { std::perror("setsockopt SO_PASSCRED"); return 2; }
 	if (bind(server, (sockaddr*)&serverAddr, sizeof(serverAddr)) != 0) { std::perror("bind"); return 2; }
-	int client = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	int client = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (client < 0) { std::perror("socket client"); return 2; }
+	sockaddr_un clientAddr = serverAddr;
+	std::snprintf(clientAddr.sun_path, sizeof(clientAddr.sun_path), "%s/client.sock", dir.c_str());
+	if (bind(client, (sockaddr*)&clientAddr, sizeof(clientAddr)) != 0) { std::perror("bind client"); return 2; }
+	if (connect(server, (sockaddr*)&clientAddr, sizeof(clientAddr)) != 0) { std::perror("connect server"); return 2; }
+	if (connect(client, (sockaddr*)&serverAddr, sizeof(serverAddr)) != 0) { std::perror("connect client"); return 2; }
 	int baseline = openFds();
 
 	{
