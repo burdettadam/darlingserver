@@ -837,6 +837,43 @@ add_dependencies(dserver_process_initial_capture_test dserver_test_rpc)
 add_test(NAME darlingserver_process_initial_capture COMMAND dserver_process_initial_capture_test)
 set_tests_properties(darlingserver_process_initial_capture PROPERTIES TIMEOUT 35 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
+# Full ExecStartup method, existing capture fixture and real input inspection.
+# Admission and final credentials remain explicit refusing component gates.
+add_custom_command(
+	OUTPUT ${gen}/process_exec_startup.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND python3 -I -B ${host}/process-exec-startup-inc.py
+		${root}/src/process.cpp ${root}/src/process-filesystem.cpp
+		${host}/exec_admission_test.cpp ${gen}/process_exec_startup.inc
+	DEPENDS ${host}/process-exec-startup-inc.py ${root}/src/process.cpp
+		${root}/src/process-filesystem.cpp ${host}/exec_admission_test.cpp
+	VERBATIM
+)
+add_executable(dserver_process_exec_startup_test ${host}/process_exec_startup_test.cpp
+	${root}/src/retained-image-memory.cpp ${root}/src/filesystem-object.cpp
+	${root}/src/readable-object.cpp ${root}/src/utility.cpp
+	${gen}/process_filesystem_declarations.inc ${gen}/process_exec_startup.inc)
+target_include_directories(dserver_process_exec_startup_test BEFORE PRIVATE
+	${host}/process-filesystem-stubs ${host}/credentials-stubs
+	${root}/duct-tape/include ${root}/include ${root}/internal-include)
+target_include_directories(dserver_process_exec_startup_test SYSTEM PRIVATE ${gen}/rpc/include)
+if (TARGET generate_dserver_rpc_wrappers)
+	target_include_directories(dserver_process_exec_startup_test SYSTEM PRIVATE ${darlingserver_BINARY_DIR}/include)
+endif()
+target_compile_options(dserver_process_exec_startup_test PRIVATE -pthread -Wall -Wextra -Werror -Wno-attributes
+	-Wno-missing-field-initializers -std=c++17)
+target_compile_definitions(dserver_process_exec_startup_test PRIVATE PROCESS_FILESYSTEM_CONTROLLED_WORKER=1
+	PROCESS_FILESYSTEM_DECLARATIONS="${gen}/process_filesystem_declarations.inc"
+	PROCESS_EXEC_STARTUP="${gen}/process_exec_startup.inc")
+target_link_options(dserver_process_exec_startup_test PRIVATE -pthread -Wl,--wrap=pthread_rwlock_rdlock,--wrap=close,--wrap=fstat)
+if (NOT "${dserver_sanitizers}" STREQUAL "")
+	target_compile_options(dserver_process_exec_startup_test PRIVATE -fsanitize=${dserver_sanitizers} -fno-omit-frame-pointer)
+	target_link_options(dserver_process_exec_startup_test PRIVATE -fsanitize=${dserver_sanitizers})
+endif()
+add_dependencies(dserver_process_exec_startup_test dserver_test_rpc)
+add_test(NAME darlingserver_process_exec_startup COMMAND dserver_process_exec_startup_test)
+set_tests_properties(darlingserver_process_exec_startup PROPERTIES TIMEOUT 35 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
 # Regular-file descriptions, truthful counted progress and shared offsets.
 add_executable(dserver_open_file_description_test ${host}/open_file_description_test.cpp
 	${root}/src/process-filesystem.cpp ${root}/src/filesystem-process-state.cpp

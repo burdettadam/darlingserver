@@ -1464,35 +1464,39 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 	}
 	if ((work->expected ? work->expected->runtimeRoot.size() : work->candidate->runtimeRoot.size()) > rootCapacity)
 		return -ERANGE;
+	auto startupStatus = [](const StartupWork& work, uint64_t processIdentity, ExecAttemptID attempt,
+		uint32_t phase, const BlockingCancellation* cancellation) {
+		std::shared_lock lock(work.process->_rwlock, std::defer_lock);
+		std::shared_lock threadLock(work.thread->_rwlock, std::defer_lock);
+		std::lock(lock, threadLock);
+		int error = work.process->_execStartupStatusLocked(work.thread,
+			processIdentity, attempt, phase, work.selected);
+		if (error) return error;
+		if (work.selected->startup != work.expected ||
+			work.selected->standardPlan != work.expectedPlan ||
+			work.selected->standardConfirmation != work.expectedConfirmation) return -ESTALE;
+		if (phase == dserver_exec_startup_admit &&
+			work.selected->admittedStandardDescriptors != work.expectedStandards) return -ESTALE;
+		if (work.capture && (work.process->_replacementImageMemoryCapture != work.capture ||
+			work.process->_pidfd != work.lifetime || work.process->_imageMemory != work.imageMemory ||
+			(phase == dserver_exec_startup_admit &&
+				(work.selected->admittedSupervisorStandards != work.expectedSupervisorStandards ||
+					work.selected->admittedSupervisorLifetime != work.expectedSupervisorLifetime))))
+			return -ESTALE;
+		constexpr auto unavailable = static_cast<uint32_t>(BlockingCancellationReason::StackRetired) |
+			static_cast<uint32_t>(BlockingCancellationReason::OriginUnavailable);
+		// Epoch/attempt/phase invalidation chooses the existing protocol
+		// status. Only the loss of this exact recipient needs the fallback.
+		return (cancellation && (cancellation->cancellationReasons() & unavailable)) ? -ESRCH : 0;
+	};
 	auto* result = work.get();
 	// The worker owns every retained reference and input descriptor before
 	// suspension. It never uses a descriptor owned only by an abandoned Call.
-	auto completed = Thread::runBlocking(std::move(options),
-		[work = std::move(work), processIdentity, attempt, phase](const BlockingCancellation& cancellation) {
+	auto submission = Thread::submitBlocking(std::move(options),
+		[work = std::move(work), processIdentity, attempt, phase, startupStatus](const BlockingCancellation& cancellation) {
 		try {
 			auto publicationStatus = [&] {
-				std::shared_lock lock(work->process->_rwlock, std::defer_lock);
-				std::shared_lock threadLock(work->thread->_rwlock, std::defer_lock);
-				std::lock(lock, threadLock);
-				int error = work->process->_execStartupStatusLocked(work->thread,
-					processIdentity, attempt, phase, work->selected);
-				if (error) return error;
-				if (work->selected->startup != work->expected ||
-					work->selected->standardPlan != work->expectedPlan ||
-					work->selected->standardConfirmation != work->expectedConfirmation) return -ESTALE;
-				if (phase == dserver_exec_startup_admit &&
-					work->selected->admittedStandardDescriptors != work->expectedStandards) return -ESTALE;
-				if (work->capture && (work->process->_replacementImageMemoryCapture != work->capture ||
-					work->process->_pidfd != work->lifetime || work->process->_imageMemory != work->imageMemory ||
-					(phase == dserver_exec_startup_admit &&
-						(work->selected->admittedSupervisorStandards != work->expectedSupervisorStandards ||
-							work->selected->admittedSupervisorLifetime != work->expectedSupervisorLifetime))))
-					return -ESTALE;
-				constexpr auto unavailable = static_cast<uint32_t>(BlockingCancellationReason::StackRetired) |
-					static_cast<uint32_t>(BlockingCancellationReason::OriginUnavailable);
-				// Epoch/attempt/phase invalidation chooses the existing protocol
-				// status. Only the loss of this exact recipient needs the fallback.
-				return (cancellation.cancellationReasons() & unavailable) ? -ESRCH : 0;
+				return startupStatus(*work, processIdentity, attempt, phase, &cancellation);
 			};
 			if ((work->error = publicationStatus())) return;
 			work->error = Filesystem::ExecStandardDescriptors::observe(work->standardInputs,
@@ -1562,6 +1566,11 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		catch (const std::system_error& error) { work->error = error.code().value() > 0 ? -error.code().value() : -EIO; }
 		catch (...) { work->error = -EIO; }
 	});
+	if (!submission.completed()) {
+		// Refused work still owns the exact phase inputs during this recheck.
+		if (int error = startupStatus(*result, processIdentity, attempt, phase, nullptr)) return error;
+	}
+	auto completed = std::move(submission).completion();
 	if (result->error) return result->error;
 	std::shared_ptr<const ExecStartup> accepted = result->expected ? result->expected : result->candidate;
 	std::string outputRoot = accepted->runtimeRoot;

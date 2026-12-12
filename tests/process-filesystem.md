@@ -216,6 +216,44 @@ diagnostic when they are missing. It does not turn an unavailable publisher into
 a successful skip. Wrapper execution uses Python's isolated mode and disables
 bytecode writes.
 
+## ExecStartup retained submission controls
+
+`execStartup` retains its exact phase work when submission refuses. The refused
+caller and accepted callback use the same Process/Thread-locked checker for the
+selected attempt, startup, preservation plan, confirmation, descriptor sample,
+capture, image, supervisor observation and lifetime owners. The accepted checker
+still reads recipient cancellation after its identity checks. A current refused
+selection keeps the submission compatibility exception. The existing callback
+exception translations and final publication transaction are unchanged.
+
+`tests/run-process-exec-startup.sh` compiles the entire method and its native
+status, root and environment helpers without editing their bodies. It reuses
+the shared Process/Thread models and actual BlockingSubmission/domain objects.
+The existing `RetainedImageMemoryFixture` class is extracted unchanged from
+`exec_admission_test.cpp`; its own-process memory owner models an already
+completed replacement. Real readonly memfds, descriptor duplication, metadata
+inspection, object matching, and a bounded native supervisor observation are
+used. The admission gate is explicitly modeled, and the final credential gate
+always returns `EOPNOTSUPP`. No protected startup identity, executable grant or
+successful credential/descriptor publication is constructed. A temporary plan
+may be built by the actual worker and is retired without publication. Its
+controlled supervisor rows are not evidence of the process's native slots.
+
+The controls cover refused owner/descriptor retention, exact phase identity
+checks, unchanged outputs, cancellation ordering, native error precedence,
+Bind/attempt domain independence, and unchanged exception behavior. Descriptor
+closure is observed outside native Process/Thread locks. Production startup
+admission, native exec/capture and final publication remain explicitly
+**UNREACHED**. Source review separately preserves the existing plan comparator
+and the unchanged publication suffix; no positive authority seam is added.
+
+The full Process runner includes this companion. Set
+`PROCESS_FILESYSTEM_EXEC_STARTUP_ONLY=1` for the focused selection and
+`PROCESS_FILESYSTEM_EXEC_STARTUP_SOURCE` for an immutable comparison body.
+CMake builds `dserver_process_exec_startup_test`; CTest registers
+`darlingserver_process_exec_startup`. Provenance: existing project contracts and
+source, with AI-assisted implementation; no restricted material was used.
+
 ## Loader-path retained submission controls
 
 `readonlyFilesystemMldrPath` uses the retained submission outcome to recheck

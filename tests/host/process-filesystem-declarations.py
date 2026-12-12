@@ -10,3 +10,6 @@ public_start = source.index("\t\tint attachDevelopmentFilesystem(")
 public_end = source.index("\n\t\t// Capture the available fork credential state", public_start)
 print(source[private_start:private_end])
 print(source[public_start:public_end])
+startup_start = source.index("\t\tint execStartup(")
+startup_end = source.index(";", startup_start) + 1
+print(source[startup_start:startup_end])

@@ -3,6 +3,9 @@
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "${1:-$here/..}" && pwd)
+if [ "${PROCESS_FILESYSTEM_EXEC_STARTUP_ONLY:-0}" = 1 ]; then
+    exec sh "$here/run-process-exec-startup.sh" "$root"
+fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/darling-process-filesystem.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 mkdir -p "$work/include/darlingserver" "$work/fixture"
@@ -120,4 +123,9 @@ if [ -x "$work/prepare-exec-test" ]; then
 fi
 if [ -x "$work/initial-capture-test" ]; then
     "$work/initial-capture-test"
+fi
+if [ "${PROCESS_FILESYSTEM_PATH_QUERIES_ONLY:-0}" = 0 ] && \
+    [ "${PROCESS_FILESYSTEM_IMAGE_SEQUENCE_ONLY:-0}" = 0 ] && \
+    [ "${PROCESS_FILESYSTEM_EXEC_STANDARDS_ONLY:-0}" = 0 ]; then
+    sh "$here/run-process-exec-startup.sh" "$root"
 fi
