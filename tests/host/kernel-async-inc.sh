@@ -31,3 +31,8 @@ if grep -q '^std::shared_ptr<DarlingServer::Server::PreparedThread> DarlingServe
 	sh "$here/extract-static.sh" "$root/src/server.cpp" \
 		DarlingServer::Server::prepareThreadWake DarlingServer::Server::postThreadWake >> "$out"
 fi
+
+# The exact S2C pinning methods used by primary-resource retirement.
+sh "$(dirname "$0")/extract-static.sh" "$root/src/thread.cpp" \
+    DarlingServer::Thread::_s2cPin DarlingServer::Thread::_s2cUnpin \
+    DarlingServer::Thread::_s2cRetire DarlingServer::Thread::_s2cWakeForDeath >> "$out"

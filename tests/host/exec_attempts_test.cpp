@@ -240,6 +240,9 @@ public:
     dtape_thread_t* _dtapeThread = nullptr;
     NativeContextOwners<dtape_thread_t, Thread> _nativeThreadContexts;
     uintptr_t _cancelMarkedAddress = 1;
+    size_t _s2cPins = 0;
+    unsigned breakpointClears = 0;
+    void clearHardwareBreakpoints() { ++breakpointClears; }
     dtape_semaphore_t *_s2cPerformSempahore = nullptr, *_s2cReplySempahore = nullptr;
     dtape_semaphore_t *_s2cInterruptEnterSemaphore = nullptr, *_s2cInterruptExitSemaphore = nullptr;
     std::shared_mutex _rwlock;
@@ -1872,6 +1875,43 @@ static void currentImageSequence() {
     failNativeCreateAt = 0;
 }
 
+static void s2cGenerationAtReplacement() {
+    for (bool pinDuringPreparation : {false, true}) {
+        Fixture fixture;
+        auto* oldTask = fixture.process->_dtapeTask;
+        auto* oldThread = fixture.main->_dtapeThread;
+        fixture.main->_s2cPerformSempahore = dtape_semaphore_create(oldTask, 1);
+        fixture.main->_s2cReplySempahore = dtape_semaphore_create(oldTask, 0);
+        fixture.main->_s2cInterruptEnterSemaphore = dtape_semaphore_create(oldTask, 0);
+        fixture.main->_s2cInterruptExitSemaphore = dtape_semaphore_create(oldTask, 0);
+        std::array<dtape_semaphore_t*, 4> oldSemaphores {fixture.main->_s2cPerformSempahore,
+            fixture.main->_s2cReplySempahore, fixture.main->_s2cInterruptEnterSemaphore,
+            fixture.main->_s2cInterruptExitSemaphore};
+        Process::ExecAttemptID attempt = 0;
+        CHECK(begin(*fixture.process, attempt) == 0, "S2C overlap control selects an ordinary exec attempt");
+        if (pinDuringPreparation) {
+            duringNativeCreate = [&](const char* kind) {
+                if (std::strcmp(kind, "thread") == 0) fixture.main->_s2cPins = 1;
+            };
+        } else fixture.main->_s2cPins = 1;
+        const int result = activate(*fixture.process, fixture.process->eternalID(), attempt);
+        duringNativeCreate = {};
+        CHECK(result == -EBUSY && fixture.process->_dtapeTask == oldTask && fixture.main->_dtapeThread == oldThread &&
+            !fixture.process->_execReplacementReady && fixture.main->breakpointClears == 0 &&
+            fixture.main->_s2cPerformSempahore == oldSemaphores[0] && fixture.main->_s2cReplySempahore == oldSemaphores[1] &&
+            fixture.main->_s2cInterruptEnterSemaphore == oldSemaphores[2] && fixture.main->_s2cInterruptExitSemaphore == oldSemaphores[3],
+            pinDuringPreparation ? "a caller pin acquired during native preparation prevents generation publication" :
+                "an outstanding S2C caller prevents generation publication without replacing native identity or debug state");
+        CHECK(std::all_of(oldSemaphores.begin(), oldSemaphores.end(), [](const auto* semaphore) { return semaphore->destroys == 0; }),
+            "refused replacement preserves every semaphore still owned by the admitted caller");
+        fixture.main->_s2cPins = 0;
+    }
+    Fixture fixture;
+    Process::ExecAttemptID attempt = 0;
+    CHECK(begin(*fixture.process, attempt) == 0 && replace(fixture, attempt) == 0 && fixture.main->breakpointClears == 1,
+        "a replacement with no outstanding S2C caller publishes and clears the old image's hardware breakpoints once");
+}
+
 int main() {
     alarm(15);
 #if defined(EXEC_IMAGE_SEQUENCE_ONLY)
@@ -1896,6 +1936,7 @@ int main() {
     retainedNativeContexts();
     rejectedNativeContextLifetime();
     contextRegistrationAllocationFailure();
+    s2cGenerationAtReplacement();
     acknowledgedCancellation();
     currentImageSequence();
 #if EXEC_READABLE_OBJECT && EXEC_PROTOCOL

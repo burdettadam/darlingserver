@@ -5,6 +5,9 @@
 #include <pthread.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <sys/queue.h>
+#include <sys/time.h>
+#include <sys/types.h>
 #include <darlingserver/duct-tape/credentials.h>
 
 typedef enum {
@@ -19,6 +22,24 @@ typedef struct { uint32_t val[8]; } audit_token_t;
 extern const security_token_t KERNEL_SECURITY_TOKEN;
 extern const audit_token_t KERNEL_AUDIT_TOKEN;
 
+// Native proc/ledger fields used by the production constructor. The fixture
+// observes identity and initialization; it does not replace native BSD services.
+typedef struct { unsigned int locked; } dtape_mutex_t;
+struct proc {
+	pid_t p_pid, p_pgrpid, p_ppid;
+	int p_idversion;
+	uint64_t p_uniqueid, p_puniqueid;
+	uint32_t p_csflags, p_flag;
+	struct timeval p_start;
+};
+typedef void* ledger_template_t;
+struct _task_ledger_indices {
+	int cpu_time_billed_to_me, cpu_time_billed_to_others;
+	int energy_billed_to_me, energy_billed_to_others;
+};
+typedef void* vm_map_copy_t;
+typedef long clock_sec_t;
+typedef long clock_usec_t;
 struct fixture_map { uint64_t max_offset; };
 struct task {
 	pthread_mutex_t lock;
@@ -26,6 +47,8 @@ struct task {
 	bool active, addr64, data64, ipc_initialized, ipc_enabled;
 	struct fixture_map* map;
 	void* task_imp_base;
+	struct proc* bsd_info;
+	void* ledger;
 	security_token_t sec_token;
 	audit_token_t audit_token;
 	// Snapshots taken by the IPC-enable stand-in expose initialization order.
@@ -39,11 +62,17 @@ struct dtape_task {
 	uint32_t saved_pid;
 	dserver_rpc_architecture_t architecture;
 	bool has_sigexc;
+	unsigned int sigexc_stop_lock, debug_state_lock;
+	unsigned int sigexc_stops;
+	int sigexc_stop_signal;
+	bool sigexc_stop_unreported, debug_state_set;
+	uint64_t debug_state[8];
+	struct proc* bsd_proc;
 	_Atomic int category_role;
 	void* sq_region;
 	uint64_t dyld_info_addr, dyld_info_length;
-	pthread_mutex_t dyld_info_lock;
-	pthread_cond_t dyld_info_condvar;
+	dtape_mutex_t dyld_info_lock;
+	unsigned int dyld_info_condvar;
 	struct { dtape_eternal_id_t eid; } p_ident;
 	dtape_credentials_t credentials;
 	bool credentials_tainted;

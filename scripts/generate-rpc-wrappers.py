@@ -1317,6 +1317,95 @@ def inline_bytes_capacity(param_tuple):
 def is_inline_bytes(param_tuple):
 	return inline_bytes_capacity(param_tuple) is not None
 
+# Preserve existing fork call numbers; append newly adopted upstream calls.
+calls.extend([
+	# another process's guest credentials (the uid/gid of its audit token), as XNU
+	# reports them per process in proc_pidinfo and KERN_PROC. appended so existing
+	# call numbers stay stable
+	('process_uidgid', [
+		('pid', 'int32_t'),
+	], [
+		('uid', 'int32_t'),
+		('gid', 'int32_t'),
+	]),
+
+	# for a tracer's wait4(): whether a process it traces is held while its debugger handles a signal exception that
+	# no earlier call reported. Reports each stop once; `signal` is the BSD signal number, 0 if there is nothing to
+	# report. Only the target's tracer may ask (-EPERM otherwise). appended so existing call numbers stay stable
+	('take_sigexc_stop', [
+		('target', 'int32_t'),
+	], [
+		('signal', 'int32_t'),
+	]),
+
+	# kernel-control sockets
+	('kernel_control_open', [], [
+		('fd', '@fd'),
+	]),
+
+	('kernel_control_query', [
+		('socket', '@fd'),
+	], [
+		('unit', 'uint32_t'),
+	]),
+
+	('kernel_control_attach_utun', [
+		('socket', '@fd'),
+		('tunnel', '@fd'),
+	], [
+		('unit', 'uint32_t'),
+	]),
+
+	('kernel_control_set_channel', [
+		('socket', '@fd'),
+		('enabled', 'bool'),
+	], []),
+
+	('kernel_control_channel_id', [
+		('socket', '@fd'),
+	], [
+		('id_first', 'uint64_t'),
+		('id_second', 'uint64_t'),
+	]),
+
+	('skywalk_open_channel', [
+		('id_first', 'uint64_t'),
+		('id_second', 'uint64_t'),
+		('port', 'uint32_t'),
+	], [
+		('channel', '@fd'),
+	]),
+	# Mach voucher traps
+	('host_create_mach_voucher', [
+		('host', 'uint32_t'),
+		('recipes', 'unsigned char*', 'uint64_t'),
+		('recipes_size', 'int32_t'),
+		('voucher', 'uint32_t*', 'uint64_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+
+	('mach_voucher_extract_attr_recipe', [
+		('voucher_name', 'uint32_t'),
+		('key', 'uint32_t'),
+		('recipe', 'unsigned char*', 'uint64_t'),
+		('recipe_size', 'uint32_t*', 'uint64_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+	('mach_msg_overwrite_aux', [
+		('msg', 'void*', 'uint64_t'),
+		('option', 'int32_t'),
+		('send_size', 'uint32_t'),
+		('rcv_size', 'uint32_t'),
+		('rcv_name', 'uint32_t'),
+		('timeout', 'uint32_t'),
+		('priority', 'uint32_t'),
+		('rcv_msg', 'void*', 'uint64_t'),
+		('send_auxiliary', 'void*', 'uint64_t'),
+		('send_auxiliary_size', 'uint32_t'),
+		('rcv_auxiliary', 'void*', 'uint64_t'),
+		('rcv_auxiliary_size', 'uint32_t'),
+		('rcv_vector', 'bool'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
+])
+
 def parse_type(param_tuple, is_public):
 	type_str = param_tuple[1].strip()
 
@@ -1350,6 +1439,24 @@ def alignment_str_for_type(type):
 	else:
 		return ''
 
+# the type of a field of a message structure
+def wire_type(type):
+	return 'dserver_rpc_bool_t' if type == 'bool' else type
+
+# The parameters that point to one scalar in the caller's memory, which the server reads or writes in its own byte order,
+# and the bswap builtin for each type. (Arrays, such as the group lists, and buffers are left to the caller.)
+SCALAR_POINTER_SWAPS = {
+	'uint32_t*': '__builtin_bswap32',
+	'int32_t*': '__builtin_bswap32',
+	'uint64_t*': '__builtin_bswap64',
+}
+ARRAY_POINTER_PARAMETERS = ['new_groups', 'old_groups']
+
+def scalar_pointer_swap(param_tuple):
+	if len(param_tuple) < 3 or param_tuple[0] in ARRAY_POINTER_PARAMETERS:
+		return None
+	return SCALAR_POINTER_SWAPS.get(param_tuple[1].strip())
+
 def is_fd(param_tuple):
 	return param_tuple[1] in ('@fd', '@optional_fd')
 
@@ -1365,7 +1472,7 @@ def private_member(param):
 	type_name = parse_type(param, False)
 	if is_inline_bytes(param):
 		return type_name + ' ' + param[0] + '[' + str(inline_bytes_capacity(param)) + ']'
-	return type_name + ' ' + param[0] + alignment_str_for_type(type_name)
+	return wire_type(type_name) + ' ' + param[0] + alignment_str_for_type(type_name)
 
 def validate_calls(definitions):
 	for call in definitions:
@@ -1460,6 +1567,25 @@ public_header.write("""\
 extern "C" {
 #endif
 
+// darlingserver's messages are little-endian. A big-endian client (the ppc slice of libsystem_kernel, which runs
+// emulated) stores the fields that way through GCC's scalar_storage_order, and gives a bool field the size it has
+// in the other clients (one byte; Darwin's ppc ABI gives bool four).
+#ifndef DSERVER_RPC_WIRE_BEGIN
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define DSERVER_RPC_BIG_ENDIAN_CLIENT 1
+#define DSERVER_RPC_WIRE_BEGIN _Pragma("scalar_storage_order little-endian")
+#define DSERVER_RPC_WIRE_END _Pragma("scalar_storage_order default")
+typedef uint8_t dserver_rpc_bool_t;
+#else
+#define DSERVER_RPC_BIG_ENDIAN_CLIENT 0
+#define DSERVER_RPC_WIRE_BEGIN
+#define DSERVER_RPC_WIRE_END
+typedef bool dserver_rpc_bool_t;
+#endif
+#endif
+
+DSERVER_RPC_WIRE_BEGIN
+
 """)
 
 public_header.write("#define DSERVER_CALL_UNMANAGED_FLAG 0x80000000U\n\n")
@@ -1497,6 +1623,7 @@ enum dserver_rpc_architecture {
 	dserver_rpc_architecture_x86_64,
 	dserver_rpc_architecture_arm32,
 	dserver_rpc_architecture_arm64,
+	dserver_rpc_architecture_ppc,
 };
 
 typedef enum dserver_rpc_architecture dserver_rpc_architecture_t;
@@ -1779,22 +1906,11 @@ for call in calls:
 		)
 	)
 
-	# Wire FD indices refer to the original ancillary vector. Message's index
-	# extraction compacts its remaining descriptors, so snapshot before taking
-	# any ownership and extract each native descriptor by value.
-	multiple_input_fds = sum(is_fd(param) for param in call_parameters) > 1
-	if multiple_input_fds:
-		internal_header.write("\t\t\tconst auto descriptors = requestMessage.descriptors(); \\\n")
+	# Taking one original ancillary slot leaves every other wire index stable.
 	for param in call_parameters:
-		param_name = param[0]
-
-		if not is_fd(param):
-			continue
-
-		if multiple_input_fds:
-			internal_header.write("\t\t\t_body." + param_name + " = (_body." + param_name + " < 0 || static_cast<size_t>(_body." + param_name + ") >= descriptors.size()) ? -1 : requestMessage.extractDescriptor(descriptors[_body." + param_name + "]); \\\n")
-		else:
-			internal_header.write("\t\t\t_body." + param_name + " = requestMessage.extractDescriptorAtIndex(_body." + param_name + "); \\\n")
+		if is_fd(param):
+			param_name = param[0]
+			internal_header.write("\t\t\t_body." + param_name + " = requestMessage.extractDescriptorAtSlot(_body." + param_name + "); \\\n")
 	internal_header.write("\t\t}; \\\n")
 
 	internal_header.write("\t\t~" + camel_name + "() { \\\n")
@@ -2211,8 +2327,10 @@ for call in calls:
 				if is_fd(param):
 					val = "(" + param_name + " < 0) ? -1 : " + str(fd_index)
 					fd_index += 1
-				# Keep existing public/private scalar conversion unchanged.
 				if len(param) > 2:
+					# A narrow host pointer must not sign-extend on the wire.
+					if param[1].strip().endswith('*'):
+						val = "(uintptr_t)" + val
 					val = "(" + param[2] + ")" + val
 				library_source.write("\t\t\t." + param_name + " = " + val + ",\n")
 			library_source.write("\t\t},\n")
@@ -2253,6 +2371,7 @@ for call in calls:
 				continue
 
 			library_source.write("\tif (" + param_name + " >= 0) {\n")
+			library_source.write("\t\tcall.body." + param_name + " = valid_fd_count;\n")
 			library_source.write("\t\tfds[valid_fd_count++] = " + param_name + ";\n")
 			library_source.write("\t}\n")
 
@@ -2493,7 +2612,23 @@ for call in calls:
 	library_source.write("\t\treturn dserver_rpc_hooks_get_broken_pipe_status();\n")
 	library_source.write("\t}\n\n")
 
-	library_source.write("\treturn dserver_rpc_explicit_" + call_name + "(server_socket")
+	# a big-endian client passes the scalars the server reads or writes through a pointer in the server's byte order
+	swapped = [param for param in call_parameters if scalar_pointer_swap(param)]
+	if len(swapped) > 0:
+		library_source.write("#if DSERVER_RPC_BIG_ENDIAN_CLIENT\n")
+		for param in swapped:
+			param_name = param[0]
+			swap = scalar_pointer_swap(param)
+			base_type = param[1].strip()[:-1]
+			library_source.write("\t" + base_type + " " + param_name + "_wire;\n")
+			library_source.write("\t" + base_type + "* const " + param_name + "_caller = " + param_name + ";\n")
+			library_source.write("\tif (" + param_name + " != NULL) {\n")
+			library_source.write("\t\t" + param_name + "_wire = " + swap + "(*" + param_name + ");\n")
+			library_source.write("\t\t" + param_name + " = &" + param_name + "_wire;\n")
+			library_source.write("\t}\n")
+		library_source.write("#endif\n")
+
+	library_source.write("\tint status = dserver_rpc_explicit_" + call_name + "(server_socket")
 
 	for param in call_parameters:
 		param_name = param[0]
@@ -2510,6 +2645,18 @@ for call in calls:
 		library_source.write(tmp)
 
 	library_source.write(");\n")
+
+	if len(swapped) > 0:
+		library_source.write("#if DSERVER_RPC_BIG_ENDIAN_CLIENT\n")
+		for param in swapped:
+			param_name = param[0]
+			swap = scalar_pointer_swap(param)
+			library_source.write("\tif (" + param_name + "_caller != NULL) {\n")
+			library_source.write("\t\t*" + param_name + "_caller = " + swap + "(" + param_name + "_wire);\n")
+			library_source.write("\t}\n")
+		library_source.write("#endif\n")
+
+	library_source.write("\treturn status;\n")
 
 	library_source.write("};\n\n")
 
@@ -2608,6 +2755,8 @@ public_header.write("#define DSERVER_RPC_CALL_MAX_FD_COUNT " + str(max_call_fd_c
 public_header.write("#define DSERVER_RPC_REPLY_MAX_FD_COUNT " + str(max_reply_fd_count) + "\n\n")
 
 public_header.write("""\
+DSERVER_RPC_WIRE_END
+
 #ifdef __cplusplus
 };
 #endif

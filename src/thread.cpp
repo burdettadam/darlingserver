@@ -47,6 +47,7 @@
 #include <assert.h>
 
 #include <limits>
+#include <array>
 #include <utility>
 #include <sys/ptrace.h>
 #include <sys/user.h>
@@ -280,6 +281,9 @@ DarlingServer::Thread::PendingRegistration DarlingServer::Thread::prepare(std::s
 		if (!thread) std::terminate();
 		thread->_releasePrimaryResources();
 	});
+	pending._thread->_s2cDeathWake = prepareKernelCleanup([weakThread = std::weak_ptr<Thread>(pending._thread)] {
+		if (auto thread = weakThread.lock()) thread->_s2cWakeForDeath();
+	});
 	pending._thread->_primaryReleasePrepared = true;
 	return pending;
 }
@@ -346,6 +350,7 @@ void DarlingServer::Thread::_initialize() {
 	if (!_dtapeThread) {
 		throw std::system_error(ENOMEM, std::generic_category(), "Failed to create thread");
 	}
+	dtape_thread_inherit_debug_state(_dtapeThread);
 	for (auto* slot : {&_s2cPerformSempahore, &_s2cReplySempahore,
 		&_s2cInterruptEnterSemaphore, &_s2cInterruptExitSemaphore}) {
 		*slot = dtape_semaphore_create(_process->_dtapeTask, slot == &_s2cPerformSempahore ? 1 : 0);
@@ -606,6 +611,17 @@ bool DarlingServer::Thread::waitingForReply() const {
 
 static const auto microthreadLog = DarlingServer::Log("microthread");
 
+// a call of this thread's threw: nothing above the call would catch it, and std::terminate would end the server (and
+// with it every process). The call's process is ended instead, and said in the log. The reply can't be made up: each
+// call's has its own shape, and one may already have been sent.
+static void callThrew(DarlingServer::Thread* self, const char* what) {
+	auto process = self->process();
+	threadLog.error() << *self << ": a call threw (" << what << "); its process is ended, not the server" << threadLog.endLog;
+	if (process && process != DarlingServer::Process::kernelProcess()) {
+		kill(process->id(), SIGKILL);
+	}
+};
+
 // this runs in the context of the microthread (i.e. with the microthread's stack active)
 void DarlingServer::Thread::microthreadWorker() {
 	// The microthread can move to another host while processing a call. Its
@@ -618,7 +634,13 @@ void DarlingServer::Thread::microthreadWorker() {
 
 	self->_currentContinuation = nullptr;
 	self->makePendingCallActive();
-	self->_activeCall->processCall();
+	try {
+		self->_activeCall->processCall();
+	} catch (const std::exception& e) {
+		callThrew(self, e.what());
+	} catch (...) {
+		callThrew(self, "(not a std::exception)");
+	}
 
 	if (self->_handlingInterruptedCall) {
 		self->_didSyscallReturnDuringInterrupt = true;
@@ -1357,10 +1379,14 @@ void DarlingServer::Thread::_runKernelAsync(std::shared_ptr<Thread> self) {
 		libsimple_lock_unlock(&kernelAsyncState.lock);
 		try {
 			work();
+		} catch (const std::exception& error) {
+			try {
+				threadLog.error() << "kernel work threw (" << error.what() << "); dropped" << threadLog.endLog;
+			} catch (...) {}
 		} catch (...) {
-			// General async work has no exception recipient. Never unwind
-			// through a ucontext boundary or silently discard a failed job.
-			std::terminate();
+			try {
+				threadLog.error() << "kernel work threw (not a std::exception); dropped" << threadLog.endLog;
+			} catch (...) {}
 		}
 		// Releasing captures can submit more work; it must happen outside the
 		// admission lock and before this runner becomes available again.
@@ -1685,6 +1711,10 @@ void DarlingServer::Thread::processSignal(int bsdSignalNumber, int linuxSignalNu
 
 	{
 		std::unique_lock lock(_rwlock);
+		// a signal processed outside an interrupt: there is no interrupt to take it (top() of an empty stack)
+		if (_interrupts.empty()) {
+			throw std::system_error(EINVAL, std::generic_category());
+		}
 		_interrupts.top().signal = 0;
 		_processingSignal = true;
 	}
@@ -1743,7 +1773,107 @@ void DarlingServer::Thread::setPendingCallOverride(bool pendingCallOverride) {
 
 static DarlingServer::Log s2cLog("s2c");
 
+//
+// S2C calls and the death of the thread they are made on
+//
+// A thread that dies never answers an S2C call another thread waits for on it (e.g. a debugger's mach_vm_protect on a
+// stopped task that is then killed), and the waits must not outlive the semaphores. So:
+// - every S2C call pins the thread's S2C semaphores while it runs (`_s2cPin()`); a released thread destroys them only
+//   once no pin is left (`_s2cRetire()`, `_s2cUnpin()`);
+// - a call on a dead thread fails at once with ESRCH;
+// - the death wakes every S2C wait (`_s2cWakeForDeath()`); a woken wait sees the dead thread, wakes the next waiter on
+//   the same semaphore, and fails its call with ESRCH (`_s2cFailIfDead()`).
+//
+
+bool DarlingServer::Thread::_s2cPin(bool evenIfDead) {
+	std::unique_lock lock(_rwlock);
+	if (_s2cRetired || (_dead && !evenIfDead)) {
+		return false;
+	}
+	++_s2cPins;
+	return true;
+};
+
+void DarlingServer::Thread::_s2cUnpin() {
+	std::array<dtape_semaphore_t*, 4> semaphores {};
+	{
+		std::unique_lock lock(_rwlock);
+		if (--_s2cPins > 0 || !_s2cRetired) {
+			return;
+		}
+		semaphores = { std::exchange(_s2cPerformSempahore, nullptr), std::exchange(_s2cReplySempahore, nullptr),
+			std::exchange(_s2cInterruptEnterSemaphore, nullptr), std::exchange(_s2cInterruptExitSemaphore, nullptr) };
+	}
+	for (auto semaphore: semaphores) {
+		if (semaphore) {
+			dtape_semaphore_destroy(semaphore);
+		}
+	}
+};
+
+void DarlingServer::Thread::_s2cRetire() {
+	{
+		std::unique_lock lock(_rwlock);
+		_s2cRetired = true;
+		// the last pin destroys them
+		++_s2cPins;
+	}
+	_s2cUnpin();
+};
+
+void DarlingServer::Thread::_s2cWakeForDeath() {
+	if (!_s2cPin(true)) {
+		return;
+	}
+	// threads the server starts itself (the waiter of a port set kqchan, for one) have no S2C semaphores
+	if (_s2cPerformSempahore) {
+		dtape_semaphore_up(_s2cPerformSempahore);
+	}
+	if (_s2cInterruptEnterSemaphore) {
+		dtape_semaphore_up(_s2cInterruptEnterSemaphore);
+	}
+	if (_s2cReplySempahore) {
+		dtape_semaphore_up(_s2cReplySempahore);
+	}
+	_s2cUnpin();
+};
+
+// after a wait of an S2C call: if the thread died, pass the wake-up on to the next waiter on the same semaphore, give
+// up the call's turn (if it had it), and fail the call
+bool DarlingServer::Thread::_s2cFailIfDead(dtape_semaphore_t* wokenFrom, bool holdsPerformToken, int& outErrno) {
+	if (!isDead()) {
+		return false;
+	}
+	s2cLog.debug() << *this << ": thread died; failing the S2C call" << s2cLog.endLog;
+	if (wokenFrom) {
+		dtape_semaphore_up(wokenFrom);
+	}
+	if (holdsPerformToken) {
+		dtape_semaphore_up(_s2cPerformSempahore);
+	}
+	outErrno = ESRCH;
+	return true;
+};
+
 std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno, size_t staleMappingLength, bool staleMappingReusable) {
+	if (!_s2cPin(false)) {
+		outErrno = ESRCH;
+		return std::nullopt;
+	}
+	std::optional<Message> reply;
+	try {
+		reply = _s2cPerformPinned(std::move(call), expectedReplyNumber, expectedReplySize, outErrno, staleMappingLength, staleMappingReusable);
+	} catch (...) {
+		// Normal C++ failure still completes this caller's ownership. This does
+		// not infer completion for a suspended or abandoned microthread stack.
+		_s2cUnpin();
+		throw;
+	}
+	_s2cUnpin();
+	return reply;
+};
+
+std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerformPinned(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno, size_t staleMappingLength, bool staleMappingReusable) {
 	std::optional<Message> reply = std::nullopt;
 	bool usingInterrupt = false;
 
@@ -1796,6 +1926,9 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 		// got interrupted while waiting
 		return abandonedForInterrupt();
 	}
+	if (_s2cFailIfDead(nullptr, true, outErrno)) {
+		return std::nullopt;
+	}
 
 	s2cLog.debug() << *this << ": Going to perform S2C call" << s2cLog.endLog;
 
@@ -1845,6 +1978,9 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 				}
 				dtape_semaphore_up(_s2cPerformSempahore);
 				return abandonedForInterrupt();
+			}
+			if (_s2cFailIfDead(_s2cInterruptEnterSemaphore, true, outErrno)) {
+				return std::nullopt;
 			}
 			s2cLog.debug() << *this << ": Got green light to perform S2C call" << s2cLog.endLog;
 			lock.lock();
@@ -1899,6 +2035,19 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 			s2cLog.debug() << *this << ": S2C reply wait interrupted; reply will be discarded" << s2cLog.endLog;
 			dtape_semaphore_up(_s2cPerformSempahore);
 			return abandonedForInterrupt();
+		} else if (_dead) {
+			// the thread died without answering
+			_s2cCallInFlight = false;
+			if (_deferReplyForS2C) {
+				_deferReplyForS2C = false;
+				if (_deferredReply) {
+					Server::sharedInstance().sendMessage(std::move(*_deferredReply));
+					_deferredReply = std::nullopt;
+				}
+			}
+			lock.unlock();
+			_s2cFailIfDead(_s2cReplySempahore, true, outErrno);
+			return std::nullopt;
 		} else {
 			continue;
 		}
@@ -2420,6 +2569,30 @@ void DarlingServer::Thread::sendSignal(int signal) const {
 	}
 };
 
+int DarlingServer::Thread::setHardwareBreakpoints(const dtape_hw_breakpoint_t breakpoints[DTAPE_HW_BREAKPOINT_COUNT]) {
+	bool any = false;
+	for (size_t i = 0; i < DTAPE_HW_BREAKPOINT_COUNT; ++i) {
+		any = any || breakpoints[i].enabled;
+	}
+	if (!any) {
+		// clearing needs no event, and works also where events cannot be opened
+		_hwBreakpoints.clear();
+		return 0;
+	}
+	if (_tid < 0 || isDead()) {
+		return -ESRCH;
+	}
+	int result = _hwBreakpoints.set(_tid, breakpoints);
+	if (result < 0) {
+		threadLog.error() << *this << ": cannot arm hardware breakpoints (watchpoints): " << HardwareBreakpoints::explainFailure(-result) << threadLog.endLog;
+	}
+	return result;
+};
+
+void DarlingServer::Thread::clearHardwareBreakpoints() {
+	_hwBreakpoints.clear();
+};
+
 void DarlingServer::Thread::jumpToResume(void* stack, size_t stackSize) {
 #if DSERVER_ASAN
 	__sanitizer_start_switch_fiber(&_asanOldFakeStack, stack, stackSize);
@@ -2432,6 +2605,7 @@ void DarlingServer::Thread::notifyDead() {
 	auto self = shared_from_this();
 	bool canRelease = false;
 	dtape_thread_t* native = nullptr;
+	std::unique_ptr<PreparedKernelWork> s2cWake;
 
 	{
 		std::unique_lock lock(_rwlock);
@@ -2452,6 +2626,7 @@ void DarlingServer::Thread::notifyDead() {
 		_selfReference = self;
 		native = _dtapeThread;
 		_deathNotificationPending = true;
+		s2cWake = std::move(_s2cDeathWake);
 
 		// the thread's TSD may be unmapped from now on
 		_cancelMarkedAddress = 0;
@@ -2470,6 +2645,7 @@ void DarlingServer::Thread::notifyDead() {
 		try { operation(); }
 		catch (...) { if (!failure) failure = std::current_exception(); }
 	};
+	if (s2cWake) postKernelCleanup(std::move(s2cWake));
 	attempt([&] { dtape_thread_dying(native); });
 	{
 		std::unique_lock lock(_rwlock);
@@ -2566,17 +2742,15 @@ void DarlingServer::Thread::_scheduleRelease() {
 };
 
 void DarlingServer::Thread::_releasePrimaryResources() {
-	dtape_semaphore_t* semaphores[4];
 	dtape_thread_t* native;
 	{
 		std::unique_lock lock(_rwlock);
-		semaphores[0] = std::exchange(_s2cPerformSempahore, nullptr);
-		semaphores[1] = std::exchange(_s2cReplySempahore, nullptr);
-		semaphores[2] = std::exchange(_s2cInterruptEnterSemaphore, nullptr);
-		semaphores[3] = std::exchange(_s2cInterruptExitSemaphore, nullptr);
 		native = _dtapeThread;
 	}
-	for (auto* semaphore : semaphores) if (semaphore) dtape_semaphore_destroy(semaphore);
+	// Rollback also uses this path. Wake any admitted callers before retiring
+	// their semaphore generation; its last pin performs native destruction.
+	_s2cWakeForDeath();
+	_s2cRetire();
 	// Retain the pointer until the exact native object's final disposal.
 	if (native) dtape_thread_release(native);
 }

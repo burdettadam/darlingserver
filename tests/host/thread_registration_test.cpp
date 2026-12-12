@@ -51,6 +51,10 @@ static bool ownedAtCreation = true, ownedAtDisposal = true, releaseAfterSemaphor
 static bool onKernelThread = false;
 static dtape_thread_t* lastCreated = nullptr;
 static void dtape_thread_release(dtape_thread_t* thread);
+static void dtape_thread_inherit_debug_state(dtape_thread_t*) {}
+static void dtape_semaphore_up(dtape_semaphore_t* semaphore) {
+	if (!onKernelThread || !semaphore || !semaphore->active) std::abort();
+}
 static dtape_thread_t* dtape_thread_create(void*, uint64_t, void*);
 static dtape_semaphore_t* dtape_semaphore_create(void*, int initial) {
 	if (++semaphoreCreates == refuseSemaphore) return nullptr;
@@ -118,6 +122,7 @@ public:
 	bool _impersonationWorkPending = false, _impersonationWakePosted = false;
 	std::condition_variable_any _runningCondvar;
 	std::unique_ptr<PreparedKernelWork> _primaryRelease;
+	std::unique_ptr<PreparedKernelWork> _s2cDeathWake;
 	bool _primaryReleasePrepared = false;
 	bool _running = false, _deathNotificationPending = false, _releaseDeferred = false, _releaseScheduled = false;
 	class PendingRegistration {
@@ -146,6 +151,8 @@ public:
 	void _dispose(dtape_thread_t*);
 	void _scheduleRelease();
 	void _releasePrimaryResources();
+	bool _s2cPin(bool); void _s2cUnpin(); void _s2cRetire(); void _s2cWakeForDeath();
+	size_t _s2cPins = 0; bool _s2cRetired = false;
 	void _setEternalID(EternalID id) { _eid = id; }
 	EternalID eternalID() const { return _eid; }
 	pid_t id() const { return _tid; }

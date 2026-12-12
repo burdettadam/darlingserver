@@ -27,3 +27,8 @@ fi
 if grep -q '^void DarlingServer::Thread::_releasePrimaryResources(' "$root/src/thread.cpp"; then
 	sh "$here/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::_releasePrimaryResources >> "$out"
 fi
+
+# The exact S2C pinning methods used by primary-resource retirement.
+sh "$(dirname "$0")/extract-static.sh" "$root/src/thread.cpp" \
+    DarlingServer::Thread::_s2cPin DarlingServer::Thread::_s2cUnpin \
+    DarlingServer::Thread::_s2cRetire DarlingServer::Thread::_s2cWakeForDeath >> "$out"

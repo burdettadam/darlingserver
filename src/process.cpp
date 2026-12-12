@@ -51,6 +51,7 @@
 #include <string>
 #include <limits>
 #include <new>
+#include <vector>
 
 #include "procmap-query.h"
 
@@ -80,6 +81,7 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 	}
 
 	_pidfd = std::make_shared<FD>(std::move(pidfd));
+	_procDirectory = FD(open(("/proc/" + std::to_string(id)).c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
 };
 
 DarlingServer::Process::PendingRegistration DarlingServer::Process::prepare(ID id, NSID nsid, Architecture architecture, FD pipe, bool forkChild, NSID forkParentNSID) {
@@ -305,6 +307,10 @@ DarlingServer::Process::NSID DarlingServer::Process::nsid() const {
 
 DarlingServer::EternalID DarlingServer::Process::eternalID() const {
 	return _eid;
+};
+
+int DarlingServer::Process::procDirectory() const {
+	return _procDirectory.fd();
 };
 
 void DarlingServer::Process::_setEternalID(EternalID eid) {
@@ -824,6 +830,9 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	if (mainEntry == _threads.end() || mainEntry->second.lock() != mainThread) return -ESRCH;
 
 	processLog.info() << *this << ": replacing process with a new task (with architecture \"" << architectureToString(architecture) << "\")" << processLog.endLog;
+	// A native caller may still own the old S2C semaphore generation. Keep
+	// that generation intact instead of replacing resources under its pin.
+	if (mainThread->_s2cPins != 0) return -EBUSY;
 
 	// All required objects exist. Swap their owning references as one locked
 	// publication; the local owners now hold only the retired objects.
@@ -850,6 +859,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	// An offloaded smaps scan may hold the cursor lock; retire it on its next lookup.
 	_smapsStale = true;
 	mainThread->_cancelMarkedAddress = 0;
+	mainThread->clearHardwareBreakpoints();
 	_executableUuid = {};
 
 	// Calls in flight and abandoned mappings belonged to the prior image.
@@ -2686,6 +2696,9 @@ std::string DarlingServer::Process::executablePath() const {
 void DarlingServer::Process::setExecutablePath(std::string path) {
 	std::unique_lock lock(_rwlock);
 	_executablePath = std::move(path);
+	if (_dtapeTask) {
+		dtape_task_set_executable_path(_dtapeTask, _executablePath.c_str());
+	}
 };
 
 std::array<uint8_t, 16> DarlingServer::Process::executableUuid() const {
@@ -2696,6 +2709,9 @@ std::array<uint8_t, 16> DarlingServer::Process::executableUuid() const {
 void DarlingServer::Process::setExecutableUuid(const std::array<uint8_t, 16>& uuid) {
 	std::unique_lock lock(_rwlock);
 	_executableUuid = uuid;
+	if (_dtapeTask) {
+		dtape_task_set_executable_uuid(_dtapeTask, uuid.data());
+	}
 };
 
 uintptr_t DarlingServer::Process::allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite) {
@@ -2728,11 +2744,48 @@ uintptr_t DarlingServer::Process::mapFile(int fd, size_t pageCount, int protecti
 	return thread->mapFile(fd, pageCount, protection, addressHint, pageOffset, fixed, overwrite);
 };
 
-void DarlingServer::Process::changeProtection(uintptr_t address, size_t pageCount, int protection) {
+void DarlingServer::Process::changeProtection(uintptr_t address, size_t pageCount, int protection, bool keepExecutable) {
 	auto thread = _pickS2CThread();
 
 	if (!thread) {
 		throw std::system_error(ESRCH, std::generic_category());
+	}
+
+	if (keepExecutable && !(protection & PROT_EXEC)) {
+		const uintptr_t pageSize = sysconf(_SC_PAGESIZE);
+		const uintptr_t end = address + pageCount * pageSize;
+
+		// the executable parts of the range
+		std::vector<std::pair<uintptr_t, uintptr_t>> executable;
+		for (uintptr_t cursor = address; cursor < end; ) {
+			uintptr_t start;
+			uintptr_t regionEnd;
+			int regionProtection;
+			bool shared;
+			uint64_t offset;
+			if (_queryRegion(cursor, true, start, regionEnd, regionProtection, shared, offset) != RegionQuery::found || start >= end) {
+				break;
+			}
+			if (regionProtection & PROT_EXEC) {
+				executable.emplace_back(std::max(start, address), std::min(regionEnd, end));
+			}
+			cursor = regionEnd;
+		}
+
+		if (!executable.empty()) {
+			uintptr_t position = address;
+			for (auto [start, executableEnd]: executable) {
+				if (position < start) {
+					thread->changeProtection(position, (start - position) / pageSize, protection);
+				}
+				thread->changeProtection(start, (executableEnd - start) / pageSize, protection | PROT_EXEC);
+				position = executableEnd;
+			}
+			if (position < end) {
+				thread->changeProtection(position, (end - position) / pageSize, protection);
+			}
+			return;
+		}
 	}
 
 	return thread->changeProtection(address, pageCount, protection);
@@ -2850,7 +2903,6 @@ void DarlingServer::Process::notifyDead() {
 		std::unique_ptr<PreparedKernelWork> work;
 		~ReleaseOnExit() { Thread::postKernelCleanup(std::move(work)); }
 	} release;
-	dtape_task_t* native = nullptr;
 	{
 		std::unique_lock lock(_rwlock);
 		if (_dead) {
@@ -2863,7 +2915,6 @@ void DarlingServer::Process::notifyDead() {
 		}
 		_selfReference = self;
 		_dead = true;
-		native = _dtapeTask;
 		release.work = std::move(_primaryRelease);
 		_pendingExecAttempts.swap(retiredAttempts);
 		_activeExecAttempt = 0;
@@ -2898,12 +2949,11 @@ void DarlingServer::Process::notifyDead() {
 		try { operation(); }
 		catch (...) { if (!failure) failure = std::current_exception(); }
 	};
-	// Last channel owners are released outside the Process lock, before the
-	// existing NOTE_EXIT -> native dying -> Thread notification sequence.
+	// Last channel owners are released outside the Process lock. Native IPC
+	// teardown follows Thread notification on the prepared kernel lane.
 	attempt([&] { retiredChannels.clear(); });
 	attempt([&] { IOSurfaceRegistry::sharedInstance().forgetProcess(id()); });
 	attempt([&] { _notifyListeningKqchannels(NOTE_EXIT, 0); });
-	attempt([&] { dtape_task_dying(native); });
 
 	// notify all our threads that we're dead
 	for (auto [id, maybeThread]: threads) {
@@ -2950,6 +3000,7 @@ void DarlingServer::Process::_releasePrimaryResources() {
 		semaphore = std::exchange(_dtapeForkWaitSemaphore, nullptr);
 		native = _dtapeTask;
 	}
+	if (native) dtape_task_dying(native);
 	if (semaphore) dtape_semaphore_destroy(semaphore);
 	if (native) dtape_task_release(native);
 }

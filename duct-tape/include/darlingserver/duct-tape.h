@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <sys/types.h>
 
 #include <libsimple/lock.h>
 #include <darlingserver/rpc.internal.h>
@@ -18,6 +19,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+struct proc;
 
 void dtape_init(const dtape_hooks_t* hooks);
 void dtape_init_in_thread(void);
@@ -59,6 +62,8 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 // Transfers the original owning reference; it does not acquire another one.
 dtape_task_t* dtape_task_attach_kernel_context(void* context);
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context);
+// arms a new thread with the task-wide debug state (task_set_state), if the task has one
+void dtape_thread_inherit_debug_state(dtape_thread_t* thread);
 dtape_kqchan_mach_port_t* dtape_kqchan_mach_port_create(dtape_task_t* owning_task, uint32_t port, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, dtape_kqchan_mach_port_notification_callback_f notification_callback, void* context);
 dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* owning_task, int initial_value);
 
@@ -126,7 +131,28 @@ void dtape_task_dying(dtape_task_t* task);
 void dtape_task_set_dyld_info(dtape_task_t* task, uint64_t address, uint64_t length);
 void dtape_task_inherit_dyld_info(dtape_task_t* task, dtape_task_t* parent_task);
 void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled);
+void dtape_task_set_executable_path(dtape_task_t* task, const char* path);
+void dtape_task_set_executable_uuid(dtape_task_t* task, const uint8_t uuid[16]);
 bool dtape_task_try_resume(dtape_task_t* task);
+/**
+ * Whether a thread of the task waits for a debugger to handle a signal exception that no earlier call reported.
+ * Returns true at most once per stop and sets *bsd_signal_number to the signal.
+ */
+bool dtape_task_take_sigexc_stop(dtape_task_t* task, int* bsd_signal_number);
+
+/**
+ * Looks up a live process by its PID.
+ *
+ * Returns NULL if no such process is currently tracked.
+ */
+struct proc* dtape_proc_find(pid_t pid);
+
+/**
+ * Calls @p cb for each live process while holding the process list lock.
+ *
+ * Iteration stops as soon as @p cb returns false.
+ */
+void dtape_proc_iterate(bool (*cb)(struct proc* proc, void* ctx), void* ctx);
 
 /**
  * Invoked when a timer armed by an earlier call to the timer_arm hook expires.

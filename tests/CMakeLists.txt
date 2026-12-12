@@ -23,7 +23,7 @@ endfunction()
 
 # tests that compile the real source files unchanged
 
-foreach(topic message_recv message_recv_reuse message_send message_direct_send message_credentials)
+foreach(topic message_recv message_recv_reuse message_send message_send_stall message_direct_send message_credentials)
 	dserver_host_test(${topic} TEMP_DIR SOURCES ${host}/${topic}_test.cpp ${root}/src/message.cpp ${host}/log_stub.cpp)
 endforeach()
 
@@ -187,6 +187,28 @@ add_custom_command(
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/thread_discovery.inc
 		${host}/extract-static.sh ${root}/src/thread.cpp findThreadByStackHint
 	DEPENDS ${host}/extract-static.sh ${root}/src/thread.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/kernel_sync.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/kernel_sync.inc
+		${host}/extract-static.sh ${root}/src/thread.cpp DarlingServer::Thread::kernelSync
+	DEPENDS ${host}/extract-static.sh ${root}/src/thread.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/monitor_registration.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh ${host}/monitor-registration-inc.sh ${root} ${gen}/monitor_registration.inc
+	DEPENDS ${host}/monitor-registration-inc.sh ${host}/extract-static.sh ${root}/src/server.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/kqchan_send.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh ${host}/kqchan-send-inc.sh ${root} ${gen}/kqchan_send.inc
+	DEPENDS ${host}/kqchan-send-inc.sh ${host}/extract-static.sh ${root}/src/kqchan.cpp
 	VERBATIM
 )
 add_custom_command(
@@ -429,7 +451,8 @@ dserver_host_test(thread_registration SOURCES ${host}/thread_registration_test.c
 target_include_directories(dserver_thread_registration_test BEFORE PRIVATE ${host}/registry-stubs)
 target_compile_definitions(dserver_thread_registration_test PRIVATE THREAD_REGISTRATION_INC="${gen}/thread_registration.inc" THREAD_TWO_PHASE=1)
 set_tests_properties(darlingserver_thread_registration PROPERTIES TIMEOUT 25)
-dserver_host_test(ordinary_lifetime SOURCES ${host}/ordinary_lifetime_test.cpp ${gen}/ordinary_lifetime.inc)
+dserver_host_test(ordinary_lifetime SOURCES ${host}/ordinary_lifetime_test.cpp ${gen}/ordinary_lifetime.inc
+	${root}/src/message.cpp ${host}/log_stub.cpp)
 target_include_directories(dserver_ordinary_lifetime_test BEFORE PRIVATE ${host}/registry-stubs)
 target_compile_definitions(dserver_ordinary_lifetime_test PRIVATE ORDINARY_LIFETIME_INC="${gen}/ordinary_lifetime.inc")
 set_tests_properties(darlingserver_ordinary_lifetime PROPERTIES TIMEOUT 45)
@@ -454,6 +477,10 @@ target_compile_definitions(dserver_machport_admission_test PRIVATE
 	MACHPORT_ADMISSION_INC="${gen}/machport_admission.inc" IMPERSONATION_SCOPED=1)
 set_tests_properties(darlingserver_machport_admission PROPERTIES TIMEOUT 20)
 
+dserver_host_test(kernel_sync SOURCES ${host}/kernel_sync_test.cpp ${gen}/kernel_sync.inc)
+target_compile_definitions(dserver_kernel_sync_test PRIVATE KERNEL_SYNC_INC="${gen}/kernel_sync.inc")
+set_tests_properties(darlingserver_kernel_sync PROPERTIES TIMEOUT 10)
+
 dserver_host_test(microthread_migration SOURCES ${host}/microthread_migration_test.cpp ${gen}/microthread.inc)
 target_compile_options(dserver_microthread_migration_test PRIVATE -O2)
 target_compile_definitions(dserver_microthread_migration_test PRIVATE MICROTHREAD_INC="${gen}/microthread.inc")
@@ -477,6 +504,16 @@ target_compile_definitions(dserver_blocking_offload_test PRIVATE MICROTHREAD_INC
 
 dserver_host_test(process_maps SOURCES ${host}/process_maps_test.cpp ${gen}/process_maps.inc)
 target_include_directories(dserver_process_maps_test PRIVATE ${root}/src)
+# a kqchan's outbox is retried on a timer after ENOBUFS or ENOMEM
+dserver_host_test(kqchan_send_stall SOURCES ${host}/kqchan_send_stall_test.cpp ${gen}/monitor_registration.inc ${gen}/kqchan_send.inc
+	${root}/src/message.cpp ${root}/src/utility.cpp ${host}/log_stub.cpp)
+target_include_directories(dserver_kqchan_send_stall_test BEFORE PRIVATE ${host}/kqchan-stubs)
+target_compile_definitions(dserver_kqchan_send_stall_test PRIVATE
+	MONITOR_REGISTRATION_INC="${gen}/monitor_registration.inc"
+	KQCHAN_SEND_INC="${gen}/kqchan_send.inc"
+)
+set_tests_properties(darlingserver_kqchan_send_stall PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL")
+
 target_compile_definitions(dserver_process_maps_test PRIVATE PROCESS_MAPS_INC="${gen}/process_maps.inc")
 
 dserver_host_test(pthread_cancel SOURCES ${host}/pthread_cancel_test.c ${gen}/pthread_cancel_defs.inc ${gen}/pthread_cancel_fns.inc)
@@ -489,6 +526,12 @@ target_compile_definitions(dserver_pthread_cancel_test PRIVATE
 dserver_host_test(exception_codes SOURCES ${host}/exception_codes_test.c ${gen}/exception_codes.inc)
 target_compile_options(dserver_exception_codes_test PRIVATE -std=gnu11)
 target_compile_definitions(dserver_exception_codes_test PRIVATE EXCEPTION_CODES_INC="${gen}/exception_codes.inc")
+target_include_directories(dserver_exception_codes_test PRIVATE ${root}/duct-tape/include)
+
+# the perf events behind the x86 debug registers
+dserver_host_test(hw_breakpoints SOURCES ${host}/hw_breakpoints_test.cpp ${root}/src/hw-breakpoints.cpp)
+target_include_directories(dserver_hw_breakpoints_test PRIVATE ${root}/duct-tape/include)
+set_tests_properties(darlingserver_hw_breakpoints PROPERTIES TIMEOUT 20)
 
 dserver_host_test(rpc_reply_fd SOURCES ${host}/rpc_reply_fd_test.c)
 # rpc.c is included by the test rather than compiled on its own

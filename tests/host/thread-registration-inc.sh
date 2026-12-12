@@ -19,3 +19,8 @@ awk '
 	on && /^};?$/ { on = 0 }
 	END { exit found >= 5 ? 0 : 1 }
 ' "$root/src/thread.cpp" > "$out"
+
+# The exact S2C pinning methods used by primary-resource retirement.
+sh "$(dirname "$0")/extract-static.sh" "$root/src/thread.cpp" \
+    DarlingServer::Thread::_s2cPin DarlingServer::Thread::_s2cUnpin \
+    DarlingServer::Thread::_s2cRetire DarlingServer::Thread::_s2cWakeForDeath >> "$out"

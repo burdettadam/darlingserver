@@ -386,12 +386,20 @@ static void exceptionControls() {
 		return waitFor([&] { return refused.load(); }) ? 0 : 1;
 	}) == 0, "kernelSync refuses a microthread caller before a native blocking wait");
 
-	report(isolated([] {
-		initialize();
-		Thread::kernelAsync([] { throw 42; });
-		waitFor([] { return false; });
-		return 1;
-	}) == 73, "an unhandled async callback exception reaches the explicit fatal boundary");
+	for (unsigned loggingFailure = 0; loggingFailure != 3; ++loggingFailure) {
+		report(isolated([loggingFailure] {
+			initialize();
+			auto owner = std::make_shared<int>(7);
+			std::weak_ptr<int> lifetime = owner;
+			fixtureLogFailure = loggingFailure;
+			Thread::kernelAsync([owner = std::move(owner)] { throw 42; });
+			if (!waitFor([&] { return lifetime.expired(); })) return 1;
+			fixtureLogFailure = 0;
+			std::atomic<unsigned> after{0};
+			Thread::kernelAsync([&] { ++after; });
+			return waitFor([&] { return after == 1; }) ? 0 : 1;
+		}) == 0, "a throwing async callback releases its owner and permits subsequent work even when diagnostic logging fails");
+	}
 
 	report(isolated([] {
 		initialize();

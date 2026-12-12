@@ -28,6 +28,19 @@ directory_names = ('open_path', 'open_at', 'stat_at', 'descriptor_stat', 'descri
                    'descriptor_path', 'classify_node', 'descriptor_flags')
 enumeration_names = ('directory_read', 'directory_seek', 'statfs_path', 'statfs_descriptor')
 query_names = ('readlink_path', 'readlink_at', 'access_path', 'access_at')
+upstream_names = ('process_uidgid', 'take_sigexc_stop', 'kernel_control_open',
+                  'kernel_control_query', 'kernel_control_attach_utun',
+                  'kernel_control_set_channel', 'kernel_control_channel_id',
+                  'skywalk_open_channel', 'host_create_mach_voucher',
+                  'mach_voucher_extract_attr_recipe', 'mach_msg_overwrite_aux')
+
+
+def upstream_definition(line):
+    return any(re.search(r'\b' + name + r'\b', line) or
+               re.search(r'\b\w*_' + name + r'(?:_t)?\b', line)
+               for name in upstream_names)
+
+
 caller_fd_names = tuple('readonly_filesystem_' + name for name in
                         ('open_at', 'stat_at', 'descriptor_cwd', 'classify_node',
                          'directory_read', 'directory_seek', 'statfs_descriptor', 'readlink_at', 'access_at')) + ('exec_startup',)
@@ -43,9 +56,17 @@ def digest(value):
 
 
 class GeneratorControls(unittest.TestCase):
+    def test_incoming_upstream_calls_follow_all_existing_fork_calls(self):
+        self.assertEqual(tuple(call[0] for call in scope['calls'][162:]), upstream_names)
+        for number, name in enumerate(upstream_names, 163):
+            self.assertIn(f'dserver_callnum_{name} = {number}U,', header)
+        self.assertEqual(scope['wire_type']('bool'), 'dserver_rpc_bool_t')
+        self.assertIn('typedef uint8_t dserver_rpc_bool_t;',
+                      (root / 'include/darlingserver/rpc-supplement.h').read_text())
+
     def test_exec_preparation_is_append_only(self):
         calls = scope['calls']
-        self.assertEqual(len(calls), 162)
+        self.assertEqual(len(calls), 162 + len(upstream_names))
         self.assertEqual(digest(json.dumps(calls[:160], separators=(',', ':'))),
                          '31e8118535cb1c06d0142177e768f4e0697645323ae866184745d6640857677b')
         self.assertEqual(calls[160], ('readonly_filesystem_prepare_exec',
@@ -101,7 +122,7 @@ class GeneratorControls(unittest.TestCase):
     def test_previous_schemas_and_call_numbers_unchanged(self):
         # Frozen from server 6cea720693d667e5ec55ab7be7a8c2b06beb0db1.
         calls = scope['calls']
-        self.assertEqual(len(calls), 162)
+        self.assertEqual(len(calls), 162 + len(upstream_names))
         # Complete enumeration protocol at e93824c is frozen.
         self.assertEqual(digest(json.dumps(calls[:156], separators=(',', ':'))),
             '25a5076bf1a77c4f177238229c2ecf7707de9b1ca0019bd6b880d0ca5259fe9d')
@@ -138,6 +159,8 @@ class GeneratorControls(unittest.TestCase):
             actual = [line for line in re.findall(expression, header, flags)
                       if 'readonly_filesystem_' not in line and 'native_pipe_create' not in line
                       and 'exec_startup' not in line]
+            actual = [line.replace('dserver_rpc_bool_t', 'bool') for line in actual
+                      if not upstream_definition(line)]
             self.assertEqual(len(actual), count)
             self.assertEqual(digest('\n'.join(actual)), expected)
 
@@ -161,6 +184,8 @@ class GeneratorControls(unittest.TestCase):
                       if not any(re.search(r'\b' + name + r'\b', line) or
                                  re.search(r'\b\w*_' + name + r'(?:_t)?\b', line)
                                  for name in new_names)]
+            actual = [line.replace('dserver_rpc_bool_t', 'bool') for line in actual
+                      if not upstream_definition(line)]
             self.assertEqual(len(actual), count)
             self.assertEqual(digest('\n'.join(actual)), expected)
 
@@ -168,7 +193,7 @@ class GeneratorControls(unittest.TestCase):
         self.assertEqual([call[0] for call in scope['calls'][123:144]],
             ['readonly_filesystem_' + name for name in readonly_names] + [
                 'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_regular_stat', 'readonly_filesystem_regular_path_stat', 'readonly_filesystem_path_stat', 'readonly_filesystem_path_stat_dispatch', 'readonly_filesystem_path_stat_cwd', 'readonly_filesystem_cwd', 'readonly_filesystem_open_cwd', 'readonly_filesystem_classify_dispatch', 'readonly_filesystem_classify_owned_pipe', 'readonly_filesystem_read_guest', 'readonly_filesystem_readv_guest'])
-        for call in scope['calls'][123:]:
+        for call in scope['calls'][123:162]:
             expected_flags = scope['BOUNDED_CALL'] | (scope['CALLER_FD_SEND_ERRORS'] if call[0] in caller_fd_names else 0)
             self.assertEqual(call[3], expected_flags)
             self.assertFalse(any('*' in parameter[1] for group in call[1:3] for parameter in group))
@@ -317,6 +342,8 @@ class GeneratorControls(unittest.TestCase):
                       and 'readonly_filesystem_prepare_exec' not in line and 'exec_startup' not in line
                       and 'readonly_filesystem_regular_stat' not in line and 'readonly_filesystem_regular_path_stat' not in line and 'readonly_filesystem_path_stat' not in line and 'readonly_filesystem_cwd' not in line and 'readonly_filesystem_open_cwd' not in line and 'readonly_filesystem_classify_dispatch' not in line and 'readonly_filesystem_classify_owned_pipe' not in line and 'readonly_filesystem_read_guest' not in line and 'readonly_filesystem_readv_guest' not in line
                       and not any('readonly_filesystem_' + name in line for name in directory_names + enumeration_names + query_names)]
+            actual = [line.replace('dserver_rpc_bool_t', 'bool') for line in actual
+                      if not upstream_definition(line)]
             self.assertEqual(len(actual), count)
             self.assertEqual(digest('\n'.join(actual)), expected)
 

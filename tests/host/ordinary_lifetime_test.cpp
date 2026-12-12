@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <shared_mutex>
 #include <system_error>
 #include <unordered_map>
@@ -59,7 +60,9 @@ struct dtape_thread_t {
 	dtape_task_t* task = nullptr;
 	unsigned references = 1, primaryReleases = 0;
 };
-struct dtape_semaphore_t { bool alive = true; };
+using dserver_s2c_msgnum_t = int;
+struct dtape_semaphore_t { bool alive = true; unsigned int wakes = 0; };
+static std::shared_mutex* semaphoreReleaseLock = nullptr;
 static std::array<dtape_task_t, 16> nativeTasks;
 static std::array<dtape_thread_t, 32> nativeThreads;
 static std::array<dtape_semaphore_t, 160> nativeSemaphores;
@@ -70,6 +73,11 @@ static dtape_semaphore_t* dtape_semaphore_create(dtape_task_t*, int);
 static void dtape_semaphore_destroy(dtape_semaphore_t*);
 static void dtape_task_release(dtape_task_t*);
 static void dtape_thread_release(dtape_thread_t*);
+static void dtape_thread_inherit_debug_state(dtape_thread_t*) {}
+static void dtape_semaphore_up(dtape_semaphore_t* semaphore) {
+	if (!inKernel || !semaphore || !semaphore->alive) std::abort();
+	++semaphore->wakes;
+}
 static void dtape_task_dying(dtape_task_t*) { record(TaskDying); }
 static void dtape_thread_dying(dtape_thread_t*) { record(ThreadDying); }
 static constexpr unsigned NOTE_EXIT = 1;
@@ -184,6 +192,7 @@ public:
 	bool _impersonationWorkPending = false, _impersonationWakePosted = false;
 	std::condition_variable_any _runningCondvar;
 	std::unique_ptr<PreparedKernelWork> _primaryRelease;
+	std::unique_ptr<PreparedKernelWork> _s2cDeathWake;
 	StackPool::Stack _stack, _preparedStartupStack;
 	static StackPool stackPool;
 	LockProbe probe{&_rwlock};
@@ -209,6 +218,13 @@ public:
 	EternalID eternalID() const { return _eid; }
 	ID id() const { return _tid; } NSID nsid() const { return _nstid; }
 	void notifyDead(); void _dispose(dtape_thread_t*); void _scheduleRelease(); void _releasePrimaryResources();
+	bool _s2cPin(bool); void _s2cUnpin(); void _s2cRetire(); void _s2cWakeForDeath();
+	std::function<std::optional<Message>()> s2cOperation;
+	std::optional<Message> _s2cPerform(Message&&, dserver_s2c_msgnum_t, size_t, int&, size_t = 0, bool = false);
+	std::optional<Message> _s2cPerformPinned(Message&&, dserver_s2c_msgnum_t, size_t, int&, size_t, bool) {
+		return s2cOperation();
+	}
+	size_t _s2cPins = 0; bool _s2cRetired = false;
 	void resume() { if (failWake) throw std::bad_alloc(); }
 	static std::unique_ptr<PreparedKernelWork> prepareKernelCleanup(std::function<void()> work) { return std::make_unique<PreparedKernelWork>(std::move(work)); }
 	static void postKernelCleanup(std::unique_ptr<PreparedKernelWork>) noexcept;
@@ -262,6 +278,11 @@ static dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t, void* c
 }
 static dtape_semaphore_t* dtape_semaphore_create(dtape_task_t*, int) { return &nativeSemaphores.at(semaphoresCreated++); }
 static void dtape_semaphore_destroy(dtape_semaphore_t* semaphore) {
+	if (semaphoreReleaseLock) {
+		bool unlocked = semaphoreReleaseLock->try_lock();
+		destructionUnlocked &= unlocked;
+		if (unlocked) semaphoreReleaseLock->unlock();
+	}
 	if (!inKernel || !semaphore->alive) std::abort(); semaphore->alive = false; ++semaphoresDestroyed;
 }
 static void dtape_task_release(dtape_task_t* task) {
@@ -326,7 +347,7 @@ int main() {
 		std::weak_ptr<Process> processOwner = process; std::weak_ptr<Thread> firstOwner = first, secondOwner = second;
 		denyAllocation = refuseGeneral = failLog = true;
 		process->notifyDead(); process->notifyDead(); first->notifyDead();
-		bool detached = process->_threads.empty() && processes.size() == 0 && threads.size() == 0 && posts == 3;
+		bool detached = process->_threads.empty() && processes.size() == 0 && threads.size() == 0 && posts == 5;
 		process.reset(); first.reset(); second.reset(); Thread::drain();
 		bool retained = !processOwner.expired() && !firstOwner.expired() && secondOwner.expired() && nativeFirst->references == 1;
 		releaseExtra(nativeFirst); releaseExtra(task); Thread::drain();
@@ -334,8 +355,8 @@ int main() {
 		return detached && retained && processOwner.expired() && firstOwner.expired() && destructionUnlocked && semaphoresDestroyed == 9 &&
 			task->primaryReleases == 1 && nativeFirst->primaryReleases == 1 && nativeSecond->primaryReleases == 1 &&
 			position(ChannelRetired) < position(ExitNotified) && position(ExitNotified) < position(TaskDying) &&
-			position(TaskDying) < position(ThreadDying) && position(ThreadDying) < position(ThreadReleased) && position(ThreadReleased) < position(TaskReleased);
-	}, "prepared ordinary death preserves ordering, retires outside locks, and releases each primary reference once under allocation and logging failure");
+			position(ThreadDying) < position(TaskDying) && position(ThreadDying) < position(ThreadReleased) && position(ThreadReleased) < position(TaskReleased);
+	}, "prepared ordinary death notifies Threads before kernel-lane IPC teardown and releases each primary reference once under allocation and logging failure");
 	check([] {
 		auto process = registerProcess(); auto thread = registerThread(process, 11); auto* task = process->_dtapeTask; auto* native = thread->_dtapeThread;
 		failExit = true; bool caught = false;
@@ -348,11 +369,11 @@ int main() {
 		thread->_activeCall = std::make_shared<int>(1); std::weak_ptr<Thread> owner = thread;
 		failWake = denyAllocation = refuseGeneral = true; bool caught = false;
 		try { thread->notifyDead(); } catch (const std::bad_alloc&) { caught = true; }
-		thread.reset(); bool retained = !owner.expired() && native->references == 1 && native->primaryReleases == 0 && posts == 0;
+		thread.reset(); bool retained = !owner.expired() && native->references == 1 && native->primaryReleases == 0 && posts == 1;
 		thread = owner.lock(); thread->_activeCall.reset(); thread->_terminating = true; thread->_scheduleRelease(); thread.reset(); Thread::drain();
 		denyAllocation = false; process.reset();
 		return caught && retained && native->primaryReleases == 1 && native->references == 0 && owner.expired();
-	}, "an active-call wake failure retains native ownership until modeled call completion posts the prepared release");
+	}, "an active-call wake failure still posts its prepared S2C wake and retains native ownership until modeled completion");
 	check([] {
 		auto process = registerProcess(); Thread::PendingRegistration pending; auto thread = registerThread(process, 11, pending);
 		auto* native = thread->_dtapeThread; thread->_activeCall = std::make_shared<int>(1);
@@ -390,6 +411,61 @@ int main() {
 			return correct && native->references == 0 && owner.expired() && destructionUnlocked;
 		}, commit ? "Thread death after publication and before commit permits commit after exact native disposal" :
 			"Thread rollback after published death preserves the extra retain and does not release twice");
+	}
+	check([] {
+		auto process = registerProcess(); auto thread = registerThread(process, 11);
+		auto* native = thread->_dtapeThread;
+		std::array<dtape_semaphore_t*, 4> semaphores { thread->_s2cPerformSempahore,
+			thread->_s2cReplySempahore, thread->_s2cInterruptEnterSemaphore, thread->_s2cInterruptExitSemaphore };
+		if (!thread->_s2cPin(false) || !thread->_s2cPin(false)) return false;
+		denyAllocation = refuseGeneral = failLog = true;
+		thread->notifyDead(); thread->notifyDead(); Thread::drain();
+		bool retained = native->primaryReleases == 1 && native->references == 0 &&
+			thread->_s2cRetired && thread->_s2cPins == 2 && semaphoresDestroyed == 0 &&
+			!thread->_s2cPin(false) && !thread->_s2cPin(true);
+		for (auto* semaphore : semaphores) retained &= semaphore->alive;
+		retained &= semaphores[0]->wakes == 2 && semaphores[1]->wakes == 2 &&
+			semaphores[2]->wakes == 2 && semaphores[3]->wakes == 0;
+		inKernel = true; semaphoreReleaseLock = &thread->_rwlock;
+		thread->_s2cUnpin();
+		bool firstCaller = semaphoresDestroyed == 0 && thread->_s2cPins == 1;
+		thread->_s2cUnpin();
+		bool finalCaller = semaphoresDestroyed == 4 && thread->_s2cPins == 0 && destructionUnlocked &&
+			!thread->_s2cPerformSempahore && !thread->_s2cReplySempahore &&
+			!thread->_s2cInterruptEnterSemaphore && !thread->_s2cInterruptExitSemaphore;
+		semaphoreReleaseLock = nullptr; inKernel = false;
+		thread.reset(); process->notifyDead(); Thread::drain(); process.reset();
+		denyAllocation = failLog = false;
+		return retained && firstCaller && finalCaller && semaphoresDestroyed == 5;
+	}, "death wakes retained S2C waiters without allocation, refuses new pins, and destroys the generation outside locks only after its final caller returns");
+	for (bool retireDuringCall : {false, true}) {
+		check([retireDuringCall] {
+			auto process = registerProcess(); auto thread = registerThread(process, 11);
+			unsigned calls = 0; bool heldDuringCallback = false;
+			Message failedRequest(0, 0), nextRequest(0, 0), response(1, 0);
+			response.data()[0] = 73;
+			thread->s2cOperation = [&]() -> std::optional<Message> {
+				++calls;
+				if (retireDuringCall) thread->_s2cRetire();
+				heldDuringCallback = thread->_s2cPins == 1 && semaphoresDestroyed == 0;
+				throw 42;
+			};
+			denyAllocation = true; inKernel = true; semaphoreReleaseLock = &thread->_rwlock;
+			bool caught = false; int error = 0;
+			try { (void)thread->_s2cPerform(std::move(failedRequest), 0, 0, error); }
+			catch (int value) { caught = value == 42; }
+			bool released = thread->_s2cPins == 0 && semaphoresDestroyed == (retireDuringCall ? 4U : 0U) && destructionUnlocked;
+			if (!retireDuringCall) {
+				thread->s2cOperation = [&response] { return std::optional<Message>(std::move(response)); };
+				auto reply = thread->_s2cPerform(std::move(nextRequest), 0, 0, error);
+				released &= reply && reply->data().size() == 1 && reply->data()[0] == 73 && thread->_s2cPins == 0;
+			}
+			semaphoreReleaseLock = nullptr; inKernel = false;
+			process->notifyDead(); Thread::drain(); thread.reset(); process.reset();
+			denyAllocation = false;
+			return caught && calls == 1 && heldDuringCallback && released && semaphoresDestroyed == 5;
+		}, retireDuringCall ? "an actual S2C wrapper exception releases the last retired pin exactly once outside locks and preserves the exception" :
+			"an actual S2C wrapper exception releases its live pin without allocation and permits the next caller");
 	}
 	check([] {
 		auto process = registerProcess(); beforeThreadPublication = [process] { process->notifyDead(); };

@@ -6,6 +6,7 @@
 #   workqueue_*  header-only: includes <source-root>/internal-include/darlingserver/workers.hpp unchanged;
 #              SINGLE_THREADED=0 builds it as the multi-threaded queue.
 #   registry   includes the real Registry template with native locks and allocation-failure controls.
+#   monitor_registration includes the actual native monitor registry with allocation failures.
 #   logging    links <source-root>/src/logging.cpp, compiled unchanged against stand-in server, process
 #              and thread headers (tests/host/logging-stubs).
 #   stack_pool links the actual StackPool with native mappings and allocation-denied cache returns.
@@ -47,6 +48,11 @@
 #              children that make their own user namespaces, and the libexec override rule.
 #   thread_discovery  includes findThreadByStackHint() cut out of <source-root>/src/thread.cpp
 #              (tests/host/extract-static.sh) and runs it against the threads of a child process.
+#   kernel_sync includes Thread::kernelSync() cut out of <source-root>/src/thread.cpp;
+#              checks native early completion and controlled notification lifetime ordering.
+#   kqchan_send_stall  includes Kqchan::setup() and the send methods cut out of <source-root>/src/kqchan.cpp
+#              (tests/host/kqchan-send-inc.sh) with the real <source-root>/src/message.cpp and the monitor registry
+#              from src/server.cpp; sendmmsg() fails with ENOBUFS and ENOMEM on request, and a native epoll loop dispatches monitors.
 #   microthread_migration  includes the scheduler, continuation, suspend and return functions cut out of
 #              <source-root>/src/thread.cpp (tests/host/microthread-inc.sh) and migrates a microthread across OS threads.
 #   blocking_offload  includes Thread::runBlocking() and the scheduler, suspend and resume functions cut out of
@@ -134,6 +140,21 @@ case $test in
 	stack_pool)
 		$cxx $flags -Wall -Wextra -Werror -pthread -o "$work/t" \
 			"$here/host/stack_pool_test.cpp" "$root/src/stack-pool.cpp"
+		;;
+	monitor_registration)
+		sh "$here/run-monitor-registration.sh" "$cxx" "$root"
+		exit 0
+		;;
+	kqchan_send_stall)
+		sh "$here/host/monitor-registration-inc.sh" "$root" "$work/monitor_registration.inc"
+		sh "$here/host/kqchan-send-inc.sh" "$root" "$work/kqchan_send.inc"
+		$cxx -I"$here/host/kqchan-stubs" $flags -pthread -DMONITOR_REGISTRATION_INC="\"$work/monitor_registration.inc\"" \
+			-DKQCHAN_SEND_INC="\"$work/kqchan_send.inc\"" -o "$work/t" "$here/host/${test}_test.cpp" \
+			"$root/src/message.cpp" "$root/src/utility.cpp" "$here/host/log_stub.cpp"
+		;;
+	hw_breakpoints)
+		$cxx $flags -I"$root/duct-tape/include" -o "$work/t" \
+			"$here/host/${test}_test.cpp" "$root/src/hw-breakpoints.cpp"
 		;;
 	logging)
 		$cxx -I"$here/host/logging-stubs" $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/logging.cpp"
@@ -284,7 +305,7 @@ case $test in
 		sh "$here/host/ordinary-lifetime-inc.sh" "$root" "$work/ordinary_lifetime.inc"
 		$cxx -I"$here/host/registry-stubs" $flags -pthread \
 			-DORDINARY_LIFETIME_INC="\"$work/ordinary_lifetime.inc\"" \
-			-o "$work/t" "$here/host/ordinary_lifetime_test.cpp"
+			-o "$work/t" "$here/host/ordinary_lifetime_test.cpp" "$root/src/message.cpp" "$here/host/log_stub.cpp"
 		;;
 	machport_admission)
 		sh "$here/host/machport-admission-inc.sh" "$root" "$work/machport_admission.inc"
@@ -293,6 +314,11 @@ case $test in
 		$cxx $flags -pthread -I"$root/include" $machport_flags \
 			-DMACHPORT_ADMISSION_INC="\"$work/machport_admission.inc\"" \
 			-o "$work/t" "$here/host/machport_admission_test.cpp"
+		;;
+	kernel_sync)
+		"$here/host/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::kernelSync > "$work/kernel_sync.inc"
+		$cxx $flags -Wall -Wextra -Werror -pthread -DKERNEL_SYNC_INC="\"$work/kernel_sync.inc\"" \
+			-o "$work/t" "$here/host/kernel_sync_test.cpp"
 		;;
 	microthread_migration)
 		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"

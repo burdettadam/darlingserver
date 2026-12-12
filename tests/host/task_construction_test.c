@@ -18,6 +18,8 @@ static int failures, checks;
 
 static dtape_task_t* allocations[32];
 static size_t allocation_count;
+static void* native_allocations[32];
+static size_t native_allocation_count;
 static bool fail_next_allocation;
 static unsigned int reference_acquisitions;
 static jmp_buf* panic_target;
@@ -34,13 +36,26 @@ static _Noreturn void panic(const char* format, ...) {
 
 static void* task_allocation(size_t size) {
 	if (fail_next_allocation) { fail_next_allocation = false; return NULL; }
-	if (size != sizeof(dtape_task_t) || allocation_count == 32) abort();
+	if (size != sizeof(dtape_task_t)) {
+		if (native_allocation_count == 32) abort();
+		void* allocation = malloc(size);
+		if (!allocation) abort();
+		native_allocations[native_allocation_count++] = allocation;
+		return allocation;
+	}
+	if (allocation_count == 32) abort();
 	dtape_task_t* task = malloc(size);
 	if (!task) abort();
 	memset(task, 0xa5, size);
 	task->notifications = 0;
 	allocations[allocation_count++] = task;
 	return task;
+}
+
+static void construction_free(void* allocation) {
+	for (size_t i = 0; i < allocation_count; ++i) if (allocations[i] == allocation) allocations[i] = NULL;
+	for (size_t i = 0; i < native_allocation_count; ++i) if (native_allocations[i] == allocation) native_allocations[i] = NULL;
+	free(allocation);
 }
 
 static void fixture_mutex_init(pthread_mutex_t* mutex) {
@@ -50,10 +65,26 @@ static void fixture_mutex_init(pthread_mutex_t* mutex) {
 		pthread_mutex_init(mutex, &attr) != 0) abort();
 	pthread_mutexattr_destroy(&attr);
 }
-static void dtape_mutex_init(pthread_mutex_t* mutex) { fixture_mutex_init(mutex); }
-static void dtape_condvar_init(pthread_cond_t* condition) {
-	if (pthread_cond_init(condition, NULL) != 0) abort();
+static void dtape_mutex_init(dtape_mutex_t* mutex) { mutex->locked = 0; }
+static void dtape_mutex_lock(dtape_mutex_t* mutex) { if (mutex->locked) abort(); mutex->locked = 1; }
+static void dtape_mutex_unlock(dtape_mutex_t* mutex) { if (!mutex->locked) abort(); mutex->locked = 0; }
+static void dtape_condvar_init(unsigned int* condition) { *condition = 0; }
+static void libsimple_lock_init(unsigned int* lock) { *lock = 0; }
+static void clock_get_system_microtime(clock_sec_t* seconds, clock_usec_t* microseconds) {
+	struct timeval now; if (gettimeofday(&now, NULL)) abort(); *seconds = now.tv_sec; *microseconds = now.tv_usec;
 }
+static int ledger_template, ledger;
+static ledger_template_t ledger_template_create(const char* name) { (void)name; return &ledger_template; }
+static int ledger_entry_add(ledger_template_t template, const char* name, const char* group, const char* units) {
+	(void)template; (void)name; (void)group; (void)units; return 0;
+}
+static void ledger_template_complete(ledger_template_t template) { (void)template; }
+static void* ledger_instantiate(ledger_template_t template, unsigned int flags) { (void)template; (void)flags; return &ledger; }
+extern task_t kernel_task;
+static task_t current_task(void) { return kernel_task; }
+#define P_LP64 4
+#define LEDGER_CREATE_ACTIVE_ENTRIES 1
+#define LEDGER_NULL NULL
 static void lck_mtx_init(pthread_mutex_t* mutex, void* group, void* attributes) {
 	(void)group; (void)attributes; fixture_mutex_init(mutex);
 }
@@ -105,7 +136,9 @@ void dtape_sq_task_tokens_changed(dtape_task_t* task) {
 
 dtape_task_t* dtape_task_create(dtape_task_t*, uint32_t, void*, dserver_rpc_architecture_t);
 #define malloc task_allocation
+#define free construction_free
 #include TASK_CONSTRUCTION_INC
+#undef free
 #undef malloc
 
 static dserver_rpc_architecture_t native_architecture(void) {
@@ -148,8 +181,12 @@ static bool enabled_with_final_tokens(const dtape_task_t* task) {
 		memcmp(&task->xnu_task.enabled_audit, &task->xnu_task.audit_token, sizeof(audit_token_t)) == 0;
 }
 static bool kernel_tokens_match(const dtape_task_t* task) {
+	audit_token_t expected_audit = KERNEL_AUDIT_TOKEN;
+#if TASK_CONSTRUCTION_NATIVE_PROC
+	expected_audit.val[7] = task->bsd_proc->p_idversion;
+#endif
 	return memcmp(&task->xnu_task.sec_token, &KERNEL_SECURITY_TOKEN, sizeof(security_token_t)) == 0 &&
-		memcmp(&task->xnu_task.audit_token, &KERNEL_AUDIT_TOKEN, sizeof(audit_token_t)) == 0;
+		memcmp(&task->xnu_task.audit_token, &expected_audit, sizeof(audit_token_t)) == 0;
 }
 
 static int kernel_context, other_context;
@@ -181,6 +218,10 @@ static void test_kernel_attachment(void) {
 	expect_panic(attach_null, "a NULL kernel Process context is rejected");
 	CHECK(kernel_task == &kernel->xnu_task && !kernel->context && allocation_count == original_allocations,
 		"rejected initialization and attachment preserve the kernel object");
+#if TASK_CONSTRUCTION_NATIVE_PROC
+	CHECK(dtape_proc_find(0) == kernel->bsd_proc && dtape_task_for_proc(kernel->bsd_proc) == kernel,
+		"rejected repeated initialization preserves the existing native process registry");
+#endif
 	dtape_task_t* attached = attach_context(&kernel_context);
 	CHECK(attached == kernel && kernel->context == &kernel_context && allocation_count == original_allocations,
 		"trusted attachment transfers the existing kernel object without allocation");
@@ -245,8 +286,24 @@ static void test_parent_and_replacement(void) {
 		"child and same-NSID replacement creation keep the parent's authoritative guest identity");
 	CHECK(child->credentials_tainted && replacement->credentials_tainted &&
 		child->xnu_task.audit_token.val[0] == 91 && replacement->xnu_task.audit_token.val[6] == 92 &&
-		replacement->xnu_task.audit_token.val[7] == 93 && enabled_with_final_tokens(child) && enabled_with_final_tokens(replacement),
-		"guest creation preserves taint and unrelated audit words before IPC enablement");
+#if TASK_CONSTRUCTION_NATIVE_PROC
+		child->xnu_task.audit_token.val[7] == (uint32_t)child->bsd_proc->p_idversion &&
+		replacement->xnu_task.audit_token.val[7] == (uint32_t)replacement->bsd_proc->p_idversion &&
+		replacement->bsd_proc->p_idversion != parent->bsd_proc->p_idversion &&
+#else
+		replacement->xnu_task.audit_token.val[7] == 93 &&
+#endif
+		enabled_with_final_tokens(child) && enabled_with_final_tokens(replacement),
+		"guest creation preserves taint and unrelated audit words while assigning the new native PID version before IPC enablement");
+#if TASK_CONSTRUCTION_NATIVE_PROC
+	CHECK(child->bsd_proc->p_uniqueid != parent->bsd_proc->p_uniqueid &&
+		child->bsd_proc->p_puniqueid == parent->bsd_proc->p_uniqueid &&
+		replacement->bsd_proc->p_uniqueid == parent->bsd_proc->p_uniqueid &&
+		replacement->bsd_proc->p_puniqueid == parent->bsd_proc->p_puniqueid &&
+		replacement->bsd_proc->p_start.tv_sec == parent->bsd_proc->p_start.tv_sec &&
+		replacement->bsd_proc->p_start.tv_usec == parent->bsd_proc->p_start.tv_usec,
+		"fork assigns a new native identity and exec preserves the process identity and start time");
+#endif
 	CHECK(kernel_task == &kernel->xnu_task && kernel->context == &kernel_context && kernel_tokens_match(kernel),
 		"guest inheritance and replacement leave kernel role and identity intact");
 }
@@ -272,12 +329,13 @@ static void run_case(void (*test)(void), const char* name) {
 	panic_target = NULL;
 	for (size_t index = 0; index < allocation_count; ++index) {
 		dtape_task_t* task = allocations[index];
-		if (pthread_mutex_destroy(&task->xnu_task.lock) != 0 ||
-			pthread_mutex_destroy(&task->dyld_info_lock) != 0 ||
-			pthread_cond_destroy(&task->dyld_info_condvar) != 0) abort();
+		if (!task) continue;
+		if (pthread_mutex_destroy(&task->xnu_task.lock) != 0) abort();
 		free(task->xnu_task.map);
 		free(task);
 	}
+	for (size_t i = 0; i < native_allocation_count; ++i) free(native_allocations[i]);
+	native_allocation_count = 0;
 	allocation_count = 0;
 	reference_acquisitions = 0;
 	fail_next_allocation = false;

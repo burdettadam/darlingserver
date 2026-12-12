@@ -72,6 +72,7 @@ static struct {
 static void runKernelWork();
 static void dtape_task_retain(dtape_task_t* task) { ++task->references; }
 static void dtape_task_release(dtape_task_t* task);
+static void dtape_task_dying(dtape_task_t* task) { if (!task->references) std::abort(); }
 static dtape_task_t* dtape_task_create(dtape_task_t* parent, int, void* context, dserver_rpc_architecture_t architecture);
 static dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* task, int) {
 	if (failSemaphoreCreate) return nullptr;
@@ -140,6 +141,7 @@ namespace DarlingServer {
 		ID _pid;
 		NSID _nspid;
 		std::shared_ptr<FD> _pidfd;
+		FD _procDirectory;
 		mutable std::shared_mutex _rwlock;
 		std::string _cachedVchrootPath;
 		std::shared_ptr<FD> _vchrootDescriptor;

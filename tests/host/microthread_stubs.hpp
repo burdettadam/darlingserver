@@ -3,9 +3,11 @@
 #pragma once
 #include "../../internal-include/darlingserver/native-context-owners.hpp"
 #include <cassert>
+#include <array>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <csignal>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -17,6 +19,7 @@
 #include <stack>
 #include <stdexcept>
 #include <thread>
+#include <sys/types.h>
 #include <ucontext.h>
 #include <utility>
 #include "../../internal-include/darlingserver/blocking-work.hpp"
@@ -172,6 +175,7 @@ struct StackPool {
 struct Thread;
 struct KernelAsyncRunner;
 struct Process {
+	pid_t id() const { return 0; }
 	std::shared_mutex _rwlock;
 	std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
 	void* _dtapeTask = this;
@@ -192,6 +196,13 @@ struct Call {
 	void sendBasicReply(int code) { reply = code; }
 	void markArmingRefused() {}
 };
+// a stand-in process: a thread whose call throws has its process ended, and the host tests have none of their own
+#if !KERNEL_CLEANUP_CONTROL
+struct Process {
+	pid_t id() const { return 0; }
+	static std::shared_ptr<Process> kernelProcess() { static auto kernel = std::make_shared<Process>(); return kernel; }
+};
+#endif
 struct Thread: std::enable_shared_from_this<Thread> {
 	NativeContextOwners<dtape_thread_t, Thread> _nativeThreadContexts;
 	enum class DeferralState { NotDeferred, DeferredNotPending, DeferredPending };
@@ -214,6 +225,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	std::function<void()> _preparedSchedule;
 	std::shared_ptr<KernelAsyncRunner> _kernelAsyncRunner;
 	std::unique_ptr<PreparedKernelWork> _primaryRelease;
+	std::unique_ptr<PreparedKernelWork> _s2cDeathWake;
 	bool _primaryReleasePrepared = false;
 	struct UninitializedKernelThreadConstructorTag {};
 	Thread(UninitializedKernelThreadConstructorTag);
@@ -238,6 +250,8 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	void terminate();
 	void _dispose(void*);
 	void _releasePrimaryResources();
+	bool _s2cPin(bool); void _s2cUnpin(); void _s2cRetire(); void _s2cWakeForDeath();
+	size_t _s2cPins = 0; bool _s2cRetired = false;
 #endif
 #endif
 	ucontext_t _resumeContext{}, _topContext{}, _syscallReturnHereDuringInterrupt{};
@@ -300,6 +314,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	void suspend(std::function<void()> continuation = nullptr, libsimple_lock_t* unlock = nullptr);
 	void setupKernelThread(std::function<void()> continuation);
 	void jumpToResume(void*, size_t);
+	std::shared_ptr<Process> process() const { return Process::kernelProcess(); }
 	void makePendingCallActive() { _activeCall = std::move(_pendingCall); }
 	static BlockingCompletion runBlocking(std::function<void()> fn);
 	static BlockingCompletion runBlocking(BlockingWorkOptions options,

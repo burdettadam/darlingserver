@@ -53,6 +53,7 @@ static void dtape_thread_dying(void* context) {
 }
 struct dtape_semaphore_t {};
 static void dtape_semaphore_destroy(void*) { std::abort(); }
+static void dtape_semaphore_up(dtape_semaphore_t*) { std::abort(); }
 namespace DarlingServer {
 struct KernelAsyncRunner { std::unique_ptr<PreparedKernelWork> cleanup; };
 struct FixtureRegistry { bool unregisterEntry(const std::shared_ptr<Thread>&) { return false; } };

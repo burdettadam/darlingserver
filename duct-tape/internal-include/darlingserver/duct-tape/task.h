@@ -10,6 +10,8 @@
 
 typedef struct dtape_task dtape_task_t;
 
+struct proc;
+
 struct proc_ident {
 	dtape_eternal_id_t eid;
 };
@@ -19,7 +21,7 @@ struct dtape_task {
 	uint32_t saved_pid;
 	dserver_rpc_architecture_t architecture;
 	bool has_sigexc;
-	void* p_pthhash;
+	struct proc* bsd_proc;
 	uint64_t dyld_info_addr;
 	uint64_t dyld_info_length;
 	dtape_mutex_t dyld_info_lock;
@@ -32,6 +34,20 @@ struct dtape_task {
 	// protected, together with the Mach tokens, by xnu_task.lock
 	dtape_credentials_t credentials;
 	bool credentials_tainted;
+	// the task-wide x86 debug state (task_set_state) that new threads start with, as XNU keeps it in task_debug:
+	// dr0..dr7 as for a thread; debug_state_set once one was set
+	libsimple_lock_t debug_state_lock;
+	bool debug_state_set;
+	uint64_t debug_state[8];
+	// the signal exceptions (EXC_SOFTWARE with EXC_SOFT_SIGNAL) that threads of the task wait on right now. XNU holds a
+	// traced process stopped (SSTOP) while the debugger handles one, and wait4(2) reports that stop once
+	// (bsd/kern/kern_sig.c issignal(), bsd/kern/kern_exit.c wait1continue()): `sigexc_stop_unreported` is the inverse of the P_LWAITED
+	// bit, set when a stop starts and cleared by dtape_task_take_sigexc_stop(). The stop ends when the debugger replies
+	// to the exception; XNU ends it at PT_CONTINUE/PT_THUPDATE (bsd/kern/mach_process.c), a little later
+	libsimple_lock_t sigexc_stop_lock;
+	unsigned sigexc_stops;
+	int sigexc_stop_signal;
+	bool sigexc_stop_unreported;
 	struct task xnu_task;
 };
 
@@ -42,6 +58,8 @@ static dtape_task_t* dtape_task_for_xnu_task(task_t xnu_task) {
 	}
 	return (dtape_task_t*)((char*)xnu_task - offsetof(dtape_task_t, xnu_task));
 };
+
+dtape_task_t* dtape_task_for_proc(struct proc* proc);
 
 void dtape_task_init(void);
 // Initialize unpublished guest state. A missing parent does not imply kernel role.
@@ -55,5 +73,12 @@ void dtape_task_copy_tokens(task_t task, security_token_t* security, audit_token
 // Authorization uses the authoritative effective UID, including before legacy
 // token activation. Real/saved UID zero does not confer effective privilege.
 uint32_t dtape_task_effective_uid(task_t task);
+
+// brackets a thread's wait for the debugger's reply to a signal exception (bsd_signal_number: the BSD signal number)
+void dtape_task_sigexc_stop_begin(dtape_task_t* task, int bsd_signal_number);
+void dtape_task_sigexc_stop_end(dtape_task_t* task);
+
+// nanoseconds as the mach absolute time unit of the asking task (125/3 ns ticks for arm64)
+uint64_t dtape_current_task_ns_to_mach_units(uint64_t ns);
 
 #endif // _DARLINGSERVER_DUCT_TAPE_TASK_H_
