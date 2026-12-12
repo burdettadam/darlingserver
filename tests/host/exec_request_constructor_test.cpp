@@ -21,14 +21,22 @@
 #include <unistd.h>
 #include <vector>
 
-static std::atomic<bool> failAllocation{false};
+static std::atomic<bool> denyAllocations{false};
+static std::atomic<unsigned> deniedAllocationAttempts{0};
 __attribute__((noinline)) void* operator new(std::size_t size) {
-    if (failAllocation.exchange(false)) throw std::bad_alloc();
+    if (denyAllocations.load()) {
+        ++deniedAllocationAttempts;
+        throw std::bad_alloc();
+    }
     if (void* pointer = std::malloc(size ? size : 1)) return pointer;
     throw std::bad_alloc();
 }
 __attribute__((noinline)) void operator delete(void* pointer) noexcept { std::free(pointer); }
 __attribute__((noinline)) void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
+struct AllocationDenial {
+    AllocationDenial() { deniedAllocationAttempts = 0; denyAllocations = true; }
+    ~AllocationDenial() { denyAllocations = false; }
+};
 static std::array<int, 2> watched{{-1, -1}};
 static std::array<unsigned, 2> closed{{0, 0}};
 extern "C" int __real_close(int);
@@ -168,16 +176,51 @@ static void orderedAndMalformed() {
     }
 }
 
-static void allocationBeforeTransfer() {
+static void allocationFreeTransfer() {
+    Transfer transfer(0, 1);
+    bool completed = false, exactOwners = false, liveOwners = false;
+    {
+        // The generated body takes stable ancillary slots directly. Denial
+        // stays active through destruction; no snapshot allocation is needed.
+        AllocationDenial denial;
+        try {
+            Call::Checkout call({}, transfer.body(), std::move(*transfer.message));
+            exactOwners = call.listener() == transfer.received[0] && call.image() == transfer.received[1] &&
+                samePipe(call.listener(), transfer.first[0]) && samePipe(call.image(), transfer.second[0]);
+            liveOwners = closed[0] == 0 && closed[1] == 0 &&
+                fcntl(transfer.received[0], F_GETFD) >= 0 && fcntl(transfer.received[1], F_GETFD) >= 0;
+            completed = true;
+        } catch (const std::bad_alloc&) {}
+    }
+    CHECK(completed && deniedAllocationAttempts == 0,
+        "prepared generated construction and destruction make no C++ allocation attempts");
+    CHECK(exactOwners && liveOwners,
+        "the generated call holds both exact native pipe descriptions until destruction");
+    CHECK(transfer.message->descriptors().empty() && closed[0] == 1 && closed[1] == 1 &&
+        fcntl(transfer.received[0], F_GETFD) < 0 && errno == EBADF &&
+        fcntl(transfer.received[1], F_GETFD) < 0 && errno == EBADF,
+        "generated destruction retires both transferred descriptors exactly once");
+    transfer.message.reset();
+    CHECK(closed[0] == 1 && closed[1] == 1 &&
+        fcntl(transfer.first[0], F_GETFD) >= 0 && fcntl(transfer.second[0], F_GETFD) >= 0,
+        "Message cleanup does not close transferred descriptors again or affect sender ownership");
+}
+
+static void storageFailureBeforeTransfer() {
     Transfer transfer(0, 1);
     bool threw = false;
-    failAllocation = true;
-    try { Call::Checkout call({}, transfer.body(), std::move(*transfer.message)); }
-    catch (const std::bad_alloc&) { threw = true; }
-    failAllocation = false;
-    CHECK(threw && transfer.message->descriptors() == transfer.received &&
+    {
+        // Call::callFromMessage allocates with make_shared before entering the
+        // generated body. This controls that allocation/constructor boundary,
+        // not the factory's thread lookup, admission or registration.
+        AllocationDenial denial;
+        try { auto call = std::make_shared<Call::Checkout>(std::shared_ptr<Thread>{},
+            transfer.body(), std::move(*transfer.message)); }
+        catch (const std::bad_alloc&) { threw = true; }
+    }
+    CHECK(threw && deniedAllocationAttempts != 0 && transfer.message->descriptors() == transfer.received &&
         closed[0] == 0 && closed[1] == 0,
-        "snapshot allocation failure precedes every descriptor ownership transfer");
+        "call storage allocation failure leaves both native descriptors owned by Message");
     transfer.message.reset();
     CHECK(closed[0] == 1 && closed[1] == 1,
         "an unconstructed call leaves both native descriptors for Message cleanup");
@@ -187,7 +230,8 @@ int main() {
     alarm(15);
     const unsigned before = fdCount();
     orderedAndMalformed();
-    allocationBeforeTransfer();
+    allocationFreeTransfer();
+    storageFailureBeforeTransfer();
     CHECK(fdCount() == before, "all generated-constructor controls restore their original FD count");
     std::printf("exec request constructor controls: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
