@@ -760,6 +760,48 @@ add_dependencies(dserver_process_loader_delivery_test dserver_test_rpc)
 add_test(NAME darlingserver_process_loader_delivery COMMAND dserver_process_loader_delivery_test)
 set_tests_properties(darlingserver_process_loader_delivery PROPERTIES TIMEOUT 35 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
+# Exact PrepareExec body and native status helper. The selection/status seam
+# runs the real development resolver/authority refusal, never startup admission.
+add_custom_command(
+	OUTPUT ${gen}/process_prepare_exec.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND python3 -I -B ${host}/process-prepare-exec-inc.py
+		${root}/src/process-readonly-filesystem.cpp ${gen}/process_prepare_exec.inc
+	DEPENDS ${host}/process-prepare-exec-inc.py ${root}/src/process-readonly-filesystem.cpp
+	VERBATIM
+)
+add_executable(dserver_process_prepare_exec_test ${host}/process_prepare_exec_test.cpp
+	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
+	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp
+	${root}/src/filesystem-object.cpp ${root}/src/readable-object.cpp ${root}/src/utility.cpp
+	${gen}/process_filesystem_declarations.inc ${gen}/process_native_work_status.inc ${gen}/process_prepare_exec.inc)
+target_include_directories(dserver_process_prepare_exec_test BEFORE PRIVATE
+	${host}/process-filesystem-stubs ${host}/credentials-stubs
+	${root}/duct-tape/include ${root}/include ${root}/internal-include)
+target_include_directories(dserver_process_prepare_exec_test SYSTEM PRIVATE ${gen}/rpc/include)
+if (TARGET generate_dserver_rpc_wrappers)
+	target_include_directories(dserver_process_prepare_exec_test SYSTEM PRIVATE ${darlingserver_BINARY_DIR}/include)
+endif()
+target_compile_options(dserver_process_prepare_exec_test PRIVATE -pthread -Wall -Wextra -Werror -Wno-attributes
+	-Wno-missing-field-initializers -std=c++17)
+target_compile_definitions(dserver_process_prepare_exec_test PRIVATE PROCESS_FILESYSTEM_CONTROLLED_WORKER=1
+	PROCESS_FILESYSTEM_DECLARATIONS="${gen}/process_filesystem_declarations.inc"
+	PROCESS_NATIVE_WORK_STATUS="${gen}/process_native_work_status.inc"
+	PROCESS_PREPARE_EXEC="${gen}/process_prepare_exec.inc")
+target_link_options(dserver_process_prepare_exec_test PRIVATE -pthread -Wl,--wrap=close)
+if (NOT "${dserver_sanitizers}" STREQUAL "")
+	target_compile_options(dserver_process_prepare_exec_test PRIVATE -fsanitize=${dserver_sanitizers} -fno-omit-frame-pointer)
+	target_link_options(dserver_process_prepare_exec_test PRIVATE -fsanitize=${dserver_sanitizers})
+endif()
+if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
+	target_include_directories(dserver_process_prepare_exec_test PRIVATE ${OPENSSL_INCLUDE_DIR})
+endif()
+target_link_libraries(dserver_process_prepare_exec_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+add_dependencies(dserver_process_prepare_exec_test dserver_test_rpc)
+add_test(NAME darlingserver_process_prepare_exec
+	COMMAND sh ${host}/with-temp-dir.sh $<TARGET_FILE:dserver_process_prepare_exec_test>)
+set_tests_properties(darlingserver_process_prepare_exec PROPERTIES TIMEOUT 35 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
 # Regular-file descriptions, truthful counted progress and shared offsets.
 add_executable(dserver_open_file_description_test ${host}/open_file_description_test.cpp
 	${root}/src/process-filesystem.cpp ${root}/src/filesystem-process-state.cpp

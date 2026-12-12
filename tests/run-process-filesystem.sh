@@ -27,6 +27,29 @@ if [ "${PROCESS_FILESYSTEM_SANITIZE:-0}" = 1 ]; then
 fi
 if [ "${PROCESS_FILESYSTEM_PATH_QUERIES_ONLY:-0}" = 0 ] && \
     [ "${PROCESS_FILESYSTEM_IMAGE_SEQUENCE_ONLY:-0}" = 0 ] && \
+    [ "${PROCESS_FILESYSTEM_EXEC_STANDARDS_ONLY:-0}" = 0 ] && \
+    [ "${PROCESS_FILESYSTEM_LOADER_DELIVERY_ONLY:-0}" = 0 ]; then
+    python3 -I -B "$here/host/process-prepare-exec-inc.py" \
+        "${PROCESS_FILESYSTEM_PREPARE_EXEC_SOURCE:-$root/src/process-readonly-filesystem.cpp}" "$work/prepare-exec.inc"
+    sh "$here/host/extract-static.sh" "$root/src/process.cpp" \
+        DarlingServer::Process::_nativeWorkStatus > "$work/native-work-status.inc"
+    "${CXX:-c++}" "$@" -std=c++17 -Wno-missing-field-initializers \
+        -DPROCESS_FILESYSTEM_CONTROLLED_WORKER=1 \
+        -DPROCESS_FILESYSTEM_DECLARATIONS=\""$work/declarations.inc"\" \
+        -DPROCESS_NATIVE_WORK_STATUS=\""$work/native-work-status.inc"\" \
+        -DPROCESS_PREPARE_EXEC=\""$work/prepare-exec.inc"\" \
+        "$here/host/process_prepare_exec_test.cpp" \
+        "$root/src/filesystem-path-resolver.cpp" "$root/src/filesystem-path-context.cpp" \
+        "$root/src/filesystem-authority.cpp" "$root/src/filesystem-records.cpp" \
+        "$root/src/filesystem-object.cpp" "$root/src/readable-object.cpp" "$root/src/utility.cpp" \
+        -lcrypto -Wl,--wrap=close -o "$work/prepare-exec-test"
+    if [ "${PROCESS_FILESYSTEM_PREPARE_EXEC_ONLY:-0}" = 1 ]; then
+        "$work/prepare-exec-test" "$work/fixture"
+        exit
+    fi
+fi
+if [ "${PROCESS_FILESYSTEM_PATH_QUERIES_ONLY:-0}" = 0 ] && \
+    [ "${PROCESS_FILESYSTEM_IMAGE_SEQUENCE_ONLY:-0}" = 0 ] && \
     [ "${PROCESS_FILESYSTEM_EXEC_STANDARDS_ONLY:-0}" = 0 ]; then
     python3 -I -B "$here/host/process-loader-delivery-inc.py" \
         "$root/src/process-readonly-filesystem.cpp" "$work/loader-delivery.inc"
@@ -70,4 +93,7 @@ if [ -x "$work/loader-test" ]; then
     # Run the handle-independent companion after both filesystem profiles so
     # its full report remains in the existing hosted runner's bounded tail.
     "$work/loader-test"
+fi
+if [ -x "$work/prepare-exec-test" ]; then
+    "$work/prepare-exec-test" "$work/fixture"
 fi

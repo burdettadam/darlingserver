@@ -230,7 +230,7 @@ become a successful delivery. Allocation, origin/stack and callback failures
 that throw before returning an outcome keep their existing exception surface.
 These rules add no guest errno or production domain seal.
 
-The ordinary `run-process-filesystem.sh` runner now finishes with a
+The ordinary `run-process-filesystem.sh` runner also includes a
 handle-independent loader companion after the unchanged Export/IdentityOnly
 Process controls. `PROCESS_FILESYSTEM_LOADER_DELIVERY_ONLY=1` selects just this
 companion. CMake builds `dserver_process_loader_delivery_test` and registers
@@ -294,6 +294,47 @@ allocation geometry and free capacity remain absent on its typed wire rather
 than being taken from the native backing filesystem. The counted directory
 worker and its shared cursor are controlled separately by the
 [open-description fixture](open-file-description.md).
+
+## PrepareExec retained refusal companion
+
+`PROCESS_FILESYSTEM_PREPARE_EXEC_ONLY=1 tests/run-process-filesystem.sh` builds
+and runs only the focused PrepareExec companion. The ordinary full runner adds
+it after its existing controls without rerunning them. CMake builds
+`dserver_process_prepare_exec_test`; CTest registers
+`darlingserver_process_prepare_exec` with a fresh private directory and a
+35-second timeout. Output is one bounded line per control.
+
+The extractor compiles the entire actual `readonlyFilesystemPrepareExec`
+method, its cancellation mask and descriptor helper unchanged. The existing
+`_nativeWorkStatus` extractor and v42 retained-submission adapter are reused.
+The two Process selection/publication-status methods are **models**; the
+resolver, development authority, operation credentials and retained
+Process/Thread/domain owners are real components. No startup identity,
+immutable-generation authority or privileged native transition is supplied.
+
+Controls cover sealed current and cancellation-only refusal, modeled
+dead/stale/wrong-stage status after initial admission, moved path and credential
+retention through the locked recheck, final unlocked owner release, untouched
+caller FD/size and prior preparation, real resolver `ENOENT`, and the real
+development authority's executable-preparation refusal. Accepted cancellation
+and native-error precedence, existing callback exception translation and
+pre-outcome exception propagation remain separate controls. Sealing is local
+to the component fixture; no production domain is sealed and no activity
+counter is saturated.
+
+**Not dynamically reached:** successful immutable executable preparation,
+post-completion success checks, descriptor replacement and final PreparedExec
+publication. The development authority deliberately refuses that path. Its
+unchanged production tail can be checked against the retained source; source
+equality is not successful publication evidence. Hosted ordinary/inverse
+profiles remain integration regression unless their evidence explicitly
+identifies a successful PrepareExec operation.
+
+For before/after source binding, `PROCESS_FILESYSTEM_PREPARE_EXEC_SOURCE` can
+select an immutable old source file for this companion's extraction only.
+All other sources and controls remain the candidate's. Record their hashes
+before and after each run, including failed attempts; label this an
+**old-body/new-controls composition**, never an unchanged historical suite.
 
 The existing public Darling implementation supplies the Process/task lifecycle,
 credential selection and retained component APIs. Independently written tests

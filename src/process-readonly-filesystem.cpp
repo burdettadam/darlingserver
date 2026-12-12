@@ -525,6 +525,16 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 		std::shared_ptr<const ExecutableImage> image;
 		int error = 0;
 	};
+	auto publicationStatus = [](Process& process, const Preparation& work,
+		const BlockingCancellation* cancellation) {
+		std::shared_lock lock(process._rwlock, std::defer_lock);
+		std::shared_lock threadLock(work.operation.thread->_rwlock, std::defer_lock);
+		std::lock(lock, threadLock);
+		int error = process._readonlyFilesystemPublicationStatusLocked(work.operation);
+		const bool requested = cancellation && cancellation->cancellationRequested();
+		if (!error && requested && (cancellation->cancellationReasons() & retiredCallerReasons)) error = -ESRCH;
+		return error;
+	};
 	// Copying and hashing a bounded image may block. The selected operation
 	// retains its immutable authority and credentials without a Process lock.
 	auto work = std::make_shared<Preparation>();
@@ -544,31 +554,29 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 	options.provenance.phase = BlockingWorkPhase::ExecPreparation;
 	options.provenance.kind = BlockingWorkKind::PrepareExec;
 	options.cancellationDomain = result->operation.blockingDomain;
-	auto completed = Thread::runBlocking(std::move(options),
-		[process = shared_from_this(), work = std::move(work)](const BlockingCancellation& cancellation) {
+	auto submission = Thread::submitBlocking(std::move(options),
+		[process = shared_from_this(), work = std::move(work), publicationStatus](const BlockingCancellation& cancellation) {
 		try {
-			auto publicationStatus = [&] {
-				std::shared_lock lock(process->_rwlock, std::defer_lock);
-				std::shared_lock threadLock(work->operation.thread->_rwlock, std::defer_lock);
-				std::lock(lock, threadLock);
-				int error = process->_readonlyFilesystemPublicationStatusLocked(work->operation);
-				const bool requested = cancellation.cancellationRequested();
-				if (!error && requested && (cancellation.cancellationReasons() & retiredCallerReasons)) error = -ESRCH;
-				return error;
-			};
-			if ((work->error = publicationStatus())) return;
+			auto status = [&] { return publicationStatus(*process, *work, &cancellation); };
+			if ((work->error = status())) return;
 			NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
 			PathSelection selected;
 			const auto resolved = PathResolver(work->operation.context).resolve(context, work->path,
 				work->operation.credentials, {}, selected);
-			if ((work->error = Process::_nativeWorkStatus(resolved, publicationStatus()))) return;
+			if ((work->error = Process::_nativeWorkStatus(resolved, status()))) return;
 			const auto outcome = work->operation.session->authority.prepareExecutableImage(context, selected.object,
 				work->operation.credentials, DSERVER_READONLY_FILESYSTEM_EXEC_IMAGE_LIMIT, work->image);
-			work->error = Process::_nativeWorkStatus(outcome, publicationStatus());
+			work->error = Process::_nativeWorkStatus(outcome, status());
 		} catch (const std::bad_alloc&) { work->error = -ENOMEM; }
 		catch (const std::system_error& error) { work->error = error.code().value() > 0 ? -error.code().value() : -EIO; }
 		catch (...) { work->error = -EIO; }
 	});
+	if (!submission.completed()) {
+		if (int error = publicationStatus(*this, *result, nullptr)) return error;
+	}
+	// Refusal keeps the selected inputs alive until the recheck has unlocked.
+	// A current selection preserves the exception before any result is read.
+	auto completed = std::move(submission).completion();
 	if (result->error) return result->error;
 	if (completed.cancellationRequested()) {
 		std::shared_lock lock(_rwlock, std::defer_lock);
