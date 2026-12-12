@@ -262,6 +262,7 @@ static void checkInterruptWhileBlocked() {
 // A new call can replace a call that is suspended in runBlocking() (the suspended call can never resume then): the
 // scheduler discards the old call's stack. The work, still running, must not touch that stack when it finishes.
 static void checkDiscardedStack() {
+	auto domain = std::make_shared<DarlingServer::BlockingCancellationDomain>();
 	std::mutex mutex;
 	std::condition_variable cv;
 	bool workEntered = false, releaseWork = false;
@@ -285,7 +286,8 @@ static void checkDiscardedStack() {
 		captured = owner;
 		watchWorkAllocation = true;
 		try {
-			auto completion = Thread::runBlocking([&, owner = std::move(owner)] {
+			DarlingServer::BlockingWorkOptions options; options.cancellationDomain = domain;
+			auto completion = Thread::runBlocking(std::move(options), [&, owner = std::move(owner)](const DarlingServer::BlockingCancellation&) {
 				std::unique_lock lock(mutex);
 				workEntered = true;
 				cv.notify_all();
@@ -325,6 +327,8 @@ static void checkDiscardedStack() {
 	check(retired.running == 1 && retired.detached == 1 && retired.completed == 0 &&
 		retired.cancellationRequested == 1,
 		"discarding a stack retains its running accepted callback and requests retirement");
+	check(domain->activity().outstanding == 1 && !domain->activity().sealed && !domain->trySealIdle(),
+		"stack retirement cannot finish or seal a domain with a running callback");
 
 	{
 		std::lock_guard lock(mutex);
@@ -348,6 +352,8 @@ static void checkDiscardedStack() {
 	const auto completed = thread->snapshotBlockingWork();
 	check(completed.entries.empty() && completed.totalAccepted == 1 && completed.totalCompleted == 1,
 		"only actual callback return removes the retired accepted operation");
+	check(domain->activity().outstanding == 0 && domain->trySealIdle(),
+		"the discarded callback's actual exception completes its domain enrollment");
 	thread->resume();
 	check(waitFor([&] { return newCallDone.load(); }, std::chrono::seconds(5)), "the replacement resumes only on its own wake");
 	std::puts("PASS discarded Work, result and exception retire without a stale wake");
@@ -398,42 +404,60 @@ static void checkReusedStackCompletion() {
 }
 
 static void checkPreparationFailures() {
-	unsigned failures = 0;
-	bool reachedSuccess = false;
-	for (long offset = 0; offset < 32; ++offset) {
-		std::atomic<bool> done{false}, ran{false};
-		bool caught = false;
-		unsigned before = failedAllocations;
-		auto thread = threadWithCall([&] {
-			allocationFailureAfter = offset;
-			try { Thread::runBlocking([&] { ran = true; }); }
-			catch (const std::bad_alloc&) { caught = true; }
-			allocationFailureAfter = -1;
-			done = true;
-		});
-		thread->onExit = [] { allocationFailureAfter = -1; };
-		dispatch(thread);
-		check(waitFor([&] { return done.load(); }, std::chrono::seconds(5)), "allocation-controlled admission finishes");
-		if (!caught) {
-			check(ran, "the first fully prepared operation runs");
-			reachedSuccess = true;
-			break;
+	for (bool typed : {false, true}) {
+		auto parent = std::make_shared<DarlingServer::BlockingCancellationDomain>();
+		auto domain = std::make_shared<DarlingServer::BlockingCancellationDomain>(parent);
+		unsigned failures = 0;
+		bool reachedSuccess = false;
+		for (long offset = 0; offset < 32; ++offset) {
+			std::atomic<bool> done{false}, ran{false};
+			bool caught = false;
+			unsigned before = failedAllocations;
+			auto thread = threadWithCall([&] {
+				DarlingServer::BlockingWorkOptions options; options.cancellationDomain = domain;
+				allocationFailureAfter = offset;
+				try {
+					if (typed) {
+						Thread::runBlocking(std::move(options), [&](const DarlingServer::BlockingCancellation&) {
+							check(domain->activity().outstanding == 1 && parent->activity().outstanding == 1,
+								"a prepared typed callback is enrolled exactly once before invocation");
+							ran = true;
+						});
+					} else Thread::runBlocking([&] { ran = true; });
+				}
+				catch (const std::bad_alloc&) { caught = true; }
+				allocationFailureAfter = -1;
+				done = true;
+			});
+			thread->onExit = [] { allocationFailureAfter = -1; };
+			dispatch(thread);
+			check(waitFor([&] { return done.load(); }, std::chrono::seconds(5)), "allocation-controlled admission finishes");
+			check(domain->activity().outstanding == 0 && parent->activity().outstanding == 0 &&
+				!domain->activity().sealed && !parent->activity().sealed,
+				"failed preparation leaves no domain enrollment and success finishes once");
+			if (!caught) {
+				check(ran, "the first fully prepared operation runs");
+				reachedSuccess = true;
+				break;
+			}
+			check(failedAllocations == before + 1 && !ran, "a preparation allocation fails before accepting work");
+			++failures;
 		}
-		check(failedAllocations == before + 1 && !ran, "a preparation allocation fails before accepting work");
-		++failures;
+		check(reachedSuccess && failures >= 4, "the sweep covers Work, wake, callback and queue-slot preparation");
+		std::printf("PASS %u %s preparation allocations fail before acceptance\n", failures, typed ? "typed" : "legacy");
 	}
-	check(reachedSuccess && failures >= 4, "the sweep covers Work, wake, callback and queue-slot preparation");
-	std::printf("PASS %u preparation allocations fail before acceptance\n", failures);
 }
 
 static void checkPreparedCompletion() {
+	auto domain = std::make_shared<DarlingServer::BlockingCancellationDomain>();
 	std::atomic<bool> entered{false}, release{false}, done{false};
 	unsigned before = failedAllocations;
 	int copied = 0;
 	auto thread = threadWithCall([&] {
 		auto resultOwner = std::make_shared<int>(0);
 		auto* result = resultOwner.get();
-		auto completed = Thread::runBlocking([&, owner = std::move(resultOwner)] {
+		DarlingServer::BlockingWorkOptions options; options.cancellationDomain = domain;
+		auto completed = Thread::runBlocking(std::move(options), [&, owner = std::move(resultOwner)](const DarlingServer::BlockingCancellation&) {
 			entered = true;
 			while (!release) std::this_thread::yield();
 			*owner = 73;
@@ -447,22 +471,31 @@ static void checkPreparedCompletion() {
 		std::shared_lock lock(thread->_rwlock);
 		return entered && thread->_suspended && !thread->_running;
 	}, std::chrono::seconds(5)), "the operation is parked before allocation denial");
+	check(domain->activity().outstanding == 1, "parked work remains enrolled before allocation denial");
 	denyAllocations = true;
 	release = true;
 	check(waitFor([&] { return done.load(); }, std::chrono::seconds(5)), "completion and wake succeed while allocations are denied");
 	denyAllocations = false;
 	check(copied == 73 && failedAllocations == before, "prepared completion allocates nothing and retains the result for copying");
+	check(domain->activity().outstanding == 0, "allocation-free completion finishes its domain enrollment");
 	std::puts("PASS accepted completion and wake allocate nothing");
 }
 
 // with interrupts disabled, a microthread can't suspend: the work runs in place
 static void checkInterruptsDisabled() {
+	auto domain = std::make_shared<DarlingServer::BlockingCancellationDomain>();
 	std::atomic<bool> done = false;
 	bool inPlace = false;
 	dispatch(threadWithCall([&] {
 		auto host = std::this_thread::get_id();
 		++interruptDisableCount;
 		Thread::runBlocking([&] { inPlace = std::this_thread::get_id() == host; });
+		DarlingServer::BlockingWorkOptions options; options.cancellationDomain = domain;
+		Thread::runBlocking(std::move(options), [&](const DarlingServer::BlockingCancellation&) {
+			check(std::this_thread::get_id() == host && domain->activity().outstanding == 1,
+				"interrupt-disabled typed work enrolls while running in place");
+		});
+		check(domain->activity().outstanding == 0, "interrupt-disabled callback return finishes enrollment");
 		--interruptDisableCount;
 		done = true;
 	}));
@@ -473,6 +506,7 @@ static void checkInterruptsDisabled() {
 
 static void checkOriginProvenance() {
 	using namespace DarlingServer;
+	auto domain = std::make_shared<BlockingCancellationDomain>();
 	std::atomic<unsigned> invoked{0};
 	std::atomic<bool> done{false};
 	auto thread = threadWithCall([&] {
@@ -480,6 +514,7 @@ static void checkOriginProvenance() {
 		check(origin != nullptr, "provenance admission runs on an actual scheduled microthread");
 		const auto before = origin->snapshotBlockingWork();
 		BlockingWorkOptions wrong;
+		wrong.cancellationDomain = domain;
 		wrong.provenance.threadIdentity = origin->eternalID() == 1 ? 2 : 1;
 		bool refused = false;
 		try {
@@ -488,9 +523,11 @@ static void checkOriginProvenance() {
 		} catch (const std::logic_error&) { refused = true; }
 		const auto rejected = origin->snapshotBlockingWork();
 		check(refused && invoked == 0 && rejected.entries.empty() &&
-			rejected.totalAccepted == before.totalAccepted && rejected.totalCompleted == before.totalCompleted,
+			rejected.totalAccepted == before.totalAccepted && rejected.totalCompleted == before.totalCompleted &&
+			domain->activity().outstanding == 0,
 			"a different nonzero originating identity is refused before invocation or accepted-work accounting");
 		BlockingWorkOptions matching;
+		matching.cancellationDomain = domain;
 		matching.provenance.threadIdentity = origin->eternalID();
 		auto completion = Thread::runBlocking(std::move(matching),
 			[&](const BlockingCancellation&) { ++invoked; });
@@ -499,6 +536,17 @@ static void checkOriginProvenance() {
 			completed.entries.empty() && completed.totalAccepted == before.totalAccepted + 1 &&
 			completed.totalCompleted == before.totalCompleted + 1,
 			"matching origin still invokes and completes exactly once after the refused admission");
+		check(domain->trySealIdle(), "the completed originating domain can seal");
+		BlockingWorkOptions sealed; sealed.cancellationDomain = domain;
+		refused = false;
+		try {
+			Thread::runBlocking(std::move(sealed), [&](const BlockingCancellation&) { ++invoked; });
+		} catch (const std::logic_error&) { refused = true; }
+		const auto afterSeal = origin->snapshotBlockingWork();
+		check(refused && invoked == 1 && afterSeal.totalAccepted == completed.totalAccepted &&
+			afterSeal.totalCompleted == completed.totalCompleted && domain->activity().outstanding == 0,
+			"a sealed async admission throws before invocation, attachment or an empty successful completion");
+		Thread::runBlocking([] {});
 		done = true;
 	});
 	dispatch(thread);
@@ -576,6 +624,174 @@ static void checkScopedCancellation() {
 	std::puts("PASS exact accepted-work scope, cooperative retirement and late admission");
 }
 
+static void checkSynchronousDomainActivity() {
+	using namespace DarlingServer;
+	auto parent = std::make_shared<BlockingCancellationDomain>();
+	auto domain = std::make_shared<BlockingCancellationDomain>(parent);
+	auto owner = std::make_shared<int>(37);
+	std::weak_ptr<int> captured = owner;
+	BlockingCancellation retained;
+	BlockingWorkOptions options; options.cancellationDomain = domain;
+	auto completion = Thread::runBlocking(std::move(options), [&, owner = std::move(owner)](const BlockingCancellation& cancellation) {
+		check(*owner == 37 && domain->activity().outstanding == 1 && parent->activity().outstanding == 1,
+			"synchronous callback enrollment covers its domain and parent");
+		check(!domain->trySealIdle() && !parent->trySealIdle(), "an in-place callback prevents an idle seal");
+		retained = cancellation;
+	});
+	check(domain->activity().outstanding == 0 && parent->activity().outstanding == 0 && !captured.expired(),
+		"callback return finishes activity while the completion still owns captures");
+	check(domain->trySealIdle() && domain->trySealIdle(), "an idle seal is permanent and idempotent");
+	domain->requestCancellation(BlockingCancellationReason::ImageRetired);
+	check(retained.retirementRequested() && domain->activity().sealed && domain->activity().outstanding == 0,
+		"a retained cancellation control and later retirement do not change finished activity");
+	completion = {};
+	check(captured.expired(), "the retained control does not own the completed callable's captures");
+
+	auto throwing = std::make_shared<BlockingCancellationDomain>(parent);
+	BlockingWorkOptions failure; failure.cancellationDomain = throwing;
+	bool caught = false;
+	try {
+		Thread::runBlocking(std::move(failure), [&](const BlockingCancellation&) {
+			check(throwing->activity().outstanding == 1 && parent->activity().outstanding == 1,
+				"a throwing synchronous callback remains enrolled until it throws");
+			throw std::system_error(EFAULT, std::generic_category());
+		});
+	} catch (const std::system_error& error) { caught = error.code().value() == EFAULT; }
+	check(caught && throwing->activity().outstanding == 0 && parent->activity().outstanding == 0,
+		"synchronous exceptions preserve their error and finish both enrollments");
+	std::puts("PASS synchronous domain activity ends at return or throw, before capture destruction");
+}
+
+static void checkDomainHierarchyAndSealing() {
+	using namespace DarlingServer;
+	auto root = std::make_shared<BlockingCancellationDomain>();
+	auto parent = std::make_shared<BlockingCancellationDomain>(root);
+	auto child = std::make_shared<BlockingCancellationDomain>(parent);
+	auto sibling = std::make_shared<BlockingCancellationDomain>(parent);
+	const BlockingCancellationDomain& selected = *child;
+	check(selected.activity().outstanding == 0 && !selected.activity().sealed &&
+		selected.tryEnroll() == BlockingWorkAdmission::Accepted, "an idle observation alone does not seal admission");
+	check(root->activity().outstanding == 1 && parent->activity().outstanding == 1 &&
+		selected.activity().outstanding == 1 && !root->trySealIdle() && !selected.trySealIdle(),
+		"a child enrollment keeps each ancestor busy");
+	parent->requestCancellation(BlockingCancellationReason::AttemptRetired);
+	check(selected.cancellationRequested() && root->activity().outstanding == 1,
+		"cancellation propagation does not complete enrolled work");
+	selected.finishEnrolled();
+	check(root->activity().outstanding == 0 && parent->activity().outstanding == 0 && selected.trySealIdle(),
+		"finishing the child releases exactly its ancestor reservations");
+	check(sibling->tryEnroll() == BlockingWorkAdmission::Accepted,
+		"a sealed phase does not seal its sibling or parent");
+	check(selected.tryEnroll() == BlockingWorkAdmission::Sealed && parent->activity().outstanding == 1 &&
+		root->activity().outstanding == 1 && sibling->activity().outstanding == 1,
+		"a refused child rolls back every acquired ancestor without consuming sibling activity");
+	sibling->finishEnrolled();
+	check(parent->trySealIdle(), "an ancestor can seal after all its descendants finish");
+	auto late = std::make_shared<BlockingCancellationDomain>(parent);
+	check(late->tryEnroll() == BlockingWorkAdmission::Sealed && root->activity().outstanding == 0 &&
+		late->activity().outstanding == 0, "a parent seal rejects newly created descendants and rolls back higher ancestors");
+	check(root->tryEnroll() == BlockingWorkAdmission::Accepted,
+		"a child seal does not permanently seal an otherwise idle ancestor");
+	root->finishEnrolled();
+	check(root->trySealIdle() && root->trySealIdle() && root->activity().sealed &&
+		root->tryEnroll() == BlockingWorkAdmission::Sealed, "a successful zero seal permanently refuses later enrollment");
+	std::puts("PASS domain hierarchy, cancellation independence, rollback and permanent idle seals");
+}
+
+static void checkQueuedDomainActivity() {
+	using namespace DarlingServer;
+	auto parent = std::make_shared<BlockingCancellationDomain>();
+	auto earlier = std::make_shared<BlockingCancellationDomain>(parent);
+	auto queuedDomain = std::make_shared<BlockingCancellationDomain>(parent);
+	const unsigned workers = Config::singleThreadedWorkQueue ? 1 : 2;
+	std::atomic<unsigned> entered{0}, finished{0};
+	std::atomic<bool> releaseEarlier{false}, queuedEntered{false}, releaseQueued{false}, done{false};
+	std::vector<std::shared_ptr<Thread>> blockers;
+	for (unsigned i = 0; i < workers; ++i) {
+		auto thread = threadWithCall([&] {
+			BlockingWorkOptions options; options.cancellationDomain = earlier;
+			Thread::runBlocking(std::move(options), [&](const BlockingCancellation&) {
+				++entered;
+				while (!releaseEarlier) std::this_thread::yield();
+			});
+			++finished;
+		});
+		blockers.push_back(thread);
+		dispatch(thread);
+	}
+	check(waitFor([&] { return entered == workers; }, std::chrono::seconds(5)), "all prepared-work workers are held by earlier callbacks");
+	auto queued = threadWithCall([&] {
+		BlockingWorkOptions options; options.cancellationDomain = queuedDomain;
+		Thread::runBlocking(std::move(options), [&](const BlockingCancellation&) {
+			queuedEntered = true;
+			while (!releaseQueued) std::this_thread::yield();
+		});
+		done = true;
+	});
+	dispatch(queued);
+	check(waitFor([&] { return queued->countBlockingWork().queued == 1; }, std::chrono::seconds(5)),
+		"the selected callback is accepted and queued without entering");
+	check(!queuedEntered && queuedDomain->activity().outstanding == 1 && parent->activity().outstanding == workers + 1 &&
+		!queuedDomain->trySealIdle() && !parent->trySealIdle(), "queued acceptance already prevents an idle domain seal");
+	earlier->requestCancellation(BlockingCancellationReason::ImageRetired);
+	auto freshEpoch = std::make_shared<BlockingCancellationDomain>();
+	check(earlier->activity().outstanding == workers && freshEpoch->activity().outstanding == 0,
+		"a fresh admission epoch does not account for still-running canceled predecessor callbacks");
+	releaseEarlier = true;
+	check(waitFor([&] { return queuedEntered && finished == workers; }, std::chrono::seconds(5)),
+		"the queued callback enters after earlier callbacks return");
+	queuedDomain->requestCancellation(BlockingCancellationReason::PhaseRetired);
+	check(queued->countBlockingWork().running == 1 && queuedDomain->activity().outstanding == 1 &&
+		parent->activity().outstanding == 1 && !queuedDomain->trySealIdle() && !done,
+		"queued-to-running and ignored cancellation do not decrement callback activity");
+	releaseQueued = true;
+	check(waitFor([&] { return done.load(); }, std::chrono::seconds(5)), "the ignored-cancellation callback eventually returns");
+	check(queuedDomain->activity().outstanding == 0 && parent->activity().outstanding == 0 && parent->trySealIdle(),
+		"actual returns alone finish the accepted lineage");
+	std::puts("PASS queued and running callback accounting survives cancellation and admission-epoch replacement");
+}
+
+static void checkConcurrentAdmissionAndSeal() {
+	using namespace DarlingServer;
+	unsigned accepted = 0, refused = 0;
+	for (unsigned round = 0; round < 128; ++round) {
+		auto domain = std::make_shared<BlockingCancellationDomain>();
+		std::atomic<bool> start{false}, sealAttempted{false};
+		bool sealed = false, admitted = false, rejected = false;
+		unsigned invoked = 0;
+		std::thread runner([&] {
+			while (!start) std::this_thread::yield();
+			if (round % 2) std::this_thread::yield();
+			BlockingWorkOptions options; options.cancellationDomain = domain;
+			try {
+				Thread::runBlocking(std::move(options), [&](const BlockingCancellation&) {
+					++invoked;
+					while (!sealAttempted) std::this_thread::yield();
+					check(!sealed, "a concurrent idle seal cannot succeed while an admitted callback is still running");
+				});
+				admitted = true;
+			} catch (const std::logic_error&) { rejected = true; }
+		});
+		std::thread sealer([&] {
+			while (!start) std::this_thread::yield();
+			if (!(round % 2)) std::this_thread::yield();
+			sealed = domain->trySealIdle();
+			sealAttempted = true;
+		});
+		start = true;
+		runner.join();
+		sealer.join();
+		check((admitted && !rejected && !sealed && invoked == 1) ||
+			(!admitted && rejected && sealed && invoked == 0),
+			"concurrent admission and sealing choose exactly one outcome, with explicit refusal before invocation");
+		check(domain->activity().outstanding == 0 && domain->trySealIdle() && domain->activity().sealed,
+			"each raced domain ends idle and permanently sealable");
+		accepted += admitted;
+		refused += rejected;
+	}
+	std::printf("PASS concurrent admission versus idle seal (%u accepted, %u explicitly refused)\n", accepted, refused);
+}
+
 int main(int argc, char** argv) {
 	discoverAllocationSize = true;
 	auto sizeProbe = std::make_shared<DarlingServer::BlockingWork>();
@@ -596,6 +812,10 @@ int main(int argc, char** argv) {
 	checkInterruptsDisabled();
 	checkOriginProvenance();
 	checkScopedCancellation();
+	checkSynchronousDomainActivity();
+	checkDomainHierarchyAndSealing();
+	checkQueuedDomainActivity();
+	checkConcurrentAdmissionAndSeal();
 
 	if (argc > 1 && std::strcmp(argv[1], "bench") == 0) {
 		long seconds = (argc > 2) ? std::stol(argv[2]) : 5;

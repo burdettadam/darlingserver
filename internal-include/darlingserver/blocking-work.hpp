@@ -90,14 +90,32 @@ struct BlockingWorkProvenance {
 	uint32_t startupPhase = 0;
 };
 
+enum class BlockingWorkAdmission : uint8_t {
+	Accepted,
+	Sealed,
+	Exhausted,
+};
+
+struct BlockingWorkActivity {
+	uint64_t outstanding = 0;
+	bool sealed = false;
+};
+
 // Share one domain with the operations admitted to the same image/admission or
 // exact exec attempt. A late accepted callback observes an earlier request on
 // its domain even if it missed the Thread's accepted-work cancellation scan.
-// This owner has no completion, joining, or publication authority.
+// Activity counts enrolled callbacks in this domain and its descendants, plus
+// temporary ancestor reservations made while descendant admission is pending.
+// It does not count captures, entire images across admission epochs or any
+// other source of native work.
+// It has no waiting, joining, result-publication or destruction authority.
 // An immutable parent lets a phase inherit an attempt's cancellation without
 // canceling its sibling phases when only that phase has retired.
 class BlockingCancellationDomain {
+	static constexpr uint64_t _sealedBit = uint64_t{1} << 63;
+	static constexpr uint64_t _countMask = _sealedBit - 1;
 	std::atomic<uint32_t> _reasons{0};
+	mutable std::atomic<uint64_t> _activity{0};
 	const std::shared_ptr<const BlockingCancellationDomain> _parent;
 public:
 	BlockingCancellationDomain() = default;
@@ -114,6 +132,46 @@ public:
 		return reasons;
 	}
 	bool cancellationRequested() const noexcept { return cancellationReasons() != 0; }
+	BlockingWorkAdmission tryEnroll() const noexcept {
+		// Reserve ancestors first: a successful parent seal excludes future
+		// descendants. A refused child rolls back only these reservations.
+		if (_parent) {
+			auto result = _parent->tryEnroll();
+			if (result != BlockingWorkAdmission::Accepted) return result;
+		}
+		auto value = _activity.load(std::memory_order_acquire);
+		BlockingWorkAdmission result;
+		for (;;) {
+			if (value & _sealedBit) { result = BlockingWorkAdmission::Sealed; break; }
+			if (value == _countMask) { result = BlockingWorkAdmission::Exhausted; break; }
+			if (_activity.compare_exchange_weak(value, value + 1,
+				std::memory_order_acq_rel, std::memory_order_acquire)) return BlockingWorkAdmission::Accepted;
+		}
+		if (_parent) _parent->finishEnrolled();
+		return result;
+	}
+	void finishEnrolled() const noexcept {
+		// Pair only with a successful enrollment. Cancellation, stack disposal
+		// and capture destruction never decrement an accepted callback count.
+		auto value = _activity.load(std::memory_order_acquire);
+		for (;;) {
+			if (!value || (value & _sealedBit)) std::terminate();
+			if (_activity.compare_exchange_weak(value, value - 1,
+				std::memory_order_acq_rel, std::memory_order_acquire)) break;
+		}
+		if (_parent) _parent->finishEnrolled();
+	}
+	BlockingWorkActivity activity() const noexcept {
+		auto value = _activity.load(std::memory_order_acquire);
+		return {value & _countMask, (value & _sealedBit) != 0};
+	}
+	bool trySealIdle() const noexcept {
+		// The sole transition to a permanent local seal shares the admission
+		// atomic. Observing zero alone never prevents another enrollment.
+		uint64_t expected = 0;
+		return _activity.compare_exchange_strong(expected, _sealedBit,
+			std::memory_order_acq_rel, std::memory_order_acquire) || expected == _sealedBit;
+	}
 };
 
 struct BlockingWorkOptions {
@@ -122,6 +180,10 @@ struct BlockingWorkOptions {
 };
 
 struct BlockingWorkControl {
+private:
+	enum class Enrollment : uint8_t { Unenrolled, Enrolling, Enrolled, Refused, Finished };
+	std::atomic<Enrollment> _enrollment{Enrollment::Unenrolled};
+public:
 	const BlockingWorkProvenance provenance;
 	const std::shared_ptr<BlockingCancellationDomain> cancellationDomain;
 	std::atomic<BlockingWorkExecution> execution{BlockingWorkExecution::Queued};
@@ -130,6 +192,21 @@ struct BlockingWorkControl {
 
 	explicit BlockingWorkControl(BlockingWorkOptions&& options) noexcept:
 		provenance(options.provenance), cancellationDomain(std::move(options.cancellationDomain)) {}
+	BlockingWorkAdmission tryEnroll() noexcept {
+		auto expected = Enrollment::Unenrolled;
+		if (!_enrollment.compare_exchange_strong(expected, Enrollment::Enrolling,
+			std::memory_order_acq_rel, std::memory_order_acquire)) std::terminate();
+		auto result = cancellationDomain ? cancellationDomain->tryEnroll() : BlockingWorkAdmission::Accepted;
+		_enrollment.store(result == BlockingWorkAdmission::Accepted ? Enrollment::Enrolled : Enrollment::Refused,
+			std::memory_order_release);
+		return result;
+	}
+	void finishEnrolled() noexcept {
+		auto expected = Enrollment::Enrolled;
+		if (!_enrollment.compare_exchange_strong(expected, Enrollment::Finished,
+			std::memory_order_acq_rel, std::memory_order_acquire)) std::terminate();
+		if (cancellationDomain) cancellationDomain->finishEnrolled();
+	}
 	void requestCancellation(BlockingCancellationReason reason) noexcept {
 		localCancellationReasons.fetch_or(static_cast<uint32_t>(reason), std::memory_order_release);
 	}

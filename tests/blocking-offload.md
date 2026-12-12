@@ -30,7 +30,16 @@ It checks that:
   its retained exception, releasing result captures outside the Thread lock;
 - a late completion never wakes an unrelated replacement suspension, and
   cannot detach a replacement wait merely because its stack reused the old
-  stack's address.
+  stack's address;
+- typed synchronous, queued and running callbacks enroll once in their
+  cancellation domain and every ancestor, and finish only when the callback
+  returns or throws, even if cancellation is ignored or its stack is retired;
+- a refused child enrollment rolls back its ancestor reservations, and an
+  idle permanent seal rejects later enrollment in that domain or any of its
+  descendants, without sealing siblings;
+- actual native threads race synchronous callback admission against an idle
+  seal, yielding either an accepted callback that keeps the seal from
+  succeeding or an explicit refusal before callback invocation.
 
 Accepted waits are owned by their Thread outside its microthread stacks and
 are detached by exact stack-disposal hooks. A worker completion retires only
@@ -42,6 +51,35 @@ The allocation sweep starts after both work queues have been initialized.
 It covers prepared admission, completion and wake, not first-use native worker
 bootstrap failure. `SINGLE_THREADED=0` exercises the same controls with multiple
 workers. These are local host controls, not guest-runtime qualification.
+
+## Callback activity and its limits
+
+`BlockingCancellationDomain::activity()` reads an outstanding count and its
+local permanent seal coherently. The packed atomic also arbitrates admission
+against `trySealIdle()`: observing zero alone does not close admission.
+Enrollment reserves ancestors first and rolls them back if a child refuses.
+Those temporary reservations can conservatively keep an ancestor busy even
+before a callback is accepted. Completion releases the child and then its
+ancestors. Cancellation requests are independent of both transitions. A
+successful seal is idempotent, cannot be reopened, does not wait, and does not
+cancel work.
+
+The count covers explicitly enrolled callbacks in that domain's lineage,
+including those temporary admission reservations. It can become idle before
+the Thread publishes its completed execution state, removes its accepted-list
+entry or posts the wake. Captures can remain alive in the returned completion
+owner after the count reaches zero. Accordingly, neither an idle observation
+nor a seal authorizes native object destruction, result publication or image
+replacement. A successor domain also does not account for callbacks still
+retained by an older admission epoch.
+
+Typed in-place execution participates in the same accounting. Legacy
+in-place calls have no domain; null-domain offloads retain their existing
+behavior. Pre-admission allocation and origin validation failures add no
+activity. Refusal of a sealed or exhausted domain is an internal exception,
+not an empty successful completion or a newly chosen guest error. There is
+currently no production caller of `trySealIdle()` and no exec protocol that
+uses it to claim image-wide quiescence.
 
 `BENCH="<seconds> [calls]"` also prints the latency of fast calls arriving
 every millisecond during a slow call of that many seconds, with the work done

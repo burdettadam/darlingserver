@@ -1526,16 +1526,29 @@ DarlingServer::BlockingCompletion DarlingServer::Thread::runBlocking(BlockingWor
 
 DarlingServer::BlockingCompletion DarlingServer::Thread::_runBlocking(std::shared_ptr<BlockingWork> owned) {
 	Thread* self = currentThread().get();
+	auto enroll = [](BlockingWorkControl& control) {
+		switch (control.tryEnroll()) {
+			case BlockingWorkAdmission::Accepted: return;
+			case BlockingWorkAdmission::Sealed:
+				throw std::logic_error("Blocking work domain is permanently sealed");
+			case BlockingWorkAdmission::Exhausted:
+				throw std::overflow_error("Blocking work domain activity exhausted");
+		}
+		std::terminate();
+	};
 	if (!self || interruptDisableCount > 0) {
 		// Synchronous callers have no offloaded accepted entry. Still preserve
 		// the domain and real completion state for result-publication checks.
+		enroll(*owned->control);
 		owned->control->execution.store(BlockingWorkExecution::Running, std::memory_order_release);
 		BlockingCancellation cancellation(owned->control);
 		try { owned->function(cancellation); }
 		catch (...) {
+			owned->control->finishEnrolled();
 			owned->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
 			throw;
 		}
+		owned->control->finishEnrolled();
 		owned->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
 		return BlockingCompletion(std::move(owned));
 	}
@@ -1557,6 +1570,9 @@ DarlingServer::BlockingCompletion DarlingServer::Thread::_runBlocking(std::share
 		// authoritative refusal, real result and any partial-progress handling.
 		try { work->function(cancellation); }
 		catch (...) { work->error = std::current_exception(); }
+		// This counts callback return, not the later completion publication,
+		// wake or capture release. None of those is authorized by domain idle.
+		work->control->finishEnrolled();
 
 		libsimple_lock_lock(&work->gate);
 		expected = BlockingWorkExecution::Running;
@@ -1603,6 +1619,9 @@ DarlingServer::BlockingCompletion DarlingServer::Thread::_runBlocking(std::share
 		owned->native = self->_dtapeThread;
 		owned->stack = self->_handlingInterruptedCall ? self->_interrupts.top().savedStack.base : self->_stack.base;
 		if (!owned->stack) throw std::logic_error("Blocking work has no originating stack");
+		// After enrollment, attachment and prepared submission cannot throw.
+		// Refuse before manually locking the completion gate or accepting work.
+		enroll(*owned->control);
 		libsimple_lock_lock(&work->gate);
 		self->_blockingWorks.attach(std::move(owned));
 	}
