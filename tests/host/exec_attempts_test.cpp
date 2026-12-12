@@ -1559,6 +1559,7 @@ public:
     ~HeldImageCallback() { finish(); }
 };
 
+#if EXEC_PROTOCOL && EXEC_MANAGED_CHECKOUT
 static std::shared_ptr<Process::PreparedExec> selectedAccountingPreparation(Fixture& fixture, int descriptor) {
     Filesystem::ReadableObject image;
     if (Filesystem::ReadableObject::pin(descriptor, image)) std::abort();
@@ -1578,7 +1579,9 @@ static std::shared_ptr<Process::PreparedExec> selectedAccountingPreparation(Fixt
     fixture.process->selectedAdmissionControl = true;
     return prepared;
 }
+#endif
 
+#if EXEC_PROTOCOL && EXEC_MANAGED_CHECKOUT && EXEC_CANCEL_PROTOCOL
 static void imageActivityAcrossAdmissions() {
     ImageFiles files;
     for (bool selected : {false, true}) {
@@ -1622,7 +1625,9 @@ static void imageActivityAcrossAdmissions() {
             "callback completion leaves the image aggregate open without a production seal");
     }
 }
+#endif
 
+#if EXEC_PROTOCOL && EXEC_CANCEL_PROTOCOL
 static void imageParentReplacementAndDeath() {
     Fixture fixture;
     auto oldParent = fixture.process->_blockingImageLifetime;
@@ -1672,7 +1677,9 @@ static void imageParentReplacementAndDeath() {
         "retired image parent and child owners are gone before legacy replacement native creation begins");
     duringNativeCreate = {};
 }
+#endif
 
+#if EXEC_PROTOCOL && EXEC_MANAGED_CHECKOUT
 static void imageParentAdmissionFailuresAndRaces() {
     ImageFiles files;
     for (unsigned failAt = 1; failAt <= 3; ++failAt) {
@@ -1753,6 +1760,7 @@ static void imageParentAdmissionFailuresAndRaces() {
             "legacy sibling preparation and publication share the final Process lock without a credential lock");
     }
 }
+#endif
 
 static std::shared_ptr<const Filesystem::ReadableObject> pendingImage(Process& process, Process::ExecAttemptID attempt) {
 #if EXEC_IMAGE_PROTOCOL
@@ -2208,9 +2216,15 @@ int main() {
     currentImageSequence();
 #if EXEC_READABLE_OBJECT && EXEC_PROTOCOL
     const unsigned beforeImages = nativeFDCount();
+#if EXEC_MANAGED_CHECKOUT && EXEC_CANCEL_PROTOCOL
     imageActivityAcrossAdmissions();
+#endif
+#if EXEC_CANCEL_PROTOCOL
     imageParentReplacementAndDeath();
+#endif
+#if EXEC_MANAGED_CHECKOUT
     imageParentAdmissionFailuresAndRaces();
+#endif
     imageIdentityAndCompletion();
     imageRefusalAndAllocation();
     imageRetirementAndRPC();
