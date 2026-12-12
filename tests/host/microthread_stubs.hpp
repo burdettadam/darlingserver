@@ -30,9 +30,9 @@
 constexpr uint64_t DTAPE_KERNEL_THREAD_ID_THRESHOLD = 65536;
 inline std::atomic<unsigned> liveFixtureStacks{0};
 #endif
-#if KERNEL_ASYNC_CONTROL || BLOCKING_OFFLOAD_CONTROL
+// Every scheduler fixture represents the native thread as an opaque pointer,
+// including configurations that do not extract the async/disposal methods.
 using dtape_thread_t = void;
-#endif
 #if KERNEL_ASYNC_CONTROL
 struct dtape_semaphore_t;
 // Real Stream flush/destruction is tested by logging_test. This seam injects
