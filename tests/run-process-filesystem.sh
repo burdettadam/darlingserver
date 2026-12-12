@@ -28,6 +28,27 @@ fi
 if [ "${PROCESS_FILESYSTEM_PATH_QUERIES_ONLY:-0}" = 0 ] && \
     [ "${PROCESS_FILESYSTEM_IMAGE_SEQUENCE_ONLY:-0}" = 0 ] && \
     [ "${PROCESS_FILESYSTEM_EXEC_STANDARDS_ONLY:-0}" = 0 ] && \
+    [ "${PROCESS_FILESYSTEM_LOADER_DELIVERY_ONLY:-0}" = 0 ] && \
+    [ "${PROCESS_FILESYSTEM_PREPARE_EXEC_ONLY:-0}" = 0 ]; then
+    python3 -I -B "$here/host/process-initial-capture-inc.py" \
+        "${PROCESS_FILESYSTEM_INITIAL_CAPTURE_SOURCE:-$root/src/process-startup-filesystem.cpp}" "$work/initial-capture.inc"
+    sh "$here/host/extract-static.sh" "$root/src/process.cpp" \
+        DarlingServer::Process::_nativeWorkStatus > "$work/native-work-status.inc"
+    "${CXX:-c++}" "$@" -std=c++17 -Wno-missing-field-initializers \
+        -DPROCESS_FILESYSTEM_CONTROLLED_WORKER=1 \
+        -DPROCESS_FILESYSTEM_DECLARATIONS=\""$work/declarations.inc"\" \
+        -DPROCESS_NATIVE_WORK_STATUS=\""$work/native-work-status.inc"\" \
+        -DPROCESS_INITIAL_CAPTURE=\""$work/initial-capture.inc"\" \
+        "$here/host/process_initial_capture_test.cpp" "$root/src/utility.cpp" \
+        -Wl,--wrap=pthread_rwlock_rdlock,--wrap=close -o "$work/initial-capture-test"
+    if [ "${PROCESS_FILESYSTEM_INITIAL_CAPTURE_ONLY:-0}" = 1 ]; then
+        "$work/initial-capture-test"
+        exit
+    fi
+fi
+if [ "${PROCESS_FILESYSTEM_PATH_QUERIES_ONLY:-0}" = 0 ] && \
+    [ "${PROCESS_FILESYSTEM_IMAGE_SEQUENCE_ONLY:-0}" = 0 ] && \
+    [ "${PROCESS_FILESYSTEM_EXEC_STANDARDS_ONLY:-0}" = 0 ] && \
     [ "${PROCESS_FILESYSTEM_LOADER_DELIVERY_ONLY:-0}" = 0 ]; then
     python3 -I -B "$here/host/process-prepare-exec-inc.py" \
         "${PROCESS_FILESYSTEM_PREPARE_EXEC_SOURCE:-$root/src/process-readonly-filesystem.cpp}" "$work/prepare-exec.inc"
@@ -96,4 +117,7 @@ if [ -x "$work/loader-test" ]; then
 fi
 if [ -x "$work/prepare-exec-test" ]; then
     "$work/prepare-exec-test" "$work/fixture"
+fi
+if [ -x "$work/initial-capture-test" ]; then
+    "$work/initial-capture-test"
 fi

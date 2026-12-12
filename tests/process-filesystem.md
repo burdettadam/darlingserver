@@ -336,6 +336,39 @@ All other sources and controls remain the candidate's. Record their hashes
 before and after each run, including failed attempts; label this an
 **old-body/new-controls composition**, never an unchanged historical suite.
 
+## Initial-capture retained refusal companion
+
+`PROCESS_FILESYSTEM_INITIAL_CAPTURE_ONLY=1 tests/run-process-filesystem.sh`
+builds and runs only the initial-capture companion. The full runner includes
+it once after the other companions. CMake builds
+`dserver_process_initial_capture_test`; CTest registers
+`darlingserver_process_initial_capture` with a 35-second timeout.
+
+The extractor compiles the exact `CaptureWork`, status checker, submission and
+enclosing exception handlers from `_attachStartupFilesystem`. It uses the
+unchanged shared Thread submission adapter and actual `_nativeWorkStatus`.
+The admission/Thread results, native capture outcomes and candidate-to-channel
+ownership edge are **models**. The shared Process/Thread models own actual
+empty ProcessState, cancellation-domain, native-pipe and descriptor objects.
+No startup identity, private capture constructor or admitted image is
+supplied. Modeled completion recovers Thread/candidate owners but leaves the
+image empty; this is not successful native capture or attachment.
+
+Controls cover combined status precedence on sealed refusal, retained owners
+through the locked check and release after unlocking, no invocation or default
+result recovery, the initial-capture cancellation mask, cancellation arriving
+at native lock acquisition, native-error precedence and the existing exception
+translations. A test-only wrapper around `pthread_rwlock_rdlock` requests
+cancellation immediately after lock acquisition to distinguish the pre-lock
+snapshot from a later read. The actual native capture exchange, later child
+checks, replacement binding and complete attachment publication are explicitly
+reported **UNREACHED**. Source preservation and hosted integration are separate
+evidence. Domain saturation and native microthread scheduling are not modeled.
+
+`PROCESS_FILESYSTEM_INITIAL_CAPTURE_SOURCE` selects an immutable old source for
+this block alone. Use identical final controls and retain pre/post input hashes
+for both runs, labeling the baseline **old-body/new-controls composition**.
+
 The existing public Darling implementation supplies the Process/task lifecycle,
 credential selection and retained component APIs. Independently written tests
 use caller-owned native files. Primary public contracts used for the behavior

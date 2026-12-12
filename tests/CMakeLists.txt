@@ -802,6 +802,41 @@ add_test(NAME darlingserver_process_prepare_exec
 	COMMAND sh ${host}/with-temp-dir.sh $<TARGET_FILE:dserver_process_prepare_exec_test>)
 set_tests_properties(darlingserver_process_prepare_exec PROPERTIES TIMEOUT 35 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
+# Exact initial-capture work/checker/try block. Startup admission and native
+# capture outcomes remain models; no selected startup identity is constructed.
+add_custom_command(
+	OUTPUT ${gen}/process_initial_capture.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND python3 -I -B ${host}/process-initial-capture-inc.py
+		${root}/src/process-startup-filesystem.cpp ${gen}/process_initial_capture.inc
+	DEPENDS ${host}/process-initial-capture-inc.py ${root}/src/process-startup-filesystem.cpp
+	VERBATIM
+)
+add_executable(dserver_process_initial_capture_test ${host}/process_initial_capture_test.cpp
+	${root}/src/utility.cpp ${gen}/process_filesystem_declarations.inc
+	${gen}/process_native_work_status.inc ${gen}/process_initial_capture.inc)
+target_include_directories(dserver_process_initial_capture_test BEFORE PRIVATE
+	${host}/process-filesystem-stubs ${host}/credentials-stubs
+	${root}/duct-tape/include ${root}/include ${root}/internal-include)
+target_include_directories(dserver_process_initial_capture_test SYSTEM PRIVATE ${gen}/rpc/include)
+if (TARGET generate_dserver_rpc_wrappers)
+	target_include_directories(dserver_process_initial_capture_test SYSTEM PRIVATE ${darlingserver_BINARY_DIR}/include)
+endif()
+target_compile_options(dserver_process_initial_capture_test PRIVATE -pthread -Wall -Wextra -Werror -Wno-attributes
+	-Wno-missing-field-initializers -std=c++17)
+target_compile_definitions(dserver_process_initial_capture_test PRIVATE PROCESS_FILESYSTEM_CONTROLLED_WORKER=1
+	PROCESS_FILESYSTEM_DECLARATIONS="${gen}/process_filesystem_declarations.inc"
+	PROCESS_NATIVE_WORK_STATUS="${gen}/process_native_work_status.inc"
+	PROCESS_INITIAL_CAPTURE="${gen}/process_initial_capture.inc")
+target_link_options(dserver_process_initial_capture_test PRIVATE -pthread -Wl,--wrap=pthread_rwlock_rdlock,--wrap=close)
+if (NOT "${dserver_sanitizers}" STREQUAL "")
+	target_compile_options(dserver_process_initial_capture_test PRIVATE -fsanitize=${dserver_sanitizers} -fno-omit-frame-pointer)
+	target_link_options(dserver_process_initial_capture_test PRIVATE -fsanitize=${dserver_sanitizers})
+endif()
+add_dependencies(dserver_process_initial_capture_test dserver_test_rpc)
+add_test(NAME darlingserver_process_initial_capture COMMAND dserver_process_initial_capture_test)
+set_tests_properties(darlingserver_process_initial_capture PROPERTIES TIMEOUT 35 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
 # Regular-file descriptions, truthful counted progress and shared offsets.
 add_executable(dserver_open_file_description_test ${host}/open_file_description_test.cpp
 	${root}/src/process-filesystem.cpp ${root}/src/filesystem-process-state.cpp

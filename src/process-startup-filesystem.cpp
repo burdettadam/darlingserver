@@ -94,6 +94,24 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 				std::shared_ptr<const RetainedImageMemory> image;
 				int error = 0;
 			};
+			auto publicationStatus = [](const CaptureWork& work, const BlockingCancellation* cancellation) {
+				const auto reasons = cancellation ? cancellation->cancellationReasons() : 0;
+				std::shared_lock lock(work.process->_rwlock, std::defer_lock);
+				std::shared_lock threadLock(work.thread->_rwlock, std::defer_lock);
+				std::lock(lock, threadLock);
+				if (int error = work.process->_filesystemAdmissionStatusLocked()) return error;
+				if (!work.process->_filesystemThreadMatchesLocked(work.thread, work.threadIdentity))
+					return -ESRCH;
+				if (work.process->_lastExecAttempt != work.execSequence ||
+					work.process->_execImageSequence != work.binding.imageSequence ||
+					work.process->_pidfd != work.lifetime) return -ESTALE;
+				// A retired stack has no recipient even if its containing
+				// Thread still describes this image. Other cancellation
+				// reasons rely on the existing lifecycle checks above.
+				constexpr auto unavailable = static_cast<uint32_t>(BlockingCancellationReason::StackRetired) |
+					static_cast<uint32_t>(BlockingCancellationReason::OriginUnavailable);
+				return (reasons & unavailable) ? -ESRCH : 0;
+			};
 			try {
 				auto work = std::make_shared<CaptureWork>();
 				work->process = shared_from_this();
@@ -108,32 +126,21 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 				// candidate/channel owners on a stack that suspension may discard.
 				pipes.reset();
 				auto* result = work.get();
-				auto completed = Thread::runBlocking(std::move(captureOptions),
-					[work = std::move(work)](const BlockingCancellation& cancellation) {
-					auto publicationStatus = [&] {
-						const auto reasons = cancellation.cancellationReasons();
-						std::shared_lock lock(work->process->_rwlock, std::defer_lock);
-						std::shared_lock threadLock(work->thread->_rwlock, std::defer_lock);
-						std::lock(lock, threadLock);
-						if (int error = work->process->_filesystemAdmissionStatusLocked()) return error;
-						if (!work->process->_filesystemThreadMatchesLocked(work->thread, work->threadIdentity))
-							return -ESRCH;
-						if (work->process->_lastExecAttempt != work->execSequence ||
-							work->process->_execImageSequence != work->binding.imageSequence ||
-							work->process->_pidfd != work->lifetime) return -ESTALE;
-						// A retired stack has no recipient even if its containing
-						// Thread still describes this image. Other cancellation
-						// reasons rely on the existing lifecycle checks above.
-						constexpr auto unavailable = static_cast<uint32_t>(BlockingCancellationReason::StackRetired) |
-							static_cast<uint32_t>(BlockingCancellationReason::OriginUnavailable);
-						return (reasons & unavailable) ? -ESRCH : 0;
-					};
-					if ((work->error = publicationStatus())) return;
+				auto submission = Thread::submitBlocking(std::move(captureOptions),
+					[work = std::move(work), publicationStatus](const BlockingCancellation& cancellation) {
+					auto status = [&] { return publicationStatus(*work, &cancellation); };
+					if ((work->error = status())) return;
 					NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
 					const auto outcome = work->capture->capture(context, work->binding,
 						work->lifetime->fd(), work->image);
-					work->error = Process::_nativeWorkStatus(outcome, publicationStatus());
+					work->error = Process::_nativeWorkStatus(outcome, status());
 				});
+				if (!submission.completed()) {
+					if (int error = publicationStatus(*result, nullptr)) return error;
+				}
+				// Refusal keeps inputs alive until the status recheck has unlocked.
+				// A current selection preserves its exception before any result is read.
+				auto completed = std::move(submission).completion();
 				if (result->error) return result->error;
 				thread = std::move(result->thread);
 				candidate = std::move(result->filesystem);
