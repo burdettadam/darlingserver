@@ -226,6 +226,31 @@ SET a previously issued cookie and CURRENT zero are the supported seeks.
 This initial-image profile writes an 8-byte base for either layout and refuses
 an unqualified Process architecture.
 
+Directory delivery also uses the retained `BlockingSubmission` outcome. Its
+stateless publication checker is shared by accepted callback checkpoints and
+the caller's domain-refusal recheck. When submission returns a refused outcome,
+the captured operation, image and descriptor remain owned by that outcome
+while the same directory-or-development publication, architecture, image
+binding and published-owner checks run. An established invalid-selection
+status keeps its existing precedence; a still-current selection, including
+cancellation alone, preserves the compatibility exception. The defensive
+worker `EIO` initializer is never treated as an admission result. Earlier
+Thread origin/stack validation and other submission exceptions retain their
+existing behavior; the component adapter does not model those checks.
+
+The sealed-domain controls exercise both native handle profiles, including
+Process/Thread death, changed image/admission, pending exec, architecture
+precedence and an unpublished-owner refusal. They compare untouched record
+bytes, base cookie, output count and a nonzero directory position, as well as
+absence of worker/delivery starts and final image/descriptor retirement after
+native locks are released. Ownership throughout the checker follows from the
+retained submission in the reviewed source; these controls observe final
+release rather than an intermediate point inside the locked recheck.
+Unpublished-owner `EOPNOTSUPP` is exercised through the actual readonly
+publication check. The later exact published-image-pointer mismatch `ESTALE`
+branch is source-reviewed only: this development fixture has no selected
+startup identity and does not dynamically reach that branch.
+
 The focused controls exercise exact and malformed callback completion, invalid
 stage order and reuse, legacy and wide cookie issuance, independent opens,
 long-name refills, a larger-than-batch request, actual partial record/base

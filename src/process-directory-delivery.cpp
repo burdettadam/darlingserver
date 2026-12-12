@@ -58,6 +58,24 @@ int Process::_enumerateFilesystemToMemory(ProcessOperation operation,
 		uint64_t transferred = 0;
 		int error = -EIO;
 	};
+	// The submission owns every selected input while this stateless check runs
+	// either in the accepted callback or in the caller after domain refusal.
+	auto publicationStatus = [](Process& process, const Work& work,
+		const BlockingCancellation* cancellation) {
+		std::shared_lock lock(process._rwlock, std::defer_lock);
+		std::shared_lock threadLock(work.operation.thread->_rwlock, std::defer_lock);
+		std::lock(lock, threadLock);
+		int error = work.publishedOwner ?
+			process._directoryFilesystemPublicationStatusLocked(work.operation) :
+			process._filesystemPublicationStatusLocked(work.operation);
+		if (!error && process._architecture != Architecture::x86_64) error = -EOPNOTSUPP;
+		if (!error && (!work.image->matches(process.eternalID(), work.operation.imageSequence) ||
+			(work.publishedOwner && process._imageMemory != work.image))) error = -ESTALE;
+		const bool requested = cancellation && cancellation->cancellationRequested();
+		if (!error && requested &&
+			(cancellation->cancellationReasons() & retiredCallerReasons)) error = -ESRCH;
+		return error;
+	};
 	try {
 		auto owner = std::make_shared<Work>(Work{std::move(operation), std::move(image), std::move(capturedDescriptor),
 			destination, requested, baseAddress, layout, publishedOwner});
@@ -70,49 +88,36 @@ int Process::_enumerateFilesystemToMemory(ProcessOperation operation,
 		options.provenance.phase = BlockingWorkPhase::ImageOperation;
 		options.provenance.kind = BlockingWorkKind::DirectoryRead;
 		options.cancellationDomain = result->operation.blockingDomain;
-		auto completed = Thread::runBlocking(std::move(options),
-			[process = shared_from_this(), work = std::move(owner)](const BlockingCancellation& cancellation) {
-			auto publicationStatus = [&] {
-				std::shared_lock lock(process->_rwlock, std::defer_lock);
-				std::shared_lock threadLock(work->operation.thread->_rwlock, std::defer_lock);
-				std::lock(lock, threadLock);
-				int error = work->publishedOwner ?
-					process->_directoryFilesystemPublicationStatusLocked(work->operation) :
-					process->_filesystemPublicationStatusLocked(work->operation);
-				if (!error && process->_architecture != Architecture::x86_64) error = -EOPNOTSUPP;
-				if (!error && (!work->image->matches(process->eternalID(), work->operation.imageSequence) ||
-					(work->publishedOwner && process->_imageMemory != work->image))) error = -ESTALE;
-				const bool requested = cancellation.cancellationRequested();
-				if (!error && requested && (cancellation.cancellationReasons() & retiredCallerReasons)) error = -ESRCH;
-				return error;
-			};
-			if ((work->error = publicationStatus())) return;
+		auto submission = Thread::submitBlocking(std::move(options),
+			[process = shared_from_this(), work = std::move(owner), publicationStatus](const BlockingCancellation& cancellation) {
+			auto status = [&] { return publicationStatus(*process, *work, &cancellation); };
+			if ((work->error = status())) return;
 			NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
 			DirectoryOpenDescription::PreparedOperation prepared(context, *work->operation.directoryDescription);
-			if ((work->error = Process::_nativeWorkStatus(prepared.admission(), publicationStatus()))) return;
+			if ((work->error = Process::_nativeWorkStatus(prepared.admission(), status()))) return;
 			auto validDestination = [](uint64_t address, size_t length) {
 				constexpr uint64_t maximum = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
 				return address <= maximum && address <= std::numeric_limits<uintptr_t>::max() &&
 					length <= maximum - address;
 			};
 			std::vector<uint8_t> bytes;
-			if ((work->error = publicationStatus())) return;
+			if ((work->error = status())) return;
 			const auto source = prepared.prepare(context, work->operation.session->authority,
 				work->operation.object, work->layout, work->requested, bytes);
-			if ((work->error = Process::_nativeWorkStatus(source, publicationStatus()))) return;
+			if ((work->error = Process::_nativeWorkStatus(source, status()))) return;
 			if (!validDestination(work->baseAddress, sizeof(uint64_t)) ||
 				(!bytes.empty() && !validDestination(work->destination, bytes.size()))) {
 				work->error = -EFAULT; return;
 			}
 			uint8_t base[sizeof(uint64_t)]{};
 			darling_recorded_dirent_store(base, prepared._begin, sizeof(base));
-			if ((work->error = publicationStatus())) return;
+			if ((work->error = status())) return;
 			// No Process/Thread lock crosses destination writes. A failed or
 			// short record batch leaves basep and directory position unchanged.
 			const auto records = bytes.empty() ? RetainedImageMemory::Delivery{} :
 				work->image->deliver(static_cast<uintptr_t>(work->destination), bytes);
 			if ((work->error = prepared.acceptRecords(records.transferred, records.error))) return;
-			if ((work->error = publicationStatus())) return;
+			if ((work->error = status())) return;
 			const auto cookie = work->image->deliver(static_cast<uintptr_t>(work->baseAddress), base, sizeof(base));
 			if ((work->error = prepared.acceptBase(cookie.transferred, cookie.error))) return;
 			// Exact data and basep acceptance is the commit boundary. No later
@@ -121,6 +126,12 @@ int Process::_enumerateFilesystemToMemory(ProcessOperation operation,
 			if ((work->error = prepared.commit())) return;
 			work->transferred = bytes.size();
 		});
+		if (!submission.completed()) {
+			if (int error = publicationStatus(*this, *result, nullptr)) return error;
+		}
+		// Still-current refusal has no guest errno. Keep the compatibility
+		// exception and consume worker results only after completed ownership.
+		auto completed = std::move(submission).completion();
 		if (result->error) return result->error;
 		transferred = result->transferred;
 		return 0;

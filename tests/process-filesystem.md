@@ -216,6 +216,61 @@ diagnostic when they are missing. It does not turn an unavailable publisher into
 a successful skip. Wrapper execution uses Python's isolated mode and disables
 bytecode writes.
 
+## Loader-path retained submission controls
+
+`readonlyFilesystemMldrPath` uses the retained submission outcome to recheck
+its selected operation and exact native image owner when the domain refuses
+the callback. The accepted callback and refused caller share one stateless
+checker under the same Process/Thread locks. Accepted callbacks still observe
+cancellation after the authoritative checks, including when those checks
+already fail. Refusal performs no destination write and releases retained
+owners after unlocking. A current selection, including cancellation alone,
+keeps the compatibility exception; the untouched result initializer cannot
+become a successful delivery. Allocation, origin/stack and callback failures
+that throw before returning an outcome keep their existing exception surface.
+These rules add no guest errno or production domain seal.
+
+The ordinary `run-process-filesystem.sh` runner now finishes with a
+handle-independent loader companion after the unchanged Export/IdentityOnly
+Process controls. `PROCESS_FILESYSTEM_LOADER_DELIVERY_ONLY=1` selects just this
+companion. CMake builds `dserver_process_loader_delivery_test` and registers
+`darlingserver_process_loader_delivery`. Its extraction step requires exactly
+one current loader-method boundary and one cancellation mask from
+`process-readonly-filesystem.cpp`; the entire actual method is compiled without
+a private implementation copy. Both source and extractor are build dependencies.
+
+The companion reuses the existing Process declarations, real ProcessOperation,
+the shared v42 Thread/BlockingSubmission adapter, and real RetainedImageMemory
+delivery to the fixture's own unchanged native address space. Its three
+Process functions for initial readonly selection, initial exec admission and
+readonly publication status are explicitly **models**. They supply operation
+Thread/domain/image identities and chosen status results without manufacturing
+a selected startup identity, namespace grant or credential transition. The
+adapter runs accepted work synchronously; it does not model microthread origin
+validation, registration, wakeup or discarded-stack scheduling. Those remain
+covered by the separate blocking-offload controls and actual Server tests.
+
+Controls preserve invalid-path and capacity validation, full and truncated
+paths, exactly one NUL, the largest valid path, actual positive short writes,
+real unmapped first/suffix faults, and separately labeled injected error/zero
+native transfers. Each status-change control mutates the model strictly after
+both initial admission checks. Accepted status/owner/cancellation ordering is
+checked separately from sealed-domain refusal. Refused controls drop external
+Process, Thread, image and domain owners and observe the original moved path
+allocation and retained operation owners during the locked recheck. They then
+verify zero callback/native-write activity and final unlocked retirement, both
+when returning an established status and when throwing for a current selection.
+Modeled pre-outcome and callback exceptions must propagate unchanged.
+
+Before/after comparisons compile these same controls against the old and new
+extracted consumer bodies. An old-body/new-control composition is not an
+unchanged historical test run. Sealed refusal is directly exercised here;
+constructed Exhausted-outcome conversion and real Thread origin failures remain
+core-layer controls. No test here saturates the domain activity counter. Modeled dead/stale/wrong-stage status returns demonstrate handling
+only after a refused outcome exists; they do not prove every real dead origin
+reaches that outcome. These component results do not qualify selected guest
+startup, native memory permissions, unmodified sudo or production activation.
+
 ## Contract and provenance
 
 The selected directory increment reuses this table and paired publication

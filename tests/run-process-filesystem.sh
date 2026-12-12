@@ -25,6 +25,22 @@ fi
 if [ "${PROCESS_FILESYSTEM_SANITIZE:-0}" = 1 ]; then
     set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
 fi
+if [ "${PROCESS_FILESYSTEM_PATH_QUERIES_ONLY:-0}" = 0 ] && \
+    [ "${PROCESS_FILESYSTEM_IMAGE_SEQUENCE_ONLY:-0}" = 0 ] && \
+    [ "${PROCESS_FILESYSTEM_EXEC_STANDARDS_ONLY:-0}" = 0 ]; then
+    python3 -I -B "$here/host/process-loader-delivery-inc.py" \
+        "$root/src/process-readonly-filesystem.cpp" "$work/loader-delivery.inc"
+    "${CXX:-c++}" "$@" -std=c++17 -Wno-missing-field-initializers \
+        -DPROCESS_FILESYSTEM_CONTROLLED_WORKER=1 \
+        -DPROCESS_FILESYSTEM_DECLARATIONS=\""$work/declarations.inc"\" \
+        -DPROCESS_LOADER_DELIVERY=\""$work/loader-delivery.inc"\" \
+        "$here/host/process_loader_delivery_test.cpp" "$root/src/retained-image-memory.cpp" "$root/src/utility.cpp" \
+        -Wl,--wrap=pwrite,--wrap=close -o "$work/loader-test"
+    if [ "${PROCESS_FILESYSTEM_LOADER_DELIVERY_ONLY:-0}" = 1 ]; then
+        "$work/loader-test"
+        exit
+    fi
+fi
 "${CC:-cc}" "$@" -std=gnu11 -c "$root/duct-tape/src/task-credentials.c" -o "$work/task.o"
 "${CC:-cc}" "$@" -std=gnu11 -c "$root/duct-tape/src/task-fork-credentials.c" -o "$work/fork-task.o"
 "${CXX:-c++}" "$@" -std=c++17 -Wno-missing-field-initializers \
@@ -49,4 +65,9 @@ if [ "${PROCESS_FILESYSTEM_IMAGE_SEQUENCE_ONLY:-0}" = 1 ] || [ "${PROCESS_FILESY
     "$work/test" "$work/fixture" unused-generation unused-digest
 else
     python3 -I -B "$here/process-filesystem-generation.py" "$work/test"
+fi
+if [ -x "$work/loader-test" ]; then
+    # Run the handle-independent companion after both filesystem profiles so
+    # its full report remains in the existing hosted runner's bounded tail.
+    "$work/loader-test"
 fi

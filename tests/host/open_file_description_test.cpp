@@ -1131,6 +1131,100 @@ bool directoryBatchMatches(const uint8_t* bytes, size_t size, uint32_t layout,
 	return true;
 }
 
+void refusedDirectorySubmission(const std::string& base, ComponentVolume config) {
+	config.readOnly = true;
+	Fixture fixture(base, "refused-directory-submission"); fixture.file("file", "data");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "refused directory authority");
+	okay(authority.bindReadonlyGuestDevice(41003), "refused directory reporting device");
+	RecordedReference root; okay(authority.root(root), "refused directory root");
+	Task task; auto process = std::make_shared<Process>(&task.value); process->nativeID = getpid();
+	auto thread = process->addThread();
+	okay(process->attachDevelopmentFilesystem(context(authority), 0022), "refused directory attachment");
+	DevelopmentHandle handle;
+	okay(process->developmentFilesystemOpenDirectory(thread, "/", false, handle), "refused directory retained handle");
+	auto description = Process::directoryDescriptionControl();
+	const uint32_t layout = DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE;
+	{
+		Process::PreparedDirectoryControl prepared(*description); std::vector<uint8_t> bytes;
+		okay(prepared.prepare(authority, root, layout, 24, bytes), "prepare nonzero refused directory position");
+		okay(prepared.records(bytes.size()), "accept initial refused directory record");
+		okay(prepared.base(sizeof(uint64_t)), "accept initial refused directory base");
+		okay(prepared.commit(), "commit nonzero refused directory position");
+	}
+	require(directoryPosition(authority, root, description) == 1, "refused directory starts at a nonzero position");
+	FD proc(open("/proc/self", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+	require(proc.fd() >= 0, "refused directory owned image directory");
+	const char* selections[]{"current", "cancellation only", "dead Thread", "changed image", "changed admission",
+		"pending exec before dead Thread", "dead Process before pending exec", "unsupported architecture",
+		"changed image before unsupported architecture", "dead Thread before unsupported architecture", "unpublished owner"};
+	for (unsigned selection = 0; selection < 11; ++selection) {
+		auto parent = process->_blockingImageLifetime;
+		auto domain = std::make_shared<BlockingCancellationDomain>(parent);
+		require(domain->trySealIdle(), "seal only the fixture directory domain");
+		if (selection == 1) domain->requestCancellation(BlockingCancellationReason::ImageRetired);
+		{
+			std::unique_lock lock(process->_rwlock);
+			process->_blockingImageDomain.swap(domain);
+		}
+		ProcessOperation operation;
+		okay(process->_selectDevelopmentFilesystem(thread, &handle, operation), "select refused directory");
+		Process::directoryOperationControl(operation, description);
+		{
+			std::unique_lock lock(process->_rwlock);
+			process->_blockingImageDomain.swap(domain);
+		}
+		std::shared_ptr<const RetainedImageMemory> image;
+		okay(RetainedImageMemoryFixture::capture(*process, proc.fd(), image), "capture refused directory owner");
+		std::weak_ptr<const RetainedImageMemory> lifetime = image;
+		memoryDescriptor = RetainedImageMemoryFixture::descriptor(image);
+		FD captured(fcntl(proc.fd(), F_DUPFD_CLOEXEC, 0)); const int capturedDescriptor = captured.fd();
+		require(capturedDescriptor >= 0, "capture refused directory descriptor");
+		std::array<uint8_t, 256> destination; destination.fill(0x5a);
+		std::array<uint8_t, sizeof(uint64_t)> baseBytes; baseBytes.fill(0xa5);
+		const auto address = reinterpret_cast<uintptr_t>(destination.data());
+		const auto baseAddress = reinterpret_cast<uintptr_t>(baseBytes.data());
+		const unsigned starts = blockingWorkerStarts, deliveries = deliveryCalls, releases = lockedReleases;
+		{
+			std::unique_lock lock(process->_rwlock);
+			std::unique_lock threadLock(thread->_rwlock);
+			if (selection == 2 || selection == 5 || selection == 6 || selection == 9) thread->_dead = true;
+			if (selection == 3 || selection == 8) ++process->_execImageSequence;
+			if (selection == 4 || selection == 5 || selection == 6) ++process->_lastExecAttempt;
+			if (selection == 5 || selection == 6) process->_pendingExecAttempts.emplace(1, 1);
+			if (selection == 6) process->_dead = true;
+			if (selection >= 7 && selection <= 9) process->_architecture = Process::Architecture::i386;
+		}
+		uint64_t transferred = 97; int result = 99; bool compatibilityFailure = false;
+		try {
+			result = process->_enumerateFilesystemToMemory(std::move(operation), std::move(image), address,
+				destination.size(), baseAddress, layout, transferred, std::move(captured), selection == 10);
+		} catch (const std::logic_error& error) {
+			compatibilityFailure = std::string(error.what()) == "Blocking work domain is permanently sealed";
+		}
+		{
+			std::unique_lock lock(process->_rwlock);
+			std::unique_lock threadLock(thread->_rwlock);
+			thread->_dead = false; process->_dead = false;
+			process->_execImageSequence = 0; process->_lastExecAttempt = 0;
+			process->_pendingExecAttempts.clear(); process->_architecture = Process::Architecture::x86_64;
+		}
+		memoryDescriptor = -1;
+		const int expected = selection == 2 || selection == 6 || selection == 9 ? -ESRCH :
+			selection == 5 ? -EBUSY : selection == 7 || selection == 10 ? -EOPNOTSUPP : -ESTALE;
+		check((selection < 2 ? compatibilityFailure && result == 99 : !compatibilityFailure && result == expected) &&
+			transferred == 97 && std::all_of(destination.begin(), destination.end(), [](uint8_t byte) { return byte == 0x5a; }) &&
+			std::all_of(baseBytes.begin(), baseBytes.end(), [](uint8_t byte) { return byte == 0xa5; }) &&
+			blockingWorkerStarts == starts && deliveryCalls == deliveries &&
+			directoryPosition(authority, root, description) == 1 && lifetime.expired() &&
+			fcntl(capturedDescriptor, F_GETFD) == -1 && errno == EBADF && lockedReleases == releases &&
+			domain->activity().outstanding == 0 && parent->activity().outstanding == 0,
+			std::string("sealed directory: ") + selections[selection] +
+			" preserves selection status, records, base, count and position; releases captures outside locks");
+	}
+	closeHandle(*process, thread, handle); root.reset(); description.reset();
+	okay(process->detachDevelopmentFilesystem(), "refused directory detach"); okay(authority.close(), "refused directory close");
+}
+
 void countedDirectoryDelivery(const std::string& base, ComponentVolume config) {
 	config.readOnly = true;
 	Fixture fixture(base, "counted-directory-delivery");
@@ -1677,7 +1771,7 @@ int main(int argc, char** argv) {
 			preparedReads(argv[1], config); preparedReadConcurrency(argv[1], config);
 			refusedReadSubmission(argv[1], config); countedReadDelivery(argv[1], config);
 			streamingReadDelivery(argv[1], config);
-			preparedDirectories(argv[1], config); countedDirectoryDelivery(argv[1], config);
+			preparedDirectories(argv[1], config); refusedDirectorySubmission(argv[1], config); countedDirectoryDelivery(argv[1], config);
 			revisionOverflow(argv[1], config); writeFailures(argv[1], config); placementFailureCursors(argv[1], config);
 			currentWriterAndBounds(argv[1], config); concurrency(argv[1], config);
 			ownershipAndAdmission(argv[1], config); typedReadonly(argv[1], argv[2], argv[3], profile);

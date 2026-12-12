@@ -624,6 +624,18 @@ int Process::readonlyFilesystemMldrPath(std::shared_ptr<Thread> thread, std::str
 		uint64_t destination;
 		int error = 0;
 	};
+	auto publicationStatus = [](Process& process, const Delivery& work,
+		const BlockingCancellation* cancellation) {
+		std::shared_lock lock(process._rwlock, std::defer_lock);
+		std::shared_lock threadLock(work.operation.thread->_rwlock, std::defer_lock);
+		std::lock(lock, threadLock);
+		int error = process._readonlyFilesystemPublicationStatusLocked(work.operation);
+		if (!error && (process._imageMemory != work.image ||
+			!work.image->matches(process.eternalID(), work.operation.imageSequence))) error = -ESTALE;
+		const bool requested = cancellation && cancellation->cancellationRequested();
+		if (!error && requested && (cancellation->cancellationReasons() & retiredCallerReasons)) error = -ESRCH;
+		return error;
+	};
 	auto work = std::make_shared<Delivery>(Delivery{std::move(operation), std::move(image),
 		std::move(path), destination});
 	operation = ProcessOperation{};
@@ -638,24 +650,20 @@ int Process::readonlyFilesystemMldrPath(std::shared_ptr<Thread> thread, std::str
 	options.provenance.phase = BlockingWorkPhase::ImageOperation;
 	options.provenance.kind = BlockingWorkKind::LoaderPath;
 	options.cancellationDomain = result->operation.blockingDomain;
-	auto completed = Thread::runBlocking(std::move(options),
-		[process = shared_from_this(), work = std::move(work)](const BlockingCancellation& cancellation) {
-		{
-			std::shared_lock lock(process->_rwlock, std::defer_lock);
-			std::shared_lock threadLock(work->operation.thread->_rwlock, std::defer_lock);
-			std::lock(lock, threadLock);
-			work->error = process->_readonlyFilesystemPublicationStatusLocked(work->operation);
-			if (!work->error && (process->_imageMemory != work->image ||
-				!work->image->matches(process->eternalID(), work->operation.imageSequence))) work->error = -ESTALE;
-			const bool requested = cancellation.cancellationRequested();
-			if (!work->error && requested && (cancellation.cancellationReasons() & retiredCallerReasons)) work->error = -ESRCH;
-			if (work->error) return;
-		}
+	auto submission = Thread::submitBlocking(std::move(options),
+		[process = shared_from_this(), work = std::move(work), publicationStatus](const BlockingCancellation& cancellation) {
+		if ((work->error = publicationStatus(*process, *work, &cancellation))) return;
 		const size_t length = work->path.size() + 1;
 		const auto delivered = work->image->deliver(work->destination,
 			reinterpret_cast<const uint8_t*>(work->path.c_str()), length);
 		work->error = delivered.error ? delivered.error : delivered.transferred == length ? 0 : -EFAULT;
 	});
+	if (!submission.completed()) {
+		if (int error = publicationStatus(*this, *result, nullptr)) return error;
+	}
+	// Refusal retains every moved owner through the recheck, before any write.
+	// A current selection preserves the compatibility exception, not error==0.
+	auto completed = std::move(submission).completion();
 	return result->error;
 }
 
