@@ -708,6 +708,30 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 				Thread::postKernelCleanup(std::move(cleanup));
 			}
 		};
+		auto publicationStatus = [](const CaptureWork& work, const BlockingCancellation* cancellation) -> int {
+			const auto& process = work.owners->process;
+			const auto& thread = work.owners->mainThread;
+			const auto& identity = work.provenance;
+			std::shared_lock processLock(process->_rwlock, std::defer_lock);
+			std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+			std::lock(processLock, threadLock);
+			if (process->_dead || !process->_dtapeTask ||
+				!process->_filesystemThreadMatchesLocked(thread, identity.threadIdentity)) return -ESRCH;
+			if (process->eternalID() != identity.processIdentity ||
+				process->_activeExecAttempt != identity.attempt ||
+				process->_execImageSequence != identity.imageSequence ||
+				process->_lastExecAttempt != identity.execSequence ||
+				process->_dtapeTask != work.owners->task.get() ||
+				thread->_dtapeThread != work.nativeThread ||
+				process->_developmentFilesystem != work.owners->filesystem ||
+				process->_replacementImageMemoryCapture != work.owners->capture ||
+				process->_pidfd != work.owners->lifetime) return -ESTALE;
+			const auto reasons = cancellation ? cancellation->cancellationReasons() : 0;
+			if (reasons & (static_cast<uint32_t>(BlockingCancellationReason::StackRetired) |
+				static_cast<uint32_t>(BlockingCancellationReason::ThreadDied) |
+				static_cast<uint32_t>(BlockingCancellationReason::OriginUnavailable))) return -ESRCH;
+			return 0;
+		};
 		try {
 			auto work = std::make_shared<CaptureWork>();
 			work->owners = std::make_shared<CaptureOwners>();
@@ -730,32 +754,9 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 			work->owners->candidateTaskContext = std::move(candidateTaskContext);
 			work->owners->candidateThreadContext = std::move(candidateThreadContext);
 			auto* result = work.get();
-			auto completed = Thread::runBlocking(std::move(captureOptions),
-				[work = std::move(work)](const BlockingCancellation& cancellation) {
-				auto status = [&]() -> int {
-					const auto& process = work->owners->process;
-					const auto& thread = work->owners->mainThread;
-					const auto& identity = work->provenance;
-					std::shared_lock processLock(process->_rwlock, std::defer_lock);
-					std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
-					std::lock(processLock, threadLock);
-					if (process->_dead || !process->_dtapeTask ||
-						!process->_filesystemThreadMatchesLocked(thread, identity.threadIdentity)) return -ESRCH;
-					if (process->eternalID() != identity.processIdentity ||
-						process->_activeExecAttempt != identity.attempt ||
-						process->_execImageSequence != identity.imageSequence ||
-						process->_lastExecAttempt != identity.execSequence ||
-						process->_dtapeTask != work->owners->task.get() ||
-						thread->_dtapeThread != work->nativeThread ||
-						process->_developmentFilesystem != work->owners->filesystem ||
-						process->_replacementImageMemoryCapture != work->owners->capture ||
-						process->_pidfd != work->owners->lifetime) return -ESTALE;
-					const auto reasons = cancellation.cancellationReasons();
-					if (reasons & (static_cast<uint32_t>(BlockingCancellationReason::StackRetired) |
-						static_cast<uint32_t>(BlockingCancellationReason::ThreadDied) |
-						static_cast<uint32_t>(BlockingCancellationReason::OriginUnavailable))) return -ESRCH;
-					return 0;
-				};
+			auto submission = Thread::submitBlocking(std::move(captureOptions),
+				[work = std::move(work), publicationStatus](const BlockingCancellation& cancellation) {
+				auto status = [&] { return publicationStatus(*work, &cancellation); };
 				if ((work->error = status())) return;
 				NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
 				const auto outcome = work->owners->capture->capture(context, work->binding,
@@ -764,6 +765,12 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 				// returning. Only this current transition can publish its result.
 				work->error = Process::_nativeWorkStatus(outcome, status());
 			});
+			if (!submission.completed()) {
+				if (int error = publicationStatus(*result, nullptr)) return error;
+			}
+			// Retain the prepared cleanup and every input until the recheck has
+			// unlocked; a current selection keeps its compatibility exception.
+			auto completed = std::move(submission).completion();
 			// Only this completed token permits recovering owners onto the
 			// resumed stack. No ownership remains there during the actual wait.
 			mainThread = std::move(result->owners->mainThread);

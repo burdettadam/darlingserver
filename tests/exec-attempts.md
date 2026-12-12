@@ -7,6 +7,41 @@ controls, matched-version behavior and remaining qualification boundaries.
 `darlingserver_exec_attempts` now covers both the historical accounting defect
 and that connected protocol.
 
+## Retained replacement-capture submission
+
+`beginExecReplacement` retains its capture inputs and prepared kernel cleanup
+when submission is refused. Its existing status checks run with both locks
+held, with the same identity/death order, before any accepted cancellation
+sample. A refused operation omits cancellation: an invalid selection returns
+its existing error, while a current selection preserves the compatibility
+exception. The native image has already changed at this boundary; retention
+grants no retry or predecessor-image authority.
+
+The focused controls extract the exact `CaptureOwners` through post-capture
+matching block from `src/process.cpp`. The wrapper supplies already-selected
+inputs, leaving the whole-method selected-startup gate closed. The existing
+fixture uses the actual `BlockingSubmission`, control, token, domain,
+`PreparedKernelWork`, and readable-object descriptor code. Execution is
+synchronous; a detached cleanup slot models deferred kernel cleanup without
+claiming native scheduling. Task retain/release, the capture transport and
+native memory output remain models.
+
+Controls cover sealed current and invalid selections, dead-plus-stale
+precedence, no cancellation observation after identity failure, all three
+accepted fallback reasons, sampling under the locks, retained inputs through
+the refused recheck, cleanup posting and release after unlock, completion-only
+owner recovery, native-error precedence, and narrow exception translation
+before the submission outcome and inside the callback. A modeled successful
+capture with no memory owner remains unsuccessful at the real matching check.
+The printed `UNREACHED` line records the unqualified native/authority paths.
+
+Run just this component with `EXEC_REPLACEMENT_CAPTURE_ONLY=1 sh
+tests/run-exec-attempts.sh`. For unchanged controls against an immutable older
+block, set `EXEC_REPLACEMENT_CAPTURE_SOURCE` to that revision's `process.cpp`.
+That option changes only the extracted capture block; this is an explicit
+old-block/new-controls composition, not a full historical build. The normal
+runner executes both the existing lifecycle controls and this component.
+
 The following sections preserve the scope and results of the earlier,
 server-only accounting correction. Its final combined server revision was
 `9d3d3f866eef9b84ac7983d59a15b4f8c25f1ce1`; the following vchroot revision

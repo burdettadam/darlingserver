@@ -36,9 +36,24 @@
 #include "../../internal-include/darlingserver/blocking-work.hpp"
 #include "../../internal-include/darlingserver/native-work.hpp"
 #include "../../internal-include/darlingserver/prepared-kernel-work.hpp"
+#include "process-filesystem-stubs/darlingserver/observed-lock.hpp"
 #if EXEC_READABLE_OBJECT
 #include <darlingserver/readable-object.hpp>
 #endif
+
+thread_local unsigned processLockDepth = 0, threadLockDepth = 0, credentialLockDepth = 0;
+static thread_local std::function<void()> duringCaptureStatus;
+struct ExecObservedMutex: DarlingServer::ObservedMutex {
+    using ObservedMutex::ObservedMutex;
+    void observe() {
+        if (processLockDepth && threadLockDepth && duringCaptureStatus) duringCaptureStatus();
+    }
+    void lock_shared() { ObservedMutex::lock_shared(); observe(); }
+    bool try_lock_shared() {
+        if (!ObservedMutex::try_lock_shared()) return false;
+        observe(); return true;
+    }
+};
 
 static std::atomic<bool> failAllocation{false};
 static std::atomic<unsigned> allocationFailureCountdown{0};
@@ -225,10 +240,15 @@ public:
 };
 class ReplacementImageMemoryCapture {
 public:
+    static inline thread_local unsigned calls = 0;
+    static inline thread_local std::function<NativeWorkOutcome(const NativeWorkContext&)> duringCapture;
     int capture(const RetainedImageMemory::CaptureBinding&, int,
         std::shared_ptr<const RetainedImageMemory>&) { return -EOPNOTSUPP; }
-    NativeWorkOutcome capture(const NativeWorkContext&, const RetainedImageMemory::CaptureBinding&, int,
-        std::shared_ptr<const RetainedImageMemory>&) { return {-EOPNOTSUPP}; }
+    NativeWorkOutcome capture(const NativeWorkContext& context, const RetainedImageMemory::CaptureBinding&, int,
+        std::shared_ptr<const RetainedImageMemory>&) {
+        ++calls;
+        return duringCapture ? duringCapture(context) : NativeWorkOutcome{-EOPNOTSUPP};
+    }
 };
 struct KernelAsyncRunner;
 #if !EXEC_READABLE_OBJECT
@@ -259,7 +279,7 @@ public:
     void clearHardwareBreakpoints() { ++breakpointClears; }
     dtape_semaphore_t *_s2cPerformSempahore = nullptr, *_s2cReplySempahore = nullptr;
     dtape_semaphore_t *_s2cInterruptEnterSemaphore = nullptr, *_s2cInterruptExitSemaphore = nullptr;
-    std::shared_mutex _rwlock;
+    ExecObservedMutex _rwlock{true};
     std::optional<int> _s2cReply;
     bool _s2cCallInFlight = false, _s2cStaleReplyPending = false, _s2cStaleReplyUsedInterrupt = false;
     bool _s2cInterruptEntered = false, _s2cStaleMappingReusable = false;
@@ -283,31 +303,60 @@ public:
     // token and captures through the returned production completion owner.
     static BlockingCompletion runBlocking(BlockingWorkOptions options,
             std::function<void(const BlockingCancellation&)> function) {
+        return std::move(submitBlocking(std::move(options), std::move(function))).completion();
+    }
+    static inline thread_local std::function<void(const std::shared_ptr<BlockingWorkControl>&)> beforeBlockingSubmission;
+    static inline thread_local std::weak_ptr<BlockingWorkControl> observedBlockingControl;
+    static inline thread_local bool cancellationObserved = false;
+    static BlockingSubmission submitBlocking(BlockingWorkOptions options,
+            std::function<void(const BlockingCancellation&)> function) {
         auto state = std::make_shared<BlockingWorkState>();
         state->control = std::make_shared<BlockingWorkControl>(std::move(options));
         state->function = std::move(function);
-        if (state->control->tryEnroll() != BlockingWorkAdmission::Accepted)
-            throw std::logic_error("fixture callback admission refused");
+        observedBlockingControl = state->control;
+        cancellationObserved = false;
+        if (beforeBlockingSubmission) beforeBlockingSubmission(state->control);
+        const auto admission = state->control->tryEnroll();
+        if (admission != BlockingWorkAdmission::Accepted)
+            return BlockingSubmission(admission, std::move(state));
         state->control->execution.store(BlockingWorkExecution::Running, std::memory_order_release);
         BlockingCancellation cancellation(state->control);
         try { state->function(cancellation); }
         catch (...) {
             state->control->finishEnrolled();
             state->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
+            cancellationObserved = state->control->cancellationObserved.load();
             throw;
         }
         state->control->finishEnrolled();
         state->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
-        return BlockingCompletion(std::move(state));
+        cancellationObserved = state->control->cancellationObserved.load();
+        return BlockingSubmission(admission, std::move(state));
     }
     static std::unique_ptr<PreparedKernelWork> prepareKernelCleanup(std::function<void()> function) {
         return std::make_unique<PreparedKernelWork>(std::move(function));
     }
     static void postKernelCleanup(std::unique_ptr<PreparedKernelWork> work) noexcept {
         if (!work) return;
-        // This synchronous fixture accepts an individually owned detached node.
+        // The optional detached slot models a cleanup lane, not native scheduling.
         if (work->_next) std::terminate();
+        if (cleanupPosted) cleanupPosted();
+        if (deferKernelCleanup) {
+            if (pendingKernelCleanup) std::terminate();
+            pendingKernelCleanup = std::move(work);
+            return;
+        }
         work->_function();
+    }
+    static inline thread_local bool deferKernelCleanup = false, runningKernelCleanup = false;
+    static inline thread_local std::unique_ptr<PreparedKernelWork> pendingKernelCleanup;
+    static inline thread_local std::function<void()> cleanupPosted;
+    static void drainKernelCleanup() {
+        auto work = std::move(pendingKernelCleanup);
+        if (!work || work->_next) std::terminate();
+        runningKernelCleanup = true;
+        work->_function();
+        runningKernelCleanup = false;
     }
 };
 namespace CodeSigning {
@@ -332,7 +381,7 @@ struct Process: std::enable_shared_from_this<Process> {
     using ExecSource = Filesystem::ReadableObject;
 #endif
     enum class Architecture { Invalid, i386, x86_64, ARM32, ARM64, Native = x86_64 };
-    std::shared_mutex _rwlock;
+    ExecObservedMutex _rwlock;
     int _nspid = 7;
     std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
     Architecture _architecture = Architecture::Native;
@@ -430,6 +479,9 @@ struct Process: std::enable_shared_from_this<Process> {
     int setGroups(std::vector<uint32_t>);
     static int _nativeWorkStatus(const NativeWorkOutcome&, int) noexcept;
     bool _filesystemThreadMatchesLocked(const std::shared_ptr<Thread>&, uint64_t) const;
+#if defined(EXEC_REPLACEMENT_CAPTURE_INC)
+    int captureReplacementControl(std::shared_ptr<Thread>, BlockingWorkOptions, int);
+#endif
 #if EXEC_ATTEMPTS_LEGACY
     void noteExecCheckout();
     void noteExecFailed();
@@ -565,6 +617,33 @@ static void disposeThreadContext(void* context, dtape_thread_t* thread) {
 
 #include EXEC_PROCESS_INC
 #include EXEC_CHECKOUT_INC
+
+#if defined(EXEC_REPLACEMENT_CAPTURE_INC)
+static int capturedPresentedDescriptor = -1;
+// The production selected-startup admission remains closed above. This wrapper
+// supplies the already-selected inputs to the exact capture block only.
+int DarlingServer::Process::captureReplacementControl(std::shared_ptr<Thread> mainThread,
+        BlockingWorkOptions captureOptions, int sourceFD) {
+    using TaskOwner = std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)>;
+    using TaskContext = NativeContextOwners<dtape_task_t, Process>::Entry;
+    using ThreadContext = NativeContextOwners<dtape_thread_t, Thread>::Entry;
+    auto memoryCapture = _replacementImageMemoryCapture;
+    auto memoryFilesystem = _developmentFilesystem;
+    auto memoryLifetime = _pidfd;
+    const auto processIdentity = eternalID(), attempt = _activeExecAttempt;
+    auto* expectedThread = mainThread->_dtapeThread;
+    auto candidateTaskContext = std::make_unique<TaskContext>(shared_from_this());
+    auto candidateThreadContext = std::make_unique<ThreadContext>(mainThread);
+    Filesystem::ReadableObject presentedImage;
+    if (int error = Filesystem::ReadableObject::pin(sourceFD, presentedImage)) return error;
+    capturedPresentedDescriptor = presentedImage.descriptor();
+    dtape_task_retain(_dtapeTask);
+    TaskOwner retainedTask(_dtapeTask, dtape_task_release);
+    std::shared_ptr<const RetainedImageMemory> replacementMemory;
+#include EXEC_REPLACEMENT_CAPTURE_INC
+    return -EIO;
+}
+#endif
 
 using namespace DarlingServer;
 static unsigned checks = 0, failures = 0;
@@ -1530,6 +1609,258 @@ struct ImageFiles {
     }
 };
 
+#if defined(EXEC_REPLACEMENT_CAPTURE_INC)
+static void captureCheck(bool condition, const char* name, const char* claim) {
+    ++checks;
+    std::printf("%s: replacement capture %s: %s\n", condition ? "PASS" : "FAIL", name, claim);
+    failures += !condition;
+}
+
+// Supplies already-selected inputs to the extracted capture boundary. Native
+// task retain/release and the detached cleanup slot are observations of models;
+// the readable descriptor and production submission/domain objects are real.
+struct ReplacementCaptureProbe {
+    ImageFiles files;
+    std::shared_ptr<Process> process = std::make_shared<Process>();
+    std::shared_ptr<Thread> main = std::make_shared<Thread>();
+    std::shared_ptr<BlockingCancellationDomain> domain = std::make_shared<BlockingCancellationDomain>();
+    std::shared_ptr<BlockingWorkControl> control; // Does not retain the callable or its owners.
+    std::weak_ptr<Process> weakProcess;
+    std::weak_ptr<Thread> weakThread;
+    std::weak_ptr<Filesystem::ProcessState> weakFilesystem;
+    std::weak_ptr<ReplacementImageMemoryCapture> weakCapture;
+    std::weak_ptr<FD> weakLifetime;
+    dtape_task_t* task = process->_dtapeTask;
+    dtape_thread_t* nativeThread = nullptr;
+    unsigned statuses = 0, cleanupPosts = 0;
+    bool ownersAtStatus = true, descriptorAtStatus = true, cleanupUnlocked = true;
+    bool taskReleaseUnlocked = false, taskReleaseOnCleanupLane = false;
+    bool descriptorClosed = false, descriptorCloseUnlocked = false;
+    std::function<void()> beforeRelease, afterRelease, duringStatus;
+    int result = 1234567;
+    enum class Exception { None, Logic, Runtime, Other } exception = Exception::None;
+    std::string message;
+
+    ReplacementCaptureProbe() {
+        requireNative(!Thread::pendingKernelCleanup, "empty modeled cleanup slot");
+        process->_activeExecAttempt = process->_execImageSequence = 3;
+        process->_lastExecAttempt = 5;
+        process->_developmentFilesystem = std::make_shared<Filesystem::ProcessState>();
+        process->_replacementImageMemoryCapture = std::make_shared<ReplacementImageMemoryCapture>();
+        process->_pidfd = std::make_shared<FD>(dup(files.first.fd()));
+        requireNative(process->_pidfd->fd() >= 0, "duplicate capture lifetime descriptor");
+        main->_process = process;
+        main->_dtapeThread = nativeThread = dtape_thread_create(task, main->nsid(), main.get());
+        process->_threads[main->nsid()] = main;
+        weakProcess = process; weakThread = main;
+        weakFilesystem = process->_developmentFilesystem;
+        weakCapture = process->_replacementImageMemoryCapture;
+        weakLifetime = process->_pidfd;
+        ReplacementImageMemoryCapture::calls = 0;
+        ReplacementImageMemoryCapture::duringCapture = {};
+        Thread::deferKernelCleanup = true;
+        Thread::beforeBlockingSubmission = [this](const auto& selected) {
+            control = selected;
+            observedCloseFD = capturedPresentedDescriptor;
+            duringObservedClose = [this] {
+                descriptorClosed = true;
+                descriptorCloseUnlocked = !processLockDepth && !threadLockDepth;
+            };
+            if (beforeRelease) beforeRelease();
+            // No external strong Process/Thread/input owner masks the capture
+            // or prepared job during recheck, unwind, and explicit cleanup.
+            process.reset(); main.reset(); domain.reset();
+            if (afterRelease) afterRelease();
+        };
+        duringCaptureStatus = [this] {
+            ++statuses;
+            ownersAtStatus &= ownersAlive();
+            descriptorAtStatus &= fcntl(capturedPresentedDescriptor, F_GETFD) >= 0;
+            if (duringStatus) duringStatus();
+        };
+        Thread::cleanupPosted = [this] {
+            ++cleanupPosts;
+            cleanupUnlocked &= !processLockDepth && !threadLockDepth;
+        };
+        duringTaskRelease = [this] {
+            taskReleaseUnlocked = !processLockDepth && !threadLockDepth;
+            taskReleaseOnCleanupLane = Thread::runningKernelCleanup;
+        };
+    }
+    bool ownersAlive() const {
+        return !weakProcess.expired() && !weakThread.expired() && !weakFilesystem.expired() &&
+            !weakCapture.expired() && !weakLifetime.expired();
+    }
+    bool ownersExpired() const {
+        return weakProcess.expired() && weakThread.expired() && weakFilesystem.expired() &&
+            weakCapture.expired() && weakLifetime.expired();
+    }
+    void invoke() {
+        BlockingWorkOptions options;
+        options.cancellationDomain = domain;
+        options.provenance = {process->eternalID(), main->eternalID(), process->_execImageSequence,
+            process->_lastExecAttempt, process->_activeExecAttempt,
+            BlockingWorkPhase::ReplacementCapture, BlockingWorkKind::CaptureMemory};
+        auto* receiver = process.get();
+        try { result = receiver->captureReplacementControl(main, std::move(options), files.first.fd()); }
+        catch (const std::logic_error& error) { exception = Exception::Logic; message = error.what(); }
+        catch (const std::runtime_error& error) { exception = Exception::Runtime; message = error.what(); }
+        catch (...) { exception = Exception::Other; }
+    }
+    bool queuedAfterUnlock() const {
+        return cleanupPosts == 1 && cleanupUnlocked && Thread::pendingKernelCleanup &&
+            task->retains == 1 && task->releases == 0 && ownersAlive() && !descriptorClosed;
+    }
+    bool drainAfterUnlock() {
+        if (!Thread::pendingKernelCleanup) return false;
+        Thread::drainKernelCleanup();
+        return task->releases == 1 && taskReleaseOnCleanupLane && taskReleaseUnlocked &&
+            ownersExpired() && descriptorClosed && descriptorCloseUnlocked;
+    }
+    bool completedRecovery() const {
+        return cleanupPosts == 0 && !Thread::pendingKernelCleanup && task->retains == 1 &&
+            task->releases == 1 && !taskReleaseOnCleanupLane && taskReleaseUnlocked &&
+            ownersExpired() && descriptorClosed && descriptorCloseUnlocked;
+    }
+    ~ReplacementCaptureProbe() {
+        if (Thread::pendingKernelCleanup) Thread::drainKernelCleanup();
+        Thread::beforeBlockingSubmission = {}; Thread::cleanupPosted = {};
+        Thread::deferKernelCleanup = false; Thread::observedBlockingControl.reset();
+        duringCaptureStatus = {}; duringTaskRelease = {};
+        ReplacementImageMemoryCapture::duringCapture = {};
+        observedCloseFD = -1; duringObservedClose = {};
+        // Model storage outlives these C++ owners; it grants no native retain.
+        task->context = nullptr; nativeThread->context = nullptr;
+    }
+};
+
+enum class CaptureSelection { Current, DeadAndStale, ThreadDeadAndStale, StaleAttempt, StaleLifetime };
+static void alterCaptureSelection(ReplacementCaptureProbe& probe, CaptureSelection selection) {
+    if (selection == CaptureSelection::DeadAndStale) probe.process->_dead = true;
+    if (selection == CaptureSelection::ThreadDeadAndStale) probe.main->_dead = true;
+    if (selection != CaptureSelection::Current && selection != CaptureSelection::StaleLifetime)
+        ++probe.process->_activeExecAttempt;
+    if (selection == CaptureSelection::StaleLifetime)
+        probe.process->_pidfd = std::make_shared<FD>(dup(probe.files.first.fd()));
+}
+
+static void replacementCaptureRefusals() {
+    struct Case { const char* name; CaptureSelection selection; bool cancel; int expected; };
+    const Case cases[] = {
+        {"sealed current", CaptureSelection::Current, false, 0},
+        {"sealed cancellation only", CaptureSelection::Current, true, 0},
+        {"sealed dead plus stale", CaptureSelection::DeadAndStale, true, -ESRCH},
+        {"sealed thread dead plus stale", CaptureSelection::ThreadDeadAndStale, true, -ESRCH},
+        {"sealed stale attempt", CaptureSelection::StaleAttempt, true, -ESTALE},
+        {"sealed stale lifetime", CaptureSelection::StaleLifetime, false, -ESTALE},
+    };
+    for (const auto& item : cases) {
+        ReplacementCaptureProbe probe;
+        probe.beforeRelease = [&] {
+            alterCaptureSelection(probe, item.selection);
+            if (item.cancel) {
+                for (auto reason : {BlockingCancellationReason::StackRetired,
+                        BlockingCancellationReason::ThreadDied, BlockingCancellationReason::OriginUnavailable})
+                    probe.control->requestCancellation(reason);
+            }
+            requireNative(probe.domain->trySealIdle(), "seal idle capture domain");
+        };
+        probe.invoke();
+        const bool expected = item.expected ?
+            probe.exception == ReplacementCaptureProbe::Exception::None && probe.result == item.expected :
+            probe.exception == ReplacementCaptureProbe::Exception::Logic &&
+                probe.message == "Blocking work domain is permanently sealed";
+        captureCheck(expected && ReplacementImageMemoryCapture::calls == 0, item.name,
+            "existing status or compatibility exception wins without capture");
+        captureCheck(probe.statuses == 1 && probe.ownersAtStatus && probe.descriptorAtStatus &&
+            !probe.control->cancellationObserved.load() && probe.queuedAfterUnlock(), item.name,
+            "locked recheck retains inputs, omits cancellation, and queues cleanup after unlock");
+        captureCheck(probe.drainAfterUnlock(), item.name,
+            "modeled cleanup lane releases the retained task and inputs after unlock");
+    }
+}
+
+static void replacementCaptureAccepted() {
+    using Reason = BlockingCancellationReason;
+    struct Case {
+        const char* name; CaptureSelection selection; Reason reason; bool injectUnderLocks;
+        NativeWorkOutcome outcome; bool staleAfterCapture; bool useCheckpoint;
+        int expected; unsigned calls; bool observed;
+    };
+    const Case cases[] = {
+        {"accepted stack retirement", CaptureSelection::Current, Reason::StackRetired, false, {}, false, false, -ESRCH, 0, true},
+        {"accepted thread death", CaptureSelection::Current, Reason::ThreadDied, false, {}, false, false, -ESRCH, 0, true},
+        {"accepted missing origin", CaptureSelection::Current, Reason::OriginUnavailable, false, {}, false, false, -ESRCH, 0, true},
+        {"accepted dead plus stale", CaptureSelection::DeadAndStale, Reason::StackRetired, false, {}, false, false, -ESRCH, 0, false},
+        {"accepted stale identity", CaptureSelection::StaleAttempt, Reason::StackRetired, false, {}, false, false, -ESTALE, 0, false},
+        {"cancellation sampled under locks", CaptureSelection::Current, Reason::StackRetired, true, {}, false, false, -ESRCH, 0, true},
+        {"native unsupported", CaptureSelection::Current, Reason::None, false, {-EOPNOTSUPP}, false, false, -EOPNOTSUPP, 1, false},
+        {"native error before later stale", CaptureSelection::Current, Reason::None, false, {-EACCES}, true, false, -EACCES, 1, false},
+        {"successful native model then stale", CaptureSelection::Current, Reason::None, false, {}, true, false, -ESTALE, 1, false},
+        {"retirement context fallback", CaptureSelection::Current, Reason::ImageRetired, false, {}, false, true, -EIO, 1, true},
+        {"native timeout", CaptureSelection::Current, Reason::None, false, {0, NativeWorkStop::TimedOut}, false, false, -ETIMEDOUT, 1, false},
+        {"empty native model cannot publish", CaptureSelection::Current, Reason::None, false, {}, false, false, -ESTALE, 1, false},
+    };
+    for (const auto& item : cases) {
+        ReplacementCaptureProbe probe;
+        probe.beforeRelease = [&] {
+            alterCaptureSelection(probe, item.selection);
+            if (!item.injectUnderLocks) probe.control->requestCancellation(item.reason);
+        };
+        probe.duringStatus = [&] {
+            if (item.injectUnderLocks) probe.control->requestCancellation(item.reason);
+        };
+        ReplacementImageMemoryCapture::duringCapture = [&](const NativeWorkContext& context) {
+            if (item.staleAfterCapture) ++probe.weakProcess.lock()->_activeExecAttempt;
+            return item.useCheckpoint ? context.checkpoint() : item.outcome;
+        };
+        probe.invoke();
+        captureCheck(probe.exception == ReplacementCaptureProbe::Exception::None && probe.result == item.expected &&
+            ReplacementImageMemoryCapture::calls == item.calls &&
+            probe.control->cancellationObserved.load() == item.observed, item.name,
+            "accepted status order, cancellation observation, and native-error precedence are preserved");
+        captureCheck(probe.statuses == 1 + item.calls && probe.ownersAtStatus && probe.descriptorAtStatus &&
+            probe.completedRecovery(), item.name,
+            "completed owner recovery cancels queued cleanup and releases outside locks");
+    }
+}
+
+static void replacementCaptureExceptions() {
+    for (bool callback : {false, true}) {
+        for (unsigned kind = 0; kind != 3; ++kind) {
+            const char* names[] = {"bad allocation", "system error", "other exception"};
+            std::string name = std::string(callback ? "callback " : "before outcome ") + names[kind];
+            ReplacementCaptureProbe probe;
+            auto fail = [kind] {
+                if (kind == 0) throw std::bad_alloc();
+                if (kind == 1) throw std::system_error(EACCES, std::generic_category());
+                throw std::runtime_error("capture exception control");
+            };
+            if (callback) ReplacementImageMemoryCapture::duringCapture = [&](const NativeWorkContext&) -> NativeWorkOutcome { fail(); return {}; };
+            else probe.afterRelease = fail;
+            probe.invoke();
+            const bool expected = kind == 2 ? probe.exception == ReplacementCaptureProbe::Exception::Runtime &&
+                probe.message == "capture exception control" : probe.exception == ReplacementCaptureProbe::Exception::None &&
+                probe.result == (kind == 0 ? -ENOMEM : -EACCES);
+            captureCheck(expected && ReplacementImageMemoryCapture::calls == unsigned(callback) &&
+                probe.statuses == unsigned(callback) && probe.ownersAtStatus && probe.descriptorAtStatus,
+                name.c_str(), "narrow exception translation does not become a refused or completed result");
+            captureCheck(probe.queuedAfterUnlock() && probe.drainAfterUnlock(), name.c_str(),
+                "exception unwind preserves inputs until modeled cleanup after unlock");
+        }
+    }
+}
+
+static void replacementCaptureControls() {
+    const auto before = nativeFDCount();
+    replacementCaptureRefusals();
+    replacementCaptureAccepted();
+    replacementCaptureExceptions();
+    captureCheck(nativeFDCount() == before, "descriptor lifetime", "all focused controls restore the real host descriptor count");
+    std::puts("UNREACHED: real replacement capture transport, selected-startup authority, native task lifetime, native kernel cleanup scheduling, and whole exec replacement are not qualified by these block controls");
+}
+#endif
+
 // A real host callback stays enrolled through the existing synchronous adapter
 // until released. Its Process/native scheduling is deliberately not modeled.
 class HeldImageCallback {
@@ -2189,7 +2520,9 @@ static void s2cGenerationAtReplacement() {
 
 int main() {
     alarm(15);
-#if defined(EXEC_IMAGE_SEQUENCE_ONLY)
+#if defined(EXEC_REPLACEMENT_CAPTURE_ONLY)
+    replacementCaptureControls();
+#elif defined(EXEC_IMAGE_SEQUENCE_ONLY)
     currentImageSequence();
 #else
     delayedFailureAcrossReplacement();
@@ -2230,6 +2563,9 @@ int main() {
     imageRetirementAndRPC();
     acknowledgedImageRetirement();
     CHECK(nativeFDCount() == beforeImages, "all connected image controls restore their native descriptor count");
+#endif
+#if defined(EXEC_REPLACEMENT_CAPTURE_INC)
+    replacementCaptureControls();
 #endif
 #endif
     std::printf("exec attempt controls: %u checks, %u failures\n", checks, failures);

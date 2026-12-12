@@ -857,7 +857,7 @@ add_test(NAME darlingserver_process_initial_capture COMMAND dserver_process_init
 set_tests_properties(darlingserver_process_initial_capture PROPERTIES TIMEOUT 35 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
 # Full ExecStartup method, existing capture fixture and real input inspection.
-# Admission and final credentials remain explicit refusing component gates.
+# Initial admission is modeled; the final credential gate refuses publication.
 add_custom_command(
 	OUTPUT ${gen}/process_exec_startup.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}

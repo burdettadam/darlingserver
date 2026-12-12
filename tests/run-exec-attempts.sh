@@ -64,6 +64,15 @@ if [ "$protocol" = 1 ]; then
             "DarlingServer::Call::$name::processCall" >> "$work/checkout.inc"
     done
 fi
+replacement_capture=0
+if grep -q 'struct CaptureOwners {' "$source_root/src/process.cpp"; then
+    replacement_capture=1
+    python3 -I -B "$root/tests/host/process-replacement-capture-inc.py" \
+        "${EXEC_REPLACEMENT_CAPTURE_SOURCE:-$source_root/src/process.cpp}" "$work/replacement-capture.inc"
+elif [ "${EXEC_REPLACEMENT_CAPTURE_ONLY:-0}" = 1 ]; then
+    echo 'replacement capture controls require the retained capture body' >&2
+    exit 1
+fi
 if [ "$cancel_protocol" = 1 ]; then
     sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
         DarlingServer::Call::ExecCancel::processCall >> "$work/checkout.inc"
@@ -73,6 +82,9 @@ set -- -DEXEC_CANCEL_PROTOCOL="$cancel_protocol" -std=c++17 -g -O1 -Wall -Wextra
     -DEXEC_CHECKOUT_INC=\""$work/checkout.inc"\" -DEXEC_PROTOCOL="$protocol" \
     -DEXEC_IMAGE_PROTOCOL="$image_protocol" -DEXEC_READABLE_OBJECT="$readable_object" \
     -DEXEC_MANAGED_CHECKOUT="$managed_checkout" -DEXEC_AUTHORITY_EXECUTABLE="$authority_executable"
+if [ "$replacement_capture" = 1 ]; then
+    set -- "$@" -DEXEC_REPLACEMENT_CAPTURE_INC=\""$work/replacement-capture.inc"\"
+fi
 if [ "$readable_object" = 1 ]; then
     set -- "$@" -I"$source_root/internal-include" \
         "$source_root/src/readable-object.cpp" "$source_root/src/filesystem-object.cpp" \
@@ -88,6 +100,9 @@ if [ "${EXEC_ATTEMPTS_SANITIZE:-0}" = 1 ]; then
 fi
 if [ "${EXEC_IMAGE_SEQUENCE_ONLY:-0}" = 1 ]; then
     set -- "$@" -DEXEC_IMAGE_SEQUENCE_ONLY
+fi
+if [ "${EXEC_REPLACEMENT_CAPTURE_ONLY:-0}" = 1 ]; then
+    set -- "$@" -DEXEC_REPLACEMENT_CAPTURE_ONLY=1
 fi
 "$compiler" "$@" "$root/tests/host/exec_attempts_test.cpp" -o "$work/test"
 "$work/test"
