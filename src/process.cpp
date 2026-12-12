@@ -2205,7 +2205,7 @@ bool DarlingServer::Process::regionResidency(uintptr_t startAddress, uint64_t& p
 	auto* counts = countsOwner.get();
 
 	// the kernel walks the page tables of a mapping to count its pages for smaps, which takes long for big mappings
-	auto completed = Thread::runBlocking(std::move(options),
+	auto submission = Thread::submitBlocking(std::move(options),
 		[this, keepAlive = shared_from_this(), startAddress, counts = std::move(countsOwner)](const BlockingCancellation& cancellation) {
 		if (cancellation.retirementRequested()) return;
 		{
@@ -2274,6 +2274,12 @@ bool DarlingServer::Process::regionResidency(uintptr_t startAddress, uint64_t& p
 		}
 	});
 
+	if (!submission.completed()) {
+		std::shared_lock lock(_rwlock);
+		if (!_blockingImageWorkCurrentLocked(counts->provenance)) return false;
+	}
+	auto completed = std::move(submission).completion();
+
 	if (!counts->found || completed.retirementRequested()) return false;
 	const uint64_t pageKiB = sysconf(_SC_PAGESIZE) / 1024;
 	std::shared_lock lock(_rwlock);
@@ -2304,7 +2310,7 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 	auto* listed = listedOwner.get();
 	// The ioctl and text fallback share one blocking-work owner and target epoch.
 	// Both paths retain their inputs and results outside discardable caller frames.
-	auto completed = Thread::runBlocking(std::move(options),
+	auto submission = Thread::submitBlocking(std::move(options),
 		[this, keepAlive = shared_from_this(), address, listed = std::move(listedOwner)](const BlockingCancellation& cancellation) {
 		if (cancellation.retirementRequested()) return;
 		{
@@ -2392,6 +2398,17 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 		if (!cancellation.retirementRequested())
 			processLog.warning() << *this << ": Address 0x" << std::hex << address << " not found in \"/proc/" << std::dec << _pid << "/maps\"" << processLog.endLog;
 	});
+
+	if (!submission.completed()) {
+		std::shared_lock lock(_rwlock);
+		if (_dead) {
+			throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call memoryRegionInfo");
+		}
+		if (!_blockingImageWorkCurrentLocked(listed->provenance)) {
+			throw std::system_error(EFAULT, std::generic_category());
+		}
+	}
+	auto completed = std::move(submission).completion();
 
 	std::shared_lock lock(_rwlock);
 	if (_dead) {
@@ -2793,7 +2810,7 @@ void DarlingServer::Process::changeProtection(uintptr_t address, size_t pageCoun
 			auto* listed = listedOwner.get();
 			// The scan, selected S2C thread and spans survive a discarded caller
 			// stack. Only a completed scan for the same image may reach S2C.
-			auto completed = Thread::runBlocking(std::move(options),
+			auto submission = Thread::submitBlocking(std::move(options),
 				[this, keepAlive = shared_from_this(), address, end, listed = std::move(listedOwner)](const BlockingCancellation& cancellation) {
 				if (cancellation.retirementRequested()) return;
 				{
@@ -2817,6 +2834,14 @@ void DarlingServer::Process::changeProtection(uintptr_t address, size_t pageCoun
 					cursor = regionEnd;
 				}
 			});
+			if (!submission.completed()) {
+				std::shared_lock processLock(_rwlock);
+				if (_dead) throw std::system_error(ESRCH, std::generic_category());
+				if (!_blockingImageWorkCurrentLocked(listed->provenance)) {
+					throw std::system_error(EFAULT, std::generic_category());
+				}
+			}
+			auto completed = std::move(submission).completion();
 			{
 				std::shared_lock processLock(_rwlock);
 				if (_dead) throw std::system_error(ESRCH, std::generic_category());
@@ -2873,7 +2898,7 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 	auto nextOwner = std::make_shared<Lookup>();
 	nextOwner->provenance = options.provenance;
 	auto* next = nextOwner.get();
-	auto completed = Thread::runBlocking(std::move(options),
+	auto submission = Thread::submitBlocking(std::move(options),
 		[this, keepAlive = shared_from_this(), address, next = std::move(nextOwner)](const BlockingCancellation& cancellation) {
 		if (cancellation.retirementRequested()) return;
 		{
@@ -2935,6 +2960,15 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 			return;
 		}
 	});
+
+	if (!submission.completed()) {
+		std::shared_lock lock(_rwlock);
+		if (_dead) {
+			throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call getNextRegion");
+		}
+		if (!_blockingImageWorkCurrentLocked(next->provenance)) return 0;
+	}
+	auto completed = std::move(submission).completion();
 
 	std::shared_lock lock(_rwlock);
 	if (_dead) {

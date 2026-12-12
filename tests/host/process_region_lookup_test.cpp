@@ -50,8 +50,24 @@ static struct {
 
 namespace DarlingServer {
 	constexpr uint64_t EternalIDInvalid = std::numeric_limits<uint64_t>::max();
+	// Native locks with a one-shot observation at the selection recheck. This
+	// is fixture state, not a production Process or scheduler implementation.
+	class SelectionMutex {
+		std::shared_mutex _mutex;
+	public:
+		static inline thread_local unsigned held = 0;
+		static inline std::function<void()> afterSharedLock;
+		void lock() { _mutex.lock(); ++held; }
+		void unlock() { --held; _mutex.unlock(); }
+		void lock_shared() {
+			_mutex.lock_shared();
+			++held;
+			if (auto observe = std::exchange(afterSharedLock, {})) observe();
+		}
+		void unlock_shared() { --held; _mutex.unlock_shared(); }
+	};
 	// the blocking work runs right on the calling thread here, as it does in the server outside a microthread;
-	// the count tells which lookups hand their work to it
+	// real enrollment, control and retained owners surround that explicit seam.
 	class Thread {
 	public:
 		struct ProtectionCall { uintptr_t address; size_t pages; int protection; };
@@ -60,6 +76,7 @@ namespace DarlingServer {
 		static inline std::weak_ptr<BlockingWorkState> lastWork;
 		static inline bool completedWorkCrossedS2C = false;
 		static inline int blockingRuns = 0;
+		static inline int invokedCallbacks = 0;
 		static inline std::function<void()> beforeBlocking;
 		static inline std::function<void(BlockingWorkControl&)> beforeWork, afterWork;
 		static inline std::shared_ptr<BlockingWorkControl> lastControl;
@@ -68,7 +85,7 @@ namespace DarlingServer {
 		void changeProtection(uintptr_t address, size_t pages, int protection) {
 			// The actual Process planner runs above this S2C boundary. Keep
 			// the native mappings intact so later controls inspect the same VMAs.
-			completedWorkCrossedS2C |= !lastWork.expired();
+			completedWorkCrossedS2C |= !lastWork.expired() || SelectionMutex::held != 0;
 			protectionCalls.push_back({address, pages, protection});
 		}
 		static BlockingCompletion runBlocking(std::function<void()> fn) {
@@ -78,6 +95,10 @@ namespace DarlingServer {
 		}
 		static BlockingCompletion runBlocking(BlockingWorkOptions options,
 			std::function<void(const BlockingCancellation&)> fn) {
+			return std::move(submitBlocking(std::move(options), std::move(fn))).completion();
+		}
+		static BlockingSubmission submitBlocking(BlockingWorkOptions options,
+			std::function<void(const BlockingCancellation&)> fn) {
 			++blockingRuns;
 			auto work = std::make_shared<BlockingWorkState>();
 			lastWork = work;
@@ -85,22 +106,31 @@ namespace DarlingServer {
 			lastControl = work->control;
 			work->function = std::move(fn);
 			if (auto before = std::exchange(beforeBlocking, {})) before();
-			if (auto before = std::exchange(beforeWork, {})) before(*work->control);
+			const auto admission = work->control->tryEnroll();
+			if (admission != BlockingWorkAdmission::Accepted) return BlockingSubmission(admission, std::move(work));
 			work->control->execution.store(BlockingWorkExecution::Running, std::memory_order_release);
 			BlockingCancellation cancellation(work->control);
-			try { work->function(cancellation); }
+			try {
+				if (auto before = std::exchange(beforeWork, {})) before(*work->control);
+				++invokedCallbacks;
+				work->function(cancellation);
+				if (auto after = std::exchange(afterWork, {})) after(*work->control);
+			}
 			catch (...) {
+				work->control->finishEnrolled();
 				work->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
 				throw;
 			}
-			if (auto after = std::exchange(afterWork, {})) after(*work->control);
+			work->control->finishEnrolled();
 			work->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
-			return BlockingCompletion(std::move(work));
+			return BlockingSubmission(admission, std::move(work));
 		}
 	};
 
 	class Process: public std::enable_shared_from_this<Process> {
 	public:
+		enum class Selection { Current, Dead, Pending, Active, Image, Exec, Identity, DeadAndStale };
+		static inline bool destroyedUnderLock = false;
 		struct MemoryRegionInfo {
 			uintptr_t startAddress;
 			uint64_t pageCount;
@@ -113,6 +143,7 @@ namespace DarlingServer {
 
 		Process(): _pid(getpid()) {}
 		~Process() {
+			destroyedUnderLock |= SelectionMutex::held != 0;
 			if (_mapsFd >= 0) {
 				close(_mapsFd);
 			}
@@ -123,7 +154,20 @@ namespace DarlingServer {
 		uintptr_t getNextRegion(uintptr_t address) const;
 		bool regionResidency(uintptr_t startAddress, uint64_t& privatePages, uint64_t& sharedPages) const;
 		void changeProtection(uintptr_t address, size_t pageCount, int protection, bool keepExecutable);
-		uint64_t eternalID() const { return 1; }
+		uint64_t eternalID() const { return _identity; }
+		void changeSelectionForControl(Selection selection) {
+			std::unique_lock lock(_rwlock);
+			switch (selection) {
+				case Selection::Current: break;
+				case Selection::Dead: _dead = true; break;
+				case Selection::Pending: _pendingExecAttempts.emplace(1, 1); break;
+				case Selection::Active: _activeExecAttempt = 1; break;
+				case Selection::Image: ++_execImageSequence; break;
+				case Selection::Exec: ++_lastExecAttempt; break;
+				case Selection::Identity: ++_identity; break;
+				case Selection::DeadAndStale: _dead = true; ++_execImageSequence; break;
+			}
+		}
 		void retireImageForControl() {
 			auto parent = std::make_shared<BlockingCancellationDomain>();
 			auto next = std::make_shared<BlockingCancellationDomain>(parent);
@@ -136,7 +180,8 @@ namespace DarlingServer {
 
 	private:
 		pid_t _pid;
-		mutable std::shared_mutex _rwlock;
+		mutable SelectionMutex _rwlock;
+		uint64_t _identity = 1;
 		bool _dead = false, _execReplacementReady = false;
 		uint64_t _execImageSequence = 0, _lastExecAttempt = 0, _activeExecAttempt = 0;
 		std::unordered_map<uint64_t, unsigned> _pendingExecAttempts;
@@ -213,6 +258,126 @@ static bool isEfault(const DarlingServer::Process& process, uintptr_t address) {
 		return error.code().value() == EFAULT;
 	}
 	return false;
+}
+
+enum class MemoryConsumer { Residency, Region, Next, Protection };
+struct MemoryOutcome {
+	bool returned = false, resident = false, logicError = false, otherException = false;
+	int error = 0;
+	uint64_t privatePages = 71, sharedPages = 73;
+	uintptr_t next = 79;
+	DarlingServer::Process::MemoryRegionInfo info{83, 89, 0, 0, 0, 0, false};
+};
+
+static MemoryOutcome invokeMemory(MemoryConsumer consumer, DarlingServer::Process& process,
+	uintptr_t mapped, uintptr_t precedingHole) {
+	MemoryOutcome outcome;
+	try {
+		switch (consumer) {
+			case MemoryConsumer::Residency:
+				outcome.resident = process.regionResidency(mapped, outcome.privatePages, outcome.sharedPages);
+				break;
+			case MemoryConsumer::Region: outcome.info = process.memoryRegionInfo(mapped); break;
+			case MemoryConsumer::Next: outcome.next = process.getNextRegion(precedingHole); break;
+			case MemoryConsumer::Protection: process.changeProtection(mapped, 1, PROT_READ, true); break;
+		}
+		outcome.returned = true;
+	} catch (const std::system_error& error) { outcome.error = error.code().value(); }
+	catch (const std::logic_error&) { outcome.logicError = true; }
+	catch (...) { outcome.otherException = true; }
+	return outcome;
+}
+
+static bool unavailableOutcome(MemoryConsumer consumer, const MemoryOutcome& outcome, bool dead) {
+	if (outcome.logicError || outcome.otherException || outcome.privatePages != 71 || outcome.sharedPages != 73 ||
+		outcome.info.startAddress != 83 || outcome.info.pageCount != 89) return false;
+	if (consumer == MemoryConsumer::Residency) return outcome.returned && !outcome.resident && !outcome.error;
+	if (consumer == MemoryConsumer::Next && !dead) return outcome.returned && !outcome.error && outcome.next == 0;
+	return !outcome.returned && outcome.error == (dead ? ESRCH : EFAULT);
+}
+
+// The four extracted consumers share native queries, but not their failure
+// contracts. A real idle-domain seal refuses the callable before invocation;
+// modeled target changes then select each consumer's existing unavailable/error
+// path. In particular, zero does not establish that the target has no region.
+static void submissionControls(uintptr_t mapped, uintptr_t precedingHole) {
+	using namespace DarlingServer;
+	using Selection = Process::Selection;
+	const std::pair<MemoryConsumer, const char*> consumers[] = {
+		{MemoryConsumer::Residency, "residency"}, {MemoryConsumer::Region, "region"},
+		{MemoryConsumer::Next, "next-region"}, {MemoryConsumer::Protection, "protection"},
+	};
+	const std::pair<Selection, const char*> selections[] = {
+		{Selection::Current, "current selection preserves its compatibility exception"},
+		{Selection::Dead, "dead selection preserves its unavailable/ESRCH contract"},
+		{Selection::Pending, "pending exec refuses result publication"},
+		{Selection::Active, "unready active exec refuses result publication"},
+		{Selection::Image, "changed image refuses result publication"},
+		{Selection::Exec, "changed exec sequence refuses result publication"},
+		{Selection::Identity, "changed target identity refuses result publication"},
+		{Selection::DeadAndStale, "death keeps precedence over a stale image"},
+	};
+	for (auto [consumer, name]: consumers) {
+		for (auto [selection, description]: selections) {
+			auto process = std::make_shared<Process>();
+			auto* target = process.get();
+			std::weak_ptr<Process> observedProcess = process;
+			Process::destroyedUnderLock = false;
+			Thread::protectionCalls.clear();
+			const int callbacks = Thread::invokedCallbacks;
+			bool sealed = false, retainedAtRecheck = false;
+			Thread::beforeBlocking = [&] {
+				sealed = Thread::lastControl->cancellationDomain->trySealIdle();
+				process->changeSelectionForControl(selection);
+				process.reset();
+				SelectionMutex::afterSharedLock = [&] {
+					retainedAtRecheck = !observedProcess.expired() && !Thread::lastWork.expired();
+				};
+			};
+			const auto outcome = invokeMemory(consumer, *target, mapped, precedingHole);
+			SelectionMutex::afterSharedLock = {};
+			const bool dead = selection == Selection::Dead || selection == Selection::DeadAndStale;
+			const bool current = selection == Selection::Current;
+			const bool expected = current ? outcome.logicError && !outcome.returned && !outcome.error &&
+				!outcome.otherException && outcome.privatePages == 71 && outcome.sharedPages == 73 &&
+				outcome.info.startAddress == 83 && outcome.next == 79 : unavailableOutcome(consumer, outcome, dead);
+			const bool owners = observedProcess.expired() && Thread::lastWork.expired() &&
+				Thread::selectedS2CThread.expired() && !Process::destroyedUnderLock;
+			const bool uninvoked = Thread::invokedCallbacks == callbacks && Thread::lastControl &&
+				Thread::lastControl->execution.load() == BlockingWorkExecution::Queued &&
+				!Thread::lastControl->cancellationObserved.load() &&
+				Thread::lastControl->cancellationDomain->activity().outstanding == 0;
+			CHECK(sealed && expected && owners && uninvoked && Thread::protectionCalls.empty() &&
+				retainedAtRecheck, (std::string("refused ") + name + ": " + description).c_str());
+		}
+
+		// These accepted controls keep the pre-existing post-work death check
+		// and exception propagation distinct from a refused submission.
+		for (bool after: {false, true}) {
+			auto process = std::make_shared<Process>();
+			Thread::protectionCalls.clear();
+			auto die = [&](BlockingWorkControl&) { process->changeSelectionForControl(Selection::Dead); };
+			if (after) Thread::afterWork = die; else Thread::beforeWork = die;
+			const auto outcome = invokeMemory(consumer, *process, mapped, precedingHole);
+			CHECK(unavailableOutcome(consumer, outcome, true) && Thread::protectionCalls.empty() &&
+				Thread::lastWork.expired() && Thread::lastControl->cancellationDomain->activity().outstanding == 0,
+				(std::string("accepted ") + name + (after ? ": death after native work retains its contract" :
+				": death before native work retains its contract")).c_str());
+		}
+		for (bool after: {false, true}) {
+			auto process = std::make_shared<Process>();
+			Thread::protectionCalls.clear();
+			if (after) Thread::afterWork = [](BlockingWorkControl&) { throw std::runtime_error("controlled worker failure"); };
+			else Thread::beforeBlocking = [] { throw std::runtime_error("controlled submission failure"); };
+			const auto outcome = invokeMemory(consumer, *process, mapped, precedingHole);
+			CHECK(outcome.otherException && !outcome.returned && !outcome.error && !outcome.logicError &&
+				outcome.privatePages == 71 && outcome.sharedPages == 73 && outcome.info.startAddress == 83 &&
+				outcome.next == 79 && Thread::protectionCalls.empty() && Thread::lastWork.expired() &&
+				Thread::lastControl->cancellationDomain->activity().outstanding == 0,
+				(std::string("exception ") + name + (after ? ": worker seam failure remains an exception" :
+				": pre-outcome failure remains an exception")).c_str());
+		}
+	}
 }
 
 // Explicit requests are observations, not an invalidation of a live image or
@@ -366,6 +531,7 @@ static void protectionControls(const std::shared_ptr<DarlingServer::Process>& pr
 }
 
 int main() {
+	alarm(45);
 	const long page = sysconf(_SC_PAGESIZE);
 	const size_t pairs = 8000;
 
@@ -381,6 +547,7 @@ int main() {
 		}
 		holes.push_back((uintptr_t)hole);
 	}
+	submissionControls(holes.front() + page, holes.front());
 	auto regions = ownRegions();
 	std::printf("setup: %zu mappings, %zu holes\n", regions.size(), holes.size());
 	CHECK(regions.size() > pairs, "[setup] the process has thousands of mappings");

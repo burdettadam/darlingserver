@@ -385,6 +385,19 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/region_lookup.inc ${gen}/region_consts.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/region_lookup.inc
+		${host}/extract-static.sh ${root}/src/process.cpp DarlingServer::Process::_selectBlockingImageWork
+		DarlingServer::Process::_blockingImageWorkCurrentLocked DarlingServer::Process::_queryRegion
+		DarlingServer::Process::memoryRegionInfo DarlingServer::Process::getNextRegion
+		DarlingServer::Process::_scanSmaps DarlingServer::Process::regionResidency DarlingServer::Process::changeProtection
+	COMMAND sh -c "grep '^static constexpr uintptr_t procmapGateAreaLowest' \"$1\" > \"$0\""
+		${gen}/region_consts.inc ${root}/src/process.cpp
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/pthread_cancel_defs.inc ${gen}/pthread_cancel_fns.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND ${host}/pthread-cancel-inc.sh ${root} ${gen}/pthread_cancel_defs.inc ${gen}/pthread_cancel_fns.inc
@@ -504,6 +517,12 @@ target_compile_definitions(dserver_blocking_offload_test PRIVATE MICROTHREAD_INC
 
 dserver_host_test(process_maps SOURCES ${host}/process_maps_test.cpp ${gen}/process_maps.inc)
 target_include_directories(dserver_process_maps_test PRIVATE ${root}/src)
+dserver_host_test(process_region_lookup SOURCES ${host}/process_region_lookup_test.cpp
+	${gen}/process_maps.inc ${gen}/region_lookup.inc ${gen}/region_consts.inc)
+target_include_directories(dserver_process_region_lookup_test PRIVATE ${root}/src)
+target_compile_definitions(dserver_process_region_lookup_test PRIVATE PROCESS_MAPS_INC="${gen}/process_maps.inc"
+	REGION_LOOKUP_INC="${gen}/region_lookup.inc" REGION_CONSTS_INC="${gen}/region_consts.inc")
+set_tests_properties(darlingserver_process_region_lookup PROPERTIES TIMEOUT 50 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 # a kqchan's outbox is retried on a timer after ENOBUFS or ENOMEM
 dserver_host_test(kqchan_send_stall SOURCES ${host}/kqchan_send_stall_test.cpp ${gen}/monitor_registration.inc ${gen}/kqchan_send.inc
 	${root}/src/message.cpp ${root}/src/utility.cpp ${host}/log_stub.cpp)

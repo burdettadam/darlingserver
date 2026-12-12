@@ -32,8 +32,9 @@
 #   process_region_lookup  includes Process's region lookup and residency bodies cut out of
 #              <source-root>/src/process.cpp (tests/host/extract-static.sh) with the maps helpers they call, and checks
 #              that a lookup of an unmapped address is answered without reading the maps text, every lookup enters
-#              owned work, explicit requests remain observable, and retired image selections cannot publish.
+#              owned work, explicit requests remain observable, and retired/refused selections cannot publish.
 #              A Process stand-in looks up this process.
+#              PROCESS_REGION_LOOKUP_SOURCE selects one frozen process.cpp for before/after comparisons.
 #   process_state  includes closeInheritedFds() and sanitizeProcessState() cut out of
 #              <source-root>/src/darlingserver.cpp (tests/host/extract-static.sh).
 #   prefix_preinit  includes wipeDir() and darlingPreInit() cut out of <source-root>/src/darlingserver.cpp
@@ -253,13 +254,14 @@ case $test in
 			-o "$work/t" "$here/host/mach_sq_attach_test.cpp"
 		;;
 	process_region_lookup)
-		"$here/host/extract-static.sh" "$root/src/process.cpp" parseMapsLine procmapQuery procmapProtection > "$work/process_maps.inc"
-		"$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::_selectBlockingImageWork \
+		region_source=${PROCESS_REGION_LOOKUP_SOURCE:-$root/src/process.cpp}
+		"$here/host/extract-static.sh" "$region_source" parseMapsLine procmapQuery procmapProtection > "$work/process_maps.inc"
+		"$here/host/extract-static.sh" "$region_source" DarlingServer::Process::_selectBlockingImageWork \
 			DarlingServer::Process::_blockingImageWorkCurrentLocked \
 			DarlingServer::Process::_queryRegion DarlingServer::Process::memoryRegionInfo \
 			DarlingServer::Process::getNextRegion DarlingServer::Process::_scanSmaps \
 			DarlingServer::Process::regionResidency DarlingServer::Process::changeProtection > "$work/region_lookup.inc"
-		grep -h '^static constexpr uintptr_t procmapGateAreaLowest' "$root/src/process.cpp" > "$work/region_consts.inc"
+		grep -h '^static constexpr uintptr_t procmapGateAreaLowest' "$region_source" > "$work/region_consts.inc"
 		$cxx $flags -I"$root/src" -DPROCESS_MAPS_INC="\"$work/process_maps.inc\"" \
 			-DREGION_CONSTS_INC="\"$work/region_consts.inc\"" -DREGION_LOOKUP_INC="\"$work/region_lookup.inc\"" \
 			-o "$work/t" "$here/host/${test}_test.cpp"
