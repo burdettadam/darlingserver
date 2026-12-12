@@ -2752,25 +2752,60 @@ void DarlingServer::Process::changeProtection(uintptr_t address, size_t pageCoun
 	}
 
 	if (keepExecutable && !(protection & PROT_EXEC)) {
+		BlockingWorkOptions options;
+		if (int error = _selectBlockingImageWork(BlockingWorkKind::MappingLookup, options)) {
+			throw std::system_error(-error, std::generic_category());
+		}
 		const uintptr_t pageSize = sysconf(_SC_PAGESIZE);
 		const uintptr_t end = address + pageCount * pageSize;
 
-		// the executable parts of the range
 		std::vector<std::pair<uintptr_t, uintptr_t>> executable;
-		for (uintptr_t cursor = address; cursor < end; ) {
-			uintptr_t start;
-			uintptr_t regionEnd;
-			int regionProtection;
-			bool shared;
-			uint64_t offset;
-			if (_queryRegion(cursor, true, start, regionEnd, regionProtection, shared, offset) != RegionQuery::found || start >= end) {
-				break;
+		{
+			struct Lookup {
+				BlockingWorkProvenance provenance;
+				std::shared_ptr<Thread> thread;
+				std::vector<std::pair<uintptr_t, uintptr_t>> executable;
+			};
+			auto listedOwner = std::make_shared<Lookup>();
+			listedOwner->provenance = options.provenance;
+			listedOwner->thread = std::move(thread);
+			auto* listed = listedOwner.get();
+			// The scan, selected S2C thread and spans survive a discarded caller
+			// stack. Only a completed scan for the same image may reach S2C.
+			auto completed = Thread::runBlocking(std::move(options),
+				[this, keepAlive = shared_from_this(), address, end, listed = std::move(listedOwner)](const BlockingCancellation& cancellation) {
+				if (cancellation.retirementRequested()) return;
+				{
+					std::shared_lock processLock(_rwlock);
+					if (!_blockingImageWorkCurrentLocked(listed->provenance) || cancellation.retirementRequested()) return;
+				}
+				for (uintptr_t cursor = address; cursor < end; ) {
+					if (cancellation.retirementRequested()) return;
+					uintptr_t start;
+					uintptr_t regionEnd;
+					int regionProtection;
+					bool shared;
+					uint64_t offset;
+					const auto queried = _queryRegion(cancellation, cursor, true, start, regionEnd,
+						regionProtection, shared, offset);
+					if (cancellation.retirementRequested()) return;
+					if (queried != RegionQuery::found || start >= end) break;
+					if (regionProtection & PROT_EXEC) {
+						listed->executable.emplace_back(std::max(start, address), std::min(regionEnd, end));
+					}
+					cursor = regionEnd;
+				}
+			});
+			{
+				std::shared_lock processLock(_rwlock);
+				if (_dead) throw std::system_error(ESRCH, std::generic_category());
+				if (!_blockingImageWorkCurrentLocked(listed->provenance) || completed.retirementRequested()) {
+					throw std::system_error(EFAULT, std::generic_category());
+				}
 			}
-			if (regionProtection & PROT_EXEC) {
-				executable.emplace_back(std::max(start, address), std::min(regionEnd, end));
-			}
-			cursor = regionEnd;
-		}
+			executable = std::move(listed->executable);
+			thread = std::move(listed->thread);
+		} // Release completed native-work captures before the S2C calls can suspend.
 
 		if (!executable.empty()) {
 			uintptr_t position = address;
@@ -2786,6 +2821,7 @@ void DarlingServer::Process::changeProtection(uintptr_t address, size_t pageCoun
 			}
 			return;
 		}
+		return thread->changeProtection(address, pageCount, protection);
 	}
 
 	return thread->changeProtection(address, pageCount, protection);

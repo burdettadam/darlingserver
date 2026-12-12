@@ -6,6 +6,7 @@
 // tests/host/extract-static.sh into the file named by REGION_LOOKUP_INC; the helpers they call come from the same
 // file (PROCESS_MAPS_INC), and Process itself and the log are stand-ins. The process looked up is this one.
 // The bytes the lookups read from procfs are taken from `rchar` in /proc/self/io.
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -53,12 +54,23 @@ namespace DarlingServer {
 	// the count tells which lookups hand their work to it
 	class Thread {
 	public:
+		struct ProtectionCall { uintptr_t address; size_t pages; int protection; };
+		static inline std::vector<ProtectionCall> protectionCalls;
+		static inline std::weak_ptr<Thread> selectedS2CThread;
+		static inline std::weak_ptr<BlockingWorkState> lastWork;
+		static inline bool completedWorkCrossedS2C = false;
 		static inline int blockingRuns = 0;
 		static inline std::function<void()> beforeBlocking;
 		static inline std::function<void(BlockingWorkControl&)> beforeWork, afterWork;
 		static inline std::shared_ptr<BlockingWorkControl> lastControl;
 		static std::shared_ptr<Thread> currentThread() { return {}; }
 		uint64_t eternalID() const { return 1; }
+		void changeProtection(uintptr_t address, size_t pages, int protection) {
+			// The actual Process planner runs above this S2C boundary. Keep
+			// the native mappings intact so later controls inspect the same VMAs.
+			completedWorkCrossedS2C |= !lastWork.expired();
+			protectionCalls.push_back({address, pages, protection});
+		}
 		static BlockingCompletion runBlocking(std::function<void()> fn) {
 			++blockingRuns;
 			fn();
@@ -68,6 +80,7 @@ namespace DarlingServer {
 			std::function<void(const BlockingCancellation&)> fn) {
 			++blockingRuns;
 			auto work = std::make_shared<BlockingWorkState>();
+			lastWork = work;
 			work->control = std::make_shared<BlockingWorkControl>(std::move(options));
 			lastControl = work->control;
 			work->function = std::move(fn);
@@ -109,6 +122,7 @@ namespace DarlingServer {
 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
 		uintptr_t getNextRegion(uintptr_t address) const;
 		bool regionResidency(uintptr_t startAddress, uint64_t& privatePages, uint64_t& sharedPages) const;
+		void changeProtection(uintptr_t address, size_t pageCount, int protection, bool keepExecutable);
 		uint64_t eternalID() const { return 1; }
 		void retireImageForControl() {
 			auto next = std::make_shared<BlockingCancellationDomain>();
@@ -140,6 +154,11 @@ namespace DarlingServer {
 		mutable std::atomic<bool> _smapsStale{false};
 		bool _scanSmaps(const BlockingCancellation&, uintptr_t, uint64_t&, uint64_t&, bool&) const;
 		bool isDead() const { return false; }
+		std::shared_ptr<Thread> _pickS2CThread() const {
+			auto thread = std::make_shared<Thread>();
+			Thread::selectedS2CThread = thread;
+			return thread;
+		}
 		enum class RegionQuery { found, absent, unavailable };
 		int _selectBlockingImageWork(BlockingWorkKind, BlockingWorkOptions&) const;
 		bool _blockingImageWorkCurrentLocked(const BlockingWorkProvenance&) const noexcept;
@@ -274,6 +293,75 @@ static void cancellationControls(const std::shared_ptr<DarlingServer::Process>& 
 		"fresh mapping admission remains usable after retirement controls");
 }
 
+// Use the actual changeProtection planner and actual native VMA queries. Only
+// the outgoing Thread/S2C calls are recorded, rather than changing this process.
+static void protectionControls(const std::shared_ptr<DarlingServer::Process>& process, long page) {
+	using namespace DarlingServer;
+	char* area = static_cast<char*>(mmap(nullptr, 5 * page, PROT_READ | PROT_WRITE,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+	CHECK(area != MAP_FAILED, "[setup] map protection-control range");
+	if (area == MAP_FAILED) return;
+	const int executable = mprotect(area + 2 * page, page, PROT_READ | PROT_EXEC);
+	CHECK(executable == 0, "[setup] give the middle page executable protection");
+	if (executable != 0) { munmap(area, 5 * page); return; }
+	const auto address = reinterpret_cast<uintptr_t>(area + page);
+	auto splitCorrectly = [&] {
+		const auto& calls = Thread::protectionCalls;
+		return calls.size() == 3 && calls[0].address == address && calls[0].pages == 1 &&
+			calls[0].protection == PROT_READ && calls[1].address == address + page && calls[1].pages == 1 &&
+			calls[1].protection == (PROT_READ | PROT_EXEC) && calls[2].address == address + 2 * page &&
+			calls[2].pages == 1 && calls[2].protection == PROT_READ;
+	};
+	for (bool after: {false, true}) {
+		Thread::protectionCalls.clear();
+		Thread::completedWorkCrossedS2C = false;
+		auto request = [](BlockingWorkControl& work) {
+			work.requestCancellation(BlockingCancellationReason::ExplicitRequest);
+		};
+		if (after) Thread::afterWork = request;
+		else Thread::beforeWork = request;
+		const int runs = Thread::blockingRuns;
+		process->changeProtection(address, 3, PROT_READ, true);
+		CHECK(splitCorrectly() && Thread::blockingRuns == runs + 1 && Thread::lastControl &&
+			Thread::lastControl->cancellationObserved.load() && Thread::lastControl->cancellationReasons() ==
+				static_cast<uint32_t>(BlockingCancellationReason::ExplicitRequest) &&
+			Thread::selectedS2CThread.expired(), after ?
+			"an explicit completion request preserves exact executable spans and releases the S2C owner" :
+			"an explicit worker request preserves exact executable spans through one owned scan");
+		CHECK(!Thread::completedWorkCrossedS2C,
+			"completed scan ownership is released before every outgoing S2C protection call");
+	}
+	for (bool after: {false, true}) {
+		Thread::protectionCalls.clear();
+		if (after) Thread::afterWork = [process](BlockingWorkControl&) { process->retireImageForControl(); };
+		else Thread::beforeBlocking = [process] { process->retireImageForControl(); };
+		bool refused = false;
+		try { process->changeProtection(address, 3, PROT_READ, true); }
+		catch (const std::system_error& error) { refused = error.code().value() == EFAULT; }
+		CHECK(refused && Thread::protectionCalls.empty() && Thread::selectedS2CThread.expired(), after ?
+			"image retirement after span collection refuses every S2C protection call" :
+			"image retirement before span collection refuses every S2C protection call");
+	}
+	Thread::protectionCalls.clear();
+	Thread::afterWork = [](BlockingWorkControl& work) {
+		work.requestCancellation(BlockingCancellationReason::ThreadDied);
+	};
+	bool refused = false;
+	try { process->changeProtection(address, 3, PROT_READ, true); }
+	catch (const std::system_error& error) { refused = error.code().value() == EFAULT; }
+	CHECK(refused && Thread::protectionCalls.empty(), "caller retirement after span collection refuses every S2C protection call");
+	Thread::protectionCalls.clear();
+	const int runs = Thread::blockingRuns;
+	process->changeProtection(address, 3, PROT_READ, false);
+	process->changeProtection(address, 3, PROT_READ | PROT_EXEC, true);
+	CHECK(Thread::blockingRuns == runs && Thread::protectionCalls.size() == 2 &&
+		Thread::protectionCalls[0].address == address && Thread::protectionCalls[0].pages == 3 &&
+		Thread::protectionCalls[0].protection == PROT_READ &&
+		Thread::protectionCalls[1].protection == (PROT_READ | PROT_EXEC),
+		"ordinary and already-executable protection changes retain their direct S2C behavior");
+	munmap(area, 5 * page);
+}
+
 int main() {
 	const long page = sysconf(_SC_PAGESIZE);
 	const size_t pairs = 8000;
@@ -310,7 +398,6 @@ int main() {
 			return fails ? 1 : 0;
 		}
 	}
-
 	// every mapped address is reported as the text of /proc/self/maps lists it
 	bool sameAsText = true;
 	size_t checked = 0;
@@ -406,6 +493,9 @@ int main() {
 		"next-region work selected before image retirement preserves the unavailable result");
 	CHECK(process.memoryRegionInfo(regions.front().start).startAddress == regions.front().start,
 		"fresh admission after retirement uses the new image domain");
+	// These controls allocate a new native range and change its permissions.
+	// Finish comparisons with the earlier maps snapshot before changing VMAs.
+	protectionControls(processReference, page);
 
 	std::printf("%s\n", fails ? "FAILED" : "all checks passed");
 	return fails ? 1 : 0;

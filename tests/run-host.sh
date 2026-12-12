@@ -258,7 +258,7 @@ case $test in
 			DarlingServer::Process::_blockingImageWorkCurrentLocked \
 			DarlingServer::Process::_queryRegion DarlingServer::Process::memoryRegionInfo \
 			DarlingServer::Process::getNextRegion DarlingServer::Process::_scanSmaps \
-			DarlingServer::Process::regionResidency > "$work/region_lookup.inc"
+			DarlingServer::Process::regionResidency DarlingServer::Process::changeProtection > "$work/region_lookup.inc"
 		grep -h '^static constexpr uintptr_t procmapGateAreaLowest' "$root/src/process.cpp" > "$work/region_consts.inc"
 		$cxx $flags -I"$root/src" -DPROCESS_MAPS_INC="\"$work/process_maps.inc\"" \
 			-DREGION_CONSTS_INC="\"$work/region_consts.inc\"" -DREGION_LOOKUP_INC="\"$work/region_lookup.inc\"" \
