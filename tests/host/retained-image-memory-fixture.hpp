@@ -2,6 +2,7 @@
 #define _DARLINGSERVER_RETAINED_IMAGE_MEMORY_FIXTURE_HPP_
 
 #include <darlingserver/process.hpp>
+#include <darlingserver/thread.hpp>
 #include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/duct-tape/credentials.h>
 #include <algorithm>
@@ -164,6 +165,58 @@ public:
 		dserver_process_info_t credentials{};
 		bool tainted = false;
 	};
+
+	struct ReplacementCaptureObservation {
+		bool current = false;
+		bool unpublished = false;
+		bool suppliedDomainMatchesSelected = false;
+		std::weak_ptr<const void> attempt;
+		std::weak_ptr<BlockingCancellationDomain> domain;
+	};
+
+	// Read the already selected production attempt at the fixture's forwarding
+	// submission boundary. This creates no startup authority and retains no
+	// strong owner after returning. Thread liveness/current-call observations
+	// belong to the caller; this helper reads only Process-protected state.
+	static int observeReplacementCapture(Process& process, const std::shared_ptr<Thread>& thread,
+		const BlockingWorkProvenance& identity,
+		const std::shared_ptr<BlockingCancellationDomain>& suppliedDomain,
+		ReplacementCaptureObservation& output) {
+		ReplacementCaptureObservation candidate;
+		std::shared_lock lock(process._rwlock);
+		if (process._dead || !process._dtapeTask) return -ESRCH;
+		if (!process._hasSelectedStartupFilesystemLocked() ||
+			!process._replacementImageMemoryCapture || !process._pidfd) return -EOPNOTSUPP;
+		if (!thread || thread->eternalID() != identity.threadIdentity ||
+			thread->nsid() != process.nsid()) return -ESRCH;
+		auto main = process._threads.find(process.nsid());
+		if (main == process._threads.end() || main->second.lock() != thread) return -ESRCH;
+		if (identity.phase != BlockingWorkPhase::ReplacementCapture ||
+			identity.kind != BlockingWorkKind::CaptureMemory || !identity.attempt ||
+			process.eternalID() != identity.processIdentity ||
+			process._activeExecAttempt != identity.attempt ||
+			process._execImageSequence != identity.imageSequence ||
+			process._lastExecAttempt != identity.execSequence) return -ESTALE;
+		const auto& selected = process._activeSelectedExec;
+		if (!selected || selected->attempt != identity.attempt ||
+			selected->threadIdentity != identity.threadIdentity || selected->thread.lock() != thread ||
+			selected->session != process._developmentFilesystem ||
+			!selected->image || selected->image != process._activeExecImage ||
+			process._preparedExec || process._pendingSelectedExec ||
+			!process._pendingExecAttempts.empty()) return -ESTALE;
+		if (int error = process._selectedExecStartupStatusLocked(*selected)) return error;
+		candidate.current = true;
+		candidate.unpublished = !process._imageMemory && !process._execReplacementReady &&
+			!selected->startupAdmitted;
+		candidate.suppliedDomainMatchesSelected = suppliedDomain &&
+			selected->blockingDomain == suppliedDomain &&
+			!selected->blockingDomain.owner_before(suppliedDomain) &&
+			!suppliedDomain.owner_before(selected->blockingDomain);
+		candidate.attempt = selected;
+		candidate.domain = selected->blockingDomain;
+		output = std::move(candidate);
+		return 0;
+	}
 
 	// Read-only observation for the explicitly selected replacement fixture.
 	// Its existing stream peers hold the guest before checkout and again after
