@@ -179,6 +179,28 @@ cursor exclusion, and retirement after native progress. The tests compare the
 actual destination bytes, alias cursor and owner lifetime. They preserve every
 older single-pending `PreparedOperation` and private 4096-byte control.
 
+Both read-delivery helpers use the internal `BlockingSubmission` outcome.
+A domain refusal keeps the callable, selected operation, image and captured
+descriptor alive while the caller repeats the same authoritative publication
+check used by the accepted callback. Dead, stale or otherwise invalid
+selections keep their existing status and precedence. A still-current
+selection preserves the existing sealed/exhausted compatibility exception;
+domain cancellation alone supplies no new guest error. Refusal never consumes
+the zero-default worker result, publishes the output count or advances the
+description. Refused captures are released after the checker unlocks and
+before any further suspension. Accepted partial-delivery commits are unchanged.
+
+The refusal controls select an operation, seal only its fixture domain and
+then invalidate the selected Thread, Process, image, admission epoch or
+published owner. Scalar, vector and positioned paths also cover current and
+cancellation-only selections. They compare actual destination bytes, counts,
+the shared cursor, native worker starts and final image/descriptor retirement.
+The adapter uses actual domain enrollment and callback accounting around its
+existing native-worker seam. It does not model native `std::thread` launch
+failure or the real microthread queue; `blocking_offload` covers production
+submission preparation, refused ownership and queue/suspension boundaries.
+These controls introduce no production seal caller or guest refusal policy.
+
 Those memory controls use the existing owned test fixture. They do not establish
 initial-image supervisor admission, nonforcing guest page permissions, guest
 mapping replacement, syscall cancellation or actual Mach-O execution. The

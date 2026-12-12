@@ -319,7 +319,16 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	static BlockingCompletion runBlocking(std::function<void()> fn);
 	static BlockingCompletion runBlocking(BlockingWorkOptions options,
 		std::function<void(const BlockingCancellation&)> fn);
-	static BlockingCompletion _runBlocking(std::shared_ptr<BlockingWork> owned);
+	static BlockingSubmission submitBlocking(BlockingWorkOptions options,
+		std::function<void(const BlockingCancellation&)> fn);
+	static BlockingSubmission _runBlocking(std::shared_ptr<BlockingWork> owned);
+#if BLOCKING_OFFLOAD_CONTROL
+	// Construct only the otherwise unreachable capacity-refusal outcome. Real
+	// sealed-domain submission is exercised through the extracted Thread body.
+	static BlockingSubmission exhaustedSubmissionForControl(std::shared_ptr<BlockingWorkState> work) {
+		return BlockingSubmission(BlockingWorkAdmission::Exhausted, std::move(work));
+	}
+#endif
 	BlockingWorkSnapshot snapshotBlockingWork(const BlockingWorkScope& scope = {}) const;
 	BlockingWorkCounts countBlockingWork(const BlockingWorkScope& scope = {}) const;
 	uint64_t requestBlockingWorkCancellation(const BlockingWorkScope& scope,

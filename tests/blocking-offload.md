@@ -3,7 +3,7 @@
 Run `CXX=clang++ tests/run-host.sh blocking_offload`, or build and run
 `darlingserver_blocking_offload` with CTest.
 
-The test compiles `Thread::runBlocking()` and the scheduler, suspension and
+The test compiles `Thread::runBlocking()`, `Thread::submitBlocking()` and the scheduler, suspension and
 resumption functions from `src/thread.cpp`, with the real work queue from
 `internal-include/darlingserver/workers.hpp`. One thread stands in for the
 server's main loop and runs each call inline when the queue is idle, as
@@ -37,6 +37,16 @@ It checks that:
 - a refused child enrollment rolls back its ancestor reservations, and an
   idle permanent seal rejects later enrollment in that domain or any of its
   descendants, without sealing siblings;
+- explicit sealed refusal retains its uninvoked callable in ordinary in-place,
+  interrupt-disabled and prepared offload paths, with no accepted-list change,
+  suspension or posted wake; its prepared Thread owner is released before the
+  outcome returns, and captures are released outside the Thread lock;
+- successful submission transfers actual results into a completion owner,
+  consumed outcomes cannot produce an empty completion, and callback exceptions
+  still propagate in both in-place and scheduled execution;
+- a constructed exhausted outcome retains uninvoked captures and preserves the
+  existing overflow exception; this checks conversion only, without fabricating
+  domain activity or exercising the unreachable-in-this-fixture count limit;
 - actual native threads race synchronous callback admission against an idle
   seal, yielding either an accepted callback that keeps the seal from
   succeeding or an explicit refusal before callback invocation.
@@ -79,10 +89,25 @@ attempt/Bind domains and unenrolled native work remain outside that parent.
 Typed in-place execution participates in the same accounting. Legacy
 in-place calls have no domain; null-domain offloads retain their existing
 behavior. Pre-admission allocation and origin validation failures add no
-activity. Refusal of a sealed or exhausted domain is an internal exception,
-not an empty successful completion or a newly chosen guest error. There is
-currently no production caller of `trySealIdle()` and no exec protocol that
-uses it to claim image-wide quiescence.
+activity.
+
+`Thread::submitBlocking()` returns a move-only `BlockingSubmission` after the
+callback returns, or after sealed/exhausted domain refusal before invocation.
+The refused outcome retains the callable and control while its caller rechecks
+authoritative operation/image state. Only a completed outcome permits reading
+callback results; `completion()` transfers that owner. The owner must be
+released before another microthread suspension. Domain refusal neither queues
+nor registers work, and its unsubmitted queue/wake owners are released outside
+the Thread lock. Cancellation remains separate from admission and completion.
+
+The existing `runBlocking()` interface still throws on domain refusal through
+`completion()`: sealed domains produce the existing `logic_error`, exhausted
+domains the existing `overflow_error`. Converted callers with a still-current
+selection use the same path because no guest error has been established for
+that refusal. Allocation, origin/stack validation, Thread identifier exhaustion
+and callback exceptions continue to throw; they are not submission outcomes.
+There is currently no production caller of `trySealIdle()` and no exec protocol
+that uses it to claim image-wide quiescence.
 
 `BENCH="<seconds> [calls]"` also prints the latency of fast calls arriving
 every millisecond during a slow call of that many seconds, with the work done

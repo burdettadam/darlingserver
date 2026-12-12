@@ -150,15 +150,20 @@ extern "C" ssize_t __wrap_pread(int descriptor, void* data, size_t size, off_t o
 static bool abandonDeliveryCaller;
 static int blockingAdmissionError = -1;
 static std::function<void()> abandonedDeliveryWork;
+static std::atomic<unsigned> blockingWorkerStarts{0};
 struct DeliveryCallerAbandoned {};
-BlockingCompletion Thread::runBlocking(std::function<void()> work) {
+void Thread::checkBlockingSubmission() {
 	if (blockingAdmissionError >= 0) throw std::system_error(blockingAdmissionError, std::generic_category());
+}
+BlockingCompletion Thread::runBlocking(std::function<void()> work) {
+	checkBlockingSubmission();
 	if (abandonDeliveryCaller) {
 		abandonedDeliveryWork = std::move(work);
 		throw DeliveryCallerAbandoned{};
 	}
 	std::exception_ptr failure;
 	std::thread worker([&] {
+		++blockingWorkerStarts;
 		try { work(); } catch (...) { failure = std::current_exception(); }
 		if (failAllocationCountdown == 0 && !allocationFailureObserved) ++allocationFreeCompletions;
 		failAllocationCountdown = -1;
@@ -648,6 +653,88 @@ void supervisorCaptureControls(Process& process, int processDirectory,
 		}
 		check(descriptors() == before, "one-shot owner exchange retires channels and every rejected descriptor");
 	}
+}
+
+void refusedReadSubmission(const std::string& base, ComponentVolume config) {
+	Fixture fixture(base, "refused-read-submission"); fixture.file("file", "abcdefghijklmnop");
+	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "refused read authority");
+	Task task; auto process = std::make_shared<Process>(&task.value); process->nativeID = getpid();
+	auto thread = process->addThread();
+	okay(process->attachDevelopmentFilesystem(context(authority), 0022), "refused read attachment");
+	DevelopmentHandle handle;
+	okay(process->developmentFilesystemOpen(thread, "file", DataAccess::Read, false, handle), "refused read open");
+	seek(*process, thread, handle, 3);
+	FD proc(open("/proc/self", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+	require(proc.fd() >= 0, "refused read owned image directory");
+	const char* paths[]{"scalar", "vector", "positioned"};
+	const char* selections[]{"current", "cancellation only", "dead Thread", "changed image",
+		"changed admission", "pending exec before stale Thread", "dead Process before pending exec", "replaced owner"};
+	for (unsigned path = 0; path < 3; ++path) {
+		for (unsigned selection = 0; selection < (path ? 8U : 7U); ++selection) {
+			auto parent = process->_blockingImageLifetime;
+			auto domain = std::make_shared<BlockingCancellationDomain>(parent);
+			require(domain->trySealIdle(), "seal only the fixture read domain");
+			if (selection == 1) domain->requestCancellation(BlockingCancellationReason::ImageRetired);
+			{
+				std::unique_lock lock(process->_rwlock);
+				process->_blockingImageDomain.swap(domain);
+			}
+			ProcessOperation operation;
+			okay(process->_selectDevelopmentFilesystem(thread, &handle, operation), "select refused read");
+			{
+				std::unique_lock lock(process->_rwlock);
+				process->_blockingImageDomain.swap(domain);
+			}
+			std::shared_ptr<const RetainedImageMemory> image;
+			okay(RetainedImageMemoryFixture::capture(*process, proc.fd(), image), "capture refused read owner");
+			std::weak_ptr<const RetainedImageMemory> lifetime = image;
+			memoryDescriptor = RetainedImageMemoryFixture::descriptor(image);
+			FD writer(fcntl(proc.fd(), F_DUPFD_CLOEXEC, 0));
+			const int writerDescriptor = writer.fd();
+			require(writerDescriptor >= 0, "capture refused read descriptor");
+			std::array<uint8_t, 8> destination; destination.fill(0x5a);
+			const auto address = reinterpret_cast<uintptr_t>(destination.data());
+			const unsigned starts = blockingWorkerStarts, deliveries = deliveryCalls;
+			const unsigned releases = lockedReleases;
+			{
+				std::unique_lock lock(process->_rwlock);
+				std::unique_lock threadLock(thread->_rwlock);
+				if (selection == 2 || selection == 5 || selection == 6) thread->_dead = true;
+				if (selection == 3) ++process->_execImageSequence;
+				if (selection == 4 || selection == 5 || selection == 6) ++process->_lastExecAttempt;
+				if (selection == 5 || selection == 6) process->_pendingExecAttempts.emplace(1, 1);
+				if (selection == 6) process->_dead = true;
+			}
+			size_t transferred = 97; int result = 99; bool compatibilityFailure = false;
+			try {
+				if (!path) result = process->_readFilesystemToMemory(std::move(operation), std::move(image),
+					address, 4, transferred, std::move(writer));
+				else result = process->_readFilesystemToMemory(std::move(operation), std::move(image),
+					{{address, 2}, {address + 4, 2}}, path == 2, 9, transferred, std::move(writer), selection == 7);
+			} catch (const std::logic_error& error) {
+				compatibilityFailure = std::string(error.what()) == "Blocking work domain is permanently sealed";
+			}
+			{
+				std::unique_lock lock(process->_rwlock);
+				std::unique_lock threadLock(thread->_rwlock);
+				thread->_dead = false; process->_dead = false;
+				process->_execImageSequence = 0; process->_lastExecAttempt = 0;
+				process->_pendingExecAttempts.clear();
+			}
+			memoryDescriptor = -1;
+			const int expected = selection == 2 || selection == 6 ? -ESRCH : selection == 5 ? -EBUSY : -ESTALE;
+			check((selection < 2 ? compatibilityFailure && result == 99 : !compatibilityFailure && result == expected) &&
+				transferred == 97 && std::all_of(destination.begin(), destination.end(), [](uint8_t byte) { return byte == 0x5a; }) &&
+				blockingWorkerStarts == starts && deliveryCalls == deliveries &&
+				description(*process, thread, handle).offset == 3 && lifetime.expired() &&
+				fcntl(writerDescriptor, F_GETFD) == -1 && errno == EBADF && lockedReleases == releases &&
+				domain->activity().outstanding == 0 && parent->activity().outstanding == 0,
+				std::string("sealed ") + paths[path] + " read: " + selections[selection] +
+				" preserves selection status, bytes, count and cursor; releases captures outside locks");
+		}
+	}
+	closeHandle(*process, thread, handle);
+	okay(process->detachDevelopmentFilesystem(), "refused read detach"); okay(authority.close(), "refused read close");
 }
 
 void countedReadDelivery(const std::string& base, ComponentVolume config) {
@@ -1588,7 +1675,7 @@ int main(int argc, char** argv) {
 			auto config = volume(); config.handleProfile = profile;
 			descriptionSemantics(argv[1], config); seekBounds(argv[1], config); shortTransfers(argv[1], config);
 			preparedReads(argv[1], config); preparedReadConcurrency(argv[1], config);
-			countedReadDelivery(argv[1], config);
+			refusedReadSubmission(argv[1], config); countedReadDelivery(argv[1], config);
 			streamingReadDelivery(argv[1], config);
 			preparedDirectories(argv[1], config); countedDirectoryDelivery(argv[1], config);
 			revisionOverflow(argv[1], config); writeFailures(argv[1], config); placementFailureCursors(argv[1], config);

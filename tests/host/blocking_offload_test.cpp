@@ -24,6 +24,7 @@
 #include <system_error>
 #include <vector>
 #include <new>
+#include <type_traits>
 
 // Observe admission failures and the actual delete of the Work allocation.
 // No fixture ownership is added to Work or to its discardable stack.
@@ -67,6 +68,7 @@ void operator delete[](void* value, size_t) noexcept { ::operator delete(value);
 using DarlingServer::Call;
 using DarlingServer::Thread;
 using Clock = std::chrono::steady_clock;
+static std::atomic<unsigned> postedThreadWakes{0};
 
 static DarlingServer::WorkQueue<std::shared_ptr<Thread>>& callQueue() {
 	static DarlingServer::WorkQueue<std::shared_ptr<Thread>> queue([](std::shared_ptr<Thread> thread) {
@@ -79,6 +81,7 @@ std::shared_ptr<DarlingServer::Server::PreparedThread> DarlingServer::Server::pr
 	return callQueue().prepare(std::move(thread));
 }
 void DarlingServer::Server::postThreadWake(const std::shared_ptr<PreparedThread>& prepared) noexcept {
+	++postedThreadWakes;
 	callQueue().pushPrepared(prepared);
 }
 
@@ -698,6 +701,169 @@ static void checkDomainHierarchyAndSealing() {
 	std::puts("PASS domain hierarchy, cancellation independence, rollback and permanent idle seals");
 }
 
+static void checkRefusedSubmissionOwnership() {
+	using namespace DarlingServer;
+	static_assert(!std::is_copy_constructible_v<BlockingSubmission> &&
+		!std::is_copy_assignable_v<BlockingSubmission> &&
+		std::is_nothrow_move_constructible_v<BlockingSubmission>);
+	// Cover ordinary in-place execution, interrupts disabled, and prepared offload.
+	for (unsigned mode = 0; mode < 3; ++mode) {
+		auto parent = std::make_shared<BlockingCancellationDomain>();
+		auto domain = std::make_shared<BlockingCancellationDomain>(parent);
+		auto sibling = std::make_shared<BlockingCancellationDomain>(parent);
+		check(domain->trySealIdle() && sibling->tryEnroll() == BlockingWorkAdmission::Accepted,
+			"a sealed child has an independently enrolled sibling");
+		std::atomic<unsigned> invoked{0}, destroyed{0}, exits{0};
+		std::atomic<bool> done{false};
+		struct Capture {
+			Thread* origin;
+			std::atomic<unsigned>* destroyed;
+			~Capture() {
+				if (origin) {
+					std::unique_lock lock(origin->_rwlock);
+					++*destroyed;
+				} else ++*destroyed;
+			}
+		};
+		std::weak_ptr<Capture> retained;
+		auto body = [&] {
+			auto* origin = Thread::currentThread().get();
+			const auto before = origin ? origin->snapshotBlockingWork() : BlockingWorkSnapshot{};
+			const auto owners = origin ? origin->weak_from_this().use_count() : 0;
+			const auto wakes = postedThreadWakes.load();
+			if (mode == 1) ++interruptDisableCount;
+			{
+				auto owner = std::make_shared<Capture>();
+				owner->origin = origin; owner->destroyed = &destroyed;
+				retained = owner;
+				BlockingWorkOptions options; options.cancellationDomain = domain;
+				auto submission = Thread::submitBlocking(std::move(options),
+					[&, owner = std::move(owner)](const BlockingCancellation&) { ++invoked; });
+				check(!submission.completed() && submission.admission() == BlockingWorkAdmission::Sealed &&
+					invoked == 0 && destroyed == 0 && !retained.expired(),
+					"sealed submission retains its uninvoked capture without a successful completion");
+				check(domain->activity().outstanding == 0 && domain->activity().sealed &&
+					parent->activity().outstanding == 1 && sibling->activity().outstanding == 1,
+					"refused submission rolls back only its ancestor reservation");
+				bool threw = false;
+				try { auto completion = std::move(submission).completion(); }
+				catch (const std::logic_error& error) {
+					threw = std::strcmp(error.what(), "Blocking work domain is permanently sealed") == 0;
+				}
+				check(threw && !retained.expired() && destroyed == 0,
+					"compatibility refusal preserves its error and the held capture owner");
+				auto moved = std::move(submission);
+				check(!submission.completed() && !moved.completed() && !retained.expired(),
+					"moving refusal transfers ownership without invoking the callable");
+				if (origin) {
+					const auto after = origin->snapshotBlockingWork();
+					check(after.entries.empty() && after.totalAccepted == before.totalAccepted &&
+						after.totalCompleted == before.totalCompleted && exits == 0 &&
+						postedThreadWakes == wakes && origin->weak_from_this().use_count() == owners,
+						"refusal does not attach, complete, suspend, post a wake or retain its prepared Thread owner");
+				}
+			}
+			if (mode == 1) --interruptDisableCount;
+			check(retained.expired() && destroyed == 1 && invoked == 0,
+				"refused captures release exactly once outside the originating Thread lock");
+			done = true;
+		};
+		if (mode == 0) body();
+		else {
+			auto thread = threadWithCall(body);
+			thread->onExit = [&] { ++exits; };
+			dispatch(thread);
+			check(waitFor([&] { return done.load() && exits > 0; }, std::chrono::seconds(5)),
+				"the refused-submission microthread completes without a queued callback");
+		}
+		check(done && parent->activity().outstanding == 1,
+			"capture release cannot finish an independently enrolled sibling");
+		sibling->finishEnrolled();
+		check(parent->activity().outstanding == 0, "the sibling finishes its own enrollment");
+	}
+	std::puts("PASS explicit sealed refusal retains captures and preserves accounting in all execution modes");
+}
+
+static void checkSubmissionCompletionAndExceptions() {
+	using namespace DarlingServer;
+	for (bool scheduled : {false, true}) {
+		auto parent = std::make_shared<BlockingCancellationDomain>();
+		auto domain = std::make_shared<BlockingCancellationDomain>(parent);
+		std::atomic<bool> done{false};
+		auto body = [&] {
+			std::weak_ptr<int> captured;
+			{
+				auto owner = std::make_shared<int>(0);
+				auto* result = owner.get(); captured = owner;
+				BlockingWorkOptions options; options.cancellationDomain = domain;
+				auto submission = Thread::submitBlocking(std::move(options),
+					[&, owner = std::move(owner)](const BlockingCancellation&) {
+						check(domain->activity().outstanding == 1 && parent->activity().outstanding == 1,
+							"accepted explicit submission enrolls before callback invocation");
+						*owner = 81;
+					});
+				check(submission.completed() && submission.admission() == BlockingWorkAdmission::Accepted &&
+					*result == 81 && !captured.expired() && domain->activity().outstanding == 0 &&
+					parent->activity().outstanding == 0,
+					"completed submission owns its actual result after callback activity finishes");
+				auto completion = std::move(submission).completion();
+				check(!submission.completed() && !captured.expired() && *result == 81,
+					"completion extraction transfers the result capture without destroying it");
+				bool consumed = false;
+				try { auto duplicate = std::move(submission).completion(); }
+				catch (const std::logic_error&) { consumed = true; }
+				check(consumed && !captured.expired(), "a consumed outcome cannot manufacture an empty completion");
+			}
+			check(captured.expired(), "the extracted completion releases its result capture");
+			for (bool domainError : {false, true}) {
+				bool caught = false;
+				BlockingWorkOptions options; options.cancellationDomain = domain;
+				try {
+					auto submission = Thread::submitBlocking(std::move(options), [&](const BlockingCancellation&) {
+						if (domainError) throw std::logic_error("callback logic error");
+						throw std::system_error(EFAULT, std::generic_category());
+					});
+				} catch (const std::system_error& error) { caught = !domainError && error.code().value() == EFAULT; }
+				catch (const std::logic_error& error) {
+					caught = domainError && std::strcmp(error.what(), "callback logic error") == 0;
+				}
+				check(caught && domain->activity().outstanding == 0 && parent->activity().outstanding == 0,
+					"callback exceptions propagate unchanged instead of becoming submission refusal");
+			}
+			done = true;
+		};
+		if (scheduled) dispatch(threadWithCall(body)); else body();
+		check(waitFor([&] { return done.load(); }, std::chrono::seconds(5)),
+			"explicit submission accepted and exception controls complete");
+	}
+	std::puts("PASS explicit submission transfers completed results and preserves callback exceptions");
+}
+
+static void checkConstructedExhaustedSubmission() {
+	using namespace DarlingServer;
+	std::weak_ptr<int> retained;
+	unsigned invoked = 0;
+	{
+		auto owner = std::make_shared<int>(27); retained = owner;
+		auto work = std::make_shared<BlockingWorkState>();
+		work->control = std::make_shared<BlockingWorkControl>(BlockingWorkOptions{});
+		work->function = [&, owner = std::move(owner)](const BlockingCancellation&) { ++invoked; };
+		// Only the capacity-refusal outcome's compatibility mapping is tested:
+		// no 2^63-1 callback enrollment and no fabricated domain activity count.
+		auto submission = Thread::exhaustedSubmissionForControl(std::move(work));
+		check(!submission.completed() && submission.admission() == BlockingWorkAdmission::Exhausted &&
+			!retained.expired() && invoked == 0, "constructed exhausted outcome retains uninvoked captures");
+		bool caught = false;
+		try { auto completion = std::move(submission).completion(); }
+		catch (const std::overflow_error& error) {
+			caught = std::strcmp(error.what(), "Blocking work domain activity exhausted") == 0;
+		}
+		check(caught && !retained.expired(), "capacity refusal preserves its overflow exception and capture owner");
+	}
+	check(retained.expired() && invoked == 0, "capacity refusal releases captures without invoking them");
+	std::puts("PASS constructed exhausted outcome preserves compatibility error and uninvoked captures");
+}
+
 static void checkQueuedDomainActivity() {
 	using namespace DarlingServer;
 	auto parent = std::make_shared<BlockingCancellationDomain>();
@@ -814,6 +980,9 @@ int main(int argc, char** argv) {
 	checkScopedCancellation();
 	checkSynchronousDomainActivity();
 	checkDomainHierarchyAndSealing();
+	checkRefusedSubmissionOwnership();
+	checkSubmissionCompletionAndExceptions();
+	checkConstructedExhaustedSubmission();
 	checkQueuedDomainActivity();
 	checkConcurrentAdmissionAndSeal();
 

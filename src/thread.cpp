@@ -1505,10 +1505,15 @@ DarlingServer::BlockingCompletion DarlingServer::Thread::runBlocking(std::functi
 	auto owned = std::make_shared<BlockingWork>();
 	owned->control = std::make_shared<BlockingWorkControl>(std::move(options));
 	owned->function = [function = std::exchange(fn, nullptr)](const BlockingCancellation&) { function(); };
-	return _runBlocking(std::move(owned));
+	return _runBlocking(std::move(owned)).completion();
 };
 
 DarlingServer::BlockingCompletion DarlingServer::Thread::runBlocking(BlockingWorkOptions options,
+	std::function<void(const BlockingCancellation&)> fn) {
+	return submitBlocking(std::move(options), std::exchange(fn, nullptr)).completion();
+};
+
+DarlingServer::BlockingSubmission DarlingServer::Thread::submitBlocking(BlockingWorkOptions options,
 	std::function<void(const BlockingCancellation&)> fn) {
 	if (auto* self = currentThread().get()) {
 		// A supplied identity describes the exact originating guest Thread,
@@ -1524,22 +1529,14 @@ DarlingServer::BlockingCompletion DarlingServer::Thread::runBlocking(BlockingWor
 	return _runBlocking(std::move(owned));
 };
 
-DarlingServer::BlockingCompletion DarlingServer::Thread::_runBlocking(std::shared_ptr<BlockingWork> owned) {
+DarlingServer::BlockingSubmission DarlingServer::Thread::_runBlocking(std::shared_ptr<BlockingWork> owned) {
 	Thread* self = currentThread().get();
-	auto enroll = [](BlockingWorkControl& control) {
-		switch (control.tryEnroll()) {
-			case BlockingWorkAdmission::Accepted: return;
-			case BlockingWorkAdmission::Sealed:
-				throw std::logic_error("Blocking work domain is permanently sealed");
-			case BlockingWorkAdmission::Exhausted:
-				throw std::overflow_error("Blocking work domain activity exhausted");
-		}
-		std::terminate();
-	};
 	if (!self || interruptDisableCount > 0) {
 		// Synchronous callers have no offloaded accepted entry. Still preserve
 		// the domain and real completion state for result-publication checks.
-		enroll(*owned->control);
+		auto admission = owned->control->tryEnroll();
+		if (admission != BlockingWorkAdmission::Accepted)
+			return BlockingSubmission(admission, std::move(owned));
 		owned->control->execution.store(BlockingWorkExecution::Running, std::memory_order_release);
 		BlockingCancellation cancellation(owned->control);
 		try { owned->function(cancellation); }
@@ -1550,7 +1547,7 @@ DarlingServer::BlockingCompletion DarlingServer::Thread::_runBlocking(std::share
 		}
 		owned->control->finishEnrolled();
 		owned->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
-		return BlockingCompletion(std::move(owned));
+		return BlockingSubmission(BlockingWorkAdmission::Accepted, std::move(owned));
 	}
 
 	// Prepare every allocating owner, queue entry and wake before accepting the
@@ -1610,6 +1607,7 @@ DarlingServer::BlockingCompletion DarlingServer::Thread::_runBlocking(std::share
 	});
 	auto queued = queue.prepare(std::move(accepted));
 	auto* work = owned.get();
+	BlockingWorkAdmission admission;
 	{
 		std::unique_lock lock(self->_rwlock);
 		if (self->_dead || self->_releaseScheduled || !self->_dtapeThread || !self->_running)
@@ -1621,9 +1619,19 @@ DarlingServer::BlockingCompletion DarlingServer::Thread::_runBlocking(std::share
 		if (!owned->stack) throw std::logic_error("Blocking work has no originating stack");
 		// After enrollment, attachment and prepared submission cannot throw.
 		// Refuse before manually locking the completion gate or accepting work.
-		enroll(*owned->control);
-		libsimple_lock_lock(&work->gate);
-		self->_blockingWorks.attach(std::move(owned));
+		admission = owned->control->tryEnroll();
+		if (admission == BlockingWorkAdmission::Accepted) {
+			libsimple_lock_lock(&work->gate);
+			self->_blockingWorks.attach(std::move(owned));
+		}
+	}
+	if (admission != BlockingWorkAdmission::Accepted) {
+		// Prepared entries have not been submitted. Release them and the wake's
+		// Thread owner after unlocking, retaining only the uninvoked callable's
+		// state for the caller's authoritative refusal check.
+		queued.reset();
+		owned->wake = nullptr;
+		return BlockingSubmission(admission, std::move(owned));
 	}
 	queue.pushPrepared(queued);
 	queued.reset();
@@ -1642,7 +1650,7 @@ DarlingServer::BlockingCompletion DarlingServer::Thread::_runBlocking(std::share
 		if (!retired) std::terminate();
 	}
 	libsimple_lock_unlock(&work->gate);
-	BlockingCompletion completion(std::move(retired));
+	BlockingSubmission completion(BlockingWorkAdmission::Accepted, std::move(retired));
 	if (error) std::rethrow_exception(error);
 	return completion;
 };

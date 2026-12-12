@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -280,6 +281,40 @@ public:
 	// A value copy remains usable after the completion/capture owner is released.
 	BlockingWorkProvenance provenance() const noexcept {
 		return _work ? _work->control->provenance : BlockingWorkProvenance{};
+	}
+};
+
+// A successful submission returns only after the callback returns. Domain
+// refusal happens before invocation and retains the callable/control so a
+// caller can recheck its selected operation without reading untouched results.
+// Release this owner before another microthread suspension. Other submission
+// failures and callback exceptions still throw rather than become outcomes.
+class BlockingSubmission {
+	friend class Thread;
+	BlockingWorkAdmission _admission;
+	std::shared_ptr<BlockingWorkState> _work;
+	BlockingSubmission(BlockingWorkAdmission admission, std::shared_ptr<BlockingWorkState>&& work) noexcept:
+		_admission(admission), _work(std::move(work)) {}
+public:
+	BlockingSubmission(BlockingSubmission&&) noexcept = default;
+	BlockingSubmission& operator=(BlockingSubmission&&) noexcept = default;
+	BlockingSubmission(const BlockingSubmission&) = delete;
+	BlockingSubmission& operator=(const BlockingSubmission&) = delete;
+	bool completed() const noexcept { return _work && _admission == BlockingWorkAdmission::Accepted; }
+	BlockingWorkAdmission admission() const noexcept { return _admission; }
+	// Preserve the throwing interface for unconverted callers and for refused
+	// work whose still-current selection has no established guest error. A
+	// refusal never transfers captures into an empty successful completion.
+	BlockingCompletion completion() && {
+		if (!_work) throw std::logic_error("Blocking submission owner has been consumed");
+		switch (_admission) {
+			case BlockingWorkAdmission::Accepted: return BlockingCompletion(std::move(_work));
+			case BlockingWorkAdmission::Sealed:
+				throw std::logic_error("Blocking work domain is permanently sealed");
+			case BlockingWorkAdmission::Exhausted:
+				throw std::overflow_error("Blocking work domain activity exhausted");
+		}
+		std::terminate();
 	}
 };
 
