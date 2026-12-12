@@ -207,12 +207,17 @@ namespace DarlingServer {
 		// a checkout does not replace it; beginExecReplacement advances it at
 		// the existing irreversible replacement-selection boundary.
 		ExecAttemptID _execImageSequence = 0;
-		// A request-only owner for the current image and admission generation.
-		// Selections carry this owner into the native queue, so retirement also
-		// reaches work accepted after the Process changed generations. It is
-		// never a native completion fence or permission to release captures.
-		std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain =
+		// Aggregate enrolled callbacks for this exact native image across all
+		// of its checkout generations, including failed/canceled admissions.
+		// Transition attempts have independent domains below. Neither activity
+		// nor cancellation is a native completion fence or capture-release grant.
+		std::shared_ptr<BlockingCancellationDomain> _blockingImageLifetime =
 			std::make_shared<BlockingCancellationDomain>();
+		// Current admission epoch. Retained selections keep their own sibling
+		// and the common image parent after this field rotates. Canceling one
+		// epoch must not cancel a later epoch of the same native image.
+		std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain =
+			std::make_shared<BlockingCancellationDomain>(_blockingImageLifetime);
 		int _selectBlockingImageWork(BlockingWorkKind kind, BlockingWorkOptions& output) const;
 		bool _blockingImageWorkCurrentLocked(const BlockingWorkProvenance& provenance) const noexcept;
 		// Native helpers cannot choose a guest cancellation error. Resolve their

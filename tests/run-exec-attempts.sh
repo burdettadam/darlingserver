@@ -42,6 +42,8 @@ if grep -q '_activeExecImage' "$source_root/src/process.cpp"; then
 fi
 if grep -q 'int DarlingServer::Process::_noteSelectedExecCheckout(' "$source_root/src/process.cpp"; then
     managed_checkout=1
+    sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
+        DarlingServer::Process::_noteSelectedExecCheckout >> "$work/process.inc"
 fi
 if grep -q 'int DarlingServer::Process::_selectedExecCompletionStatusLocked(' "$source_root/src/process.cpp"; then
     authority_executable=1

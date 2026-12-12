@@ -542,7 +542,8 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	std::shared_ptr<ReplacementImageMemoryCapture> memoryCapture;
 	std::shared_ptr<Filesystem::ProcessState> memoryFilesystem;
 	std::shared_ptr<FD> memoryLifetime;
-	std::shared_ptr<BlockingCancellationDomain> replacementDomain, retiredDomain;
+	std::shared_ptr<BlockingCancellationDomain> replacementImageLifetime, replacementDomain;
+	std::shared_ptr<BlockingCancellationDomain> retiredImageLifetime, retiredDomain;
 	std::unique_ptr<TaskContext> predecessorTaskContext, candidateTaskContext;
 	std::unique_ptr<ThreadContext> predecessorThreadContext, candidateThreadContext;
 	BlockingWorkOptions captureOptions;
@@ -584,7 +585,8 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	if (mainEntry == _threads.end() || !(mainThread = mainEntry->second.lock())) return -ESRCH;
 	lock.unlock();
 	try {
-		replacementDomain = std::make_shared<BlockingCancellationDomain>();
+		replacementImageLifetime = std::make_shared<BlockingCancellationDomain>();
+		replacementDomain = std::make_shared<BlockingCancellationDomain>(replacementImageLifetime);
 		predecessorTaskContext = std::make_unique<TaskContext>(shared_from_this());
 		candidateTaskContext = std::make_unique<TaskContext>(shared_from_this());
 		predecessorThreadContext = std::make_unique<ThreadContext>(mainThread);
@@ -631,6 +633,8 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	// this attempt before any suspending work, retiring the entire old cohort.
 	_activeExecAttempt = attempt;
 	_execImageSequence = attempt;
+	retiredImageLifetime = std::move(_blockingImageLifetime);
+	_blockingImageLifetime = std::move(replacementImageLifetime);
 	retiredDomain = std::move(_blockingImageDomain);
 	_blockingImageDomain = std::move(replacementDomain);
 	_activeExecImage = std::move(sourceImage);
@@ -641,7 +645,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	// Publish the new identities before requesting cancellation. Retained
 	// old selections, including callbacks accepted later, consult their own
 	// retired domain; the replacement's transition owner remains independent.
-	retiredDomain->requestCancellation(BlockingCancellationReason::ImageRetired);
+	retiredImageLifetime->requestCancellation(BlockingCancellationReason::ImageRetired);
 	if (_activeSelectedExec)
 		_activeSelectedExec->bindBlockingDomain->requestCancellation(BlockingCancellationReason::PhaseRetired);
 	if (_hasSelectedStartupFilesystemLocked()) {
@@ -670,6 +674,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	decltype(_pendingExecAttempts){}.swap(retiredAttempts);
 	retiredMemory.reset();
 	retiredDomain.reset();
+	retiredImageLifetime.reset();
 
 	// The loader is blocked in this exact replacement check-in. Capture its
 	// new native address space using the independently retained supervisor
@@ -1063,6 +1068,7 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 	if (!selectedThread || imageFD < 0) return -EINVAL;
 	std::shared_ptr<Thread> thread;
 	std::shared_ptr<PreparedExec> prepared;
+	std::shared_ptr<BlockingCancellationDomain> imageLifetime;
 	Filesystem::ReadableObject presented;
 	{
 		std::shared_lock lock(_rwlock);
@@ -1071,6 +1077,7 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 		if (entry == _threads.end() || !(thread = entry->second.lock()) || thread.get() != selectedThread)
 			return -EPERM;
 		prepared = _preparedExec;
+		imageLifetime = _blockingImageLifetime;
 	}
 	if (!prepared || !prepared->image || !prepared->executable ||
 		prepared->image != prepared->executable->source()) return -ESTALE;
@@ -1089,7 +1096,7 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 	decltype(_pendingExecAttempts) candidate;
 	std::shared_ptr<BlockingCancellationDomain> nextDomain, retiredDomain;
 	try {
-		nextDomain = std::make_shared<BlockingCancellationDomain>();
+		nextDomain = std::make_shared<BlockingCancellationDomain>(imageLifetime);
 		candidate.emplace(next, prepared->image);
 	}
 	catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -1101,7 +1108,8 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 		if (!_filesystemThreadMatchesLocked(thread, prepared->threadIdentity) ||
 			prepared->thread.owner_before(thread) || thread.owner_before(prepared->thread)) return -ESRCH;
 		if (_preparedExec != prepared || _developmentFilesystem != prepared->session ||
-			_lastExecAttempt != prepared->execSequence || _execImageSequence != prepared->imageSequence)
+			_lastExecAttempt != prepared->execSequence || _execImageSequence != prepared->imageSequence ||
+			_blockingImageLifetime != imageLifetime)
 			return -ESTALE;
 		// This admission does not wait with resource owners on a discardable
 		// stack. A busy credential snapshot leaves the preparation unconsumed.
@@ -1158,9 +1166,13 @@ int DarlingServer::Process::noteExecCheckout(ExecAttemptID& attempt, int imageFD
 		}
 	}
 	std::shared_ptr<BlockingCancellationDomain> nextDomain, retiredDomain;
-	try { nextDomain = std::make_shared<BlockingCancellationDomain>(); }
-	catch (const std::bad_alloc&) { return -ENOMEM; }
 	std::unique_lock lock(_rwlock);
+	// This path already allocates its pending map entry under this lock.
+	// Prepare the sibling here as well so its parent cannot change before
+	// publication. No credential lock or microthread suspension is involved;
+	// retain allocation-before-final-validation error ordering.
+	try { nextDomain = std::make_shared<BlockingCancellationDomain>(_blockingImageLifetime); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
 
 	if (_dead) return -ESRCH;
 	if (_hasSelectedStartupFilesystemLocked()) return -EOPNOTSUPP;
@@ -2934,7 +2946,7 @@ void DarlingServer::Process::notifyDead() {
 	std::shared_ptr<ReplacementImageMemoryCapture> retiredMemoryCapture;
 	std::shared_ptr<PreparedExec> retiredPreparation;
 	std::shared_ptr<PreparedExec> retiredPendingSelected, retiredActiveSelected;
-	std::shared_ptr<BlockingCancellationDomain> retiredBlockingDomain;
+	std::shared_ptr<BlockingCancellationDomain> retiredImageLifetime, retiredBlockingDomain;
 	struct ReleaseOnExit {
 		std::unique_ptr<PreparedKernelWork> work;
 		~ReleaseOnExit() { Thread::postKernelCleanup(std::move(work)); }
@@ -2962,12 +2974,13 @@ void DarlingServer::Process::notifyDead() {
 		retiredPendingSelected = std::move(_pendingSelectedExec);
 		retiredActiveSelected = std::move(_activeSelectedExec);
 		_execReplacementReady = false;
+		retiredImageLifetime = std::move(_blockingImageLifetime);
 		retiredBlockingDomain = std::move(_blockingImageDomain);
 		// Invalidate Process publication first. Accepted callbacks and late
 		// admissions keep their own domain owner until their native function
 		// returns; this request never stands in for completion or disposal.
-		if (retiredBlockingDomain)
-			retiredBlockingDomain->requestCancellation(BlockingCancellationReason::ProcessDied);
+		if (retiredImageLifetime)
+			retiredImageLifetime->requestCancellation(BlockingCancellationReason::ProcessDied);
 		if (retiredPreparation)
 			retiredPreparation->blockingDomain->requestCancellation(BlockingCancellationReason::ProcessDied);
 		if (retiredPendingSelected)
@@ -2979,6 +2992,10 @@ void DarlingServer::Process::notifyDead() {
 		_threads.swap(threads);
 		_kqchannels.swap(retiredChannels);
 	}
+	// Callback selections retain their own lineage. Drop these local owners
+	// outside the native lock before any further cleanup can suspend.
+	retiredBlockingDomain.reset();
+	retiredImageLifetime.reset();
 
 	std::exception_ptr failure;
 	auto attempt = [&failure](auto&& operation) {

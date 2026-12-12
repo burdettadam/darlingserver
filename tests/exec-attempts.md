@@ -86,6 +86,7 @@ a 15-second alarm. No Darling guest, root privilege or global kernel-policy
 change is required.
 
 The driver extracts the actual `notifyCheckin`, `noteExecCheckout`,
+`_noteSelectedExecCheckout`,
 `noteExecFailed`, `notifyDead` and `Checkout::processCall` implementations from
 the chosen source. The fixture supplies task/thread/registry interfaces and
 records task generations and normal exec/death/fork notifications. It uses
@@ -101,6 +102,55 @@ rollback in the actual Checkout body. The registry adapter is deliberately
 small; this control does not establish real `Server::addMonitor` epoll or lock
 exception safety. Task adapters likewise do not substitute for actual guest
 task creation, credential observation or fork/exec qualification.
+
+### Image activity across checkout generations
+
+`Process::_blockingImageLifetime` is the parent for explicitly enrolled work
+selected against one native image. `_blockingImageDomain` is the current
+admission child. Selected and legacy checkout publish a new sibling under the
+same parent, then cancel the previous child. Failed or acknowledged canceled
+checkouts do not reset the parent. Retained selections can still enroll after
+that cancellation, and both old and new callbacks remain counted until their
+actual return or exception. A current child reporting zero is not evidence
+that the image parent is idle.
+
+Selected checkout captures the image parent with preparation and revalidates
+both under its final locks before credential planning. Its child and map node
+are prepared outside those locks. The legacy path prepares its child under
+the same Process lock used for the existing pending-map insertion; this
+prevents a changed native image from receiving a child of an older parent.
+It preserves allocation-before-final-validation ordering and adds no wait,
+retry loop or error class.
+
+Actual replacement prepares a fresh parent and child before mutation and
+publishes them with the native image sequence. The outgoing parent receives
+`ImageRetired`, covering every historical admission child. Both local retired
+owners are released before capture or native replacement work can suspend.
+Process death invalidates the Process first, requests `ProcessDied` on its
+current image parent, and releases local domain owners outside the lock.
+Previously replaced images retain their own image-retirement state.
+
+Image operations, initial capture and executable preparation use this image
+lineage. Executable preparation finishes its callback before publishing the
+prepared source used by checkout. Replacement capture and Bind/Admit/Confirm
+remain under independent exact-attempt domains, with Bind a child. Neither
+shared native Thread identity nor retained captures merge these scopes.
+Legacy/null-domain work, kernel execution/cleanup lanes, native/Mach work
+outside typed offload, completion/wake publication and capture destruction
+remain excluded. There is no production seal caller or image-wide native
+quiescence claim.
+
+The added controls hold actual host callbacks while executing both checkout
+bodies, failed/canceled generations, replacement and death. They verify old
+selection retention, sibling cancellation isolation, independent attempt/Bind
+counts, allocation/credential refusal, intervening replacement during child
+preparation, and the legacy publication lock. The callback adapter uses the
+production control/domain API synchronously; it does not simulate a native
+guest scheduler. Selected metadata, its admission gate and credential planning
+are explicit test seams. Real source descriptors are pinned and matched, but
+these controls do not authenticate guest image authority. The weak-owner
+control observes release before legacy native creation; unconditional release
+before selected capture is also a source-review/build obligation.
 
 The historical source can be reproduced without changing the checkout:
 

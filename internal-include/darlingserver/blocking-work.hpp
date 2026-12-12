@@ -106,8 +106,9 @@ struct BlockingWorkActivity {
 // its domain even if it missed the Thread's accepted-work cancellation scan.
 // Activity counts enrolled callbacks in this domain and its descendants, plus
 // temporary ancestor reservations made while descendant admission is pending.
-// It does not count captures, entire images across admission epochs or any
-// other source of native work.
+// A shared image parent can aggregate sibling admission epochs. This still
+// does not count capture lifetime or native work outside the enrolled lineage,
+// and does not prove an entire image quiescent.
 // It has no waiting, joining, result-publication or destruction authority.
 // An immutable parent lets a phase inherit an attempt's cancellation without
 // canceling its sibling phases when only that phase has retired.

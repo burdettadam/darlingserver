@@ -114,7 +114,8 @@ public:
 	ID _pid; NSID _nspid; EternalID _eid = 0;
 	std::shared_mutex _rwlock;
 	bool _dead = false, _execReplacementReady = false;
-	std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain = std::make_shared<BlockingCancellationDomain>();
+	std::shared_ptr<BlockingCancellationDomain> _blockingImageLifetime = std::make_shared<BlockingCancellationDomain>();
+	std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain = std::make_shared<BlockingCancellationDomain>(_blockingImageLifetime);
 	uint64_t _activeExecAttempt = 0;
 	dtape_task_t* _dtapeTask = nullptr;
 	NativeContextOwners<dtape_task_t, Process> _nativeTaskContexts;

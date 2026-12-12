@@ -4,6 +4,7 @@
 // adapters observe lifecycle effects; they do not qualify guest credentials.
 #include "../../internal-include/darlingserver/native-context-owners.hpp"
 #include <condition_variable>
+#include <chrono>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -26,6 +27,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <fcntl.h>
 #include <dirent.h>
@@ -40,7 +42,9 @@
 
 static std::atomic<bool> failAllocation{false};
 static std::atomic<unsigned> allocationFailureCountdown{0};
+static thread_local std::function<void()>* allocationObserver = nullptr;
 __attribute__((noinline)) void* operator new(std::size_t size) {
+    if (auto* observer = std::exchange(allocationObserver, nullptr)) (*observer)();
     if (failAllocation.exchange(false)) throw std::bad_alloc();
     if (allocationFailureCountdown != 0 && allocationFailureCountdown.fetch_sub(1) == 1)
         throw std::bad_alloc();
@@ -69,6 +73,8 @@ struct dtape_credentials_t {
     uint32_t real_uid = 1001, effective_uid = 1001, saved_uid = 1001;
     uint32_t real_gid = 1001, effective_gid = 1001, saved_gid = 1001;
 };
+struct dtape_exec_credential_plan_t { unsigned selected = 0; };
+static constexpr unsigned dtape_exec_credential_policy_ordinary = 1;
 enum dtape_credential_status_t {
     dtape_credential_success, dtape_credential_invalid,
     dtape_credential_denied, dtape_credential_unsupported
@@ -80,7 +86,7 @@ struct dtape_task_t {
     unsigned generation = 0;
     dtape_credentials_t ids;
     bool tainted = true, blocked = false, locked = false;
-    unsigned ordinaryExecCommits = 0, waits = 0, retains = 0, releases = 0;
+    unsigned ordinaryExecCommits = 0, planned = 0, waits = 0, retains = 0, releases = 0;
 };
 struct dtape_thread_t { unsigned retains = 0, releases = 0; void* context = nullptr; };
 struct dtape_semaphore_t { std::atomic<unsigned> wakes{0}; unsigned destroys = 0; };
@@ -140,6 +146,14 @@ static dtape_credential_status_t dtape_task_credentials_locked(dtape_task_t* tas
     else if (operation != dserver_credential_get) return dtape_credential_unsupported;
     *output = task->ids;
     return dtape_credential_success;
+}
+// Controlled planning seam for selected checkout sequencing only. Real
+// executable authority and credential policy have their own component tests.
+static bool dtape_task_plan_exec_credentials_locked(dtape_task_t* task,
+        uint32_t, uint32_t, uint32_t, unsigned policy, dtape_exec_credential_plan_t* output) {
+    if (!task->locked || policy != dtape_exec_credential_policy_ordinary) std::abort();
+    output->selected = ++task->planned;
+    return true;
 }
 static bool dtape_task_is_tainted_locked(dtape_task_t* task) { return task->tainted; }
 static void dtape_task_publish_credentials(dtape_task_t*) {}
@@ -272,13 +286,17 @@ public:
         auto state = std::make_shared<BlockingWorkState>();
         state->control = std::make_shared<BlockingWorkControl>(std::move(options));
         state->function = std::move(function);
+        if (state->control->tryEnroll() != BlockingWorkAdmission::Accepted)
+            throw std::logic_error("fixture callback admission refused");
         state->control->execution.store(BlockingWorkExecution::Running, std::memory_order_release);
         BlockingCancellation cancellation(state->control);
         try { state->function(cancellation); }
         catch (...) {
+            state->control->finishEnrolled();
             state->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
             throw;
         }
+        state->control->finishEnrolled();
         state->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
         return BlockingCompletion(std::move(state));
     }
@@ -297,6 +315,7 @@ static unsigned darlingFlagsKeptAcrossExec(unsigned flags) { return flags; }
 }
 namespace Filesystem {
 class ReadableObject;
+enum class ExecutablePrivilegePolicy { OrdinaryOnly };
 // This fixture observes exec sequencing. Actual managed table retirement is
 // covered with the same extracted completion body in process_filesystem_test.
 struct ProcessState { struct RetiredEntries {}; };
@@ -333,23 +352,40 @@ struct Process: std::enable_shared_from_this<Process> {
     ExecAttemptID _lastExecAttempt = 0;
     ExecAttemptID _execImageSequence = 0;
     ExecAttemptID _activeExecAttempt = 0;
-    std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain =
+    std::shared_ptr<BlockingCancellationDomain> _blockingImageLifetime =
         std::make_shared<BlockingCancellationDomain>();
+    std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain =
+        std::make_shared<BlockingCancellationDomain>(_blockingImageLifetime);
     bool _execReplacementReady = false;
     std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
     std::shared_ptr<const RetainedImageMemory> _imageMemory;
     std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
-    // Phase-owner declaration only. This fixture issues no authority metadata
-    // or selected credential plan; the selected completion seam stays closed.
+    // Explicit metadata/admission seams let the actual selected checkout body
+    // exercise lineage publication. They do not authenticate a guest image;
+    // selected replacement/completion authority remains closed in this fixture.
     struct PreparedExec {
         ExecAttemptID attempt = 0;
         std::shared_ptr<ExecSource> image;
+        struct ExecutableControl {
+            std::shared_ptr<ExecSource> image;
+            struct Metadata { uint32_t uid = 1001, gid = 1001, mode = 0755; } value;
+            const std::shared_ptr<ExecSource>& source() const { return image; }
+            Filesystem::ExecutablePrivilegePolicy policy() const { return Filesystem::ExecutablePrivilegePolicy::OrdinaryOnly; }
+            const Metadata& metadata() const { return value; }
+        };
+        std::shared_ptr<ExecutableControl> executable;
+        std::weak_ptr<Thread> thread;
+        uint64_t threadIdentity = 0, execSequence = 0, imageSequence = 0;
+        struct Credentials {
+            uint32_t realUid = 1001, effectiveUid = 1001, realGid = 1001, effectiveGid = 1001;
+            std::vector<uint32_t> supplementaryGroups;
+        } credentials;
         std::shared_ptr<Filesystem::ProcessState> session;
         std::shared_ptr<BlockingCancellationDomain> blockingDomain =
             std::make_shared<BlockingCancellationDomain>();
         std::shared_ptr<BlockingCancellationDomain> bindBlockingDomain =
             std::make_shared<BlockingCancellationDomain>(blockingDomain);
-        bool credentialPlan = false;
+        std::optional<dtape_exec_credential_plan_t> credentialPlan;
         bool startup = false;
     };
     std::shared_ptr<PreparedExec> _preparedExec;
@@ -357,7 +393,14 @@ struct Process: std::enable_shared_from_this<Process> {
     std::shared_ptr<FD> _pidfd;
     // Closed-condition seam only; this fixture creates no selected authority.
     bool selectedStartupFilesystem = false;
+    bool selectedAdmissionControl = false;
     bool _hasSelectedStartupFilesystemLocked() const noexcept { return selectedStartupFilesystem; }
+    int _selectedExecAdmissionStatusLocked() const {
+        if (!selectedStartupFilesystem || !selectedAdmissionControl) return -EOPNOTSUPP;
+        if (_dead || !_dtapeTask) return -ESRCH;
+        if (!_pendingExecAttempts.empty() || _activeExecAttempt) return -EBUSY;
+        return 0;
+    }
     int _selectedExecStartupStatusLocked(const PreparedExec&) const { return -EOPNOTSUPP; }
     int _selectedExecCompletionStatusLocked(ExecAttemptID) const { return -EOPNOTSUPP; }
     int _applySelectedExecCredentialsLocked(ExecAttemptID, bool&) { return -EOPNOTSUPP; }
@@ -394,8 +437,7 @@ struct Process: std::enable_shared_from_this<Process> {
 #if EXEC_IMAGE_PROTOCOL
 #if EXEC_MANAGED_CHECKOUT
     int noteExecCheckout(ExecAttemptID&, int = -1, Thread* = nullptr);
-    // This lifecycle fixture provisions no selected filesystem authority.
-    int _noteSelectedExecCheckout(Thread*, ExecAttemptID&, int) { return -EOPNOTSUPP; }
+    int _noteSelectedExecCheckout(Thread*, ExecAttemptID&, int);
 #else
     int noteExecCheckout(ExecAttemptID&, int = -1);
 #endif
@@ -547,6 +589,7 @@ struct Fixture {
         duringNativeDispose = {};
         failNativeCreateAt = 0;
         allocationFailureCountdown = 0;
+        allocationObserver = nullptr;
         retainCreatedContexts = false;
 #if EXEC_READABLE_OBJECT
         observedCloseFD = -1;
@@ -1419,7 +1462,7 @@ static void rejectedNativeContextLifetime() {
 
 static void contextRegistrationAllocationFailure() {
 #if EXEC_PROTOCOL
-    for (unsigned failure = 1; failure <= 5; ++failure) {
+    for (unsigned failure = 1; failure <= 6; ++failure) {
         Fixture fixture;
         Process::ExecAttemptID attempt = 0;
         CHECK(begin(*fixture.process, attempt) == 0, "prepare context-owner allocation refusal");
@@ -1486,6 +1529,230 @@ struct ImageFiles {
         rmdir(path.c_str());
     }
 };
+
+// A real host callback stays enrolled through the existing synchronous adapter
+// until released. Its Process/native scheduling is deliberately not modeled.
+class HeldImageCallback {
+    std::mutex mutex;
+    std::condition_variable condition;
+    bool entered = false, released = false;
+    std::thread worker;
+public:
+    explicit HeldImageCallback(std::shared_ptr<BlockingCancellationDomain> domain):
+        worker([this, domain = std::move(domain)] {
+            BlockingWorkOptions options; options.cancellationDomain = domain;
+            Thread::runBlocking(std::move(options), [this](const BlockingCancellation&) {
+                std::unique_lock lock(mutex);
+                entered = true; condition.notify_all();
+                condition.wait(lock, [this] { return released; });
+            });
+        }) {
+        std::unique_lock lock(mutex);
+        if (!condition.wait_for(lock, std::chrono::seconds(5), [this] { return entered; })) std::abort();
+    }
+    void finish() {
+        if (!worker.joinable()) return;
+        { std::lock_guard lock(mutex); released = true; }
+        condition.notify_all();
+        worker.join();
+    }
+    ~HeldImageCallback() { finish(); }
+};
+
+static std::shared_ptr<Process::PreparedExec> selectedAccountingPreparation(Fixture& fixture, int descriptor) {
+    Filesystem::ReadableObject image;
+    if (Filesystem::ReadableObject::pin(descriptor, image)) std::abort();
+    auto prepared = std::make_shared<Process::PreparedExec>();
+    prepared->image = std::make_shared<Process::ExecSource>(std::move(image));
+    prepared->executable = std::make_shared<Process::PreparedExec::ExecutableControl>();
+    prepared->executable->image = prepared->image;
+    if (!fixture.process->_developmentFilesystem)
+        fixture.process->_developmentFilesystem = std::make_shared<Filesystem::ProcessState>();
+    prepared->session = fixture.process->_developmentFilesystem;
+    prepared->thread = fixture.main; prepared->threadIdentity = fixture.main->eternalID();
+    prepared->imageSequence = fixture.process->_execImageSequence;
+    prepared->execSequence = fixture.process->_lastExecAttempt;
+    prepared->credentials.supplementaryGroups = fixture.process->_groups;
+    fixture.process->_preparedExec = prepared;
+    fixture.process->selectedStartupFilesystem = true;
+    fixture.process->selectedAdmissionControl = true;
+    return prepared;
+}
+
+static void imageActivityAcrossAdmissions() {
+    ImageFiles files;
+    for (bool selected : {false, true}) {
+        Fixture fixture;
+        auto parent = fixture.process->_blockingImageLifetime;
+        auto original = fixture.process->_blockingImageDomain;
+        HeldImageCallback first(original);
+        Process::ExecAttemptID attempt = 0;
+        std::shared_ptr<Process::PreparedExec> prepared;
+        if (selected) prepared = selectedAccountingPreparation(fixture, files.first.fd());
+        int result = selected ? fixture.process->noteExecCheckout(attempt, files.first.fd(), fixture.main.get()) :
+            begin(*fixture.process, attempt);
+        CHECK(result == 0 && fixture.process->_blockingImageLifetime == parent && parent->activity().outstanding == 1,
+            selected ? "selected checkout retains its busy image parent" : "legacy checkout retains its busy image parent");
+        auto next = fixture.process->_blockingImageDomain;
+        CHECK(next != original && original->cancellationRequested() && !next->cancellationRequested() &&
+            !parent->cancellationRequested() && !parent->activity().sealed,
+            "rotated admission domains are independent siblings, not children of the canceled epoch");
+        fixture.process->noteExecFailed(attempt);
+        HeldImageCallback second(next);
+        CHECK(parent->activity().outstanding == 2 && fixture.process->_execImageSequence == 0,
+            "a returning checkout failure keeps old and new callbacks in the same native-image aggregate");
+        if (selected) prepared = selectedAccountingPreparation(fixture, files.first.fd());
+        result = selected ? fixture.process->noteExecCheckout(attempt, files.first.fd(), fixture.main.get()) :
+            begin(*fixture.process, attempt);
+        CHECK(result == 0 && fixture.process->cancelExecCheckout(fixture.process->eternalID(), attempt) == 0 &&
+            fixture.process->_blockingImageDomain->activity().outstanding == 0 && parent->activity().outstanding == 2,
+            "current-epoch idle does not erase callbacks from multiple canceled checkout epochs");
+        HeldImageCallback late(original);
+        CHECK(parent->activity().outstanding == 3,
+            "late enrollment through a retained retired selection reaches the same image parent");
+        if (prepared) {
+            HeldImageCallback transition(prepared->blockingDomain), bind(prepared->bindBlockingDomain);
+            CHECK(prepared->blockingDomain->activity().outstanding == 2 && parent->activity().outstanding == 3,
+                "exact-attempt and Bind callbacks remain outside predecessor-image accounting");
+        }
+        first.finish(); second.finish();
+        CHECK(parent->activity().outstanding == 1, "canceled callbacks leave the aggregate only after actual return");
+        late.finish();
+        CHECK(parent->activity().outstanding == 0 && !parent->activity().sealed,
+            "callback completion leaves the image aggregate open without a production seal");
+    }
+}
+
+static void imageParentReplacementAndDeath() {
+    Fixture fixture;
+    auto oldParent = fixture.process->_blockingImageLifetime;
+    auto oldSelection = fixture.process->_blockingImageDomain;
+    HeldImageCallback old(oldSelection);
+    Process::ExecAttemptID attempt = 0;
+    CHECK(begin(*fixture.process, attempt) == 0 && replace(fixture, attempt) == 0,
+        "actual replacement selects a new image while old callback ownership remains independent");
+    auto currentParent = fixture.process->_blockingImageLifetime;
+    auto currentSelection = fixture.process->_blockingImageDomain;
+    HeldImageCallback current(currentSelection);
+    CHECK(currentParent != oldParent && oldParent->activity().outstanding == 1 &&
+        currentParent->activity().outstanding == 1 && oldSelection->cancellationReasons() &
+            static_cast<uint32_t>(BlockingCancellationReason::ImageRetired),
+        "replacement publishes a new image parent and retires all old admission siblings");
+    CHECK(begin(*fixture.process, attempt) == 0 && fixture.process->cancelExecCheckout(fixture.process->eternalID(), attempt) == 0,
+        "prepare a canceled admission epoch of the current replacement image");
+    auto latest = fixture.process->_blockingImageDomain;
+    HeldImageCallback later(latest);
+    auto transition = std::make_shared<Process::PreparedExec>();
+    fixture.process->_preparedExec = transition;
+    HeldImageCallback bind(transition->bindBlockingDomain);
+    fixture.process->notifyDead();
+    const auto death = static_cast<uint32_t>(BlockingCancellationReason::ProcessDied);
+    CHECK(fixture.process->_dead && !fixture.process->_blockingImageLifetime && !fixture.process->_blockingImageDomain &&
+        (currentSelection->cancellationReasons() & death) && (latest->cancellationReasons() & death) &&
+        currentParent->activity().outstanding == 2,
+        "Process death invalidates and retires every current-image epoch without finishing callbacks");
+    CHECK(!(oldSelection->cancellationReasons() & death) && oldParent->activity().outstanding == 1 &&
+        (transition->bindBlockingDomain->cancellationReasons() & death) && transition->blockingDomain->activity().outstanding == 1,
+        "older images retain image retirement while independently owned transition work receives death cancellation");
+    old.finish(); current.finish(); later.finish(); bind.finish();
+    CHECK(oldParent->activity().outstanding == 0 && currentParent->activity().outstanding == 0 &&
+        transition->blockingDomain->activity().outstanding == 0,
+        "each retained image and attempt lineage reaches zero only after its callbacks return");
+
+    Fixture releases;
+    std::weak_ptr<BlockingCancellationDomain> retiredParent = releases.process->_blockingImageLifetime;
+    CHECK(begin(*releases.process, attempt) == 0, "prepare unretained image-parent release control");
+    std::weak_ptr<BlockingCancellationDomain> retiredChild = releases.process->_blockingImageDomain;
+    bool observed = false, releasedBeforeNativeWork = true;
+    duringNativeCreate = [&](const char*) {
+        observed = true;
+        releasedBeforeNativeWork &= retiredParent.expired() && retiredChild.expired();
+    };
+    CHECK(replace(releases, attempt) == 0 && observed && releasedBeforeNativeWork,
+        "retired image parent and child owners are gone before legacy replacement native creation begins");
+    duringNativeCreate = {};
+}
+
+static void imageParentAdmissionFailuresAndRaces() {
+    ImageFiles files;
+    for (unsigned failAt = 1; failAt <= 3; ++failAt) {
+        Fixture fixture;
+        auto prepared = selectedAccountingPreparation(fixture, files.first.fd());
+        auto parent = fixture.process->_blockingImageLifetime, child = fixture.process->_blockingImageDomain;
+        Process::ExecAttemptID output = 999;
+        allocationFailureCountdown = failAt;
+        const int result = fixture.process->noteExecCheckout(output, files.first.fd(), fixture.main.get());
+        allocationFailureCountdown = 0;
+        CHECK(result == -ENOMEM && output == 999 && fixture.process->_preparedExec == prepared &&
+            fixture.process->_blockingImageLifetime == parent && fixture.process->_blockingImageDomain == child &&
+            !child->cancellationRequested() && pending(*fixture.process) == 0 && !prepared->credentialPlan &&
+            fixture.process->_dtapeTask->planned == 0 && fixture.process->_lastExecAttempt == 0,
+            "selected sibling/map allocation failure preserves preparation, parent, credentials and attempt output");
+    }
+    {
+        Fixture fixture;
+        auto prepared = selectedAccountingPreparation(fixture, files.first.fd());
+        auto child = fixture.process->_blockingImageDomain;
+        fixture.process->_dtapeTask->blocked = true;
+        Process::ExecAttemptID output = 999;
+        CHECK(fixture.process->noteExecCheckout(output, files.first.fd(), fixture.main.get()) == -EAGAIN &&
+            output == 999 && fixture.process->_preparedExec == prepared && fixture.process->_blockingImageDomain == child &&
+            !prepared->credentialPlan && fixture.process->_dtapeTask->waits == 0,
+            "selected credential contention keeps its existing refusal without consuming preparation or waiting");
+    }
+    for (bool selected : {false, true}) {
+        Fixture fixture;
+        Process::ExecAttemptID replacing = 0, output = 999;
+        std::shared_ptr<Process::PreparedExec> prepared;
+        if (selected) prepared = selectedAccountingPreparation(fixture, files.first.fd());
+        else CHECK(begin(*fixture.process, replacing) == 0, "prepare an intervening legacy replacement");
+        auto oldParent = fixture.process->_blockingImageLifetime;
+        bool transitioned = false;
+        std::function<void()> between = [&] {
+            // Explicit fixture admission seam only: execute the actual legacy
+            // transition, then restore the selected gate before its recheck.
+            fixture.process->selectedStartupFilesystem = false;
+            if (selected && begin(*fixture.process, replacing)) std::abort();
+            transitioned = replace(fixture, replacing) == 0;
+            fixture.process->selectedStartupFilesystem = selected;
+        };
+        allocationObserver = &between;
+        const int result = selected ? fixture.process->noteExecCheckout(output, files.first.fd(), fixture.main.get()) :
+            begin(*fixture.process, output, files.first.fd());
+        allocationObserver = nullptr;
+        CHECK(transitioned && fixture.process->_blockingImageLifetime != oldParent,
+            "actual replacement can intervene while an incoming checkout prepares outside the final lock");
+        if (selected) {
+            CHECK(result == -ESTALE && output == 999 && fixture.process->_preparedExec == prepared &&
+                fixture.process->_dtapeTask->planned == 0 && pending(*fixture.process) == 0,
+                "selected parent/image revalidation uses its existing stale result before credential planning");
+        } else {
+            HeldImageCallback callback(fixture.process->_blockingImageDomain);
+            CHECK(result == 0 && oldParent->activity().outstanding == 0 &&
+                fixture.process->_blockingImageLifetime->activity().outstanding == 1,
+                "legacy admission prepares its child from the current image after the intervening replacement");
+        }
+    }
+    {
+        Fixture fixture;
+        bool observed = false, lockHeld = false;
+        std::function<void()> duringChild = [&] {
+            observed = true;
+            std::thread probe([&] {
+                const bool acquired = fixture.process->_rwlock.try_lock();
+                lockHeld = !acquired;
+                if (acquired) fixture.process->_rwlock.unlock();
+            });
+            probe.join();
+        };
+        Process::ExecAttemptID output = 0;
+        allocationObserver = &duringChild;
+        const int result = begin(*fixture.process, output);
+        allocationObserver = nullptr;
+        CHECK(result == 0 && observed && lockHeld,
+            "legacy sibling preparation and publication share the final Process lock without a credential lock");
+    }
+}
 
 static std::shared_ptr<const Filesystem::ReadableObject> pendingImage(Process& process, Process::ExecAttemptID attempt) {
 #if EXEC_IMAGE_PROTOCOL
@@ -1941,6 +2208,9 @@ int main() {
     currentImageSequence();
 #if EXEC_READABLE_OBJECT && EXEC_PROTOCOL
     const unsigned beforeImages = nativeFDCount();
+    imageActivityAcrossAdmissions();
+    imageParentReplacementAndDeath();
+    imageParentAdmissionFailuresAndRaces();
     imageIdentityAndCompletion();
     imageRefusalAndAllocation();
     imageRetirementAndRPC();

@@ -125,11 +125,13 @@ namespace DarlingServer {
 		void changeProtection(uintptr_t address, size_t pageCount, int protection, bool keepExecutable);
 		uint64_t eternalID() const { return 1; }
 		void retireImageForControl() {
-			auto next = std::make_shared<BlockingCancellationDomain>();
+			auto parent = std::make_shared<BlockingCancellationDomain>();
+			auto next = std::make_shared<BlockingCancellationDomain>(parent);
 			std::unique_lock lock(_rwlock);
 			++_execImageSequence;
+			auto previousParent = std::exchange(_blockingImageLifetime, std::move(parent));
 			auto previous = std::exchange(_blockingImageDomain, std::move(next));
-			previous->requestCancellation(BlockingCancellationReason::ImageRetired);
+			previousParent->requestCancellation(BlockingCancellationReason::ImageRetired);
 		}
 
 	private:
@@ -138,7 +140,8 @@ namespace DarlingServer {
 		bool _dead = false, _execReplacementReady = false;
 		uint64_t _execImageSequence = 0, _lastExecAttempt = 0, _activeExecAttempt = 0;
 		std::unordered_map<uint64_t, unsigned> _pendingExecAttempts;
-		std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain = std::make_shared<BlockingCancellationDomain>();
+		std::shared_ptr<BlockingCancellationDomain> _blockingImageLifetime = std::make_shared<BlockingCancellationDomain>();
+		std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain = std::make_shared<BlockingCancellationDomain>(_blockingImageLifetime);
 		mutable std::timed_mutex _mapsMutex;
 		mutable int _mapsFd = -1;
 		struct SmapsCursor {

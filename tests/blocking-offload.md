@@ -70,8 +70,11 @@ the Thread publishes its completed execution state, removes its accepted-list
 entry or posts the wake. Captures can remain alive in the returned completion
 owner after the count reaches zero. Accordingly, neither an idle observation
 nor a seal authorizes native object destruction, result publication or image
-replacement. A successor domain also does not account for callbacks still
-retained by an older admission epoch.
+replacement. A successor admission child does not by itself account for
+callbacks retained by an older epoch. The Process's stable image parent now
+aggregates enrolled callbacks from all of that image's sibling admission
+epochs, including callbacks retained across canceled checkouts. Separate
+attempt/Bind domains and unenrolled native work remain outside that parent.
 
 Typed in-place execution participates in the same accounting. Legacy
 in-place calls have no domain; null-domain offloads retain their existing
