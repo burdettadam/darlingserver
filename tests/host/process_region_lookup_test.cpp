@@ -2,7 +2,7 @@
 // answered by PROCMAP_QUERY alone, without reading the `/proc/<pid>/maps` text: that read costs time in proportion
 // to the number of mappings and is paid on the server's call loop.
 //
-// Process::_queryRegion() and Process::memoryRegionInfo() are the real ones, cut out of src/process.cpp by
+// Process's region lookup and residency bodies are the real ones, cut out of src/process.cpp by
 // tests/host/extract-static.sh into the file named by REGION_LOOKUP_INC; the helpers they call come from the same
 // file (PROCESS_MAPS_INC), and Process itself and the log are stand-ins. The process looked up is this one.
 // The bytes the lookups read from procfs are taken from `rchar` in /proc/self/io.
@@ -55,6 +55,8 @@ namespace DarlingServer {
 	public:
 		static inline int blockingRuns = 0;
 		static inline std::function<void()> beforeBlocking;
+		static inline std::function<void(BlockingWorkControl&)> beforeWork, afterWork;
+		static inline std::shared_ptr<BlockingWorkControl> lastControl;
 		static std::shared_ptr<Thread> currentThread() { return {}; }
 		uint64_t eternalID() const { return 1; }
 		static BlockingCompletion runBlocking(std::function<void()> fn) {
@@ -67,8 +69,10 @@ namespace DarlingServer {
 			++blockingRuns;
 			auto work = std::make_shared<BlockingWorkState>();
 			work->control = std::make_shared<BlockingWorkControl>(std::move(options));
+			lastControl = work->control;
 			work->function = std::move(fn);
 			if (auto before = std::exchange(beforeBlocking, {})) before();
+			if (auto before = std::exchange(beforeWork, {})) before(*work->control);
 			work->control->execution.store(BlockingWorkExecution::Running, std::memory_order_release);
 			BlockingCancellation cancellation(work->control);
 			try { work->function(cancellation); }
@@ -76,6 +80,7 @@ namespace DarlingServer {
 				work->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
 				throw;
 			}
+			if (auto after = std::exchange(afterWork, {})) after(*work->control);
 			work->control->execution.store(BlockingWorkExecution::Completed, std::memory_order_release);
 			return BlockingCompletion(std::move(work));
 		}
@@ -98,10 +103,12 @@ namespace DarlingServer {
 			if (_mapsFd >= 0) {
 				close(_mapsFd);
 			}
+			if (_smaps.fd >= 0) close(_smaps.fd);
 		}
 
 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
 		uintptr_t getNextRegion(uintptr_t address) const;
+		bool regionResidency(uintptr_t startAddress, uint64_t& privatePages, uint64_t& sharedPages) const;
 		uint64_t eternalID() const { return 1; }
 		void retireImageForControl() {
 			auto next = std::make_shared<BlockingCancellationDomain>();
@@ -120,6 +127,18 @@ namespace DarlingServer {
 		std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain = std::make_shared<BlockingCancellationDomain>();
 		mutable std::timed_mutex _mapsMutex;
 		mutable int _mapsFd = -1;
+		struct SmapsCursor {
+			int fd = -1;
+			std::string pending;
+			bool haveRegion = false;
+			uintptr_t regionStart = 0;
+			uint64_t privateKiB = 0, sharedKiB = 0;
+			bool regionComplete = false, regionServed = false;
+		};
+		mutable std::timed_mutex _smapsMutex;
+		mutable SmapsCursor _smaps;
+		mutable std::atomic<bool> _smapsStale{false};
+		bool _scanSmaps(const BlockingCancellation&, uintptr_t, uint64_t&, uint64_t&, bool&) const;
 		bool isDead() const { return false; }
 		enum class RegionQuery { found, absent, unavailable };
 		int _selectBlockingImageWork(BlockingWorkKind, BlockingWorkOptions&) const;
@@ -174,6 +193,87 @@ static bool isEfault(const DarlingServer::Process& process, uintptr_t address) {
 	return false;
 }
 
+// Explicit requests are observations, not an invalidation of a live image or
+// caller. Exercise both worker entry and the completed-result publication edge
+// against the actual mapping/residency bodies and this process's native maps.
+static void cancellationControls(const std::shared_ptr<DarlingServer::Process>& process,
+	uintptr_t mapped, uintptr_t precedingHole, long page) {
+	using namespace DarlingServer;
+	auto requestAt = [](bool after) {
+		auto request = [](BlockingWorkControl& work) {
+			work.requestCancellation(BlockingCancellationReason::ExplicitRequest);
+		};
+		if (after) Thread::afterWork = request;
+		else Thread::beforeWork = request;
+	};
+	auto observedExplicitOnly = [] {
+		return Thread::lastControl && Thread::lastControl->cancellationObserved.load() &&
+			Thread::lastControl->cancellationReasons() ==
+				static_cast<uint32_t>(BlockingCancellationReason::ExplicitRequest);
+	};
+	{
+		auto work = std::make_shared<BlockingWorkState>();
+		work->control = std::make_shared<BlockingWorkControl>(BlockingWorkOptions{});
+		work->control->execution.store(BlockingWorkExecution::Completed);
+		work->control->requestCancellation(BlockingCancellationReason::ExplicitRequest);
+		auto control = work->control;
+		BlockingCompletion completed(std::move(work));
+		CHECK(completed.cancellationRequested() && !completed.retirementRequested() && completed.retirementReasons() == 0,
+			"completed ownership observes an explicit request without treating it as retirement");
+		control->requestCancellation(BlockingCancellationReason::ThreadDied);
+		CHECK(completed.retirementRequested() && completed.retirementReasons() ==
+			static_cast<uint32_t>(BlockingCancellationReason::ThreadDied) && completed.cancellationReasons() ==
+			(static_cast<uint32_t>(BlockingCancellationReason::ExplicitRequest) |
+			static_cast<uint32_t>(BlockingCancellationReason::ThreadDied)),
+			"completed ownership preserves every reason while selecting lifecycle retirement");
+	}
+	for (bool after: {false, true}) {
+		for (bool text: {false, true}) {
+			procmapQueryUnsupported = text;
+			requestAt(after);
+			bool mappedCorrectly = false;
+			try {
+				const auto info = process->memoryRegionInfo(mapped);
+				mappedCorrectly = info.startAddress == mapped && info.pageCount == 1 &&
+					(info.protection & (PROT_READ | PROT_WRITE)) == (PROT_READ | PROT_WRITE);
+			} catch (const std::system_error&) {
+			}
+			CHECK(mappedCorrectly && observedExplicitOnly(), after ?
+				"an explicit completion request preserves the current mapping result" :
+				"an explicit worker request preserves a current native/text mapping");
+			requestAt(after);
+			CHECK(process->getNextRegion(precedingHole) == mapped && observedExplicitOnly(), after ?
+				"an explicit completion request preserves the next-region result" :
+				"an explicit worker request preserves native/text next-region lookup");
+		}
+		uint64_t privatePages = 71, sharedPages = 73;
+		requestAt(after);
+		CHECK(process->regionResidency(mapped, privatePages, sharedPages) &&
+			privatePages + sharedPages == 1 && observedExplicitOnly(), after ?
+			"an explicit completion request preserves complete residency counts" :
+			"an explicit worker request preserves a live residency scan");
+	}
+	procmapQueryUnsupported = false;
+
+	// A real image-generation invalidation after native work still forbids
+	// publication. Do not conflate this with the explicit-only observations.
+	Thread::afterWork = [process](BlockingWorkControl&) { process->retireImageForControl(); };
+	CHECK(isEfault(*process, mapped), "image retirement after native lookup refuses its completed mapping");
+	Thread::afterWork = [process](BlockingWorkControl&) { process->retireImageForControl(); };
+	CHECK(process->getNextRegion(precedingHole) == 0,
+		"image retirement after native lookup refuses its completed next region");
+	for (bool after: {false, true}) {
+		uint64_t privatePages = 71, sharedPages = 73;
+		if (after) Thread::afterWork = [process](BlockingWorkControl&) { process->retireImageForControl(); };
+		else Thread::beforeBlocking = [process] { process->retireImageForControl(); };
+		CHECK(!process->regionResidency(mapped, privatePages, sharedPages) && privatePages == 71 && sharedPages == 73,
+			after ? "image retirement after a scan preserves both caller residency outputs" :
+			"image retirement before a scan preserves both caller residency outputs");
+	}
+	CHECK(process->memoryRegionInfo(mapped).pageCount == 1 && process->getNextRegion(precedingHole) == precedingHole + page,
+		"fresh mapping admission remains usable after retirement controls");
+}
+
 int main() {
 	const long page = sysconf(_SC_PAGESIZE);
 	const size_t pairs = 8000;
@@ -197,6 +297,9 @@ int main() {
 	auto processReference = std::make_shared<DarlingServer::Process>();
 	const DarlingServer::Process& process = *processReference;
 	using DarlingServer::Thread;
+	// Fault in this isolated page so its complete smaps counts are observable.
+	area[2 * page] = 73;
+	cancellationControls(processReference, holes.front() + page, holes.front(), page);
 	{
 		int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
 		struct procmap_query query;
@@ -204,7 +307,7 @@ int main() {
 		close(fd);
 		if (error == ENOTTY || error == EINVAL) {
 			std::printf("SKIP the running kernel has no PROCMAP_QUERY\n");
-			return 0;
+			return fails ? 1 : 0;
 		}
 	}
 

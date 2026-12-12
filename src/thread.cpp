@@ -2493,11 +2493,13 @@ bool DarlingServer::Thread::isDead() const {
 
 void DarlingServer::Thread::_dispose(dtape_thread_t* thread) {
 	std::shared_ptr<Thread> retiredReference;
+	std::unique_ptr<NativeContextOwners<dtape_thread_t, Thread>::Entry> retiredContext;
 	std::shared_ptr<KernelAsyncRunner> retiredRunner;
 	std::unique_ptr<PreparedKernelWork> retiredRelease;
 	std::shared_ptr<ImpersonationWake> retiredWake;
 	{
 		std::unique_lock lock(_rwlock);
+		retiredContext = _nativeThreadContexts.detach(thread);
 		// Exec can retire an old thread or discard an unpublished candidate
 		// with this same context. Neither may dispose the current thread.
 		if (_dtapeThread != thread) return;

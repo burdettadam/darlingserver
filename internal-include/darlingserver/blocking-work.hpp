@@ -197,6 +197,8 @@ public:
 		return _work ? _work->control->observeCancellation() : 0;
 	}
 	bool cancellationRequested() const noexcept { return cancellationReasons() != 0; }
+	uint32_t retirementReasons() const noexcept { return cancellationReasons() & blockingRetirementReasons; }
+	bool retirementRequested() const noexcept { return retirementReasons() != 0; }
 	// A value copy remains usable after the completion/capture owner is released.
 	BlockingWorkProvenance provenance() const noexcept {
 		return _work ? _work->control->provenance : BlockingWorkProvenance{};

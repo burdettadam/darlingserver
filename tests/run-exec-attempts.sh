@@ -5,7 +5,7 @@ compiler=${1:-${CXX_FOR_BUILD:-${CXX:-c++}}}
 source_root=${2:-$root}
 work=$(mktemp -d "${TMPDIR:-/tmp}/darling-exec-attempts.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
-for method in notifyCheckin noteExecCheckout noteExecFailed notifyDead credentials setGroups; do
+for method in notifyCheckin noteExecCheckout noteExecFailed notifyDead credentials setGroups _dispose; do
     sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
         "DarlingServer::Process::$method" >> "$work/process.inc"
 done

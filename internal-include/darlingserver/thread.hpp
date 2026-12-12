@@ -39,6 +39,7 @@
 #include <darlingserver/registry.hpp>
 #include <darlingserver/prepared-kernel-work.hpp>
 #include <darlingserver/blocking-work.hpp>
+#include <darlingserver/native-context-owners.hpp>
 
 #include <ucontext.h>
 
@@ -116,6 +117,7 @@ namespace DarlingServer {
 		size_t _asanOldStackSize = 0;
 #endif
 		dtape_thread_t* _dtapeThread = nullptr;
+		NativeContextOwners<dtape_thread_t, Thread> _nativeThreadContexts;
 		bool _registeredWithProcess = false;
 		// atomic so that exec can reset it while holding only the process lock
 		std::atomic<uintptr_t> _cancelMarkedAddress = 0;

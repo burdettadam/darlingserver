@@ -1,6 +1,7 @@
 // Actual registration guards, Registry, death, disposal and release bodies.
 // Native resources/constructors, event delivery, resume and prepared dispatch
 // are explicit stand-ins; other drivers cover native discovery and scheduling.
+#include "../../internal-include/darlingserver/native-context-owners.hpp"
 #include <condition_variable>
 #include <array>
 #include <cerrno>
@@ -108,6 +109,7 @@ public:
 	std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain = std::make_shared<BlockingCancellationDomain>();
 	uint64_t _activeExecAttempt = 0;
 	dtape_task_t* _dtapeTask = nullptr;
+	NativeContextOwners<dtape_task_t, Process> _nativeTaskContexts;
 	dtape_semaphore_t* _dtapeForkWaitSemaphore = nullptr;
 	std::shared_ptr<Process> _selfReference;
 	std::unique_ptr<PreparedKernelWork> _primaryRelease;
@@ -173,6 +175,7 @@ public:
 	uintptr_t _cancelMarkedAddress = 0;
 	std::shared_ptr<int> _activeCall;
 	dtape_thread_t* _dtapeThread = nullptr;
+	NativeContextOwners<dtape_thread_t, Thread> _nativeThreadContexts;
 	dtape_semaphore_t *_s2cPerformSempahore = nullptr, *_s2cReplySempahore = nullptr;
 	dtape_semaphore_t *_s2cInterruptEnterSemaphore = nullptr, *_s2cInterruptExitSemaphore = nullptr;
 	std::shared_ptr<Thread> _selfReference;

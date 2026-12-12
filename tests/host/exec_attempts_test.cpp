@@ -2,6 +2,7 @@
 // Executes actual Process checkout/cancellation/check-in/death and Checkout RPC
 // bodies with native pipes and controlled monitor dispatch. The task/thread
 // adapters observe lifecycle effects; they do not qualify guest credentials.
+#include "../../internal-include/darlingserver/native-context-owners.hpp"
 #include <condition_variable>
 #include <algorithm>
 #include <array>
@@ -75,6 +76,7 @@ enum dtape_credential_status_t {
 static constexpr uint32_t dserver_credential_get = 0, dserver_credential_seteuid = 2;
 static constexpr unsigned DSERVER_GROUPS_MAX = 16;
 struct dtape_task_t {
+    void* context = nullptr;
     unsigned generation = 0;
     dtape_credentials_t ids;
     bool tainted = true, blocked = false, locked = false;
@@ -91,6 +93,7 @@ static std::function<void()> duringCredentialWait;
 static std::function<void(const char*)> duringNativeCreate;
 static std::function<void(const char*)> duringNativeDispose;
 static unsigned nativeCreateCalls = 0, failNativeCreateAt = 0;
+static bool retainCreatedContexts = false;
 #if EXEC_PROTOCOL
 static void disposeThreadContext(void*, dtape_thread_t*);
 #endif
@@ -99,9 +102,11 @@ static bool nativeCreationFails(const char* kind) {
     if (duringNativeCreate) duringNativeCreate(kind);
     return failNativeCreateAt != 0 && nativeCreateCalls == failNativeCreateAt;
 }
-static dtape_task_t* dtape_task_create(dtape_task_t* parent, int, void*, int) {
+static dtape_task_t* dtape_task_create(dtape_task_t* parent, int, void* context, int) {
     if (nativeCreationFails("task")) return nullptr;
     tasks.push_back(std::make_unique<dtape_task_t>());
+    tasks.back()->context = context;
+    if (retainCreatedContexts) ++tasks.back()->retains;
     tasks.back()->generation = parent ? parent->generation + 1 : 0;
     if (parent) { tasks.back()->ids = parent->ids; tasks.back()->tainted = parent->tainted; }
     return tasks.back().get();
@@ -142,6 +147,7 @@ static dtape_thread_t* dtape_thread_create(dtape_task_t*, int, void* context) {
     if (nativeCreationFails("thread")) return nullptr;
     threads.push_back(std::make_unique<dtape_thread_t>());
     threads.back()->context = context;
+    if (retainCreatedContexts) ++threads.back()->retains;
     return threads.back().get();
 }
 static dtape_semaphore_t* dtape_semaphore_create(dtape_task_t*, int) {
@@ -232,6 +238,7 @@ public:
     std::condition_variable_any _runningCondvar;
     std::unique_ptr<PreparedKernelWork> _primaryRelease;
     dtape_thread_t* _dtapeThread = nullptr;
+    NativeContextOwners<dtape_thread_t, Thread> _nativeThreadContexts;
     uintptr_t _cancelMarkedAddress = 1;
     dtape_semaphore_t *_s2cPerformSempahore = nullptr, *_s2cReplySempahore = nullptr;
     dtape_semaphore_t *_s2cInterruptEnterSemaphore = nullptr, *_s2cInterruptExitSemaphore = nullptr;
@@ -308,6 +315,7 @@ struct Process: std::enable_shared_from_this<Process> {
     std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
     Architecture _architecture = Architecture::Native;
     dtape_task_t* _dtapeTask = dtape_task_create(nullptr, 7, this, 0);
+    NativeContextOwners<dtape_task_t, Process> _nativeTaskContexts;
     dtape_semaphore_t* _dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
     std::array<uint8_t, 16> _executableUuid{};
     struct { unsigned darling_flags = 0; } _csState;
@@ -395,6 +403,7 @@ struct Process: std::enable_shared_from_this<Process> {
     int cancelExecCheckout(uint64_t, ExecAttemptID);
 #endif
     void notifyDead();
+    void _dispose(dtape_task_t*);
     void _releasePrimaryResources();
     static const char* architectureToString(Architecture) { return "native"; }
     int id() const { return _nspid; }
@@ -535,10 +544,20 @@ struct Fixture {
         duringNativeDispose = {};
         failNativeCreateAt = 0;
         allocationFailureCountdown = 0;
+        retainCreatedContexts = false;
 #if EXEC_READABLE_OBJECT
         observedCloseFD = -1;
         duringObservedClose = {};
 #endif
+        // Native task resources in this fixture record releases without
+        // implementing XNU's final task-reference graph. Complete their exact
+        // context callbacks after the case's observations, while these strong
+        // fixture owners remain, so registration pins cannot leak into a later
+        // independent case. Duplicate callbacks remain harmless.
+        for (const auto& native : threads)
+            if (native->context == main.get()) main->_dispose(native.get());
+        for (const auto& native : tasks)
+            if (native->context == process.get()) process->_dispose(native.get());
         main->_selfReference.reset();
         process->_selfReference.reset();
         Server::sharedInstance().monitors.clear();
@@ -1256,6 +1275,169 @@ static void threadDisposalIdentity() {
 #endif
 }
 
+// The native adapters retain their allocations for accounting. For these
+// controls, a final task release invokes the actual Process disposal hook just
+// as the existing thread adapter invokes the actual Thread hook. No callback
+// runs after its weak C++ context has expired on the historical source.
+static void finishTaskContext(dtape_task_t* task) {
+    auto* context = static_cast<Process*>(task->context);
+    dtape_task_release(task);
+    if (task->releases == task->retains + 1) context->_dispose(task);
+}
+
+struct ContextDestruction {
+    bool process = false, thread = false, outsideLocks = true;
+    template<class Context>
+    void destroy(Context* value, bool& observed) {
+        bool unlocked = false;
+        std::thread check([&] {
+            unlocked = value->_rwlock.try_lock();
+            if (unlocked) value->_rwlock.unlock();
+        });
+        check.join();
+        outsideLocks &= unlocked;
+        observed = true;
+        delete value;
+    }
+};
+
+static void retainedNativeContexts() {
+#if EXEC_PROTOCOL
+    for (bool currentFirst : {true, false}) {
+        ContextDestruction destroyed;
+        auto process = std::shared_ptr<Process>(new Process, [&](Process* value) {
+            destroyed.destroy(value, destroyed.process);
+        });
+        auto thread = std::shared_ptr<Thread>(new Thread, [&](Thread* value) {
+            destroyed.destroy(value, destroyed.thread);
+        });
+        process->_selfReference = process;
+        thread->_selfReference = thread;
+        thread->_process = process;
+        thread->_dtapeThread = dtape_thread_create(process->_dtapeTask, 7, thread.get());
+        process->_threads[7] = thread;
+        std::array<dtape_task_t*, 2> previousTasks{};
+        std::array<dtape_thread_t*, 2> previousThreads{};
+        for (unsigned i = 0; i < previousTasks.size(); ++i) {
+            previousTasks[i] = process->_dtapeTask;
+            previousThreads[i] = thread->_dtapeThread;
+            dtape_task_retain(previousTasks[i]);
+            dtape_thread_retain(previousThreads[i]);
+            Process::ExecAttemptID attempt = 0;
+            CHECK(begin(*process, attempt) == 0 &&
+                activate(*process, process->eternalID(), attempt) == 0 &&
+                complete(*process, process->eternalID(), attempt) == 0,
+                "each ordinary replacement preserves an independently retained predecessor");
+        }
+        auto* currentTask = process->_dtapeTask;
+        auto* currentThread = thread->_dtapeThread;
+        std::weak_ptr<Process> processOwner = process;
+        std::weak_ptr<Thread> threadOwner = thread;
+        process.reset();
+        thread.reset();
+        auto finishCurrent = [&] {
+            if (auto owner = threadOwner.lock()) dtape_thread_release(currentThread);
+            if (auto owner = processOwner.lock()) finishTaskContext(currentTask);
+        };
+        auto finishPrevious = [&](unsigned index) {
+            if (auto owner = threadOwner.lock()) dtape_thread_release(previousThreads[index]);
+            if (auto owner = processOwner.lock()) finishTaskContext(previousTasks[index]);
+        };
+        if (currentFirst) finishCurrent(); else finishPrevious(0);
+        CHECK(!processOwner.expired() && !threadOwner.expired(),
+            "one native generation can dispose first without releasing another generation's callback contexts");
+        dtape_task_t foreignTask;
+        dtape_thread_t foreignThread;
+        if (auto owner = processOwner.lock()) {
+            owner->_dispose(&foreignTask);
+            owner->_dispose(currentFirst ? currentTask : previousTasks[0]);
+        }
+        if (auto owner = threadOwner.lock()) {
+            owner->_dispose(&foreignThread);
+            owner->_dispose(currentFirst ? currentThread : previousThreads[0]);
+        }
+        CHECK(!processOwner.expired() && !threadOwner.expired(),
+            "foreign and duplicate disposal callbacks cannot consume a different generation's context pin");
+        if (currentFirst) finishPrevious(0); else finishCurrent();
+        CHECK(!processOwner.expired() && !threadOwner.expired(),
+            "the final retained predecessor keeps both callback contexts after current disposal");
+        finishPrevious(1);
+        CHECK(processOwner.expired() && threadOwner.expired() && destroyed.process && destroyed.thread &&
+            destroyed.outsideLocks,
+            "all exact native disposals release every context pin outside Process and Thread locks");
+    }
+#endif
+}
+
+static void rejectedNativeContextLifetime() {
+#if EXEC_PROTOCOL
+    ContextDestruction destroyed;
+    auto process = std::shared_ptr<Process>(new Process, [&](Process* value) {
+        destroyed.destroy(value, destroyed.process);
+    });
+    auto thread = std::shared_ptr<Thread>(new Thread, [&](Thread* value) {
+        destroyed.destroy(value, destroyed.thread);
+    });
+    process->_selfReference = process;
+    thread->_selfReference = thread;
+    thread->_process = process;
+    thread->_dtapeThread = dtape_thread_create(process->_dtapeTask, 7, thread.get());
+    process->_threads[7] = thread;
+    auto* originalTask = process->_dtapeTask;
+    auto* originalThread = thread->_dtapeThread;
+    Process::ExecAttemptID attempt = 0;
+    CHECK(begin(*process, attempt) == 0, "prepare staged-candidate ownership refusal");
+    const auto taskIndex = tasks.size(), threadIndex = threads.size();
+    nativeCreateCalls = 0;
+    failNativeCreateAt = 3; // Task and Thread exist; the first semaphore refuses.
+    retainCreatedContexts = true;
+    int result = activate(*process, process->eternalID(), attempt);
+    retainCreatedContexts = false;
+    failNativeCreateAt = 0;
+    CHECK(result == -ENOMEM && process->_dtapeTask == originalTask &&
+        thread->_dtapeThread == originalThread && tasks.size() == taskIndex + 1 &&
+        threads.size() == threadIndex + 1,
+        "late staging refusal preserves current identity and releases only the candidate's owned references");
+    std::weak_ptr<Process> processOwner = process;
+    std::weak_ptr<Thread> threadOwner = thread;
+    process.reset();
+    thread.reset();
+    if (auto owner = threadOwner.lock()) dtape_thread_release(originalThread);
+    if (auto owner = processOwner.lock()) finishTaskContext(originalTask);
+    CHECK(!processOwner.expired() && !threadOwner.expired(),
+        "independently retained rejected candidates preserve their raw callback recipients after current disposal");
+    if (auto owner = threadOwner.lock()) dtape_thread_release(threads[threadIndex].get());
+    if (auto owner = processOwner.lock()) finishTaskContext(tasks[taskIndex].get());
+    CHECK(processOwner.expired() && threadOwner.expired() && destroyed.process && destroyed.thread &&
+        destroyed.outsideLocks,
+        "rejected candidates retire their exact context pins on final native disposal without leaking owners");
+#endif
+}
+
+static void contextRegistrationAllocationFailure() {
+#if EXEC_PROTOCOL
+    for (unsigned failure = 1; failure <= 5; ++failure) {
+        Fixture fixture;
+        Process::ExecAttemptID attempt = 0;
+        CHECK(begin(*fixture.process, attempt) == 0, "prepare context-owner allocation refusal");
+        auto* task = fixture.process->_dtapeTask;
+        auto* thread = fixture.main->_dtapeThread;
+        const auto processOwners = fixture.process.use_count(), threadOwners = fixture.main.use_count();
+        const auto creates = nativeCreateCalls;
+        allocationFailureCountdown = failure;
+        int result = -EIO;
+        try { result = activate(*fixture.process, fixture.process->eternalID(), attempt); }
+        catch (const std::bad_alloc&) { result = -ENOMEM; }
+        allocationFailureCountdown = 0;
+        CHECK(result == -ENOMEM && fixture.process->_activeExecAttempt == 0 &&
+            fixture.process->_execImageSequence == 0 && fixture.process->_dtapeTask == task &&
+            fixture.main->_dtapeThread == thread && nativeCreateCalls == creates &&
+            fixture.process.use_count() == processOwners && fixture.main.use_count() == threadOwners,
+            "context-owner allocation refusal precedes image selection and native creation and leaves no owner pin");
+    }
+#endif
+}
+
 #if EXEC_READABLE_OBJECT
 static void requireNative(bool condition, const char* operation) {
     if (!condition) {
@@ -1711,6 +1893,9 @@ int main() {
     deathDuringReplacementCleanup();
     stagedResourceFailures();
     threadDisposalIdentity();
+    retainedNativeContexts();
+    rejectedNativeContextLifetime();
+    contextRegistrationAllocationFailure();
     acknowledgedCancellation();
     currentImageSequence();
 #if EXEC_READABLE_OBJECT && EXEC_PROTOCOL

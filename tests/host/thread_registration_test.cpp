@@ -1,6 +1,7 @@
 // Whole production Thread registration and retirement bodies with actual
 // Registry, native procfs discovery and C++ ownership. dtape resources,
 // cleanup dispatch, Process and StackPool storage are controlled stand-ins.
+#include "../../internal-include/darlingserver/native-context-owners.hpp"
 #include <condition_variable>
 #include <darlingserver/registry.hpp>
 #include <darlingserver/prepared-kernel-work.hpp>
@@ -107,6 +108,7 @@ public:
 	StackPool::Stack _stack, _preparedStartupStack;
 	static StackPool stackPool;
 	dtape_thread_t* _dtapeThread = nullptr;
+	NativeContextOwners<dtape_thread_t, Thread> _nativeThreadContexts;
 	dtape_semaphore_t *_s2cPerformSempahore = nullptr, *_s2cReplySempahore = nullptr;
 	dtape_semaphore_t *_s2cInterruptEnterSemaphore = nullptr, *_s2cInterruptExitSemaphore = nullptr;
 	bool _registeredWithProcess = false, _dead = false, _terminating = false;

@@ -1,6 +1,7 @@
 // Only the surrounding services are stand-ins. The scheduler, continuation,
 // suspend and return functions are compiled verbatim from src/thread.cpp.
 #pragma once
+#include "../../internal-include/darlingserver/native-context-owners.hpp"
 #include <cassert>
 #include <condition_variable>
 #include <cstdio>
@@ -192,6 +193,7 @@ struct Call {
 	void markArmingRefused() {}
 };
 struct Thread: std::enable_shared_from_this<Thread> {
+	NativeContextOwners<dtape_thread_t, Thread> _nativeThreadContexts;
 	enum class DeferralState { NotDeferred, DeferredNotPending, DeferredPending };
 	struct InterruptContext {
 		StackPool::Stack savedStack;

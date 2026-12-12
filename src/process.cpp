@@ -524,6 +524,8 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	using TaskOwner = std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)>;
 	using ThreadOwner = std::unique_ptr<dtape_thread_t, decltype(&dtape_thread_release)>;
 	using SemaphoreOwner = std::unique_ptr<dtape_semaphore_t, decltype(&dtape_semaphore_destroy)>;
+	using TaskContext = NativeContextOwners<dtape_task_t, Process>::Entry;
+	using ThreadContext = NativeContextOwners<dtape_thread_t, Thread>::Entry;
 
 	// These owners outlive both native locks. Construction and final release
 	// may wait in duct-tape, so neither runs while a Process/Thread lock is held.
@@ -535,6 +537,8 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	std::shared_ptr<Filesystem::ProcessState> memoryFilesystem;
 	std::shared_ptr<FD> memoryLifetime;
 	std::shared_ptr<BlockingCancellationDomain> replacementDomain, retiredDomain;
+	std::unique_ptr<TaskContext> predecessorTaskContext, candidateTaskContext;
+	std::unique_ptr<ThreadContext> predecessorThreadContext, candidateThreadContext;
 	BlockingWorkOptions captureOptions;
 	Filesystem::ReadableObject presentedImage;
 	decltype(_pendingExecAttempts) retiredAttempts;
@@ -573,7 +577,13 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	auto mainEntry = _threads.find(_nspid);
 	if (mainEntry == _threads.end() || !(mainThread = mainEntry->second.lock())) return -ESRCH;
 	lock.unlock();
-	try { replacementDomain = std::make_shared<BlockingCancellationDomain>(); }
+	try {
+		replacementDomain = std::make_shared<BlockingCancellationDomain>();
+		predecessorTaskContext = std::make_unique<TaskContext>(shared_from_this());
+		candidateTaskContext = std::make_unique<TaskContext>(shared_from_this());
+		predecessorThreadContext = std::make_unique<ThreadContext>(mainThread);
+		candidateThreadContext = std::make_unique<ThreadContext>(mainThread);
+	}
 	catch (const std::bad_alloc&) { return -ENOMEM; }
 	if (sourceImage) {
 		if (imageFD < 0) return -EINVAL;
@@ -604,6 +614,12 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	}
 	mainEntry = _threads.find(_nspid);
 	if (mainEntry == _threads.end() || mainEntry->second.lock() != mainThread) return -ESRCH;
+
+	// The first replacement also registers the original contexts. Later
+	// replacements find their predecessors already registered as candidates.
+	// These pins survive disposal of a newer current native context.
+	_nativeTaskContexts.bind(predecessorTaskContext, _dtapeTask);
+	mainThread->_nativeThreadContexts.bind(predecessorThreadContext, mainThread->_dtapeThread);
 
 	// Every pending checkout belongs to the replaced image. Select exactly
 	// this attempt before any suspending work, retiring the entire old cohort.
@@ -640,6 +656,8 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	auto expectedThread = mainThread->_dtapeThread;
 	threadLock.unlock();
 	lock.unlock();
+	predecessorTaskContext.reset();
+	predecessorThreadContext.reset();
 	retiredAttempts.clear();
 	// Release the retired table's bucket allocation as well as its entries
 	// before the following wait can discard this microthread stack.
@@ -661,6 +679,8 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 			std::shared_ptr<FD> lifetime;
 			Filesystem::ReadableObject presentedImage;
 			TaskOwner task{nullptr, dtape_task_release};
+			std::unique_ptr<TaskContext> candidateTaskContext;
+			std::unique_ptr<ThreadContext> candidateThreadContext;
 		};
 		struct CaptureWork {
 			std::shared_ptr<CaptureOwners> owners;
@@ -696,6 +716,8 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 			work->owners->lifetime = std::move(memoryLifetime);
 			work->owners->presentedImage = std::move(presentedImage);
 			work->owners->task = std::move(retainedTask);
+			work->owners->candidateTaskContext = std::move(candidateTaskContext);
+			work->owners->candidateThreadContext = std::move(candidateThreadContext);
 			auto* result = work.get();
 			auto completed = Thread::runBlocking(std::move(captureOptions),
 				[work = std::move(work)](const BlockingCancellation& cancellation) {
@@ -739,6 +761,8 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 			memoryLifetime = std::move(result->owners->lifetime);
 			presentedImage = std::move(result->owners->presentedImage);
 			retainedTask = std::move(result->owners->task);
+			candidateTaskContext = std::move(result->owners->candidateTaskContext);
+			candidateThreadContext = std::move(result->owners->candidateThreadContext);
 			result->cleanup.reset();
 			if (result->error) return result->error;
 			replacementMemory = std::move(result->image);
@@ -753,8 +777,16 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	replacementTask.reset(dtape_task_create(retainedTask.get(), _nspid, this,
 		static_cast<dserver_rpc_architecture_t>(architecture)));
 	if (!replacementTask) return -ENOMEM;
+	{
+		std::unique_lock contextLock(_rwlock);
+		_nativeTaskContexts.bind(candidateTaskContext, replacementTask.get());
+	}
 	replacementThread.reset(dtape_thread_create(replacementTask.get(), mainThread->_nstid, mainThread.get()));
 	if (!replacementThread) return -ENOMEM;
+	{
+		std::unique_lock contextLock(mainThread->_rwlock);
+		mainThread->_nativeThreadContexts.bind(candidateThreadContext, replacementThread.get());
+	}
 	forkWait.reset(dtape_semaphore_create(replacementTask.get(), 0));
 	if (!forkWait) return -ENOMEM;
 	perform.reset(dtape_semaphore_create(replacementTask.get(), 1));
@@ -1952,23 +1984,23 @@ void DarlingServer::Process::_closeMapsDescriptor() {
 DarlingServer::Process::RegionQuery DarlingServer::Process::_queryRegion(const BlockingCancellation& cancellation,
 	uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection,
 	bool& shared, uint64_t& offset, uint64_t* device, uint64_t* inode) const {
-	if (cancellation.cancellationRequested() || procmapQueryUnsupported.load(std::memory_order_relaxed)) {
+	if (cancellation.retirementRequested() || procmapQueryUnsupported.load(std::memory_order_relaxed)) {
 		return RegionQuery::unavailable;
 	}
 
 	NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
 	std::unique_lock lock(_mapsMutex, std::defer_lock);
 	if (!context.lock(lock).succeeded()) return RegionQuery::unavailable;
-	if (cancellation.cancellationRequested()) return RegionQuery::unavailable;
+	if (cancellation.retirementRequested()) return RegionQuery::unavailable;
 
 	// a cached descriptor can go stale (e.g. its address space is gone after an exec); retry once with a fresh one
 	for (int attempt = 0; attempt < 2; ++attempt) {
-		if (cancellation.cancellationRequested()) return RegionQuery::unavailable;
+		if (cancellation.retirementRequested()) return RegionQuery::unavailable;
 		bool fresh = false;
 
 		if (_mapsFd < 0) {
 			_mapsFd = open(("/proc/" + std::to_string(_pid) + "/maps").c_str(), O_RDONLY | O_CLOEXEC);
-			if (cancellation.cancellationRequested()) return RegionQuery::unavailable;
+			if (cancellation.retirementRequested()) return RegionQuery::unavailable;
 			if (_mapsFd < 0) {
 				return RegionQuery::unavailable;
 			}
@@ -1976,9 +2008,9 @@ DarlingServer::Process::RegionQuery DarlingServer::Process::_queryRegion(const B
 		}
 
 		struct procmap_query query;
-		if (cancellation.cancellationRequested()) return RegionQuery::unavailable;
+		if (cancellation.retirementRequested()) return RegionQuery::unavailable;
 		int error = procmapQuery(_mapsFd, address, coveringOrNext ? PROCMAP_QUERY_COVERING_OR_NEXT_VMA : 0, query);
-		if (cancellation.cancellationRequested()) return RegionQuery::unavailable;
+		if (cancellation.retirementRequested()) return RegionQuery::unavailable;
 
 		if (error == 0) {
 			start = query.vma_start;
@@ -2028,6 +2060,8 @@ void DarlingServer::Process::_closeSmapsDescriptor() {
 // Reads `/proc/<pid>/smaps` forward from the cursor until the counts of the mapping that starts at `startAddress` are
 // parsed. `found` tells whether that mapping was reached; the return value is false if the file could not be read or
 // cancellation was observed. A canceled scan never publishes a partial count.
+// An explicit request alone does not retire this image; only lifecycle
+// retirement stops the scan or refuses its eventual completed result.
 //
 // The reads are small and the parsing stops at the last count that is needed, so the kernel, which writes the text of
 // one mapping at a time as the file is read, does not produce the text of mappings that were not asked for yet (their
@@ -2037,7 +2071,7 @@ bool DarlingServer::Process::_scanSmaps(const BlockingCancellation& cancellation
 	uint64_t& privateKiB, uint64_t& sharedKiB, bool& found) const {
 	found = false;
 	auto canceled = [&] {
-		if (!cancellation.cancellationRequested()) return false;
+		if (!cancellation.retirementRequested()) return false;
 		privateKiB = 0;
 		sharedKiB = 0;
 		found = false;
@@ -2142,24 +2176,24 @@ bool DarlingServer::Process::regionResidency(uintptr_t startAddress, uint64_t& p
 	// the kernel walks the page tables of a mapping to count its pages for smaps, which takes long for big mappings
 	auto completed = Thread::runBlocking(std::move(options),
 		[this, keepAlive = shared_from_this(), startAddress, counts = std::move(countsOwner)](const BlockingCancellation& cancellation) {
-		if (cancellation.cancellationRequested()) return;
+		if (cancellation.retirementRequested()) return;
 		{
 			std::shared_lock processLock(_rwlock);
-			if (!_blockingImageWorkCurrentLocked(counts->provenance) || cancellation.cancellationRequested()) return;
+			if (!_blockingImageWorkCurrentLocked(counts->provenance) || cancellation.retirementRequested()) return;
 		}
 		// Exec takes the Process lock before closing its map descriptor. Never
 		// reacquire that lock while a map or smaps cursor lock is owned here.
-		if (cancellation.cancellationRequested()) return;
+		if (cancellation.retirementRequested()) return;
 		NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
 		std::unique_lock lock(_smapsMutex, std::defer_lock);
 		if (!context.lock(lock).succeeded()) return;
-		if (cancellation.cancellationRequested()) return;
+		if (cancellation.retirementRequested()) return;
 		auto discardCursor = [&] {
 			if (_smaps.fd >= 0) close(_smaps.fd);
 			_smaps = SmapsCursor();
 		};
 		auto canceled = [&] {
-			if (!cancellation.cancellationRequested()) return false;
+			if (!cancellation.retirementRequested()) return false;
 			counts->privateKiB = 0;
 			counts->sharedKiB = 0;
 			counts->found = false;
@@ -2209,11 +2243,11 @@ bool DarlingServer::Process::regionResidency(uintptr_t startAddress, uint64_t& p
 		}
 	});
 
-	if (!counts->found || completed.cancellationRequested()) return false;
+	if (!counts->found || completed.retirementRequested()) return false;
 	const uint64_t pageKiB = sysconf(_SC_PAGESIZE) / 1024;
 	std::shared_lock lock(_rwlock);
 	if (!_blockingImageWorkCurrentLocked(counts->provenance) ||
-		completed.cancellationRequested() || !counts->found) {
+		completed.retirementRequested() || !counts->found) {
 		return false;
 	}
 
@@ -2241,20 +2275,20 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 	// Both paths retain their inputs and results outside discardable caller frames.
 	auto completed = Thread::runBlocking(std::move(options),
 		[this, keepAlive = shared_from_this(), address, listed = std::move(listedOwner)](const BlockingCancellation& cancellation) {
-		if (cancellation.cancellationRequested()) return;
+		if (cancellation.retirementRequested()) return;
 		{
 			std::shared_lock processLock(_rwlock);
-			if (!_blockingImageWorkCurrentLocked(listed->provenance) || cancellation.cancellationRequested()) return;
+			if (!_blockingImageWorkCurrentLocked(listed->provenance) || cancellation.retirementRequested()) return;
 		}
 		MemoryRegionInfo info = {};
 		uintptr_t endAddress;
 		const auto queried = _queryRegion(cancellation, address, false, info.startAddress, endAddress,
 			info.protection, info.shared, info.mapOffset, &info.device, &info.inode);
-		if (cancellation.cancellationRequested()) return;
+		if (cancellation.retirementRequested()) return;
 		switch (queried) {
 			case RegionQuery::found:
 				info.pageCount = (endAddress - info.startAddress) / sysconf(_SC_PAGESIZE);
-				if (!cancellation.cancellationRequested()) listed->info = info;
+				if (!cancellation.retirementRequested()) listed->info = info;
 				return;
 
 			case RegionQuery::absent:
@@ -2268,20 +2302,20 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 		}
 
 		// Producing maps text can require walking many preceding mappings.
-		if (cancellation.cancellationRequested()) return;
+		if (cancellation.retirementRequested()) return;
 		std::ifstream file("/proc/" + std::to_string(_pid) + "/maps");
-		if (cancellation.cancellationRequested()) return;
+		if (cancellation.retirementRequested()) return;
 		std::string line;
 
 		for (;;) {
-			if (cancellation.cancellationRequested()) return;
+			if (cancellation.retirementRequested()) return;
 			if (!std::getline(file, line)) break;
-			if (cancellation.cancellationRequested()) return;
+			if (cancellation.retirementRequested()) return;
 			char perms[8];
 			uintptr_t mapOffset;
 
 			const bool parsed = parseMapsLine(line, info.startAddress, endAddress, perms, mapOffset);
-			if (cancellation.cancellationRequested()) return;
+			if (cancellation.retirementRequested()) return;
 			if (!parsed) {
 				processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
 				continue;
@@ -2318,13 +2352,13 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 				info.inode = inode;
 			}
 
-			if (cancellation.cancellationRequested()) return;
+			if (cancellation.retirementRequested()) return;
 			listed->info = info;
 			return;
 		}
 
 		// here, while we hold a reference: the process may be gone by the time the call is resumed
-		if (!cancellation.cancellationRequested())
+		if (!cancellation.retirementRequested())
 			processLog.warning() << *this << ": Address 0x" << std::hex << address << " not found in \"/proc/" << std::dec << _pid << "/maps\"" << processLog.endLog;
 	});
 
@@ -2333,7 +2367,7 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 		throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call memoryRegionInfo");
 	}
 	if (_blockingImageWorkCurrentLocked(listed->provenance) &&
-		!completed.cancellationRequested() && listed->info) {
+		!completed.retirementRequested() && listed->info) {
 		return *listed->info;
 	}
 
@@ -2731,10 +2765,10 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 	auto* next = nextOwner.get();
 	auto completed = Thread::runBlocking(std::move(options),
 		[this, keepAlive = shared_from_this(), address, next = std::move(nextOwner)](const BlockingCancellation& cancellation) {
-		if (cancellation.cancellationRequested()) return;
+		if (cancellation.retirementRequested()) return;
 		{
 			std::shared_lock processLock(_rwlock);
-			if (!_blockingImageWorkCurrentLocked(next->provenance) || cancellation.cancellationRequested()) return;
+			if (!_blockingImageWorkCurrentLocked(next->provenance) || cancellation.retirementRequested()) return;
 		}
 		if (address != UINTPTR_MAX) {
 			uintptr_t start;
@@ -2747,11 +2781,11 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 			// next lookup starts at its end. Both calls retain the same epoch.
 			bool found = _queryRegion(cancellation, address + 1, true, start, end,
 				protection, shared, offset) == RegionQuery::found;
-			if (cancellation.cancellationRequested()) return;
+			if (cancellation.retirementRequested()) return;
 			if (found && start <= address) {
 				found = _queryRegion(cancellation, end, true, start, end,
 					protection, shared, offset) == RegionQuery::found;
-				if (cancellation.cancellationRequested()) return;
+				if (cancellation.retirementRequested()) return;
 			}
 			if (found) {
 				next->next = start;
@@ -2759,22 +2793,22 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 			}
 		}
 
-		if (cancellation.cancellationRequested()) return;
+		if (cancellation.retirementRequested()) return;
 		std::ifstream file("/proc/" + std::to_string(_pid) + "/maps");
-		if (cancellation.cancellationRequested()) return;
+		if (cancellation.retirementRequested()) return;
 		std::string line;
 
 		for (;;) {
-			if (cancellation.cancellationRequested()) return;
+			if (cancellation.retirementRequested()) return;
 			if (!std::getline(file, line)) break;
-			if (cancellation.cancellationRequested()) return;
+			if (cancellation.retirementRequested()) return;
 			uintptr_t startAddress;
 			uintptr_t endAddress;
 			uintptr_t mapOffset;
 			char perms[8];
 
 			const bool parsed = parseMapsLine(line, startAddress, endAddress, perms, mapOffset);
-			if (cancellation.cancellationRequested()) return;
+			if (cancellation.retirementRequested()) return;
 			if (!parsed) {
 				processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
 				continue;
@@ -2786,7 +2820,7 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 
 			// /proc/<pid>/maps is sorted in ascending order, so as soon as we find a line with a starting address greater than `address`, that's the next region
 
-			if (cancellation.cancellationRequested()) return;
+			if (cancellation.retirementRequested()) return;
 			next->next = startAddress;
 			return;
 		}
@@ -2796,7 +2830,7 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 	if (_dead) {
 		throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call getNextRegion");
 	}
-	if (!_blockingImageWorkCurrentLocked(next->provenance) || completed.cancellationRequested()) return 0;
+	if (!_blockingImageWorkCurrentLocked(next->provenance) || completed.retirementRequested()) return 0;
 	return next->next;
 };
 
@@ -2893,10 +2927,12 @@ void DarlingServer::Process::notifyDead() {
 void DarlingServer::Process::_dispose(dtape_task_t* task) {
 	std::shared_ptr<Process> retiredReference;
 	std::unique_ptr<PreparedKernelWork> retiredRelease;
+	std::unique_ptr<NativeContextOwners<dtape_task_t, Process>::Entry> retiredContext;
 	{
 		std::unique_lock lock(_rwlock);
+		retiredContext = _nativeTaskContexts.detach(task);
 		// Exec replaces the task while retaining this Process context. Destroying
-		// its predecessor must not retire the replacement.
+		// its predecessor retires only that context's pin, never the replacement.
 		if (_dtapeTask != task) {
 			return;
 		}

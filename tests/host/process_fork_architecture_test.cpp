@@ -2,6 +2,7 @@
 // The Process constructor is the real one, cut out of src/process.cpp by tests/host/process-ctor-inc.sh
 // into the file named by PROCESS_CTOR_INC; Process's other members, the registry and duct-tape are stand-ins.
 // The parent is found the way the server finds it: through the PPid line of /proc/<pid>/status.
+#include "../../internal-include/darlingserver/native-context-owners.hpp"
 #include <cerrno>
 #include <array>
 #include <algorithm>
@@ -143,6 +144,7 @@ namespace DarlingServer {
 		std::string _cachedVchrootPath;
 		std::shared_ptr<FD> _vchrootDescriptor;
 		dtape_task_t* _dtapeTask = nullptr;
+		NativeContextOwners<dtape_task_t, Process> _nativeTaskContexts;
 		bool _dead = false;
 		std::weak_ptr<Process> _parentProcess;
 		bool _forkParentGone = false;

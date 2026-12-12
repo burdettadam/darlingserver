@@ -41,6 +41,7 @@
 #include <darlingserver/prepared-kernel-work.hpp>
 #include <darlingserver/blocking-work.hpp>
 #include <darlingserver/native-work.hpp>
+#include <darlingserver/native-context-owners.hpp>
 #include <darlingserver/filesystem-process-state.hpp>
 #include <darlingserver/filesystem-descriptor-lease.hpp>
 #include <darlingserver/recorded-regular-stat.h>
@@ -140,6 +141,7 @@ namespace DarlingServer {
 		std::string _cachedVchrootPath;
 		std::shared_ptr<FD> _vchrootDescriptor;
 		dtape_task_t* _dtapeTask = nullptr;
+		NativeContextOwners<dtape_task_t, Process> _nativeTaskContexts;
 
 		// highest values returned by memoryInfo() so far, so that the peaks never decrease
 		mutable std::atomic<uint64_t> _residentSizePeak{0};
