@@ -231,7 +231,7 @@ void nativePathNamespace(const std::string& base, ComponentVolume config) {
 	thread->_dead = true; capabilities = 97;
 	check(process.readonlyFilesystemCapabilities(thread, retained, capabilities) == -ESRCH && capabilities == 97,
 		"dead Thread cannot negotiate namespace capabilities");
-	thread->_dead = false; process._pendingExecAttempts.emplace(1, 0);
+	thread->_dead = false; process._pendingExecAttempts.emplace(1, nullptr);
 	check(process.readonlyFilesystemPathStatDispatch(thread, retained, "/x", PathFinalSymlink::Follow, route, output) == -EBUSY,
 		"pending image replacement refuses namespace routing");
 	process._pendingExecAttempts.clear();
@@ -662,7 +662,7 @@ void readonlyTransportRefusals(const std::string& base, ComponentVolume config) 
 	auto stranger = std::make_shared<Thread>();
 	check(process.readonlyFilesystemStatus(stranger) == -ESRCH,
 		"an unregistered Thread cannot name an attached Process transport");
-	process._pendingExecAttempts.emplace(1, 0);
+	process._pendingExecAttempts.emplace(1, nullptr);
 	check(process.readonlyFilesystemStatus(thread) == -EBUSY,
 		"pending exec refuses transport before any startup-origin decision");
 	process._pendingExecAttempts.clear();
@@ -716,7 +716,7 @@ void readonlyClassification(const std::string& base, ComponentVolume config) {
 	check(process.readonlyFilesystemClassify(stranger, file.fd(), route) == -ESRCH &&
 		process.readonlyFilesystemClassify({}, file.fd(), route) == -ESRCH,
 		"native classification still requires the actual registered live Thread");
-	process._pendingExecAttempts.emplace(1, 0);
+	process._pendingExecAttempts.emplace(1, nullptr);
 	check(process.readonlyFilesystemClassify(thread, file.fd(), route) == -EBUSY,
 		"native classification does not override pending image admission");
 	process._pendingExecAttempts.clear();
@@ -1041,7 +1041,7 @@ void nativePipePublicationAndRetirement(const std::string& base, ComponentVolume
 			"development attachment alone cannot activate server-created ordinary pipe routing");
 		check(process.createNativePipe({}, reader, writer) == -ESRCH,
 			"native pipe creation requires its exact live Thread");
-		process._pendingExecAttempts.emplace(1, 0);
+		process._pendingExecAttempts.emplace(1, nullptr);
 		check(process.createNativePipe(thread, reader, writer) == -EBUSY,
 			"a pending image replacement prevents new ordinary pipe publication");
 		process._pendingExecAttempts.clear(); process.lifetimeWriter.reset();
@@ -1499,7 +1499,7 @@ void coherentRetry(const std::string& base, ComponentVolume config) {
 			std::unique_lock lock(process._rwlock);
 			if (variant == 0) process._dead = true;
 			if (variant == 1) process._activeExecAttempt = 1;
-			if (variant == 2) process._pendingExecAttempts.emplace(1, 0);
+			if (variant == 2) process._pendingExecAttempts.emplace(1, nullptr);
 			if (variant == 3) process._threads.erase(thread->nsid());
 			if (variant == 4) process._dtapeTask = nullptr;
 		}
@@ -1724,7 +1724,7 @@ void forkRefusalAndCancellation(const std::string& base, ComponentVolume config)
 	check(parent->tryCaptureForkCredentials(captured) == -EAGAIN && !captured,
 		"task credential contention refuses coherently without waiting inside the Process lock");
 	pthread_mutex_unlock(&task.value.xnu_task.lock);
-	parent->_pendingExecAttempts.emplace(1, 0);
+	parent->_pendingExecAttempts.emplace(1, nullptr);
 	check(parent->tryCaptureForkCredentials(captured) == -EBUSY && !captured,
 		"managed fork preparation refuses an unresolved exec checkout");
 	parent->_pendingExecAttempts.clear();
@@ -1785,11 +1785,11 @@ void successfulExecFilesystem(const std::string& base, ComponentVolume config) {
 	std::vector<uint8_t> bytes;
 	RecordedStatus status{};
 	okay(process.developmentFilesystemReadSequential(thread, kept, 2, bytes), "exec cursor before checkout");
-	process._lastExecAttempt = 1; process._pendingExecAttempts.emplace(1, 0);
+	process._lastExecAttempt = 1; process._pendingExecAttempts.emplace(1, nullptr);
 	process.noteExecFailed(1);
 	check(process.closeOnExec(flagged) && readHandle(process, thread, flagged) == "FLAGGED",
 		"returning exec failure preserves the existing CLOEXEC entry");
-	process._lastExecAttempt = 2; process._pendingExecAttempts.emplace(2, 0);
+	process._lastExecAttempt = 2; process._pendingExecAttempts.emplace(2, nullptr);
 	DevelopmentHandle cancelledCwd;
 	check(process.cancelExecCheckout(process.eternalID(), 2) == 0 && process.closeOnExec(flagged) &&
 		process.developmentFilesystemOpen(thread, "data", DataAccess::Read, false, cancelledCwd) == 0 &&
@@ -1936,7 +1936,7 @@ void imageAndAdmissionSequences(const std::string& base) {
 	{
 		std::unique_lock lock(process._rwlock);
 		++process._lastExecAttempt;
-		process._pendingExecAttempts.emplace(process._lastExecAttempt, 0);
+		process._pendingExecAttempts.emplace(process._lastExecAttempt, nullptr);
 	}
 	check(process._filesystemPublicationStatusLocked(before) == -EBUSY,
 		"pending checkout still blocks an already admitted operation");

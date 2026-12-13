@@ -57,7 +57,7 @@ public:
 	bool _csMayRegister = false;
 	unsigned execNotifications = 0;
 	std::shared_ptr<Filesystem::ReadableObject> _activeExecImage;
-	std::unordered_map<uint64_t, unsigned> _pendingExecAttempts;
+	std::unordered_map<ExecAttemptID, std::shared_ptr<const Filesystem::ReadableObject>> _pendingExecAttempts;
 	std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
 	std::vector<uint32_t> _groups;
 

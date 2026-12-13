@@ -702,7 +702,7 @@ void refusedReadSubmission(const std::string& base, ComponentVolume config) {
 				if (selection == 2 || selection == 5 || selection == 6) thread->_dead = true;
 				if (selection == 3) ++process->_execImageSequence;
 				if (selection == 4 || selection == 5 || selection == 6) ++process->_lastExecAttempt;
-				if (selection == 5 || selection == 6) process->_pendingExecAttempts.emplace(1, 1);
+				if (selection == 5 || selection == 6) process->_pendingExecAttempts.emplace(1, nullptr);
 				if (selection == 6) process->_dead = true;
 			}
 			size_t transferred = 97; int result = 99; bool compatibilityFailure = false;
@@ -835,7 +835,7 @@ void countedReadDelivery(const std::string& base, ComponentVolume config) {
 		prepared.wait();
 		if (invalidation == 0) { std::unique_lock lock(thread->_rwlock); thread->_dead = true; }
 		if (invalidation == 1) { std::unique_lock lock(process->_rwlock); ++process->_lastExecAttempt; }
-		if (invalidation == 2) { std::unique_lock lock(process->_rwlock); process->_pendingExecAttempts.emplace(1, 1); }
+		if (invalidation == 2) { std::unique_lock lock(process->_rwlock); process->_pendingExecAttempts.emplace(1, nullptr); }
 		prepared.release(); caller.join();
 		if (invalidation == 0) { std::unique_lock lock(thread->_rwlock); thread->_dead = false; }
 		if (invalidation == 1) { std::unique_lock lock(process->_rwlock); --process->_lastExecAttempt; }
@@ -1190,7 +1190,7 @@ void refusedDirectorySubmission(const std::string& base, ComponentVolume config)
 			if (selection == 2 || selection == 5 || selection == 6 || selection == 9) thread->_dead = true;
 			if (selection == 3 || selection == 8) ++process->_execImageSequence;
 			if (selection == 4 || selection == 5 || selection == 6) ++process->_lastExecAttempt;
-			if (selection == 5 || selection == 6) process->_pendingExecAttempts.emplace(1, 1);
+			if (selection == 5 || selection == 6) process->_pendingExecAttempts.emplace(1, nullptr);
 			if (selection == 6) process->_dead = true;
 			if (selection >= 7 && selection <= 9) process->_architecture = Process::Architecture::i386;
 		}
@@ -1664,7 +1664,7 @@ void ownershipAndAdmission(const std::string& base, ComponentVolume config) {
 	check(creation == -ESRCH && same(published, prior) && nativeStat(fixture.root.fd(), "late").st_size == 0 && authority.state() == ComponentState::ActiveDevelopment,
 		"late Thread death refuses description publication without claiming committed creation was rolled back");
 	okay(process.developmentFilesystemOpen(other, "late", DataAccess::ReadWrite, false, handle), "open committed late create");
-	{ std::unique_lock lock(process._rwlock); process._pendingExecAttempts.emplace(1, 1); }
+	{ std::unique_lock lock(process._rwlock); process._pendingExecAttempts.emplace(1, nullptr); }
 	refused = process.developmentFilesystemWriteSequential(other, handle, bytes("x")); position = 777;
 	check(refused.error == -EBUSY && !refused.authorityState && !refused.nativeAttempted &&
 		process.developmentFilesystemSeek(other, handle, 0, SeekOrigin::Begin, position) == -EBUSY && position == 777,
