@@ -4,6 +4,8 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/thread.hpp>
 #include <darlingserver/retained-image-memory.hpp>
+#include <darlingserver/readable-object.hpp>
+#include <darlingserver/filesystem-authority.hpp>
 #include <darlingserver/duct-tape/credentials.h>
 #include <algorithm>
 #include <cerrno>
@@ -173,6 +175,67 @@ public:
 		std::weak_ptr<const void> attempt;
 		std::weak_ptr<BlockingCancellationDomain> domain;
 	};
+
+	struct PendingExecObservation {
+		uint64_t imageSequence = 0, execSequence = 0;
+		uint64_t sourceDevice = 0, sourceInode = 0, sourceSize = 0;
+		std::array<uint8_t, 32> sourceDigest{};
+		bool credentialPlan = false, startupBound = false;
+		std::weak_ptr<const void> attempt;
+		std::weak_ptr<BlockingCancellationDomain> domain;
+	};
+
+	// Inspect the exact already-issued checkout after its real Bind completed.
+	// This test-only observation creates no preparation, admission or owner.
+	static int observePendingExec(Process& process, const std::shared_ptr<Thread>& thread,
+		uint64_t processIdentity, uint64_t attempt, PendingExecObservation& output) {
+		PendingExecObservation candidate;
+		std::shared_ptr<const Filesystem::ReadableObject> image;
+		{
+			std::shared_lock lock(process._rwlock);
+			if (process._dead || !process._dtapeTask || !thread) return -ESRCH;
+			auto main = process._threads.find(process.nsid());
+			if (process.eternalID() != processIdentity || main == process._threads.end() ||
+				main->second.lock() != thread || thread->nsid() != process.nsid()) return -ESRCH;
+			if (!process._hasSelectedStartupFilesystemLocked() || !process._replacementImageMemoryCapture)
+				return -EOPNOTSUPP;
+			const auto& selected = process._pendingSelectedExec;
+			auto pending = process._pendingExecAttempts.find(attempt);
+			if (!attempt || !selected || selected->attempt != attempt ||
+				selected->threadIdentity != thread->eternalID() || selected->thread.lock() != thread ||
+				selected->session != process._developmentFilesystem ||
+				selected->imageSequence != process._execImageSequence ||
+				selected->execSequence + 1 != attempt || process._lastExecAttempt != attempt ||
+				process._pendingExecAttempts.size() != 1 || pending == process._pendingExecAttempts.end() ||
+				!selected->image || pending->second != selected->image || !selected->executable ||
+				selected->executable->source() != selected->image || process._preparedExec ||
+				process._activeSelectedExec || process._activeExecAttempt || process._activeExecImage ||
+				process._execReplacementReady || !process._imageMemory ||
+				!process._imageMemory->matches(processIdentity, process._execImageSequence)) return -ESTALE;
+			if (selected->executable->policy() != Filesystem::ExecutablePrivilegePolicy::OrdinaryOnly)
+				return -EOPNOTSUPP;
+			if (int error = process._selectedExecStartupStatusLocked(*selected)) return error;
+			if (!selected->startup->environment || selected->startupAdmitted ||
+				selected->startup->disposition != dserver_exec_startup_ordinary_restore) return -ESTALE;
+			candidate.imageSequence = process._execImageSequence;
+			candidate.execSequence = process._lastExecAttempt;
+			candidate.sourceSize = selected->executable->payload().size;
+			candidate.sourceDigest = selected->executable->payload().digest;
+			candidate.credentialPlan = selected->credentialPlan.has_value();
+			candidate.startupBound = true;
+			candidate.attempt = selected;
+			candidate.domain = selected->blockingDomain;
+			image = selected->image;
+		}
+		struct stat metadata{};
+		if (fstat(image->descriptor(), &metadata)) return -errno;
+		if (!S_ISREG(metadata.st_mode) || metadata.st_size <= 0) return -EINVAL;
+		if (static_cast<uint64_t>(metadata.st_size) != candidate.sourceSize) return -ESTALE;
+		candidate.sourceDevice = static_cast<uint64_t>(metadata.st_dev);
+		candidate.sourceInode = static_cast<uint64_t>(metadata.st_ino);
+		output = std::move(candidate);
+		return 0;
+	}
 
 	// Read the already selected production attempt at the fixture's forwarding
 	// submission boundary. This creates no startup authority and retains no
