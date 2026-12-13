@@ -11,6 +11,7 @@ endif()
 option(DSERVER_TOOLS "Build darlingserver tools (for debugging)" OFF)
 option(DSERVER_ASAN "Build darlingserver with ASAN" OFF)
 option(DSERVER_UBSAN "Build darlingserver with UBSAN" OFF)
+option(DSERVER_HOST_TESTS_IN_ALL "Include host tests in the default build" ON)
 
 if (DSERVER_TOOLS)
 	add_subdirectory(tools)
@@ -283,4 +284,10 @@ if (NOT "${DARLINGSERVER_INIT_PROCESS}" STREQUAL "")
 	)
 endif()
 
-add_subdirectory(tests)
+# Keep every test target and CTest entry available when a caller explicitly
+# builds only the host contracts needed by its selected validation profile.
+if (DSERVER_HOST_TESTS_IN_ALL)
+	add_subdirectory(tests)
+else()
+	add_subdirectory(tests EXCLUDE_FROM_ALL)
+endif()
