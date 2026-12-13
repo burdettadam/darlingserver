@@ -6,6 +6,7 @@
 #include <darlingserver/exec-standard-descriptors.hpp>
 #include <darlingserver/exec-standard-plan.hpp>
 #include <darlingserver/filesystem-process-state.hpp>
+#include <darlingserver/native-null.hpp>
 #include <darlingserver/native-pipe.hpp>
 #include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/supervisor-standard-observation.hpp>
@@ -16,6 +17,7 @@
 #include <fcntl.h>
 #include <memory>
 #include <optional>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
@@ -112,9 +114,34 @@ public:
 		std::shared_ptr<const Filesystem::ExecStandardDescriptors> standards,
 		std::shared_ptr<const SupervisorStandardObservation> supervisor, std::shared_ptr<FD> lifetime,
 		std::array<FD, 3> sources) {
-		return std::shared_ptr<const ExecStandardPlan>(new ExecStandardPlan(std::move(standards),
-			std::move(supervisor), std::move(lifetime), std::move(sources)));
+		std::shared_ptr<const ExecStandardPlan> result;
+		if (ExecStandardPlan::prepare(ExecStandardPlan::Mode::PreserveExisting, std::move(standards),
+			std::move(supervisor), std::move(lifetime), nullptr, std::move(sources), result)) std::abort();
+		return result;
 	}
+	static int preparePlan(ExecStandardPlan::Mode mode,
+		std::shared_ptr<const Filesystem::ExecStandardDescriptors> standards,
+		std::shared_ptr<const SupervisorStandardObservation> supervisor, std::shared_ptr<FD> lifetime,
+		std::shared_ptr<const NativeNull> nullDevice, std::array<FD, 3> sources,
+		std::shared_ptr<const ExecStandardPlan>& output) {
+		return ExecStandardPlan::prepare(mode, std::move(standards), std::move(supervisor),
+			std::move(lifetime), std::move(nullDevice), std::move(sources), output);
+	}
+	static void nullSlot(Filesystem::ExecStandardDescriptors& snapshot, size_t index,
+		const Filesystem::ExecStandardDescriptors::NativeObservation& observed,
+		const std::shared_ptr<const NativeNull>& owner) {
+		auto& slot = snapshot._slots[index];
+		slot = {};
+		slot.native = observed;
+		slot.kind = Filesystem::ExecStandardDescriptors::Kind::NativeNull;
+		slot.nativeNull = owner;
+		slot.access = NativePipe::readAccess | NativePipe::writeAccess;
+	}
+};
+
+class NativeNullFixture {
+public:
+	static int capture(std::shared_ptr<const NativeNull>& output) { return NativeNull::capture(output); }
 };
 
 // The phase controls do not run a native replacement. This fixture seeds the
@@ -257,6 +284,142 @@ static void supervisorPhaseControls() {
 	selected.admittedSupervisorLifetime.reset();
 	check(weakCapture.expired() && weakImage.expired(),
 		"retiring the phase receipt releases its owners without a capture-cache cycle");
+}
+
+// The builder owns real native resources; classification below still uses the
+// existing Process model. This does not install native standard slots, establish
+// descriptor-table quiescence, or admit a restricted startup transaction.
+static void repairDispositionControls(Process& process, const Process::PreparedExec& selected,
+	const Filesystem::ExecStandardDescriptors::Observation& admitted,
+	const std::shared_ptr<NativePipe>& pipe, const FD& reader, const FD& writer) {
+	using Mode = ExecStandardPlan::Mode;
+	auto sources = [&] {
+		std::array<FD, 3> result;
+		result[0] = FD(fcntl(reader.fd(), F_DUPFD_CLOEXEC, 3));
+		result[1] = FD(fcntl(writer.fd(), F_DUPFD_CLOEXEC, 3));
+		if (result[0].fd() < 3 || result[1].fd() < 3) std::abort();
+		return result;
+	};
+	std::shared_ptr<const NativeNull> nullDevice;
+	check(NativeNullFixture::capture(nullDevice) == 0 && bool(nullDevice),
+		"repair preparation uses an actual privately captured native null owner");
+	std::weak_ptr<const NativeNull> weakNull = nullDevice;
+	const int readerFlags = fcntl(reader.fd(), F_GETFL), writerFlags = fcntl(writer.fd(), F_GETFL);
+	std::shared_ptr<const ExecStandardPlan> repair;
+	check(Process::preparePlan(Mode::RepairClosed, selected.admittedStandardDescriptors,
+		selected.admittedSupervisorStandards, process._pidfd, nullDevice, sources(), repair) == 0 &&
+		repair && repair->status() == 0 && repair->mode() == Mode::RepairClosed &&
+		repair->repairMask() == 4 && repair->openMask() == 7 &&
+		repair->matches(selected.admittedStandardDescriptors, selected.admittedSupervisorStandards, process._pidfd),
+		"repair owns the exact phase inputs and fills only the originally closed slot");
+	check(selected.standardPlan->mode() == Mode::PreserveExisting && selected.standardPlan->repairMask() == 0 &&
+		selected.standardPlan->openMask() == 3 && fcntl(reader.fd(), F_GETFL) == readerFlags &&
+		fcntl(writer.fd(), F_GETFL) == writerFlags,
+		"repair preparation preserves the ordinary plan and existing pipe status flags");
+	std::array<FD, 3> reply;
+	check(repair->duplicate(reply) == 0 && reply[0].fd() >= 3 && reply[1].fd() >= 3 && reply[2].fd() >= 3 &&
+		(fcntl(reply[0].fd(), F_GETFD) & FD_CLOEXEC) && (fcntl(reply[1].fd(), F_GETFD) & FD_CLOEXEC) &&
+		(fcntl(reply[2].fd(), F_GETFD) & FD_CLOEXEC),
+		"repair replies keep every owned alias private and close-on-exec");
+	char byte = 'n';
+	struct stat metadata{};
+	check(read(reply[2].fd(), &byte, 1) == 0 && write(reply[2].fd(), &byte, 1) == 1 &&
+		fstat(reply[2].fd(), &metadata) == 0 && nullDevice->matches(metadata.st_dev, metadata.st_ino,
+			metadata.st_mode, metadata.st_rdev, fcntl(reply[2].fd(), F_GETFL)),
+		"the repaired alias reads EOF and discards writes on the captured null node");
+	check(fcntl(reply[1].fd(), F_SETFL, writerFlags | O_NONBLOCK) == 0 &&
+		(fcntl(writer.fd(), F_GETFL) & O_NONBLOCK) && fcntl(reader.fd(), F_GETFL) == readerFlags &&
+		fcntl(reply[1].fd(), F_SETFL, writerFlags) == 0,
+		"repair retains the existing writer OFD without changing the reader or reopening the pipe");
+	Filesystem::ExecStandardDescriptors::Observation observed;
+	check(Filesystem::ExecStandardDescriptors::observe(reply, {}, observed) == 0,
+		"the repaired reply is independently inspected through real fstat and flag queries");
+	auto confirmation = Process::pipeSnapshot(selected.session, process.eternalID(),
+		process._execImageSequence, selected.attempt, admitted, pipe);
+	Process::nullSlot(*confirmation, 2, observed.slots[2], nullDevice);
+	check(repair->matchesConfirmedSlots(*confirmation),
+		"matching repaired metadata and exact null owner satisfy the pure slot comparison");
+	std::shared_ptr<const NativeNull> anotherNull;
+	check(NativeNullFixture::capture(anotherNull) == 0,
+		"the owner-substitution control captures a second real null resource");
+	Process::nullSlot(*confirmation, 2, observed.slots[2], anotherNull);
+	check(!repair->matchesConfirmedSlots(*confirmation),
+		"the same native null node cannot substitute a different issued owner");
+	auto changed = observed.slots[2];
+	changed.statusFlags ^= O_NONBLOCK;
+	Process::nullSlot(*confirmation, 2, changed, nullDevice);
+	check(!repair->matchesConfirmedSlots(*confirmation), "repaired status flags must match the prepared source");
+	changed = observed.slots[2];
+	changed.descriptorFlags = DSERVER_EXEC_STANDARD_CLOEXEC;
+	Process::nullSlot(*confirmation, 2, changed, nullDevice);
+	check(!repair->matchesConfirmedSlots(*confirmation), "a repaired guest alias cannot retain close-on-exec");
+	Process::nullSlot(*confirmation, 2, observed.slots[2], nullDevice);
+	Process::changeSlot(*confirmation, 0, Filesystem::ExecStandardDescriptors::Kind::UnsupportedNative, 0);
+	check(!repair->matchesConfirmedSlots(*confirmation), "repair cannot replace the provenance of an existing open slot");
+	confirmation.reset();
+	anotherNull.reset();
+
+	for (unsigned variant = 0; variant < 4; ++variant) {
+		auto transferred = sources();
+		const int first = transferred[0].fd(), second = transferred[1].fd();
+		std::shared_ptr<const ExecStandardPlan> output = variant == 3 ? repair : nullptr;
+		const auto original = output;
+		const Mode mode = variant == 0 ? Mode::PreserveExisting :
+			(variant == 2 ? static_cast<Mode>(99) : Mode::RepairClosed);
+		const int expected = variant == 1 ? -EPROTO : (variant == 3 ? -EBUSY : -EINVAL);
+		check(Process::preparePlan(mode, selected.admittedStandardDescriptors, selected.admittedSupervisorStandards,
+			process._pidfd, variant == 1 ? nullptr : nullDevice, std::move(transferred), output) == expected &&
+			output == original && fcntl(first, F_GETFD) == -1 && errno == EBADF &&
+			fcntl(second, F_GETFD) == -1 && errno == EBADF,
+			"invalid mode/owner or occupied output refuses atomically and retires transferred sources");
+	}
+
+	std::array<FD, 3> closed;
+	Filesystem::ExecStandardDescriptors::Observation closedObserved;
+	check(Filesystem::ExecStandardDescriptors::observe(closed, {}, closedObserved) == 0,
+		"partial-repair control observes three absent source descriptors");
+	auto closedSnapshot = Process::pipeSnapshot(selected.session, process.eternalID(),
+		process._execImageSequence, selected.attempt, closedObserved, pipe);
+	// Bound descriptor pressure to this single-threaded fixture after the native
+	// supervisor has joined. One free slot permits the first duplicate only.
+	// The partial-prepare control borrows that receipt as component scaffolding;
+	// it does not claim the closed snapshot passed a selected exec phase.
+	struct rlimit originalLimit{};
+	check(getrlimit(RLIMIT_NOFILE, &originalLimit) == 0, "partial-duplicate control reads its native descriptor limit");
+	auto limited = originalLimit;
+	if (limited.rlim_cur > 64) limited.rlim_cur = 64;
+	check(setrlimit(RLIMIT_NOFILE, &limited) == 0, "partial-duplicate control bounds only its own descriptor table");
+	std::array<FD, 64> fillers;
+	size_t filled = 0;
+	for (; filled < fillers.size(); ++filled) {
+		const int descriptor = fcntl(reader.fd(), F_DUPFD_CLOEXEC, 3);
+		if (descriptor < 0) break;
+		fillers[filled] = FD(descriptor);
+	}
+	check(filled > 0 && filled < fillers.size() && errno == EMFILE,
+		"partial-duplicate control reaches actual bounded descriptor exhaustion");
+	const int available = fillers[--filled].fd();
+	fillers[filled] = FD();
+	std::array<FD, 3> failedReply;
+	const int duplicateError = repair->duplicate(failedReply);
+	const bool duplicateRetired = fcntl(available, F_GETFD) == -1 && errno == EBADF;
+	std::shared_ptr<const ExecStandardPlan> failedPlan;
+	const int prepareError = Process::preparePlan(Mode::RepairClosed, closedSnapshot,
+		selected.admittedSupervisorStandards, process._pidfd, nullDevice, {}, failedPlan);
+	const bool prepareRetired = fcntl(available, F_GETFD) == -1 && errno == EBADF;
+	for (auto& filler : fillers) filler = FD();
+	check(setrlimit(RLIMIT_NOFILE, &originalLimit) == 0 && duplicateError == -EMFILE && duplicateRetired &&
+		failedReply[0].fd() == -1 && failedReply[1].fd() == -1 && failedReply[2].fd() == -1,
+		"a later real duplication failure retires partial aliases and leaves every output empty");
+	FD nullProbe;
+	check(prepareError == -EMFILE && prepareRetired && !failedPlan &&
+		nullDevice->duplicate(nullProbe) == 0 && read(nullProbe.fd(), &byte, 1) == 0,
+		"a later repair failure retires partial null aliases without replacing output or consuming its owner");
+	nullDevice.reset();
+	check(!weakNull.expired(), "the repair plan retains its exact null owner after caller references retire");
+	repair.reset();
+	check(weakNull.expired() && read(reply[2].fd(), &byte, 1) == 0 && write(reply[2].fd(), &byte, 1) == 1,
+		"plan retirement releases the null owner while already-issued reply aliases remain valid");
 }
 
 static void standardDispositionControls() {
@@ -409,6 +572,7 @@ static void standardDispositionControls() {
 		"accepted phase repeats reuse their separate receipts after the supervisor exits");
 	check(process._selectedExecStandardPlanStatusLocked(selected, true) == 0,
 		"all refusal controls preserve the accepted plan and Confirm state");
+	repairDispositionControls(process, selected, observed, pipe, reader, writer);
 	for (auto& descriptor : reply) descriptor = FD();
 	writer = FD();
 	check(fcntl(reader.fd(), F_SETFL, O_NONBLOCK) == 0, "retirement control uses a nonblocking pipe reader");

@@ -52,6 +52,8 @@ target_include_directories(dserver_credential_pairs_test BEFORE PRIVATE ${host}/
 target_compile_options(dserver_credential_pairs_test PRIVATE -std=gnu11)
 set_tests_properties(darlingserver_credential_pairs PROPERTIES TIMEOUT 25)
 add_test(NAME darlingserver_credential_taint COMMAND dserver_task_credentials_test taint)
+add_test(NAME darlingserver_credential_exec_plans COMMAND dserver_task_credentials_test exec-plans)
+set_tests_properties(darlingserver_credential_exec_plans PROPERTIES TIMEOUT 20)
 add_test(NAME darlingserver_credential_token_readers COMMAND dserver_task_credentials_test readers)
 set_tests_properties(darlingserver_credential_token_readers PROPERTIES TIMEOUT 25)
 

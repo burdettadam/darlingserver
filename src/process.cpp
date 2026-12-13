@@ -963,7 +963,7 @@ int DarlingServer::Process::_selectedExecStandardPlanStatusLocked(const Prepared
 		confirmation->lifetime != selected.admittedSupervisorLifetime ||
 		!confirmation->standards->matches(selected.session, eternalID(), selected.session->attachment,
 			_execImageSequence, selected.attempt) ||
-		!confirmation->standards->sameObservation(*plan->standards()) ||
+		!plan->matchesConfirmedSlots(*confirmation->standards) ||
 		!confirmation->supervisor->matches(_replacementImageMemoryCapture, _imageMemory,
 			{3, id(), eternalID(), _execImageSequence, selected.attempt, dserver_exec_startup_confirm, 0}))
 		return -ESTALE;
@@ -1559,9 +1559,10 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 				observed.specialDevice = static_cast<dev_t>(native.specialDevice);
 			}
 			if (phase == dserver_exec_startup_admit && work->dispositionEnabled) {
-				work->plan = work->expectedPlan ? work->expectedPlan :
-					std::shared_ptr<const ExecStandardPlan>(new ExecStandardPlan(work->standards,
-						work->supervisorStandards, work->lifetime, std::move(work->standardInputs)));
+				if (work->expectedPlan) work->plan = work->expectedPlan;
+				else if ((work->error = ExecStandardPlan::prepare(ExecStandardPlan::Mode::PreserveExisting,
+					work->standards, work->supervisorStandards, work->lifetime, nullptr,
+					std::move(work->standardInputs), work->plan))) return;
 				// These exact received objects retain OFD state. The plan's
 				// table classification is validated before any output is sent.
 				work->error = work->plan->duplicate(work->replyPlanDescriptors);
@@ -1621,7 +1622,7 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 			outputPlanMask = result->plan->openMask();
 		} else if (phase == dserver_exec_startup_confirm) {
 			if (!result->expectedPlan ||
-				!result->expectedPlan->standards()->sameObservation(*result->standards)) return -ESTALE;
+				!result->expectedPlan->matchesConfirmedSlots(*result->standards)) return -ESTALE;
 			if (!result->expectedConfirmation && (!result->confirmation ||
 				!result->confirmation->supervisor)) return -EPROTO;
 		}

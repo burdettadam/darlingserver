@@ -606,6 +606,128 @@ static void test_taint_lifecycle(void) {
 	pthread_mutex_destroy(&parent.xnu_task.lock);
 }
 
+// These are real plan/apply operations on the existing host task container.
+// Seeding distinct IDs does not supply executable provenance or qualify a
+// privileged guest transition; Process must establish that authority separately.
+static void exec_plan_task(dtape_task_t* task, bool tainted) {
+	prepare_task(task, 120);
+	task->credentials = (dtape_credentials_t){501, 502, 503, 20, 21, 22};
+	task->credentials_tainted = tainted;
+	task->xnu_task.sec_token = (security_token_t){{502, 21}};
+	task->xnu_task.audit_token = (audit_token_t){{777, 502, 21, 501, 20, 120, 888, 999}};
+}
+
+static void check_exec_plan_refusal(dtape_task_t* task, const dtape_exec_credential_plan_t* plan,
+	const char* label) {
+	const dtape_credentials_t before = task->credentials;
+	const security_token_t security = task->xnu_task.sec_token;
+	const audit_token_t audit = task->xnu_task.audit_token;
+	const bool tainted = task->credentials_tainted;
+	const unsigned notifications = task->notifications;
+	bool publish = true;
+	CHECK(!dtape_task_apply_exec_credentials_locked(task, plan, &publish) && !publish &&
+		equal_credentials(&task->credentials, &before) && task->credentials_tainted == tainted &&
+		memcmp(&security, &task->xnu_task.sec_token, sizeof(security)) == 0 &&
+		memcmp(&audit, &task->xnu_task.audit_token, sizeof(audit)) == 0 &&
+		task->notifications == notifications, label);
+}
+
+static void test_exec_plans(void) {
+	const struct {
+		const char* name;
+		uint32_t mode;
+		dtape_exec_credential_policy_t policy;
+		dtape_credentials_t after;
+	} accepted[] = {
+		{"ordinary", 0755, dtape_exec_credential_policy_ordinary, {501, 502, 502, 20, 21, 21}},
+		{"setuid", 04755, dtape_exec_credential_policy_trusted_set_id, {501, 0, 0, 20, 21, 21}},
+		{"setgid", 02755, dtape_exec_credential_policy_trusted_set_id, {501, 502, 502, 20, 80, 80}},
+		{"setuid+setgid", 06755, dtape_exec_credential_policy_trusted_set_id, {501, 0, 0, 20, 80, 80}},
+	};
+	for (size_t index = 0; index < sizeof(accepted) / sizeof(accepted[0]); ++index) {
+		dtape_task_t task;
+		exec_plan_task(&task, index == 0);
+		const dtape_credentials_t before = task.credentials;
+		const security_token_t security = task.xnu_task.sec_token;
+		const audit_token_t audit = task.xnu_task.audit_token;
+		dtape_exec_credential_plan_t plan = {0};
+		char label[128];
+		task_lock(&task.xnu_task);
+		snprintf(label, sizeof(label), "%s planning preserves six IDs, saved IDs, tokens and taint", accepted[index].name);
+		CHECK(dtape_task_plan_exec_credentials_locked(&task, 0, 80, accepted[index].mode,
+			accepted[index].policy, &plan) && equal_credentials(&task.credentials, &before) &&
+			equal_credentials(&plan.before, &before) && plan.before_tainted == (index == 0) &&
+			task.credentials_tainted == (index == 0) && task.notifications == 0 &&
+			memcmp(&security, &task.xnu_task.sec_token, sizeof(security)) == 0 &&
+			memcmp(&audit, &task.xnu_task.audit_token, sizeof(audit)) == 0, label);
+		bool publish = false;
+		snprintf(label, sizeof(label), "%s apply commits resulting effective/saved IDs and preserves real IDs", accepted[index].name);
+		CHECK(dtape_task_apply_exec_credentials_locked(&task, &plan, &publish) &&
+			equal_credentials(&task.credentials, &accepted[index].after) &&
+			task.credentials_tainted && publish == (index != 0), label);
+		snprintf(label, sizeof(label), "%s apply aligns tokens without publishing under the task lock", accepted[index].name);
+		CHECK(credential_tokens_match(&task) && task.xnu_task.audit_token.val[0] == 777 &&
+			task.xnu_task.audit_token.val[6] == 888 && task.xnu_task.audit_token.val[7] == 999 &&
+			task.notifications == 0, label);
+		task_unlock(&task.xnu_task);
+		if (publish) dtape_task_publish_credentials(&task);
+		snprintf(label, sizeof(label), "%s publication runs after unlock only when token IDs changed", accepted[index].name);
+		CHECK(task.notifications == (index != 0), label);
+		pthread_mutex_destroy(&task.xnu_task.lock);
+	}
+
+	const char* stale_names[] = {"real UID", "effective UID", "saved UID", "real GID", "effective GID", "saved GID", "taint"};
+	for (size_t index = 0; index < sizeof(stale_names) / sizeof(stale_names[0]); ++index) {
+		dtape_task_t task;
+		exec_plan_task(&task, false);
+		dtape_exec_credential_plan_t plan;
+		task_lock(&task.xnu_task);
+		if (!dtape_task_plan_exec_credentials_locked(&task, 0, 80, 06755,
+			dtape_exec_credential_policy_trusted_set_id, &plan)) abort();
+		uint32_t* ids[] = {&task.credentials.real_uid, &task.credentials.effective_uid,
+			&task.credentials.saved_uid, &task.credentials.real_gid, &task.credentials.effective_gid,
+			&task.credentials.saved_gid};
+		if (index < 6) ++*ids[index]; else task.credentials_tainted = true;
+		char label[128];
+		snprintf(label, sizeof(label), "stale %s refuses without changing task state or publishing", stale_names[index]);
+		check_exec_plan_refusal(&task, &plan, label);
+		task_unlock(&task.xnu_task);
+		pthread_mutex_destroy(&task.xnu_task.lock);
+	}
+
+	dtape_task_t task;
+	exec_plan_task(&task, false);
+	const struct {
+		const char* name;
+		uint32_t uid, gid, mode;
+		dtape_exec_credential_policy_t policy;
+	} invalid[] = {
+		{"invalid owner", UINT32_MAX, 80, 06755, dtape_exec_credential_policy_trusted_set_id},
+		{"invalid group", 0, UINT32_MAX, 06755, dtape_exec_credential_policy_trusted_set_id},
+		{"non-permission mode bits", 0, 80, 0100755, dtape_exec_credential_policy_trusted_set_id},
+		{"ordinary setuid", 0, 80, 04755, dtape_exec_credential_policy_ordinary},
+		{"ordinary setgid", 0, 80, 02755, dtape_exec_credential_policy_ordinary},
+		{"unknown policy", 0, 80, 0755, (dtape_exec_credential_policy_t)99},
+	};
+	task_lock(&task.xnu_task);
+	for (size_t index = 0; index < sizeof(invalid) / sizeof(invalid[0]); ++index) {
+		dtape_exec_credential_plan_t output;
+		memset(&output, 0xa5, sizeof(output));
+		unsigned char before[sizeof(output)];
+		memcpy(before, &output, sizeof(output));
+		char label[128];
+		snprintf(label, sizeof(label), "%s planning refuses without replacing its output", invalid[index].name);
+		CHECK(!dtape_task_plan_exec_credentials_locked(&task, invalid[index].uid, invalid[index].gid,
+			invalid[index].mode, invalid[index].policy, &output) && memcmp(before, &output, sizeof(output)) == 0, label);
+		const dtape_exec_credential_plan_t plan = {task.credentials, invalid[index].uid, invalid[index].gid,
+			invalid[index].mode, invalid[index].policy, task.credentials_tainted};
+		snprintf(label, sizeof(label), "%s apply refuses without changing task state or publishing", invalid[index].name);
+		check_exec_plan_refusal(&task, &plan, label);
+	}
+	task_unlock(&task.xnu_task);
+	pthread_mutex_destroy(&task.xnu_task.lock);
+}
+
 int main(int argc, char** argv) {
 	if (argc > 1 && strcmp(argv[1], "operations") == 0) {
 		test_typed_operations();
@@ -618,6 +740,9 @@ int main(int argc, char** argv) {
 	} else if (argc > 1 && strcmp(argv[1], "taint") == 0) {
 		test_taint_changes();
 		test_taint_lifecycle();
+	} else if (argc > 1 && strcmp(argv[1], "exec-plans") == 0) {
+		alarm(20);
+		test_exec_plans();
 	} else {
 		test_initial_and_legacy_state();
 		test_task_copy_and_exec_state();
