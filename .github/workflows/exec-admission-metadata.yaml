@@ -1,0 +1,37 @@
+name: Focused guest exec admission metadata controls
+
+on:
+  push:
+    branches: [work/sudo-exec-admission-metadata-20261213]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: >-
+      github.repository == 'burdettadam/darlingserver' &&
+      github.event.repository.private == false &&
+      github.ref == 'refs/heads/work/sudo-exec-admission-metadata-20261213'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Compile actual admission header and exercise bounded identities
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code
+          git diff --cached --exit-code
+          mkdir -p "$RUNNER_TEMP/exec-admission"
+          g++ -std=c++17 -O1 -Wall -Wextra -Iinclude -Iinternal-include -Iduct-tape/include \
+            tests/host/exec_admission_metadata_smoke.cpp \
+            -o "$RUNNER_TEMP/exec-admission/metadata-smoke"
+          timeout -s KILL 15 "$RUNNER_TEMP/exec-admission/metadata-smoke"
+      - name: Record qualification limit
+        if: always()
+        run: |
+          printf '%s\n' 'Header and pure metadata controls only. No guest VM, set-ID transition or sudo qualification.' >> "$GITHUB_STEP_SUMMARY"
