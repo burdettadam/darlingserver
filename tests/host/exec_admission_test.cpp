@@ -611,6 +611,10 @@ int main() {
 		changed.before.*field ^= 1;
 		check(admission->status(17, 3, changed, admission->disposition()) == -ESTALE,
 			"each credential baseline member is fixed by admission");
+		auto reserved = plan;
+		reserved.before.*field = UINT32_MAX;
+		check(!ExecAdmission::prepare(17, 3, reserved),
+			"no reserved real, effective or saved UID/GID can create an admission");
 	}
 	for (unsigned field = 0; field < 5; ++field) {
 		auto changed = plan;
@@ -639,12 +643,20 @@ int main() {
 	}
 	auto restrictedPlan = plan;
 	restrictedPlan.policy = dtape_exec_credential_policy_trusted_set_id;
+	check(!ExecAdmission::prepare(17, 3, restrictedPlan),
+		"restricted policy cannot be issued for an ordinary-mode executable");
 	restrictedPlan.executable_mode |= 04000;
 	auto restricted = ExecAdmission::prepare(17, 3, restrictedPlan);
 	check(restricted && restricted->observers() == ExecAdmission::Observers::ResetBeforeCredentials &&
 		restricted->standardDescriptors() == ExecAdmission::StandardDescriptors::AuthoritativeSlots &&
 		restricted->status(17, 3, restrictedPlan, dserver_exec_startup_restricted) == -EOPNOTSUPP,
 		"a trusted-policy plan names missing requirements without activating them");
+	for (auto field : ids) {
+		auto malformed = restrictedPlan;
+		malformed.before.*field = UINT32_MAX;
+		check(!ExecAdmission::prepare(17, 3, malformed),
+			"restricted admission also refuses a reserved credential baseline");
+	}
 
 	Process process;
 	Process::PreparedExec selected;

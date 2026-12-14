@@ -43,8 +43,14 @@ private:
 public:
 	static std::optional<ExecAdmission> prepare(uint64_t processIdentity, uint64_t attempt,
 		const dtape_exec_credential_plan_t& credentials) noexcept {
-		if (!processIdentity || !attempt || credentials.executable_uid == std::numeric_limits<uint32_t>::max() ||
-			credentials.executable_gid == std::numeric_limits<uint32_t>::max() ||
+		constexpr auto reserved = std::numeric_limits<uint32_t>::max();
+		const auto& before = credentials.before;
+		// The reserved all-ones ID cannot be a published guest identity.
+		// Keep high unsigned (nonreserved) IDs valid.
+		if (!processIdentity || !attempt ||
+			before.real_uid == reserved || before.effective_uid == reserved || before.saved_uid == reserved ||
+			before.real_gid == reserved || before.effective_gid == reserved || before.saved_gid == reserved ||
+			credentials.executable_uid == reserved || credentials.executable_gid == reserved ||
 			(credentials.executable_mode & ~UINT32_C(07777))) return std::nullopt;
 		switch (credentials.policy) {
 			case dtape_exec_credential_policy_ordinary:
@@ -54,6 +60,10 @@ public:
 				return ExecAdmission(processIdentity, attempt, credentials, Observers::PreserveExisting,
 					StandardDescriptors::PreserveExisting, dserver_exec_startup_ordinary_restore);
 			case dtape_exec_credential_policy_trusted_set_id:
+				// A restricted set-ID disposition is meaningful only when the
+				// authority-selected executable actually carries set-ID metadata.
+				// This does not issue either native retirement guarantee.
+				if (!(credentials.executable_mode & 06000)) return std::nullopt;
 				return ExecAdmission(processIdentity, attempt, credentials, Observers::ResetBeforeCredentials,
 					StandardDescriptors::AuthoritativeSlots, dserver_exec_startup_restricted);
 			default: return std::nullopt;
