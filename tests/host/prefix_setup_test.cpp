@@ -282,6 +282,33 @@ static void testCopy() {
 }
 
 // Without root the owners cannot be given; the set-ID bits, which would name the copier, are dropped.
+static void testCopiedLinks() {
+	mkdirs("links");
+	mkdirs("links/lower");
+	mkdirs("links/lower/sub");
+	mkdirs("links/upper");
+	writeFile("links/lower/a", "installed", 04755, 2000);
+	for (const char* name : {"b", "sub/c", "local"}) {
+		CHECK(link(at("links/lower/a").c_str(), at(std::string("links/lower/") + name).c_str()) == 0,
+			"prepare installed hard links");
+	}
+	writeFile("links/upper/local", "mine", 0600, 3000);
+	int lower = openDir("links/lower"), upper = openDir("links/upper");
+	CHECK(copyTree(lower, upper, false), "copy installed links without owners");
+	struct stat a, b, c;
+	CHECK(lstatOk("links/upper/a", a) && lstatOk("links/upper/b", b) && lstatOk("links/upper/sub/c", c) &&
+		a.st_dev == b.st_dev && a.st_dev == c.st_dev && a.st_ino == b.st_ino && a.st_ino == c.st_ino &&
+		a.st_nlink == 3 && (a.st_mode & 07777) == 0755, "new names share one private copy with set-ID stripped");
+	writeFile("links/upper/sub/c", "updated", 0644, 4000);
+	CHECK(copyTree(lower, upper, false), "repeat the copy with edited links");
+	CHECK(readFile("links/upper/a") == "updated" && readFile("links/upper/b") == "updated",
+		"changes through a nested name survive and reach the other names");
+	CHECK(readFile("links/lower/a") == "installed" && readFile("links/upper/local") == "mine" &&
+		modeOf("links/upper/local") == 0600, "neither the lower file nor an existing newer file joins the copy");
+	close(lower);
+	close(upper);
+}
+
 static void testCopyWithoutOwners() {
 	mkdirs("n");
 	mkdirs("n/lower");
@@ -426,6 +453,7 @@ int main(int argc, char** argv) {
 	testMirror();
 	testCopy();
 	testCopyWithoutOwners();
+	testCopiedLinks();
 	testFill();
 	testUserDirs();
 
