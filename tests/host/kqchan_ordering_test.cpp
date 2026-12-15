@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <system_error>
@@ -100,6 +101,17 @@ struct Registry {
 static Registry& processRegistry() { static Registry registry; return registry; }
 
 // Required virtual functions outside the selected methods are explicit seams.
+// The real destructor removes an armed retry monitor. This fixture never
+// installs one. A monitor here is an error even if the destructor catches it.
+class Server {
+public:
+	static Server& sharedInstance() { static Server server; return server; }
+	void removeMonitor(std::shared_ptr<Monitor>) {
+		std::fputs("FAIL: unexpected retry monitor in ordering fixture\n", stderr);
+		std::abort();
+	}
+};
+
 uintptr_t Kqchan::_idForProcess() const { throw std::runtime_error("base ID called"); }
 void Kqchan::_processMessages() { throw std::runtime_error("monitor dispatch called"); }
 std::shared_ptr<Kqchan> Kqchan::sharedFromRoot() { throw std::runtime_error("base sharing called"); }

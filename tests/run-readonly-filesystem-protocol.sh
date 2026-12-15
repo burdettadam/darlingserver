@@ -141,7 +141,12 @@ if [ "${READONLY_PROTOCOL_PATH_QUERIES_ONLY:-0}" = 1 ]; then exit 0; fi
 # Keep their preexisting diagnostics separate from the generated native tests.
 # The extracted legacy callFromMessage acknowledgment write is unchanged;
 # retain its fortified-libc unused-result warning without failing this fixture.
-"$cxx" "$@" -Wno-reorder -Wno-unused-variable -Wno-unused-function -Wno-catch-value -Wno-error=unused-result \
+# Probe the positive form. GCC silently accepts unknown negative options,
+# while Clang rejects this GCC-specific option under -Werror.
+if "$cxx" -Werror -Wcatch-value -x c++ -fsyntax-only /dev/null >/dev/null 2>&1; then
+    set -- "$@" -Wno-catch-value
+fi
+"$cxx" "$@" -Wno-reorder -Wno-unused-variable -Wno-unused-function -Wno-error=unused-result \
     -DCALL_FROM_MESSAGE_INC=\""$work/call.inc"\" \
     "$root/tests/host/readonly_filesystem_registration_test.cpp" "$source_root/src/utility.cpp" \
     -o "$work/registration-test"

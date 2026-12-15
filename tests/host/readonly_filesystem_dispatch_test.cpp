@@ -5,7 +5,7 @@
 #include <darlingserver/utility.hpp>
 #include <darlingserver/filesystem-descriptor-lease.hpp>
 #include <darlingserver/filesystem-open-description.hpp>
-#include <darlingserver/filesystem-process-state.hpp>
+#include <darlingserver/filesystem-read-destination.hpp>
 #include <algorithm>
 #include <darlingserver/filesystem-path-resolver.hpp>
 #include <darlingserver/readonly-filesystem-protocol.h>
@@ -79,8 +79,9 @@ struct Server {
     static Server& sharedInstance() { static Server owner; return owner; }
     const StartupFilesystem& startupFilesystem() const { static StartupFilesystem startup; return startup; }
 };
-struct Thread;
-struct Process {
+class Thread;
+class Process {
+public:
     int statusCode = 0, openCode = 0, readCode = 0;
     int classifyCode = 0, seekCode = 0, describeCode = 0, flagsCode = 0, pipeCode = 0;
     int statCode = 0; unsigned statCalls = 0; bool malformedStat = false;
@@ -367,9 +368,10 @@ struct Process {
         return pipeCode;
     }
 };
-struct Call;
+class Call;
 static std::optional<Message> delivered;
-struct Thread {
+class Thread {
+public:
     std::shared_ptr<Process> owner;
     bool failDelivery = false;
     std::shared_ptr<Process> process() const { return owner; }
@@ -383,7 +385,8 @@ struct NullLog {
     NullLog& debug() { return *this; }
     template<class T> NullLog& operator<<(const T&) { return *this; }
 };
-struct Call {
+class Call {
+public:
     enum class Number { ReadonlyFilesystemStatus, ReadonlyFilesystemOpen, ReadonlyFilesystemReadAt,
         ReadonlyFilesystemClassify, ReadonlyFilesystemRead, ReadonlyFilesystemSeek,
         ReadonlyFilesystemDescribe, ReadonlyFilesystemSetFlags, NativePipeCreate, ReadonlyFilesystemOpenPolicy, ReadonlyFilesystemRegularStat, ReadonlyFilesystemRegularPathStat, ReadonlyFilesystemPathStat, ReadonlyFilesystemPathStatDispatch, ReadonlyFilesystemPathStatCwd, ReadonlyFilesystemCwd, ReadonlyFilesystemOpenCwd, ReadonlyFilesystemClassifyDispatch, ReadonlyFilesystemClassifyOwnedPipe, ReadonlyFilesystemReadGuest, ReadonlyFilesystemReadvGuest,

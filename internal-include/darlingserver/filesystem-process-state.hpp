@@ -4,6 +4,7 @@
 #include <darlingserver/filesystem-path-resolver.hpp>
 #include <darlingserver/filesystem-open-description.hpp>
 #include <darlingserver/filesystem-descriptor-lease.hpp>
+#include <darlingserver/filesystem-read-destination.hpp>
 #include <darlingserver/native-pipe.hpp>
 #include <darlingserver/native-null.hpp>
 #include <array>
@@ -17,11 +18,6 @@ class ReadonlyDescriptorLease;
 // All three fields must match the Process attachment that issued the handle.
 struct DevelopmentHandle {
 	uint64_t process = 0, attachment = 0, serial = 0;
-};
-
-// Captured request values, not native pointers or delivery acknowledgments.
-struct ReadDestination {
-	uint64_t address = 0, length = 0;
 };
 
 class ProcessState {
