@@ -363,21 +363,31 @@ bool copyDirectory(int lowerFd, int upperFd, const char* name, const struct stat
 			return failed("open", path);
 		}
 		created = now.st_uid == geteuid();
-		if (created && ((keepOwners && fchown(upper.get(), from.st_uid, from.st_gid) != 0) || fchmod(upper.get(), copiedMode(from.st_mode)) != 0)) {
+		if (created && keepOwners && (fchown(upper.get(), from.st_uid, from.st_gid) != 0 ||
+				fchmod(upper.get(), copiedMode(from.st_mode)) != 0)) {
 			return failed("set the owner and permissions of", path);
 		}
 	}
 
 	Fd lower(openat(lowerFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+	bool copied = true;
 	if (!lower.ok()) {
 		if (unreadableByCopier(errno)) {
 			skipped(path, "this user cannot read it");
-			return true;
+		} else {
+			copied = failed("read", path);
 		}
-		return failed("read", path);
+	} else {
+		copied = copyBelow(lower.get(), upper.get(), path);
 	}
-	if (!copyBelow(lower.get(), upper.get(), path)) {
-		return false;
+
+	// An ordinary copier needs the private mkdir mode until all children
+	// are in place. Never change permissions on an existing prefix directory.
+	if (created && !keepOwners && fchmod(upper.get(), copiedMode(from.st_mode)) != 0) {
+		return failed("set the permissions of", path);
+	}
+	if (!copied || !lower.ok()) {
+		return copied;
 	}
 
 	// The times last, as filling the directory changed them.
