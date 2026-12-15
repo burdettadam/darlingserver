@@ -6,8 +6,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <signal.h>
 #include <string>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace DarlingServer::PrefixSetup;
@@ -282,6 +285,38 @@ static void testCopy() {
 }
 
 // Without root the owners cannot be given; the set-ID bits, which would name the copier, are dropped.
+static void testInterruptedCopy() {
+	mkdirs("interrupted");
+	mkdirs("interrupted/lower");
+	mkdirs("interrupted/upper");
+	writeFile("interrupted/lower/data", "complete", 04755, 2000);
+	int lower = open(at("interrupted/lower").c_str(), O_RDONLY | O_DIRECTORY);
+	int upper = open(at("interrupted/upper").c_str(), O_RDONLY | O_DIRECTORY);
+	CHECK(lower >= 0 && upper >= 0, "open the interrupted copy fixture");
+	// Interrupt the writer after the first byte, before it can run any cleanup.
+	pid_t child = fork();
+	if (child == 0) {
+		const struct rlimit limit = { 1, 1 };
+		const struct rlimit noCore = { 0, 0 };
+		if (setrlimit(RLIMIT_CORE, &noCore) != 0 || signal(SIGXFSZ, SIG_DFL) == SIG_ERR ||
+			setrlimit(RLIMIT_FSIZE, &limit) != 0)
+			_exit(2);
+		copyTree(lower, upper, false);
+		_exit(3);
+	}
+	int status = 0;
+	CHECK(child > 0 && waitpid(child, &status, 0) == child &&
+		WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ, "interrupt a partial prefix write");
+	struct stat st;
+	CHECK(fstatat(upper, "data", &st, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT,
+		"an interrupted copy leaves no partial installation name");
+	CHECK(copyTree(lower, upper, false) && readFile("interrupted/upper/data") == "complete" &&
+		modeOf("interrupted/upper/data") == 0755 && readFile("interrupted/lower/data") == "complete",
+		"retry publishes complete bytes with set-ID stripped and leaves the installation alone");
+	close(upper);
+	close(lower);
+}
+
 static void testCopiedLinks() {
 	mkdirs("links");
 	mkdirs("links/lower");
@@ -453,6 +488,7 @@ int main(int argc, char** argv) {
 	testMirror();
 	testCopy();
 	testCopyWithoutOwners();
+	testInterruptedCopy();
 	testCopiedLinks();
 	testFill();
 	testUserDirs();

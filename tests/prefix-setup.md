@@ -28,6 +28,11 @@ temporary directory. It checks:
   newly copied together. Writes through one name reach its peers after a refresh,
   leaving the installation and newer user files independent. Already split copies
   are never joined by guessing from their contents or timestamps;
+- a child interrupted after one byte leaves no partial regular file at the
+  destination. A second copy installs the complete contents and strips set-ID
+  bits. Run this check on a filesystem supporting Linux `O_TMPFILE` such as
+  tmpfs. On filesystems returning `EOPNOTSUPP`, the copier keeps the existing
+  exclusive-create behavior without this interruption guarantee;
 - an ordinary copy fills new nested read-only directories before applying their final
   permissions. Unreadable directories retain their lower mode even when copied empty;
 - reading the user's directories from an xdg-user-dirs `user-dirs.dirs` file: `$HOME` expansion,

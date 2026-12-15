@@ -270,6 +270,11 @@ bool updateFileAttributes(int upperFd, const char* name, const struct stat& from
 	return true;
 }
 
+// Follow only our own descriptor. linkat never replaces a name another writer created.
+int linkCopy(int fd, int upperFd, const char* name) {
+	return linkat(AT_FDCWD, procFdPath(fd).c_str(), upperFd, name, AT_SYMLINK_FOLLOW);
+}
+
 bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& from, const std::string& path, CopiedLinks* links) {
 	Fd in(openat(lowerFd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
 	if (!in.ok()) {
@@ -304,8 +309,7 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 				errno = ESTALE;
 				return failed("link changed copy of", path);
 			}
-			// Follow only our own descriptor. linkat never replaces the destination.
-			if (linkat(AT_FDCWD, procFdPath(copy.fd.get()).c_str(), upperFd, name, AT_SYMLINK_FOLLOW) != 0) {
+			if (linkCopy(copy.fd.get(), upperFd, name) != 0) {
 				if (errno == EEXIST) {
 					skipped(path, "it changed while being copied");
 					return true;
@@ -318,8 +322,18 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 			return true;
 		}
 	}
-	// A new file that nobody else can open until it is complete.
-	Fd out(openat(upperFd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+	// An interrupted write to the final name looks like a newer user file on retry.
+	// Stage ordinary prefix copies on the destination filesystem until metadata is
+	// complete. Keep exclusive creation for filesystems without unnamed files.
+	int staged = -1;
+	if (links) {
+		staged = openat(upperFd, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+		if (staged < 0 && errno != EOPNOTSUPP) {
+			return failed("stage", path);
+		}
+	}
+	Fd out(staged >= 0 ? staged :
+		openat(upperFd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
 	if (!out.ok()) {
 		if (changedMeanwhile(errno)) {
 			skipped(path, "it changed while being copied");
@@ -337,7 +351,7 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 		if (got <= 0) {
 			if (got < 0) {
 				failed("read", path);
-				unlinkat(upperFd, name, 0);
+				if (staged < 0) unlinkat(upperFd, name, 0);
 				return false;
 			}
 			break;
@@ -349,8 +363,7 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 			}
 			if (put <= 0) {
 				failed("write", path);
-				// a partial copy would look newer than the lower file and never be replaced
-				unlinkat(upperFd, name, 0);
+				if (staged < 0) unlinkat(upperFd, name, 0);
 				return false;
 			}
 			done += put;
@@ -367,6 +380,13 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 	}
 	if (futimens(out.get(), times) != 0) {
 		return failed("set the times of", path);
+	}
+	if (staged >= 0 && linkCopy(out.get(), upperFd, name) != 0) {
+		if (errno == EEXIST) {
+			skipped(path, "it changed while being copied");
+			return true;
+		}
+		return failed("publish", path);
 	}
 	if (links && from.st_nlink > 1 && !links->try_emplace(key, out.get(), from).first->second.fd.ok()) {
 		return failed("retain copy of", path);
