@@ -362,7 +362,16 @@ static void testCopyWithoutOwners() {
 	mkdirs("n/upper");
 	int lower = openDir("n/lower"), upper = openDir("n/upper");
 	bool ok = copyTree(lower, upper, false);
+	if (geteuid() != 0) {
+		writeFile("n/lower/added", "second", 0644, 3000);
+		CHECK(copyTree(lower, upper, false), "restart with an unreadable lower directory");
+		CHECK(readFile("n/upper/added") == "second", "restart still copies readable siblings");
+		CHECK(modeOf("n/upper/closed") == 0300, "restart preserves the closed directory mode");
+	}
 	chmod(at("n/lower/closed").c_str(), 0755);
+	if (geteuid() != 0) {
+		CHECK(!copyTree(lower, upper, false), "an unreadable destination still fails for a readable source");
+	}
 	chmod(at("n/lower/secret").c_str(), 0644);
 	close(lower);
 	close(upper);

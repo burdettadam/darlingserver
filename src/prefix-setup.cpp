@@ -413,6 +413,19 @@ bool copySymlink(int lowerFd, int upperFd, const char* name, const struct stat& 
 }
 
 bool copyDirectory(int lowerFd, int upperFd, const char* name, const struct stat& from, bool exists, const std::string& path, CopiedLinks* links) {
+	Fd lower(openat(lowerFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+	if (!lower.ok()) {
+		if (!unreadableByCopier(errno)) {
+			return failed("read", path);
+		}
+		skipped(path, "this user cannot read it");
+		// The first copy creates an empty directory with the lower mode.
+		// A later launch need not open that directory to skip the same subtree.
+		if (exists) {
+			return true;
+		}
+	}
+
 	bool created = false;
 	if (!exists) {
 		if (mkdirat(upperFd, name, 0700) == 0) {
@@ -444,17 +457,7 @@ bool copyDirectory(int lowerFd, int upperFd, const char* name, const struct stat
 		}
 	}
 
-	Fd lower(openat(lowerFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-	bool copied = true;
-	if (!lower.ok()) {
-		if (unreadableByCopier(errno)) {
-			skipped(path, "this user cannot read it");
-		} else {
-			copied = failed("read", path);
-		}
-	} else {
-		copied = copyBelow(lower.get(), upper.get(), path, links);
-	}
+	bool copied = !lower.ok() || copyBelow(lower.get(), upper.get(), path, links);
 
 	// An ordinary copier needs the private mkdir mode until all children
 	// are in place. Never change permissions on an existing prefix directory.
