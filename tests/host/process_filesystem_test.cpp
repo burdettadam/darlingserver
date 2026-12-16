@@ -1629,9 +1629,14 @@ void preparedFork(const std::string& base, ComponentVolume config) {
 	std::vector<uint8_t> bytes;
 	okay(parent->developmentFilesystemReadSequential(thread, data, 2, bytes), "advance before fork");
 	std::shared_ptr<const ForkCredentials> captured;
+	auto sibling = parent->addThread(2, 12);
+	okay(parent->developmentFilesystemChdir(sibling, "/later", true), "sibling sets a private cwd");
+	check(parent->tryCaptureForkCredentials(captured) == -EOPNOTSUPP && !captured,
+		"an unbound fork cannot choose a cwd while a sibling has a live override");
+	sibling.reset();
 	check(parent->tryCaptureForkCredentials(captured) == 0 && captured && captured->filesystem &&
 		captured->values.ids.effective_uid == 101 && captured->groups == std::vector<uint32_t>({201, 202}),
-		"prepared fork captures managed state with current task IDs and groups");
+		"after the sibling exits, fork captures the process cwd with current task IDs and groups");
 	require(captured && captured->filesystem, "prepared filesystem snapshot exists");
 	FD client; auto reservation = ForkReservation::create(captured, client);
 	auto consumed = reservation->consume(client.fd(), child->id(), false);

@@ -160,14 +160,17 @@ int DarlingServer::Process::_captureDevelopmentFilesystemForForkLocked(std::shar
 	if (_developmentFilesystem->startupIdentity || _developmentFilesystem->startupNull) return -EOPNOTSUPP;
 	for (const auto& entry : _developmentFilesystem->handles)
 		if (entry.reserved) return -EAGAIN;
-	// No authenticated forking Thread is supplied by this inactive protocol.
-	// Refuse that development-only state instead of guessing which cwd wins.
+	// Without a forking Thread, a live override makes the cwd ambiguous.
+	// An expired owner leaves a reusable slot, just as in directory publication.
 	for (const auto& directory : _developmentFilesystem->threadDirectories)
-		if (directory.identity != 0) return -EOPNOTSUPP;
+		if (directory.identity != 0 && !directory.thread.expired()) return -EOPNOTSUPP;
 	try {
 		// No credential lock is held. The Process lock freezes context, table,
 		// mask and groups until the following task credential snapshot is made.
-		output = std::make_shared<const ProcessState>(*_developmentFilesystem);
+		auto snapshot = std::make_shared<ProcessState>(*_developmentFilesystem);
+		// Do not pin the retired threads' directories for the reservation lifetime.
+		snapshot->threadDirectories = {};
+		output = std::move(snapshot);
 		return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }

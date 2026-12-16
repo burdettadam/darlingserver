@@ -122,8 +122,10 @@ snapshot. Its cwd, mask, handle table, descriptor flags and selected credentials
 therefore have one coherent capture point. It copies table entries while sharing
 the existing open descriptions, their cursors and status flags. Later parent
 changes do not resample the child's cwd, mask or descriptor flags. Pending slot
-publication returns `EAGAIN`; a stored thread-specific cwd returns `EOPNOTSUPP`
+publication returns `EAGAIN`. A live thread-specific cwd returns `EOPNOTSUPP`
 because this inactive protocol supplies no authenticated forking Thread.
+Once all override owners expire, the snapshot retains the process cwd and
+leaves the expired threads' directory references behind.
 It also refuses a selected startup attachment: this reservation is not joined
 to the actual native fork protocol and cannot establish that origin's child
 inheritance.
