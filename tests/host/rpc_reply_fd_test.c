@@ -18,6 +18,28 @@ int hook_socket = -1;
 
 static int failures = 0;
 static int checks = 0;
+static void check(bool ok, const char* what);
+
+static void testSelectedForkEnvelope(void) {
+	dserver_rpc_call_fork_checkin_selected_t request;
+	memset(&request, 0, sizeof(request));
+	request.header.number = dserver_callnum_fork_checkin_selected;
+	request.body.parent_pid = 101;
+	request.body.operation = 17;
+	request.body.reservation_fd = 0;
+	request.body.lifetime_listener_pipe = -1;
+	check(dserver_rpc_bounded_request_valid(request.header.number, &request, sizeof(request), 1),
+		"selected check-in accepts one canonical reservation descriptor");
+	request.body.reservation_fd = 1;
+	check(!dserver_rpc_bounded_request_valid(request.header.number, &request, sizeof(request), 1),
+		"selected check-in rejects an unbacked reservation slot");
+	request.body.reservation_fd = 0;
+	request.body.lifetime_listener_pipe = 1;
+	check(dserver_rpc_bounded_request_valid(request.header.number, &request, sizeof(request), 2),
+		"selected check-in accepts separate reservation and lifetime descriptors");
+	check(!dserver_rpc_bounded_request_valid(request.header.number, &request, sizeof(request), 1),
+		"selected check-in rejects a missing lifetime descriptor");
+}
 
 static void check(bool ok, const char* what) {
 	checks++;
@@ -551,6 +573,7 @@ int main() {
 	}
 
 	queueRefusal();
+	testSelectedForkEnvelope();
 	testRejectedOwnership();
 	testControlBounds();
 	testValidAndDuplicateOwnership();

@@ -187,6 +187,24 @@ int main(int, char**) {
 	send(correlated(503, 21));
 	Process::failInitialization = false;
 	CHECK(Call::basicReply == -ESRCH && !procs.m.count(503), "failed initial registration explicitly refuses the child");
+	int selectedPipe[2];
+	if (pipe(selectedPipe)) throw std::runtime_error("selected reservation pipe");
+	Message selected(sizeof(dserver_rpc_call_fork_checkin_selected_t), 0);
+	auto selectedBody = reinterpret_cast<dserver_rpc_call_fork_checkin_selected_t*>(selected.bytes.data());
+	selectedBody->header = {dserver_callnum_fork_checkin_selected, 504, 504, 0};
+	selectedBody->body = {100, 22, 0, 0x24000, -1};
+	selected.kernelPid = 904;
+	selected.addr = "selected-child";
+	selected.fds.push_back(selectedPipe[0]);
+	Call::basicReply = 0;
+	const auto binds = Process::selectedBindAttempts;
+	send(std::move(selected));
+	CHECK(Process::selectedBindAttempts == binds + 1 && Call::basicReply == -ESRCH &&
+		!procs.m.count(504) && !threads.m.count(504),
+		"selected check-in binds its extracted reservation before refusing publication");
+	CHECK(fcntl(selectedPipe[0], F_GETFD) < 0 && errno == EBADF,
+		"selected rollback closes its extracted reservation descriptor");
+	close(selectedPipe[1]);
 	lifetimeOwnership();
 
 	std::printf("%s (%d failures)\n", fails ? "FAILED" : "OK", fails);

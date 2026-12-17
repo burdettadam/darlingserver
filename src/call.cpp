@@ -550,8 +550,17 @@ int Process::_bindSelectedFork(const PendingRegistration& pending, uint64_t oper
 			it->second.parentLifetime != parent->_pidfd) return -ESRCH;
 		staged = it->second;
 	}
+	auto retireSelected = [parent, issuer = staged.issuer, operation](Process*) {
+		std::unique_lock lock(parent->_rwlock);
+		parent->_cancelSelectedForkChannels(issuer, operation);
+	};
+	std::unique_ptr<Process, decltype(retireSelected)> retire(this, retireSelected);
+	// A check-in lifetime listener can be a pipe. Birth identity always uses a
+	// fresh kernel pidfd, as the ordinary fork binder does.
+	FD observed(syscall(SYS_pidfd_open, id(), 0));
+	if (observed.fd() < 0) return -errno;
 #ifdef DARLING_TEST_FORK_BIRTH
-	if (!staged.birth || !staged.birth->matches(id(), _pidfd->fd())) return -ESRCH;
+	if (!staged.birth || !staged.birth->matches(id(), observed.fd())) return -ESRCH;
 #else
 	return -EOPNOTSUPP;
 #endif
@@ -571,7 +580,7 @@ int Process::_bindSelectedFork(const PendingRegistration& pending, uint64_t oper
 		if (it == parent->_selectedForkChannels.end() || it->second.reservation != staged.reservation)
 			return -ESTALE;
 #ifdef DARLING_TEST_FORK_BIRTH
-		if (!staged.birth->matches(id(), _pidfd->fd())) return -ESRCH;
+		if (!staged.birth->matches(id(), observed.fd())) return -ESRCH;
 #endif
 		parent->_selectedForkChannels.erase(it);
 	}

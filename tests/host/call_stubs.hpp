@@ -25,13 +25,14 @@
 #include <vector>
 
 #define DSERVER_CALL_UNMANAGED_FLAG 0x80000000U
-enum : uint32_t { dserver_callnum_fork_checkin = 88, dserver_callnum_checkin = 1, dserver_callnum_dummy = 2, dserver_callnum_sigprocess = 4, dserver_callnum_exec_checkin = 5, dserver_callnum_s2c = 0xdead, dserver_callnum_push_reply = 0xbadca11, dserver_callnum_dbg = 0x80000003U };
-#define DSERVER_VALID_CALLNUM_CASES case dserver_callnum_fork_checkin: case dserver_callnum_checkin: case dserver_callnum_dummy: case dserver_callnum_sigprocess: case dserver_callnum_exec_checkin: case dserver_callnum_dbg:
-#define DSERVER_CONSTRUCT_CASES CALL_CASE(fork_checkin, ForkCheckinCall) CALL_CASE(checkin, CheckinCall) CALL_CASE(dummy, DummyCall) CALL_CASE(sigprocess, SigprocessCall) CALL_CASE(exec_checkin, ExecCheckinCall) CALL_CASE(dbg, DbgCall)
+enum : uint32_t { dserver_callnum_fork_checkin = 88, dserver_callnum_fork_checkin_selected = 89, dserver_callnum_checkin = 1, dserver_callnum_dummy = 2, dserver_callnum_sigprocess = 4, dserver_callnum_exec_checkin = 5, dserver_callnum_s2c = 0xdead, dserver_callnum_push_reply = 0xbadca11, dserver_callnum_dbg = 0x80000003U };
+#define DSERVER_VALID_CALLNUM_CASES case dserver_callnum_fork_checkin: case dserver_callnum_fork_checkin_selected: case dserver_callnum_checkin: case dserver_callnum_dummy: case dserver_callnum_sigprocess: case dserver_callnum_exec_checkin: case dserver_callnum_dbg:
+#define DSERVER_CONSTRUCT_CASES CALL_CASE(fork_checkin, ForkCheckinCall) CALL_CASE(fork_checkin_selected, ForkCheckinSelectedCall) CALL_CASE(checkin, CheckinCall) CALL_CASE(dummy, DummyCall) CALL_CASE(sigprocess, SigprocessCall) CALL_CASE(exec_checkin, ExecCheckinCall) CALL_CASE(dbg, DbgCall)
 
 typedef struct { uint32_t number; pid_t pid; pid_t tid; uint32_t architecture; } dserver_rpc_callhdr_t;
 typedef struct { dserver_rpc_callhdr_t header; struct { int lifetime_listener_pipe; uint64_t stack_hint; bool is_fork; int parent_pid; } body; } dserver_rpc_call_checkin_t;
 typedef struct { dserver_rpc_callhdr_t header; struct { int32_t parent_pid; uint64_t operation, stack_hint; int lifetime_listener_pipe; } body; } dserver_rpc_call_fork_checkin_t;
+typedef struct { dserver_rpc_callhdr_t header; struct { int32_t parent_pid; uint64_t operation; int reservation_fd; uint64_t stack_hint; int lifetime_listener_pipe; } body; } dserver_rpc_call_fork_checkin_selected_t;
 typedef struct { dserver_rpc_callhdr_t header; struct { uint64_t process_identity, exec_attempt, stack_hint; int image_fd; } body; } dserver_rpc_call_exec_checkin_t;
 typedef struct { dserver_rpc_callhdr_t header; } dserver_rpc_call_dummy_t;
 typedef struct { dserver_rpc_callhdr_t header; } dserver_rpc_call_dbg_t;
@@ -122,13 +123,19 @@ namespace DarlingServer {
 	};
 
 	struct Process {
+		class PendingRegistration;
 		struct ForkParentGone : std::exception {};
 		inline static bool missingForkParent = false;
+		inline static unsigned selectedBindAttempts = 0;
 		enum class Architecture { x86_64 };
 		pid_t _id, _nsid;
 		bool _forkChild;
 		pid_t _forkParentNSID;
 		int _bindOrdinaryFork(uint64_t operation) { return operation ? 0 : -EINVAL; }
+		int _bindSelectedFork(const PendingRegistration&, uint64_t, int descriptor) {
+			++selectedBindAttempts;
+			return descriptor >= 0 ? -EOPNOTSUPP : -EBADF;
+		}
 		FD lifetime;
 		inline static bool failConstruction = false;
 		inline static bool constructionFailureObserved = false;
@@ -270,9 +277,11 @@ namespace DarlingServer {
 
 	struct CheckinCall;
 	struct ForkCheckinCall;
+	struct ForkCheckinSelectedCall;
 	struct Call {
 		using Checkin = CheckinCall;
 		using ForkCheckin = ForkCheckinCall;
+		using ForkCheckinSelected = ForkCheckinSelectedCall;
 		enum class Number { InterruptEnter, Other };
 		virtual ~Call() = default;
 		Number number() const { return Number::Other; }
@@ -289,6 +298,9 @@ namespace DarlingServer {
 	};
 	struct ForkCheckinCall : Call {
 		ForkCheckinCall(std::shared_ptr<Thread>, dserver_rpc_call_fork_checkin_t*, Message&&) {}
+	};
+	struct ForkCheckinSelectedCall : Call {
+		ForkCheckinSelectedCall(std::shared_ptr<Thread>, dserver_rpc_call_fork_checkin_selected_t*, Message&&) {}
 	};
 	struct CheckinCall : Call {
 		CheckinCall(std::shared_ptr<Thread>, dserver_rpc_call_checkin_t*, Message&&) {}
