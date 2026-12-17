@@ -163,10 +163,10 @@ int DarlingServer::Process::_captureDevelopmentFilesystemForForkLocked(std::shar
 	if (int error = _filesystemAdmissionStatusLocked(); error) return error;
 	if (!_developmentFilesystem) return caller ? -ENXIO : 0;
 	if (caller && !_filesystemThreadMatchesLocked(caller, caller->eternalID())) return -ESRCH;
-	// The existing dormant reservation does not authenticate a native fork
-	// boundary for the selected startup child. Never turn a later check-in
-	// into fresh root/cwd/descriptor inheritance for that protected origin.
-	if (_developmentFilesystem->startupIdentity || _developmentFilesystem->startupNull) return -EOPNOTSUPP;
+	// Only the registered caller may retain a selected origin or its resources.
+	// This snapshot alone never authorizes installation in another Process.
+	if (!caller && (_developmentFilesystem->startupIdentity || _developmentFilesystem->startupNull))
+		return -EOPNOTSUPP;
 	for (const auto& entry : _developmentFilesystem->handles)
 		if (entry.reserved) return -EAGAIN;
 	// Without a forking Thread, a live override makes the cwd ambiguous.

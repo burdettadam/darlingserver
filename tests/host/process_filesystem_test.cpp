@@ -20,6 +20,10 @@
 using namespace DarlingServer;
 using namespace ComponentTest;
 
+// Match the opaque type in startup-filesystem.cpp. This marker exercises
+// retention and refusal only, never a selected startup or a managed mount.
+class DarlingServer::StartupFilesystemIdentity {};
+
 namespace DarlingServer {
 // The real fixed-source producer and its validator, without creating a
 // selected startup origin or exposing any arbitrary-descriptor adoption API.
@@ -862,7 +866,7 @@ void execStandardDescriptorObservations(const std::string& base, ComponentVolume
 }
 
 void execNativeNullObservations(const std::string& base, ComponentVolume config) {
-	Fixture fixture(base, "exec-native-null"); fixture.file("data", "DATA");
+	Fixture fixture(base, "exec-native-null"); fixture.file("data", "DATA"); fixture.dir("work");
 	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "native null authority");
 	std::shared_ptr<const NativeNull> resource;
 	okay(NativeNullFixture::capture(resource), "capture the real fixed native null resource");
@@ -903,7 +907,7 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 		"failed native null owner allocation retires its fixed-source descriptor");
 
 	Task task;
-	auto process = std::make_unique<Process>(&task.value); auto thread = process->addThread();
+	auto process = std::make_shared<Process>(&task.value); auto thread = process->addThread();
 	okay(process->attachDevelopmentFilesystem(context(authority), 0022, 1), "single-entry native null context");
 	using Snapshot = ExecStandardDescriptors;
 	std::array<FD, 3> inputs;
@@ -920,7 +924,44 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 	okay(capture(*process, thread, observed, unknown), "observe null without a startup resource");
 	check(unknown.slots()[0].kind == Snapshot::Kind::UnsupportedNative && !unknown.slots()[0].nativeNull,
 		"ordinary null possession stays an unsupported observation without the private startup grant");
+	Process foreign(&task.value); auto foreignThread = foreign.addThread();
+	process->captureOnlyOrigin(std::make_shared<const StartupFilesystemIdentity>());
+	std::shared_ptr<const ForkCredentials> unbound;
+	check(process->tryCaptureForkCredentials(unbound) == -EOPNOTSUPP && !unbound,
+		"startup origin alone requires the registered caller even without a cwd override");
+	process->captureOnlyOrigin({});
+	okay(process->developmentFilesystemChdir(thread, "/work", true), "override the exact caller cwd before capture");
+	auto exerciseCapture = [&](const char* description) {
+		std::shared_ptr<const ForkCredentials> saved;
+		check(process->tryCaptureForkCredentials(saved) == -EOPNOTSUPP && !saved,
+			"selected snapshot requires an explicit caller");
+		check(process->tryCaptureForkCredentials(saved, foreignThread) == -ESRCH && !saved,
+			"a different Process's matching numeric Thread identity cannot capture");
+		check(process->tryCaptureForkCredentials(saved, thread) == 0 && saved &&
+			process->matchesCapturedContext(saved->filesystem, thread), description);
+		if (!saved) return;
+		Task childTask;
+		auto child = std::make_shared<Process>(&childTask.value);
+		child->identity = 8; child->nativeID = 1902;
+		FD writer;
+		auto reservation = ForkReservation::create(saved, writer);
+		auto consumed = reservation->consume(writer.fd(), child->id(), false, child);
+		std::vector<DevelopmentHandle> inherited;
+		const auto before = child->_groups;
+		check(consumed.result == ForkReservation::ConsumeResult::Success &&
+			child->installDevelopmentForkFilesystem(consumed.completion, inherited) == -EOPNOTSUPP &&
+			inherited.empty() && !child->_developmentFilesystem && child->_groups == before,
+			"unbound installation leaves the child and its output untouched");
+		auto status = reservation->completionStatus(process);
+		check(status && status->phase == ForkReservation::Phase::Failed && status->error == -EOPNOTSUPP &&
+			consumed.completion.installed() == -EALREADY, "refused installation is terminal");
+	};
+	process->captureOnlyOrigin(std::make_shared<const StartupFilesystemIdentity>());
+	exerciseCapture("retain only the selected origin and exact caller cwd without Thread entries");
+	process->captureOnlyOrigin({});
 	process->retirementOnlyNativeNull(resource);
+	exerciseCapture("retain the exact startup null and caller cwd without Thread entries");
+	okay(process->developmentFilesystemClearThreadDirectory(thread), "clear capture fixture override");
 	okay(capture(*process, thread, observed, bound), "observe null with retained startup resource");
 	okay(capture(*process, thread, observed, repeated), "repeat native null observation");
 	check(bound.slots()[0].kind == Snapshot::Kind::NativeNull && bound.slots()[0].nativeNull == resource &&
@@ -938,9 +979,10 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 			"dormant fork snapshot cannot propagate the startup null resource");
 	}
 	std::shared_ptr<const ForkCredentials> protectedCapture;
-	check(process->tryCaptureForkCredentials(protectedCapture, thread) == -EOPNOTSUPP && !protectedCapture,
-		"a registered caller cannot propagate a startup resource");
-	Process foreign(&task.value); auto foreignThread = foreign.addThread();
+	const auto referencesBeforeCredentialCapture = resource.use_count();
+	check(process->tryCaptureForkCredentials(protectedCapture, thread) == 0 && protectedCapture &&
+		protectedCapture->filesystem && resource.use_count() > referencesBeforeCredentialCapture,
+		"registered caller captures the same startup resource for a later authenticated install");
 	okay(foreign.attachDevelopmentFilesystem(context(authority), 0022), "foreign null observation context");
 	Snapshot foreignSnapshot;
 	okay(capture(foreign, foreignThread, observed, foreignSnapshot), "observe same null node in foreign session");
@@ -964,6 +1006,11 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 	process.reset();
 	check(!lifetime.expired(), "phase observations retain the null resource after Process retirement");
 	unknown = {}; bound = {}; repeated = {}; admitted = {};
+	drainPreparedCleanup();
+	check(!forkState && protectedCapture && !lifetime.expired(),
+		"the caller snapshot retains the resource after dropping the parent and observations");
+	protectedCapture.reset();
+	drainPreparedCleanup();
 	check(lifetime.expired() && read(alias.fd(), &byte, 1) == 0,
 		"final session retirement releases the null owner while an issued alias retains its own native lifetime");
 	okay(authority.close(), "native null authority close");

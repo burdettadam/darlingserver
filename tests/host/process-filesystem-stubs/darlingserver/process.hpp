@@ -195,6 +195,32 @@ public:
 		if (!_developmentFilesystem || _developmentFilesystem->startupNull || !resource) std::abort();
 		_developmentFilesystem->startupNull = std::move(resource);
 	}
+	// Host-only observation. The marker never enters a production startup
+	// constructor or supplies an installation grant.
+	void captureOnlyOrigin(const std::shared_ptr<const StartupFilesystemIdentity>& marker) {
+		std::unique_lock lock(_rwlock);
+		_developmentFilesystem->startupIdentity = marker;
+	}
+	bool matchesCapturedContext(const std::shared_ptr<const Filesystem::ProcessState>& saved,
+		const std::shared_ptr<Thread>& caller) {
+		std::shared_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(caller->_rwlock, std::defer_lock);
+		std::lock(lock, threadLock);
+		if (!saved || saved == _developmentFilesystem ||
+			saved->startupIdentity != _developmentFilesystem->startupIdentity ||
+			saved->startupNull != _developmentFilesystem->startupNull) return false;
+		for (const auto& slot : saved->threadDirectories)
+			if (slot.identity || !slot.thread.expired()) return false;
+		Filesystem::RecordedStatus before{}, after{}, base{};
+		auto authority = _developmentFilesystem->authority;
+		auto selected = _filesystemContextLocked(caller).currentDirectory();
+		auto original = _developmentFilesystem->context.currentDirectory();
+		threadLock.unlock(); lock.unlock();
+		return !authority.status(selected, before) &&
+			!authority.status(saved->context.currentDirectory(), after) &&
+			!authority.status(original, base) &&
+			before.key == after.key && !(before.key == base.key);
+	}
 	int stagedNativePipeRefusal(const std::shared_ptr<Thread>& thread, const std::function<void()>& between,
 		FD& reader, FD& writer) {
 		Filesystem::ProcessOperation operation;
