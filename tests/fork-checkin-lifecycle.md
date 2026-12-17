@@ -69,7 +69,12 @@ description authorizes new credential inheritance or trusted exec metadata.
 
 The constructor snapshot occurs during registration, not at the native fork
 boundary. It does not freeze every task or Process field across native creation.
-The process-wide waiter also remains unable to distinguish concurrent forks
+A child now records the generation of the parent semaphore with the retained
+task. Replacement advances that generation at semaphore publication. A delayed
+check-in still reports the fork event once, but cannot signal the new image.
+An abandoned checkout leaves the original waiter intact.
+
+The process-wide waiter still cannot distinguish concurrent forks
 whose different children arrive out of order. No reservation is activated by
 this change. Those remaining requirements are recorded in
 [fork-reservation.md](fork-reservation.md), including complete inherited-state

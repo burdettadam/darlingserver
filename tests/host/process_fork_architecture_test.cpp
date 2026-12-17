@@ -150,6 +150,7 @@ namespace DarlingServer {
 		bool _dead = false;
 		std::weak_ptr<Process> _parentProcess;
 		bool _forkParentGone = false;
+		uint64_t _forkWaitGeneration = 0, _forkParentWaitGeneration = 0;
 		enum class ForkCheckinState { NotForkChild, Pending, Complete };
 		ForkCheckinState _forkCheckinState = ForkCheckinState::NotForkChild;
 		std::string _executablePath;
@@ -504,6 +505,7 @@ int main(int, char**) {
 	{
 		auto parent = registry.m[getppid()];
 		auto oldTask = parent->_dtapeTask;
+		parent->_forkWaitGeneration = 17;
 		parent->_executablePath = "/before-selection";
 		parent->_executableUuid.fill(0x24);
 		beforeTaskCreate = [parent, oldTask] {
@@ -511,6 +513,7 @@ int main(int, char**) {
 			// Process's reference must not retire the task while inheritance uses it.
 			std::unique_lock parentLock(parent->_rwlock);
 			parent->_dtapeTask = dtape_task_create(nullptr, 1, nullptr, static_cast<int>(Arch::x86_64));
+			parent->_forkWaitGeneration = 18;
 			parent->_executablePath = "/after-selection";
 			parent->_executableUuid.fill(0x42);
 			dtape_task_release(oldTask);
@@ -518,6 +521,8 @@ int main(int, char**) {
 		auto overlappingExec = create(getpid(), 2, Arch::x86_64, -1, true);
 		CHECK(overlappingExec->_dtapeTask->parent == oldTask && overlappingExec->_dtapeTask->dyld_parent == oldTask,
 			"task and dyld inheritance use the same retained parent across a parent exec");
+		CHECK(overlappingExec->_forkParentWaitGeneration == 17 && parent->_forkWaitGeneration == 18,
+			"child records the fork waiter selected together with its parent task");
 		CHECK(overlappingExec->_executablePath == "/before-selection" &&
 			overlappingExec->_executableUuid.front() == 0x24 && overlappingExec->_executableUuid.back() == 0x24,
 			"fork image path and UUID use the same parent-state selection before a later parent exec");

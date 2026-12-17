@@ -234,6 +234,11 @@ namespace DarlingServer {
 		bool _execReplacementReady = false;
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
+		// The initial semaphore has generation zero. Successful replacement
+		// publishes its unique attempt ID with the new semaphore. A fork child
+		// retains only the generation observed when selecting its parent task.
+		ExecAttemptID _forkWaitGeneration = 0;
+		ExecAttemptID _forkParentWaitGeneration = 0;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore = nullptr;
 		Architecture _architecture;
 		std::weak_ptr<Process> _tracerProcess;

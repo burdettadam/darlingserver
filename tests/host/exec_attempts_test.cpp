@@ -387,6 +387,7 @@ struct Process: std::enable_shared_from_this<Process> {
     Architecture _architecture = Architecture::Native;
     dtape_task_t* _dtapeTask = dtape_task_create(nullptr, 7, this, 0);
     NativeContextOwners<dtape_task_t, Process> _nativeTaskContexts;
+    uint64_t _forkWaitGeneration = 0, _forkParentWaitGeneration = 0;
     dtape_semaphore_t* _dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
     std::array<uint8_t, 16> _executableUuid{};
     struct { unsigned darling_flags = 0; } _csState;
@@ -1005,6 +1006,33 @@ static void forkCheckinLifecycle() {
     child.process->_dead = true;
     CHECK(child.checkin(true) == -ESRCH && parent.process->forkNotifications == 2,
         "death takes precedence over every fork-check-in phase");
+
+    Fixture replacing, delayed(true), current(true);
+    delayed.process->_parentProcess = replacing.process;
+    Process::ExecAttemptID replacement = 0;
+    CHECK(begin(*replacing.process, replacement) == 0, "prepare parent replacement before child check-in");
+    bool selected = false;
+    duringNativeCreate = [&](const char*) {
+        if (selected) return;
+        selected = true;
+        delayed.process->_forkParentWaitGeneration = replacing.process->_forkWaitGeneration;
+    };
+    const int result = replace(replacing, replacement);
+    duringNativeCreate = {};
+    CHECK(result == 0 && selected && replacing.process->_forkWaitGeneration == replacement &&
+        delayed.process->_forkParentWaitGeneration == 0,
+        "only publication of the new task and semaphore changes the fork waiter generation");
+    CHECK(delayed.checkin(true) == 0 && delayed.checkin(true) == 0 &&
+        replacing.process->_dtapeForkWaitSemaphore->wakes == 0 && replacing.process->forkNotifications == 1,
+        "a late child still emits NOTE_FORK once without waking the replacement image");
+    current.process->_parentProcess = replacing.process;
+    current.process->_forkParentWaitGeneration = replacing.process->_forkWaitGeneration;
+    Process::ExecAttemptID cancelled = 0;
+    CHECK(begin(*replacing.process, cancelled) == 0 &&
+        replacing.process->cancelExecCheckout(replacing.process->eternalID(), cancelled) == 0 &&
+        current.checkin(true) == 0 && replacing.process->_dtapeForkWaitSemaphore->wakes == 1 &&
+        replacing.process->forkNotifications == 2,
+        "cancelled checkout keeps the current parent's fork waiter and notification intact");
 #endif
 }
 

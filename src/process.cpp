@@ -237,6 +237,7 @@ void DarlingServer::Process::_initialize(bool forkChild, NSID forkParentNSID) {
 		// under an emulator was registered by the host-native loader, so its fork child reports a
 		// different architecture than its parent's task has.
 		if (forkChild) {
+			_forkParentWaitGeneration = parentProcess->_forkWaitGeneration;
 			_architecture = parentProcess->_architecture;
 			// Keep the image description from this same parent-state selection.
 			// Looking it up again at check-in could instead describe a later exec.
@@ -515,7 +516,10 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFork
 					// the parent may have died (or be dying) before we checked in;
 					// its fork-wait semaphore is gone then and there's no one left to wake up
 					std::shared_lock parentLock(parent->_rwlock);
-					if (parent->_dtapeForkWaitSemaphore) {
+					// A delayed child belongs to the old task's waiter. Never
+					// leave a credit for the next fork after a parent exec.
+					if (parent->_dtapeForkWaitSemaphore &&
+						parent->_forkWaitGeneration == _forkParentWaitGeneration) {
 						dtape_semaphore_up(parent->_dtapeForkWaitSemaphore);
 					}
 				}
@@ -861,6 +865,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 		prepared.reset(retired);
 	};
 	publishSemaphore(_dtapeForkWaitSemaphore, forkWait);
+	_forkWaitGeneration = attempt;
 	publishSemaphore(mainThread->_s2cPerformSempahore, perform);
 	publishSemaphore(mainThread->_s2cReplySempahore, reply);
 	publishSemaphore(mainThread->_s2cInterruptEnterSemaphore, interruptEnter);
