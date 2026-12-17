@@ -106,6 +106,16 @@ public:
 		return 0;
 	}
 
+	// Host-only parent transport for resource preparation. This never
+	// configures production startup, sends a request or accepts memory.
+	static std::shared_ptr<ReplacementImageMemoryCapture> forkParentChannel(
+		const Process& parent, FD channel, const struct ucred& supervisor) {
+		auto fixture = std::shared_ptr<ReplacementImageMemoryCapture>(
+			new ReplacementImageMemoryCapture(parent.id(), std::move(channel), supervisor));
+		fixture->_processIdentity = parent.eternalID();
+		return fixture;
+	}
+
 	static int prepareSupervisorChannel(int channel, const struct ucred& supervisor) {
 		return InitialImageMemoryCapture::prepareChannel(channel, supervisor);
 	}

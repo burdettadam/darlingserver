@@ -63,6 +63,7 @@ namespace DarlingServer {
 	class Server;
 	class StartupFilesystem;
 	class RetainedImageMemory;
+	class InitialImageMemoryCapture;
 	class ReplacementImageMemoryCapture;
 	class SupervisorStandardObservation;
 	class ExecStandardPlan;
@@ -79,6 +80,7 @@ namespace DarlingServer {
 		friend class RetainedImageMemoryFixture;
 
 	public:
+		class PendingRegistration;
 		using ExecAttemptID = uint64_t;
 
 		enum class Architecture {
@@ -331,6 +333,18 @@ namespace DarlingServer {
 		uint64_t _lastFilesystemAttachment = 0;
 		int _attachStartupFilesystem(std::shared_ptr<Thread> thread, const StartupFilesystem& startup);
 		const Filesystem::PathContext& _filesystemContextLocked(const std::shared_ptr<Thread>& caller) const;
+		// Inert preparation only. No Process receives these channels, and
+		// neither a prepared pair nor a reservation authenticates native birth.
+		struct PreparedForkChannels {
+			std::shared_ptr<const ForkCredentials> snapshot;
+			std::weak_ptr<Process> child;
+			std::shared_ptr<FD> lifetime;
+			std::shared_ptr<InitialImageMemoryCapture> initial;
+			std::shared_ptr<ReplacementImageMemoryCapture> replacement;
+		};
+		int _prepareForkChannels(const PendingRegistration& pending,
+			ForkReservation::Completion& completion, FD initial, FD replacement,
+			std::unique_ptr<const PreparedForkChannels>& output);
 		int _captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const Filesystem::ProcessState>& output,
 			const std::shared_ptr<Thread>& caller = {});
 		void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries& retired) noexcept;

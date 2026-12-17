@@ -61,6 +61,14 @@ public:
 	std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
 	std::vector<uint32_t> _groups;
 
+	// Unpublished owner only. No Process registry or Thread is created.
+	struct PendingRegistration {
+		std::shared_ptr<Process> _process;
+		bool _forkChild;
+		uint64_t _forkParentNSID;
+		bool _initializationAttempted = false;
+		bool _committed = false;
+	};
 #include PROCESS_FILESYSTEM_DECLARATIONS
 
 	explicit Process(dtape_task_t* task = nullptr): _dtapeTask(task) {

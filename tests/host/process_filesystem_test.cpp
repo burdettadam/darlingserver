@@ -948,6 +948,66 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 		auto consumed = reservation->consume(writer.fd(), child->id(), false, child);
 		std::vector<DevelopmentHandle> inherited;
 		const auto before = child->_groups;
+		// Exercise the pre-initialization seam on the exact reservation owner.
+		child->_dtapeTask = nullptr;
+		child->_forkCheckinState = Process::ForkCheckinState::Pending;
+		Process::PendingRegistration pending{child, true, process->nsid()};
+		std::unique_ptr<const Process::PreparedForkChannels> channels;
+		auto prepare = [&](int initial, int replacement) {
+			return child->_prepareForkChannels(pending, consumed.completion,
+				FD(dup(initial)), FD(dup(replacement)), channels);
+		};
+		int peer[3][2];
+		for (auto& pair : peer)
+			require(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0, "private fork channel pair");
+		const struct ucred supervisor{getpid(), getuid(), getgid()};
+		check(prepare(peer[1][0], peer[2][0]) == -EOPNOTSUPP && !channels,
+			"missing trusted parent channel or startup identity refuses preparation");
+		process->_replacementImageMemoryCapture = RetainedImageMemoryFixture::forkParentChannel(
+			*process, FD(dup(peer[0][0])), supervisor);
+		if (process->_hasSelectedStartupFilesystemLocked()) {
+			++process->identity;
+			check(prepare(peer[1][0], peer[2][0]) == -ESTALE && !channels,
+				"same native PID under a different parent registration is stale");
+			--process->identity;
+			pending._initializationAttempted = true;
+			check(prepare(peer[1][0], peer[2][0]) == -EINVAL && !channels,
+				"channel preparation cannot run after registration initialization");
+			pending._initializationAttempted = false;
+			check(prepare(peer[1][0], peer[1][0]) == -EINVAL && !channels &&
+				prepare(peer[0][0], peer[2][0]) == -EINVAL && !channels &&
+				prepare(peer[1][0], peer[0][0]) == -EINVAL && !channels,
+				"reject aliases between both child channels and the retained parent channel");
+			check(prepare(writer.fd(), peer[2][0]) == -ENOTSOCK && !channels,
+				"a reservation descriptor is not a supervisor channel");
+			process->_replacementImageMemoryCapture = RetainedImageMemoryFixture::forkParentChannel(
+				*process, FD(dup(peer[0][0])), {getpid() + 1, getuid(), getgid()});
+			check(prepare(peer[1][0], peer[2][0]) == -EPERM && !channels,
+				"mismatched peer credentials cannot prepare a child channel");
+			process->_replacementImageMemoryCapture = RetainedImageMemoryFixture::forkParentChannel(
+				*process, FD(dup(peer[0][0])), supervisor);
+			const int code = prepare(peer[1][0], peer[2][0]);
+			if (code == -EOPNOTSUPP) {
+				check(!channels, "unsupported native memory policy keeps child resources empty");
+			} else {
+				check(!code && channels && channels->snapshot == saved && channels->child.lock() == child &&
+					channels->lifetime == child->_pidfd && channels->initial && channels->replacement &&
+					channels->replacement != process->_replacementImageMemoryCapture &&
+					prepare(peer[1][0], peer[2][0]) == -EBUSY,
+					"distinct supervisor channels are prepared once and remain unpublished");
+			}
+		} else {
+			check(prepare(peer[1][0], peer[2][0]) == -EOPNOTSUPP && !channels,
+				"a startup null alone cannot select a child origin");
+		}
+		const auto phase = reservation->completionStatus(process);
+		check(phase && phase->phase == ForkReservation::Phase::Installing &&
+			!child->_imageMemory && !child->_replacementImageMemoryCapture && !child->_developmentFilesystem,
+			"resource preparation neither spends the reservation nor attaches child state");
+		channels.reset();
+		process->_replacementImageMemoryCapture.reset();
+		for (auto& pair : peer) { close(pair[0]); close(pair[1]); }
+		child->_dtapeTask = &childTask.value;
 		check(consumed.result == ForkReservation::ConsumeResult::Success &&
 			child->installDevelopmentForkFilesystem(consumed.completion, inherited) == -EOPNOTSUPP &&
 			inherited.empty() && !child->_developmentFilesystem && child->_groups == before,

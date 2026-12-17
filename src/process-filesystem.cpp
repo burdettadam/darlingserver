@@ -1,5 +1,6 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/thread.hpp>
+#include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/exec-standard-descriptors.hpp>
 #include <darlingserver/exec-startup.h>
 #include <algorithm>
@@ -184,6 +185,73 @@ int DarlingServer::Process::_captureDevelopmentFilesystemForForkLocked(std::shar
 		if (caller) snapshot->context = _filesystemContextLocked(caller);
 		snapshot->threadDirectories = {};
 		output = std::move(snapshot);
+		return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+// Private, pre-initialization preparation. The supervisor must provide fresh
+// endpoints outside the registry lock. No guest message can supply channels.
+// This never captures memory, spends the completion or publishes a child.
+int DarlingServer::Process::_prepareForkChannels(const PendingRegistration& pending,
+	ForkReservation::Completion& completion, FD initial, FD replacement,
+	std::unique_ptr<const PreparedForkChannels>& output) {
+	if (output) return -EBUSY;
+	if (pending._process.get() != this || !pending._forkChild || pending._initializationAttempted ||
+		pending._committed || _forkCheckinState != ForkCheckinState::Pending) return -EINVAL;
+	std::shared_ptr<const ForkCredentials> snapshot;
+	if (int error = completion.stateForInstallation(id(), pending._process, snapshot)) return error;
+	auto parent = snapshot->parentProcess;
+	if (!parent || parent.get() == this || parent->id() == id() || pending._forkParentNSID <= 0 ||
+		parent->nsid() != pending._forkParentNSID || !snapshot->parentTask) return -ESRCH;
+	if (!snapshot->filesystem || !snapshot->filesystem->startupIdentity) return -EOPNOTSUPP;
+	if (!_pidfd || _dtapeTask || _developmentFilesystem || _imageMemory || _replacementImageMemoryCapture ||
+		!_threads.empty() || _dead) return -EBUSY;
+	if (int error = processLifetimeStatus(_pidfd->fd())) return error;
+
+	std::shared_ptr<ReplacementImageMemoryCapture> supervisor;
+	auto current = [&]() -> int {
+		std::shared_lock lock(parent->_rwlock);
+		if (int error = parent->_filesystemAdmissionStatusLocked()) return error;
+		const auto& active = parent->_developmentFilesystem;
+		if (!active || active->startupIdentity != snapshot->filesystem->startupIdentity ||
+			active->attachment != snapshot->filesystem->attachment ||
+			parent->_dtapeTask != snapshot->parentTask.get()) return -ESTALE;
+		if (!parent->_replacementImageMemoryCapture) return -EOPNOTSUPP;
+		if (supervisor && supervisor != parent->_replacementImageMemoryCapture) return -ESTALE;
+		supervisor = parent->_replacementImageMemoryCapture;
+		return 0;
+	};
+	if (int error = current()) return error;
+	struct stat a{}, b{}, original{};
+	if (fstat(initial.fd(), &a) || fstat(replacement.fd(), &b)) return -errno;
+	auto same = [](const struct stat& left, const struct stat& right) {
+		return left.st_dev == right.st_dev && left.st_ino == right.st_ino;
+	};
+	if (same(a, b)) return -EINVAL;
+	{
+		std::unique_lock lock(supervisor->_mutex, std::try_to_lock);
+		if (!lock) return -EAGAIN;
+		if (supervisor->_nativeProcess != parent->id() || supervisor->_processIdentity != parent->eternalID() ||
+			supervisor->_channelError ||
+			supervisor->_channel.fd() < 0) return -ESTALE;
+		if (fstat(supervisor->_channel.fd(), &original)) return -errno;
+		if (same(a, original) || same(b, original)) return -EINVAL;
+	}
+	try {
+		auto candidate = std::make_unique<PreparedForkChannels>();
+		candidate->snapshot = snapshot;
+		candidate->child = pending._process;
+		candidate->lifetime = _pidfd;
+		if (int error = InitialImageMemoryCapture::prepare(id(), std::move(initial),
+			supervisor->_supervisor, candidate->initial)) return error;
+		if (int error = ReplacementImageMemoryCapture::prepare(id(), std::move(replacement),
+			supervisor->_supervisor, candidate->replacement)) return error;
+		if (int error = current()) return error;
+		if (int error = processLifetimeStatus(_pidfd->fd())) return error;
+		std::shared_ptr<const ForkCredentials> rechecked;
+		if (int error = completion.stateForInstallation(id(), pending._process, rechecked)) return error;
+		if (rechecked != snapshot) return -ESTALE;
+		output = std::move(candidate);
 		return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }
