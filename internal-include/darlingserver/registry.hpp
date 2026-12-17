@@ -152,22 +152,47 @@ namespace DarlingServer {
 				_pendingIDs.insert(entry->id());
 				try { _pendingNSIDs.insert(entry->nsid()); }
 				catch (...) { _pendingIDs.erase(entry->id()); throw; }
-				reservedID = _eternalCounter++;
+				reservedID = _eternalCounter;
+				bool idAdded = false, nsidAdded = false, eternalAdded = false;
+				try {
+					idAdded = _map.try_emplace(entry->id(), nullptr).second;
+					nsidAdded = _nsmap.try_emplace(entry->nsid(), nullptr).second;
+					eternalAdded = _emap.try_emplace(reservedID, nullptr).second;
+					if (!idAdded || !nsidAdded || !eternalAdded)
+						throw std::runtime_error("Prepared registry slot collision");
+					++_eternalCounter;
+				} catch (...) {
+					if (eternalAdded) _emap.erase(reservedID);
+					if (nsidAdded) _nsmap.erase(entry->nsid());
+					if (idAdded) _map.erase(entry->id());
+					_pendingNSIDs.erase(entry->nsid());
+					_pendingIDs.erase(entry->id());
+					throw;
+				}
 			}
 			auto clearPending = [&] {
 				std::unique_lock lock(_rwlock);
+				_map.erase(entry->id());
+				_nsmap.erase(entry->nsid());
+				_emap.erase(reservedID);
 				_pendingIDs.erase(entry->id());
 				_pendingNSIDs.erase(entry->nsid());
 				lock.unlock();
 				_pendingChanged.notify_all();
 			};
-			RetiredEntries retired;
 			try {
 				prepareOutsideLock(entry, reservedID);
 				std::unique_lock lock(_rwlock);
-				if (_map.count(entry->id()) || _nsmap.count(entry->nsid()))
+				auto idSlot = _map.find(entry->id());
+				auto nsidSlot = _nsmap.find(entry->nsid());
+				auto eternalSlot = _emap.find(reservedID);
+				if (idSlot == _map.end() || nsidSlot == _nsmap.end() || eternalSlot == _emap.end() ||
+					idSlot->second || nsidSlot->second || eternalSlot->second)
 					throw std::runtime_error("Prepared registry slot was replaced");
-				_publishEntry(entry, retired, {}, reservedID);
+				entry->_setEternalID(reservedID);
+				idSlot->second = entry;
+				nsidSlot->second = entry;
+				eternalSlot->second = entry;
 				_pendingIDs.erase(entry->id());
 				_pendingNSIDs.erase(entry->nsid());
 				lock.unlock();
@@ -221,20 +246,20 @@ namespace DarlingServer {
 
 			auto it = _map.find(id);
 
-			if (it == _map.end()) {
+			if (it == _map.end() || !it->second) {
 				return false;
 			}
 
 			std::shared_ptr<Entry> entry = (*it).second;
 			auto it2 = _nsmap.find(entry->nsid());
 
-			if (it2 == _nsmap.end()) {
+			if (it2 == _nsmap.end() || !it2->second) {
 				return false;
 			}
 
 			auto it3 = _emap.find(entry->eternalID());
 
-			if (it3 == _emap.end()) {
+			if (it3 == _emap.end() || !it3->second) {
 				return false;
 			}
 
@@ -249,7 +274,7 @@ namespace DarlingServer {
 
 			auto it2 = _nsmap.find(nsid);
 
-			if (it2 == _nsmap.end()) {
+			if (it2 == _nsmap.end() || !it2->second) {
 				return false;
 			}
 
@@ -262,7 +287,7 @@ namespace DarlingServer {
 
 			auto it3 = _emap.find(entry->eternalID());
 
-			if (it3 == _emap.end()) {
+			if (it3 == _emap.end() || !it3->second) {
 				return false;
 			}
 
@@ -277,14 +302,14 @@ namespace DarlingServer {
 
 			auto it3 = _emap.find(eid);
 
-			if (it3 == _emap.end()) {
+			if (it3 == _emap.end() || !it3->second) {
 				return false;
 			}
 
 			std::shared_ptr<Entry> entry = (*it3).second;
 			auto it2 = _nsmap.find(entry->nsid());
 
-			if (it2 == _nsmap.end()) {
+			if (it2 == _nsmap.end() || !it2->second) {
 				return false;
 			}
 
@@ -422,7 +447,9 @@ namespace DarlingServer {
 				return result;
 			}
 			lock.lock();
-			return _map.size();
+			size_t result = 0;
+			for (const auto& [id, entry]: _map) if (entry) ++result;
+			return result;
 		};
 	};
 };

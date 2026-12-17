@@ -337,6 +337,9 @@ static void preparedRegistration() {
 	entered.get_future().wait();
 	check(!registry.lookupEntryByID(1) && !registry.lookupEntryByNSID(11) && registry.size() == 0,
 		"pending registration is invisible to all public indexes");
+	check(!registry.unregisterEntryByID(1) && !registry.unregisterEntryByNSID(11) &&
+		!registry.unregistryEntryByEternalID(0) && registry.size() == 0,
+		"unpublished preallocated slots cannot be removed through public unregister calls");
 	auto independent = std::make_shared<Entry>(2, 22);
 	check(registry.registerEntry(independent) && indexed(registry, independent),
 		"unrelated registration proceeds while preparation waits outside lock");
