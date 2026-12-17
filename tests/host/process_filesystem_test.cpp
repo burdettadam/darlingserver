@@ -944,6 +944,18 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 	check(process->tryCaptureForkCredentials(protectedCapture, thread) == 0 && protectedCapture &&
 		protectedCapture->filesystem && resource.use_count() > referencesBeforeCredentialCapture,
 		"registered caller captures the same startup resource for a later authenticated install");
+	{
+		Task childTask;
+		auto child = std::make_shared<Process>(&childTask.value);
+		child->identity = 8; child->nativeID = 1902;
+		FD writer;
+		auto reservation = ForkReservation::create(protectedCapture, writer);
+		auto consumed = reservation->consume(writer.fd(), child->id(), false, child);
+		std::vector<DevelopmentHandle> inherited;
+		check(consumed.result == ForkReservation::ConsumeResult::Success &&
+			child->installDevelopmentForkFilesystem(consumed.completion, inherited) == -EOPNOTSUPP &&
+			inherited.empty(), "unbound child installation still refuses the captured startup resource");
+	}
 	Process foreign(&task.value); auto foreignThread = foreign.addThread();
 	okay(foreign.attachDevelopmentFilesystem(context(authority), 0022), "foreign null observation context");
 	Snapshot foreignSnapshot;
