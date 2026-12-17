@@ -873,6 +873,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	publishSemaphore(_dtapeForkWaitSemaphore, forkWait);
 	_forkWaitGeneration = attempt;
 	_ordinaryForks.reset();
+	_selectedForkChannels.clear();
 	publishSemaphore(mainThread->_s2cPerformSempahore, perform);
 	publishSemaphore(mainThread->_s2cReplySempahore, reply);
 	publishSemaphore(mainThread->_s2cInterruptEnterSemaphore, interruptEnter);
@@ -3014,6 +3015,7 @@ void DarlingServer::Process::notifyDead() {
 		_selfReference = self;
 		_dead = true;
 		_ordinaryForks.reset();
+		_selectedForkChannels.clear();
 		release.work = std::move(_primaryRelease);
 		_pendingExecAttempts.swap(retiredAttempts);
 		_activeExecAttempt = 0;

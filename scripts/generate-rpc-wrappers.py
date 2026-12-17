@@ -1518,6 +1518,9 @@ calls.extend([
                   [], ALLOW_INTERRUPTIONS),
     ('fork_cancel', [('operation', 'uint64_t')], [], BOUNDED_CALL),
     ('fork_parent_ready', [('operation', 'uint64_t')], [], BOUNDED_CALL),
+    ('fork_prepare_selected', [('initial_fd', '@fd'), ('replacement_fd', '@fd')],
+                              [('operation', 'uint64_t')], BOUNDED_CALL),
+    ('fork_cancel_selected', [('operation', 'uint64_t')], [], BOUNDED_CALL),
 ])
 
 validate_calls(calls)

@@ -70,6 +70,13 @@ public:
 		bool _committed = false;
 	};
 #include PROCESS_FILESYSTEM_DECLARATIONS
+	struct SelectedForkChannels {
+		uint64_t issuer;
+		std::shared_ptr<FD> initial, replacement, parentLifetime;
+	};
+	std::unordered_map<uint64_t, SelectedForkChannels> _selectedForkChannels;
+	int _prepareSelectedForkChannels(uint64_t issuer, int initial, int replacement, uint64_t& operation);
+	int _cancelSelectedForkChannels(uint64_t issuer, uint64_t operation);
 
 	explicit Process(dtape_task_t* task = nullptr): _dtapeTask(task) {
 		int descriptors[2]; if (pipe(descriptors)) std::abort();

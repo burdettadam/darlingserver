@@ -573,6 +573,35 @@ void Call::ForkPrepare::processCall() {
 	_sendReply(code, operation);
 }
 
+void Call::ForkPrepareSelected::processCall() {
+	int code = -ESRCH;
+	uint64_t operation = 0;
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+			std::unique_lock lock(process->_rwlock, std::defer_lock);
+			std::lock(lock, threadLock);
+			code = process->_filesystemAdmissionStatusLocked();
+			if (!code && !process->_filesystemThreadMatchesLocked(thread, thread->eternalID())) code = -ESRCH;
+			if (!code) code = process->_prepareSelectedForkChannels(thread->eternalID(),
+				_body.initial_fd, _body.replacement_fd, operation);
+		}
+	}
+	_sendReply(code, operation);
+}
+
+void Call::ForkCancelSelected::processCall() {
+	int code = -ESRCH;
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			std::unique_lock lock(process->_rwlock);
+			if (process->_filesystemThreadMatchesLocked(thread, thread->eternalID()))
+				code = process->_cancelSelectedForkChannels(thread->eternalID(), _body.operation);
+		}
+	}
+	_sendReply(code);
+}
+
 void Call::ForkCheckin::processCall() {
 	int code = -ESRCH;
 	if (auto* thread = _thread.lock().get()) {

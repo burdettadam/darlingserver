@@ -966,6 +966,25 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 		process->_replacementImageMemoryCapture = RetainedImageMemoryFixture::forkParentChannel(
 			*process, FD(dup(peer[0][0])), supervisor);
 		if (process->_hasSelectedStartupFilesystemLocked()) {
+			uint64_t staged = 0;
+			const int aliasCode = process->_prepareSelectedForkChannels(11, peer[1][0], peer[1][0], staged);
+			check((aliasCode == -EINVAL || aliasCode == -EOPNOTSUPP) && !staged,
+				"selected stage refuses an aliased channel pair");
+			check(process->_prepareSelectedForkChannels(11, writer.fd(), peer[2][0], staged) == -ENOTSOCK,
+				"selected stage refuses a non-socket endpoint");
+			const int stagedCode = process->_prepareSelectedForkChannels(11, peer[1][0], peer[2][0], staged);
+			if (!stagedCode) {
+				check(staged && process->_selectedForkChannels.size() == 1 &&
+					process->_selectedForkChannels.at(staged).parentLifetime == process->_pidfd,
+					"selected stage retains exact parent lifetime and private copies");
+				check(process->_cancelSelectedForkChannels(12, staged) == -ESRCH &&
+					process->_selectedForkChannels.size() == 1,
+					"foreign issuer cannot retire a staged operation");
+				check(process->_cancelSelectedForkChannels(11, staged) == 0 &&
+					process->_selectedForkChannels.empty() &&
+					process->_cancelSelectedForkChannels(11, staged) == -ESRCH,
+					"issuer cancellation retires exactly one staged operation");
+			}
 			++process->identity;
 			check(prepare(peer[1][0], peer[2][0]) == -ESTALE && !channels,
 				"same native PID under a different parent registration is stale");

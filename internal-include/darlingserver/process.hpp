@@ -242,6 +242,15 @@ namespace DarlingServer {
 		ExecAttemptID _forkWaitGeneration = 0;
 		uint64_t _ordinaryForkOperation = 0;
 		std::shared_ptr<class OrdinaryForks> _ordinaryForks;
+		struct SelectedForkChannels {
+			uint64_t issuer;
+			std::shared_ptr<FD> initial;
+			std::shared_ptr<FD> replacement;
+			std::shared_ptr<FD> parentLifetime;
+		};
+		std::unordered_map<uint64_t, SelectedForkChannels> _selectedForkChannels;
+		int _prepareSelectedForkChannels(uint64_t issuer, int initial, int replacement, uint64_t& operation);
+		int _cancelSelectedForkChannels(uint64_t issuer, uint64_t operation);
 		int _bindOrdinaryFork(uint64_t operation);
 		ExecAttemptID _forkParentWaitGeneration = 0;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore = nullptr;

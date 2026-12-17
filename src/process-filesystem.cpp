@@ -4,6 +4,7 @@
 #include <darlingserver/exec-standard-descriptors.hpp>
 #include <darlingserver/exec-startup.h>
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <fcntl.h>
 #include <limits>
@@ -12,6 +13,52 @@
 #include <sys/stat.h>
 
 using namespace DarlingServer::Filesystem;
+
+int DarlingServer::Process::_prepareSelectedForkChannels(uint64_t issuer, int initial, int replacement,
+	uint64_t& operation) {
+	// Called under the parent's Process lock by its exact registered Thread.
+	if (!issuer || initial < 0 || replacement < 0 || initial == replacement ||
+		!_developmentFilesystem || !_developmentFilesystem->startupIdentity ||
+		!_replacementImageMemoryCapture || !_pidfd || _dead) return -EOPNOTSUPP;
+	if (_selectedForkChannels.size() >= 1024) return -EAGAIN;
+	auto supervisor = _replacementImageMemoryCapture;
+	const auto& identity = supervisor->_supervisor;
+	if (int error = InitialImageMemoryCapture::prepareChannel(initial, identity)) return error;
+	if (int error = InitialImageMemoryCapture::prepareChannel(replacement, identity)) return error;
+	struct stat first{}, second{}, original{};
+	if (fstat(initial, &first) || fstat(replacement, &second)) return -errno;
+	if (first.st_dev == second.st_dev && first.st_ino == second.st_ino) return -EINVAL;
+	{
+		std::unique_lock lock(supervisor->_mutex, std::try_to_lock);
+		if (!lock) return -EAGAIN;
+		if (supervisor->_channel.fd() < 0 || supervisor->_channelError ||
+			supervisor->_nativeProcess != id() || supervisor->_processIdentity != eternalID()) return -ESTALE;
+		if (fstat(supervisor->_channel.fd(), &original)) return -errno;
+		if ((first.st_dev == original.st_dev && first.st_ino == original.st_ino) ||
+			(second.st_dev == original.st_dev && second.st_ino == original.st_ino)) return -EINVAL;
+	}
+	FD firstCopy(fcntl(initial, F_DUPFD_CLOEXEC, 0));
+	if (firstCopy.fd() < 0) return -errno;
+	FD secondCopy(fcntl(replacement, F_DUPFD_CLOEXEC, 0));
+	if (secondCopy.fd() < 0) return -errno;
+	static std::atomic<uint64_t> next{1};
+	const uint64_t id = next.fetch_add(1);
+	if (!id) return -EOVERFLOW;
+	try {
+		_selectedForkChannels.emplace(id, SelectedForkChannels{issuer,
+			std::make_shared<FD>(std::move(firstCopy)),
+			std::make_shared<FD>(std::move(secondCopy)), _pidfd});
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+	operation = id;
+	return 0;
+}
+
+int DarlingServer::Process::_cancelSelectedForkChannels(uint64_t issuer, uint64_t operation) {
+	auto it = _selectedForkChannels.find(operation);
+	if (it == _selectedForkChannels.end() || it->second.issuer != issuer) return -ESRCH;
+	_selectedForkChannels.erase(it);
+	return 0;
+}
 
 namespace {
 bool sameThreadOwner(const std::weak_ptr<DarlingServer::Thread>& recorded,
