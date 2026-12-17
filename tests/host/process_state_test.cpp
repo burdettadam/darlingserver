@@ -16,6 +16,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
+#include <array>
+#include <algorithm>
 
 // defined next to the functions in darlingserver.cpp
 static mode_t userUmask = 022;

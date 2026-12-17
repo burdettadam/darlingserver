@@ -122,6 +122,7 @@ add_custom_target(generate_dserver_rpc_wrappers
 )
 
 option(DARLING_TEST_FORK_BIRTH "Observe ordinary fork birth in a matched development runtime" OFF)
+option(DARLING_TEST_SELECTED_FORK_CHANNELS "Transfer isolated selected-fork test channels to launchd" OFF)
 add_executable(darlingserver
 	src/darlingserver.cpp
 	src/server.cpp
@@ -184,6 +185,7 @@ endif()
 
 target_compile_definitions(darlingserver PRIVATE
 	$<$<BOOL:${DARLING_TEST_FORK_BIRTH}>:DARLING_TEST_FORK_BIRTH=1>
+	$<$<BOOL:${DARLING_TEST_SELECTED_FORK_CHANNELS}>:DARLING_TEST_SELECTED_FORK_CHANNELS=1>
 	DARLING_GUEST_METADATA_PATH="${CMAKE_INSTALL_PREFIX}/share/darling/guest-metadata"
 	DARLING_COMPOSEFS_INSTALLATION_ROOT="${DARLING_COMPOSEFS_INSTALLATION_ROOT}"
 )
