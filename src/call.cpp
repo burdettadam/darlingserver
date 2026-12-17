@@ -706,7 +706,7 @@ void Call::ForkPrepareSelected::processCall() {
 			std::shared_ptr<const ForkCredentials> snapshot;
 			std::shared_ptr<ForkReservation> reservation;
 			code = process->tryCaptureForkCredentials(snapshot, thread);
-			if (!code && (!snapshot || !snapshot->filesystem || !snapshot->filesystem->startupIdentity))
+			if (!code && (!snapshot || !snapshot->filesystem))
 				code = -EOPNOTSUPP;
 			if (!code) {
 				try { reservation = ForkReservation::create(snapshot, reservationClient); }
