@@ -521,6 +521,9 @@ int Process::_bindOrdinaryFork(uint64_t operation) {
 	std::unique_lock lock(parent->_rwlock);
 	if (parent->_dead || parent->_forkWaitGeneration != _forkParentWaitGeneration ||
 		!parent->_ordinaryForks || parent->_developmentFilesystem) return -ESRCH;
+#ifdef DARLING_TEST_FORK_BIRTH
+	if (!parent->_ordinaryForks->observedChild(operation, id(), owner->fd())) return -ESRCH;
+#endif
 	if (int error = parent->_ordinaryForks->bind(operation, nsid(), witness)) return error;
 	_ordinaryForkOperation = operation;
 	return 0;
@@ -543,6 +546,27 @@ void Call::ForkPrepare::processCall() {
 					if (!process->_ordinaryForks) process->_ordinaryForks = std::make_shared<OrdinaryForks>();
 					code = process->_ordinaryForks->prepare(thread->eternalID(), operation);
 				}
+#ifdef DARLING_TEST_FORK_BIRTH
+				if (!code) {
+					// Attach only to this registered, kernel-discovered caller while
+					// it waits for our prepare reply. Never use a stack-hint guess.
+					const auto issuer = thread->eternalID();
+					const auto creator = thread->id();
+					lock.unlock();
+					std::shared_ptr<NativeForkBirth> birth;
+					code = NativeForkBirth::arm(process->id(), creator, thread->_registeredCreator.fd(), birth);
+					std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+					std::lock(lock, threadLock);
+					if (!code) code = process->_filesystemAdmissionStatusLocked();
+					if (!code && (!process->_ordinaryForks || process->_developmentFilesystem ||
+						thread->id() != creator || !process->_filesystemThreadMatchesLocked(thread, issuer)))
+						code = -ESRCH;
+					if (!code) code = process->_ordinaryForks->arm(issuer, operation, birth);
+					if (code && process->_ordinaryForks) process->_ordinaryForks->cancel(issuer, operation);
+					threadLock.unlock();
+					lock.unlock();
+				}
+#endif
 			}
 		}
 	} catch (const std::bad_alloc&) { code = -ENOMEM; }
@@ -569,6 +593,29 @@ void Call::ForkCheckin::processCall() {
 			}
 		}
 	}
+	_sendReply(code);
+}
+
+void Call::ForkParentReady::processCall() {
+	int code = -EOPNOTSUPP;
+#ifdef DARLING_TEST_FORK_BIRTH
+	code = -ESRCH;
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			std::shared_ptr<NativeForkBirth> birth;
+			{
+				std::shared_lock lock(process->_rwlock, std::defer_lock);
+				std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+				std::lock(lock, threadLock);
+				if (process->_ordinaryForks && !process->_developmentFilesystem &&
+					!process->_filesystemAdmissionStatusLocked() &&
+					process->_filesystemThreadMatchesLocked(thread, thread->eternalID()))
+					birth = process->_ordinaryForks->observer(thread->eternalID(), _body.operation);
+			}
+			if (birth) code = birth->parentReady();
+		}
+	}
+#endif
 	_sendReply(code);
 }
 

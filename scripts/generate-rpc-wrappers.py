@@ -1517,6 +1517,7 @@ calls.extend([
     ('fork_wait', [('operation', 'uint64_t'), ('child_pid', 'int32_t'), ('child_pidfd', '@fd')],
                   [], ALLOW_INTERRUPTIONS),
     ('fork_cancel', [('operation', 'uint64_t')], [], BOUNDED_CALL),
+    ('fork_parent_ready', [('operation', 'uint64_t')], [], BOUNDED_CALL),
 ])
 
 validate_calls(calls)

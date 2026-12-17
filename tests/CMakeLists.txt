@@ -61,6 +61,12 @@ set_tests_properties(darlingserver_credential_token_readers PROPERTIES TIMEOUT 2
 dserver_host_test(fork_reservation SOURCES ${host}/fork_reservation_test.cpp ${root}/src/fork-reservation.cpp
 	${root}/src/utility.cpp ${root}/src/message.cpp ${host}/log_stub.cpp)
 target_include_directories(dserver_fork_reservation_test BEFORE PRIVATE ${host}/fork-stubs ${host}/credentials-stubs ${root}/duct-tape/include)
+if(DARLING_TEST_FORK_BIRTH)
+	dserver_host_test(native_fork_birth SOURCES ${host}/native_fork_birth_test.cpp ${root}/src/native-fork-birth.cpp)
+	target_compile_definitions(dserver_native_fork_birth_test PRIVATE DARLING_TEST_FORK_BIRTH=1)
+	target_link_options(dserver_native_fork_birth_test PRIVATE -Wl,--wrap=waitpid)
+	set_tests_properties(darlingserver_native_fork_birth PROPERTIES TIMEOUT 45)
+endif()
 dserver_host_test(ordinary_fork SOURCES ${host}/ordinary_fork_test.cpp)
 dserver_host_test(fork_completion SOURCES ${host}/fork_completion_test.cpp ${root}/src/fork-reservation.cpp ${root}/src/utility.cpp)
 target_include_directories(dserver_fork_completion_test BEFORE PRIVATE ${host}/fork-stubs ${host}/credentials-stubs ${root}/duct-tape/include)

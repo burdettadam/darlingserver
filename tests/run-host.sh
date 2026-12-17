@@ -235,6 +235,9 @@ case $test in
 			"$here/host/fork_reservation_test.cpp" "$root/src/fork-reservation.cpp" "$root/src/utility.cpp" \
 			"$root/src/message.cpp" "$here/host/log_stub.cpp"
 		;;
+	native_fork_birth)
+		$cxx $flags -pthread -Wl,--wrap=waitpid -DDARLING_TEST_FORK_BIRTH=1 -o "$work/t" "$here/host/native_fork_birth_test.cpp" "$root/src/native-fork-birth.cpp"
+		;;
 	ordinary_fork)
 		$cxx $flags -o "$work/t" "$here/host/ordinary_fork_test.cpp"
 		;;

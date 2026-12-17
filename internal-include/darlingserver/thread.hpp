@@ -33,6 +33,9 @@
 #include <optional>
 
 #include <darlingserver/message.hpp>
+#ifdef DARLING_TEST_FORK_BIRTH
+#include <darlingserver/utility.hpp>
+#endif
 #include <darlingserver/duct-tape.h>
 #include <darlingserver/logging.hpp>
 #include <darlingserver/stack-pool.hpp>
@@ -85,6 +88,9 @@ namespace DarlingServer {
 
 		pid_t _tid;
 		pid_t _nstid;
+#ifdef DARLING_TEST_FORK_BIRTH
+		FD _registeredCreator;
+#endif
 		EternalID _eid = EternalIDInvalid;
 		std::shared_ptr<Process> _process;
 		std::shared_ptr<Call> _pendingCall;

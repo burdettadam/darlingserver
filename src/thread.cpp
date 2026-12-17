@@ -50,6 +50,10 @@
 #include <array>
 #include <utility>
 #include <sys/ptrace.h>
+#ifdef DARLING_TEST_FORK_BIRTH
+#include <darlingserver/native-fork-birth.hpp>
+#include <fcntl.h>
+#endif
 #include <sys/user.h>
 #include <sys/wait.h>
 #if defined(__ANDROID__) || defined(__BIONIC__)
@@ -122,6 +126,10 @@ static pid_t findThreadByStackHint(const std::vector<pid_t>& ids, void* stackHin
 	guessed = false;
 
 	for (auto id : ids) {
+#ifdef DARLING_TEST_FORK_BIRTH
+		DarlingServer::NativeTraceClaim trace(id);
+		if (!trace) continue;
+#endif
 		if (ptrace(PTRACE_ATTACH, id, 0, 0) == -1) {
 			continue;
 		}
@@ -209,6 +217,11 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 			continue;
 		}
 
+#ifdef DARLING_TEST_FORK_BIRTH
+		// Pin before the namespace lookup. A guess during the fallback scan
+		// cannot acquire a witness. Only the matching task retains this FD.
+		FD candidateOwner(syscall(SYS_pidfd_open, candidate, O_EXCL /* PIDFD_THREAD */));
+#endif
 		std::ifstream statusFile(entry.path() / "status");
 		std::string line;
 
@@ -230,6 +243,9 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 				}
 
 				_tid = candidate;
+#ifdef DARLING_TEST_FORK_BIRTH
+				_registeredCreator = std::move(candidateOwner);
+#endif
 
 				break;
 			}

@@ -121,11 +121,13 @@ add_custom_target(generate_dserver_rpc_wrappers
 		${CMAKE_CURRENT_BINARY_DIR}/src/rpc.c
 )
 
+option(DARLING_TEST_FORK_BIRTH "Observe ordinary fork birth in a matched development runtime" OFF)
 add_executable(darlingserver
 	src/darlingserver.cpp
 	src/server.cpp
 	src/message.cpp
 	src/call.cpp
+	$<$<BOOL:${DARLING_TEST_FORK_BIRTH}>:src/native-fork-birth.cpp>
 	src/registry.cpp
 	src/logging.cpp
 	src/process.cpp
@@ -181,6 +183,7 @@ if (NOT DARLING_COMPOSEFS_INSTALLATION_ROOT STREQUAL "")
 endif()
 
 target_compile_definitions(darlingserver PRIVATE
+	$<$<BOOL:${DARLING_TEST_FORK_BIRTH}>:DARLING_TEST_FORK_BIRTH=1>
 	DARLING_GUEST_METADATA_PATH="${CMAKE_INSTALL_PREFIX}/share/darling/guest-metadata"
 	DARLING_COMPOSEFS_INSTALLATION_ROOT="${DARLING_COMPOSEFS_INSTALLATION_ROOT}"
 )
