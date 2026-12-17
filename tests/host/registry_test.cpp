@@ -321,9 +321,50 @@ static void initializationBoundary() {
 }
 #endif
 
+static void preparedRegistration() {
+	Registry registry;
+	std::promise<void> entered, release;
+	auto releaseFuture = release.get_future().share();
+	auto worker = std::async(std::launch::async, [&] {
+		return registry.registerPreparedIfAbsent(11, [] { return std::make_shared<Entry>(1, 11); },
+			[&](const std::shared_ptr<Entry>& candidate, DarlingServer::EternalID id) {
+				check(id == 0 && candidate->eternalID() == DarlingServer::EternalIDInvalid,
+					"prepared entry has a reserved identity but is not published");
+				entered.set_value();
+				releaseFuture.wait();
+			});
+	});
+	entered.get_future().wait();
+	check(!registry.lookupEntryByID(1) && !registry.lookupEntryByNSID(11) && registry.size() == 0,
+		"pending registration is invisible to all public indexes");
+	auto independent = std::make_shared<Entry>(2, 22);
+	check(registry.registerEntry(independent) && indexed(registry, independent),
+		"unrelated registration proceeds while preparation waits outside lock");
+	auto duplicate = std::async(std::launch::async, [&] {
+		return registry.registerIfAbsent(11, [] { return std::make_shared<Entry>(3, 11); });
+	});
+	check(duplicate.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout,
+		"same namespace waits for the pending owner");
+	release.set_value();
+	auto accepted = worker.get();
+	check(indexed(registry, accepted) && duplicate.get() == accepted && registry.size() == 2,
+		"prepared publication commits once and wakes the duplicate caller");
+	try {
+		registry.registerPreparedIfAbsent(33, [] { return std::make_shared<Entry>(3, 33); },
+			[](const std::shared_ptr<Entry>&, DarlingServer::EternalID) { throw std::runtime_error("cancel"); });
+	} catch (const std::runtime_error&) {}
+	check(!registry.lookupEntryByID(3) && !registry.lookupEntryByNSID(33) && registry.size() == 2,
+		"failed preparation removes both unpublished reservations");
+	auto retry = registry.registerPreparedIfAbsent(33, [] { return std::make_shared<Entry>(3, 33); },
+		[](const std::shared_ptr<Entry>&, DarlingServer::EternalID) {});
+	check(indexed(registry, retry) && retry->eternalID() > accepted->eternalID(),
+		"retry receives a new identity after rollback");
+}
+
 int main() {
 	alarm(15);
 	registrationCompatibility();
+	preparedRegistration();
 	scopedFactories();
 	nestedAndRelease();
 	publicationFaults(false, false, false);

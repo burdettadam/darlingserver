@@ -31,6 +31,8 @@
 #include <array>
 #include <tuple>
 #include <stdexcept>
+#include <unordered_set>
+#include <condition_variable>
 
 #include <sys/types.h>
 
@@ -50,6 +52,9 @@ namespace DarlingServer {
 		// this is only accessed with the lock held, so no need for atomics
 		uint64_t _eternalCounter = 0;
 		mutable std::shared_mutex _rwlock;
+		std::unordered_set<typename Entry::ID> _pendingIDs;
+		std::unordered_set<typename Entry::NSID> _pendingNSIDs;
+		std::condition_variable_any _pendingChanged;
 
 		// sometimes, the factory used with registerIfAbsent needs to be able to look up other entries
 		// (and the factory is called with the lock held, so trying to acquire the lock again would be a deadlock)
@@ -76,9 +81,11 @@ namespace DarlingServer {
 		using RetiredEntries = std::array<std::shared_ptr<Entry>, 3>;
 		using BeforePublication = std::function<void(const std::shared_ptr<Entry>&, EternalID)>;
 		void _publishEntry(const std::shared_ptr<Entry>& entry, RetiredEntries& retired,
-			const BeforePublication& beforePublication = {}) {
-			if (_eternalCounter == EternalIDInvalid) throw std::overflow_error("Registry eternal IDs exhausted");
-			const EternalID reservedID = _eternalCounter;
+			const BeforePublication& beforePublication = {},
+			std::optional<EternalID> preparedIdentity = std::nullopt) {
+			if (!preparedIdentity && _eternalCounter == EternalIDInvalid)
+				throw std::overflow_error("Registry eternal IDs exhausted");
+			const EternalID reservedID = preparedIdentity ? *preparedIdentity : _eternalCounter;
 			auto byID = _map.end();
 			auto byNSID = _nsmap.end();
 			auto byEternalID = _emap.end();
@@ -94,7 +101,7 @@ namespace DarlingServer {
 					// Initialization may need parent lookups in this same registry.
 					// Once handed to initialization, an ID must not be reused even
 					// if an unpublished native context survives asynchronous rollback.
-					++_eternalCounter;
+					if (!preparedIdentity) ++_eternalCounter;
 					FactoryScope initialization(this);
 					beforePublication(entry, reservedID);
 				}
@@ -109,7 +116,7 @@ namespace DarlingServer {
 			// remaining pointer moves/copies cannot allocate. Keep any displaced
 			// owners alive until the caller has released the registry lock.
 			entry->_setEternalID(reservedID);
-			if (!beforePublication) ++_eternalCounter;
+			if (!beforePublication && !preparedIdentity) ++_eternalCounter;
 			retired = {std::move(byID->second), std::move(byNSID->second), std::move(byEternalID->second)};
 			byID->second = entry;
 			byNSID->second = entry;
@@ -120,11 +127,61 @@ namespace DarlingServer {
 		using ID = typename Entry::ID;
 		using NSID = typename Entry::NSID;
 
+		// Reserve identity and both names while lengthy, fallible preparation runs
+		// without the registry lock. The entry remains invisible until commit.
+		std::shared_ptr<Entry> registerPreparedIfAbsent(NSID nsid,
+			std::function<std::shared_ptr<Entry>()> entryFactory,
+			BeforePublication prepareOutsideLock) {
+			std::shared_ptr<Entry> entry;
+			EternalID reservedID;
+			{
+				std::unique_lock lock(_rwlock);
+				for (;;) {
+					_pendingChanged.wait(lock, [&] { return !_pendingNSIDs.count(nsid); });
+					if (auto it = _nsmap.find(nsid); it != _nsmap.end()) return it->second;
+					{
+						FactoryScope scope(this);
+						entry = entryFactory();
+					}
+					if (!entry) return nullptr;
+					if (!_pendingIDs.count(entry->id())) break;
+					_pendingChanged.wait(lock, [&] { return !_pendingIDs.count(entry->id()); });
+				}
+				if (_map.count(entry->id()) || _nsmap.count(entry->nsid())) return nullptr;
+				if (_eternalCounter == EternalIDInvalid) throw std::overflow_error("Registry eternal IDs exhausted");
+				_pendingIDs.insert(entry->id());
+				try { _pendingNSIDs.insert(entry->nsid()); }
+				catch (...) { _pendingIDs.erase(entry->id()); throw; }
+				reservedID = _eternalCounter++;
+			}
+			auto clearPending = [&] {
+				std::unique_lock lock(_rwlock);
+				_pendingIDs.erase(entry->id());
+				_pendingNSIDs.erase(entry->nsid());
+				lock.unlock();
+				_pendingChanged.notify_all();
+			};
+			RetiredEntries retired;
+			try {
+				prepareOutsideLock(entry, reservedID);
+				std::unique_lock lock(_rwlock);
+				if (_map.count(entry->id()) || _nsmap.count(entry->nsid()))
+					throw std::runtime_error("Prepared registry slot was replaced");
+				_publishEntry(entry, retired, {}, reservedID);
+				_pendingIDs.erase(entry->id());
+				_pendingNSIDs.erase(entry->nsid());
+				lock.unlock();
+				_pendingChanged.notify_all();
+				return entry;
+			} catch (...) { clearPending(); throw; }
+		}
+
 		std::shared_ptr<Entry> registerIfAbsent(NSID nsid, std::function<std::shared_ptr<Entry>()> entryFactory,
 			BeforePublication beforePublication = {}) {
 			std::shared_ptr<Entry> entry;
 			RetiredEntries retired;
 			std::unique_lock lock(_rwlock);
+			_pendingChanged.wait(lock, [&] { return !_pendingNSIDs.count(nsid); });
 
 			auto it2 = _nsmap.find(nsid);
 			if (it2 != _nsmap.end()) {
@@ -135,6 +192,7 @@ namespace DarlingServer {
 				FactoryScope registration(this);
 				entry = entryFactory();
 			}
+			_pendingChanged.wait(lock, [&] { return !_pendingIDs.count(entry ? entry->id() : ID{}); });
 
 			if (!entry) {
 				return nullptr;
@@ -149,7 +207,8 @@ namespace DarlingServer {
 			RetiredEntries retired;
 			std::unique_lock lock(_rwlock);
 
-			if (!replace && (_map.find(entry->id()) != _map.end() || _nsmap.find(entry->nsid()) != _nsmap.end())) {
+			if (_pendingIDs.count(entry->id()) || _pendingNSIDs.count(entry->nsid()) ||
+				(!replace && (_map.find(entry->id()) != _map.end() || _nsmap.find(entry->nsid()) != _nsmap.end()))) {
 				return false;
 			}
 
