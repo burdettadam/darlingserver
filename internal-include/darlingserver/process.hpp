@@ -365,9 +365,13 @@ namespace DarlingServer {
 		};
 		std::unique_ptr<const PreparedForkChannels> _selectedPreparedChannels;
 		std::shared_ptr<ForkReservation::Completion> _selectedForkCompletion;
+		std::weak_ptr<Process> _selectedForkParent;
+		uint64_t _selectedForkIssuer = 0;
+		void _cancelSelectedPendingFork() noexcept;
 		int _prepareForkChannels(const PendingRegistration& pending,
 			ForkReservation::Completion& completion, FD initial, FD replacement,
-			std::unique_ptr<const PreparedForkChannels>& output);
+			std::unique_ptr<const PreparedForkChannels>& output,
+			std::shared_ptr<FD> observedLifetime = {});
 		int _captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const Filesystem::ProcessState>& output,
 			const std::shared_ptr<Thread>& caller = {});
 		void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries& retired) noexcept;

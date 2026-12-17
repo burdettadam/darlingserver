@@ -205,6 +205,36 @@ int main(int, char**) {
 	CHECK(fcntl(selectedPipe[0], F_GETFD) < 0 && errno == EBADF,
 		"selected rollback closes its extracted reservation descriptor");
 	close(selectedPipe[1]);
+	auto selectedCheckin = [](int pid, uint64_t operation) {
+		int pair[2];
+		if (pipe(pair)) throw std::runtime_error("selected reservation pipe");
+		Message message(sizeof(dserver_rpc_call_fork_checkin_selected_t), 0);
+		auto body = reinterpret_cast<dserver_rpc_call_fork_checkin_selected_t*>(message.bytes.data());
+		body->header = {dserver_callnum_fork_checkin_selected, pid, pid, 0};
+		body->body = {100, operation, 0, 0x25000, -1};
+		message.kernelPid = pid + 400;
+		message.addr = "selected-child";
+		message.fds.push_back(pair[0]);
+		close(pair[1]);
+		return message;
+	};
+	Process::allowSelectedInstall = true;
+	Call::basicReply = 0;
+	const auto installs = Process::selectedInstalls;
+	send(selectedCheckin(505, 23));
+	CHECK(procs.m.count(505) && threads.m.count(505) &&
+		threads.m[505]->observedStackHint == reinterpret_cast<void*>(0x25000) &&
+		Process::selectedInstalls == installs + 1,
+		"selected check-in installs before publishing its process and main thread");
+	Process::failSelectedInstall = true;
+	Call::basicReply = 0;
+	const auto rollbacks = Process::selectedRollbacks;
+	send(selectedCheckin(506, 24));
+	CHECK(Call::basicReply == -ESRCH && !procs.m.count(506) && !threads.m.count(506) &&
+		Process::selectedRollbacks == rollbacks + 1,
+		"failed selected install rolls back without publishing a process or thread");
+	Process::failSelectedInstall = false;
+	Process::allowSelectedInstall = false;
 	lifetimeOwnership();
 
 	std::printf("%s (%d failures)\n", fails ? "FAILED" : "OK", fails);

@@ -168,6 +168,9 @@ case $test in
 		if grep -q 'Thread::PendingRegistration pendingThread' "$root/src/call.cpp"; then
 			call_flags=-DCALL_THREAD_PENDING=1
 		fi
+		if [ "$test" = call_fork_checkin ]; then
+			call_flags="$call_flags -DDARLING_TEST_FORK_BIRTH=1"
+		fi
 		$cxx $flags $call_flags -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" \
 			"$here/host/${test}_test.cpp" "$root/src/utility.cpp"
 		;;

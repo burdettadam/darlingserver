@@ -8,6 +8,7 @@
 #include <darlingserver/filesystem-process-state.hpp>
 #include <darlingserver/recorded-regular-stat.h>
 #include <darlingserver/fork-reservation.hpp>
+#include <darlingserver/ordinary-fork.hpp>
 #include <darlingserver/readable-object.hpp>
 #include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/exec-admission.hpp>
@@ -40,6 +41,8 @@ public:
 	mutable ObservedMutex _rwlock;
 	dtape_task_t* _dtapeTask = nullptr;
 	std::shared_ptr<FD> _pidfd, lifetimeWriter;
+	std::shared_ptr<OrdinaryForks> _ordinaryForks;
+	uint64_t _ordinaryForkOperation = 0;
 	bool _dead = false;
 	std::shared_ptr<BlockingCancellationDomain> _blockingImageLifetime = std::make_shared<BlockingCancellationDomain>();
 	std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain = std::make_shared<BlockingCancellationDomain>(_blockingImageLifetime);

@@ -113,9 +113,10 @@ namespace DarlingServer {
 		// never authority. The caller pins it for the duration of this call.
 		bool matches(int descriptor) const;
 
-		// Caller must hold the process registry's registration lock, derive pid
-		// from kernel message credentials, and determine alreadyRegistered from
-		// that registry. No client may supply either authority decision.
+		// Caller must hold the process registry's registration lock or an exact
+		// unpublished registry reservation, derive pid from kernel message
+		// credentials, and determine alreadyRegistered from that registry.
+		// No client may supply either authority decision.
 		// Consumption spends the authority even if child construction fails.
 		// Keep/move the completion handle through all construction paths; no
 		// second operation may complete it using only the child's numeric PID.

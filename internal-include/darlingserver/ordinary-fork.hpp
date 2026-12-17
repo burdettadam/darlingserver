@@ -93,6 +93,15 @@ public:
 		return 0;
 	}
 #ifdef DARLING_TEST_FORK_BIRTH
+	int adoptSelected(uint64_t issuer, uint64_t id, std::shared_ptr<NativeForkBirth> birth) {
+		if (!issuer || !(id & (uint64_t{1} << 63)) || !birth || entries.size() >= 1024)
+			return -EINVAL;
+		auto [it, inserted] = entries.try_emplace(id);
+		if (!inserted) return -EALREADY;
+		it->second.issuer = issuer;
+		it->second.birth = std::move(birth);
+		return 0;
+	}
 	int arm(uint64_t issuer, uint64_t id, std::shared_ptr<NativeForkBirth> birth) {
 		auto it = entries.find(id);
 		if (it == entries.end() || it->second.issuer != issuer || !birth || it->second.birth)

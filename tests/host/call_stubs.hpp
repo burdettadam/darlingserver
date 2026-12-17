@@ -66,6 +66,7 @@ struct NullBuf : std::streambuf { int overflow(int c) override { return c; } };
 static NullBuf nullBuf;
 static std::ostream nullStream(&nullBuf);
 namespace DarlingServer {
+	namespace Filesystem { struct DevelopmentHandle {}; }
 	struct Log {
 		enum class Type { Debug = 1, Info = 2, Warning = 3, Error = 4 };
 	};
@@ -127,14 +128,28 @@ namespace DarlingServer {
 		struct ForkParentGone : std::exception {};
 		inline static bool missingForkParent = false;
 		inline static unsigned selectedBindAttempts = 0;
+		inline static bool allowSelectedInstall = false;
+		inline static bool failSelectedInstall = false;
+		inline static unsigned selectedInstalls = 0, selectedRollbacks = 0;
 		enum class Architecture { x86_64 };
 		pid_t _id, _nsid;
 		bool _forkChild;
 		pid_t _forkParentNSID;
+		struct Completion { int installed() { return 0; } };
 		int _bindOrdinaryFork(uint64_t operation) { return operation ? 0 : -EINVAL; }
 		int _bindSelectedFork(const PendingRegistration&, uint64_t, int descriptor) {
 			++selectedBindAttempts;
-			return descriptor >= 0 ? -EOPNOTSUPP : -EBADF;
+			if (descriptor < 0) return -EBADF;
+			if (!allowSelectedInstall) return -EOPNOTSUPP;
+			_selectedForkCompletion = std::make_shared<Completion>();
+			_selectedPreparedChannels = std::make_shared<int>(1);
+			return 0;
+		}
+		std::shared_ptr<Completion> _selectedForkCompletion;
+		std::shared_ptr<void> _selectedPreparedChannels;
+		void _cancelSelectedPendingFork() noexcept { ++selectedRollbacks; }
+		int installDevelopmentForkFilesystem(Completion&, std::vector<Filesystem::DevelopmentHandle>&) {
+			++selectedInstalls; return allowSelectedInstall && !failSelectedInstall ? 0 : -EOPNOTSUPP;
 		}
 		FD lifetime;
 		inline static bool failConstruction = false;
@@ -257,6 +272,10 @@ namespace DarlingServer {
 				slot->second = t;
 			}
 			return t;
+		}
+		std::shared_ptr<T> registerPreparedIfAbsent(pid_t id, std::function<std::shared_ptr<T>()> make,
+			std::function<void(const std::shared_ptr<T>&, EternalID)> prepare) {
+			return registerIfAbsent(id, std::move(make), std::move(prepare));
 		}
 	};
 	static Registry<Process> procs;

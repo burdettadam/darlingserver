@@ -1,6 +1,7 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/thread.hpp>
 #include <darlingserver/retained-image-memory.hpp>
+#include <darlingserver/ordinary-fork.hpp>
 #ifdef DARLING_TEST_FORK_BIRTH
 #include <darlingserver/native-fork-birth.hpp>
 #endif
@@ -44,7 +45,8 @@ int DarlingServer::Process::_prepareSelectedForkChannels(uint64_t issuer, int in
 	if (firstCopy.fd() < 0) return -errno;
 	FD secondCopy(fcntl(replacement, F_DUPFD_CLOEXEC, 0));
 	if (secondCopy.fd() < 0) return -errno;
-	static std::atomic<uint64_t> next{1};
+	// Keep this opt-in operation space disjoint from ordinary fork IDs.
+	static std::atomic<uint64_t> next{uint64_t{1} << 63};
 	const uint64_t id = next.fetch_add(1);
 	if (!id) return -EOVERFLOW;
 	try {
@@ -61,6 +63,7 @@ int DarlingServer::Process::_cancelSelectedForkChannels(uint64_t issuer, uint64_
 	if (it == _selectedForkChannels.end() || it->second.issuer != issuer) return -ESRCH;
 #ifdef DARLING_TEST_FORK_BIRTH
 	if (it->second.birth) it->second.birth->cancel();
+	if (_ordinaryForks) _ordinaryForks->cancel(issuer, operation);
 #endif
 	_selectedForkChannels.erase(it);
 	return 0;
@@ -71,6 +74,7 @@ void DarlingServer::Process::_retireSelectedForkChannels(uint64_t issuer) noexce
 		if (it->second.issuer == issuer) {
 #ifdef DARLING_TEST_FORK_BIRTH
 			if (it->second.birth) it->second.birth->cancel();
+			if (_ordinaryForks) _ordinaryForks->cancel(issuer, it->first);
 #endif
 			it = _selectedForkChannels.erase(it);
 		}
@@ -83,6 +87,8 @@ int DarlingServer::Process::_armSelectedForkBirth(uint64_t issuer, uint64_t oper
 	auto it = _selectedForkChannels.find(operation);
 	if (it == _selectedForkChannels.end() || it->second.issuer != issuer || !birth || it->second.birth)
 		return -ESRCH;
+	if (!_ordinaryForks) _ordinaryForks = std::make_shared<OrdinaryForks>();
+	if (int error = _ordinaryForks->adoptSelected(issuer, operation, birth)) return error;
 	it->second.birth = std::move(birth);
 	return 0;
 }
@@ -275,7 +281,7 @@ int DarlingServer::Process::_captureDevelopmentFilesystemForForkLocked(std::shar
 // This never captures memory, spends the completion or publishes a child.
 int DarlingServer::Process::_prepareForkChannels(const PendingRegistration& pending,
 	ForkReservation::Completion& completion, FD initial, FD replacement,
-	std::unique_ptr<const PreparedForkChannels>& output) {
+	std::unique_ptr<const PreparedForkChannels>& output, std::shared_ptr<FD> observedLifetime) {
 	if (output) return -EBUSY;
 	if (pending._process.get() != this || !pending._forkChild || pending._initializationAttempted ||
 		pending._committed || _forkCheckinState != ForkCheckinState::Pending) return -EINVAL;
@@ -287,7 +293,9 @@ int DarlingServer::Process::_prepareForkChannels(const PendingRegistration& pend
 	if (!snapshot->filesystem || !snapshot->filesystem->startupIdentity) return -EOPNOTSUPP;
 	if (!_pidfd || _dtapeTask || _developmentFilesystem || _imageMemory || _replacementImageMemoryCapture ||
 		!_threads.empty() || _dead) return -EBUSY;
-	if (int error = processLifetimeStatus(_pidfd->fd())) return error;
+	auto lifetime = observedLifetime ? observedLifetime : _pidfd;
+	if (!lifetime || lifetime->fd() < 0) return -ESRCH;
+	if (int error = processLifetimeStatus(lifetime->fd())) return error;
 
 	std::shared_ptr<ReplacementImageMemoryCapture> supervisor;
 	auto current = [&]() -> int {
@@ -322,19 +330,32 @@ int DarlingServer::Process::_prepareForkChannels(const PendingRegistration& pend
 		auto candidate = std::make_unique<PreparedForkChannels>();
 		candidate->snapshot = snapshot;
 		candidate->child = pending._process;
-		candidate->lifetime = _pidfd;
+		candidate->lifetime = lifetime;
 		if (int error = InitialImageMemoryCapture::prepare(id(), std::move(initial),
 			supervisor->_supervisor, candidate->initial)) return error;
 		if (int error = ReplacementImageMemoryCapture::prepare(id(), std::move(replacement),
 			supervisor->_supervisor, candidate->replacement)) return error;
 		if (int error = current()) return error;
-		if (int error = processLifetimeStatus(_pidfd->fd())) return error;
+		if (int error = processLifetimeStatus(lifetime->fd())) return error;
 		std::shared_ptr<const ForkCredentials> rechecked;
 		if (int error = completion.stateForInstallation(id(), pending._process, rechecked)) return error;
 		if (rechecked != snapshot) return -ESTALE;
 		output = std::move(candidate);
 		return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+void DarlingServer::Process::_cancelSelectedPendingFork() noexcept {
+	if (auto parent = _selectedForkParent.lock()) {
+		std::unique_lock lock(parent->_rwlock);
+		if (parent->_ordinaryForks && _ordinaryForkOperation)
+			parent->_ordinaryForks->cancel(_selectedForkIssuer, _ordinaryForkOperation);
+	}
+	if (_selectedForkCompletion) _selectedForkCompletion->fail(ECANCELED);
+	_selectedForkCompletion.reset();
+	_selectedPreparedChannels.reset();
+	_selectedForkParent.reset();
+	_selectedForkIssuer = 0;
 }
 
 int DarlingServer::Process::installDevelopmentForkFilesystem(ForkReservation::Completion& completion,
@@ -353,15 +374,21 @@ int DarlingServer::Process::installDevelopmentForkFilesystem(ForkReservation::Co
 		return -EINVAL;
 	}
 	std::shared_ptr<ProcessState> candidate;
+	std::shared_ptr<const RetainedImageMemory> selectedImage;
+	std::shared_ptr<ReplacementImageMemoryCapture> selectedReplacement;
+	const PreparedForkChannels* selectedChannels = nullptr;
 	std::vector<DevelopmentHandle> handles;
 	std::vector<uint32_t> groups;
 	try {
 		groups = captured->groups;
 		if (captured->filesystem) {
-			// A development reservation still supplies no native birth proof or
-			// fresh child memory/channel. Never import a protected startup origin.
 			if (captured->filesystem->startupIdentity || captured->filesystem->startupNull) {
-				cancel.error = EOPNOTSUPP; return -EOPNOTSUPP;
+				selectedChannels = _selectedPreparedChannels.get();
+				if (!selectedChannels || selectedChannels->snapshot != captured ||
+					selectedChannels->child.lock() != child || !selectedChannels->lifetime ||
+					!selectedChannels->initial || !selectedChannels->replacement) {
+					cancel.error = EOPNOTSUPP; return -EOPNOTSUPP;
+				}
 			}
 			candidate = std::make_shared<ProcessState>(*captured->filesystem);
 			handles.reserve(candidate->handleLimit);
@@ -385,12 +412,26 @@ int DarlingServer::Process::installDevelopmentForkFilesystem(ForkReservation::Co
 			candidate->threadDirectories = {};
 		}
 	} catch (const std::bad_alloc&) { cancel.error = ENOMEM; return -ENOMEM; }
+	if (selectedChannels) {
+		const RetainedImageMemory::CaptureBinding binding{1, id(), eternalID(), 0};
+		if (int error = selectedChannels->initial->capture(binding,
+			selectedChannels->lifetime->fd(), selectedImage); error) {
+			cancel.error = -error; return error;
+		}
+		if (!selectedImage) { cancel.error = EIO; return -EIO; }
+		selectedReplacement = selectedChannels->replacement;
+		if (int error = selectedReplacement->bindInitial(selectedImage); error) {
+			cancel.error = -error; return error;
+		}
+	}
 	{
 		std::unique_lock lock(_rwlock);
 		int error = _filesystemAdmissionStatusLocked();
 		if (!error && (_developmentFilesystem || !_threads.empty() || _lastExecAttempt != 0 ||
 			_execImageSequence != 0 || _dtapeTask == captured->parentTask.get())) error = -EBUSY;
 		if (!error && candidate && _lastFilesystemAttachment == std::numeric_limits<uint64_t>::max()) error = -EOVERFLOW;
+		if (!error && selectedChannels && (_selectedPreparedChannels.get() != selectedChannels ||
+			_imageMemory || _replacementImageMemoryCapture)) error = -ESTALE;
 		if (error) { cancel.error = -error; return error; }
 		if (!dtape_task_try_lock_credentials(_dtapeTask)) {
 			// Preparation is disposable; the exact snapshot/installation right
@@ -413,6 +454,10 @@ int DarlingServer::Process::installDevelopmentForkFilesystem(ForkReservation::Co
 			candidate->attachment = ++_lastFilesystemAttachment;
 			for (auto& handle : handles) handle.attachment = candidate->attachment;
 			_developmentFilesystem = std::move(candidate);
+		}
+		if (selectedChannels) {
+			_imageMemory = std::move(selectedImage);
+			_replacementImageMemoryCapture = std::move(selectedReplacement);
 		}
 		inherited.swap(handles);
 	}
