@@ -100,6 +100,7 @@ struct Process {
 	pid_t id() const { return getpid(); }
 	pid_t nsid() const { return getpid(); }
 	void notifyDead() { ++deaths; }
+	void _retireSelectedForkChannels(uint64_t) noexcept {}
 };
 class Thread: public std::enable_shared_from_this<Thread> {
 public:

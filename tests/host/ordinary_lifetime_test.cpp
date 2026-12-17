@@ -126,6 +126,8 @@ public:
 	std::unordered_map<uintptr_t, std::shared_ptr<Channel>> _kqchannels;
 	std::unordered_map<uint64_t, std::shared_ptr<Filesystem::ReadableObject>> _pendingExecAttempts;
 	std::shared_ptr<int> _ordinaryForks;
+	std::unordered_map<uint64_t, int> _selectedForkChannels;
+	void _retireSelectedForkChannels(uint64_t) noexcept {}
 	std::shared_ptr<Filesystem::ReadableObject> _activeExecImage;
 	std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
 	std::shared_ptr<const RetainedImageMemory> _imageMemory;
