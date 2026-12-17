@@ -30,6 +30,11 @@ int DarlingServer::Process::_prepareSelectedForkChannels(uint64_t issuer, int in
 			issuer != 0, static_cast<bool>(reservation), initial >= 0 && replacement >= 0 && initial != replacement,
 			static_cast<bool>(_developmentFilesystem), _developmentFilesystem && static_cast<bool>(_developmentFilesystem->startupIdentity),
 			static_cast<bool>(_replacementImageMemoryCapture), static_cast<bool>(_pidfd), !_dead);
+		if (!issuer || !reservation || initial < 0 || replacement < 0 || initial == replacement) return -EINVAL;
+		if (!_developmentFilesystem) return -ENXIO;
+		if (!_developmentFilesystem->startupIdentity) return -ENODATA;
+		if (!_replacementImageMemoryCapture) return -ENOMSG;
+		if (!_pidfd || _dead) return -ESRCH;
 #endif
 		return -EOPNOTSUPP;
 	}

@@ -711,8 +711,10 @@ void Call::ForkPrepareSelected::processCall() {
 #ifdef DARLING_TEST_FORK_BIRTH
 				std::fprintf(stderr, "Selected fork Server prepare snapshot: present=%d filesystem=%d\n",
 					static_cast<bool>(snapshot), snapshot && static_cast<bool>(snapshot->filesystem));
-#endif
+				code = -ENOLINK;
+#else
 				code = -EOPNOTSUPP;
+#endif
 			}
 			if (!code) {
 				try { reservation = ForkReservation::create(snapshot, reservationClient); }
