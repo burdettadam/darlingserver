@@ -121,6 +121,8 @@ namespace DarlingServer {
 	};
 
 	struct Process {
+		struct ForkParentGone : std::exception {};
+		inline static bool missingForkParent = false;
 		enum class Architecture { x86_64 };
 		pid_t _id, _nsid;
 		bool _forkChild;
@@ -149,6 +151,7 @@ namespace DarlingServer {
 			const std::shared_ptr<Process>& process() const { return _process; }
 			void initialize(EternalID reservedID) {
 				++initializations;
+				if (missingForkParent) throw ForkParentGone{};
 				_process->reservedIdentity = reservedID;
 				if (failInitialization) throw std::system_error(ENOMEM, std::generic_category());
 				_process->initialized = true;
@@ -263,7 +266,9 @@ namespace DarlingServer {
 		}
 	};
 
+	struct CheckinCall;
 	struct Call {
+		using Checkin = CheckinCall;
 		enum class Number { InterruptEnter, Other };
 		virtual ~Call() = default;
 		Number number() const { return Number::Other; }

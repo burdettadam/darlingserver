@@ -123,38 +123,49 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	if ((header->number & DSERVER_CALL_UNMANAGED_FLAG) == 0) {
 		// now let's lookup (and possibly create) the process and thread making this call
 		Process::PendingRegistration pendingProcess;
-		process = processRegistry().registerIfAbsent(header->pid, [&]() {
-			std::shared_ptr<Process> tmp = nullptr;
+		try {
+			process = processRegistry().registerIfAbsent(header->pid, [&]() {
+				std::shared_ptr<Process> tmp = nullptr;
 
-			FD lifetimePipe;
-			bool forkChild = false;
-			Process::NSID forkParentNSID = 0;
+				FD lifetimePipe;
+				bool forkChild = false;
+				Process::NSID forkParentNSID = 0;
 
-			if (header->number == dserver_callnum_checkin) {
-				auto checkinCall = reinterpret_cast<dserver_rpc_call_checkin_t*>(header);
-				if (checkinCall->body.lifetime_listener_pipe != -1) {
-					lifetimePipe = FD(requestMessage.extractDescriptorAtIndex(checkinCall->body.lifetime_listener_pipe));
-					checkinCall->body.lifetime_listener_pipe = -1;
+				if (header->number == dserver_callnum_checkin) {
+					auto checkinCall = reinterpret_cast<dserver_rpc_call_checkin_t*>(header);
+					if (checkinCall->body.lifetime_listener_pipe != -1) {
+						lifetimePipe = FD(requestMessage.extractDescriptorAtIndex(checkinCall->body.lifetime_listener_pipe));
+						checkinCall->body.lifetime_listener_pipe = -1;
+					}
+					forkChild = checkinCall->body.is_fork;
+					forkParentNSID = checkinCall->body.parent_pid;
 				}
-				forkChild = checkinCall->body.is_fork;
-				forkParentNSID = checkinCall->body.parent_pid;
-			}
 
-			try {
-				pendingProcess = Process::prepare(requestMessage.pid(), header->pid, static_cast<Process::Architecture>(header->architecture), std::move(lifetimePipe), forkChild, forkParentNSID);
-				tmp = pendingProcess.process();
-			} catch (std::system_error e) {
+				try {
+					pendingProcess = Process::prepare(requestMessage.pid(), header->pid, static_cast<Process::Architecture>(header->architecture), std::move(lifetimePipe), forkChild, forkParentNSID);
+					tmp = pendingProcess.process();
+				} catch (std::system_error e) {
+					return tmp;
+				}
+
 				return tmp;
-			}
-
-			return tmp;
-		}, [&](const std::shared_ptr<Process>& pending, EternalID reservedID) {
-			// All registry map allocations have succeeded. Task initialization
-			// caches the reserved identity before the monitor is installed, and
-			// no allocating operation follows a successful monitor registration.
-			pendingProcess.initialize(reservedID);
-			Server::sharedInstance().monitorProcess(pending);
-		});
+			}, [&](const std::shared_ptr<Process>& pending, EternalID reservedID) {
+				// All registry map allocations have succeeded. Task initialization
+				// caches the reserved identity before the monitor is installed, and
+				// no allocating operation follows a successful monitor registration.
+				pendingProcess.initialize(reservedID);
+				Server::sharedInstance().monitorProcess(pending);
+			});
+		} catch (const Process::ForkParentGone&) {
+			// The registry rolled back the unpublished child. No Thread exists
+			// to deliver a reply, so use the generated direct check-in reply.
+			// The lifetime descriptor has already moved out of the message.
+			if (header->number != dserver_callnum_checkin) throw;
+			auto checkin = reinterpret_cast<dserver_rpc_call_checkin_t*>(header);
+			auto refused = std::make_shared<Checkin>(nullptr, checkin, std::move(requestMessage));
+			refused->sendBasicReply(-ESRCH);
+			return nullptr;
+		}
 		pendingProcess.commit();
 
 		if (!process) {

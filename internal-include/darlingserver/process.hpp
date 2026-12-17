@@ -449,6 +449,9 @@ namespace DarlingServer {
 		using ID = pid_t;
 		using NSID = ID;
 
+		// A fork registration must never use the adopter as its task source.
+		struct ForkParentGone final : std::exception {};
+
 		class PendingRegistration {
 			friend class Process;
 			std::shared_ptr<Process> _process;

@@ -183,12 +183,13 @@ void DarlingServer::Process::_initialize(bool forkChild, NSID forkParentNSID) {
 	if (forkChild && forkParentNSID > 0) {
 		// the process that called fork() may have died before this check-in, in which case the kernel
 		// already reports the container's reaper as the parent
-		if (auto maybeForker = processRegistry().lookupEntryByNSID(forkParentNSID)) {
-			parentProcess = *maybeForker;
-			_parentProcess = parentProcess;
-		} else {
-			_forkParentGone = true;
-		}
+		auto maybeForker = processRegistry().lookupEntryByNSID(forkParentNSID);
+		// PPid now describes the adopter. It can have different credentials,
+		// ports and filesystem state. Abort before creating a task or publishing
+		// a Process, including when the registry slot is only reserved.
+		if (!maybeForker || !*maybeForker) throw ForkParentGone{};
+		parentProcess = *maybeForker;
+		_parentProcess = parentProcess;
 	}
 
 	// Construction runs on the native server loop. The final task reference can
@@ -211,6 +212,7 @@ void DarlingServer::Process::_initialize(bool forkChild, NSID forkParentNSID) {
 		// notifyDead marks the process before scheduling its task's final release.
 		// A selected parent that has already died cannot supply a safe snapshot.
 		if (parentProcess->_dead || !parentProcess->_dtapeTask) {
+			if (forkChild && forkParentNSID > 0) throw ForkParentGone{};
 			throw std::system_error(ESRCH, std::generic_category(), "Parent exited before process registration");
 		}
 		// Exec replaces _dtapeTask under this lock. Retain one task for both

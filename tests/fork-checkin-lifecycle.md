@@ -22,10 +22,17 @@ Managed image replacement retires the old fork-check-in classification. Pending
 or active replacement and Process death retain their existing rejection priority.
 
 Parent notification runs after the child's native lock is released. The change
-adds no native lock around RPC, a fork wait or native creation. Existing orphan
-suppression remains: a child marked as having lost its named parent does not
-signal the selected reaper, and a child with no remaining parent completes its
-own transition without a parent notification.
+adds no native lock around RPC, a fork wait or native creation. A child whose named
+parent has disappeared, was marked dead or lost its task receives ESRCH before
+registration publishes a task. The request rolls back without waking the
+adopter. The paired client exits directly on ESRCH without another guest call.
+A parent lost after successful
+inheritance still requires no wake-up if its Process has disappeared.
+
+This refusal prevents adopting the reaper's state in this case. It cannot
+authenticate a live parent claim or restore the original task after exit.
+Preserving orphan execution requires a verified snapshot from native creation.
+Unnamed legacy requests and reused namespace IDs remain separate review items.
 
 ## Source-bound checks
 

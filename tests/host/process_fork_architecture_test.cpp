@@ -130,6 +130,7 @@ namespace DarlingServer {
 
 	using EternalID = uint64_t;
 	struct Process: std::enable_shared_from_this<Process> {
+		struct ForkParentGone : std::exception {};
 		enum class Architecture { Invalid = 0, i386, x86_64, ARM32, ARM64 };
 		using ID = pid_t;
 		using NSID = ID;
@@ -487,9 +488,13 @@ int main(int, char**) {
 	// the process that called fork() died before the child checked in, so PPid names the reaper, not the forker
 	{
 		auto reaper = registry.m[getppid()];
-		auto orphaned = create(getpid(), 2, Arch::x86_64, -1, true, 77);
-		CHECK(orphaned->_forkParentGone, "a fork child whose named parent is gone is marked, so that no one is woken for it");
-		CHECK(orphaned->_parentProcess.lock() == reaper, "it still inherits from the process the kernel reports");
+		const auto priorTasks = tasks.size();
+		const auto priorDescriptors = descriptors();
+		bool refused = false;
+		try { (void)create(getpid(), 2, Arch::x86_64, -1, true, 77); }
+		catch (const Process::ForkParentGone&) { refused = true; }
+		CHECK(refused && tasks.size() == priorTasks, "a missing named parent cannot provide the reaper's task or credentials");
+		CHECK(descriptors() == priorDescriptors, "refusing orphan inheritance releases the pending lifetime and proc descriptors");
 
 		auto forker = create(getpid(), 77, Arch::i386, -1, false);
 		registry.m[4242] = forker;
@@ -536,13 +541,20 @@ int main(int, char**) {
 			catch (const std::system_error& error) { return error.code().value() == ESRCH; }
 			return false;
 		};
+		auto rejectsNamedParent = [] {
+			try { (void)create(getpid(), 2, Arch::x86_64, -1, true, 1); }
+			catch (const Process::ForkParentGone&) { return true; }
+			return false;
+		};
 		// notifyDead marks the Process before releasing its task; _dispose clears
 		// the pointer after teardown. Neither state is safe to retain from.
 		parent->_dead = true;
+		CHECK(rejectsNamedParent(), "a named parent marked dead produces an explicit check-in refusal");
 		CHECK(rejectsRetiredParent() && currentTask->references == 1 && kernelWork.empty(),
 			"an exited parent is rejected through the existing registration failure path");
 		parent->_dead = false;
 		parent->_dtapeTask = nullptr;
+		CHECK(rejectsNamedParent(), "a named parent with no task produces an explicit check-in refusal");
 		CHECK(rejectsRetiredParent() && kernelWork.empty(), "a parent without a task is rejected before inheritance");
 		parent->_dtapeTask = currentTask;
 

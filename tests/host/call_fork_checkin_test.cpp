@@ -62,6 +62,17 @@ static void lifetimeOwnership() {
 		return message;
 	};
 	int submitted = -1;
+	const auto monitorsBefore = Server::monitorCalls;
+	Process::missingForkParent = true;
+	Call::basicReply = 0;
+	auto orphan = withLifetime(700, submitted);
+	reinterpret_cast<dserver_rpc_call_checkin_t*>(orphan.bytes.data())->body.parent_pid = 77;
+	send(std::move(orphan));
+	Process::missingForkParent = false;
+	CHECK(Call::basicReply == -ESRCH && !procs.m.count(700) && !threads.m.count(700) &&
+		Server::monitorCalls == monitorsBefore, "the missing parent gets an explicit refusal before publication or monitoring");
+	CHECK(fcntl(submitted, F_GETFD) < 0 && errno == EBADF, "the refused child releases its submitted descriptor");
+	Call::basicReply = 0;
 	send(withLifetime(701, submitted));
 	CHECK(procs.m.count(701) && procs.m[701]->lifetime.fd() == submitted && fcntl(submitted, F_GETFD) >= 0,
 		"the actual Call factory transfers its extracted lifetime descriptor into the Process owner");
