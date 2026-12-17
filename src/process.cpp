@@ -184,6 +184,10 @@ void DarlingServer::Process::_initialize(bool forkChild, NSID forkParentNSID) {
 		// the process that called fork() may have died before this check-in, in which case the kernel
 		// already reports the container's reaper as the parent
 		auto maybeForker = processRegistry().lookupEntryByNSID(forkParentNSID);
+		// A live fork parent must also be the native parent observed for this
+		// child. A claimed namespace ID alone cannot select another task.
+		if (!parentProcess || parentProcess != (maybeForker ? *maybeForker : nullptr))
+			throw ForkParentGone{};
 		// PPid now describes the adopter. It can have different credentials,
 		// ports and filesystem state. Abort before creating a task or publishing
 		// a Process, including when the registry slot is only reserved.

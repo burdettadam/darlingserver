@@ -498,9 +498,10 @@ int main(int, char**) {
 
 		auto forker = create(getpid(), 77, Arch::i386, -1, false);
 		registry.m[4242] = forker;
-		auto named = create(getpid(), 2, Arch::x86_64, -1, true, 77);
-		CHECK(!named->_forkParentGone && named->_parentProcess.lock() == forker, "a fork child takes the parent it names over the one PPid reports");
-		CHECK(hasArchitecture(*named, Arch::i386), "and inherits that parent's architecture");
+		bool mismatched = false;
+		try { (void)create(getpid(), 2, Arch::x86_64, -1, true, 77); }
+		catch (const Process::ForkParentGone&) { mismatched = true; }
+		CHECK(mismatched, "a named parent different from the native parent cannot supply inherited state");
 
 		auto unnamed = create(getpid(), 2, Arch::x86_64, -1, true);
 		CHECK(!unnamed->_forkParentGone && unnamed->_parentProcess.lock() == reaper, "a fork child that names no parent keeps the PPid lookup");
