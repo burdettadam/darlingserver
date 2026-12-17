@@ -176,6 +176,7 @@ struct Thread;
 struct KernelAsyncRunner;
 struct Process {
 	pid_t id() const { return 0; }
+	void _retireSelectedForkChannels(uint64_t) noexcept {}
 	std::shared_mutex _rwlock;
 	std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
 	void* _dtapeTask = this;
@@ -200,6 +201,7 @@ struct Call {
 #if !KERNEL_CLEANUP_CONTROL
 struct Process {
 	pid_t id() const { return 0; }
+	void _retireSelectedForkChannels(uint64_t) noexcept {}
 	static std::shared_ptr<Process> kernelProcess() { static auto kernel = std::make_shared<Process>(); return kernel; }
 };
 #endif
