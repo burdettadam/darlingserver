@@ -181,21 +181,21 @@ namespace DarlingServer {
 			std::shared_ptr<Entry> entry;
 			RetiredEntries retired;
 			std::unique_lock lock(_rwlock);
-			_pendingChanged.wait(lock, [&] { return !_pendingNSIDs.count(nsid); });
-
-			auto it2 = _nsmap.find(nsid);
-			if (it2 != _nsmap.end()) {
-				return (*it2).second;
-			}
-
-			{
-				FactoryScope registration(this);
-				entry = entryFactory();
-			}
-			_pendingChanged.wait(lock, [&] { return !_pendingIDs.count(entry ? entry->id() : ID{}); });
-
-			if (!entry) {
-				return nullptr;
+			bool waitedForID = false;
+			for (;;) {
+				_pendingChanged.wait(lock, [&] { return !_pendingNSIDs.count(nsid); });
+				if (auto it = _nsmap.find(nsid); it != _nsmap.end()) return it->second;
+				{
+					FactoryScope registration(this);
+					entry = entryFactory();
+				}
+				if (!entry) return nullptr;
+				if (waitedForID && _map.count(entry->id())) return nullptr;
+				if (!_pendingIDs.count(entry->id())) break;
+				_pendingChanged.wait(lock, [&] { return !_pendingIDs.count(entry->id()); });
+				waitedForID = true;
+				// The pending owner may have published while this lock was
+				// released. Repeat the namespace lookup and factory selection.
 			}
 
 			_publishEntry(entry, retired, beforePublication);

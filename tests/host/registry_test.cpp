@@ -343,12 +343,19 @@ static void preparedRegistration() {
 	auto duplicate = std::async(std::launch::async, [&] {
 		return registry.registerIfAbsent(11, [] { return std::make_shared<Entry>(3, 11); });
 	});
+	auto sameNative = std::async(std::launch::async, [&] {
+		return registry.registerIfAbsent(44, [] { return std::make_shared<Entry>(1, 44); });
+	});
 	check(duplicate.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout,
 		"same namespace waits for the pending owner");
+	check(sameNative.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout,
+		"same native ID waits for the pending owner");
 	release.set_value();
 	auto accepted = worker.get();
 	check(indexed(registry, accepted) && duplicate.get() == accepted && registry.size() == 2,
 		"prepared publication commits once and wakes the duplicate caller");
+	check(!sameNative.get() && indexed(registry, accepted) && !registry.lookupEntryByNSID(44),
+		"native-ID waiter cannot replace the prepared publication after waking");
 	try {
 		registry.registerPreparedIfAbsent(33, [] { return std::make_shared<Entry>(3, 33); },
 			[](const std::shared_ptr<Entry>&, DarlingServer::EternalID) { throw std::runtime_error("cancel"); });
