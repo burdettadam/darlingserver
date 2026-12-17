@@ -389,6 +389,7 @@ struct Process: std::enable_shared_from_this<Process> {
     NativeContextOwners<dtape_task_t, Process> _nativeTaskContexts;
     uint64_t _forkWaitGeneration = 0, _forkParentWaitGeneration = 0, _ordinaryForkOperation = 0;
     std::shared_ptr<void> _ordinaryForks;
+    std::unordered_map<uint64_t, int> _selectedForkChannels;
     dtape_semaphore_t* _dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
     std::array<uint8_t, 16> _executableUuid{};
     struct { unsigned darling_flags = 0; } _csState;
