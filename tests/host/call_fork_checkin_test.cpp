@@ -163,6 +163,30 @@ int main(int, char**) {
 		"managed exec registration does not interpret its tuple as a fork-parent request");
 	CHECK(threads.m.count(500) && threads.m[500]->observedStackHint == reinterpret_cast<void*>(0x12000),
 		"managed exec registration supplies its actual stack hint to thread discovery");
+	auto correlated = [](int pid, uint64_t operation) {
+		Message m(sizeof(dserver_rpc_call_fork_checkin_t), 0);
+		auto call = reinterpret_cast<dserver_rpc_call_fork_checkin_t*>(m.bytes.data());
+		call->header = {dserver_callnum_fork_checkin, pid, pid, 0};
+		call->body = {100, operation, 0x24000, -1};
+		m.kernelPid = pid + 400;
+		m.addr = "fork-child";
+		return m;
+	};
+	send(correlated(501, 19));
+	CHECK(procs.m.count(501) && procs.m[501]->_forkChild && procs.m[501]->_forkParentNSID == 100 &&
+		threads.m.count(501) && threads.m[501]->observedStackHint == reinterpret_cast<void*>(0x24000),
+		"correlated child registration uses its own envelope and main thread hint");
+	Call::basicReply = 0;
+	send(correlated(501, 19));
+	CHECK(Call::basicReply == -ESRCH && procs.m.count(501), "a repeated registration cannot claim an existing child");
+	Call::basicReply = 0;
+	send(correlated(502, 0));
+	CHECK(Call::basicReply == -ESRCH && !procs.m.count(502), "a missing operation is rejected before registration");
+	Call::basicReply = 0;
+	Process::failInitialization = true;
+	send(correlated(503, 21));
+	Process::failInitialization = false;
+	CHECK(Call::basicReply == -ESRCH && !procs.m.count(503), "failed initial registration explicitly refuses the child");
 	lifetimeOwnership();
 
 	std::printf("%s (%d failures)\n", fails ? "FAILED" : "OK", fails);

@@ -50,6 +50,8 @@ namespace DarlingServer {
 
 	protected:
 		std::weak_ptr<Thread> _thread;
+		// Own a suspended fork wait outside the discardable microthread stack.
+		std::shared_ptr<class OrdinaryForkWake> _ordinaryForkWake;
 		Address _replyAddress;
 		dserver_rpc_callhdr_t _header;
 

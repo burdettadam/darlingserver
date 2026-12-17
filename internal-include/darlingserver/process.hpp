@@ -238,6 +238,9 @@ namespace DarlingServer {
 		// publishes its unique attempt ID with the new semaphore. A fork child
 		// retains only the generation observed when selecting its parent task.
 		ExecAttemptID _forkWaitGeneration = 0;
+		uint64_t _ordinaryForkOperation = 0;
+		std::shared_ptr<class OrdinaryForks> _ordinaryForks;
+		int _bindOrdinaryFork(uint64_t operation);
 		ExecAttemptID _forkParentWaitGeneration = 0;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore = nullptr;
 		Architecture _architecture;

@@ -524,7 +524,7 @@ int DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFork
 					std::shared_lock parentLock(parent->_rwlock);
 					// A delayed child belongs to the old task's waiter. Never
 					// leave a credit for the next fork after a parent exec.
-					if (parent->_dtapeForkWaitSemaphore &&
+					if (!_ordinaryForkOperation && parent->_dtapeForkWaitSemaphore &&
 						parent->_forkWaitGeneration == _forkParentWaitGeneration) {
 						dtape_semaphore_up(parent->_dtapeForkWaitSemaphore);
 					}
@@ -872,6 +872,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	};
 	publishSemaphore(_dtapeForkWaitSemaphore, forkWait);
 	_forkWaitGeneration = attempt;
+	_ordinaryForks.reset();
 	publishSemaphore(mainThread->_s2cPerformSempahore, perform);
 	publishSemaphore(mainThread->_s2cReplySempahore, reply);
 	publishSemaphore(mainThread->_s2cInterruptEnterSemaphore, interruptEnter);
@@ -3012,6 +3013,7 @@ void DarlingServer::Process::notifyDead() {
 		}
 		_selfReference = self;
 		_dead = true;
+		_ordinaryForks.reset();
 		release.work = std::move(_primaryRelease);
 		_pendingExecAttempts.swap(retiredAttempts);
 		_activeExecAttempt = 0;

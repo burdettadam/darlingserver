@@ -27,6 +27,7 @@
 #include <darlingserver/filesystem-descriptor-lease.hpp>
 #include <darlingserver/server.hpp>
 #include <sys/uio.h>
+#include <darlingserver/ordinary-fork.hpp>
 #include <cstddef>
 #include <cstring>
 #include <atomic>
@@ -123,6 +124,9 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	if ((header->number & DSERVER_CALL_UNMANAGED_FLAG) == 0) {
 		// now let's lookup (and possibly create) the process and thread making this call
 		Process::PendingRegistration pendingProcess;
+		auto correlated = header->number == dserver_callnum_fork_checkin ?
+			reinterpret_cast<dserver_rpc_call_fork_checkin_t*>(header) : nullptr;
+		bool preparedFork = false;
 		try {
 			process = processRegistry().registerIfAbsent(header->pid, [&]() {
 				std::shared_ptr<Process> tmp = nullptr;
@@ -139,8 +143,17 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 					}
 					forkChild = checkinCall->body.is_fork;
 					forkParentNSID = checkinCall->body.parent_pid;
-				if (forkChild && forkParentNSID <= 0) throw Process::ForkParentGone{};
+				} else if (correlated) {
+					auto& args = correlated->body;
+					forkChild = true;
+					forkParentNSID = args.parent_pid;
+					if (args.lifetime_listener_pipe != -1) {
+						lifetimePipe = FD(requestMessage.extractDescriptorAtSlot(args.lifetime_listener_pipe));
+						args.lifetime_listener_pipe = -1;
+					}
+					if (!args.operation || header->pid != header->tid) throw Process::ForkParentGone{};
 				}
+				if (forkChild && forkParentNSID <= 0) throw Process::ForkParentGone{};
 
 				try {
 					pendingProcess = Process::prepare(requestMessage.pid(), header->pid, static_cast<Process::Architecture>(header->architecture), std::move(lifetimePipe), forkChild, forkParentNSID);
@@ -154,13 +167,28 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 				// All registry map allocations have succeeded. Task initialization
 				// caches the reserved identity before the monitor is installed, and
 				// no allocating operation follows a successful monitor registration.
-				pendingProcess.initialize(reservedID);
-				Server::sharedInstance().monitorProcess(pending);
+				try {
+					pendingProcess.initialize(reservedID);
+					if (correlated && pending->_bindOrdinaryFork(correlated->body.operation))
+						throw Process::ForkParentGone{};
+					Server::sharedInstance().monitorProcess(pending);
+					preparedFork = true;
+				} catch (const std::system_error&) {
+					if (correlated) throw Process::ForkParentGone{};
+					throw;
+				}
 			});
+			// The correlated envelope is valid only for a new main thread.
+			if (correlated && !preparedFork) throw Process::ForkParentGone{};
 		} catch (const Process::ForkParentGone&) {
 			// The registry rolled back the unpublished child. No Thread exists
 			// to deliver a reply, so use the generated direct check-in reply.
 			// The lifetime descriptor has already moved out of the message.
+			if (correlated) {
+				auto refused = std::make_shared<ForkCheckin>(nullptr, correlated, std::move(requestMessage));
+				refused->sendBasicReply(-ESRCH);
+				return nullptr;
+			}
 			if (header->number != dserver_callnum_checkin) throw;
 			auto checkin = reinterpret_cast<dserver_rpc_call_checkin_t*>(header);
 			auto refused = std::make_shared<Checkin>(nullptr, checkin, std::move(requestMessage));
@@ -192,6 +220,8 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 			if (header->number == dserver_callnum_checkin) {
 				auto checkinCall = reinterpret_cast<dserver_rpc_call_checkin_t*>(header);
 				stackHint = reinterpret_cast<void*>(checkinCall->body.stack_hint);
+			} else if (correlated) {
+				stackHint = reinterpret_cast<void*>(correlated->body.stack_hint);
 			} else if (header->number == dserver_callnum_exec_checkin) {
 				auto checkinCall = reinterpret_cast<dserver_rpc_call_exec_checkin_t*>(header);
 				stackHint = reinterpret_cast<void*>(checkinCall->body.stack_hint);
@@ -212,6 +242,12 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		pendingThread.commit();
 
 		if (!thread) {
+			if (correlated) {
+				// The waiting parent independently observes this child's exit.
+				auto refused = std::make_shared<ForkCheckin>(nullptr, correlated, std::move(requestMessage));
+				refused->sendBasicReply(-ESRCH);
+				return nullptr;
+			}
 			static std::atomic<uint64_t> unanswered_thread{0};
 			callLog.error() << "Received call from non-existent thread? Its client gets no reply (" << ++unanswered_thread << " so far)" << callLog.endLog;
 
@@ -469,6 +505,156 @@ void DarlingServer::Call::Checkin::processCall() {
 
 	_sendReply(code);
 };
+
+namespace DarlingServer {
+
+int Process::_bindOrdinaryFork(uint64_t operation) {
+	auto parent = _parentProcess.lock();
+	if (!parent || !operation) return -ESRCH;
+	// The Process lifetime descriptor may be a pipe. Always obtain a real
+	// pidfd for the kernel-reported child, independently of the wait RPC.
+	FD child(syscall(SYS_pidfd_open, id(), 0));
+	if (child.fd() < 0) return -errno;
+	OrdinaryForks::Witness witness{};
+	auto owner = std::make_shared<FD>(std::move(child));
+	if (int error = witness.capture(owner->fd(), owner)) return error;
+	std::unique_lock lock(parent->_rwlock);
+	if (parent->_dead || parent->_forkWaitGeneration != _forkParentWaitGeneration ||
+		!parent->_ordinaryForks || parent->_developmentFilesystem) return -ESRCH;
+	if (int error = parent->_ordinaryForks->bind(operation, nsid(), witness)) return error;
+	_ordinaryForkOperation = operation;
+	return 0;
+}
+
+void Call::ForkPrepare::processCall() {
+	int code = -ESRCH;
+	uint64_t operation = 0;
+	try {
+		if (auto thread = _thread.lock()) {
+			if (auto process = thread->process()) {
+				// Decline unsupported kernels before creating an operation or a child.
+				FD probe(syscall(SYS_pidfd_open, process->id(), 0));
+				OrdinaryForks::Witness candidate{};
+				code = probe.fd() < 0 ? -errno : candidate.capture(probe.fd(), process);
+				std::unique_lock lock(process->_rwlock);
+				if (!code) code = process->_filesystemAdmissionStatusLocked();
+				if (!code && process->_developmentFilesystem) code = -EOPNOTSUPP;
+				if (!code) {
+					if (!process->_ordinaryForks) process->_ordinaryForks = std::make_shared<OrdinaryForks>();
+					code = process->_ordinaryForks->prepare(thread->eternalID(), operation);
+				}
+			}
+		}
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	_sendReply(code, operation);
+}
+
+void Call::ForkCheckin::processCall() {
+	int code = -ESRCH;
+	if (auto* thread = _thread.lock().get()) {
+		code = Server::sharedInstance().attachStartupFilesystem(thread->shared_from_this());
+		if (!code) {
+			code = -ESRCH;
+			if (auto child = thread->process()) {
+				if (auto parent = child->_parentProcess.lock()) {
+					code = child->notifyCheckin(static_cast<Process::Architecture>(_header.architecture),
+						true, thread->nsid() == child->nsid());
+					if (!code) {
+						std::unique_lock lock(parent->_rwlock);
+						code = parent->_ordinaryForks && parent->_forkWaitGeneration == child->_forkParentWaitGeneration &&
+							child->_ordinaryForkOperation == _body.operation ?
+							parent->_ordinaryForks->complete(_body.operation, child->nsid()) : -ESRCH;
+					}
+				}
+			}
+		}
+	}
+	_sendReply(code);
+}
+
+void Call::ForkCancel::processCall() {
+	int code = -ESRCH;
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			std::unique_lock lock(process->_rwlock);
+			if (process->_ordinaryForks) code = process->_ordinaryForks->cancel(thread->eternalID(), _body.operation);
+		}
+	}
+	_sendReply(code);
+}
+
+// Either pidfd readiness or successful check-in releases this one wait.
+// The monitor runs on the native loop. Post its semaphore signal and final
+// destruction through the existing kernel cleanup queue.
+class OrdinaryForkWake final : public OrdinaryForks::Wake {
+	std::mutex mutex;
+	std::shared_ptr<Monitor> monitor;
+	std::unique_ptr<PreparedKernelWork> post;
+	std::shared_ptr<dtape_semaphore_t> semaphore;
+
+public:
+	explicit OrdinaryForkWake(dtape_task_t* task) {
+		auto holder = std::make_shared<dtape_semaphore_t*>(nullptr);
+		auto dispose = Thread::prepareKernelCleanup([holder] { dtape_semaphore_destroy(*holder); });
+		*holder = dtape_semaphore_create(task, 0);
+		if (!*holder) throw std::bad_alloc();
+		semaphore = std::shared_ptr<dtape_semaphore_t>(*holder,
+			[work = std::move(dispose)](auto*) mutable { Thread::postKernelCleanup(std::move(work)); });
+		post = Thread::prepareKernelCleanup([s = semaphore] { dtape_semaphore_up(s.get()); });
+	}
+	~OrdinaryForkWake() {
+		if (monitor) Server::sharedInstance().retireMonitor(std::move(monitor));
+	}
+	void arm(const std::shared_ptr<FD>& fd, std::weak_ptr<OrdinaryForkWake> weak) {
+		monitor = std::make_shared<Monitor>(fd, Monitor::Event::Readable | Monitor::Event::HangUp,
+			false, true, [weak](const std::shared_ptr<Monitor>&, Monitor::Event) {
+				if (auto owner = weak.lock()) owner->signal();
+			});
+		Server::sharedInstance().addMonitor(monitor);
+	}
+	void signal() noexcept override {
+		std::lock_guard lock(mutex);
+		if (post) Thread::postKernelCleanup(std::move(post));
+	}
+	bool down() { return dtape_semaphore_down_simple(semaphore.get()); }
+};
+
+void Call::ForkWait::processCall() {
+	int code = -ESRCH;
+	try {
+		if (auto thread = _thread.lock()) {
+			if (auto process = thread->process()) {
+				FD descriptor(std::exchange(_body.child_pidfd, -1));
+				auto fd = std::make_shared<FD>(std::move(descriptor));
+				OrdinaryForks::Witness witness{};
+				code = witness.capture(fd->fd(), fd);
+				if (!code) {
+					_ordinaryForkWake = std::make_shared<OrdinaryForkWake>(Process::kernelProcess()->_dtapeTask);
+					_ordinaryForkWake->arm(fd, _ordinaryForkWake);
+					std::unique_lock lock(process->_rwlock);
+					code = process->_ordinaryForks ? process->_ordinaryForks->wait(thread->eternalID(),
+						_body.operation, _body.child_pid, witness, _ordinaryForkWake) : -ESRCH;
+				}
+			}
+		}
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& e) { code = -e.code().value(); }
+	if (code == -EINPROGRESS) {
+		bool interrupted = !_ordinaryForkWake->down();
+		code = -ESRCH;
+		if (auto thread = _thread.lock()) {
+			if (auto process = thread->process()) {
+				std::unique_lock lock(process->_rwlock);
+				if (process->_ordinaryForks) code = process->_ordinaryForks->finish(thread->eternalID(),
+					_body.operation, _ordinaryForkWake, interrupted);
+			}
+		}
+	}
+	_ordinaryForkWake.reset();
+	_sendReply(code);
+}
+
+} // namespace DarlingServer
 
 void DarlingServer::Call::Checkout::processCall() {
 	int code = 0;

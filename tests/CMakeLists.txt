@@ -61,6 +61,7 @@ set_tests_properties(darlingserver_credential_token_readers PROPERTIES TIMEOUT 2
 dserver_host_test(fork_reservation SOURCES ${host}/fork_reservation_test.cpp ${root}/src/fork-reservation.cpp
 	${root}/src/utility.cpp ${root}/src/message.cpp ${host}/log_stub.cpp)
 target_include_directories(dserver_fork_reservation_test BEFORE PRIVATE ${host}/fork-stubs ${host}/credentials-stubs ${root}/duct-tape/include)
+dserver_host_test(ordinary_fork SOURCES ${host}/ordinary_fork_test.cpp)
 dserver_host_test(fork_completion SOURCES ${host}/fork_completion_test.cpp ${root}/src/fork-reservation.cpp ${root}/src/utility.cpp)
 target_include_directories(dserver_fork_completion_test BEFORE PRIVATE ${host}/fork-stubs ${host}/credentials-stubs ${root}/duct-tape/include)
 dserver_host_test(inert_pipe SOURCES ${host}/inert_pipe_test.cpp ${root}/src/utility.cpp)

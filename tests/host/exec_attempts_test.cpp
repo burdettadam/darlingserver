@@ -387,7 +387,8 @@ struct Process: std::enable_shared_from_this<Process> {
     Architecture _architecture = Architecture::Native;
     dtape_task_t* _dtapeTask = dtape_task_create(nullptr, 7, this, 0);
     NativeContextOwners<dtape_task_t, Process> _nativeTaskContexts;
-    uint64_t _forkWaitGeneration = 0, _forkParentWaitGeneration = 0;
+    uint64_t _forkWaitGeneration = 0, _forkParentWaitGeneration = 0, _ordinaryForkOperation = 0;
+    std::shared_ptr<void> _ordinaryForks;
     dtape_semaphore_t* _dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
     std::array<uint8_t, 16> _executableUuid{};
     struct { unsigned darling_flags = 0; } _csState;
@@ -981,6 +982,13 @@ static void forkCheckinLifecycle() {
         parent.process->forkNotifications == 2,
         "concurrent duplicate arrivals acknowledge one transition and publish only one parent notification");
 
+    Fixture isolatedParent, correlatedChild(true);
+    correlatedChild.process->_parentProcess = isolatedParent.process;
+    correlatedChild.process->_ordinaryForkOperation = 23;
+    CHECK(correlatedChild.checkin(true) == 0 && isolatedParent.process->forkNotifications == 1 &&
+        isolatedParent.process->_dtapeForkWaitSemaphore->wakes == 0,
+        "a correlated child emits NOTE_FORK without waking a legacy waiter");
+
     Fixture orphan(true);
     orphan.process->_parentProcess = parent.process;
     orphan.process->_forkParentGone = true;
@@ -1008,6 +1016,7 @@ static void forkCheckinLifecycle() {
         "death takes precedence over every fork-check-in phase");
 
     Fixture replacing, delayed(true), current(true);
+    replacing.process->_ordinaryForks = std::make_shared<int>(1);
     delayed.process->_parentProcess = replacing.process;
     Process::ExecAttemptID replacement = 0;
     CHECK(begin(*replacing.process, replacement) == 0, "prepare parent replacement before child check-in");
@@ -1019,6 +1028,7 @@ static void forkCheckinLifecycle() {
     };
     const int result = replace(replacing, replacement);
     duringNativeCreate = {};
+    CHECK(!replacing.process->_ordinaryForks, "successful exec retires pending ordinary fork operations");
     CHECK(result == 0 && selected && replacing.process->_forkWaitGeneration == replacement &&
         delayed.process->_forkParentWaitGeneration == 0,
         "only publication of the new task and semaphore changes the fork waiter generation");

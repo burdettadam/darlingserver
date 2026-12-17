@@ -1508,6 +1508,17 @@ def validate_calls(definitions):
 				parse_type(param, False)
 				previous[param[0]] = param
 
+# Ordinary fork correlation only. Keep legacy numbers and envelopes stable.
+calls.extend([
+    ('fork_prepare', [], [('operation', 'uint64_t')], BOUNDED_CALL),
+    ('fork_checkin', [('parent_pid', 'int32_t'), ('operation', 'uint64_t'),
+                      ('stack_hint', 'uint64_t'), ('lifetime_listener_pipe', '@optional_fd')],
+                     [], BOUNDED_CALL | CALLER_FD_SEND_ERRORS),
+    ('fork_wait', [('operation', 'uint64_t'), ('child_pid', 'int32_t'), ('child_pidfd', '@fd')],
+                  [], ALLOW_INTERRUPTIONS),
+    ('fork_cancel', [('operation', 'uint64_t')], [], BOUNDED_CALL),
+])
+
 validate_calls(calls)
 
 if len(sys.argv) < 5:

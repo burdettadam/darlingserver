@@ -235,6 +235,9 @@ case $test in
 			"$here/host/fork_reservation_test.cpp" "$root/src/fork-reservation.cpp" "$root/src/utility.cpp" \
 			"$root/src/message.cpp" "$here/host/log_stub.cpp"
 		;;
+	ordinary_fork)
+		$cxx $flags -o "$work/t" "$here/host/ordinary_fork_test.cpp"
+		;;
 	fork_completion)
 		$cxx -I"$here/host/fork-stubs" -I"$here/host/credentials-stubs" $flags -pthread -I"$root/duct-tape/include" -o "$work/t" \
 			"$here/host/${test}_test.cpp" "$root/src/fork-reservation.cpp" "$root/src/utility.cpp"
