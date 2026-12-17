@@ -21,7 +21,7 @@ using namespace DarlingServer;
 static int fails;
 #define CHECK(c, what) do { int ok_ = (c); std::printf("%s %s\n", ok_ ? "PASS" : "FAIL", what); if (!ok_) fails++; } while (0)
 
-static Message checkin(pid_t pid, bool isFork, pid_t parentPid = 0) {
+static Message checkin(pid_t pid, bool isFork, pid_t parentPid = 1) {
 	Message m;
 	m.bytes.resize(sizeof(dserver_rpc_call_checkin_t));
 	auto call = reinterpret_cast<dserver_rpc_call_checkin_t*>(m.bytes.data());
@@ -50,6 +50,10 @@ static void send(Message m) {
 
 static void lifetimeOwnership() {
 	procs.m.clear(); threads.m.clear();
+	Call::basicReply = 0;
+	send(checkin(699, true, 0));
+	CHECK(Call::basicReply == -ESRCH && !procs.m.count(699) && !threads.m.count(699),
+		"a fork check-in without its parent identity is refused before registration");
 	int nativePipe[2];
 	if (pipe(nativePipe) != 0) throw std::runtime_error("native lifetime pipe");
 	FD reader(nativePipe[0]), writer(nativePipe[1]);

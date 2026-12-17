@@ -139,6 +139,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 					}
 					forkChild = checkinCall->body.is_fork;
 					forkParentNSID = checkinCall->body.parent_pid;
+				if (forkChild && forkParentNSID <= 0) throw Process::ForkParentGone{};
 				}
 
 				try {
