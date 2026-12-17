@@ -14,6 +14,8 @@
 #include <thread>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 
 using namespace DarlingServer;
 using namespace ComponentTest;
@@ -62,10 +64,15 @@ extern "C" bool __wrap_dtape_task_try_lock_credentials(dtape_task_t* task) {
 	if (result) ++credentialLockDepth;
 	return result;
 }
+static thread_local int signalExitOnUnlock = -1;
 extern "C" void __real_dtape_task_unlock_credentials(dtape_task_t*);
 extern "C" void __wrap_dtape_task_unlock_credentials(dtape_task_t* task) {
 	--credentialLockDepth;
 	__real_dtape_task_unlock_credentials(task);
+	if (signalExitOnUnlock >= 0) {
+		if (write(signalExitOnUnlock, "x", 1) != 1) std::abort();
+		signalExitOnUnlock = -1;
+	}
 }
 extern "C" void __real_dtape_task_wait_for_credentials(dtape_task_t*);
 extern "C" void __wrap_dtape_task_wait_for_credentials(dtape_task_t* task) {
@@ -1736,6 +1743,50 @@ void preparedFork(const std::string& base, ComponentVolume config, ForkDirectory
 	okay(authority.close(), "fork authority close");
 }
 
+void forkLifetime() {
+	Task task;
+	auto parent = std::make_shared<Process>(&task.value);
+	std::shared_ptr<const ForkCredentials> captured;
+	auto expect = [&](int status, const char* label) {
+		int result = parent->tryCaptureForkCredentials(captured);
+		check(result == status && (status ? !captured : captured && !captured->filesystem), label);
+		captured.reset();
+		drainPreparedCleanup();
+		check(task.value.references == 1, "no retained task escapes the lifetime check");
+	};
+	expect(0, "a live credential-only parent supports fork preparation");
+	parent->_pendingExecAttempts.emplace(1, nullptr);
+	expect(-EBUSY, "a credential-only capture cannot race exec checkout");
+	parent->_pendingExecAttempts.clear();
+	parent->_activeExecAttempt = 1;
+	expect(-EBUSY, "a credential-only capture cannot race replacement publication");
+	parent->_activeExecAttempt = 0;
+	signalExitOnUnlock = parent->lifetimeWriter->fd();
+	expect(-ESRCH, "exit during the task snapshot prevents publishing fork state");
+	signalExitOnUnlock = -1;
+	expect(-ESRCH, "a signalled lifetime pipe refuses capture before the death callback");
+	char byte;
+	require(read(parent->_pidfd->fd(), &byte, 1) == 1 && byte == 'x', "fork capture never consumes the lifetime event");
+	parent->lifetimeWriter.reset();
+	expect(-ESRCH, "a closed lifetime writer refuses a credential-only snapshot");
+	parent->_pidfd = std::make_shared<FD>();
+	expect(-ESRCH, "an empty descriptor owner cannot represent a live process");
+	parent->_pidfd.reset();
+	expect(-ESRCH, "a missing native lifetime refuses capture");
+
+	// Hold the native PID until pidfd_open completes, even if the child exits first.
+	pid_t pid = fork();
+	if (!pid) _exit(0);
+	require(pid > 0, "create real process for pidfd exit observation");
+	FD lifetime(syscall(SYS_pidfd_open, pid, 0));
+	int status;
+	require(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status), "reap native child");
+	require(lifetime.fd() >= 0, "retain native pidfd");
+	parent->nativeID = pid;
+	parent->_pidfd = std::make_shared<FD>(std::move(lifetime));
+	expect(-ESRCH, "an exited pidfd refuses capture before registry retirement");
+}
+
 void forkRefusalAndCancellation(const std::string& base, ComponentVolume config) {
 	Fixture fixture(base, "process-fork-refusal"); fixture.dir("work"); fixture.file("data", "DATA");
 	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "fork refusal authority");
@@ -2038,6 +2089,7 @@ int main(int argc, char** argv) {
 #elif defined(PROCESS_FILESYSTEM_PATH_QUERIES_ONLY)
         pathQueryAdmissionRefusals(argv[1]);
 #else
+		forkLifetime();
 		pathNativePrerequisite(argv[1]);
 		directoryProjectionControls();
 		for (auto profile : {NativeHandleProfile::Export, NativeHandleProfile::IdentityOnly}) {

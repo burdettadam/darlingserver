@@ -18,6 +18,7 @@
  */
 
 #include <darlingserver/process.hpp>
+#include <darlingserver/process-lifetime.hpp>
 #include <darlingserver/registry.hpp>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -2565,21 +2566,7 @@ int DarlingServer::Process::credentialSnapshot(dserver_process_info_t& result) {
 			// cannot suspend while holding the native Process lock.
 			std::shared_lock lock(_rwlock);
 			if (_dead || !_dtapeTask || !_pidfd) return -ESRCH;
-			// Use the same lifetime source and terminal events as monitorProcess.
-			// It can already signal exit before the event loop marks _dead. The
-			// legacy lifetime pipe is distinct from the exec checkout pipe and
-			// its writer survives managed exec. Never wait or consume its data.
-			auto lifetimeStatus = [this]() {
-				struct pollfd descriptor = { _pidfd->fd(), POLLIN | POLLHUP, 0 };
-				int ready;
-				do {
-					ready = poll(&descriptor, 1, 0);
-				} while (ready < 0 && errno == EINTR);
-				if (ready < 0) return -errno;
-				if (descriptor.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) return -ESRCH;
-				return 0;
-			};
-			if (int status = lifetimeStatus(); status != 0) return status;
+			if (int status = processLifetimeStatus(_pidfd->fd()); status != 0) return status;
 			if (_groups.size() > DSERVER_GROUPS_MAX) return -EOVERFLOW;
 			dtape_task_retain(_dtapeTask);
 			task.reset(_dtapeTask);
@@ -2603,7 +2590,7 @@ int DarlingServer::Process::credentialSnapshot(dserver_process_info_t& result) {
 				}
 				dtape_task_unlock_credentials(task.get());
 				if (!complete) return -EINVAL;
-				if (int status = lifetimeStatus(); status != 0) return status;
+				if (int status = processLifetimeStatus(_pidfd->fd()); status != 0) return status;
 			}
 		}
 		if (complete) {

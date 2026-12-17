@@ -7,7 +7,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <new>
-#include <poll.h>
+#include <darlingserver/process-lifetime.hpp>
 #include <sys/stat.h>
 
 using namespace DarlingServer::Filesystem;
@@ -27,11 +27,7 @@ const DevelopmentHandle* relativeAnchor(const std::string& path, const Developme
 
 int DarlingServer::Process::_filesystemAdmissionStatusLocked() const {
 	if (_dead || !_dtapeTask || !_pidfd || eternalID() == EternalIDInvalid) return -ESRCH;
-	struct pollfd descriptor = { _pidfd->fd(), POLLIN | POLLHUP, 0 };
-	int ready;
-	do { ready = poll(&descriptor, 1, 0); } while (ready < 0 && errno == EINTR);
-	if (ready < 0) return -errno;
-	if (descriptor.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) return -ESRCH;
+	if (int error = processLifetimeStatus(_pidfd->fd()); error) return error;
 	// A checkout may not have registered its replacement yet. Refuse both
 	// stages until the exact successful completion publishes descriptor state.
 	if (!_pendingExecAttempts.empty() || _activeExecAttempt != 0) return -EBUSY;
@@ -162,9 +158,11 @@ const PathContext& DarlingServer::Process::_filesystemContextLocked(const std::s
 
 int DarlingServer::Process::_captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const ProcessState>& output,
 	const std::shared_ptr<Thread>& caller) {
+	// A credential-only fork must observe the same exit and exec barriers
+	// before reading the task, even when no directory table is attached.
+	if (int error = _filesystemAdmissionStatusLocked(); error) return error;
 	if (!_developmentFilesystem) return caller ? -ENXIO : 0;
 	if (caller && !_filesystemThreadMatchesLocked(caller, caller->eternalID())) return -ESRCH;
-	if (int error = _filesystemAdmissionStatusLocked(); error) return error;
 	// The existing dormant reservation does not authenticate a native fork
 	// boundary for the selected startup child. Never turn a later check-in
 	// into fresh root/cwd/descriptor inheritance for that protected origin.

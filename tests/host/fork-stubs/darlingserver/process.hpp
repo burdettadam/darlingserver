@@ -21,6 +21,7 @@ namespace DarlingServer {
 		std::vector<uint32_t> _groups;
 		// Credential-only fixture. The composed Process filesystem suite links
 		// the actual capture helper and reservation installation instead.
+		int _filesystemAdmissionStatusLocked() const { return 0; }
 		int _captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const Filesystem::ProcessState>&,
 			const std::shared_ptr<Thread>&) { return 0; }
 		int tryCaptureForkCredentials(std::shared_ptr<const ForkCredentials>& output,

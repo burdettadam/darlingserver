@@ -30,6 +30,9 @@ int DarlingServer::Process::tryCaptureForkCredentials(std::shared_ptr<const Fork
 	bool tainted;
 	dtape_task_copy_fork_credentials_locked(task, &values, &tainted);
 	dtape_task_unlock_credentials(task);
+	// Native exit can race the task copy before the registry observes death.
+	// Recheck outside the task lock, before retaining or publishing anything.
+	if (int error = _filesystemAdmissionStatusLocked(); error) return error;
 	if (threadLock.owns_lock()) threadLock.unlock();
 	// The Process lock still pins the selected task. Prepare release ownership
 	// before retaining it, so every later allocation failure has a nonthrowing

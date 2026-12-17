@@ -2,7 +2,7 @@
 #include <darlingserver/startup-composefs-coordinator.hpp>
 #include <cerrno>
 #include <fcntl.h>
-#include <poll.h>
+#include <darlingserver/process-lifetime.hpp>
 #include <system_error>
 #include <utility>
 
@@ -11,17 +11,6 @@ using namespace DarlingServer;
 // Opaque process-local provenance. Only a completed selected startup owner
 // creates it; retained copies identify that same owner without a raw address.
 class DarlingServer::StartupFilesystemIdentity {};
-
-namespace {
-int liveProcess(int descriptor) {
-	if (descriptor < 0) return -ESRCH;
-	struct pollfd observation{descriptor, POLLIN | POLLHUP, 0};
-	int result;
-	do { result = poll(&observation, 1, 0); } while (result < 0 && errno == EINTR);
-	if (result < 0) return -errno;
-	return observation.revents ? -ESRCH : 0;
-}
-}
 
 StartupFilesystem::StartupFilesystem(Filesystem::StartupDirectories directories,
 	StartupProtectedGeneration&& protectedGeneration,
@@ -50,7 +39,7 @@ StartupFilesystem::StartupFilesystem(Filesystem::StartupDirectories directories,
 		_initialNullDevice = startupChild->_nullDevice;
 		_initialImageMemory = startupChild->_imageMemoryCapture;
 		_replacementImageMemory = startupChild->_replacementImageMemoryCapture;
-		error = liveProcess(_initialProcessFD.fd());
+		error = processLifetimeStatus(_initialProcessFD.fd());
 		if (error) throw std::system_error(-error, std::generic_category(), "Selected startup child already exited");
 		// Reuse the consuming typed join. It validates the selected generation
 		// and confinement, retains the one root capability and supplies the
@@ -132,5 +121,5 @@ int StartupFilesystem::selectForProcess(Filesystem::PathContext& output) const {
 int StartupFilesystem::initialProcessStatus(pid_t nativeProcess) const {
 	if (_source != Source::Composefs || !_identity) return -ENOENT;
 	if (nativeProcess <= 0 || nativeProcess != _initialProcess) return -EPERM;
-	return liveProcess(_initialProcessFD.fd());
+	return processLifetimeStatus(_initialProcessFD.fd());
 }

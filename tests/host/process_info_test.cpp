@@ -5,6 +5,7 @@
 #include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
 #include <darlingserver/utility.hpp>
+#include <darlingserver/process-lifetime.hpp>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -300,6 +301,9 @@ static void testLifetimeSources() {
 		!std::memcmp(&prior, &info, sizeof(info)),
 		"readability uses the existing process monitor terminal rule without consuming data");
 	if (read(process._pidfd->fd(), &byte, 1) != 1) std::abort();
+	process._pidfd = std::make_shared<DarlingServer::FD>();
+	CHECK(process.credentialSnapshot(info) == -ESRCH && !std::memcmp(&prior, &info, sizeof(info)),
+		"an invalid lifetime descriptor cannot produce a successful snapshot");
 	process._pidfd.reset();
 	CHECK(process.credentialSnapshot(info) == -ESRCH && !std::memcmp(&prior, &info, sizeof(info)),
 		"a missing lifetime source cannot produce a successful snapshot");
