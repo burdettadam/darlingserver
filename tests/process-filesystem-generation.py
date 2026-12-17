@@ -10,7 +10,7 @@ import tempfile
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('consumer', help='compiled Process filesystem host control')
 parser.add_argument('--publisher-root', type=Path,
-                    default=Path(os.environ.get('DSERVER_IMAGE_PUBLISHER_ROOT', Path(__file__).resolve().parents[4])),
+                    default=os.environ.get('DSERVER_IMAGE_PUBLISHER_ROOT', Path(__file__).resolve().parent / '../../../..'),
                     help='Darling source root containing the actual image publisher and publication fixture')
 args = parser.parse_args()
 root = args.publisher_root.resolve()

@@ -930,6 +930,9 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 		check(process->_captureDevelopmentFilesystemForForkLocked(forkState) == -EOPNOTSUPP && !forkState,
 			"dormant fork snapshot cannot propagate the startup null resource");
 	}
+	std::shared_ptr<const ForkCredentials> protectedCapture;
+	check(process->tryCaptureForkCredentials(protectedCapture, thread) == -EOPNOTSUPP && !protectedCapture,
+		"a registered caller cannot propagate a startup resource");
 	Process foreign(&task.value); auto foreignThread = foreign.addThread();
 	okay(foreign.attachDevelopmentFilesystem(context(authority), 0022), "foreign null observation context");
 	Snapshot foreignSnapshot;
@@ -1608,8 +1611,12 @@ void retainedThreadLifetime(const std::string& base, ComponentVolume config) {
 	okay(authority.close(), "Thread lifetime authority close");
 }
 
-void preparedFork(const std::string& base, ComponentVolume config) {
-	Fixture fixture(base, "process-prepared-fork"); fixture.dir("work"); fixture.dir("later");
+enum class ForkDirectory { Unbound, Process, Caller };
+
+void preparedFork(const std::string& base, ComponentVolume config, ForkDirectory directory) {
+	const char* name = directory == ForkDirectory::Unbound ? "process-prepared-fork" :
+		directory == ForkDirectory::Process ? "process-fallback-fork" : "process-thread-fork";
+	Fixture fixture(base, name); fixture.dir("work"); fixture.dir("later");
 	fixture.file("work/data", "ABCDEFGH"); fixture.file("work/flagged", "FLAGGED");
 	fixture.file("later/data", "LATER");
 	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "fork authority");
@@ -1633,11 +1640,32 @@ void preparedFork(const std::string& base, ComponentVolume config) {
 	okay(parent->developmentFilesystemChdir(sibling, "/later", true), "sibling sets a private cwd");
 	check(parent->tryCaptureForkCredentials(captured) == -EOPNOTSUPP && !captured,
 		"an unbound fork cannot choose a cwd while a sibling has a live override");
+	Process foreign(&childTask.value);
+	auto outsider = foreign.addThread();
+	check(parent->tryCaptureForkCredentials(captured, outsider) == -ESRCH && !captured,
+		"a foreign Thread with matching numeric IDs cannot select a fork directory");
+	sibling->_dead = true;
+	check(parent->tryCaptureForkCredentials(captured, sibling) == -ESRCH && !captured,
+		"a dead Thread cannot select its retained directory");
 	sibling.reset();
 	check(parent->tryCaptureForkCredentials(captured) == 0 && captured && captured->filesystem &&
 		captured->values.ids.effective_uid == 101 && captured->groups == std::vector<uint32_t>({201, 202}),
 		"after the sibling exits, fork captures the process cwd with current task IDs and groups");
 	require(captured && captured->filesystem, "prepared filesystem snapshot exists");
+	if (directory != ForkDirectory::Unbound) {
+		sibling = parent->addThread(2, 12);
+		okay(parent->developmentFilesystemChdir(sibling, "/later", true), "replacement sibling cwd");
+		if (directory == ForkDirectory::Caller) {
+			okay(parent->developmentFilesystemChdir(thread, "/later"), "move process cwd before thread fork");
+			okay(parent->developmentFilesystemChdir(thread, "/work", true), "set forking thread cwd");
+		}
+		check(parent->tryCaptureForkCredentials(captured, thread) == 0 && captured && captured->filesystem,
+			"capture the caller's effective directory despite a sibling override");
+		require(captured && captured->filesystem, "caller-bound snapshot exists");
+		if (directory == ForkDirectory::Caller)
+			okay(parent->developmentFilesystemClearThreadDirectory(thread), "clear parent override after capture");
+		sibling.reset();
+	}
 	FD client; auto reservation = ForkReservation::create(captured, client);
 	auto consumed = reservation->consume(client.fd(), child->id(), false);
 	check(consumed.result == ForkReservation::ConsumeResult::Success && consumed.completion.installed() == -EBUSY,
@@ -1998,7 +2026,9 @@ int main(int argc, char** argv) {
 			ordinary(argv[1], config); pathnameOperations(argv[1], config); pairedAnchorAdmission(argv[1], config);
 			truncateDescriptions(argv[1], config); limitsAndIsolation(argv[1], config); coherentRetry(argv[1], config);
 			publicationAndFailures(argv[1], config); retainedThreadLifetime(argv[1], config);
-			preparedFork(argv[1], config); forkRefusalAndCancellation(argv[1], config); successfulExecFilesystem(argv[1], config);
+			for (auto directory : {ForkDirectory::Unbound, ForkDirectory::Process, ForkDirectory::Caller})
+				preparedFork(argv[1], config, directory);
+			forkRefusalAndCancellation(argv[1], config); successfulExecFilesystem(argv[1], config);
 			typedReadonly(argv[1], argv[2], argv[3], profile);
 		}
         pathQueryAdmissionRefusals(argv[1]);

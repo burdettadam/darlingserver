@@ -76,7 +76,8 @@ public:
 	int completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt);
 	int cancelExecCheckout(uint64_t processIdentity, ExecAttemptID attempt);
 	void noteExecFailed(ExecAttemptID attempt);
-	int tryCaptureForkCredentials(std::shared_ptr<const ForkCredentials>& output);
+	int tryCaptureForkCredentials(std::shared_ptr<const ForkCredentials>& output,
+			const std::shared_ptr<Thread>& caller = {});
 	std::shared_ptr<Thread> addThread(uint64_t nsid = 1, uint64_t eid = 11) {
 		auto thread = std::make_shared<Thread>(); thread->nativeNamespaceID = nsid; thread->identity = eid;
 		thread->nativeID = nativeID;

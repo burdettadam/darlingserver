@@ -151,8 +151,19 @@ int DarlingServer::Process::_captureExecStandardDescriptorsLocked(
 	return 0;
 }
 
-int DarlingServer::Process::_captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const ProcessState>& output) {
-	if (!_developmentFilesystem) return 0;
+// Both locks are held and the caller has passed _filesystemThreadMatchesLocked.
+const PathContext& DarlingServer::Process::_filesystemContextLocked(const std::shared_ptr<Thread>& caller) const {
+	for (const auto& directory : _developmentFilesystem->threadDirectories) {
+		if (directory.identity == caller->eternalID() && sameThreadOwner(directory.thread, caller))
+			return directory.context;
+	}
+	return _developmentFilesystem->context;
+}
+
+int DarlingServer::Process::_captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const ProcessState>& output,
+	const std::shared_ptr<Thread>& caller) {
+	if (!_developmentFilesystem) return caller ? -ENXIO : 0;
+	if (caller && !_filesystemThreadMatchesLocked(caller, caller->eternalID())) return -ESRCH;
 	if (int error = _filesystemAdmissionStatusLocked(); error) return error;
 	// The existing dormant reservation does not authenticate a native fork
 	// boundary for the selected startup child. Never turn a later check-in
@@ -162,13 +173,17 @@ int DarlingServer::Process::_captureDevelopmentFilesystemForForkLocked(std::shar
 		if (entry.reserved) return -EAGAIN;
 	// Without a forking Thread, a live override makes the cwd ambiguous.
 	// An expired owner leaves a reusable slot, just as in directory publication.
-	for (const auto& directory : _developmentFilesystem->threadDirectories)
-		if (directory.identity != 0 && !directory.thread.expired()) return -EOPNOTSUPP;
+	if (!caller) {
+		for (const auto& directory : _developmentFilesystem->threadDirectories)
+			if (directory.identity != 0 && !directory.thread.expired()) return -EOPNOTSUPP;
+	}
 	try {
 		// No credential lock is held. The Process lock freezes context, table,
 		// mask and groups until the following task credential snapshot is made.
 		auto snapshot = std::make_shared<ProcessState>(*_developmentFilesystem);
-		// Do not pin the retired threads' directories for the reservation lifetime.
+		// The caller's effective directory becomes the child's process cwd.
+		// No parent thread registration belongs to the new process.
+		if (caller) snapshot->context = _filesystemContextLocked(caller);
 		snapshot->threadDirectories = {};
 		output = std::move(snapshot);
 		return 0;
@@ -359,13 +374,7 @@ int DarlingServer::Process::_selectDevelopmentFilesystemAnchors(const std::share
 					selected.execSequence = _lastExecAttempt;
 					selected.imageSequence = _execImageSequence;
 					selected.blockingDomain = _blockingImageDomain;
-					selected.context = selected.session->context;
-					for (const auto& directory : selected.session->threadDirectories) {
-						if (directory.identity == selected.threadIdentity && sameThreadOwner(directory.thread, thread)) {
-							selected.context = directory.context;
-							break;
-						}
-					}
+					selected.context = _filesystemContextLocked(thread);
 					selected.credentials = {ids.real_uid, ids.effective_uid, ids.real_gid, ids.effective_gid, {}, selected.session->mask};
 					groupCount = _groups.size();
 					std::copy(_groups.begin(), _groups.end(), groups.begin());

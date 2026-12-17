@@ -322,7 +322,9 @@ namespace DarlingServer {
 			ExecAttemptID attempt, Filesystem::ExecStandardDescriptors& output) const noexcept;
 		uint64_t _lastFilesystemAttachment = 0;
 		int _attachStartupFilesystem(std::shared_ptr<Thread> thread, const StartupFilesystem& startup);
-		int _captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const Filesystem::ProcessState>& output);
+		const Filesystem::PathContext& _filesystemContextLocked(const std::shared_ptr<Thread>& caller) const;
+		int _captureDevelopmentFilesystemForForkLocked(std::shared_ptr<const Filesystem::ProcessState>& output,
+			const std::shared_ptr<Thread>& caller = {});
 		void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries& retired) noexcept;
 		int _filesystemAdmissionStatusLocked() const;
 		bool _hasSelectedStartupFilesystemLocked() const noexcept;
@@ -803,9 +805,11 @@ namespace DarlingServer {
 		// Capture the available fork credential state without suspending while
 		// holding a native Process lock. -EAGAIN means retry after dropping locks.
 		// An explicit filesystem attachment joins the snapshot. Reserved entries
-		// return -EAGAIN; thread-specific cwd inheritance returns -EOPNOTSUPP.
+		// return -EAGAIN. A registered caller selects its own working directory.
+		// Without a caller, a live override still returns -EOPNOTSUPP.
 		// Stored taint is captured; the child registration handshake remains inactive.
-		int tryCaptureForkCredentials(std::shared_ptr<const ForkCredentials>& output);
+		int tryCaptureForkCredentials(std::shared_ptr<const ForkCredentials>& output,
+			const std::shared_ptr<Thread>& caller = {});
 
 		/**
 		 * The process's code signing state.

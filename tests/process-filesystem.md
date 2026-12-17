@@ -122,10 +122,13 @@ snapshot. Its cwd, mask, handle table, descriptor flags and selected credentials
 therefore have one coherent capture point. It copies table entries while sharing
 the existing open descriptions, their cursors and status flags. Later parent
 changes do not resample the child's cwd, mask or descriptor flags. Pending slot
-publication returns `EAGAIN`. A live thread-specific cwd returns `EOPNOTSUPP`
-because this inactive protocol supplies no authenticated forking Thread.
-Once all override owners expire, the snapshot retains the process cwd and
-leaves the expired threads' directory references behind.
+publication returns `EAGAIN`. A caller-bound development snapshot uses the
+registered calling thread's working directory, falling back to the process
+directory. This follows [XNU fdt_fork](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_descrip.c#L851-L859).
+No parent thread overrides are installed in the child. Capture holds the
+paired Process and Thread locks through the credential snapshot. Without
+a caller, any live override still makes the directory ambiguous and
+returns EOPNOTSUPP. Thread registration alone cannot prove native parentage.
 It also refuses a selected startup attachment: this reservation is not joined
 to the actual native fork protocol and cannot establish that origin's child
 inheritance.
