@@ -967,12 +967,12 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 			*process, FD(dup(peer[0][0])), supervisor);
 		if (process->_hasSelectedStartupFilesystemLocked()) {
 			uint64_t staged = 0;
-			const int aliasCode = process->_prepareSelectedForkChannels(11, peer[1][0], peer[1][0], staged);
+			const int aliasCode = process->_prepareSelectedForkChannels(11, peer[1][0], peer[1][0], reservation, staged);
 			check((aliasCode == -EINVAL || aliasCode == -EOPNOTSUPP) && !staged,
 				"selected stage refuses an aliased channel pair");
-			check(process->_prepareSelectedForkChannels(11, writer.fd(), peer[2][0], staged) == -ENOTSOCK,
+			check(process->_prepareSelectedForkChannels(11, writer.fd(), peer[2][0], reservation, staged) == -ENOTSOCK,
 				"selected stage refuses a non-socket endpoint");
-			const int stagedCode = process->_prepareSelectedForkChannels(11, peer[1][0], peer[2][0], staged);
+			const int stagedCode = process->_prepareSelectedForkChannels(11, peer[1][0], peer[2][0], reservation, staged);
 			check(stagedCode == 0, "selected stage accepts a fresh supervisor-authored pair");
 			if (!stagedCode) {
 				check(staged && process->_selectedForkChannels.size() == 1 &&
@@ -986,7 +986,7 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 					process->_cancelSelectedForkChannels(11, staged) == -ESRCH,
 					"issuer cancellation retires exactly one staged operation");
 				uint64_t retired = 0;
-				check(process->_prepareSelectedForkChannels(11, peer[1][0], peer[2][0], retired) == 0,
+				check(process->_prepareSelectedForkChannels(11, peer[1][0], peer[2][0], reservation, retired) == 0,
 					"issuer can stage a fresh operation after cancellation");
 				process->_retireSelectedForkChannels(12);
 				check(process->_selectedForkChannels.size() == 1,

@@ -64,6 +64,7 @@ namespace DarlingServer {
 	class StartupFilesystem;
 	class RetainedImageMemory;
 	class InitialImageMemoryCapture;
+	class NativeForkBirth;
 	class ReplacementImageMemoryCapture;
 	class SupervisorStandardObservation;
 	class ExecStandardPlan;
@@ -247,11 +248,21 @@ namespace DarlingServer {
 			std::shared_ptr<FD> initial;
 			std::shared_ptr<FD> replacement;
 			std::shared_ptr<FD> parentLifetime;
+			std::shared_ptr<ForkReservation> reservation;
+#ifdef DARLING_TEST_FORK_BIRTH
+			std::shared_ptr<class NativeForkBirth> birth;
+#endif
 		};
 		std::unordered_map<uint64_t, SelectedForkChannels> _selectedForkChannels;
-		int _prepareSelectedForkChannels(uint64_t issuer, int initial, int replacement, uint64_t& operation);
+		int _bindSelectedFork(const PendingRegistration& pending, uint64_t operation, int reservationDescriptor);
+		int _prepareSelectedForkChannels(uint64_t issuer, int initial, int replacement,
+			std::shared_ptr<ForkReservation> reservation, uint64_t& operation);
 		int _cancelSelectedForkChannels(uint64_t issuer, uint64_t operation);
 		void _retireSelectedForkChannels(uint64_t issuer) noexcept;
+#ifdef DARLING_TEST_FORK_BIRTH
+		int _armSelectedForkBirth(uint64_t issuer, uint64_t operation, std::shared_ptr<NativeForkBirth> birth);
+		std::shared_ptr<NativeForkBirth> _selectedForkObserver(uint64_t issuer, uint64_t operation) const;
+#endif
 		int _bindOrdinaryFork(uint64_t operation);
 		ExecAttemptID _forkParentWaitGeneration = 0;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore = nullptr;
@@ -352,6 +363,8 @@ namespace DarlingServer {
 			std::shared_ptr<InitialImageMemoryCapture> initial;
 			std::shared_ptr<ReplacementImageMemoryCapture> replacement;
 		};
+		std::unique_ptr<const PreparedForkChannels> _selectedPreparedChannels;
+		std::shared_ptr<ForkReservation::Completion> _selectedForkCompletion;
 		int _prepareForkChannels(const PendingRegistration& pending,
 			ForkReservation::Completion& completion, FD initial, FD replacement,
 			std::unique_ptr<const PreparedForkChannels>& output);

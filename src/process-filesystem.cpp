@@ -1,6 +1,9 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/thread.hpp>
 #include <darlingserver/retained-image-memory.hpp>
+#ifdef DARLING_TEST_FORK_BIRTH
+#include <darlingserver/native-fork-birth.hpp>
+#endif
 #include <darlingserver/exec-standard-descriptors.hpp>
 #include <darlingserver/exec-startup.h>
 #include <algorithm>
@@ -15,9 +18,9 @@
 using namespace DarlingServer::Filesystem;
 
 int DarlingServer::Process::_prepareSelectedForkChannels(uint64_t issuer, int initial, int replacement,
-	uint64_t& operation) {
+	std::shared_ptr<ForkReservation> reservation, uint64_t& operation) {
 	// Called under the parent's Process lock by its exact registered Thread.
-	if (!issuer || initial < 0 || replacement < 0 || initial == replacement ||
+	if (!issuer || !reservation || initial < 0 || replacement < 0 || initial == replacement ||
 		!_developmentFilesystem || !_developmentFilesystem->startupIdentity ||
 		!_replacementImageMemoryCapture || !_pidfd || _dead) return -EOPNOTSUPP;
 	if (_selectedForkChannels.size() >= 1024) return -EAGAIN;
@@ -47,7 +50,7 @@ int DarlingServer::Process::_prepareSelectedForkChannels(uint64_t issuer, int in
 	try {
 		_selectedForkChannels.emplace(id, SelectedForkChannels{issuer,
 			std::make_shared<FD>(std::move(firstCopy)),
-			std::make_shared<FD>(std::move(secondCopy)), _pidfd});
+			std::make_shared<FD>(std::move(secondCopy)), _pidfd, std::move(reservation)});
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 	operation = id;
 	return 0;
@@ -56,16 +59,40 @@ int DarlingServer::Process::_prepareSelectedForkChannels(uint64_t issuer, int in
 int DarlingServer::Process::_cancelSelectedForkChannels(uint64_t issuer, uint64_t operation) {
 	auto it = _selectedForkChannels.find(operation);
 	if (it == _selectedForkChannels.end() || it->second.issuer != issuer) return -ESRCH;
+#ifdef DARLING_TEST_FORK_BIRTH
+	if (it->second.birth) it->second.birth->cancel();
+#endif
 	_selectedForkChannels.erase(it);
 	return 0;
 }
 
 void DarlingServer::Process::_retireSelectedForkChannels(uint64_t issuer) noexcept {
 	for (auto it = _selectedForkChannels.begin(); it != _selectedForkChannels.end();) {
-		if (it->second.issuer == issuer) it = _selectedForkChannels.erase(it);
+		if (it->second.issuer == issuer) {
+#ifdef DARLING_TEST_FORK_BIRTH
+			if (it->second.birth) it->second.birth->cancel();
+#endif
+			it = _selectedForkChannels.erase(it);
+		}
 		else ++it;
 	}
 }
+#ifdef DARLING_TEST_FORK_BIRTH
+int DarlingServer::Process::_armSelectedForkBirth(uint64_t issuer, uint64_t operation,
+	std::shared_ptr<NativeForkBirth> birth) {
+	auto it = _selectedForkChannels.find(operation);
+	if (it == _selectedForkChannels.end() || it->second.issuer != issuer || !birth || it->second.birth)
+		return -ESRCH;
+	it->second.birth = std::move(birth);
+	return 0;
+}
+
+std::shared_ptr<DarlingServer::NativeForkBirth> DarlingServer::Process::_selectedForkObserver(
+	uint64_t issuer, uint64_t operation) const {
+	auto it = _selectedForkChannels.find(operation);
+	return it == _selectedForkChannels.end() || it->second.issuer != issuer ? nullptr : it->second.birth;
+}
+#endif
 
 namespace {
 bool sameThreadOwner(const std::weak_ptr<DarlingServer::Thread>& recorded,

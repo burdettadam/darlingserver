@@ -1519,7 +1519,11 @@ calls.extend([
     ('fork_cancel', [('operation', 'uint64_t')], [], BOUNDED_CALL),
     ('fork_parent_ready', [('operation', 'uint64_t')], [], BOUNDED_CALL),
     ('fork_prepare_selected', [('initial_fd', '@fd'), ('replacement_fd', '@fd')],
-                              [('operation', 'uint64_t')], BOUNDED_CALL),
+                              [('operation', 'uint64_t'), ('reservation_fd', '@fd')], BOUNDED_CALL),
+    ('fork_checkin_selected', [('parent_pid', 'int32_t'), ('operation', 'uint64_t'),
+                               ('reservation_fd', '@fd'), ('stack_hint', 'uint64_t'),
+                               ('lifetime_listener_pipe', '@optional_fd')],
+                              [], BOUNDED_CALL | CALLER_FD_SEND_ERRORS),
     ('fork_cancel_selected', [('operation', 'uint64_t')], [], BOUNDED_CALL),
 ])
 

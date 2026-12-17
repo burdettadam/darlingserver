@@ -126,6 +126,9 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		Process::PendingRegistration pendingProcess;
 		auto correlated = header->number == dserver_callnum_fork_checkin ?
 			reinterpret_cast<dserver_rpc_call_fork_checkin_t*>(header) : nullptr;
+		auto selectedCorrelated = header->number == dserver_callnum_fork_checkin_selected ?
+			reinterpret_cast<dserver_rpc_call_fork_checkin_selected_t*>(header) : nullptr;
+		FD selectedReservation;
 		bool preparedFork = false;
 		try {
 			process = processRegistry().registerIfAbsent(header->pid, [&]() {
@@ -152,6 +155,18 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 						args.lifetime_listener_pipe = -1;
 					}
 					if (!args.operation || header->pid != header->tid) throw Process::ForkParentGone{};
+				} else if (selectedCorrelated) {
+					auto& args = selectedCorrelated->body;
+					forkChild = true;
+					forkParentNSID = args.parent_pid;
+					selectedReservation = FD(requestMessage.extractDescriptorAtSlot(args.reservation_fd));
+					args.reservation_fd = -1;
+					if (args.lifetime_listener_pipe != -1) {
+						lifetimePipe = FD(requestMessage.extractDescriptorAtSlot(args.lifetime_listener_pipe));
+						args.lifetime_listener_pipe = -1;
+					}
+					if (!args.operation || header->pid != header->tid || selectedReservation.fd() < 0)
+						throw Process::ForkParentGone{};
 				}
 				if (forkChild && forkParentNSID <= 0) throw Process::ForkParentGone{};
 
@@ -168,24 +183,35 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 				// caches the reserved identity before the monitor is installed, and
 				// no allocating operation follows a successful monitor registration.
 				try {
+					if (selectedCorrelated && pending->_bindSelectedFork(pendingProcess,
+						selectedCorrelated->body.operation, selectedReservation.fd()))
+						throw Process::ForkParentGone{};
 					pendingProcess.initialize(reservedID);
+					// Selected resources are prepared but the protected child install
+					// remains withheld until its full publication path is complete.
+					if (selectedCorrelated) throw Process::ForkParentGone{};
 					if (correlated && pending->_bindOrdinaryFork(correlated->body.operation))
 						throw Process::ForkParentGone{};
 					Server::sharedInstance().monitorProcess(pending);
 					preparedFork = true;
 				} catch (const std::system_error&) {
-					if (correlated) throw Process::ForkParentGone{};
+					if (correlated || selectedCorrelated) throw Process::ForkParentGone{};
 					throw;
 				}
 			});
 			// The correlated envelope is valid only for a new main thread.
-			if (correlated && !preparedFork) throw Process::ForkParentGone{};
+			if ((correlated || selectedCorrelated) && !preparedFork) throw Process::ForkParentGone{};
 		} catch (const Process::ForkParentGone&) {
 			// The registry rolled back the unpublished child. No Thread exists
 			// to deliver a reply, so use the generated direct check-in reply.
 			// The lifetime descriptor has already moved out of the message.
 			if (correlated) {
 				auto refused = std::make_shared<ForkCheckin>(nullptr, correlated, std::move(requestMessage));
+				refused->sendBasicReply(-ESRCH);
+				return nullptr;
+			}
+			if (selectedCorrelated) {
+				auto refused = std::make_shared<ForkCheckinSelected>(nullptr, selectedCorrelated, std::move(requestMessage));
 				refused->sendBasicReply(-ESRCH);
 				return nullptr;
 			}
@@ -508,6 +534,52 @@ void DarlingServer::Call::Checkin::processCall() {
 
 namespace DarlingServer {
 
+int Process::_bindSelectedFork(const PendingRegistration& pending, uint64_t operation,
+	int reservationDescriptor) {
+	if (!operation || reservationDescriptor < 0 || pending._process.get() != this ||
+		!pending._forkChild || pending._initializationAttempted || pending._committed) return -EINVAL;
+	auto selected = processRegistry().lookupEntryByNSID(pending._forkParentNSID);
+	auto parent = selected ? *selected : nullptr;
+	if (!parent || parent.get() == this) return -ESRCH;
+	SelectedForkChannels staged;
+	{
+		std::shared_lock lock(parent->_rwlock);
+		auto it = parent->_selectedForkChannels.find(operation);
+		if (it == parent->_selectedForkChannels.end() || !it->second.reservation ||
+			!it->second.initial || !it->second.replacement ||
+			it->second.parentLifetime != parent->_pidfd) return -ESRCH;
+		staged = it->second;
+	}
+#ifdef DARLING_TEST_FORK_BIRTH
+	if (!staged.birth || !staged.birth->matches(id(), _pidfd->fd())) return -ESRCH;
+#else
+	return -EOPNOTSUPP;
+#endif
+	if (!staged.reservation->matches(reservationDescriptor)) return -EPERM;
+	auto consumed = staged.reservation->consume(reservationDescriptor, id(), false, pending._process);
+	if (consumed.result != ForkReservation::ConsumeResult::Success) return -ESRCH;
+	FD initial(fcntl(staged.initial->fd(), F_DUPFD_CLOEXEC, 0));
+	if (initial.fd() < 0) return -errno;
+	FD replacement(fcntl(staged.replacement->fd(), F_DUPFD_CLOEXEC, 0));
+	if (replacement.fd() < 0) return -errno;
+	std::unique_ptr<const PreparedForkChannels> prepared;
+	if (int error = _prepareForkChannels(pending, consumed.completion,
+		std::move(initial), std::move(replacement), prepared)) return error;
+	{
+		std::unique_lock lock(parent->_rwlock);
+		auto it = parent->_selectedForkChannels.find(operation);
+		if (it == parent->_selectedForkChannels.end() || it->second.reservation != staged.reservation)
+			return -ESTALE;
+#ifdef DARLING_TEST_FORK_BIRTH
+		if (!staged.birth->matches(id(), _pidfd->fd())) return -ESRCH;
+#endif
+		parent->_selectedForkChannels.erase(it);
+	}
+	_selectedPreparedChannels = std::move(prepared);
+	_selectedForkCompletion = std::make_shared<ForkReservation::Completion>(std::move(consumed.completion));
+	return 0;
+}
+
 int Process::_bindOrdinaryFork(uint64_t operation) {
 	auto parent = _parentProcess.lock();
 	if (!parent || !operation) return -ESRCH;
@@ -576,18 +648,48 @@ void Call::ForkPrepare::processCall() {
 void Call::ForkPrepareSelected::processCall() {
 	int code = -ESRCH;
 	uint64_t operation = 0;
+	FD reservationClient;
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
-			std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
-			std::unique_lock lock(process->_rwlock, std::defer_lock);
-			std::lock(lock, threadLock);
-			code = process->_filesystemAdmissionStatusLocked();
-			if (!code && !process->_filesystemThreadMatchesLocked(thread, thread->eternalID())) code = -ESRCH;
-			if (!code) code = process->_prepareSelectedForkChannels(thread->eternalID(),
-				_body.initial_fd, _body.replacement_fd, operation);
+			const auto issuer = thread->eternalID();
+			const auto creator = thread->id();
+			std::shared_ptr<const ForkCredentials> snapshot;
+			std::shared_ptr<ForkReservation> reservation;
+			code = process->tryCaptureForkCredentials(snapshot, thread);
+			if (!code && (!snapshot || !snapshot->filesystem || !snapshot->filesystem->startupIdentity))
+				code = -EOPNOTSUPP;
+			if (!code) {
+				try { reservation = ForkReservation::create(snapshot, reservationClient); }
+				catch (const std::bad_alloc&) { code = -ENOMEM; }
+				if (!code && (!reservation || reservationClient.fd() < 0)) code = -EIO;
+			}
+			if (!code) {
+			{
+				std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+				std::unique_lock lock(process->_rwlock, std::defer_lock);
+				std::lock(lock, threadLock);
+				code = process->_filesystemAdmissionStatusLocked();
+				if (!code && !process->_filesystemThreadMatchesLocked(thread, issuer)) code = -ESRCH;
+				if (!code) code = process->_prepareSelectedForkChannels(issuer,
+					_body.initial_fd, _body.replacement_fd, reservation, operation);
+			}
+			}
+#ifdef DARLING_TEST_FORK_BIRTH
+			if (!code) {
+				std::shared_ptr<NativeForkBirth> birth;
+				code = NativeForkBirth::arm(process->id(), creator, thread->_registeredCreator.fd(), birth);
+				std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+				std::unique_lock lock(process->_rwlock, std::defer_lock);
+				std::lock(lock, threadLock);
+				if (!code && (process->_filesystemAdmissionStatusLocked() ||
+					!process->_filesystemThreadMatchesLocked(thread, issuer) || thread->id() != creator)) code = -ESRCH;
+				if (!code) code = process->_armSelectedForkBirth(issuer, operation, birth);
+				if (code) process->_cancelSelectedForkChannels(issuer, operation);
+			}
+#endif
 		}
 	}
-	_sendReply(code, operation);
+	_sendReply(code, operation, std::move(reservationClient));
 }
 
 void Call::ForkCancelSelected::processCall() {
@@ -601,6 +703,8 @@ void Call::ForkCancelSelected::processCall() {
 	}
 	_sendReply(code);
 }
+
+void Call::ForkCheckinSelected::processCall() { _sendReply(-EOPNOTSUPP); }
 
 void Call::ForkCheckin::processCall() {
 	int code = -ESRCH;
@@ -640,6 +744,9 @@ void Call::ForkParentReady::processCall() {
 					!process->_filesystemAdmissionStatusLocked() &&
 					process->_filesystemThreadMatchesLocked(thread, thread->eternalID()))
 					birth = process->_ordinaryForks->observer(thread->eternalID(), _body.operation);
+				if (!birth && !process->_filesystemAdmissionStatusLocked() &&
+					process->_filesystemThreadMatchesLocked(thread, thread->eternalID()))
+					birth = process->_selectedForkObserver(thread->eternalID(), _body.operation);
 			}
 			if (birth) code = birth->parentReady();
 		}
@@ -654,6 +761,7 @@ void Call::ForkCancel::processCall() {
 		if (auto process = thread->process()) {
 			std::unique_lock lock(process->_rwlock);
 			if (process->_ordinaryForks) code = process->_ordinaryForks->cancel(thread->eternalID(), _body.operation);
+			if (code == -ESRCH) code = process->_cancelSelectedForkChannels(thread->eternalID(), _body.operation);
 		}
 	}
 	_sendReply(code);

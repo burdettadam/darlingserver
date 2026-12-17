@@ -73,9 +73,11 @@ public:
 	struct SelectedForkChannels {
 		uint64_t issuer;
 		std::shared_ptr<FD> initial, replacement, parentLifetime;
+		std::shared_ptr<ForkReservation> reservation;
 	};
 	std::unordered_map<uint64_t, SelectedForkChannels> _selectedForkChannels;
-	int _prepareSelectedForkChannels(uint64_t issuer, int initial, int replacement, uint64_t& operation);
+	int _prepareSelectedForkChannels(uint64_t issuer, int initial, int replacement,
+		std::shared_ptr<ForkReservation> reservation, uint64_t& operation);
 	int _cancelSelectedForkChannels(uint64_t issuer, uint64_t operation);
 	void _retireSelectedForkChannels(uint64_t issuer) noexcept;
 
