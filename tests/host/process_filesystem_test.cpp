@@ -1199,7 +1199,11 @@ void ordinary(const std::string& base, ComponentVolume config) {
 		"explicit registered-thread cwd override selects its own retained object"); closeHandle(process, thread, handle);
 	check(process.developmentFilesystemOpen(other, "data", DataAccess::Read, false, handle) == 0,
 		"thread override leaves process cwd for other threads intact"); closeHandle(process, thread, handle);
+	check(process.developmentFilesystemClearThreadDirectory(other) == -EBADF,
+		"another thread cannot clear the calling thread's override");
 	okay(process.developmentFilesystemClearThreadDirectory(thread), "clear override");
+	check(process.developmentFilesystemClearThreadDirectory(thread) == -EBADF,
+		"reset without a thread directory reports EBADF");
 	check(process.developmentFilesystemOpen(thread, "data", DataAccess::Read, false, handle) == 0,
 		"clearing an override resumes process cwd"); closeHandle(process, thread, handle);
 	uint16_t previous = 999;

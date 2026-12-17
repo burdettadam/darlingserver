@@ -598,10 +598,10 @@ int DarlingServer::Process::_clearFilesystemThreadDirectory(const ProcessOperati
 			if (entry.identity != operation.threadIdentity || !sameThreadOwner(entry.thread, operation.thread)) continue;
 			std::swap(entry.context, retired);
 			entry.identity = 0; entry.thread.reset();
-			break;
+			return 0;
 		}
 	}
-	return 0;
+	return -EBADF;
 }
 
 int DarlingServer::Process::_prepareFilesystemOpen(const ProcessOperation& operation, const std::string& path,

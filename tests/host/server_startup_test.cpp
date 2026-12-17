@@ -721,6 +721,9 @@ void readonlyCwdControls() {
     okay(readonlyCwdPathStat("private/config", DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, route, observed),
         "Thread override is the relative lookup anchor");
     okay(readonlyCwd(DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR, "", route), "clear actual Thread cwd override");
+    route = UINT32_MAX;
+    require(readonlyCwd(DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR, "", route) == -EBADF && route == UINT32_MAX,
+        "repeated Thread cwd reset fails without publishing a route");
     okay(readonlyCwdPathStat("config", DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, route, observed),
         "cleared Thread override resumes Process cwd");
     route = UINT32_MAX;
