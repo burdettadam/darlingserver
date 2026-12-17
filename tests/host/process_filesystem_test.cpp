@@ -903,7 +903,7 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 		"failed native null owner allocation retires its fixed-source descriptor");
 
 	Task task;
-	auto process = std::make_unique<Process>(&task.value); auto thread = process->addThread();
+	auto process = std::make_shared<Process>(&task.value); auto thread = process->addThread();
 	okay(process->attachDevelopmentFilesystem(context(authority), 0022, 1), "single-entry native null context");
 	using Snapshot = ExecStandardDescriptors;
 	std::array<FD, 3> inputs;
@@ -932,14 +932,18 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 	check(handle.serial == 1 && process->developmentFilesystemOpen(thread, "/data", DataAccess::Read, false, extra) == -EMFILE,
 		"unissued null capability preserves the configured ordinary handle capacity and serials");
 	std::shared_ptr<const ProcessState> forkState;
+	const auto referencesBeforeForkCapture = resource.use_count();
 	{
 		std::shared_lock lock(process->_rwlock);
-		check(process->_captureDevelopmentFilesystemForForkLocked(forkState) == -EOPNOTSUPP && !forkState,
-			"dormant fork snapshot cannot propagate the startup null resource");
+		check(process->_captureDevelopmentFilesystemForForkLocked(forkState) == 0 && forkState &&
+			resource.use_count() > referencesBeforeForkCapture,
+			"fork capture retains the exact startup null resource without installing it");
 	}
 	std::shared_ptr<const ForkCredentials> protectedCapture;
-	check(process->tryCaptureForkCredentials(protectedCapture, thread) == -EOPNOTSUPP && !protectedCapture,
-		"a registered caller cannot propagate a startup resource");
+	const auto referencesBeforeCredentialCapture = resource.use_count();
+	check(process->tryCaptureForkCredentials(protectedCapture, thread) == 0 && protectedCapture &&
+		protectedCapture->filesystem && resource.use_count() > referencesBeforeCredentialCapture,
+		"registered caller captures the same startup resource for a later authenticated install");
 	Process foreign(&task.value); auto foreignThread = foreign.addThread();
 	okay(foreign.attachDevelopmentFilesystem(context(authority), 0022), "foreign null observation context");
 	Snapshot foreignSnapshot;
@@ -963,6 +967,11 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 	okay(foreign.detachDevelopmentFilesystem(), "foreign native null context detach");
 	process.reset();
 	check(!lifetime.expired(), "phase observations retain the null resource after Process retirement");
+	check(forkState && protectedCapture && !lifetime.expired(),
+		"fork snapshots retain the original resource after the parent reference is dropped");
+	forkState.reset();
+	protectedCapture.reset();
+	drainPreparedCleanup();
 	unknown = {}; bound = {}; repeated = {}; admitted = {};
 	check(lifetime.expired() && read(alias.fd(), &byte, 1) == 0,
 		"final session retirement releases the null owner while an issued alias retains its own native lifetime");
