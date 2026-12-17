@@ -46,6 +46,7 @@
 #include <sysexits.h>
 #include <grp.h>
 #include <vector>
+#include <array>
 #include <utility>
 #include <algorithm>
 #include <new>
@@ -58,6 +59,7 @@
 #include <darlingserver/prefix-setup.hpp>
 #include <darlingserver/run-mode.hpp>
 #include <darlingserver/startup-composefs-coordinator.hpp>
+#include <darlingserver/selected-fork-channels.hpp>
 
 #ifndef DARLINGSERVER_INIT_PROCESS
 	#define DARLINGSERVER_INIT_PROCESS "/sbin/launchd"
@@ -626,14 +628,20 @@ static void regain_privileges() {
 	}
 };
 
-// Closes every descriptor from 3 up, except keep.
-static void closeInheritedFds(int keep) {
+// Closes every descriptor from 3 up except the launcher pipe and explicitly selected test channels.
+static void closeInheritedFds(int keep, const std::array<int, 2>& selected = {-1, -1}) {
 #ifdef SYS_close_range
+	std::vector<int> retained{keep};
+	for (int fd: selected) if (fd >= 3) retained.push_back(fd);
+	std::sort(retained.begin(), retained.end());
+	retained.erase(std::unique(retained.begin(), retained.end()), retained.end());
 	bool closed = true;
-	if (keep > 3) {
-		closed = syscall(SYS_close_range, 3, keep - 1, 0) == 0;
+	unsigned int first = 3;
+	for (int fd: retained) {
+		if (fd > static_cast<int>(first) && syscall(SYS_close_range, first, static_cast<unsigned int>(fd - 1), 0) != 0) closed = false;
+		first = static_cast<unsigned int>(fd) + 1;
 	}
-	if (closed && syscall(SYS_close_range, (keep >= 3) ? keep + 1 : 3, ~0U, 0) == 0) {
+	if (closed && syscall(SYS_close_range, first, ~0U, 0) == 0) {
 		return;
 	}
 #endif
@@ -647,7 +655,8 @@ static void closeInheritedFds(int keep) {
 	while (struct dirent* ent = readdir(dir)) {
 		char* end;
 		long fd = strtol(ent->d_name, &end, 10);
-		if (*end == '\0' && end != ent->d_name && fd > STDERR_FILENO && fd != keep && fd != dirfd(dir)) {
+		if (*end == '\0' && end != ent->d_name && fd > STDERR_FILENO && fd != keep &&
+		    fd != selected[0] && fd != selected[1] && fd != dirfd(dir)) {
 			fds.push_back(fd);
 		}
 	}
@@ -663,7 +672,7 @@ static mode_t userUmask = 022;
 // The launcher starts us as root, but with the process state the user started the launcher with.
 // Reset what could make the root part of the start-up act differently or stop half-way, or leave a
 // core file of a root process somewhere the user chose.
-static void sanitizeProcessState(int pipefd) {
+static void sanitizeProcessState(int pipefd, const std::array<int, 2>& selected = {-1, -1}) {
 	// Missing standard descriptors would be taken by the files and directories opened as root below.
 	for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++) {
 		if (fcntl(fd, F_GETFD) < 0 && errno == EBADF) {
@@ -674,8 +683,8 @@ static void sanitizeProcessState(int pipefd) {
 		}
 	}
 
-	// The pipe to the launcher is the only other descriptor meant for us.
-	closeInheritedFds(pipefd);
+	// The launcher pipe and explicitly selected test channels are the only inherited descriptors retained.
+	closeInheritedFds(pipefd, selected);
 
 	// Ignored and blocked signals survive exec. An ignored SIGCHLD would make the waits for our own
 	// helper processes fail; others would change how a failure ends.
@@ -1220,7 +1229,19 @@ int main(int argc, char** argv) {
 	const uid_t userUID = runningAsRoot() ? originalUID : getuid();
 	const gid_t userGID = runningAsRoot() ? originalGID : getgid();
 
-	sanitizeProcessState(pipefd);
+	std::array<int, 2> selectedForkChannels{-1, -1};
+	const bool transferSelectedForkChannels = DarlingServer::SelectedForkChannels::enabled();
+	if (transferSelectedForkChannels &&
+	    (!DarlingServer::SelectedForkChannels::inherited(selectedForkChannels) ||
+	     pipefd == selectedForkChannels[0] || pipefd == selectedForkChannels[1])) {
+		fprintf(stderr, "Invalid selected fork channel handoff\n");
+		exit(EX_OSERR);
+	}
+	if (!transferSelectedForkChannels) {
+		unsetenv(DarlingServer::SelectedForkChannels::initialName);
+		unsetenv(DarlingServer::SelectedForkChannels::replacementName);
+	}
+	sanitizeProcessState(pipefd, selectedForkChannels);
 
 	// the launcher starts us with the user's supplementary groups
 	int groupCount = getgroups(0, NULL);
@@ -1417,6 +1438,7 @@ int main(int argc, char** argv) {
 	} else if (launchdGlobalPID == 0) {
 		// this is the child
 		close(childWaitFDs[1]);
+		if (transferSelectedForkChannels) DarlingServer::SelectedForkChannels::closeBoth(selectedForkChannels);
 
 		// Detach launchd into its own session + process group, so that any
 		// signals it (or its children) broadcast via kill(0/-1, ...) or
@@ -1478,11 +1500,23 @@ int main(int argc, char** argv) {
 		}
 
 		// wait for the parent to give us the green light; without it, the server is not there
+		std::array<int, 2> launchdChannels{-1, -1};
+		if (transferSelectedForkChannels &&
+		    !DarlingServer::SelectedForkChannels::receive(childWaitFDs[0], launchdChannels)) {
+		DarlingServer::SelectedForkChannels::closeBoth(launchdChannels);
+		fprintf(stderr, "darlingserver did not transfer selected fork channels\n");
+			exit(1);
+		}
 		if (!readReadyByte(childWaitFDs[0])) {
+			DarlingServer::SelectedForkChannels::closeBoth(launchdChannels);
 			fprintf(stderr, "darlingserver did not start; not starting launchd\n");
 			exit(1);
 		}
 		close(childWaitFDs[0]);
+		if (transferSelectedForkChannels && !DarlingServer::SelectedForkChannels::publish(launchdChannels)) {
+			DarlingServer::SelectedForkChannels::closeBoth(launchdChannels);
+			exit(1);
+		}
 
 		// Without a PID namespace, daemons that detach from their parents would be adopted by the host's
 		// init and escape the container. As the subreaper they stay below launchd in the process tree,
@@ -1590,6 +1624,13 @@ int main(int argc, char** argv) {
 
 	detachStdio();
 	leaveEvidence(prefix);
+	if (transferSelectedForkChannels) {
+		if (!DarlingServer::SelectedForkChannels::send(childWaitFDs[1], selectedForkChannels)) {
+			DarlingServer::SelectedForkChannels::closeBoth(selectedForkChannels);
+			exit(EX_OSERR);
+		}
+		DarlingServer::SelectedForkChannels::closeBoth(selectedForkChannels);
+	}
 
 	// tell the child to go ahead; the socket has been created
 	if (composefsSelected) {
