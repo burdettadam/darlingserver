@@ -27,10 +27,11 @@ namespace DarlingServer {
 			const std::shared_ptr<Thread>& caller = {});
 		// Completion-only fixture seam. The composed filesystem fixture calls
 		// the actual initializer; this opaque Process exercises record ownership.
-		static int consumeForkInstallationForFixture(ForkReservation::Completion& completion, pid_t child) {
+		static int consumeForkInstallationForFixture(ForkReservation::Completion& completion, pid_t pid,
+			const std::shared_ptr<Process>& child, const std::shared_ptr<Process>& atCommit = {}) {
 			std::shared_ptr<const ForkCredentials> captured;
-			int error = completion.stateForInstallation(child, captured);
-			return error ? error : completion.consumeState(child, captured);
+			int error = completion.stateForInstallation(pid, child, captured);
+			return error ? error : completion.consumeState(pid, atCommit ? atCommit : child, captured);
 		}
 	};
 }

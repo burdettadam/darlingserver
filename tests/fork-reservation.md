@@ -110,8 +110,13 @@ consumption terminal, rejects replay, and records the winning native PID.
 
 `consume` takes a **server-derived** registration decision. Its caller must hold
 the process registry's registration lock across that decision and consumption,
-use the kernel message PID, and reject already-registered recipients. The
-primitive does not substitute for those checks or perform process registration.
+use the kernel message PID, reject already-registered recipients, and supply
+the exact pending child Process. The record holds that recipient weakly.
+Preparation and commit both check the PID, Process address and shared owner.
+Credential-lock contention preserves this binding for retry. Neither PID nor
+address reuse transfers it to a replacement. These checks establish continuity
+of a registry object only. They do not authenticate native birth, register a
+child or permit inheritance of a protected startup filesystem.
 If later child construction fails, the consumed authority stays spent.
 
 The retained state of a pending reservation is released only when its read

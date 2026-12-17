@@ -65,6 +65,7 @@ static void moveHandle(ForkReservation::Completion& destination, ForkReservation
 }
 
 static void identityAndInstallation() {
+	auto child = std::make_shared<Process>();
 	auto issuer = std::make_shared<Process>();
 	auto other = std::make_shared<Process>();
 	FD writer, unrelatedWriter;
@@ -83,10 +84,22 @@ static void identityAndInstallation() {
 		"an equal Process address with different ownership is not the issuer");
 	Issuer sameOwner = issuer;
 	CHECK(reservation->completionStatus(sameOwner).has_value(), "a retained reference to the exact issuer can observe completion");
-	auto rejected = reservation->consume(unrelatedWriter.fd(), 41, false);
+	auto rejected = reservation->consume(unrelatedWriter.fd(), 41, false, child);
 	CHECK(rejected.result == Result::InvalidDescriptor && rejected.completion.installed() == -EALREADY && !ready(notification),
 		"a rejected descriptor receives no installation handle or completion signal");
-	auto consumed = reservation->consume(writer.fd(), 41, false);
+	CHECK(reservation->consume(writer.fd(), 41, false, {}).result == Result::InvalidProcess &&
+		reservation->consume(writer.fd(), 41, false, issuer).result == Result::InvalidProcess &&
+		reservation->completionStatus(issuer)->phase == Phase::Pending,
+		"missing child or issuer itself cannot spend a pending reservation");
+	auto consumed = reservation->consume(writer.fd(), 41, false, child);
+	std::shared_ptr<Process> wrongOwner(child.get(), [](Process*) {});
+	std::shared_ptr<Process> wrongAddress(child, other.get());
+	CHECK(Process::consumeForkInstallationForFixture(consumed.completion, 41, wrongOwner) == -ESRCH &&
+		Process::consumeForkInstallationForFixture(consumed.completion, 41, wrongAddress) == -ESRCH &&
+		Process::consumeForkInstallationForFixture(consumed.completion, 42, child) == -ESRCH,
+		"the same address, shared ownership or PID alone cannot take a pending installation");
+	CHECK(Process::consumeForkInstallationForFixture(consumed.completion, 41, child, other) == -ESRCH,
+		"recipient substitution after preparation also fails at commit");
 	status = reservation->completionStatus(issuer);
 	CHECK(consumed.result == Result::Success && consumed.credentials && status && status->phase == Phase::Installing &&
 		status->child == 41 && !status->installedAndNotified() && !ready(notification), "consumption spends authority but does not claim installed child state");
@@ -95,24 +108,25 @@ static void identityAndInstallation() {
 	consumed.credentials.reset();
 	CHECK(reservation->completionStatus(issuer)->phase == Phase::Installing, "issuer completion survives snapshot transfer and release");
 	CHECK(consumed.completion.installed() == -EBUSY &&
-		Process::consumeForkInstallationForFixture(consumed.completion, 41) == 0 &&
+		Process::consumeForkInstallationForFixture(consumed.completion, 41, child) == 0 &&
 		consumed.completion.installed() == 0 && ready(notification), "exact snapshot consumption precedes installation notification");
 	status = reservation->completionStatus(issuer);
 	CHECK(status && status->installedAndNotified() && status->child == 41, "the issuer observes the complete terminal installation result");
 	CHECK(consumed.completion.installed() == -EALREADY && consumed.completion.fail(EIO) == -EALREADY &&
-		reservation->consume(writer.fd(), 42, false).result == Result::AlreadyConsumed && reservation->completionStatus(issuer)->installedAndNotified(),
+		reservation->consume(writer.fd(), 42, false, child).result == Result::AlreadyConsumed && reservation->completionStatus(issuer)->installedAndNotified(),
 		"repeated completion and reservation replay cannot replace installed state");
 	writer = FD();
 	CHECK(!reservation->abandonIfUnreferenced() && ready(notification), "last-writer closure does not rewrite an installed result");
 }
 
 static void failureAndHandleOwnership() {
+	auto child = std::make_shared<Process>();
 	auto issuer = std::make_shared<Process>();
 	FD writer;
 	auto reservation = ForkReservation::create(snapshot(issuer), writer);
 	auto notification = reservation->completionDescriptor(issuer);
 	{
-		auto consumed = reservation->consume(writer.fd(), 51, false);
+		auto consumed = reservation->consume(writer.fd(), 51, false, child);
 		CHECK(consumed.completion.fail(0) == -EINVAL && consumed.completion.fail(-ENOMEM) == -EINVAL && !ready(notification),
 			"invalid failure codes preserve the unfinished installation handle");
 		ForkReservation::Completion moved(std::move(consumed.completion));
@@ -124,51 +138,53 @@ static void failureAndHandleOwnership() {
 	FD abandonedWriter;
 	auto unwound = ForkReservation::create(snapshot(issuer), abandonedWriter);
 	try {
-		auto consumed = unwound->consume(abandonedWriter.fd(), 52, false);
+		auto consumed = unwound->consume(abandonedWriter.fd(), 52, false, child);
 		if (consumed.result != Result::Success) throw std::runtime_error("consume before unwind");
 		throw std::bad_alloc();
 	} catch (const std::bad_alloc&) {}
 	status = unwound->completionStatus(issuer);
 	CHECK(status && status->phase == Phase::Failed && status->error == -ECANCELED && ready(unwound->completionDescriptor(issuer)),
 		"construction unwinding cancels and notifies an unfinished operation");
-	CHECK(unwound->consume(abandonedWriter.fd(), 53, false).result == Result::AlreadyConsumed, "construction failure does not restore spent authority");
+	CHECK(unwound->consume(abandonedWriter.fd(), 53, false, child).result == Result::AlreadyConsumed, "construction failure does not restore spent authority");
 	FD firstWriter, secondWriter;
 	auto first = ForkReservation::create(snapshot(issuer), firstWriter);
 	auto second = ForkReservation::create(snapshot(issuer), secondWriter);
-	auto one = first->consume(firstWriter.fd(), 61, false);
-	auto two = second->consume(secondWriter.fd(), 62, false);
+	auto one = first->consume(firstWriter.fd(), 61, false, child);
+	auto two = second->consume(secondWriter.fd(), 62, false, child);
 	one.completion = std::move(two.completion);
 	CHECK(first->completionStatus(issuer)->error == -ECANCELED && ready(first->completionDescriptor(issuer)) &&
 		second->completionStatus(issuer)->phase == Phase::Installing && !ready(second->completionDescriptor(issuer)),
 		"move assignment cancels the displaced operation without completing its replacement");
 	moveHandle(one.completion, one.completion);
-	CHECK(Process::consumeForkInstallationForFixture(one.completion, 62) == 0 &&
+	CHECK(Process::consumeForkInstallationForFixture(one.completion, 62, child) == 0 &&
 		one.completion.installed() == 0 && second->completionStatus(issuer)->installedAndNotified(),
 		"self-move preserves the owned operation and completion reaches the replacement record");
 }
 
 static void operationIsolationAndCompetition() {
+	auto child = std::make_shared<Process>();
 	auto issuer = std::make_shared<Process>();
 	FD firstWriter, secondWriter;
 	auto first = ForkReservation::create(snapshot(issuer), firstWriter);
 	auto second = ForkReservation::create(snapshot(issuer), secondWriter);
 	// Deliberately equal reported PIDs: these controls test record ownership,
 	// not native process-generation authentication, which is still unconnected.
-	auto one = first->consume(firstWriter.fd(), 71, false);
-	auto two = second->consume(secondWriter.fd(), 71, false);
-	CHECK(Process::consumeForkInstallationForFixture(two.completion, 71) == 0 &&
+	auto one = first->consume(firstWriter.fd(), 71, false, child);
+	auto two = second->consume(secondWriter.fd(), 71, false, child);
+	CHECK(Process::consumeForkInstallationForFixture(two.completion, 71, child) == 0 &&
 		two.completion.installed() == 0 && ready(second->completionDescriptor(issuer)) && !ready(first->completionDescriptor(issuer)) &&
 		first->completionStatus(issuer)->phase == Phase::Installing, "out-of-order completion cannot wake another operation with the same reported PID");
 	CHECK(one.completion.fail(ECHILD) == 0 && first->completionStatus(issuer)->error == -ECHILD && second->completionStatus(issuer)->installedAndNotified(),
 		"a late failure is confined to its original operation");
 	FD competingWriter;
 	auto competing = ForkReservation::create(snapshot(issuer), competingWriter);
+	std::shared_ptr<Process> contenders[] = {std::make_shared<Process>(), std::make_shared<Process>()};
 	std::optional<ForkReservation::Consumption> results[2];
 	std::atomic<unsigned> arrived{0};
 	auto attempt = [&](unsigned index) {
 		++arrived;
 		while (arrived.load() != 2) std::this_thread::yield();
-		results[index].emplace(competing->consume(competingWriter.fd(), 81 + index, false));
+		results[index].emplace(competing->consume(competingWriter.fd(), 81 + index, false, contenders[index]));
 	};
 	std::thread a(attempt, 0), b(attempt, 1);
 	a.join(); b.join();
@@ -176,7 +192,9 @@ static void operationIsolationAndCompetition() {
 	CHECK(results[winner]->result == Result::Success && results[1 - winner]->result == Result::AlreadyConsumed &&
 		results[1 - winner]->completion.installed() == -EALREADY && !ready(competing->completionDescriptor(issuer)),
 		"competing consumption produces exactly one unfinished installation handle");
-	CHECK(Process::consumeForkInstallationForFixture(results[winner]->completion, 81 + winner) == 0 &&
+	CHECK(Process::consumeForkInstallationForFixture(results[winner]->completion, 81 + winner, contenders[1 - winner]) == -ESRCH,
+		"a competing process cannot use the winner's PID to complete its handoff");
+	CHECK(Process::consumeForkInstallationForFixture(results[winner]->completion, 81 + winner, contenders[winner]) == 0 &&
 		results[winner]->completion.installed() == 0 && competing->completionStatus(issuer)->child == static_cast<pid_t>(81 + winner),
 		"only the successful consumer can finish the recorded operation");
 }
@@ -212,15 +230,16 @@ static void abandonmentAndSnapshotRelease() {
 }
 
 static void expiredIssuerAndRecordLifetime() {
+	auto child = std::make_shared<Process>();
 	alignas(Process) unsigned char storage[sizeof(Process)];
 	auto destroy = [](Process* process) { process->~Process(); };
 	Issuer issuer(new (storage) Process(), destroy);
 	std::weak_ptr<Process> oldIssuer = issuer;
 	FD writer;
 	auto reservation = ForkReservation::create(snapshot(issuer), writer);
-	auto consumed = reservation->consume(writer.fd(), 91, false);
+	auto consumed = reservation->consume(writer.fd(), 91, false, child);
 	auto notification = reservation->completionDescriptor(issuer);
-	CHECK(Process::consumeForkInstallationForFixture(consumed.completion, 91) == 0,
+	CHECK(Process::consumeForkInstallationForFixture(consumed.completion, 91, child) == 0,
 		"the child consumes captured state before releasing its parent snapshot");
 	consumed.credentials.reset();
 	issuer.reset();
@@ -232,13 +251,34 @@ static void expiredIssuerAndRecordLifetime() {
 	auto liveIssuer = std::make_shared<Process>();
 	FD otherWriter;
 	auto other = ForkReservation::create(snapshot(liveIssuer), otherWriter);
-	auto active = other->consume(otherWriter.fd(), 92, false);
+	auto active = other->consume(otherWriter.fd(), 92, false, child);
 	auto retainedNotification = other->completionDescriptor(liveIssuer);
 	other.reset();
 	CHECK(active.completion.fail(EIO) == 0 && ready(retainedNotification), "a moved installation handle retains its record after the reservation wrapper is released");
 }
 
+static void expiredChild() {
+	auto issuer = std::make_shared<Process>();
+	alignas(Process) unsigned char storage[sizeof(Process)];
+	auto destroy = [](Process* process) { process->~Process(); };
+	std::shared_ptr<Process> first(new (storage) Process(), destroy);
+	std::weak_ptr<Process> previous = first;
+	FD writer;
+	auto reservation = ForkReservation::create(snapshot(issuer), writer);
+	auto consumed = reservation->consume(writer.fd(), 92, false, first);
+	first.reset();
+	if (!previous.expired()) throw std::runtime_error("completion retained the expired child");
+	std::shared_ptr<Process> replacement(new (storage) Process(), destroy);
+	CHECK(Process::consumeForkInstallationForFixture(consumed.completion, 92, replacement) == -ESRCH &&
+		consumed.completion.installed() == -EBUSY && !ready(reservation->completionDescriptor(issuer)),
+		"reused child PID and address cannot resume a dead recipient's installation");
+	CHECK(consumed.completion.fail(ESRCH) == 0 && ready(reservation->completionDescriptor(issuer)) &&
+		reservation->completionStatus(issuer)->error == -ESRCH,
+		"the failed handoff still notifies only its issuer");
+}
+
 static void notificationFailure() {
+	auto child = std::make_shared<Process>();
 	auto issuer = std::make_shared<Process>();
 	FD writer;
 	auto reservation = ForkReservation::create(snapshot(issuer), writer);
@@ -246,8 +286,8 @@ static void notificationFailure() {
 	uint64_t saturated = UINT64_MAX - 1;
 	if (write(notification->fd(), &saturated, sizeof(saturated)) != static_cast<ssize_t>(sizeof(saturated))) throw std::runtime_error("fill notification fault fixture");
 	CHECK(ready(notification) && !reservation->completionStatus(issuer)->installedAndNotified(), "readiness alone is not proof of installation");
-	auto consumed = reservation->consume(writer.fd(), 101, false);
-	CHECK(Process::consumeForkInstallationForFixture(consumed.completion, 101) == 0 &&
+	auto consumed = reservation->consume(writer.fd(), 101, false, child);
+	CHECK(Process::consumeForkInstallationForFixture(consumed.completion, 101, child) == 0 &&
 		consumed.completion.installed() == -EAGAIN, "nonblocking notification failure is returned to the installing caller");
 	auto status = reservation->completionStatus(issuer);
 	CHECK(status && status->phase == Phase::Installed && status->error == 0 && status->notificationError == -EAGAIN && !status->installedAndNotified(),
@@ -303,6 +343,7 @@ int main() {
 		operationIsolationAndCompetition();
 		abandonmentAndSnapshotRelease();
 		expiredIssuerAndRecordLifetime();
+		expiredChild();
 		notificationFailure();
 		allocationFailureCleanup();
 	} catch (const std::exception& exception) {

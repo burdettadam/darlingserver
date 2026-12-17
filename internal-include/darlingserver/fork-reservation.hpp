@@ -92,8 +92,10 @@ namespace DarlingServer {
 			// Preparation pins the exact snapshot without spending installation.
 			// A busy child credential lock can therefore leave this operation
 			// intact. Consume only after all fallible preparation has finished.
-			int stateForInstallation(pid_t child, std::shared_ptr<const ForkCredentials>& output) const;
-			int consumeState(pid_t child, const std::shared_ptr<const ForkCredentials>& expected);
+			int stateForInstallation(pid_t pid, const std::shared_ptr<Process>& child,
+				std::shared_ptr<const ForkCredentials>& output) const;
+			int consumeState(pid_t pid, const std::shared_ptr<Process>& child,
+				const std::shared_ptr<const ForkCredentials>& expected);
 			int finish(Phase phase, int error) noexcept;
 			std::shared_ptr<State> _state;
 			std::shared_ptr<const ForkCredentials> _credentials;
@@ -118,7 +120,9 @@ namespace DarlingServer {
 		// Keep/move the completion handle through all construction paths; no
 		// second operation may complete it using only the child's numeric PID.
 		// Release a returned snapshot only after releasing native registry locks.
-		Consumption consume(int descriptor, pid_t pid, bool alreadyRegistered);
+		// Bind the pending registry Process before installation. This is a
+		// lifetime check only. It does not establish native parentage.
+		Consumption consume(int descriptor, pid_t pid, bool alreadyRegistered, const std::shared_ptr<Process>& child);
 
 		// Exact originating Process ownership, independent of snapshot transfer.
 		// The server must derive issuer from its authenticated current Process.

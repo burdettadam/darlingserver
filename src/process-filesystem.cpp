@@ -193,7 +193,8 @@ int DarlingServer::Process::_captureDevelopmentFilesystemForForkLocked(std::shar
 int DarlingServer::Process::installDevelopmentForkFilesystem(ForkReservation::Completion& completion,
 	std::vector<DevelopmentHandle>& inherited) {
 	std::shared_ptr<const ForkCredentials> captured;
-	if (int error = completion.stateForInstallation(id(), captured); error) return error;
+	auto child = weak_from_this().lock();
+	if (int error = completion.stateForInstallation(id(), child, captured); error) return error;
 	struct CancelOnFailure {
 		ForkReservation::Completion* completion;
 		int error = ECANCELED;
@@ -254,7 +255,7 @@ int DarlingServer::Process::installDevelopmentForkFilesystem(ForkReservation::Co
 			dtape_task_t* task;
 			~UnlockCredentials() { dtape_task_unlock_credentials(task); }
 		} unlock{_dtapeTask};
-		if (int status = completion.consumeState(id(), captured); status) { cancel.error = -status; return status; }
+		if (int status = completion.consumeState(id(), child, captured); status) { cancel.error = -status; return status; }
 		// All allocation and monitor registration is complete. These writes do
 		// not throw or suspend, and the child has no published Thread. Install
 		// the captured IDs/tokens/taint and groups with its table in one commit;

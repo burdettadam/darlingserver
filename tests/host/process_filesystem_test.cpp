@@ -1671,7 +1671,7 @@ void preparedFork(const std::string& base, ComponentVolume config, ForkDirectory
 		sibling.reset();
 	}
 	FD client; auto reservation = ForkReservation::create(captured, client);
-	auto consumed = reservation->consume(client.fd(), child->id(), false);
+	auto consumed = reservation->consume(client.fd(), child->id(), false, child);
 	check(consumed.result == ForkReservation::ConsumeResult::Success && consumed.completion.installed() == -EBUSY,
 		"consumed reservation cannot report installation before its managed table is installed");
 	// Parent changes occur after preparation and before child installation.
@@ -1723,7 +1723,7 @@ void preparedFork(const std::string& base, ComponentVolume config, ForkDirectory
 		"child uses the prepared cwd and umask with captured credentials after its parent changes");
 	check(consumed.completion.installed() == 0 && consumed.completion.installed() == -EALREADY &&
 		child->installDevelopmentForkFilesystem(consumed.completion, inherited) == -EALREADY &&
-		reservation->consume(client.fd(), child->id(), false).result == ForkReservation::ConsumeResult::AlreadyConsumed &&
+		reservation->consume(client.fd(), child->id(), false, child).result == ForkReservation::ConsumeResult::AlreadyConsumed &&
 		reservation->completionStatus(parent)->installedAndNotified(),
 		"installation and reservation completion are exact-once and remain recorded for the issuer");
 	closeHandle(*child, childThread, childData); closeHandle(*child, childThread, childFlagged);
@@ -1766,14 +1766,42 @@ void forkRefusalAndCancellation(const std::string& base, ComponentVolume config)
 		"managed fork preparation refuses an unresolved exec checkout");
 	parent->_pendingExecAttempts.clear();
 	okay(parent->tryCaptureForkCredentials(captured), "captured state for failures");
+	{
+		Task firstTask, reusedTask;
+		auto first = std::make_shared<Process>(&firstTask.value);
+		auto reused = std::make_shared<Process>(&reusedTask.value);
+		first->identity = 8; reused->identity = 9;
+		first->nativeID = reused->nativeID = 1902;
+		FD client; auto reservation = ForkReservation::create(captured, client);
+		auto consumed = reservation->consume(client.fd(), first->id(), false, first);
+		std::vector<DevelopmentHandle> output;
+		pthread_mutex_lock(&firstTask.value.xnu_task.lock);
+		int busy = first->installDevelopmentForkFilesystem(consumed.completion, output);
+		pthread_mutex_unlock(&firstTask.value.xnu_task.lock);
+		check(busy == -EAGAIN && output.empty() && !first->_developmentFilesystem,
+			"credential contention preserves the exact pending child without partial publication");
+		check(reused->installDevelopmentForkFilesystem(consumed.completion, output) == -ESRCH &&
+			output.empty() && !reused->_developmentFilesystem &&
+			reservation->completionStatus(parent)->phase == ForkReservation::Phase::Installing,
+			"a recycled PID cannot take the original child's filesystem or spend its installation");
+		check(first->installDevelopmentForkFilesystem(consumed.completion, output) == 0 &&
+			output.size() == 1 && output[0].process == first->eternalID() &&
+			consumed.completion.installed() == 0 && reservation->completionStatus(parent)->installedAndNotified(),
+			"only the original child can resume after contention and a rejected same-PID attempt");
+		require(output.size() == 1, "retry inherited one open description");
+		auto firstThread = first->addThread(2, 12);
+		closeHandle(*first, firstThread, output.front());
+		okay(first->detachDevelopmentFilesystem(), "retried child detach");
+	}
 	for (int variant = 0; variant < 4; ++variant) {
 		Task childTask;
-		Process child(&childTask.value); child.identity = 8; child.nativeID = 1902;
+		auto pending = std::make_shared<Process>(&childTask.value);
+		auto& child = *pending; child.identity = 8; child.nativeID = 1902;
 		if (variant == 1) okay(child.attachDevelopmentFilesystem(context(authority), 0), "occupied child");
 		if (variant == 2) child._dead = true;
 		if (variant == 3) child._lastFilesystemAttachment = std::numeric_limits<uint64_t>::max();
 		FD client; auto reservation = ForkReservation::create(captured, client);
-		auto consumed = reservation->consume(client.fd(), child.id(), false);
+		auto consumed = reservation->consume(client.fd(), child.id(), false, pending);
 		DevelopmentHandle sentinel{9, 8, 7}; std::vector<DevelopmentHandle> output{sentinel};
 		if (variant == 0) failNextAllocation = true;
 		int result = child.installDevelopmentForkFilesystem(consumed.completion, output);
@@ -1788,7 +1816,7 @@ void forkRefusalAndCancellation(const std::string& base, ComponentVolume config)
 	}
 	{
 		FD client; auto reservation = ForkReservation::create(captured, client);
-		{ auto consumed = reservation->consume(client.fd(), 1902, false); }
+		{ auto consumed = reservation->consume(client.fd(), 1902, false, std::make_shared<Process>(&task.value)); }
 		auto status = reservation->completionStatus(parent);
 		check(status && status->phase == ForkReservation::Phase::Failed && status->error == -ECANCELED,
 			"losing an unfinished completion cancels the prepared filesystem ownership");

@@ -12,6 +12,9 @@ using namespace DarlingServer;
 
 struct ForkReservation::State {
 	const std::weak_ptr<Process> issuer;
+	// Written once at consumption. A pending completion must not keep a dead
+	// child alive or allow its PID or storage to identify a later Process.
+	std::weak_ptr<Process> recipient;
 	const std::shared_ptr<FD> notification;
 	std::mutex lock;
 	CompletionStatus status = {Phase::Pending, 0, 0, 0};
@@ -20,10 +23,19 @@ struct ForkReservation::State {
 	State(std::shared_ptr<const ForkCredentials> captured, std::shared_ptr<FD> descriptor):
 		issuer(captured->parentProcess), notification(std::move(descriptor)), credentials(std::move(captured)) {}
 
+	static bool sameProcess(const std::weak_ptr<Process>& owner, const std::shared_ptr<Process>& candidate) {
+		// Compare control blocks first. Any successful lock below shares the
+		// caller's pin, so it cannot release an unrelated Process under lock.
+		return candidate && !owner.owner_before(candidate) && !candidate.owner_before(owner) &&
+			owner.lock().get() == candidate.get();
+	}
+
 	bool issuedBy(const std::shared_ptr<Process>& candidate) const {
-		auto owner = issuer.lock();
-		return owner && candidate && owner.get() == candidate.get() &&
-			!owner.owner_before(candidate) && !candidate.owner_before(owner);
+		return sameProcess(issuer, candidate);
+	}
+
+	bool installingFor(pid_t pid, const std::shared_ptr<Process>& candidate) const {
+		return pid > 0 && status.child == pid && sameProcess(recipient, candidate);
 	}
 
 	// Called only with lock held after terminal publication. This fixed-size
@@ -72,26 +84,26 @@ int ForkReservation::Completion::finish(Phase phase, int error) noexcept {
 	return state->notifyLocked();
 }
 
-int ForkReservation::Completion::stateForInstallation(pid_t child,
+int ForkReservation::Completion::stateForInstallation(pid_t pid, const std::shared_ptr<Process>& child,
 	std::shared_ptr<const ForkCredentials>& output) const {
 	if (!_state) return -EALREADY;
 	std::shared_ptr<const ForkCredentials> captured;
 	{
 		std::lock_guard lock(_state->lock);
 		if (_state->status.phase != Phase::Installing || _stateTaken || !_credentials) return -EALREADY;
-		if (child <= 0 || _state->status.child != child) return -ESRCH;
+		if (!_state->installingFor(pid, child)) return -ESRCH;
 		captured = _credentials;
 	}
 	output = std::move(captured);
 	return 0;
 }
 
-int ForkReservation::Completion::consumeState(pid_t child,
+int ForkReservation::Completion::consumeState(pid_t pid, const std::shared_ptr<Process>& child,
 	const std::shared_ptr<const ForkCredentials>& expected) {
 	if (!_state) return -EALREADY;
 	std::lock_guard lock(_state->lock);
 	if (_state->status.phase != Phase::Installing || _stateTaken || !_credentials) return -EALREADY;
-	if (child <= 0 || _state->status.child != child) return -ESRCH;
+	if (!_state->installingFor(pid, child)) return -ESRCH;
 	if (!expected || expected.get() != _credentials.get() ||
 		expected.owner_before(_credentials) || _credentials.owner_before(expected)) return -ESTALE;
 	_stateTaken = true;
@@ -133,15 +145,17 @@ bool ForkReservation::matches(int descriptor) const {
 	return _pipe->matches(descriptor);
 }
 
-ForkReservation::Consumption ForkReservation::consume(int descriptor, pid_t pid, bool alreadyRegistered) {
+ForkReservation::Consumption ForkReservation::consume(int descriptor, pid_t pid, bool alreadyRegistered,
+	const std::shared_ptr<Process>& child) {
 	if (!matches(descriptor)) return {ConsumeResult::InvalidDescriptor, {}, {}};
-	if (pid <= 0) return {ConsumeResult::InvalidProcess, {}, {}};
+	if (pid <= 0 || !child || _state->issuedBy(child)) return {ConsumeResult::InvalidProcess, {}, {}};
 	if (alreadyRegistered) return {ConsumeResult::AlreadyRegistered, {}, {}};
 	std::lock_guard lock(_state->lock);
 	if (_state->status.phase == Phase::Abandoned) return {ConsumeResult::Abandoned, {}, {}};
 	if (_state->status.phase != Phase::Pending) return {ConsumeResult::AlreadyConsumed, {}, {}};
 	if (!_state->credentials->tainted.has_value()) return {ConsumeResult::IncompleteCredentials, {}, {}};
 	_state->status.phase = Phase::Installing;
+	_state->recipient = child;
 	_state->status.child = pid;
 	Completion completion(_state, _state->credentials);
 	return {ConsumeResult::Success, std::move(_state->credentials), std::move(completion)};

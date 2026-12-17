@@ -81,7 +81,7 @@ static bool successful(pid_t child) {
 // production consumption returns its ownership without resetting caller state.
 static Result consume(const std::shared_ptr<ForkReservation>& reservation, int descriptor, pid_t pid,
 	bool registered, std::shared_ptr<const ForkCredentials>& output) {
-	auto result = reservation->consume(descriptor, pid, registered);
+	auto result = reservation->consume(descriptor, pid, registered, std::make_shared<Process>());
 	output = std::move(result.credentials);
 	return result.result;
 }
