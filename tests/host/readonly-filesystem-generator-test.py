@@ -33,17 +33,20 @@ upstream_names = ('process_uidgid', 'take_sigexc_stop', 'kernel_control_open',
                   'kernel_control_set_channel', 'kernel_control_channel_id',
                   'skywalk_open_channel', 'host_create_mach_voucher',
                   'mach_voucher_extract_attr_recipe', 'mach_msg_overwrite_aux')
+fork_names = ('fork_prepare', 'fork_checkin', 'fork_wait', 'fork_cancel', 'fork_parent_ready',
+              'fork_prepare_selected', 'fork_checkin_selected', 'fork_cancel_selected')
+appended_names = upstream_names + fork_names
 
 
 def upstream_definition(line):
     return any(re.search(r'\b' + name + r'\b', line) or
                re.search(r'\b\w*_' + name + r'(?:_t)?\b', line)
-               for name in upstream_names)
+               for name in appended_names)
 
 
 caller_fd_names = tuple('readonly_filesystem_' + name for name in
                         ('open_at', 'stat_at', 'descriptor_cwd', 'classify_node',
-                         'directory_read', 'directory_seek', 'statfs_descriptor', 'readlink_at', 'access_at')) + ('exec_startup',)
+                         'directory_read', 'directory_seek', 'statfs_descriptor', 'readlink_at', 'access_at')) + ('exec_startup', 'fork_checkin', 'fork_checkin_selected')
 readonly_classes = ('Status', 'Open', 'ReadAt', 'Classify', 'Read', 'Seek', 'Describe', 'SetFlags', 'OpenPolicy', 'RegularStat', 'RegularPathStat', 'PathStat', 'PathStatDispatch', 'PathStatCwd', 'Cwd', 'OpenCwd', 'ClassifyDispatch', 'ClassifyOwnedPipe', 'ReadGuest', 'ReadvGuest',
                     'OpenPath', 'OpenAt', 'StatAt', 'DescriptorStat', 'DescriptorCwd',
                     'DescriptorPath', 'ClassifyNode', 'DescriptorFlags',
@@ -57,8 +60,8 @@ def digest(value):
 
 class GeneratorControls(unittest.TestCase):
     def test_incoming_upstream_calls_follow_all_existing_fork_calls(self):
-        self.assertEqual(tuple(call[0] for call in scope['calls'][162:]), upstream_names)
-        for number, name in enumerate(upstream_names, 163):
+        self.assertEqual(tuple(call[0] for call in scope['calls'][162:]), appended_names)
+        for number, name in enumerate(appended_names, 163):
             self.assertIn(f'dserver_callnum_{name} = {number}U,', header)
         self.assertEqual(scope['wire_type']('bool'), 'dserver_rpc_bool_t')
         self.assertIn('typedef uint8_t dserver_rpc_bool_t;',
@@ -66,7 +69,7 @@ class GeneratorControls(unittest.TestCase):
 
     def test_exec_preparation_is_append_only(self):
         calls = scope['calls']
-        self.assertEqual(len(calls), 162 + len(upstream_names))
+        self.assertEqual(len(calls), 162 + len(appended_names))
         self.assertEqual(digest(json.dumps(calls[:160], separators=(',', ':'))),
                          '31e8118535cb1c06d0142177e768f4e0697645323ae866184745d6640857677b')
         self.assertEqual(calls[160], ('readonly_filesystem_prepare_exec',
@@ -122,7 +125,7 @@ class GeneratorControls(unittest.TestCase):
     def test_previous_schemas_and_call_numbers_unchanged(self):
         # Frozen from server 6cea720693d667e5ec55ab7be7a8c2b06beb0db1.
         calls = scope['calls']
-        self.assertEqual(len(calls), 162 + len(upstream_names))
+        self.assertEqual(len(calls), 162 + len(appended_names))
         # Complete enumeration protocol at e93824c is frozen.
         self.assertEqual(digest(json.dumps(calls[:156], separators=(',', ':'))),
             '25a5076bf1a77c4f177238229c2ecf7707de9b1ca0019bd6b880d0ca5259fe9d')
@@ -183,7 +186,7 @@ class GeneratorControls(unittest.TestCase):
             actual = [line for line in re.findall(expression, header, flags)
                       if not any(re.search(r'\b' + name + r'\b', line) or
                                  re.search(r'\b\w*_' + name + r'(?:_t)?\b', line)
-                                 for name in new_names)]
+                                 for name in new_names + list(fork_names))]
             actual = [line.replace('dserver_rpc_bool_t', 'bool') for line in actual
                       if not upstream_definition(line)]
             self.assertEqual(len(actual), count)
@@ -341,7 +344,9 @@ class GeneratorControls(unittest.TestCase):
                       if 'native_pipe_create' not in line and 'readonly_filesystem_open_policy' not in line
                       and 'readonly_filesystem_prepare_exec' not in line and 'exec_startup' not in line
                       and 'readonly_filesystem_regular_stat' not in line and 'readonly_filesystem_regular_path_stat' not in line and 'readonly_filesystem_path_stat' not in line and 'readonly_filesystem_cwd' not in line and 'readonly_filesystem_open_cwd' not in line and 'readonly_filesystem_classify_dispatch' not in line and 'readonly_filesystem_classify_owned_pipe' not in line and 'readonly_filesystem_read_guest' not in line and 'readonly_filesystem_readv_guest' not in line
-                      and not any('readonly_filesystem_' + name in line for name in directory_names + enumeration_names + query_names)]
+                      and not any('readonly_filesystem_' + name in line for name in directory_names + enumeration_names + query_names)
+                      and not any(re.search(r'\b' + name + r'\b', line) or
+                                  re.search(r'\b\w*_' + name + r'(?:_t)?\b', line) for name in fork_names)]
             actual = [line.replace('dserver_rpc_bool_t', 'bool') for line in actual
                       if not upstream_definition(line)]
             self.assertEqual(len(actual), count)
@@ -427,13 +432,14 @@ class GeneratorControls(unittest.TestCase):
 
     def test_atomic_descriptor_receive_is_scoped_to_bounded_descriptor_outputs(self):
         for name in ('readonly_filesystem_open', 'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_open_cwd',
-                     'readonly_filesystem_open_path', 'readonly_filesystem_open_at', 'readonly_filesystem_prepare_exec', 'exec_startup'):
+                     'readonly_filesystem_open_path', 'readonly_filesystem_open_at', 'readonly_filesystem_prepare_exec', 'exec_startup',
+                     'fork_prepare_selected'):
             block = library.split('int dserver_rpc_explicit_' + name + '(', 1)[1].split('\n};', 1)[0]
             self.assertIn('#ifdef dserver_rpc_hooks_receive_message_cloexec', block)
             self.assertIn('dserver_rpc_hooks_receive_message_cloexec(server_socket,', block)
             self.assertIn('return dserver_rpc_hooks_get_unsupported_status();', block)
         # No legacy wrapper silently adopts a different descriptor flag policy.
-        self.assertEqual(library.count('dserver_rpc_hooks_receive_message_cloexec(server_socket,'), 8)
+        self.assertEqual(library.count('dserver_rpc_hooks_receive_message_cloexec(server_socket,'), 9)
 
     def test_native_pipe_reply_owns_both_descriptors_before_allocation(self):
         block = internal.split('class Call::NativePipeCreate:', 1)[1].split('\n\tclass Call::', 1)[0]
