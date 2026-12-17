@@ -77,6 +77,7 @@ public:
 	std::unordered_map<uint64_t, SelectedForkChannels> _selectedForkChannels;
 	int _prepareSelectedForkChannels(uint64_t issuer, int initial, int replacement, uint64_t& operation);
 	int _cancelSelectedForkChannels(uint64_t issuer, uint64_t operation);
+	void _retireSelectedForkChannels(uint64_t issuer) noexcept;
 
 	explicit Process(dtape_task_t* task = nullptr): _dtapeTask(task) {
 		int descriptors[2]; if (pipe(descriptors)) std::abort();

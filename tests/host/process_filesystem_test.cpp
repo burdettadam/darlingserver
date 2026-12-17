@@ -973,6 +973,7 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 			check(process->_prepareSelectedForkChannels(11, writer.fd(), peer[2][0], staged) == -ENOTSOCK,
 				"selected stage refuses a non-socket endpoint");
 			const int stagedCode = process->_prepareSelectedForkChannels(11, peer[1][0], peer[2][0], staged);
+			check(stagedCode == 0, "selected stage accepts a fresh supervisor-authored pair");
 			if (!stagedCode) {
 				check(staged && process->_selectedForkChannels.size() == 1 &&
 					process->_selectedForkChannels.at(staged).parentLifetime == process->_pidfd,
@@ -984,6 +985,16 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 					process->_selectedForkChannels.empty() &&
 					process->_cancelSelectedForkChannels(11, staged) == -ESRCH,
 					"issuer cancellation retires exactly one staged operation");
+				uint64_t retired = 0;
+				check(process->_prepareSelectedForkChannels(11, peer[1][0], peer[2][0], retired) == 0,
+					"issuer can stage a fresh operation after cancellation");
+				process->_retireSelectedForkChannels(12);
+				check(process->_selectedForkChannels.size() == 1,
+					"unrelated thread retirement leaves staged owner intact");
+				process->_retireSelectedForkChannels(11);
+				check(process->_selectedForkChannels.empty() &&
+					process->_cancelSelectedForkChannels(11, retired) == -ESRCH,
+					"caller thread retirement revokes its staged channel pair");
 			}
 			++process->identity;
 			check(prepare(peer[1][0], peer[2][0]) == -ESTALE && !channels,

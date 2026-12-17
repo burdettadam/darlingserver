@@ -439,6 +439,9 @@ DarlingServer::Thread::~Thread() noexcept(false) {
 	auto owner = weak_from_this();
 	if (owner.owner_before(it->second) || it->second.owner_before(owner)) return;
 	_process->_threads.erase(it);
+	// A staged selected fork belongs to this exact issuer. A retired Thread
+	// cannot later bind a child or leave its borrowed channels resident.
+	_process->_retireSelectedForkChannels(eternalID());
 
 	if (_process->_threads.empty()) {
 		// if this was the last thread in the process, it has died, so unregister it.

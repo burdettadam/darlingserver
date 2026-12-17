@@ -60,6 +60,13 @@ int DarlingServer::Process::_cancelSelectedForkChannels(uint64_t issuer, uint64_
 	return 0;
 }
 
+void DarlingServer::Process::_retireSelectedForkChannels(uint64_t issuer) noexcept {
+	for (auto it = _selectedForkChannels.begin(); it != _selectedForkChannels.end();) {
+		if (it->second.issuer == issuer) it = _selectedForkChannels.erase(it);
+		else ++it;
+	}
+}
+
 namespace {
 bool sameThreadOwner(const std::weak_ptr<DarlingServer::Thread>& recorded,
 	const std::shared_ptr<DarlingServer::Thread>& selected) {
