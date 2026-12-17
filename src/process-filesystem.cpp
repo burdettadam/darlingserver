@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <fcntl.h>
 #include <limits>
 #include <new>
@@ -23,7 +24,15 @@ int DarlingServer::Process::_prepareSelectedForkChannels(uint64_t issuer, int in
 	// Called under the parent's Process lock by its exact registered Thread.
 	if (!issuer || !reservation || initial < 0 || replacement < 0 || initial == replacement ||
 		!_developmentFilesystem || !_developmentFilesystem->startupIdentity ||
-		!_replacementImageMemoryCapture || !_pidfd || _dead) return -EOPNOTSUPP;
+		!_replacementImageMemoryCapture || !_pidfd || _dead) {
+#ifdef DARLING_TEST_FORK_BIRTH
+		std::fprintf(stderr, "Selected fork Server prepare guard: issuer=%d reservation=%d channels=%d filesystem=%d startup=%d replacement=%d lifetime=%d alive=%d\n",
+			issuer != 0, static_cast<bool>(reservation), initial >= 0 && replacement >= 0 && initial != replacement,
+			static_cast<bool>(_developmentFilesystem), _developmentFilesystem && static_cast<bool>(_developmentFilesystem->startupIdentity),
+			static_cast<bool>(_replacementImageMemoryCapture), static_cast<bool>(_pidfd), !_dead);
+#endif
+		return -EOPNOTSUPP;
+	}
 	if (_selectedForkChannels.size() >= 1024) return -EAGAIN;
 	auto supervisor = _replacementImageMemoryCapture;
 	const auto& identity = supervisor->_supervisor;

@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <cstring>
 #include <atomic>
+#include <cstdio>
 
 #include <darlingserver/logging.hpp>
 #include <darlingserver/duct-tape.h>
@@ -706,8 +707,13 @@ void Call::ForkPrepareSelected::processCall() {
 			std::shared_ptr<const ForkCredentials> snapshot;
 			std::shared_ptr<ForkReservation> reservation;
 			code = process->tryCaptureForkCredentials(snapshot, thread);
-			if (!code && (!snapshot || !snapshot->filesystem))
+			if (!code && (!snapshot || !snapshot->filesystem)) {
+#ifdef DARLING_TEST_FORK_BIRTH
+				std::fprintf(stderr, "Selected fork Server prepare snapshot: present=%d filesystem=%d\n",
+					static_cast<bool>(snapshot), snapshot && static_cast<bool>(snapshot->filesystem));
+#endif
 				code = -EOPNOTSUPP;
+			}
 			if (!code) {
 				try { reservation = ForkReservation::create(snapshot, reservationClient); }
 				catch (const std::bad_alloc&) { code = -ENOMEM; }
