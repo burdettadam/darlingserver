@@ -1390,21 +1390,6 @@ calls.extend([
 		('recipe_size', 'uint32_t*', 'uint64_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 
-	('spawn_ports_prepare', [
-		('names', 'const uint32_t*', 'uint64_t'),
-		('bootstrap_count', 'uint32_t'),
-		('registered_count', 'uint32_t'),
-	], [
-		('ticket', 'uint64_t'),
-	]),
-
-	('thread_set_voucher', [
-		('voucher_name', 'uint32_t'),
-	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
-	('thread_set_requested_qos', [
-		('qos_tier', 'int32_t'),
-		('tier_importance', 'int32_t'),
-	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 	('mach_msg_overwrite_aux', [
 		('msg', 'void*', 'uint64_t'),
 		('option', 'int32_t'),
@@ -1421,6 +1406,147 @@ calls.extend([
 		('rcv_vector', 'bool'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
 
+
+])
+
+def parse_type(param_tuple, is_public):
+	type_str = param_tuple[1].strip()
+
+	if type_str in ('@fd', '@optional_fd'):
+		type_str = 'int' if is_public else 'int32_t'
+	elif is_inline_bytes(param_tuple):
+		return 'uint8_t'
+	else:
+		if not is_public and len(param_tuple) > 2:
+			type_str = param_tuple[2].strip()
+
+	if not is_public and type_str not in ALLOWED_PRIVATE_TYPES:
+		raise ValueError('Invalid private type: ' + type_str)
+
+	return type_str
+
+# we have to specify alignment for structures members greater than 4 bytes wide because on 32-bit architectures,
+# these are 4-byte aligned, but on 64-bit architectures, these are 8-byte aligned. however, we want the same structure
+# definitions across architectures, so we specify 8-byte alignment for 8-byte types.
+
+def alignment_for_type(type):
+	if type == 'int64_t' or type == 'uint64_t':
+		return 8
+	else:
+		return 0
+
+def alignment_str_for_type(type):
+	alignment = alignment_for_type(type)
+	if alignment > 0:
+		return ' __attribute__((aligned(' + str(alignment) + ')))'
+	else:
+		return ''
+
+# the type of a field of a message structure
+def wire_type(type):
+	return 'dserver_rpc_bool_t' if type == 'bool' else type
+
+# The parameters that point to one scalar in the caller's memory, which the server reads or writes in its own byte order,
+# and the bswap builtin for each type. (Arrays, such as the group lists, and buffers are left to the caller.)
+SCALAR_POINTER_SWAPS = {
+	'uint32_t*': '__builtin_bswap32',
+	'int32_t*': '__builtin_bswap32',
+	'uint64_t*': '__builtin_bswap64',
+}
+ARRAY_POINTER_PARAMETERS = ['new_groups', 'old_groups']
+
+def scalar_pointer_swap(param_tuple):
+	if len(param_tuple) < 3 or param_tuple[0] in ARRAY_POINTER_PARAMETERS:
+		return None
+	return SCALAR_POINTER_SWAPS.get(param_tuple[1].strip())
+
+def is_fd(param_tuple):
+	return param_tuple[1] in ('@fd', '@optional_fd')
+
+def is_optional_fd(param_tuple):
+	return param_tuple[1] == '@optional_fd'
+
+def public_parameter(param, output=False):
+	if is_inline_bytes(param):
+		return ('uint8_t* out_' if output else 'const uint8_t* ') + param[0]
+	return parse_type(param, True) + ('* out_' if output else ' ') + param[0]
+
+def private_member(param):
+	type_name = parse_type(param, False)
+	if is_inline_bytes(param):
+		return type_name + ' ' + param[0] + '[' + str(inline_bytes_capacity(param)) + ']'
+	return wire_type(type_name) + ' ' + param[0] + alignment_str_for_type(type_name)
+
+def validate_calls(definitions):
+	for call in definitions:
+		flags = call[3] if len(call) >= 4 else 0
+		bounded = (flags & BOUNDED_CALL) != 0
+		if bounded and flags & ~(BOUNDED_CALL | CALLER_FD_SEND_ERRORS):
+			raise ValueError('Bounded calls must be managed and atomic: ' + call[0])
+		if flags & CALLER_FD_SEND_ERRORS and (not bounded or not any(is_fd(param) for param in call[1])):
+			raise ValueError('Caller descriptor send errors require a bounded input descriptor: ' + call[0])
+		request = {param[0]: param for param in call[1]}
+		for output, parameters in enumerate(call[1:3]):
+			previous = {}
+			array_lengths = set()
+			for param in parameters:
+				if param[0] in previous:
+					raise ValueError('Duplicate parameter: ' + param[0])
+				# Optional rights use canonical -1 or dense present indices in
+				# bounded messages. Legacy ownership remains unchanged.
+				if is_optional_fd(param) and (not bounded or len(param) != 2):
+					raise ValueError('Optional descriptors require a bounded field')
+				if is_inline_bytes(param):
+					if not bounded or len(param) != (4 if output else 3):
+						raise ValueError('Inline bytes require a bounded call and explicit lengths')
+					if param[2] not in previous or previous[param[2]][1:] != ('uint32_t',):
+						raise ValueError('Inline length must be an earlier uint32_t scalar')
+					if param[2] in array_lengths:
+						raise ValueError('Inline arrays cannot share a length')
+					array_lengths.add(param[2])
+					if output and (param[3] not in request or request[param[3]][1:] != ('uint32_t',)):
+						raise ValueError('Inline reply requires a uint32_t request capacity')
+				elif bounded and not (is_fd(param) or (len(param) == 2 and param[1] in ALLOWED_PRIVATE_TYPES and param[1] != 'bool')):
+					raise ValueError('Bounded calls cannot serialize remote pointers or custom scalar types')
+				parse_type(param, False)
+				previous[param[0]] = param
+
+# Ordinary fork correlation only. Keep legacy numbers and envelopes stable.
+calls.extend([
+    ('fork_prepare', [], [('operation', 'uint64_t')], BOUNDED_CALL),
+    ('fork_checkin', [('parent_pid', 'int32_t'), ('operation', 'uint64_t'),
+                      ('stack_hint', 'uint64_t'), ('lifetime_listener_pipe', '@optional_fd')],
+                     [], BOUNDED_CALL | CALLER_FD_SEND_ERRORS),
+    ('fork_wait', [('operation', 'uint64_t'), ('child_pid', 'int32_t'), ('child_pidfd', '@fd')],
+                  [], ALLOW_INTERRUPTIONS),
+    ('fork_cancel', [('operation', 'uint64_t')], [], BOUNDED_CALL),
+    ('fork_parent_ready', [('operation', 'uint64_t')], [], BOUNDED_CALL),
+    ('fork_prepare_selected', [('initial_fd', '@fd'), ('replacement_fd', '@fd')],
+                              [('operation', 'uint64_t'), ('reservation_fd', '@fd')], BOUNDED_CALL),
+    ('fork_checkin_selected', [('parent_pid', 'int32_t'), ('operation', 'uint64_t'),
+                               ('reservation_fd', '@fd'), ('stack_hint', 'uint64_t'),
+                               ('lifetime_listener_pipe', '@optional_fd')],
+                              [], BOUNDED_CALL | CALLER_FD_SEND_ERRORS),
+    ('fork_cancel_selected', [('operation', 'uint64_t')], [], BOUNDED_CALL),
+])
+
+# Preserve all previously issued fork call numbers before current upstream additions.
+calls.extend([
+	('spawn_ports_prepare', [
+		('names', 'const uint32_t*', 'uint64_t'),
+		('bootstrap_count', 'uint32_t'),
+		('registered_count', 'uint32_t'),
+	], [
+		('ticket', 'uint64_t'),
+	]),
+
+	('thread_set_voucher', [
+		('voucher_name', 'uint32_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+	('thread_set_requested_qos', [
+		('qos_tier', 'int32_t'),
+		('tier_importance', 'int32_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 	# Main executable's Mach-O platform, as reported by proc_pidinfo.
 	('set_executable_platform', [
 		('platform', 'uint32_t'),
@@ -1563,127 +1689,6 @@ calls.extend([
 		('generation', 'uint64_t'),
 	]),
 
-])
-
-def parse_type(param_tuple, is_public):
-	type_str = param_tuple[1].strip()
-
-	if type_str in ('@fd', '@optional_fd'):
-		type_str = 'int' if is_public else 'int32_t'
-	elif is_inline_bytes(param_tuple):
-		return 'uint8_t'
-	else:
-		if not is_public and len(param_tuple) > 2:
-			type_str = param_tuple[2].strip()
-
-	if not is_public and type_str not in ALLOWED_PRIVATE_TYPES:
-		raise ValueError('Invalid private type: ' + type_str)
-
-	return type_str
-
-# we have to specify alignment for structures members greater than 4 bytes wide because on 32-bit architectures,
-# these are 4-byte aligned, but on 64-bit architectures, these are 8-byte aligned. however, we want the same structure
-# definitions across architectures, so we specify 8-byte alignment for 8-byte types.
-
-def alignment_for_type(type):
-	if type == 'int64_t' or type == 'uint64_t':
-		return 8
-	else:
-		return 0
-
-def alignment_str_for_type(type):
-	alignment = alignment_for_type(type)
-	if alignment > 0:
-		return ' __attribute__((aligned(' + str(alignment) + ')))'
-	else:
-		return ''
-
-# the type of a field of a message structure
-def wire_type(type):
-	return 'dserver_rpc_bool_t' if type == 'bool' else type
-
-# The parameters that point to one scalar in the caller's memory, which the server reads or writes in its own byte order,
-# and the bswap builtin for each type. (Arrays, such as the group lists, and buffers are left to the caller.)
-SCALAR_POINTER_SWAPS = {
-	'uint32_t*': '__builtin_bswap32',
-	'int32_t*': '__builtin_bswap32',
-	'uint64_t*': '__builtin_bswap64',
-}
-ARRAY_POINTER_PARAMETERS = ['new_groups', 'old_groups']
-
-def scalar_pointer_swap(param_tuple):
-	if len(param_tuple) < 3 or param_tuple[0] in ARRAY_POINTER_PARAMETERS:
-		return None
-	return SCALAR_POINTER_SWAPS.get(param_tuple[1].strip())
-
-def is_fd(param_tuple):
-	return param_tuple[1] in ('@fd', '@optional_fd')
-
-def is_optional_fd(param_tuple):
-	return param_tuple[1] == '@optional_fd'
-
-def public_parameter(param, output=False):
-	if is_inline_bytes(param):
-		return ('uint8_t* out_' if output else 'const uint8_t* ') + param[0]
-	return parse_type(param, True) + ('* out_' if output else ' ') + param[0]
-
-def private_member(param):
-	type_name = parse_type(param, False)
-	if is_inline_bytes(param):
-		return type_name + ' ' + param[0] + '[' + str(inline_bytes_capacity(param)) + ']'
-	return wire_type(type_name) + ' ' + param[0] + alignment_str_for_type(type_name)
-
-def validate_calls(definitions):
-	for call in definitions:
-		flags = call[3] if len(call) >= 4 else 0
-		bounded = (flags & BOUNDED_CALL) != 0
-		if bounded and flags & ~(BOUNDED_CALL | CALLER_FD_SEND_ERRORS):
-			raise ValueError('Bounded calls must be managed and atomic: ' + call[0])
-		if flags & CALLER_FD_SEND_ERRORS and (not bounded or not any(is_fd(param) for param in call[1])):
-			raise ValueError('Caller descriptor send errors require a bounded input descriptor: ' + call[0])
-		request = {param[0]: param for param in call[1]}
-		for output, parameters in enumerate(call[1:3]):
-			previous = {}
-			array_lengths = set()
-			for param in parameters:
-				if param[0] in previous:
-					raise ValueError('Duplicate parameter: ' + param[0])
-				# Optional rights use canonical -1 or dense present indices in
-				# bounded messages. Legacy ownership remains unchanged.
-				if is_optional_fd(param) and (not bounded or len(param) != 2):
-					raise ValueError('Optional descriptors require a bounded field')
-				if is_inline_bytes(param):
-					if not bounded or len(param) != (4 if output else 3):
-						raise ValueError('Inline bytes require a bounded call and explicit lengths')
-					if param[2] not in previous or previous[param[2]][1:] != ('uint32_t',):
-						raise ValueError('Inline length must be an earlier uint32_t scalar')
-					if param[2] in array_lengths:
-						raise ValueError('Inline arrays cannot share a length')
-					array_lengths.add(param[2])
-					if output and (param[3] not in request or request[param[3]][1:] != ('uint32_t',)):
-						raise ValueError('Inline reply requires a uint32_t request capacity')
-				elif bounded and not (is_fd(param) or (len(param) == 2 and param[1] in ALLOWED_PRIVATE_TYPES and param[1] != 'bool')):
-					raise ValueError('Bounded calls cannot serialize remote pointers or custom scalar types')
-				parse_type(param, False)
-				previous[param[0]] = param
-
-# Ordinary fork correlation only. Keep legacy numbers and envelopes stable.
-calls.extend([
-    ('fork_prepare', [], [('operation', 'uint64_t')], BOUNDED_CALL),
-    ('fork_checkin', [('parent_pid', 'int32_t'), ('operation', 'uint64_t'),
-                      ('stack_hint', 'uint64_t'), ('lifetime_listener_pipe', '@optional_fd')],
-                     [], BOUNDED_CALL | CALLER_FD_SEND_ERRORS),
-    ('fork_wait', [('operation', 'uint64_t'), ('child_pid', 'int32_t'), ('child_pidfd', '@fd')],
-                  [], ALLOW_INTERRUPTIONS),
-    ('fork_cancel', [('operation', 'uint64_t')], [], BOUNDED_CALL),
-    ('fork_parent_ready', [('operation', 'uint64_t')], [], BOUNDED_CALL),
-    ('fork_prepare_selected', [('initial_fd', '@fd'), ('replacement_fd', '@fd')],
-                              [('operation', 'uint64_t'), ('reservation_fd', '@fd')], BOUNDED_CALL),
-    ('fork_checkin_selected', [('parent_pid', 'int32_t'), ('operation', 'uint64_t'),
-                               ('reservation_fd', '@fd'), ('stack_hint', 'uint64_t'),
-                               ('lifetime_listener_pipe', '@optional_fd')],
-                              [], BOUNDED_CALL | CALLER_FD_SEND_ERRORS),
-    ('fork_cancel_selected', [('operation', 'uint64_t')], [], BOUNDED_CALL),
 ])
 
 validate_calls(calls)

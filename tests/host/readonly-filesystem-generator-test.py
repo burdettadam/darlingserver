@@ -35,7 +35,16 @@ upstream_names = ('process_uidgid', 'take_sigexc_stop', 'kernel_control_open',
                   'mach_voucher_extract_attr_recipe', 'mach_msg_overwrite_aux')
 fork_names = ('fork_prepare', 'fork_checkin', 'fork_wait', 'fork_cancel', 'fork_parent_ready',
               'fork_prepare_selected', 'fork_checkin_selected', 'fork_cancel_selected')
-appended_names = upstream_names + fork_names
+current_upstream_names = (
+    'spawn_ports_prepare', 'thread_set_voucher', 'thread_set_requested_qos',
+    'set_executable_platform', 'get_executable_platform', 'get_process_unique_identifiers',
+    'cs_get_executable_hashes', 'work_interval_ctl', 'spawn_ports_apply',
+    'spawn_ports_cancel', 'work_interval_instance', 'cs_verify_simulator_loader',
+    'dataless_materialization', 'spawn_exec_checkout', 'spawn_exec_cancel',
+    'set_process_responsibility', 'get_process_responsibility',
+    'cs_copy_entitlements_by_audit', 'cs_has_launch_requirement',
+    'cs_register_launch_image', 'cs_verify_dyld_cache', 'selected_spawn_exec_checkout')
+appended_names = upstream_names + fork_names + current_upstream_names
 
 
 def upstream_definition(line):
