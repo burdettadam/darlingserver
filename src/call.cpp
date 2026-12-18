@@ -4415,6 +4415,15 @@ void DarlingServer::Call::CsGetExecutableHashes::processCall() {
 	_sendReply(code);
 };
 
+void DarlingServer::Call::WorkIntervalCtl::processCall() {
+	_sendReply(0, dtape_work_interval_ctl(_body.operation, _body.interval, _body.argument, _body.length));
+};
+
+void DarlingServer::Call::WorkIntervalInstance::processCall() {
+	_sendReply(0, dtape_work_interval_instance(_body.phase, _body.interval, _body.start, _body.deadline,
+		_body.finish, _body.complexity));
+};
+
 static int copyCodeSigningEntitlements(const std::shared_ptr<DarlingServer::Process>& caller,
 		const std::shared_ptr<const DarlingServer::CodeSigning::Image>& image,
 		bool der, uintptr_t buffer, uint64_t size, uint64_t& length) {
