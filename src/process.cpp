@@ -411,10 +411,12 @@ std::optional<DarlingServer::Process::ID> kernelParentID(DarlingServer::Process:
 } // namespace
 
 bool DarlingServer::Process::setResponsibleProcess(const std::shared_ptr<Process>& responsible) {
-	if (responsible.get() == this || responsible->isDead() || id() <= 0 ||
-		guestUID() != responsible->guestUID()) {
+	if (responsible.get() == this || responsible->isDead() || id() <= 0) {
 		return false;
 	}
+	uint32_t callerUID = 0, responsibleUID = 0;
+	if (guestUID(callerUID) != 0 || responsible->guestUID(responsibleUID) != 0 ||
+		callerUID != responsibleUID) return false;
 
 	// An entitled service can adopt a child or a service started alongside it by launchd.
 	// Use the kernel parent because fork check-in receives a guest-supplied parent PID.
