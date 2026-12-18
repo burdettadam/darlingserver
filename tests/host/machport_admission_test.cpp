@@ -59,6 +59,8 @@ struct Thread {
 	std::shared_ptr<Process> process() const { return owner; }
 	static std::shared_ptr<Thread> currentThread() { return current; }
 	static void kernelAsync(std::function<void()> job) { jobs.push_back(std::move(job)); }
+	bool fillMachPortChannel(void* channel, dserver_kqchan_reply_mach_port_read_t* reply,
+		uint64_t buffer, uint64_t bufferSize, bool stackData);
 	// Legacy target binding only: actual terminal/refusal behavior is compared
 	// in impersonation_admission; this seam exposes which caller invokes native.
 	void impersonate(std::shared_ptr<Thread> target) { impersonating = std::move(target); }
@@ -135,6 +137,11 @@ static bool dtape_kqchan_mach_port_fill(void* pointer, dserver_kqchan_reply_mach
 	if (value.failNative) throw std::bad_alloc();
 	if (value.vanished) reply->kev.flags = 0x0200;
 	return value.fill;
+}
+bool DarlingServer::Thread::fillMachPortChannel(void* pointer,
+	dserver_kqchan_reply_mach_port_read_t* reply, uint64_t buffer, uint64_t bufferSize, bool stackData) {
+	if (stackData) throw std::logic_error("ordinary fixture requested a stack read");
+	return dtape_kqchan_mach_port_fill(pointer, reply, buffer, bufferSize);
 }
 static bool dtape_kqchan_mach_port_has_events(void* pointer) { auto& value = channel(pointer); ++value.checks; return value.more; }
 

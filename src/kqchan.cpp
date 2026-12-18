@@ -530,7 +530,8 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 		bool filled = false;
 		bool more = false;
 		int error = kqchanMachPortWithThread(self->_process, thread, [&] {
-			filled = dtape_kqchan_mach_port_fill(self->_dtapeKqchan, reply, defaultBuffer, defaultBufferSize);
+			filled = thread->fillMachPortChannel(self->_dtapeKqchan, reply,
+				defaultBuffer, defaultBufferSize, stackData);
 			if (filled && (reply->kev.flags & kqchanEventVanished) == 0 && armed) {
 				more = dtape_kqchan_mach_port_has_events(self->_dtapeKqchan);
 			}
@@ -781,7 +782,8 @@ void DarlingServer::Kqchan::MachPort::_processInline() {
 				bool processed = false;
 				bool more = false;
 				int error = kqchanMachPortWithThread(_process, thread, [&] {
-					processed = dtape_kqchan_mach_port_fill(_dtapeKqchan, &reply, defaultBuffer, defaultBufferSize);
+					processed = thread->fillMachPortChannel(_dtapeKqchan, &reply,
+						defaultBuffer, defaultBufferSize, false);
 					if (processed && (reply.kev.flags & kqchanEventVanished) == 0) {
 						more = dtape_kqchan_mach_port_has_events(_dtapeKqchan);
 					}
