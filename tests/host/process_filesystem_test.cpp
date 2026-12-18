@@ -9,6 +9,7 @@
 #include "filesystem_path_support.hpp"
 #include "retained-image-memory-fixture.hpp"
 #include <condition_variable>
+#include <cstdarg>
 #include <csignal>
 #include <dirent.h>
 #include <thread>
@@ -36,6 +37,26 @@ public:
 thread_local unsigned processLockDepth, threadLockDepth, credentialLockDepth;
 std::atomic<unsigned> lockedAllocations{0}, lockedNativeCalls{0}, lockedReleases{0}, lockedWaits{0};
 static thread_local bool failNextAllocation, allocationFailureObserved;
+// Model only the kernel command line during unpublished fork preparation.
+// No memory request is made. The native policy check runs separately first.
+static thread_local bool modelForkCommandLine;
+extern "C" int __real_open(const char*, int, ...);
+extern "C" int __wrap_open(const char* path, int flags, ...) {
+	if (modelForkCommandLine && !strcmp(path, "/proc/cmdline") && flags == (O_RDONLY | O_CLOEXEC | O_NOFOLLOW)) {
+		int pair[2];
+		if (pipe2(pair, O_CLOEXEC)) return -1;
+		FD writer(pair[1]);
+		constexpr char policy[] = "proc_mem.force_override=never\n";
+		if (write(writer.fd(), policy, sizeof(policy) - 1) != sizeof(policy) - 1) std::abort();
+		return pair[0];
+	}
+	if (!(flags & O_CREAT) && (flags & O_TMPFILE) != O_TMPFILE) return __real_open(path, flags);
+	va_list args;
+	va_start(args, flags);
+	mode_t mode = va_arg(args, mode_t);
+	va_end(args);
+	return __real_open(path, flags, mode);
+}
 __attribute__((noinline)) void* operator new(std::size_t size) {
 	if (credentialLockDepth) ++lockedAllocations;
 	if (failNextAllocation) { failNextAllocation = false; allocationFailureObserved = true; throw std::bad_alloc(); }
@@ -1025,6 +1046,21 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 					channels->replacement != process->_replacementImageMemoryCapture &&
 					prepare(peer[1][0], peer[2][0]) == -EBUSY,
 					"distinct supervisor channels are prepared once and remain unpublished");
+			}
+			for (const auto& [observe, dispose] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
+				channels.reset();
+				process->_replacementImageMemoryCapture = RetainedImageMemoryFixture::forkParentChannel(
+					*process, FD(dup(peer[0][0])), supervisor, observe, dispose);
+				modelForkCommandLine = true;
+				const int result = prepare(peer[1][0], peer[2][0]);
+				modelForkCommandLine = false;
+				check(!result && channels && channels->replacement &&
+					channels->replacement != process->_replacementImageMemoryCapture &&
+					channels->replacement->standardObservationEnabled() == observe &&
+					channels->replacement->standardDispositionEnabled() == dispose,
+					!observe ? "child descriptor protocol stays disabled by default" :
+					!dispose ? "child inherits observation without disposition" :
+					"child inherits both supervisor descriptor options on a fresh channel");
 			}
 		} else {
 			check(prepare(peer[1][0], peer[2][0]) == -EOPNOTSUPP && !channels,

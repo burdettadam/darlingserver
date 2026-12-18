@@ -766,7 +766,7 @@ target_compile_definitions(dserver_process_filesystem_test PRIVATE
 	PROCESS_FILESYSTEM_LIFECYCLE="${gen}/process_filesystem_lifecycle.inc")
 target_link_options(dserver_process_filesystem_test PRIVATE -pthread
 	-Wl,--wrap=dtape_task_try_lock_credentials,--wrap=dtape_task_unlock_credentials,--wrap=dtape_task_wait_for_credentials
-	-Wl,--wrap=name_to_handle_at,--wrap=close)
+	-Wl,--wrap=name_to_handle_at,--wrap=close,--wrap=open)
 if (NOT "${dserver_sanitizers}" STREQUAL "")
 	target_compile_options(dserver_process_filesystem_test PRIVATE -fsanitize=${dserver_sanitizers} -fno-omit-frame-pointer)
 	target_link_options(dserver_process_filesystem_test PRIVATE -fsanitize=${dserver_sanitizers})

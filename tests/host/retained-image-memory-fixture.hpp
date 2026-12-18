@@ -109,9 +109,10 @@ public:
 	// Host-only parent transport for resource preparation. This never
 	// configures production startup, sends a request or accepts memory.
 	static std::shared_ptr<ReplacementImageMemoryCapture> forkParentChannel(
-		const Process& parent, FD channel, const struct ucred& supervisor) {
+		const Process& parent, FD channel, const struct ucred& supervisor,
+		bool observe = false, bool dispose = false) {
 		auto fixture = std::shared_ptr<ReplacementImageMemoryCapture>(
-			new ReplacementImageMemoryCapture(parent.id(), std::move(channel), supervisor));
+			new ReplacementImageMemoryCapture(parent.id(), std::move(channel), supervisor, observe, dispose));
 		fixture->_processIdentity = parent.eternalID();
 		return fixture;
 	}

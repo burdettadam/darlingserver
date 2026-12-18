@@ -347,8 +347,11 @@ int DarlingServer::Process::_prepareForkChannels(const PendingRegistration& pend
 		candidate->lifetime = lifetime;
 		if (int error = InitialImageMemoryCapture::prepare(id(), std::move(initial),
 			supervisor->_supervisor, candidate->initial)) return error;
+		// The fresh child channel uses the retained supervisor's immutable
+		// descriptor protocol, never the parent's capture state or samples.
 		if (int error = ReplacementImageMemoryCapture::prepare(id(), std::move(replacement),
-			supervisor->_supervisor, candidate->replacement)) return error;
+			supervisor->_supervisor, candidate->replacement, supervisor->standardObservationEnabled(),
+			supervisor->standardDispositionEnabled())) return error;
 		if (int error = current()) return error;
 		if (int error = processLifetimeStatus(lifetime->fd())) return error;
 		std::shared_ptr<const ForkCredentials> rechecked;
