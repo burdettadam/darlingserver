@@ -41,6 +41,10 @@
 #include <darlingserver/readable-object.hpp>
 #endif
 
+#if EXEC_SELECTED_CHECKOUT_RENAMED
+#define noteExecCheckout noteSelectedExecCheckout
+#endif
+
 thread_local unsigned processLockDepth = 0, threadLockDepth = 0, credentialLockDepth = 0;
 static thread_local std::function<void()> duringCaptureStatus;
 struct ExecObservedMutex: DarlingServer::ObservedMutex {
@@ -493,6 +497,7 @@ struct Process: std::enable_shared_from_this<Process> {
 #if EXEC_MANAGED_CHECKOUT
     int noteExecCheckout(ExecAttemptID&, int = -1, Thread* = nullptr);
     int _noteSelectedExecCheckout(Thread*, ExecAttemptID&, int);
+	void _completeSpawnExecCheckoutLocked(ExecAttemptID) {}
 #else
     int noteExecCheckout(ExecAttemptID&, int = -1);
 #endif

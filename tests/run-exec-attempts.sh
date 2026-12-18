@@ -5,7 +5,13 @@ compiler=${1:-${CXX_FOR_BUILD:-${CXX:-c++}}}
 source_root=${2:-$root}
 work=$(mktemp -d "${TMPDIR:-/tmp}/darling-exec-attempts.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
-for method in notifyCheckin noteExecCheckout noteExecFailed notifyDead credentials setGroups _dispose; do
+checkout_method=noteExecCheckout
+renamed_checkout=0
+if grep -q '^int DarlingServer::Process::noteSelectedExecCheckout(' "$source_root/src/process.cpp"; then
+    checkout_method=noteSelectedExecCheckout
+    renamed_checkout=1
+fi
+for method in notifyCheckin "$checkout_method" noteExecFailed notifyDead credentials setGroups _dispose; do
     sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
         "DarlingServer::Process::$method" >> "$work/process.inc"
 done
@@ -81,7 +87,8 @@ set -- -DEXEC_CANCEL_PROTOCOL="$cancel_protocol" -std=c++17 -g -O1 -Wall -Wextra
     -Wno-unused-function -pthread -DEXEC_PROCESS_INC=\""$work/process.inc"\" \
     -DEXEC_CHECKOUT_INC=\""$work/checkout.inc"\" -DEXEC_PROTOCOL="$protocol" \
     -DEXEC_IMAGE_PROTOCOL="$image_protocol" -DEXEC_READABLE_OBJECT="$readable_object" \
-    -DEXEC_MANAGED_CHECKOUT="$managed_checkout" -DEXEC_AUTHORITY_EXECUTABLE="$authority_executable"
+    -DEXEC_MANAGED_CHECKOUT="$managed_checkout" -DEXEC_AUTHORITY_EXECUTABLE="$authority_executable" \
+    -DEXEC_SELECTED_CHECKOUT_RENAMED="$renamed_checkout"
 if [ "$replacement_capture" = 1 ]; then
     set -- "$@" -DEXEC_REPLACEMENT_CAPTURE_INC=\""$work/replacement-capture.inc"\"
 fi
@@ -90,7 +97,7 @@ if [ "$readable_object" = 1 ]; then
         "$source_root/src/readable-object.cpp" "$source_root/src/filesystem-object.cpp" \
         "$source_root/src/utility.cpp" -Wl,--wrap=close
 fi
-if ! grep -q 'int DarlingServer::Process::noteExecCheckout(' "$source_root/src/process.cpp"; then
+if [ "$renamed_checkout" = 0 ] && ! grep -q 'int DarlingServer::Process::noteExecCheckout(' "$source_root/src/process.cpp"; then
     # The historical API cannot carry the cancellation identity. Adapt only
     # its signature; the actual Process and Checkout bodies remain unchanged.
     set -- "$@" -DEXEC_ATTEMPTS_LEGACY=1

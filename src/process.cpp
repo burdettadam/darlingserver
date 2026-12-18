@@ -2688,7 +2688,7 @@ int DarlingServer::Process::credentials(uint32_t operation, uint32_t first, uint
 		// transition, but never suspend a microthread while holding this native
 		// lock. A contended attempt waits outside it, then selects the task again.
 		std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)> task(nullptr, dtape_task_release);
-		dtape_credential_status_t status;
+		dtape_credential_status_t status = dtape_credential_invalid;
 		bool publish = false;
 		bool applied = false;
 		{

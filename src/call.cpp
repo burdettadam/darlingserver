@@ -1470,7 +1470,6 @@ void DarlingServer::Call::Checkout::processCall() {
 							}
 						}
 					}
-					dtape_spawn_port_actions_destroy(pending);
 				}
 			} else {
 				thread->notifyDead();
