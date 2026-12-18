@@ -149,6 +149,7 @@ namespace DarlingServer {
 		dtape_task_t* _dtapeTask = nullptr;
 		NativeContextOwners<dtape_task_t, Process> _nativeTaskContexts;
 		bool _dead = false;
+		bool _spawnPortsEligible = false;
 		std::weak_ptr<Process> _parentProcess;
 		std::weak_ptr<Process> _responsibleProcess;
 		bool _forkParentGone = false;
@@ -164,7 +165,6 @@ namespace DarlingServer {
 		dserver_cs_state_t _csState {};
 		std::shared_ptr<const CodeSigning::Image> _csImage;
 		bool _csMayRegister = false;
-		std::array<uint8_t, 16> _executableUuid = {};
 		void _resetCodeSigningState() {}
 
 #if PROCESS_OWNS_LIFETIME_FD
