@@ -30,6 +30,7 @@
 #include <darlingserver/server.hpp>
 #include <sys/uio.h>
 #include <darlingserver/ordinary-fork.hpp>
+#include <darlingserver/rpc-ring.h>
 #include <cstddef>
 #include <cstring>
 #include <atomic>
@@ -101,6 +102,17 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	if (header->number == dserver_callnum_sigprocess && requestMessage.data().size() == offsetof(dserver_rpc_call_sigprocess_t, body.exception_fault_address)) {
 		requestMessage.data().resize(sizeof(dserver_rpc_call_sigprocess_t), 0);
 		header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
+	}
+
+	uint32_t rpcRingOffer = 0;
+	if (header->number == dserver_callnum_host_self_trap &&
+		requestMessage.data().size() == sizeof(dserver_rpc_call_host_self_trap_t) + sizeof(dserver_rpc_ring_offer) &&
+		requestMessage.descriptors().empty()) {
+		dserver_rpc_ring_offer offer;
+		memcpy(&offer, requestMessage.data().data() + sizeof(dserver_rpc_call_host_self_trap_t), sizeof(offer));
+		if (offer.magic == DSERVER_RPC_RING_MAGIC &&
+			(offer.version == DSERVER_RPC_RING_VERSION || offer.version == DSERVER_RPC_RING_FUTEX_VERSION))
+			rpcRingOffer = offer.version;
 	}
 
 	// Registration reads checkin fields and may consume descriptors. Validate
