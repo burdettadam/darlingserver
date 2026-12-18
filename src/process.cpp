@@ -73,6 +73,7 @@ int DarlingServer::Process::_nativeWorkStatus(const NativeWorkOutcome& outcome,
 DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD pipe, bool forkChild, NSID):
 	_pid(id),
 	_nspid(nsid),
+	_spawnPortsEligible(forkChild),
 	_forkCheckinState(forkChild ? ForkCheckinState::Pending : ForkCheckinState::NotForkChild),
 	_architecture(architecture)
 {
