@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <system_error>
 
 static DarlingServer::Log kqchanLog("kqchan");
 static DarlingServer::Log kqchanMachPortLog("kqchan:mach_port");
@@ -491,6 +492,23 @@ void DarlingServer::Kqchan::MachPort::_modify(uint64_t receiveBuffer, uint64_t r
 // the kevent flag for the final event of a knote whose port went away
 static constexpr uint16_t kqchanEventVanished = 0x0200; // EV_VANISHED
 
+static int kqchanMachPortReceive(const std::weak_ptr<DarlingServer::Process>& process,
+		const std::shared_ptr<DarlingServer::Thread>& thread, dtape_kqchan_mach_port_t* channel,
+		dserver_kqchan_reply_mach_port_read_t* reply, uint64_t buffer, uint64_t size,
+		bool stackData, bool armed, bool& filled, bool& more) noexcept {
+	try {
+		auto owner = process.lock();
+		if (!owner || !thread || thread->process() != owner) return ESRCH;
+		int error = thread->fillMachPortChannel(channel, reply, buffer, size, stackData, filled);
+		if (error) return error;
+		if (filled && armed && !(reply->kev.flags & kqchanEventVanished))
+			more = dtape_kqchan_mach_port_has_events(channel);
+		return 0;
+	} catch (const std::bad_alloc&) { return ENOMEM; }
+	catch (const std::system_error& e) { return e.code().value() > 0 ? e.code().value() : EIO; }
+	catch (...) { return EIO; }
+}
+
 void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t defaultBufferSize, pid_t nstid, bool stackData) {
 	kqchanMachPortLog.debug() << *this << ": received read request with {defaultBuffer=" << defaultBuffer << ",defaultBufferSize=" << defaultBufferSize << "}" << kqchanMachPortLog.endLog;
 
@@ -529,13 +547,8 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 
 		bool filled = false;
 		bool more = false;
-		int error = kqchanMachPortWithThread(self->_process, thread, [&] {
-			filled = thread->fillMachPortChannel(self->_dtapeKqchan, reply,
-				defaultBuffer, defaultBufferSize, stackData);
-			if (filled && (reply->kev.flags & kqchanEventVanished) == 0 && armed) {
-				more = dtape_kqchan_mach_port_has_events(self->_dtapeKqchan);
-			}
-		});
+		int error = kqchanMachPortReceive(self->_process, thread, self->_dtapeKqchan,
+			reply, defaultBuffer, defaultBufferSize, stackData, armed, filled, more);
 		if (error) {
 			memset(&reply->kev, 0, sizeof(reply->kev));
 			reply->header.code = -error;
@@ -781,13 +794,8 @@ void DarlingServer::Kqchan::MachPort::_processInline() {
 
 				bool processed = false;
 				bool more = false;
-				int error = kqchanMachPortWithThread(_process, thread, [&] {
-					processed = thread->fillMachPortChannel(_dtapeKqchan, &reply,
-						defaultBuffer, defaultBufferSize, false);
-					if (processed && (reply.kev.flags & kqchanEventVanished) == 0) {
-						more = dtape_kqchan_mach_port_has_events(_dtapeKqchan);
-					}
-				});
+				int error = kqchanMachPortReceive(_process, thread, _dtapeKqchan,
+					&reply, defaultBuffer, defaultBufferSize, false, true, processed, more);
 				if (!error && processed) {
 					event->kind = dserver_kqchan_mach_port_event_processed;
 					static_assert(sizeof(event->kev) == sizeof(reply.kev), "kevent layouts must match");

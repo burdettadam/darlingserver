@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <system_error>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -31,6 +32,9 @@ void operator delete(void* value, std::size_t) noexcept { std::free(value); }
 void operator delete[](void* value) noexcept { std::free(value); }
 void operator delete[](void* value, std::size_t) noexcept { std::free(value); }
 
+using dtape_kqchan_mach_port_t = void;
+namespace DarlingServer { struct Thread; }
+using dtape_thread_t = DarlingServer::Thread;
 namespace DarlingServer {
 struct Process {
 	dserver_kqchan_mach_port_shared_t shared{7, 0, 0, 42};
@@ -48,7 +52,16 @@ struct Process {
 		return true;
 	}
 };
-struct Thread {
+struct Thread : std::enable_shared_from_this<Thread> {
+	std::shared_ptr<Thread> _channelMemoryTarget;
+	std::shared_ptr<Thread> impersonatingThread() const { return impersonating; }
+	unsigned pins = 0;
+	bool expectStack = false;
+	dtape_thread_t* retainDuctTapeThread() {
+		if (!alive || current->impersonating.get() != this) return nullptr;
+		++pins;
+		return this;
+	}
 	std::shared_ptr<Process> owner;
 	std::shared_ptr<Thread> impersonating;
 	bool alive = true;
@@ -59,8 +72,8 @@ struct Thread {
 	std::shared_ptr<Process> process() const { return owner; }
 	static std::shared_ptr<Thread> currentThread() { return current; }
 	static void kernelAsync(std::function<void()> job) { jobs.push_back(std::move(job)); }
-	bool fillMachPortChannel(void* channel, dserver_kqchan_reply_mach_port_read_t* reply,
-		uint64_t buffer, uint64_t bufferSize, bool stackData);
+	int fillMachPortChannel(void* channel, dserver_kqchan_reply_mach_port_read_t* reply,
+		uint64_t buffer, uint64_t bufferSize, bool stackData, bool& filled);
 	// Legacy target binding only: actual terminal/refusal behavior is compared
 	// in impersonation_admission; this seam exposes which caller invokes native.
 	void impersonate(std::shared_ptr<Thread> target) { impersonating = std::move(target); }
@@ -131,17 +144,19 @@ static void dtape_kqchan_mach_port_modify(void* pointer, uint64_t, uint64_t, uin
 	auto& value = channel(pointer); ++value.modifies; observeNative(value);
 	if (value.failNative) throw std::bad_alloc();
 }
-static bool dtape_kqchan_mach_port_fill(void* pointer, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t, uint64_t) {
-	auto& value = channel(pointer); ++value.fills; observeNative(value);
+static void dtape_thread_release(dtape_thread_t* requester) { --requester->pins; }
+static bool dtape_kqchan_mach_port_fill(void* pointer, dtape_thread_t* requester,
+		dserver_kqchan_reply_mach_port_read_t* reply, uint64_t, uint64_t, bool stackData) {
+	auto& value = channel(pointer); ++value.fills;
+	auto worker = DarlingServer::Thread::currentThread();
+	// The guest must be runnable to answer a memory callback during copyout.
+	if (!worker || worker->impersonating || !requester || !requester->alive ||
+	    requester->pins != 1 || worker->_channelMemoryTarget.get() != requester ||
+	    requester != DarlingServer::registry.entry.get() || stackData != requester->expectStack) ++value.unsafeUses;
 	std::memset(&reply->kev, 0, sizeof(reply->kev)); reply->kev.ident = 123; reply->kev.data = 456;
 	if (value.failNative) throw std::bad_alloc();
 	if (value.vanished) reply->kev.flags = 0x0200;
 	return value.fill;
-}
-bool DarlingServer::Thread::fillMachPortChannel(void* pointer,
-	dserver_kqchan_reply_mach_port_read_t* reply, uint64_t buffer, uint64_t bufferSize, bool stackData) {
-	if (stackData) throw std::logic_error("ordinary fixture requested a stack read");
-	return dtape_kqchan_mach_port_fill(pointer, reply, buffer, bufferSize);
 }
 static bool dtape_kqchan_mach_port_has_events(void* pointer) { auto& value = channel(pointer); ++value.checks; return value.more; }
 
@@ -159,7 +174,10 @@ struct Fixture {
 		target->owner = process; DarlingServer::registry.entry = target;
 		port->_process = process; port->_sharedState = reinterpret_cast<uintptr_t>(&process->shared);
 	}
-	~Fixture() { Thread::jobs.clear(); Thread::current.reset(); DarlingServer::registry.entry.reset(); }
+	~Fixture() {
+		if (target->pins || Thread::current->_channelMemoryTarget) std::abort();
+		Thread::jobs.clear(); Thread::current.reset(); DarlingServer::registry.entry.reset();
+	}
 	void drain() { while (!Thread::jobs.empty()) { auto job = std::move(Thread::jobs.front()); Thread::jobs.erase(Thread::jobs.begin()); job(); } }
 	void inlineEvent() { ++port->_memoryOperations; port->_processInline(); }
 	template<class T> T reply(size_t index = 0) {
@@ -178,6 +196,25 @@ template<class Operation> static void report(Operation operation, const char* me
 }
 
 int main() {
+	report([] {
+		Fixture fixture;
+		fixture.target->expectStack = true;
+		fixture.port->fill = true;
+		fixture.port->_read(80, 32, 42, true);
+		fixture.drain();
+		auto reply = fixture.reply<dserver_kqchan_reply_mach_port_read_t>();
+		return reply.header.code == 0 && fixture.port->fills == 1 && fixture.port->unsafeUses == 0 &&
+			Thread::current->scopedCalls == 1 && !Thread::current->impersonating;
+	}, "stack receive pins the admitted recipient but leaves it runnable for copyout callbacks");
+	report([] {
+		Fixture fixture;
+		Thread::current->impersonating = std::make_shared<Thread>();
+		fixture.port->_read(80, 32, 42, false);
+		fixture.drain();
+		auto reply = fixture.reply<dserver_kqchan_reply_mach_port_read_t>();
+		return reply.header.code == -EINVAL && zero(reply.kev) && fixture.port->fills == 0 &&
+			Thread::current->impersonating && fixture.port->_memoryOperations == 0;
+	}, "a borrowed worker cannot start a receive in another thread context");
 	for (unsigned mode = 0; mode != 3; ++mode) {
 		for (unsigned operation = 0; operation != 3; ++operation) {
 			report([mode, operation] {

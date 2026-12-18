@@ -2768,15 +2768,21 @@ dtape_thread_t* DarlingServer::Thread::retainDuctTapeThread() {
 	return _dtapeThread;
 };
 
-bool DarlingServer::Thread::fillMachPortChannel(dtape_kqchan_mach_port_t* channel,
-		dserver_kqchan_reply_mach_port_read_t* reply, uint64_t buffer, uint64_t bufferSize, bool stackData) {
-	std::unique_ptr<dtape_thread_t, decltype(&dtape_thread_release)> requester(
-		retainDuctTapeThread(), dtape_thread_release);
-	if (!requester) {
-		return false;
-	}
-
+int DarlingServer::Thread::fillMachPortChannel(dtape_kqchan_mach_port_t* channel,
+		dserver_kqchan_reply_mach_port_read_t* reply, uint64_t buffer, uint64_t bufferSize, bool stackData, bool& filled) {
 	auto worker = currentThread();
+	if (!worker || worker->impersonatingThread()) return EINVAL;
+
+	// Admit and pin the exact recipient, then release its scheduling reservation.
+	// Copyout can suspend the channel worker waiting for an S2C interrupt on
+	// that same recipient. It must remain runnable throughout the receive.
+	std::unique_ptr<dtape_thread_t, decltype(&dtape_thread_release)> requester(nullptr, dtape_thread_release);
+	int error = worker->withImpersonation(shared_from_this(), [&] {
+		requester.reset(retainDuctTapeThread());
+	});
+	if (error) return error;
+	if (!requester) return ESRCH;
+
 	struct RestoreMemoryTarget {
 		std::shared_ptr<Thread>& target;
 		std::shared_ptr<Thread> previous;
@@ -2784,7 +2790,8 @@ bool DarlingServer::Thread::fillMachPortChannel(dtape_kqchan_mach_port_t* channe
 	} restore{ worker->_channelMemoryTarget,
 		std::exchange(worker->_channelMemoryTarget, shared_from_this()) };
 
-	return dtape_kqchan_mach_port_fill(channel, requester.get(), reply, buffer, bufferSize, stackData);
+	filled = dtape_kqchan_mach_port_fill(channel, requester.get(), reply, buffer, bufferSize, stackData);
+	return 0;
 };
 
 bool DarlingServer::Thread::isDead() const {

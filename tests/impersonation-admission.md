@@ -84,12 +84,12 @@ general async job policy retain their previously documented contracts.
 
 ## MachPort caller outcomes
 
-`kqchanMachPortWithThread` verifies the registry-selected Thread belongs to the
-channel's live Process object, obtains the current microthread and invokes the
-scope. The same-Process restriction already existed in inline processing and
-now also applies to modify and read. Missing registry entries follow the same
-refusal route. Both callable conversion and core preparation failures are
-contained before they can escape into the general kernelAsync callback.
+Both paths require the registry-selected Thread to belong to the channel's
+live Process. Modification uses the scoped borrower. For read and inline
+delivery the scope retains the recipient's native thread, then releases the
+scheduling reservation before receive. The channel worker owns receive state.
+The guest can answer memory callbacks while the worker waits. Native references
+and the worker's previous memory target are restored on return or exception.
 
 | Caller | Refused admission or scoped operation error | Preserved success behavior |
 | --- | --- | --- |

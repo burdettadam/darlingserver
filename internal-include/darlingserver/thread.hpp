@@ -306,8 +306,8 @@ namespace DarlingServer {
 		Thread& operator=(Thread&&) = delete;
 
 		std::shared_ptr<Process> process() const;
-		bool fillMachPortChannel(dtape_kqchan_mach_port_t* channel,
-		    dserver_kqchan_reply_mach_port_read_t* reply, uint64_t buffer, uint64_t bufferSize, bool stackData);
+		int fillMachPortChannel(dtape_kqchan_mach_port_t* channel,
+		    dserver_kqchan_reply_mach_port_read_t* reply, uint64_t buffer, uint64_t bufferSize, bool stackData, bool& filled);
 
 		std::shared_ptr<Call> pendingCall() const;
 		void setPendingCall(std::shared_ptr<Call> newPendingCall);
