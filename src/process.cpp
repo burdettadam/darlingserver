@@ -1464,7 +1464,7 @@ int DarlingServer::Process::_execStartupStatusLocked(const std::shared_ptr<Threa
 	if (!processIdentity || !attempt || processIdentity != eternalID()) return -ESRCH;
 	if (!thread || thread->id() != id() || thread->nsid() != nsid()) return -EPERM;
 	if (!_hasSelectedStartupFilesystemLocked() || _architecture != Architecture::x86_64 ||
-		_forkCheckinState != ForkCheckinState::NotForkChild || !_replacementImageMemoryCapture ||
+		!_execForkCheckinCompleteLocked() || !_replacementImageMemoryCapture ||
 		_csState.code_signing_policy != dserver_code_signing_policy_enforce)
 		return -EOPNOTSUPP;
 	if (!selected || selected->attempt != attempt || selected->session != _developmentFilesystem ||

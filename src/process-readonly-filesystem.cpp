@@ -56,7 +56,7 @@ ReadonlyDescriptorLease::~ReadonlyDescriptorLease() noexcept {
 int Process::_selectedExecAdmissionStatusLocked() const {
 	if (int error = _filesystemAdmissionStatusLocked()) return error;
 	if (!_hasSelectedStartupFilesystemLocked() || _architecture != Architecture::x86_64 ||
-		_forkCheckinState == ForkCheckinState::Pending || !_replacementImageMemoryCapture ||
+		!_execForkCheckinCompleteLocked() || !_replacementImageMemoryCapture ||
 		_csState.code_signing_policy != dserver_code_signing_policy_enforce ||
 		!Config::hasMldrPathOverride() || !_imageMemory ||
 		!_imageMemory->matches(eternalID(), _execImageSequence)) return -EOPNOTSUPP;

@@ -358,6 +358,12 @@ namespace DarlingServer {
 		// no second descriptor registry or replacement pathname lookup.
 		std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec;
 		int _noteSelectedExecCheckout(Thread* thread, ExecAttemptID& attempt, int imageFD);
+		// Fork check-in completes before exec. The child keeps Complete until
+		// the replacement takes over, including during the predecessor's bind.
+		bool _execForkCheckinCompleteLocked() const {
+			return _forkCheckinState == ForkCheckinState::NotForkChild ||
+				_forkCheckinState == ForkCheckinState::Complete;
+		}
 		int _selectedExecAdmissionStatusLocked() const;
 		int _selectedExecCompletionStatusLocked(ExecAttemptID attempt) const;
 		int _selectedExecStartupStatusLocked(const PreparedExec& selected) const;

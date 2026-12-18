@@ -89,6 +89,12 @@ set -- -DEXEC_CANCEL_PROTOCOL="$cancel_protocol" -std=c++17 -g -O1 -Wall -Wextra
     -DEXEC_IMAGE_PROTOCOL="$image_protocol" -DEXEC_READABLE_OBJECT="$readable_object" \
     -DEXEC_MANAGED_CHECKOUT="$managed_checkout" -DEXEC_AUTHORITY_EXECUTABLE="$authority_executable" \
     -DEXEC_SELECTED_CHECKOUT_RENAMED="$renamed_checkout"
+# Historical comparison sources can predate the shared fork check-in predicate.
+header="$source_root/internal-include/darlingserver/process.hpp"
+if [ "$source_root" = "$root" ] || grep -q 'bool _execForkCheckinCompleteLocked(' "$header"; then
+    sed -n '/^[[:space:]]*bool _execForkCheckinCompleteLocked(/,/^[[:space:]]*}$/p' "$header" > "$work/fork-checkin.inc"
+    set -- "$@" -DEXEC_FORK_CHECKIN_INC=\""$work/fork-checkin.inc"\"
+fi
 if [ "$replacement_capture" = 1 ]; then
     set -- "$@" -DEXEC_REPLACEMENT_CAPTURE_INC=\""$work/replacement-capture.inc"\"
 fi

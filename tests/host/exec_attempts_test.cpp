@@ -400,6 +400,9 @@ struct Process: std::enable_shared_from_this<Process> {
     bool _csMayRegister = false, _forkParentGone = false, _dead = false;
     enum class ForkCheckinState { NotForkChild, Pending, Complete };
     ForkCheckinState _forkCheckinState = ForkCheckinState::NotForkChild;
+#ifdef EXEC_FORK_CHECKIN_INC
+#include EXEC_FORK_CHECKIN_INC
+#endif
     const EternalID _eid = nextIdentity++;
     std::weak_ptr<Process> _parentProcess;
     std::shared_ptr<Process> _selfReference;
@@ -958,12 +961,23 @@ static void forkCheckinLifecycle() {
     arrival.processCall();
     CHECK(arrival.reply == 0 && child.process->_forkCheckinState == State::Pending,
         "ordinary worker registration leaves the child's main-thread transition available");
+#ifdef EXEC_FORK_CHECKIN_INC
+    auto checkinComplete = [](const Fixture& fixture) {
+        std::shared_lock lock(fixture.process->_rwlock);
+        return fixture.process->_execForkCheckinCompleteLocked();
+    };
+    CHECK(checkinComplete(parent), "ordinary process needs no fork check-in before exec");
+    CHECK(!checkinComplete(child), "worker registration cannot satisfy the pending child's exec check-in");
+#endif
     arrival._thread = child.main;
     arrival._body.is_fork = true;
     arrival.processCall();
     CHECK(arrival.reply == 0 && child.process->_forkCheckinState == State::Complete &&
         parent.process->_dtapeForkWaitSemaphore->wakes == 1 && parent.process->forkNotifications == 1,
         "the actual main-thread Checkin handler completes the constructor-bound fork once");
+#ifdef EXEC_FORK_CHECKIN_INC
+    CHECK(checkinComplete(child), "main-thread fork check-in satisfies the child's exec check-in");
+#endif
     arrival.processCall();
     CHECK(arrival.reply == 0 && parent.process->_dtapeForkWaitSemaphore->wakes == 1 &&
         parent.process->forkNotifications == 1,
