@@ -115,6 +115,7 @@
 
 #ifdef __DARLING__
 #include <darlingserver/duct-tape/task.h>
+#include <darlingserver/duct-tape/log.h>
 #include <darlingserver/duct-tape/thread.h>
 #include <darlingserver/duct-tape/memory.h>
 #include <darlingserver/duct-tape/hooks.internal.h>
@@ -775,6 +776,13 @@ mach_msg_overwrite_trap(
 
 #ifdef __DARLING__
 		dtape_thread_t *dthread = dtape_thread_for_xnu_thread(current_thread());
+		/* Inspect only the copied-in header. The receiver is a namespace PID
+		 * snapshot, not a guarantee of delivery or a successful reply. */
+		if (dtape_hooks->log_enabled && dtape_hooks->log_enabled(dtape_log_level_debug)) {
+			dtape_log_debug("Mach send id=%d receiver=%d",
+			    (int)kmsg->ikm_header->msgh_id,
+			    (int)ipc_port_get_receiver_task(kmsg->ikm_header->msgh_remote_port, NULL));
+		}
 		dthread->kobject_restart_allowed = true;
 		dthread->kobject_restart_requested = false;
 #endif /* __DARLING__ */
