@@ -7,6 +7,8 @@
 #              SINGLE_THREADED=0 builds it as the multi-threaded queue.
 #   registry   includes the real Registry template with native locks and allocation-failure controls.
 #   monitor_registration includes the actual native monitor registry with allocation failures.
+#   vchroot    includes the real getter, setter, RPC methods and generated destructor;
+#              checks replacement failures and path replies with native descriptors.
 #   logging    links <source-root>/src/logging.cpp, compiled unchanged against stand-in server, process
 #              and thread headers (tests/host/logging-stubs).
 #   stack_pool links the actual StackPool with native mappings and allocation-denied cache returns.
@@ -146,6 +148,13 @@ case $test in
 	monitor_registration)
 		sh "$here/run-monitor-registration.sh" "$cxx" "$root"
 		exit 0
+		;;
+	vchroot)
+		sh "$here/host/vchroot-inc.sh" "$root" "$work/vchroot"
+		$cxx $flags -Wall -Wextra -Werror -pthread -I"$work/vchroot/include" \
+			-DVCHROOT_PROCESS_INC="\"$work/vchroot/process.inc\"" -DVCHROOT_CALL_INC="\"$work/vchroot/call.inc\"" \
+			-DVCHROOT_DESTRUCTOR_INC="\"$work/vchroot/destructor.inc\"" -DVCHROOT_UTILITY_SOURCE="\"$root/src/utility.cpp\"" \
+			-o "$work/t" "$here/host/vchroot_test.cpp"
 		;;
 	kqchan_send_stall)
 		sh "$here/host/monitor-registration-inc.sh" "$root" "$work/monitor_registration.inc"

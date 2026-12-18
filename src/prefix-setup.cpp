@@ -26,6 +26,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <map>
+#include <sys/resource.h>
 #include <unistd.h>
 #include <vector>
 
@@ -174,7 +175,18 @@ struct CopiedFile {
 	CopiedFile(int out, const struct stat& from):
 		fd(fcntl(out, F_DUPFD_CLOEXEC, 0)), lowerChange(from.st_ctim) {}
 };
-using CopiedLinks = std::map<std::pair<dev_t, ino_t>, CopiedFile>;
+struct CopiedLinks {
+	std::map<std::pair<dev_t, ino_t>, CopiedFile> files;
+	size_t limit = 64;
+
+	CopiedLinks() {
+		// Bound the extra descriptors retained for incomplete link groups.
+		struct rlimit descriptors;
+		if (getrlimit(RLIMIT_NOFILE, &descriptors) == 0 && descriptors.rlim_cur / 4 < limit) {
+			limit = descriptors.rlim_cur / 4;
+		}
+	}
+};
 
 bool copyBelow(int lowerFd, int upperFd, const std::string& path, CopiedLinks* links);
 
@@ -270,11 +282,6 @@ bool updateFileAttributes(int upperFd, const char* name, const struct stat& from
 	return true;
 }
 
-// Follow only our own descriptor. linkat never replaces a name another writer created.
-int linkCopy(int fd, int upperFd, const char* name) {
-	return linkat(AT_FDCWD, procFdPath(fd).c_str(), upperFd, name, AT_SYMLINK_FOLLOW);
-}
-
 bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& from, const std::string& path, CopiedLinks* links) {
 	Fd in(openat(lowerFd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
 	if (!in.ok()) {
@@ -290,14 +297,14 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 		if (fstat(in.get(), &source) != 0) {
 			return failed("inspect", path);
 		}
-		auto it = links->find(key);
+		auto it = links->files.find(key);
 		if (!S_ISREG(source.st_mode) || source.st_dev != from.st_dev || source.st_ino != from.st_ino ||
 			compareTimespec(source.st_ctim, from.st_ctim) != 0 ||
-			(it != links->end() && compareTimespec(it->second.lowerChange, from.st_ctim) != 0)) {
+			(it != links->files.end() && compareTimespec(it->second.lowerChange, from.st_ctim) != 0)) {
 			errno = ESTALE;
 			return failed("copy changed lower file", path);
 		}
-		if (it != links->end()) {
+		if (it != links->files.end()) {
 			auto& copy = it->second;
 			struct stat current;
 			if (fstat(copy.fd.get(), &current) != 0) {
@@ -309,29 +316,35 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 				errno = ESTALE;
 				return failed("link changed copy of", path);
 			}
-			if (linkCopy(copy.fd.get(), upperFd, name) != 0) {
+			// Follow only our own descriptor. linkat never replaces the destination.
+			if (linkat(AT_FDCWD, procFdPath(copy.fd.get()).c_str(), upperFd, name, AT_SYMLINK_FOLLOW) != 0) {
 				if (errno == EEXIST) {
 					skipped(path, "it changed while being copied");
 					return true;
 				}
-				return failed("link", path);
+				// A prefix may span filesystems, or the destination may not support links.
+				// Preserve the existing ability to copy the contents independently there.
+				if (errno != EXDEV && errno != EOPNOTSUPP && errno != EPERM && errno != EMLINK) {
+					return failed("link", path);
+				}
+			} else {
+				if (++copy.names == from.st_nlink) {
+					links->files.erase(it);
+				}
+				return true;
 			}
-			if (++copy.names == from.st_nlink) {
-				links->erase(it);
-			}
-			return true;
 		}
 	}
-	// An interrupted write to the final name looks like a newer user file on retry.
-	// Stage ordinary prefix copies on the destination filesystem until metadata is
-	// complete. Keep exclusive creation for filesystems without unnamed files.
+	// A partial file at the final name looks like a newer user file on retry.
+	// Publish ordinary prefix copies only after their contents and metadata are ready.
 	int staged = -1;
-	if (links) {
+	if (!keepOwners && !onlyMissing) {
 		staged = openat(upperFd, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
 		if (staged < 0 && errno != EOPNOTSUPP) {
 			return failed("stage", path);
 		}
 	}
+	// Keep exclusive creation on filesystems without unnamed temporary files.
 	Fd out(staged >= 0 ? staged :
 		openat(upperFd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
 	if (!out.ok()) {
@@ -381,15 +394,26 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 	if (futimens(out.get(), times) != 0) {
 		return failed("set the times of", path);
 	}
-	if (staged >= 0 && linkCopy(out.get(), upperFd, name) != 0) {
+	// Follow only our held descriptor; linkat never replaces an existing name.
+	if (staged >= 0 && linkat(AT_FDCWD, procFdPath(out.get()).c_str(), upperFd, name, AT_SYMLINK_FOLLOW) != 0) {
 		if (errno == EEXIST) {
 			skipped(path, "it changed while being copied");
 			return true;
 		}
 		return failed("publish", path);
 	}
-	if (links && from.st_nlink > 1 && !links->try_emplace(key, out.get(), from).first->second.fd.ok()) {
-		return failed("retain copy of", path);
+	if (links && from.st_nlink > 1 && links->files.size() < links->limit) {
+		auto copy = links->files.try_emplace(key, out.get(), from);
+		if (!copy.first->second.fd.ok()) {
+			int error = errno;
+			links->files.erase(copy.first);
+			if (error != EMFILE && error != ENFILE) {
+				errno = error;
+				return failed("retain copy of", path);
+			}
+			// The file is complete; release optional tracking rather than fail the copy.
+			links->files.clear();
+		}
 	}
 	return true;
 }

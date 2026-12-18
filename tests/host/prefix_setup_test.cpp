@@ -284,39 +284,6 @@ static void testCopy() {
 	outsideUntouched("c/outside", "copying does not follow links or hard links in the user's tree");
 }
 
-// Without root the owners cannot be given; the set-ID bits, which would name the copier, are dropped.
-static void testInterruptedCopy() {
-	mkdirs("interrupted");
-	mkdirs("interrupted/lower");
-	mkdirs("interrupted/upper");
-	writeFile("interrupted/lower/data", "complete", 04755, 2000);
-	int lower = open(at("interrupted/lower").c_str(), O_RDONLY | O_DIRECTORY);
-	int upper = open(at("interrupted/upper").c_str(), O_RDONLY | O_DIRECTORY);
-	CHECK(lower >= 0 && upper >= 0, "open the interrupted copy fixture");
-	// Interrupt the writer after the first byte, before it can run any cleanup.
-	pid_t child = fork();
-	if (child == 0) {
-		const struct rlimit limit = { 1, 1 };
-		const struct rlimit noCore = { 0, 0 };
-		if (setrlimit(RLIMIT_CORE, &noCore) != 0 || signal(SIGXFSZ, SIG_DFL) == SIG_ERR ||
-			setrlimit(RLIMIT_FSIZE, &limit) != 0)
-			_exit(2);
-		copyTree(lower, upper, false);
-		_exit(3);
-	}
-	int status = 0;
-	CHECK(child > 0 && waitpid(child, &status, 0) == child &&
-		WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ, "interrupt a partial prefix write");
-	struct stat st;
-	CHECK(fstatat(upper, "data", &st, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT,
-		"an interrupted copy leaves no partial installation name");
-	CHECK(copyTree(lower, upper, false) && readFile("interrupted/upper/data") == "complete" &&
-		modeOf("interrupted/upper/data") == 0755 && readFile("interrupted/lower/data") == "complete",
-		"retry publishes complete bytes with set-ID stripped and leaves the installation alone");
-	close(upper);
-	close(lower);
-}
-
 static void testCopiedLinks() {
 	mkdirs("links");
 	mkdirs("links/lower");
@@ -344,6 +311,74 @@ static void testCopiedLinks() {
 	close(upper);
 }
 
+static void testLinkDescriptorLimit() {
+	mkdirs("limited");
+	mkdirs("limited/lower");
+	mkdirs("limited/upper");
+	mkdirs("limited/peers");
+	// Peers outside the copied subtree leave each tracked group incomplete.
+	for (int i = 0; i < 40; ++i) {
+		std::string name = std::to_string(i);
+		writeFile("limited/lower/" + name, "contents", 0644, 2000);
+		if (link(at("limited/lower/" + name).c_str(), at("limited/peers/" + name).c_str()) != 0) std::exit(2);
+	}
+	int lower = openDir("limited/lower"), upper = openDir("limited/upper");
+	pid_t child = fork();
+	if (child == 0) {
+		const struct rlimit limit = { 32, 32 };
+		if (setrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(2);
+		_exit(copyTree(lower, upper, false) ? 0 : 1);
+	}
+	int status = 0;
+	CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		"incomplete hard-link groups do not exhaust a small descriptor limit");
+	bool complete = true;
+	for (int i = 0; i < 40; ++i) complete &= readFile("limited/upper/" + std::to_string(i)) == "contents";
+	CHECK(complete, "files beyond the link tracking limit are still copied");
+	close(lower);
+	close(upper);
+}
+
+static void testInterruptedCopy() {
+	mkdirs("interrupted");
+	mkdirs("interrupted/lower");
+	mkdirs("interrupted/upper");
+	int lower = openDir("interrupted/lower"), upper = openDir("interrupted/upper");
+	int probe = openat(upper, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+	if (probe < 0) {
+		int error = errno;
+		CHECK(error == EOPNOTSUPP, "check unnamed-file support on the destination");
+		if (error == EOPNOTSUPP) std::puts("SKIP interrupted publication: O_TMPFILE is unsupported");
+		close(upper);
+		close(lower);
+		return;
+	}
+	close(probe);
+	writeFile("interrupted/lower/data", "complete", 04755, 2000);
+	// Stop the writer after one byte, before it can clean up a partial copy.
+	pid_t child = fork();
+	if (child == 0) {
+		const struct rlimit limit = { 1, 1 }, noCore = { 0, 0 };
+		if (setrlimit(RLIMIT_CORE, &noCore) != 0 || signal(SIGXFSZ, SIG_DFL) == SIG_ERR ||
+			setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(2);
+		copyTree(lower, upper, false);
+		_exit(3);
+	}
+	int status = 0;
+	CHECK(child > 0 && waitpid(child, &status, 0) == child &&
+		WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ, "interrupt a partial prefix write");
+	struct stat st;
+	CHECK(fstatat(upper, "data", &st, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT,
+		"an interrupted copy leaves no partial installation name");
+	CHECK(copyTree(lower, upper, false) && readFile("interrupted/upper/data") == "complete" &&
+		modeOf("interrupted/upper/data") == 0755 && lstatOk("interrupted/upper/data", st) &&
+		st.st_mtime == 2000 && readFile("interrupted/lower/data") == "complete",
+		"retry publishes complete contents and metadata with set-ID stripped");
+	close(upper);
+	close(lower);
+}
+
+// Without root the owners cannot be given; the set-ID bits, which would name the copier, are dropped.
 static void testCopyWithoutOwners() {
 	mkdirs("n");
 	mkdirs("n/lower");
@@ -497,8 +532,9 @@ int main(int argc, char** argv) {
 	testMirror();
 	testCopy();
 	testCopyWithoutOwners();
-	testInterruptedCopy();
 	testCopiedLinks();
+	testLinkDescriptorLimit();
+	testInterruptedCopy();
 	testFill();
 	testUserDirs();
 
