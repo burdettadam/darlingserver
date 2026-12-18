@@ -111,8 +111,8 @@ int NativeForkBirth::arm(pid_t process, pid_t creator, int registeredCreator, st
 			self->_changed.notify_all();
 		}).detach();
 		std::unique_lock guard(op->_lock);
-		if (!op->_changed.wait_for(guard, std::chrono::seconds(2), [&] { return op->_armed || op->_done; }))
-			return -ETIMEDOUT;
+		if (!op->_changed.wait_for(guard, std::chrono::seconds(8), [&] { return op->_armed || op->_done; }))
+			return -ETIME;
 		if (op->_done) return op->_status;
 		result = std::move(owner);
 		return 0;
