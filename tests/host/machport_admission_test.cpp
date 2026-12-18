@@ -110,7 +110,7 @@ struct Kqchan {
 		bool fill = true, more = false, vanished = false, failNative = false;
 		Outbox _outbox;
 		void _modify(uint64_t, uint64_t, uint64_t, pid_t);
-		void _read(uint64_t, uint64_t, pid_t);
+		void _read(uint64_t, uint64_t, pid_t, bool);
 		void _processInline();
 		void _detach();
 		void _finishMemoryOperation(bool, bool);
@@ -178,7 +178,7 @@ int main() {
 				if (mode == 0) DarlingServer::registry.entry.reset();
 				if (mode == 1) fixture.target->owner = std::make_shared<Process>();
 				if (operation == 0) fixture.port->_modify(80, 32, 0, 42);
-				else if (operation == 1) fixture.port->_read(80, 32, 42);
+				else if (operation == 1) fixture.port->_read(80, 32, 42, false);
 				if (mode == 2) {
 					if (operation == 2) fixture.process->afterSequenceWrite = [&] { fixture.target->alive = false; };
 					else fixture.target->alive = false;
@@ -211,7 +211,7 @@ int main() {
 				Fixture fixture;
 				if (nativeException) fixture.port->failNative = true; else fixture.target->admissionError = ENOMEM;
 				if (operation == 0) fixture.port->_modify(80, 32, 0, 42);
-				else if (operation == 1) fixture.port->_read(80, 32, 42);
+				else if (operation == 1) fixture.port->_read(80, 32, 42, false);
 				else fixture.inlineEvent();
 				fixture.drain();
 				if (Thread::current->impersonating || fixture.port->_memoryOperations != 0 || fixture.port->unsafeUses) return false;
@@ -238,7 +238,7 @@ int main() {
 		report([mode] {
 			Fixture fixture; fixture.port->_armed = true;
 			fixture.port->fill = mode != 0; fixture.port->more = mode == 2; fixture.port->vanished = mode == 3;
-			fixture.port->_read(80, 32, 42); fixture.drain();
+			fixture.port->_read(80, 32, 42, false); fixture.drain();
 			auto reply = fixture.reply<dserver_kqchan_reply_mach_port_read_t>();
 			int code = mode == 0 ? 0xdead : mode == 2 ? DSERVER_KQCHAN_MACH_PORT_MORE : 0;
 			bool reopen = mode < 2;
@@ -270,7 +270,7 @@ int main() {
 			fixture.port->_memoryOperations == 0 && fixture.port->fills == 0;
 	}, "already-consumed inline arming preserves wanted and suppresses duplicate processing");
 	report([] {
-		Fixture fixture; fixture.port->_read(80, 32, 42); fixture.port->_detach(); fixture.target->alive = false; fixture.drain();
+		Fixture fixture; fixture.port->_read(80, 32, 42, false); fixture.port->_detach(); fixture.target->alive = false; fixture.drain();
 		auto read = fixture.reply<dserver_kqchan_reply_mach_port_read_t>();
 		auto detach = fixture.reply<dserver_kqchan_reply_mach_port_detach_t>(1);
 		return read.header.code == -ESRCH && zero(read.kev) && detach.header.number == dserver_kqchan_msgnum_mach_port_detach &&
