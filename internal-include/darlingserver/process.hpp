@@ -622,8 +622,6 @@ namespace DarlingServer {
 		void noteSpawnExecFailed(uint64_t generation, bool managed);
 		void cancelSpawnExec(uint64_t generation);
 		bool bindSpawnExecAttempt(uint64_t generation, ExecAttemptID attempt);
-		bool datalessMaterialization() const;
-		void setDatalessMaterialization(bool allowed);
 		// Retire only this checkout; an unknown, completed or duplicate ID is harmless.
 		void noteExecFailed(ExecAttemptID attempt);
 		// Acknowledge that an issued checkout is no longer pending. This is

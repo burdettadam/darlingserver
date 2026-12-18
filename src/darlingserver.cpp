@@ -57,6 +57,7 @@
 #include <darlingserver/config.hpp>
 #include <darlingserver/prefix-setup.hpp>
 #include <darlingserver/run-mode.hpp>
+#include <darlingserver/container-enrollment.hpp>
 #include <darlingserver/startup-composefs-coordinator.hpp>
 
 #ifndef DARLINGSERVER_INIT_PROCESS
