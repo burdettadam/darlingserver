@@ -232,6 +232,8 @@ void DarlingServer::Process::_initialize(bool forkChild, NSID forkParentNSID) {
 
 		// inherit groups from parent process
 		_groups = parentProcess->_groups;
+		_responsibleProcess = parentProcess->_responsibleProcess;
+		_materializeDatalessFiles = parentProcess->_materializeDatalessFiles;
 
 		// a forked process runs the same code as its parent, in the same sandbox,
 		// but has not denied attachment itself
@@ -378,6 +380,61 @@ std::shared_ptr<DarlingServer::Process> DarlingServer::Process::parentProcess() 
 	return _parentProcess.lock();
 };
 
+DarlingServer::Process::NSID DarlingServer::Process::responsibleProcessID() const {
+	std::shared_ptr<Process> responsible;
+	{
+		std::shared_lock lock(_rwlock);
+		responsible = _responsibleProcess.lock();
+	}
+	return responsible && !responsible->isDead() ? responsible->nsid() : nsid();
+};
+
+namespace {
+
+std::optional<DarlingServer::Process::ID> kernelParentID(DarlingServer::Process::ID processID) {
+	std::ifstream status("/proc/" + std::to_string(processID) + "/status");
+	std::string line;
+	while (std::getline(status, line)) {
+		if (line.compare(0, 5, "PPid:") == 0) {
+			std::istringstream parentField(line.substr(5));
+			DarlingServer::Process::ID parentID;
+			if (parentField >> parentID && parentID > 0) {
+				return parentID;
+			}
+			break;
+		}
+	}
+	return std::nullopt;
+}
+
+} // namespace
+
+bool DarlingServer::Process::setResponsibleProcess(const std::shared_ptr<Process>& responsible) {
+	if (responsible.get() == this || responsible->isDead() || id() <= 0 ||
+		guestUID() != responsible->guestUID()) {
+		return false;
+	}
+
+	// An entitled service can adopt a child or a service started alongside it by launchd.
+	// Use the kernel parent because fork check-in receives a guest-supplied parent PID.
+	auto parentID = kernelParentID(id());
+	if (!parentID || *parentID != responsible->id()) {
+		auto init = processRegistry().lookupEntryByNSID(1);
+		if (!init || parentID != (*init)->id() || kernelParentID(responsible->id()) != parentID) {
+			return false;
+		}
+	}
+
+	std::unique_lock lock(_rwlock);
+	_responsibleProcess = responsible;
+	return true;
+};
+
+bool DarlingServer::Process::maySetProcessResponsibility() const {
+	std::shared_lock lock(_rwlock);
+	return _csImage && _csImage->maySetProcessResponsibility && (_csState.flags & CS_VALID);
+};
+
 std::shared_ptr<DarlingServer::Process> DarlingServer::Process::kernelProcess() {
 	static std::shared_ptr<Process> process = [&]() {
 		auto proc = std::make_shared<Process>(KernelProcessConstructorTag());
@@ -405,6 +462,16 @@ bool DarlingServer::Process::stoppedAtStart() const {
 void DarlingServer::Process::setStoppedAtStart(bool stoppedAtStart) {
 	std::unique_lock lock(_rwlock);
 	_stoppedAtStart = stoppedAtStart;
+};
+
+bool DarlingServer::Process::datalessMaterialization() const {
+	std::shared_lock lock(_rwlock);
+	return _materializeDatalessFiles;
+};
+
+void DarlingServer::Process::setDatalessMaterialization(bool allowed) {
+	std::unique_lock lock(_rwlock);
+	_materializeDatalessFiles = allowed;
 };
 
 bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode) const {
@@ -906,6 +973,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	_resetCodeSigningState();
 	_csState.darling_flags |= kept;
 	_csMayRegister = true;
+	_completeSpawnExecCheckoutLocked(attempt);
 	threadLock.unlock();
 	lock.unlock();
 
@@ -1165,7 +1233,94 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 	return error;
 };
 
-int DarlingServer::Process::noteExecCheckout(ExecAttemptID& attempt, int imageFD, Thread* selectedThread) {
+dtape_spawn_port_actions_t* DarlingServer::Process::_discardSpawnExecOptionsLocked() {
+	auto* actions = _execSpawnOptions ? _execSpawnOptions->portActions : nullptr;
+	_execSpawnOptions.reset();
+	_execSpawnAttempt = 0;
+	return actions;
+};
+
+bool DarlingServer::Process::bindSpawnExecAttempt(uint64_t generation, ExecAttemptID attempt) {
+	std::unique_lock lock(_rwlock);
+	if (_dead || !_execSpawnOptions || generation != _execGeneration ||
+		!attempt || _execSpawnAttempt || !_pendingExecAttempts.count(attempt)) return false;
+	_execSpawnAttempt = attempt;
+	return true;
+}
+
+void DarlingServer::Process::_completeSpawnExecCheckoutLocked(ExecAttemptID attempt) {
+	if (!_execSpawnOptions || _execSpawnAttempt != attempt) return;
+	_imageLaunchRequirement = std::move(_execSpawnOptions->launchRequirement);
+	if (_execSpawnOptions->datalessPolicy)
+		_materializeDatalessFiles = *_execSpawnOptions->datalessPolicy;
+	if (auto* actions = _execSpawnOptions->portActions) {
+		int error = dtape_spawn_port_actions_apply(_dtapeTask, actions);
+		dtape_spawn_port_actions_destroy(actions);
+		if (error != 0)
+			processLog.warning() << *this << ": Failed to apply spawn port actions after exec (" << error << ")" << processLog.endLog;
+	}
+	_execSpawnOptions.reset();
+	_execSpawnAttempt = 0;
+	_execsInFlight = 0;
+	_nativeExecsInFlight = 0;
+	++_execGeneration;
+}
+
+std::optional<uint64_t> DarlingServer::Process::noteSpawnExecCheckout(bool managed, std::optional<SpawnExecOptions> options) {
+	std::unique_lock lock(_rwlock);
+
+	// Linux closes all exec listener pipes when any competing exec succeeds.
+	// Give an exec carrying process state an unambiguous checkout.
+	if (_dead || _execSpawnOptions || (options && (!managed || _execsInFlight || _nativeExecsInFlight))) {
+		return std::nullopt;
+	}
+	if (options) {
+		++_execGeneration;
+		_execSpawnOptions = options;
+	}
+	processLog.info() << "Process " << id() << " (" << nsid() << ") is now pending replacement" << processLog.endLog;
+
+	_spawnPortsEligible = false;
+	++(managed ? _execsInFlight : _nativeExecsInFlight);
+	return _execGeneration;
+};
+
+void DarlingServer::Process::noteSpawnExecFailed(uint64_t generation, bool managed) {
+	std::unique_lock lock(_rwlock);
+
+	if (generation != _execGeneration) {
+		return;
+	}
+	auto& inFlight = managed ? _execsInFlight : _nativeExecsInFlight;
+	if (inFlight > 0) {
+		--inFlight;
+	}
+	if (_execSpawnOptions) {
+		const auto attempt = _execSpawnAttempt;
+		auto* actions = _discardSpawnExecOptionsLocked();
+		++_execGeneration;
+		lock.unlock();
+		if (attempt) noteExecFailed(attempt);
+		if (actions) {
+			Thread::kernelAsync([actions]() { dtape_spawn_port_actions_destroy(actions); });
+		}
+	}
+};
+
+void DarlingServer::Process::cancelSpawnExec(uint64_t generation) {
+	std::unique_lock lock(_rwlock);
+	if (generation == _execGeneration && _execSpawnOptions) {
+		const auto attempt = _execSpawnAttempt;
+		auto* actions = _discardSpawnExecOptionsLocked();
+		_execsInFlight = 0;
+		++_execGeneration;
+		lock.unlock();
+		if (attempt) noteExecFailed(attempt);
+		dtape_spawn_port_actions_destroy(actions);
+	}
+};
+
+int DarlingServer::Process::noteSelectedExecCheckout(ExecAttemptID& attempt, int imageFD, Thread* selectedThread) {
 	if (selectedThread) return _noteSelectedExecCheckout(selectedThread, attempt, imageFD);
 	if (imageFD < -1) return -EINVAL;
 	{
@@ -2618,7 +2773,9 @@ int DarlingServer::Process::credentialSnapshot(dserver_process_info_t& result) {
 
 dserver_cs_state_t DarlingServer::Process::codeSigningState() const {
 	std::shared_lock lock(_rwlock);
-	return _csState;
+	auto state = _csState;
+	state.audit_pidversion = !_dead && _dtapeTask ? dtape_task_pidversion(_dtapeTask) : 0;
+	return state;
 };
 
 std::shared_ptr<const DarlingServer::CodeSigning::Image> DarlingServer::Process::codeSigningImage() const {
@@ -2626,8 +2783,29 @@ std::shared_ptr<const DarlingServer::CodeSigning::Image> DarlingServer::Process:
 	return _csImage;
 };
 
+bool DarlingServer::Process::codeSigningImageForAuditVersion(uint32_t version,
+	std::shared_ptr<const CodeSigning::Image>& image) const {
+	std::shared_lock lock(_rwlock);
+	if (version == 0 || _dead || !_dtapeTask || dtape_task_pidversion(_dtapeTask) != version)
+		return false;
+	image = _csImage;
+	return true;
+}
+
+std::pair<uint64_t, std::vector<uint8_t>> DarlingServer::Process::imageLaunchRequirement() const {
+	std::shared_lock lock(_rwlock);
+	return {_csState.generation, _imageLaunchRequirement};
+}
+
+bool DarlingServer::Process::registerLaunchCodeSigningImage(
+	std::shared_ptr<const CodeSigning::Image> image, uint64_t generation) {
+	return registerCodeSigningImage(std::move(image), -1, 0, 0,
+		dserver_code_signing_policy_off, generation);
+}
+
 bool DarlingServer::Process::registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image,
-	int sourceFD, uint64_t imageOffset, uint64_t observedGeneration, uint32_t observedPolicy) {
+	int sourceFD, uint64_t imageOffset, uint64_t observedGeneration, uint32_t observedPolicy,
+	std::optional<uint64_t> launchGeneration) {
 	std::shared_ptr<PreparedExec> selected;
 	ExecAttemptID attempt = 0;
 	{
@@ -2661,8 +2839,17 @@ bool DarlingServer::Process::registerCodeSigningImage(std::shared_ptr<const Code
 		return false;
 	}
 
+	if (launchGeneration) {
+		if (_imageLaunchRequirement.empty() || !_csMayRegister || *launchGeneration != _csState.generation) {
+			return false;
+		}
+	} else if (!_imageLaunchRequirement.empty()) {
+		return false;
+	}
+
 	// registering once per exec only matters when a code signing policy is in effect
-	if (!image || (!_csMayRegister && _csState.code_signing_policy == dserver_code_signing_policy_enforce)) {
+	if (!image || (!_csMayRegister && (_csState.code_signing_policy == dserver_code_signing_policy_enforce ||
+			image->maySetProcessResponsibility))) {
 		return false;
 	}
 	_csMayRegister = false;
@@ -2713,8 +2900,12 @@ std::shared_ptr<DarlingServer::Thread> DarlingServer::Process::_pickS2CThread(vo
 	}
 
 	// if we're the process for the current thread (i.e. we're the current process), use the current thread
+	auto worker = Thread::currentThread();
 	if (currentProcess().get() == this) {
-		return Thread::currentThread();
+		return worker;
+	}
+	if (worker && worker->_channelMemoryTarget && worker->_channelMemoryTarget->process().get() == this) {
+		return worker->_channelMemoryTarget;
 	}
 
 	// otherwise, pick any thread to perform the call
@@ -2758,6 +2949,16 @@ void DarlingServer::Process::setExecutableUuid(const std::array<uint8_t, 16>& uu
 	if (_dtapeTask) {
 		dtape_task_set_executable_uuid(_dtapeTask, uuid.data());
 	}
+};
+
+uint32_t DarlingServer::Process::executablePlatform() const {
+	std::shared_lock lock(_rwlock);
+	return _executablePlatform;
+};
+
+void DarlingServer::Process::setExecutablePlatform(uint32_t platform) {
+	std::unique_lock lock(_rwlock);
+	_executablePlatform = platform;
 };
 
 uintptr_t DarlingServer::Process::allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite) {

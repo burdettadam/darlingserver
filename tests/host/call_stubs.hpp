@@ -3,6 +3,7 @@
 // Descriptor ownership uses the production FD class.
 #pragma once
 #include <darlingserver/utility.hpp>
+#include <darlingserver/rpc-ring.h>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -35,6 +36,7 @@ typedef struct { dserver_rpc_callhdr_t header; struct { int32_t parent_pid; uint
 typedef struct { dserver_rpc_callhdr_t header; struct { int32_t parent_pid; uint64_t operation; int reservation_fd; uint64_t stack_hint; int lifetime_listener_pipe; } body; } dserver_rpc_call_fork_checkin_selected_t;
 typedef struct { dserver_rpc_callhdr_t header; struct { uint64_t process_identity, exec_attempt, stack_hint; int image_fd; } body; } dserver_rpc_call_exec_checkin_t;
 typedef struct { dserver_rpc_callhdr_t header; } dserver_rpc_call_dummy_t;
+typedef struct { dserver_rpc_callhdr_t header; } dserver_rpc_call_host_self_trap_t;
 typedef struct { dserver_rpc_callhdr_t header; } dserver_rpc_call_dbg_t;
 // the sigprocess call as scripts/generate-rpc-wrappers.py lays it out
 typedef struct { dserver_rpc_callhdr_t header; struct {
@@ -311,6 +313,9 @@ namespace DarlingServer {
 		void markArmingRefused() { armingRefused = true; }
 		void sendBasicReply(int code) { basicReply = code; }
 		static std::shared_ptr<Call> callFromMessage(Message&& requestMessage);
+	};
+	struct HostSelfCall : Call {
+		HostSelfCall(std::shared_ptr<Thread>, dserver_rpc_call_host_self_trap_t*, Message&&) {}
 	};
 	struct DbgCall : Call {
 		DbgCall(std::shared_ptr<Thread>, dserver_rpc_call_dbg_t*, Message&&) {}

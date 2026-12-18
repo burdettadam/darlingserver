@@ -109,6 +109,8 @@ namespace DarlingServer {
 		std::shared_ptr<PreparedThread> prepareThread(std::shared_ptr<Thread> thread);
 		std::shared_ptr<PreparedThread> prepareThreadWake(std::shared_ptr<Thread> thread);
 		void postThreadWake(const std::shared_ptr<PreparedThread>& wake) noexcept;
+		void dispatchCall(std::shared_ptr<Thread> thread);
+		void dispatchRingCall(std::shared_ptr<Thread> thread);
 
 		void addMonitor(std::shared_ptr<Monitor> monitor);
 		void removeMonitor(std::shared_ptr<Monitor> monitor);

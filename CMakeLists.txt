@@ -123,6 +123,8 @@ add_custom_target(generate_dserver_rpc_wrappers
 
 option(DARLING_TEST_FORK_BIRTH "Observe ordinary fork birth in a matched development runtime" OFF)
 add_executable(darlingserver
+	rpc/rpc-ring-memory.c
+	src/rpc-ring-lane.cpp
 	src/darlingserver.cpp
 	src/server.cpp
 	src/message.cpp
@@ -151,6 +153,7 @@ add_executable(darlingserver
 	src/iosurface.cpp
 	src/code-signing.cpp
 	src/trust-store.cpp
+	src/container-enrollment.cpp
 	src/prefix-setup.cpp
 	src/filesystem-object.cpp
 	src/startup-directories.cpp
@@ -246,7 +249,7 @@ endif()
 
 target_compile_options(darlingserver PRIVATE
 	-pthread
-	-std=c++17
+	$<$<COMPILE_LANGUAGE:CXX>:-std=c++17>
 )
 target_link_options(darlingserver PRIVATE
 	-pthread

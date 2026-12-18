@@ -55,6 +55,8 @@ namespace DarlingServer {
 	struct KernelAsyncRunner;
 	struct ImpersonationWake;
 
+	class RpcRingLane;
+
 	class Thread: public std::enable_shared_from_this<Thread>, public Loggable {
 		friend class Process;
 		friend class Server;
@@ -96,6 +98,15 @@ namespace DarlingServer {
 		std::shared_ptr<Call> _pendingCall;
 		Address _address;
 		mutable std::shared_mutex _rwlock;
+		// Held by the spawning thread until its child or exec checkout takes the prepared actions.
+		struct PendingSpawnPorts {
+			uint64_t ticket;
+			dtape_spawn_port_actions_t* actions;
+			pid_t originPID;
+			FD origin;
+		};
+		std::optional<PendingSpawnPorts> _spawnPorts;
+		dtape_spawn_port_actions_t* _takeSpawnPortsLocked();
 		StackPool::Stack _stack;
 		BlockingWorkList _blockingWorks;
 		static BlockingSubmission _runBlocking(std::shared_ptr<BlockingWork> owned);
@@ -127,6 +138,9 @@ namespace DarlingServer {
 		dtape_thread_t* _dtapeThread = nullptr;
 		NativeContextOwners<dtape_thread_t, Thread> _nativeThreadContexts;
 		bool _registeredWithProcess = false;
+		// Worker-local recipient of remote memory operations during channel copyout.
+		std::shared_ptr<Thread> _channelMemoryTarget;
+		dtape_thread_t* retainDuctTapeThread();
 		// atomic so that exec can reset it while holding only the process lock
 		std::atomic<uintptr_t> _cancelMarkedAddress = 0;
 		// the hardware breakpoints armed through the debug state (thread_set_state)
@@ -135,6 +149,7 @@ namespace DarlingServer {
 		bool _running = false;
 		bool _terminating = false;
 		std::shared_ptr<Call> _activeCall = nullptr;
+		std::shared_ptr<RpcRingLane> _rpcRingLane;
 		std::shared_ptr<Thread> _impersonating = nullptr;
 		// Reservations belong to scopes, independently of public defer().
 		size_t _impersonationReservations = 0;
@@ -291,9 +306,14 @@ namespace DarlingServer {
 		Thread& operator=(Thread&&) = delete;
 
 		std::shared_ptr<Process> process() const;
+		bool fillMachPortChannel(dtape_kqchan_mach_port_t* channel,
+		    dserver_kqchan_reply_mach_port_read_t* reply, uint64_t buffer, uint64_t bufferSize, bool stackData);
 
 		std::shared_ptr<Call> pendingCall() const;
 		void setPendingCall(std::shared_ptr<Call> newPendingCall);
+		bool attachRpcRingLane(const std::shared_ptr<RpcRingLane>& lane);
+		bool armRingCall(const std::shared_ptr<Call>& call, const std::shared_ptr<RpcRingLane>& lane);
+		void dropRpcRingLane(const RpcRingLane* expected = nullptr);
 
 		std::shared_ptr<Call> activeCall() const;
 		void makePendingCallActive();

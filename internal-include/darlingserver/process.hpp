@@ -27,6 +27,7 @@
 #include <vector>
 #include <mutex>
 #include <string>
+#include <optional>
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -83,6 +84,11 @@ namespace DarlingServer {
 	public:
 		class PendingRegistration;
 		using ExecAttemptID = uint64_t;
+		struct SpawnExecOptions {
+			std::optional<bool> datalessPolicy;
+			dtape_spawn_port_actions_t* portActions = nullptr;
+			std::vector<uint8_t> launchRequirement;
+		};
 
 		enum class Architecture {
 			Invalid = dserver_rpc_architecture_invalid,
@@ -194,6 +200,17 @@ namespace DarlingServer {
 			uint64_t& privateKiB, uint64_t& sharedKiB, bool& found) const;
 		void _closeSmapsDescriptor();
 		std::weak_ptr<Process> _parentProcess;
+		bool _spawnPortsEligible = false;
+		bool _materializeDatalessFiles = true;
+		unsigned int _execsInFlight = 0;
+		unsigned int _nativeExecsInFlight = 0;
+		uint64_t _execGeneration = 0;
+		std::optional<SpawnExecOptions> _execSpawnOptions;
+		std::vector<uint8_t> _imageLaunchRequirement;
+		ExecAttemptID _execSpawnAttempt = 0;
+		void _completeSpawnExecCheckoutLocked(ExecAttemptID attempt);
+		dtape_spawn_port_actions_t* _discardSpawnExecOptionsLocked();
+		std::weak_ptr<Process> _responsibleProcess;
 		// a fork child whose forking process was gone when it checked in; no one waits for it in fork()
 		bool _forkParentGone = false;
 		// Bind the legacy fork notification to the constructor's classification,
@@ -270,6 +287,7 @@ namespace DarlingServer {
 		std::weak_ptr<Process> _tracerProcess;
 		std::string _executablePath;
 		std::array<uint8_t, 16> _executableUuid = {};
+		uint32_t _executablePlatform = 0;
 		bool _dead = false;
 		std::shared_ptr<Process> _selfReference = nullptr;
 		// Weak-capturing primary release, prepared before acquisition and kept
@@ -562,10 +580,16 @@ namespace DarlingServer {
 
 		std::shared_ptr<Process> parentProcess() const;
 
+		NSID responsibleProcessID() const;
+		bool setResponsibleProcess(const std::shared_ptr<Process>& responsible);
+		bool maySetProcessResponsibility() const;
+
 		bool startSuspended() const;
 		void setStartSuspended(bool startSuspended);
 		bool stoppedAtStart() const;
 		void setStoppedAtStart(bool stoppedAtStart);
+		bool datalessMaterialization() const;
+		void setDatalessMaterialization(bool allowed);
 
 		// True only after transferring all requested bytes. Failure may follow a
 		// partial transfer; neither the local nor remote buffer is rolled back.
@@ -593,7 +617,13 @@ namespace DarlingServer {
 			uint32_t& standardPlanKind, uint32_t& standardPlanMask, std::array<FD, 3>& standardPlanDescriptors);
 		// Record a managed checkout before replying. On failure return a negative
 		// Linux errno and leave attempt unchanged. A successful ID is Process-local.
-		int noteExecCheckout(ExecAttemptID& attempt, int imageFD = -1, Thread* selectedThread = nullptr);
+		int noteSelectedExecCheckout(ExecAttemptID& attempt, int imageFD = -1, Thread* selectedThread = nullptr);
+		std::optional<uint64_t> noteSpawnExecCheckout(bool managed, std::optional<SpawnExecOptions> options);
+		void noteSpawnExecFailed(uint64_t generation, bool managed);
+		void cancelSpawnExec(uint64_t generation);
+		bool bindSpawnExecAttempt(uint64_t generation, ExecAttemptID attempt);
+		bool datalessMaterialization() const;
+		void setDatalessMaterialization(bool allowed);
 		// Retire only this checkout; an unknown, completed or duplicate ID is harmless.
 		void noteExecFailed(ExecAttemptID attempt);
 		// Acknowledge that an issued checkout is no longer pending. This is
@@ -872,6 +902,7 @@ namespace DarlingServer {
 		 * The image the process registered, if a signed one was.
 		 */
 		std::shared_ptr<const CodeSigning::Image> codeSigningImage() const;
+	bool codeSigningImageForAuditVersion(uint32_t version, std::shared_ptr<const CodeSigning::Image>& image) const;
 
 		/**
 		 * Records the image the process starts from.
@@ -881,7 +912,10 @@ namespace DarlingServer {
 		 */
 		bool registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image,
 			int sourceFD = -1, uint64_t imageOffset = 0, uint64_t observedGeneration = 0,
-			uint32_t observedPolicy = dserver_code_signing_policy_off);
+			uint32_t observedPolicy = dserver_code_signing_policy_off,
+			std::optional<uint64_t> launchGeneration = std::nullopt);
+		bool registerLaunchCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image, uint64_t generation);
+		std::pair<uint64_t, std::vector<uint8_t>> imageLaunchRequirement() const;
 
 		/**
 		 * Sets and clears `CS_*` flags; the caller decides which ones may be changed.
@@ -909,6 +943,8 @@ namespace DarlingServer {
 		 */
 		std::array<uint8_t, 16> executableUuid() const;
 		void setExecutableUuid(const std::array<uint8_t, 16>& uuid);
+		uint32_t executablePlatform() const;
+		void setExecutablePlatform(uint32_t platform);
 
 		uintptr_t allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite);
 		void freePages(uintptr_t address, size_t pageCount);

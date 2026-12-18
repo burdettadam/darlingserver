@@ -18,6 +18,7 @@
  */
 
 #include "darlingserver/registry.hpp"
+#include <darlingserver/rpc-ring-lane.hpp>
 #include <darlingserver/thread.hpp>
 #include <darlingserver/process.hpp>
 #include <darlingserver/call.hpp>
@@ -28,6 +29,7 @@
 #include <sstream>
 #include <cstring>
 #include <cstdlib>
+#include <exception>
 #include <unistd.h>
 
 #include <sys/mman.h>
@@ -491,6 +493,38 @@ void DarlingServer::Thread::setPendingCall(std::shared_ptr<Call> newPendingCall)
 	}
 	_pendingCall = newPendingCall;
 };
+
+bool DarlingServer::Thread::attachRpcRingLane(const std::shared_ptr<RpcRingLane>& lane) {
+	std::unique_lock lock(_rwlock);
+	if (_dead || _rpcRingLane) {
+		return false;
+	}
+	_rpcRingLane = lane;
+	return true;
+}
+
+bool DarlingServer::Thread::armRingCall(const std::shared_ptr<Call>& call, const std::shared_ptr<RpcRingLane>& lane) {
+	std::unique_lock lock(_rwlock);
+	if (_dead || _rpcRingLane != lane || _activeCall || _pendingCall || _interruptedForSignal || _deferReplyForS2C) {
+		return false;
+	}
+	_pendingCall = call;
+	return true;
+}
+
+void DarlingServer::Thread::dropRpcRingLane(const RpcRingLane* expected) {
+	std::shared_ptr<RpcRingLane> lane;
+	{
+		std::unique_lock lock(_rwlock);
+		if (expected && _rpcRingLane.get() != expected) {
+			return;
+		}
+		lane = std::move(_rpcRingLane);
+	}
+	if (lane) {
+		lane->shutDown();
+	}
+}
 
 std::shared_ptr<DarlingServer::Call> DarlingServer::Thread::activeCall() const {
 	std::shared_lock lock(_rwlock);
@@ -2466,6 +2500,17 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 		_deactivateCallLocked(expectedCall);
 	}
 
+	if (expectedCall && expectedCall->rpcRingReply()) {
+		auto lane = expectedCall->rpcRingReply();
+		// These calls require the client to block signals until completion.
+		if (!_dead && !_interruptedForSignal && !_deferReplyForS2C && lane == _rpcRingLane) {
+			lane->publish(std::move(reply));
+		} else {
+			lane->shutDown();
+		}
+		return;
+	}
+
 	if (_interruptedForSignal) {
 		_interrupts.top().savedReplies.push_back(std::move(reply));
 	} else if (_deferReplyForS2C) {
@@ -2647,6 +2692,12 @@ void DarlingServer::Thread::jumpToResume(void* stack, size_t stackSize) {
 	__builtin_unreachable();
 };
 
+dtape_spawn_port_actions_t* DarlingServer::Thread::_takeSpawnPortsLocked() {
+	auto* actions = _spawnPorts ? _spawnPorts->actions : nullptr;
+	_spawnPorts.reset();
+	return actions;
+};
+
 void DarlingServer::Thread::notifyDead() {
 	auto self = shared_from_this();
 	bool canRelease = false;
@@ -2706,6 +2757,34 @@ void DarlingServer::Thread::notifyDead() {
 	// An active call still owns native state if its ordinary wake fails.
 	// Keep the self reference and prepared release until that call finishes.
 	if (failure) std::rethrow_exception(failure);
+};
+
+dtape_thread_t* DarlingServer::Thread::retainDuctTapeThread() {
+	std::shared_lock lock(_rwlock);
+	if (_dead || !_dtapeThread) {
+		return nullptr;
+	}
+	dtape_thread_retain(_dtapeThread);
+	return _dtapeThread;
+};
+
+bool DarlingServer::Thread::fillMachPortChannel(dtape_kqchan_mach_port_t* channel,
+		dserver_kqchan_reply_mach_port_read_t* reply, uint64_t buffer, uint64_t bufferSize, bool stackData) {
+	std::unique_ptr<dtape_thread_t, decltype(&dtape_thread_release)> requester(
+		retainDuctTapeThread(), dtape_thread_release);
+	if (!requester) {
+		return false;
+	}
+
+	auto worker = currentThread();
+	struct RestoreMemoryTarget {
+		std::shared_ptr<Thread>& target;
+		std::shared_ptr<Thread> previous;
+		~RestoreMemoryTarget() { target = std::move(previous); }
+	} restore{ worker->_channelMemoryTarget,
+		std::exchange(worker->_channelMemoryTarget, shared_from_this()) };
+
+	return dtape_kqchan_mach_port_fill(channel, requester.get(), reply, buffer, bufferSize, stackData);
 };
 
 bool DarlingServer::Thread::isDead() const {

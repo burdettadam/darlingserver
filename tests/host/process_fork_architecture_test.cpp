@@ -150,6 +150,7 @@ namespace DarlingServer {
 		NativeContextOwners<dtape_task_t, Process> _nativeTaskContexts;
 		bool _dead = false;
 		std::weak_ptr<Process> _parentProcess;
+		std::weak_ptr<Process> _responsibleProcess;
 		bool _forkParentGone = false;
 		uint64_t _forkWaitGeneration = 0, _forkParentWaitGeneration = 0;
 		enum class ForkCheckinState { NotForkChild, Pending, Complete };
@@ -159,9 +160,11 @@ namespace DarlingServer {
 		dtape_semaphore_t* _dtapeForkWaitSemaphore = nullptr;
 		Architecture _architecture;
 		std::vector<uint32_t> _groups;
+		bool _materializeDatalessFiles = true;
 		dserver_cs_state_t _csState {};
 		std::shared_ptr<const CodeSigning::Image> _csImage;
 		bool _csMayRegister = false;
+		std::array<uint8_t, 16> _executableUuid = {};
 		void _resetCodeSigningState() {}
 
 #if PROCESS_OWNS_LIFETIME_FD
