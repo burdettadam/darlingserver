@@ -641,8 +641,12 @@ int DarlingServer::Process::_readonlyFilesystemPublicationStatusLocked(const Pro
 	// A completed exec retains this Process's selected namespace and transport
 	// entries. The checks above require the operation's exact admission epoch
 	// and current image, including after a canceled checkout; an earlier
-	// admitted operation cannot become valid again. Fork remains unsupported.
-	if (_forkCheckinState != ForkCheckinState::NotForkChild) return -EOPNOTSUPP;
+	// admitted operation cannot become valid again. A fork child uses only the
+	// installed selected image and supervisor channels after check-in completes.
+	if (_forkCheckinState == ForkCheckinState::Pending ||
+		(_forkCheckinState == ForkCheckinState::Complete &&
+		(!_imageMemory || !_imageMemory->matches(eternalID(), _execImageSequence) ||
+			!_replacementImageMemoryCapture))) return -EOPNOTSUPP;
 	if (operation.lease) {
 		for (const auto& entry : operation.session->handles)
 			if (!entry.reserved && entry.lease == operation.lease && entry.object &&
