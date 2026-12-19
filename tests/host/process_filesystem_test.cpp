@@ -1334,6 +1334,7 @@ void ordinary(const std::string& base, ComponentVolume config) {
 		"authored guest metadata stays distinct from ordinary native owner and mode");
 	check(process.developmentFilesystemWrite(thread, handle, 1, bytes("xy")) == 0 && readHandle(process, other, handle) == "DxyA",
 		"explicit-offset write changes real data through the existing authority");
+	okay(process.developmentFilesystemSyncFile(other, handle), "sync through shared process handle");
 	RecordedStatus after{}; okay(process.developmentFilesystemStatus(thread, handle, after), "after status");
 	check(after.metadata.contentRevision == before.metadata.contentRevision + 1 && after.metadata.mode == 0755,
 		"nonroot data mutation uses shared revision and set-ID clearing");
@@ -1344,6 +1345,8 @@ void ordinary(const std::string& base, ComponentVolume config) {
 	okay(process._selectDevelopmentFilesystem(thread, &handle, captured), "select retained in-flight operation");
 	check(process.detachDevelopmentFilesystem() == -EBUSY, "in-flight selection prevents attachment retirement");
 	closeHandle(process, thread, handle);
+	check(process.developmentFilesystemSyncFile(thread, handle) == -EBADF &&
+		process.developmentFilesystemSyncFile(thread, duplicate) == 0, "only the live duplicate can still sync");
 	std::vector<uint8_t> content = bytes("sentinel");
 	check(process.developmentFilesystemRead(thread, handle, 0, 10, content) == -EBADF && content == bytes("sentinel"),
 		"fresh lookup of a closed handle fails without changing output");

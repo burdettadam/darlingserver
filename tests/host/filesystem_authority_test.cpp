@@ -530,6 +530,32 @@ static void readonlyAndForeign(const std::string& base) {
 	foreign.reset(); okay(b.close(), "foreign close");
 }
 static void mutationFailures(const std::string& base) {
+	{
+		Fixture f(base, "explicit-sync"); f.file("file", "original");
+		struct SyncFault : OneFault {
+			bool interrupted = false;
+			int at(FaultPoint point) noexcept override {
+				if (interrupted && point == FaultPoint::NativeSync) {
+					interrupted = false;
+					return -EINTR;
+				}
+				return OneFault::at(point);
+			}
+		};
+		auto fault = std::make_shared<SyncFault>(); FilesystemAuthority a;
+		okay(f.admit(a, fault), "file sync component");
+		RecordedReference root, name, file;
+		okay(a.root(root), "sync root");
+		okay(a.lookup(root, "file", credentials(), name), "sync lookup");
+		check(a.syncFile(root) == -EBADF && a.syncFile(name) == -EBADF, "sync requires a regular data handle");
+		okay(a.open(root, "file", credentials(), DataAccess::ReadWrite, file), "sync data handle");
+		okay(a.write(file, credentials(), 0, bytes("changed!")), "write before explicit sync");
+		fault->interrupted = true;
+		check(a.syncFile(file) == -EINTR && a.syncFile(file) == 0, "interrupted explicit sync allows caller retry");
+		fault->arm(FaultPoint::NativeSync);
+		check(a.syncFile(file) == -EIO && fault->hits == 1 && a.syncFile(file) == -EUCLEAN &&
+			a.close() == -EUCLEAN, "delayed sync failure prevents clean shutdown");
+	}
 	const std::pair<FaultPoint, const char*> points[] = {{FaultPoint::BeforeNativeMutation, "before-native"}, {FaultPoint::NativeSync, "native-sync"},
 		{FaultPoint::AfterNativeMutation, "after-native"}, {FaultPoint::RecordWrite, "record-write"}, {FaultPoint::RecordWritten, "record-written"},
 		{FaultPoint::RecordSync, "record-sync"}, {FaultPoint::RecordRename, "record-rename"}, {FaultPoint::RecordRenamed, "record-renamed"}, {FaultPoint::StoreSync, "store-sync"}};

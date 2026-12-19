@@ -834,6 +834,7 @@ namespace DarlingServer {
 			bool& output);
 		int developmentFilesystemSetCloseOnExec(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle,
 			bool closeOnExec);
+		int developmentFilesystemSyncFile(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle);
 		int developmentFilesystemStatus(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle,
 			Filesystem::RecordedStatus& output);
 		// Existing resolver/authority consumers with one current credential and

@@ -321,6 +321,8 @@ public:
 	int read(const RecordedReference& object, uint64_t offset, size_t size, std::vector<uint8_t>& output);
 	NativeWorkOutcome read(const NativeWorkContext& work, const RecordedReference& object,
 		uint64_t offset, size_t size, std::vector<uint8_t>& output);
+	// Flush an open regular file without changing its offset or record revision.
+	int syncFile(const RecordedReference& object);
 	int write(const RecordedReference& object, const OperationCredentials& credentials,
 		uint64_t offset, const std::vector<uint8_t>& bytes);
 	// One counted native transfer, retaining positive short-write progress.

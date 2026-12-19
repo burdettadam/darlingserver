@@ -1258,6 +1258,20 @@ NativeWorkOutcome FilesystemAuthority::read(const NativeWorkContext& work, const
 		candidate.resize(count); output = std::move(candidate); return {};
 	});
 }
+int FilesystemAuthority::syncFile(const RecordedReference& object) {
+	if (!_state) return -EBADF;
+	return _state->perform([&] {
+		std::shared_ptr<Node> node;
+		if (int error = _state->reference(object, node)) return error;
+		const auto& held = *object._reference;
+		if (node->kind != Kind::Regular || held.data.fd() < 0) return -EBADF;
+		if (_state->configuration.readOnly) return -EROFS;
+		// A delayed writeback error precludes recording a clean shutdown.
+		const int error = _state->sync(held.data.fd());
+		if (!error || error == -EINTR) return error;
+		return _state->poison(error);
+	});
+}
 int FilesystemAuthority::write(const RecordedReference& object, const OperationCredentials& credentials,
 	uint64_t offset, const std::vector<uint8_t>& bytes) {
 	if (!_state) return -EBADF;

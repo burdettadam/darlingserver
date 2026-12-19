@@ -896,6 +896,12 @@ int DarlingServer::Process::developmentFilesystemWrite(const std::shared_ptr<Thr
 	catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
+int DarlingServer::Process::developmentFilesystemSyncFile(const std::shared_ptr<Thread>& thread, const DevelopmentHandle& handle) {
+	ProcessOperation operation;
+	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
+	return operation.session->authority.syncFile(operation.object);
+}
+
 int DarlingServer::Process::developmentFilesystemStatus(const std::shared_ptr<Thread>& thread, const DevelopmentHandle& handle,
 	RecordedStatus& output) {
 	ProcessOperation operation;
