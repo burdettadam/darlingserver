@@ -554,7 +554,8 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 	const DevelopmentGenerationDigest* binding = nullptr,
 	std::function<int(std::vector<Key>&, std::vector<std::shared_ptr<const Object>>&)> captureImagePins = {}, std::function<int()> revalidate = {}) {
 	try {
-		if (!validNativeHandleProfile(configuration.handleProfile)) return -EINVAL;
+		if (!validNativeHandleProfile(configuration.handleProfile) ||
+			(configuration.readOnly && configuration.writableFileNumbers)) return -EINVAL;
 		if ((fresh && !seeds) || (binding && (!seeds || !configuration.readOnly || !captureImagePins || !revalidate)) ||
 			(!binding && (captureImagePins || revalidate || (!fresh && seeds)))) return -EINVAL;
 		if (!getuid() || getuid() != geteuid() || !getgid() || getgid() != getegid()) return -EPERM;
@@ -573,7 +574,8 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 			error = Store::openAt(store, false, std::move(faults), state->store); if (error) return error;
 			error = state->store.read(state->snapshot); if (error) return error;
 			if (!state->snapshot.clean) return -EUCLEAN;
-			if (state->snapshot.handleProfile != configuration.handleProfile) return -ESTALE;
+			if (state->snapshot.handleProfile != configuration.handleProfile ||
+				state->snapshot.writableFileNumbers != configuration.writableFileNumbers) return -ESTALE;
 			if (state->snapshot.volume != configuration.volume || state->snapshot.generation != configuration.generation ||
 				state->snapshot.readOnly != configuration.readOnly) return -ESTALE;
 			if (binding) {
@@ -620,7 +622,12 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 			state->snapshot.handleProfile = configuration.handleProfile;
 			if (binding) state->snapshot.developmentGeneration = *binding;
 			state->snapshot.root = rootNode->key; state->snapshot.sequence = 1; state->snapshot.readOnly = configuration.readOnly;
-			for (const auto& value : metadata) state->snapshot.records.push_back({value.first, value.second, 0});
+			state->snapshot.writableFileNumbers = configuration.writableFileNumbers;
+			uint64_t number = 0;
+			for (const auto& value : metadata) {
+				if (configuration.writableFileNumbers) ++number;
+				state->snapshot.records.push_back({value.first, value.second, 0, number});
+			}
 			state->snapshot.edges = std::move(edges); account(state->snapshot);
 		} else {
 			const auto& snapshot = state->snapshot;
@@ -819,6 +826,7 @@ NativeWorkOutcome FilesystemAuthority::status(const NativeWorkContext& work,
 		// Reuse the index in the validated, unchanged canonical read-only
 		// vector under the existing authority lock. No separate identity table
 		// or truncated hash of the opaque key.
+		if (_state->configuration.writableFileNumbers) candidate.writableFileNumber = value.fileNumber;
 		if (_state->configuration.readOnly) {
 			candidate.readOnlyObjectOrdinal =
 				static_cast<uint64_t>(&value - _state->snapshot.records.data()) + 1;
@@ -1337,6 +1345,8 @@ int FilesystemAuthority::createImpl(const RecordedReference& directory, const st
 		std::vector<std::string> staged; error = names(_state->stagingDirectory.fd(), staged); if (error) return error;
 		if (!staged.empty()) return _state->poison(-EUCLEAN);
 		Snapshot next; error = _state->begin(next); if (error) return error;
+		if (next.writableFileNumbers && next.sequence > std::numeric_limits<uint64_t>::max() - fileNumberBase)
+			return -EOVERFLOW;
 		next.records.reserve(next.records.size() + 1); next.edges.reserve(next.edges.size() + 1);
 		const auto& parentMetadata = record(next, parent->key)->metadata;
 		Metadata metadata{kind, credentials.effectiveUid, parentMetadata.gid,
@@ -1360,7 +1370,8 @@ int FilesystemAuthority::createImpl(const RecordedReference& directory, const st
 		if (node->kind != kind || _state->nodes.count(node->key)) return -ESTALE;
 		// Allocate records, retained owners, and the output token while the new
 		// object is still unpublished in the component's private staging area.
-		next.records.push_back({node->key, metadata, 0}); next.edges.push_back({parent->key, name, node->key});
+		next.records.push_back({node->key, metadata, 0, next.writableFileNumbers ? fileNumberBase + next.sequence : 0});
+		next.edges.push_back({parent->key, name, node->key});
 		account(next); error = validate(next); if (error) return error;
 		FD data;
 		if (kind == Kind::Regular) { data = FD(fcntl(native.fd(), F_DUPFD_CLOEXEC, 0)); if (data.fd() < 0) return -errno; }

@@ -13,6 +13,17 @@ public Darwin permission contracts cited below. No implementation from a
 restricted source is needed. The source files are `filesystem-authority` and
 `filesystem-records` under `src` and `internal-include/darlingserver`.
 
+## Optional writable file numbers
+
+A fresh development volume can select `ComponentVolume::writableFileNumbers`.
+The same explicit choice is required on resume. Only this selection writes
+`DLMREC04`. Earlier formats and read-only identities are unchanged. Seeded
+objects receive one number per full key. Subsequent creates use the snapshot
+sequence above the reserved seed range, so pruning does not reuse numbers.
+`RecordedStatus::writableFileNumber` is local to one store history. It has no
+device assignment, public stat route or role in authorization. The complete
+opaque key remains the object identity.
+
 ## Identity, declarations, and retained lifetime
 
 An identity is the entire tuple of explicit volume ID, immutable generation ID,

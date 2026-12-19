@@ -50,6 +50,8 @@ struct Record {
 	Key key;
 	Metadata metadata;
 	uint64_t logicalLinks;
+	// Reporting only. Object selection always uses the full opaque key.
+	uint64_t fileNumber = 0;
 };
 struct Edge {
 	Key parent;
@@ -69,9 +71,14 @@ struct Snapshot {
 	std::vector<Edge> edges;
 	NativeHandleProfile handleProfile = NativeHandleProfile::Export;
 	std::optional<DevelopmentGenerationDigest> developmentGeneration;
+	bool writableFileNumbers = false;
 };
 
 constexpr size_t maxObjects = 16385;
+// One new record per create transaction. Reserve the entire seed range
+// so pruning unlinked records at clean close cannot recycle a number.
+constexpr uint64_t fileNumberBase = 16384;
+static_assert(maxObjects == fileNumberBase + 1, "DLMREC04 reserves a fixed seed range");
 constexpr size_t maxEdges = 16384;
 constexpr size_t maxBytes = 32 * 1024 * 1024;
 constexpr size_t maxHandleBytes = 256;

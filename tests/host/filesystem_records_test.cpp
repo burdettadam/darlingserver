@@ -164,6 +164,23 @@ static void publications(const std::string& base) {
 	okay(Store::openAt(corrupt.store.fd(), false, {}, store), "open damaged snapshot");
 	check(store.read(loaded) == -EBADMSG, "corrupt persisted bytes refuse instead of becoming defaults");
 }
+static void numberedCodec() {
+	auto original = snapshot();
+	original.writableFileNumbers = true;
+	uint64_t next = 0;
+	for (auto& record : original.records) record.fileNumber = ++next;
+	std::vector<uint8_t> bytes, again; Snapshot restored;
+	check(!encode(original, bytes) && !memcmp(bytes.data(), "DLMREC04", 8) &&
+		!decode(bytes, restored) && restored.writableFileNumbers && restored.records.back().fileNumber == next &&
+		!encode(restored, again) && again == bytes, "numbered writable snapshot round trip");
+	for (uint64_t number : {uint64_t(0), uint64_t(1), uint64_t(maxObjects + 1)}) {
+		auto invalid = original; invalid.records.back().fileNumber = number;
+		check(validate(invalid) == -EINVAL, "missing, duplicate and future numbers are refused");
+	}
+	original.writableFileNumbers = false;
+	check(validate(original) == -EINVAL, "an unnumbered snapshot cannot silently discard file numbers");
+}
+
 static void generationCodec() {
 	for (auto profile : {NativeHandleProfile::Export, NativeHandleProfile::IdentityOnly}) {
 		auto original = snapshot(); original.readOnly = true; original.handleProfile = profile;
@@ -227,7 +244,7 @@ static void failedPublications(const std::string& base) {
 }
 int main(int argc, char** argv) {
 	require(argc == 2 && geteuid() != 0, "ordinary private-directory invocation"); alarm(30);
-	try { codec(); generationCodec(); capacityCodec(argv[1]); publications(argv[1]); failedPublications(argv[1]); }
+	try { codec(); numberedCodec(); generationCodec(); capacityCodec(argv[1]); publications(argv[1]); failedPublications(argv[1]); }
 	catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
 	return finish("filesystem records");
 }

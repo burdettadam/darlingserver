@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <map>
+#include <set>
 #include <new>
 #include <openssl/evp.h>
 #include <stdexcept>
@@ -192,11 +193,18 @@ int validate(const Snapshot& snapshot) {
 			!std::all_of(snapshot.generation.begin(), snapshot.generation.end(), [](uint8_t value) {
 				return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f');
 			}))) return -EINVAL;
+		if (snapshot.writableFileNumbers && snapshot.readOnly) return -EINVAL;
+		std::set<uint64_t> numbers;
 		std::map<Key, const Record*> records;
 		std::map<Key, uint64_t> incoming, children, outgoing;
 		std::map<Key, const Edge*> parents;
 		const Key* previous = nullptr;
 		for (const auto& record : snapshot.records) {
+			if (snapshot.writableFileNumbers) {
+				if (!record.fileNumber || (record.fileNumber > maxObjects &&
+					record.fileNumber - fileNumberBase > snapshot.sequence) ||
+					!numbers.insert(record.fileNumber).second) return -EINVAL;
+			} else if (record.fileNumber) return -EINVAL;
 			if (!validKey(record.key) || record.key.handleProfile != snapshot.handleProfile ||
 				record.key.volume != snapshot.volume || record.key.generation != snapshot.generation ||
 				(previous && !(*previous < record.key)) || record.metadata.mode > 07777 || !record.metadata.contentRevision ||
@@ -253,12 +261,13 @@ int encode(const Snapshot& snapshot, std::vector<uint8_t>& output) {
 		int error = validate(snapshot); if (error) return error;
 		Writer writer;
 		bool identityOnly = snapshot.handleProfile == NativeHandleProfile::IdentityOnly;
-		writer.put(snapshot.developmentGeneration ? "DLMREC03" : identityOnly ? "DLMREC02" : "DLMREC01", 8);
+		writer.put(snapshot.writableFileNumbers ? "DLMREC04" : snapshot.developmentGeneration ? "DLMREC03" : identityOnly ? "DLMREC02" : "DLMREC01", 8);
 		writer.number(snapshot.sequence, 8); writer.number(snapshot.clean ? 1 : 0, 1);
 		writer.number(snapshot.readOnly ? 1 : 0, 1);
 		// Unbound V1/V2 bytes are unchanged. V3 is exclusively a read-only
 		// development generation, with an explicit profile and exact manifest.
-		if (identityOnly || snapshot.developmentGeneration) writer.number(static_cast<uint8_t>(snapshot.handleProfile), 1);
+		if (identityOnly || snapshot.developmentGeneration || snapshot.writableFileNumbers)
+			writer.number(static_cast<uint8_t>(snapshot.handleProfile), 1);
 		if (snapshot.developmentGeneration)
 			writer.put(snapshot.developmentGeneration->data(), snapshot.developmentGeneration->size());
 		writer.put(snapshot.volume.data(), snapshot.volume.size()); writer.put(snapshot.generation.data(), snapshot.generation.size());
@@ -267,6 +276,7 @@ int encode(const Snapshot& snapshot, std::vector<uint8_t>& output) {
 			writer.key(record.key); writer.number(static_cast<uint8_t>(record.metadata.kind), 1);
 			writer.number(record.metadata.uid, 4); writer.number(record.metadata.gid, 4); writer.number(record.metadata.mode, 2);
 			writer.number(record.metadata.contentRevision, 8); writer.number(record.logicalLinks, 8);
+			if (snapshot.writableFileNumbers) writer.number(record.fileNumber, 8);
 		}
 		for (const auto& edge : snapshot.edges) {
 			writer.key(edge.parent); writer.number(edge.name.size(), 2); writer.put(edge.name.data(), edge.name.size()); writer.key(edge.target);
@@ -286,12 +296,14 @@ int decode(const std::vector<uint8_t>& bytes, Snapshot& output) {
 		Reader reader(bytes); char magic[8]{}; reader.get(magic, sizeof(magic));
 		bool identityOnly = memcmp(magic, "DLMREC02", 8) == 0;
 		bool generationBound = memcmp(magic, "DLMREC03", 8) == 0;
-		if (!identityOnly && !generationBound && memcmp(magic, "DLMREC01", 8)) return -EINVAL;
+		bool numbered = memcmp(magic, "DLMREC04", 8) == 0;
+		if (!identityOnly && !generationBound && !numbered && memcmp(magic, "DLMREC01", 8)) return -EINVAL;
 		Snapshot candidate; candidate.sequence = reader.number(8); unsigned clean = reader.number(1);
 		if (clean > 1) return -EINVAL;
 		candidate.clean = clean;
 		unsigned readOnly = reader.number(1); if (readOnly > 1) return -EINVAL; candidate.readOnly = readOnly;
-		if (identityOnly || generationBound) {
+		candidate.writableFileNumbers = numbered;
+		if (identityOnly || generationBound || numbered) {
 			candidate.handleProfile = static_cast<NativeHandleProfile>(reader.number(1));
 			if (!validNativeHandleProfile(candidate.handleProfile) ||
 				(identityOnly && candidate.handleProfile != NativeHandleProfile::IdentityOnly)) return -EINVAL;
@@ -309,6 +321,7 @@ int decode(const std::vector<uint8_t>& bytes, Snapshot& output) {
 			Record record; record.key = reader.key(); record.metadata.kind = static_cast<Kind>(reader.number(1));
 			record.metadata.uid = reader.number(4); record.metadata.gid = reader.number(4); record.metadata.mode = reader.number(2);
 			record.metadata.contentRevision = reader.number(8); record.logicalLinks = reader.number(8);
+			if (numbered) record.fileNumber = reader.number(8);
 			candidate.records.push_back(std::move(record));
 		}
 		for (size_t i = 0; i < edges && reader.okay; ++i) {

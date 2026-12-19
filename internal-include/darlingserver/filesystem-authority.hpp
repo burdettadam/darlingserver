@@ -60,6 +60,7 @@ struct ComponentVolume {
 	Records::GenerationId generation;
 	bool readOnly;
 	Records::NativeHandleProfile handleProfile = Records::NativeHandleProfile::Export;
+	bool writableFileNumbers = false;
 };
 struct ExplicitSeed {
 	std::string path; // Empty is the required root declaration; otherwise exact relative names.
@@ -115,6 +116,8 @@ struct RecordedStatus {
 	// first retained reference is issued. No guest-supplied assignment.
 	std::optional<ReadonlyGuestObjectIdentity> readOnlyGuestIdentity = std::nullopt;
 	std::optional<ReadonlyGuestStatPolicy> readOnlyGuestStatPolicy = std::nullopt;
+	// Local to one development store. No public device or stat projection.
+	std::optional<uint64_t> writableFileNumber = std::nullopt;
 };
 enum class ComponentState { ActiveDevelopment, Poisoned, Closed };
 enum class CloseStatus { NotAttempted, ReferencesOutstanding, FailedBeforeRename,

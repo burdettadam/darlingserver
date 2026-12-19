@@ -163,6 +163,53 @@ static bool backingMatches(const RecordedStatus& recorded, const struct stat& na
 		backing.allocatedBlocks512 == native.st_blocks &&
 		backing.preferredBlockSize == native.st_blksize;
 }
+static void writableFileNumbers(const std::string& base) {
+	Fixture f(base, "numbered"); auto owner = credentials(); auto config = volume();
+	auto seed = metadata(Kind::Regular, 101, 201, 0666);
+	f.file("file", "original", seed); f.alias("file", "alias", seed);
+	config.writableFileNumbers = true;
+	FilesystemAuthority a, resumed, denied;
+	auto invalid = config; invalid.readOnly = true;
+	check(f.admit(denied, {}, invalid) == -EINVAL, "read-only volumes reject writable numbering");
+	okay(f.admit(a, {}, config), "seed numbered volume");
+	RecordedReference root, file, alias, fresh;
+	okay(a.root(root), "numbered root");
+	okay(a.open(root, "file", owner, DataAccess::ReadWrite, file), "open numbered object");
+	okay(a.lookup(root, "alias", owner, alias), "numbered alias");
+	auto first = status(a, file);
+	check(first.writableFileNumber && first.writableFileNumber == status(a, alias).writableFileNumber &&
+		first.writableFileNumber != status(a, root).writableFileNumber && !first.readOnlyGuestIdentity &&
+		!first.readOnlyObjectOrdinal, "aliases share one number without a read-only identity");
+	okay(a.write(file, owner, 0, bytes("updated!")), "update numbered file");
+	okay(a.rename(root, "alias", root, "moved", owner), "rename numbered alias");
+	okay(a.create(root, "kept", owner, Kind::Regular, 0600, "", DataAccess::Read, fresh), "create surviving file");
+	auto kept = status(a, fresh).writableFileNumber;
+	fresh.reset();
+	okay(a.create(root, "extra", owner, Kind::Regular, 0600, "", DataAccess::Read, fresh), "create numbered file");
+	auto extra = status(a, fresh).writableFileNumber;
+	okay(a.remove(root, "extra", owner, false), "remove numbered file");
+	check(extra && *extra > maxObjects && status(a, fresh).writableFileNumber == extra &&
+		status(a, alias).writableFileNumber == first.writableFileNumber, "write, rename and unlink retain file numbers");
+	root.reset(); file.reset(); alias.reset(); fresh.reset();
+	okay(a.close(), "close numbered volume");
+	check(f.resume(denied) == -ESTALE, "ordinary resume cannot discard file numbers");
+	okay(f.resume(resumed, {}, config), "resume numbered volume");
+	okay(resumed.root(root), "resumed root");
+	okay(resumed.open(root, "moved", owner, DataAccess::Read, file), "resumed alias");
+	okay(resumed.lookup(root, "file", owner, alias), "resumed original");
+	okay(resumed.lookup(root, "kept", owner, fresh), "find surviving file");
+	check(kept && *kept > maxObjects && kept == status(resumed, fresh).writableFileNumber && extra && *kept < *extra,
+		"created file retains its allocation across pruning and restart");
+	fresh.reset();
+	okay(resumed.create(root, "extra", owner, Kind::Regular, 0600, "", DataAccess::Read, fresh), "reuse old name");
+	auto replacement = status(resumed, fresh).writableFileNumber;
+	check(status(resumed, file).writableFileNumber == first.writableFileNumber &&
+		status(resumed, alias).writableFileNumber == first.writableFileNumber && read(resumed, file) == "updated!" &&
+		replacement && extra && *replacement > *extra, "restart preserves aliases and never recycles a pruned number");
+	root.reset(); file.reset(); alias.reset(); fresh.reset();
+	okay(resumed.close(), "finish numbered volume");
+}
+
 static void dataAndLinks(const std::string& base) {
 	Fixture f(base, "data-links"); auto owner = credentials(); auto super = credentials(0, 0);
 	auto seed = metadata(Kind::Regular, 101, 201, 06766); f.file("file", "original-data", seed); f.alias("file", "alias", seed);
@@ -176,7 +223,7 @@ static void dataAndLinks(const std::string& base) {
 	okay(a.lookup(root, "alias", owner, alias), "lookup real alias"); okay(a.lookup(root, "symbol", owner, symlink), "lookup symbol");
 	auto initial = status(a, data); auto sym = status(a, symlink);
 	check(initial.key == status(a, alias).key && initial.logicalLinks == 2, "actual aliases share complete native key and one explicit record");
-	check(!initial.readOnlyObjectOrdinal && !status(a, alias).readOnlyObjectOrdinal &&
+	check(!initial.writableFileNumber && !initial.readOnlyObjectOrdinal && !status(a, alias).readOnlyObjectOrdinal &&
 		!initial.readOnlyGuestIdentity && a.bindReadonlyGuestDevice(87) == -EOPNOTSUPP,
 		"mutable records cannot bind a device or expose shifting rank as identity");
 	struct stat observed{};
@@ -507,7 +554,8 @@ int main(int argc, char** argv) {
 		"ordinary private-directory invocation"); alarm(60); executable = argv[0];
 	try {
 		if (argc == 3) return resumeChild(argv[2]);
-		readonlyGuestDeviceNamespace(); nativeCapability(argv[1]); admission(argv[1]); permissions(argv[1]); dataAndLinks(argv[1]); creationAndNamespace(argv[1]);
+		readonlyGuestDeviceNamespace(); nativeCapability(argv[1]); admission(argv[1]); permissions(argv[1]); dataAndLinks(argv[1]);
+		writableFileNumbers(argv[1]); creationAndNamespace(argv[1]);
 		readonlyOrdinals(argv[1]); readonlyAndForeign(argv[1]); mutationFailures(argv[1]); closeFailures(argv[1]); restartAndExternalMismatch(argv[1]); serialWrites(argv[1]);
 	} catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
 	return finish("filesystem authority actual-native component");
