@@ -1411,6 +1411,58 @@ void ordinary(const std::string& base, ComponentVolume config) {
 		"filesystem snapshots release task ownership without credential publication");
 }
 
+void writableObservation(const std::string& base, ComponentVolume config) {
+	Fixture f(base, "writable-stat");
+	auto data = metadata(Kind::Regular, 0, 0, 0666);
+	f.file("source", "original", data);
+	f.alias("source", "alias", data);
+	config.writableFileNumbers = true;
+	config.writableReporting = GuestReportingSelection{INT32_MAX, {GuestStatSource::BackingObservation, 0, 0}};
+	WritableObjectPins pins;
+	for (const auto& seed : f.seed)
+		pins.emplace(seed.path, retainObject(f.root.fd(), seed.path.empty() ? "." : seed.path.c_str()));
+	FilesystemAuthority authority;
+	okay(FilesystemAuthority::seedDevelopment(f.root.fd(), f.stage.fd(), f.store.fd(), config, f.seed, {}, authority, &pins),
+		"seed numbered writable process fixture");
+	Task task;
+	Process process(&task.value);
+	auto thread = process.addThread();
+	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "attach private process fixture");
+	DevelopmentHandle root, file;
+	okay(process.developmentFilesystemOpenDirectory(thread, "/", false, root), "open private root");
+	okay(process.developmentFilesystemOpen(thread, "source", DataAccess::ReadWrite, false, file, &root), "open source");
+	darling_recorded_path_stat before{}, held{}, named{};
+	okay(process.developmentFilesystemPathStat(thread, "alias", PathFinalSymlink::Reject, before, &root), "stat original alias");
+	okay(process.developmentFilesystemWrite(thread, file, 0, bytes("replacement")), "extend held file");
+	okay(process.developmentFilesystemSyncFile(thread, file), "sync extended file");
+	okay(process.developmentFilesystemRename(thread, "alias", &root, "renamed", &root), "rename writable alias");
+	okay(process.developmentFilesystemStat(thread, file, held), "stat retained process file");
+	okay(process.developmentFilesystemPathStat(thread, "/renamed", PathFinalSymlink::Follow, named), "stat renamed file");
+	check(before.fields.size == 8 && held.fields.size == 11 && named.fields.size == 11 &&
+		before.fields.inode && before.fields.inode == held.fields.inode && held.fields.inode == named.fields.inode &&
+		held.fields.device == INT32_MAX && named.fields.device == held.fields.device &&
+		held.fields.uid == 0 && held.fields.gid == 0 && named.fields.uid == 0 && named.fields.gid == 0 &&
+		held.fields.permissions == 0666 && named.fields.permissions == 0666 && held.fields.links == 2 && named.fields.links == 2,
+		"held and renamed process files report the same recorded owner, mode, identity and current size");
+	named.fields.size = 999;
+	check(process.developmentFilesystemPathStat(thread, "alias", PathFinalSymlink::Follow, named, &root) == -ENOENT &&
+		named.fields.size == 999, "missing alias preserves output");
+	{
+		ProcessOperation operation;
+		RecordedStatus record{};
+		okay(process._developmentStatus(thread, &file, nullptr, PathFinalSymlink::Reject, operation, record), "capture prior status");
+		++process._lastExecAttempt;
+		check(process._projectDevelopmentStatus(operation, record, named) == -ESTALE && named.fields.size == 999,
+			"prior process epoch cannot publish an observation");
+	}
+	closeHandle(process, thread, file);
+	check(process.developmentFilesystemStat(thread, file, named) == -EBADF && named.fields.size == 999,
+		"closed handle cannot publish an observation");
+	closeHandle(process, thread, root);
+	okay(process.detachDevelopmentFilesystem(), "detach observation fixture");
+	okay(authority.close(), "close observation fixture");
+}
+
 void pathnameOperations(const std::string& base, ComponentVolume config) {
 	Fixture fixture(base, "process-pathnames");
 	fixture.dir("source", metadata(Kind::Directory, 101, 201, 0777));
@@ -1429,6 +1481,11 @@ void pathnameOperations(const std::string& base, ComponentVolume config) {
 	okay(process.developmentFilesystemOpenDirectory(thread, "target", false, target), "target anchor");
 	okay(process.developmentFilesystemOpen(thread, "data", DataAccess::ReadWrite, false, data, &source), "pathname data");
 	okay(foreign.developmentFilesystemOpenDirectory(foreignThread, "source", false, foreignDirectory), "foreign anchor");
+	darling_recorded_path_stat unavailable{};
+	unavailable.fields.size = 999;
+	check(process.developmentFilesystemStat(thread, data, unavailable) == -ENODATA &&
+		process.developmentFilesystemPathStat(thread, "data", PathFinalSymlink::Follow, unavailable, &source) == -ENODATA &&
+		unavailable.fields.size == 999, "ordinary attachments cannot supply writable reporting without explicit selection");
 	RecordedStatus regular{}, link{}, result{};
 	check(process.developmentFilesystemPathStatus(thread, "link", PathFinalSymlink::Follow, regular, &source) == 0 &&
 		regular.metadata.kind == Kind::Regular && regular.nativeSize == 7 &&
@@ -2283,7 +2340,7 @@ int main(int argc, char** argv) {
 			readonlyPreparedPublication(argv[1], config);
 			readonlyLeaseEntryRetirement(argv[1], config);
 			nativePipePublicationAndRetirement(argv[1], config);
-			ordinary(argv[1], config); pathnameOperations(argv[1], config); pairedAnchorAdmission(argv[1], config);
+			ordinary(argv[1], config); writableObservation(argv[1], config); pathnameOperations(argv[1], config); pairedAnchorAdmission(argv[1], config);
 			truncateDescriptions(argv[1], config); limitsAndIsolation(argv[1], config); coherentRetry(argv[1], config);
 			publicationAndFailures(argv[1], config); retainedThreadLifetime(argv[1], config);
 			for (auto directory : {ForkDirectory::Unbound, ForkDirectory::Process, ForkDirectory::Caller})

@@ -166,14 +166,6 @@ static bool backingMatches(const RecordedStatus& recorded, const struct stat& na
 		backing.allocatedBlocks512 == native.st_blocks &&
 		backing.preferredBlockSize == native.st_blksize;
 }
-static std::shared_ptr<const Object> retainObject(int directory, const char* path) {
-	FD fd(openat(directory, path, O_PATH | O_NOFOLLOW | O_CLOEXEC));
-	require(fd.fd() >= 0, "open declared object");
-	auto object = std::make_shared<Object>();
-	okay(Object::pin(fd.fd(), *object), "retain declared object");
-	return object;
-}
-
 static void writableFileNumbers(const std::string& base, int32_t device) {
 	Fixture f(base, "numbered"); auto owner = credentials(); auto config = volume();
 	// Same declared lower owner and ordinary write as the guest copy-up gate.

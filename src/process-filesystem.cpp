@@ -1,4 +1,5 @@
 #include <darlingserver/process.hpp>
+#include <darlingserver/recorded-stat-projection.hpp>
 #include <darlingserver/thread.hpp>
 #include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/ordinary-fork.hpp>
@@ -902,22 +903,59 @@ int DarlingServer::Process::developmentFilesystemSyncFile(const std::shared_ptr<
 	return operation.session->authority.syncFile(operation.object);
 }
 
+int DarlingServer::Process::_developmentStatus(const std::shared_ptr<Thread>& thread,
+	const DevelopmentHandle* handle, const std::string* path, PathFinalSymlink finalSymlink,
+	ProcessOperation& operation, RecordedStatus& output) {
+	if (path) handle = relativeAnchor(*path, handle);
+	if (int error = _selectDevelopmentFilesystem(thread, handle, operation); error) return error;
+	try {
+		if (!path) return operation.session->authority.status(operation.object, output);
+		return PathResolver(operation.context).status(*path, operation.credentials, finalSymlink,
+			output, handle ? &operation.object : nullptr);
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
 int DarlingServer::Process::developmentFilesystemStatus(const std::shared_ptr<Thread>& thread, const DevelopmentHandle& handle,
 	RecordedStatus& output) {
 	ProcessOperation operation;
-	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
-	try { return operation.session->authority.status(operation.object, output); }
-	catch (const std::bad_alloc&) { return -ENOMEM; }
+	return _developmentStatus(thread, &handle, nullptr, PathFinalSymlink::Reject, operation, output);
 }
 
 int DarlingServer::Process::developmentFilesystemPathStatus(const std::shared_ptr<Thread>& thread, const std::string& path,
 	PathFinalSymlink finalSymlink, RecordedStatus& output, const DevelopmentHandle* directory) {
-	directory = relativeAnchor(path, directory);
 	ProcessOperation operation;
-	if (int error = _selectDevelopmentFilesystem(thread, directory, operation); error) return error;
-	try { return PathResolver(operation.context).status(path, operation.credentials, finalSymlink, output,
-		directory ? &operation.object : nullptr); }
-	catch (const std::bad_alloc&) { return -ENOMEM; }
+	return _developmentStatus(thread, directory, &path, finalSymlink, operation, output);
+}
+
+int DarlingServer::Process::_projectDevelopmentStatus(const ProcessOperation& operation,
+	const RecordedStatus& record, darling_recorded_path_stat& output) {
+	darling_recorded_path_stat candidate{};
+	if (int error = developmentWritablePathStat(record, candidate)) return error;
+	if (!darling_recorded_path_stat_valid_transport(&candidate)) return -EIO;
+	std::shared_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(operation.thread->_rwlock, std::defer_lock);
+	std::lock(lock, threadLock);
+	if (int error = _filesystemPublicationStatusLocked(operation)) return error;
+	if (operation.session->startupIdentity) return -EOPNOTSUPP;
+	output = candidate;
+	return 0;
+}
+
+int DarlingServer::Process::developmentFilesystemStat(const std::shared_ptr<Thread>& thread,
+	const DevelopmentHandle& handle, darling_recorded_path_stat& output) {
+	ProcessOperation operation;
+	RecordedStatus record{};
+	if (int error = _developmentStatus(thread, &handle, nullptr, PathFinalSymlink::Reject, operation, record)) return error;
+	return _projectDevelopmentStatus(operation, record, output);
+}
+
+int DarlingServer::Process::developmentFilesystemPathStat(const std::shared_ptr<Thread>& thread,
+	const std::string& path, PathFinalSymlink finalSymlink, darling_recorded_path_stat& output,
+	const DevelopmentHandle* directory) {
+	ProcessOperation operation;
+	RecordedStatus record{};
+	if (int error = _developmentStatus(thread, directory, &path, finalSymlink, operation, record)) return error;
+	return _projectDevelopmentStatus(operation, record, output);
 }
 
 int DarlingServer::Process::developmentFilesystemReadlink(const std::shared_ptr<Thread>& thread, const std::string& path,

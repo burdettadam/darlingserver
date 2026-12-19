@@ -408,6 +408,11 @@ namespace DarlingServer {
 		int _selectDevelopmentFilesystemAnchors(const std::shared_ptr<Thread>& thread,
 			const std::array<const Filesystem::DevelopmentHandle*, 2>& handles, Filesystem::ProcessOperation& output,
 			bool waitForCredentials = true);
+		int _developmentStatus(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle* handle,
+			const std::string* path, Filesystem::PathFinalSymlink finalSymlink,
+			Filesystem::ProcessOperation& operation, Filesystem::RecordedStatus& output);
+		int _projectDevelopmentStatus(const Filesystem::ProcessOperation& operation,
+			const Filesystem::RecordedStatus& record, darling_recorded_path_stat& output);
 		int _filesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
 		int _readonlyFilesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
 		int _readonlyFilesystemNamespace(const std::shared_ptr<Thread>& thread,
@@ -834,6 +839,13 @@ namespace DarlingServer {
 			bool& output);
 		int developmentFilesystemSetCloseOnExec(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle,
 			bool closeOnExec);
+		// Internal observations for explicitly numbered writable development volumes.
+		// No startup attachment, guest descriptor import or RPC dispatch.
+		int developmentFilesystemStat(const std::shared_ptr<Thread>& thread,
+			const Filesystem::DevelopmentHandle& handle, darling_recorded_path_stat& output);
+		int developmentFilesystemPathStat(const std::shared_ptr<Thread>& thread, const std::string& path,
+			Filesystem::PathFinalSymlink finalSymlink, darling_recorded_path_stat& output,
+			const Filesystem::DevelopmentHandle* directory = nullptr);
 		int developmentFilesystemSyncFile(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle);
 		int developmentFilesystemStatus(const std::shared_ptr<Thread>& thread, const Filesystem::DevelopmentHandle& handle,
 			Filesystem::RecordedStatus& output);

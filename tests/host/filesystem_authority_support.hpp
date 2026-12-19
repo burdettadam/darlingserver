@@ -1,6 +1,7 @@
 #ifndef DARLING_FILESYSTEM_AUTHORITY_TEST_SUPPORT
 #define DARLING_FILESYSTEM_AUTHORITY_TEST_SUPPORT
 #include <darlingserver/filesystem-authority.hpp>
+#include <darlingserver/filesystem-object.hpp>
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -51,6 +52,14 @@ inline RecordedStatus status(FilesystemAuthority& authority, const RecordedRefer
 inline std::string read(FilesystemAuthority& authority, const RecordedReference& reference) {
 	std::vector<uint8_t> value; okay(authority.read(reference, 0, 4096, value), "recorded read"); return {value.begin(), value.end()};
 }
+inline std::shared_ptr<const Object> retainObject(int directory, const char* path) {
+	FD fd(openat(directory, path, O_PATH | O_NOFOLLOW | O_CLOEXEC));
+	require(fd.fd() >= 0, "open declared object");
+	auto object = std::make_shared<Object>();
+	okay(Object::pin(fd.fd(), *object), "retain declared object");
+	return object;
+}
+
 struct Fixture {
 	std::string path;
 	FD directory, root, stage, store, hidden;
