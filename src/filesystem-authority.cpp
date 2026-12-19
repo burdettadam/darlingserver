@@ -431,7 +431,12 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 	int resolve(const std::shared_ptr<Node>& directory, const std::string& name, std::shared_ptr<Node>& output) {
 		if (!validName(name)) return -EINVAL;
 		if (directory->kind != Kind::Directory) return -ENOTDIR;
-		auto* expected = edge(snapshot, directory->key, name);
+		return resolveEdge(directory, name, edge(snapshot, directory->key, name), output);
+	}
+	// The caller holds the authority lock. Reuse a known edge while walking
+	// the snapshot so validating N hard links does not require N table scans.
+	int resolveEdge(const std::shared_ptr<Node>& directory, const std::string& name,
+		const Edge* expected, std::shared_ptr<Node>& output) {
 		FD parent; int descriptor;
 		int error = nativeDescriptor(directory, parent, descriptor); if (error) return error;
 		FD fd(openat(descriptor, name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
@@ -516,6 +521,20 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 		Key actual; uint64_t mount;
 		error = captureKey(data.fd(), configuration.volume, configuration.generation, configuration.handleProfile, actual, mount);
 		if (error || actual != node->key || mount != mountId) return {poison(error ? error : -ESTALE)};
+		// A writable open can copy up just one name. Before issuing the data
+		// reference, verify each recorded name against the same full object
+		// key. Native link counts can include private backing links.
+		if (writable(access) && record(snapshot, node->key)->logicalLinks > 1) {
+			for (const auto& link : snapshot.edges) {
+				if (link.target != node->key) continue;
+				outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+				auto anchor = nodes.find(link.parent);
+				if (anchor == nodes.end() || anchor->second->kind != Kind::Directory) return {poison()};
+				std::shared_ptr<Node> sibling;
+				error = resolveEdge(anchor->second, link.name, &link, sibling);
+				if (error) return {error};
+			}
+		}
 		return issueReference(work, node, output, std::move(data), access);
 	}
 	int sticky(const std::shared_ptr<Node>& directory, const std::shared_ptr<Node>& target, const OperationCredentials& credentials) {

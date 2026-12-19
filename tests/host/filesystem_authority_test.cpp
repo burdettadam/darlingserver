@@ -281,6 +281,29 @@ static void writableFileNumbers(const std::string& base, int32_t device) {
 	okay(denied.close(), "close unselected volume");
 }
 
+static void splitWritableAlias(const std::string& base) {
+	Fixture f(base, "split-writable-alias");
+	const auto intended = metadata(Kind::Regular, 0, 0, 0666);
+	f.dir("other");
+	f.file("source", "original", intended);
+	f.alias("source", "other/alias", intended);
+	FilesystemAuthority a;
+	okay(f.admit(a), "admit writable aliases");
+	RecordedReference root, data;
+	okay(a.root(root), "get writable alias root");
+	okay(a.open(root, "source", credentials(), DataAccess::ReadWrite, data), "intact cross-directory aliases open");
+	data.reset();
+	// Model the measured divergent backing names with real native objects.
+	// The selected source keeps its full key and a second, untracked link.
+	require(renameat(f.root.fd(), "other/alias", f.hidden.fd(), "old") == 0, "retain displaced native link");
+	f.file("other/alias", "original", intended);
+	check(a.open(root, "source", credentials(), DataAccess::Write, data) == -ESTALE &&
+		!data && a.state() == ComponentState::Poisoned,
+		"writable open refuses a split sibling despite identical bytes and unchanged source link count");
+	check(nativeRead(f.root.fd(), "source") == "original" && nativeRead(f.root.fd(), "other/alias") == "original",
+		"split alias refusal precedes content mutation");
+}
+
 static void dataAndLinks(const std::string& base) {
 	Fixture f(base, "data-links"); auto owner = credentials(); auto super = credentials(0, 0);
 	auto seed = metadata(Kind::Regular, 101, 201, 06766); f.file("file", "original-data", seed); f.alias("file", "alias", seed);
@@ -626,7 +649,7 @@ int main(int argc, char** argv) {
 	try {
 		if (argc == 3) return resumeChild(argv[2]);
 		auto device = readonlyGuestDeviceNamespace(); nativeCapability(argv[1]); admission(argv[1]); permissions(argv[1]); dataAndLinks(argv[1]);
-		writableFileNumbers(argv[1], device); creationAndNamespace(argv[1]);
+		writableFileNumbers(argv[1], device); splitWritableAlias(argv[1]); creationAndNamespace(argv[1]);
 		readonlyOrdinals(argv[1]); readonlyAndForeign(argv[1]); mutationFailures(argv[1]); closeFailures(argv[1]); restartAndExternalMismatch(argv[1]); serialWrites(argv[1]);
 	} catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
 	return finish("filesystem authority actual-native component");
