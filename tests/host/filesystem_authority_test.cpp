@@ -2,6 +2,7 @@
 // No mounts, privilege changes, guest processes or production activation.
 #include "filesystem_authority_support.hpp"
 #include <darlingserver/recorded-stat-projection.hpp>
+#include <darlingserver/filesystem-object.hpp>
 #include <sys/wait.h>
 #include <thread>
 using namespace ComponentTest;
@@ -165,9 +166,19 @@ static bool backingMatches(const RecordedStatus& recorded, const struct stat& na
 		backing.allocatedBlocks512 == native.st_blocks &&
 		backing.preferredBlockSize == native.st_blksize;
 }
+static std::shared_ptr<const Object> retainObject(int directory, const char* path) {
+	FD fd(openat(directory, path, O_PATH | O_NOFOLLOW | O_CLOEXEC));
+	require(fd.fd() >= 0, "open declared object");
+	auto object = std::make_shared<Object>();
+	okay(Object::pin(fd.fd(), *object), "retain declared object");
+	return object;
+}
+
 static void writableFileNumbers(const std::string& base, int32_t device) {
 	Fixture f(base, "numbered"); auto owner = credentials(); auto config = volume();
-	auto seed = metadata(Kind::Regular, 101, 201, 0666);
+	// Same declared lower owner and ordinary write as the guest copy-up gate.
+	// The backing file remains owned by the unprivileged test process.
+	auto seed = metadata(Kind::Regular, 0, 0, 0666);
 	f.file("file", "original", seed); f.alias("file", "alias", seed);
 	config.writableFileNumbers = true;
 	FilesystemAuthority a, resumed, denied;
@@ -176,8 +187,25 @@ static void writableFileNumbers(const std::string& base, int32_t device) {
 	config.writableReporting = GuestReportingSelection{device, {GuestStatSource::BackingObservation, 0, 7}};
 	invalid = config; invalid.writableFileNumbers = false;
 	check(f.admit(denied, {}, invalid) == -EINVAL, "reporting requires stable writable numbers");
-	okay(f.admit(a, {}, config), "seed numbered volume");
-	check(f.resume(denied, {}, config) == -EBUSY, "reporting reservation excludes a second selection");
+	check(f.admit(denied, {}, config) == -ENODATA, "path declarations alone cannot select reporting");
+	WritableObjectPins pins{{"file", retainObject(f.root.fd(), "file")}, {"alias", retainObject(f.root.fd(), "alias")}};
+	auto admit = [&] {
+		return FilesystemAuthority::seedDevelopment(f.root.fd(), f.stage.fd(), f.store.fd(), config, f.seed, {}, a, &pins);
+	};
+	auto resume = [&](FilesystemAuthority& target) {
+		return FilesystemAuthority::resumeDevelopment(f.root.fd(), f.stage.fd(), f.store.fd(), config, {}, target, &pins);
+	};
+	check(admit() == -ENODATA, "every mounted declaration requires a pin including root");
+	pins[""] = retainObject(f.hidden.fd(), ".");
+	check(admit() == -ESTALE, "different retained directory cannot stand in for root");
+	pins[""] = retainObject(f.root.fd(), ".");
+	require(unlinkat(f.root.fd(), "alias", 0) == 0, "split retained alias");
+	f.file("alias", "original", seed); f.seed.pop_back();
+	check(admit() == -ESTALE, "same bytes and mode cannot substitute for retained alias");
+	require(unlinkat(f.root.fd(), "alias", 0) == 0 &&
+		linkat(f.root.fd(), "file", f.root.fd(), "alias", 0) == 0, "restore exact alias");
+	okay(admit(), "seed numbered volume");
+	check(resume(denied) == -EBUSY, "reporting reservation excludes a second selection");
 	auto project = [](const RecordedStatus& record) {
 		darling_recorded_path_stat value{};
 		check(recordedPathStat(record, value) == -ENODATA, "writable records stay outside read-only reporting");
@@ -196,7 +224,7 @@ static void writableFileNumbers(const std::string& base, int32_t device) {
 	auto before = project(first);
 	check(before.kind == DARLING_RECORDED_KIND_REGULAR && before.fields.device == device &&
 		before.fields.inode == *first.writableFileNumber && before.fields.links == 2 &&
-		before.fields.uid == 101 && before.fields.gid == 201 && before.fields.permissions == 0666 &&
+		before.fields.uid == 0 && before.fields.gid == 0 && before.fields.permissions == 0666 &&
 		before.fields.generation == 7 && project(status(a, root)).kind == DARLING_RECORDED_KIND_DIRECTORY,
 		"report declared owner and mode with selected device and recorded identity");
 	okay(a.write(file, owner, 0, bytes("updated!")), "update numbered file");
@@ -216,12 +244,24 @@ static void writableFileNumbers(const std::string& base, int32_t device) {
 	root.reset(); file.reset(); alias.reset(); fresh.reset();
 	okay(a.close(), "close numbered volume");
 	check(f.resume(denied) == -ESTALE, "ordinary resume cannot discard file numbers");
-	okay(f.resume(resumed, {}, config), "resume numbered volume");
+	check(f.resume(denied, {}, config) == -ENODATA, "reporting resume requires mounted pins");
+	check(resume(denied) == -ENODATA, "stale declaration set cannot cover a newly created object");
+	pins["moved"] = pins.at("alias"); pins.erase("alias");
+	pins["kept"] = pins.at("file");
+	check(resume(denied) == -ESTALE, "resume rejects an unrelated retained regular file");
+	pins["kept"] = retainObject(f.root.fd(), "kept");
+	okay(resume(resumed), "resume numbered volume");
 	okay(resumed.root(root), "resumed root");
 	okay(resumed.open(root, "moved", owner, DataAccess::Read, file), "resumed alias");
 	okay(resumed.lookup(root, "file", owner, alias), "resumed original");
 	okay(resumed.lookup(root, "kept", owner, fresh), "find surviving file");
-	check(project(status(resumed, file)).fields.inode == before.fields.inode, "report same inode after restart");
+	auto restarted = project(status(resumed, file)).fields;
+	auto other = project(status(resumed, alias)).fields;
+	check(restarted.inode == before.fields.inode && other.inode == restarted.inode &&
+		restarted.uid == 0 && restarted.gid == 0 && other.uid == 0 && other.gid == 0 &&
+		restarted.permissions == 0666 && other.permissions == 0666 && restarted.links == 2 && other.links == 2 &&
+		nativeStat(f.root.fd(), "moved").st_uid == getuid(),
+		"both aliases retain declared ownership after restart without changing native ownership");
 	check(kept && *kept > maxObjects && kept == status(resumed, fresh).writableFileNumber && extra && *kept < *extra,
 		"created file retains its allocation across pruning and restart");
 	fresh.reset();

@@ -7,6 +7,7 @@
 #include <darlingserver/native-work.hpp>
 #include <functional>
 #include <memory>
+#include <map>
 #include <optional>
 
 namespace DarlingServer::Filesystem {
@@ -64,6 +65,10 @@ struct ComponentVolume {
 	// Local to this development session. Never inferred from stored numbers.
 	std::optional<GuestReportingSelection> writableReporting = std::nullopt;
 };
+// Independently retained by the trusted development producer on the same
+// mounted view. Includes the empty root path and every name of each object.
+// Pins prove correspondence only. They supply neither metadata nor access.
+using WritableObjectPins = std::map<std::string, std::shared_ptr<const Object>>;
 struct ExplicitSeed {
 	std::string path; // Empty is the required root declaration; otherwise exact relative names.
 	Records::Metadata metadata;
@@ -193,11 +198,15 @@ class FilesystemAuthority {
 		const RecordedReference* expectedObject);
 public:
 	FilesystemAuthority() = default;
+	// Selecting writable reporting requires complete object pins on both
+	// seed and resume. Resume still uses the clean store's metadata and edges.
 	static int seedDevelopment(int borrowedRoot, int borrowedPrivateStage, int borrowedStore,
 		const ComponentVolume& volume, const std::vector<ExplicitSeed>& seed,
-		std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output);
+		std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output,
+		const WritableObjectPins* pins = nullptr);
 	static int resumeDevelopment(int borrowedRoot, int borrowedPrivateStage, int borrowedStore,
-		const ComponentVolume& volume, std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output);
+		const ComponentVolume& volume, std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output,
+		const WritableObjectPins* pins = nullptr);
 	// Read-only development join. The exact root and declarations
 	// come from one retained published input; no alternate root is accepted.
 	// A production generation cannot use these routes. Resume requires a clean

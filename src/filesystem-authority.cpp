@@ -552,10 +552,12 @@ namespace {
 int construct(int root, int stage, int store, const ComponentVolume& configuration,
 	bool fresh, const std::vector<ExplicitSeed>* seeds, std::shared_ptr<Faults> faults, std::shared_ptr<AuthorityState>& output,
 	const DevelopmentGenerationDigest* binding = nullptr,
-	std::function<int(std::vector<Key>&, std::vector<std::shared_ptr<const Object>>&)> captureImagePins = {}, std::function<int()> revalidate = {}) {
+	std::function<int(std::vector<Key>&, std::vector<std::shared_ptr<const Object>>&)> captureImagePins = {}, std::function<int()> revalidate = {},
+	const WritableObjectPins* writablePins = nullptr) {
 	try {
 		if (!validNativeHandleProfile(configuration.handleProfile) ||
 			(configuration.readOnly && configuration.writableFileNumbers)) return -EINVAL;
+		if (writablePins && !configuration.writableReporting) return -EINVAL;
 		if ((fresh && !seeds) || (binding && (!seeds || !configuration.readOnly || !captureImagePins || !revalidate)) ||
 			(!binding && (captureImagePins || revalidate || (!fresh && seeds)))) return -EINVAL;
 		if (!getuid() || getuid() != geteuid() || !getgid() || getgid() != getegid()) return -EPERM;
@@ -563,6 +565,7 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 		if (configuration.writableReporting) {
 			const auto& selection = *configuration.writableReporting;
 			if (!configuration.writableFileNumbers || !selection.valid()) return -EINVAL;
+			if (!writablePins) return -ENODATA;
 			int error = reserveGuestDevice(selection.device, state->guestNamespaceReservation);
 			if (error) return error;
 		}
@@ -609,6 +612,19 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 		state->nodes.emplace(rootNode->key, rootNode); Paths paths{{"", rootNode->key}};
 		std::vector<Edge> edges; error = state->scan(rootNode, "", 0, state->nodes, paths, edges); if (error) return error;
 		std::sort(edges.begin(), edges.end());
+		if (writablePins) {
+			if (writablePins->size() != paths.size()) return -ENODATA;
+			for (const auto& path : paths) {
+				auto pin = writablePins->find(path.first);
+				if (pin == writablePins->end() || !pin->second) return -ENODATA;
+				Key expected; uint64_t mount;
+				error = captureKey(pin->second->descriptor(), configuration.volume, configuration.generation,
+					configuration.handleProfile, expected, mount);
+				if (error) return error;
+				if (mount != state->mountId) return -EXDEV;
+				if (expected != path.second) return -ESTALE;
+			}
+		}
 		std::map<Key, Metadata> metadata;
 		if (seeds) {
 			if (seeds->size() != paths.size() || seeds->empty()) return -ENODATA;
@@ -722,16 +738,18 @@ int FilesystemAuthority::constructImmutableBound(const Snapshot& snapshot, uint6
 }
 
 int FilesystemAuthority::seedDevelopment(int root, int stage, int store, const ComponentVolume& volume,
-	const std::vector<ExplicitSeed>& seeds, std::shared_ptr<Faults> faults, FilesystemAuthority& output) {
+	const std::vector<ExplicitSeed>& seeds, std::shared_ptr<Faults> faults, FilesystemAuthority& output,
+	const WritableObjectPins* pins) {
 	if (output._state && output._state->phase != ComponentState::Closed) return -EBUSY;
-	std::shared_ptr<AuthorityState> state; int error = construct(root, stage, store, volume, true, &seeds, std::move(faults), state);
+	std::shared_ptr<AuthorityState> state; int error = construct(root, stage, store, volume, true, &seeds, std::move(faults), state, nullptr, {}, {}, pins);
 	if (!error) output._state = std::move(state);
 	return error;
 }
 int FilesystemAuthority::resumeDevelopment(int root, int stage, int store, const ComponentVolume& volume,
-	std::shared_ptr<Faults> faults, FilesystemAuthority& output) {
+	std::shared_ptr<Faults> faults, FilesystemAuthority& output,
+	const WritableObjectPins* pins) {
 	if (output._state && output._state->phase != ComponentState::Closed) return -EBUSY;
-	std::shared_ptr<AuthorityState> state; int error = construct(root, stage, store, volume, false, nullptr, std::move(faults), state);
+	std::shared_ptr<AuthorityState> state; int error = construct(root, stage, store, volume, false, nullptr, std::move(faults), state, nullptr, {}, {}, pins);
 	if (!error) output._state = std::move(state);
 	return error;
 }
