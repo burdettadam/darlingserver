@@ -1,12 +1,13 @@
 // Actual ordinary-user file operations and actual kernel opaque handles.
 // No mounts, privilege changes, guest processes or production activation.
 #include "filesystem_authority_support.hpp"
+#include <darlingserver/recorded-stat-projection.hpp>
 #include <sys/wait.h>
 #include <thread>
 using namespace ComponentTest;
 static std::string executable;
 
-static void readonlyGuestDeviceNamespace() {
+static int32_t readonlyGuestDeviceNamespace() {
 	int32_t nativeDevice = 0;
 	for (const char* path : {"/", "/proc", "/dev", "/sys", "/tmp"}) {
 		struct stat value{};
@@ -31,6 +32,7 @@ static void readonlyGuestDeviceNamespace() {
 		}
 	}
 	check(unused > 0, "a noncolliding explicit guest device can be validated without allocation");
+	return unused;
 }
 static void nativeCapability(const std::string& base) {
 	Fixture fixture(base, "native-capability"); fixture.file("regular", "bytes"); fixture.symlink("symlink", "regular");
@@ -163,7 +165,7 @@ static bool backingMatches(const RecordedStatus& recorded, const struct stat& na
 		backing.allocatedBlocks512 == native.st_blocks &&
 		backing.preferredBlockSize == native.st_blksize;
 }
-static void writableFileNumbers(const std::string& base) {
+static void writableFileNumbers(const std::string& base, int32_t device) {
 	Fixture f(base, "numbered"); auto owner = credentials(); auto config = volume();
 	auto seed = metadata(Kind::Regular, 101, 201, 0666);
 	f.file("file", "original", seed); f.alias("file", "alias", seed);
@@ -171,7 +173,18 @@ static void writableFileNumbers(const std::string& base) {
 	FilesystemAuthority a, resumed, denied;
 	auto invalid = config; invalid.readOnly = true;
 	check(f.admit(denied, {}, invalid) == -EINVAL, "read-only volumes reject writable numbering");
+	config.writableReporting = GuestReportingSelection{device, {GuestStatSource::BackingObservation, 0, 7}};
+	invalid = config; invalid.writableFileNumbers = false;
+	check(f.admit(denied, {}, invalid) == -EINVAL, "reporting requires stable writable numbers");
 	okay(f.admit(a, {}, config), "seed numbered volume");
+	check(f.resume(denied, {}, config) == -EBUSY, "reporting reservation excludes a second selection");
+	auto project = [](const RecordedStatus& record) {
+		darling_recorded_path_stat value{};
+		check(recordedPathStat(record, value) == -ENODATA, "writable records stay outside read-only reporting");
+		okay(developmentWritablePathStat(record, value), "project writable observation");
+		check(darling_recorded_path_stat_valid_transport(&value), "valid writable transport");
+		return value;
+	};
 	RecordedReference root, file, alias, fresh;
 	okay(a.root(root), "numbered root");
 	okay(a.open(root, "file", owner, DataAccess::ReadWrite, file), "open numbered object");
@@ -180,6 +193,12 @@ static void writableFileNumbers(const std::string& base) {
 	check(first.writableFileNumber && first.writableFileNumber == status(a, alias).writableFileNumber &&
 		first.writableFileNumber != status(a, root).writableFileNumber && !first.readOnlyGuestIdentity &&
 		!first.readOnlyObjectOrdinal, "aliases share one number without a read-only identity");
+	auto before = project(first);
+	check(before.kind == DARLING_RECORDED_KIND_REGULAR && before.fields.device == device &&
+		before.fields.inode == *first.writableFileNumber && before.fields.links == 2 &&
+		before.fields.uid == 101 && before.fields.gid == 201 && before.fields.permissions == 0666 &&
+		before.fields.generation == 7 && project(status(a, root)).kind == DARLING_RECORDED_KIND_DIRECTORY,
+		"report declared owner and mode with selected device and recorded identity");
 	okay(a.write(file, owner, 0, bytes("updated!")), "update numbered file");
 	okay(a.rename(root, "alias", root, "moved", owner), "rename numbered alias");
 	okay(a.create(root, "kept", owner, Kind::Regular, 0600, "", DataAccess::Read, fresh), "create surviving file");
@@ -187,7 +206,11 @@ static void writableFileNumbers(const std::string& base) {
 	fresh.reset();
 	okay(a.create(root, "extra", owner, Kind::Regular, 0600, "", DataAccess::Read, fresh), "create numbered file");
 	auto extra = status(a, fresh).writableFileNumber;
+	auto moved = project(status(a, alias)).fields;
+	check(moved.inode == before.fields.inode && moved.uid == before.fields.uid && moved.gid == before.fields.gid &&
+		moved.links == 2 && moved.size == 8, "renamed alias retains recorded owner and file number");
 	okay(a.remove(root, "extra", owner, false), "remove numbered file");
+	check(project(status(a, fresh)).fields.links == 0, "held unlinked file reports zero links");
 	check(extra && *extra > maxObjects && status(a, fresh).writableFileNumber == extra &&
 		status(a, alias).writableFileNumber == first.writableFileNumber, "write, rename and unlink retain file numbers");
 	root.reset(); file.reset(); alias.reset(); fresh.reset();
@@ -198,6 +221,7 @@ static void writableFileNumbers(const std::string& base) {
 	okay(resumed.open(root, "moved", owner, DataAccess::Read, file), "resumed alias");
 	okay(resumed.lookup(root, "file", owner, alias), "resumed original");
 	okay(resumed.lookup(root, "kept", owner, fresh), "find surviving file");
+	check(project(status(resumed, file)).fields.inode == before.fields.inode, "report same inode after restart");
 	check(kept && *kept > maxObjects && kept == status(resumed, fresh).writableFileNumber && extra && *kept < *extra,
 		"created file retains its allocation across pruning and restart");
 	fresh.reset();
@@ -208,6 +232,13 @@ static void writableFileNumbers(const std::string& base) {
 		replacement && extra && *replacement > *extra, "restart preserves aliases and never recycles a pruned number");
 	root.reset(); file.reset(); alias.reset(); fresh.reset();
 	okay(resumed.close(), "finish numbered volume");
+	config.writableReporting.reset();
+	okay(f.resume(denied, {}, config), "resume without reporting selection");
+	okay(denied.root(root), "unselected root");
+	check(developmentWritablePathStat(status(denied, root), before) == -ENODATA &&
+		before.kind == DARLING_RECORDED_KIND_REGULAR, "stored numbers alone cannot publish reporting fields");
+	root.reset();
+	okay(denied.close(), "close unselected volume");
 }
 
 static void dataAndLinks(const std::string& base) {
@@ -554,8 +585,8 @@ int main(int argc, char** argv) {
 		"ordinary private-directory invocation"); alarm(60); executable = argv[0];
 	try {
 		if (argc == 3) return resumeChild(argv[2]);
-		readonlyGuestDeviceNamespace(); nativeCapability(argv[1]); admission(argv[1]); permissions(argv[1]); dataAndLinks(argv[1]);
-		writableFileNumbers(argv[1]); creationAndNamespace(argv[1]);
+		auto device = readonlyGuestDeviceNamespace(); nativeCapability(argv[1]); admission(argv[1]); permissions(argv[1]); dataAndLinks(argv[1]);
+		writableFileNumbers(argv[1], device); creationAndNamespace(argv[1]);
 		readonlyOrdinals(argv[1]); readonlyAndForeign(argv[1]); mutationFailures(argv[1]); closeFailures(argv[1]); restartAndExternalMismatch(argv[1]); serialWrites(argv[1]);
 	} catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
 	return finish("filesystem authority actual-native component");

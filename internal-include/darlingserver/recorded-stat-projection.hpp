@@ -7,22 +7,28 @@
 
 namespace DarlingServer::Filesystem {
 
-// Only an authority-produced, explicitly policy-bound read-only status is
-// eligible. This is a trusted internal value projection, not authorization,
-// RPC serialization, a public stat call or a claim of namespace uniqueness.
-inline int recordedStatFields(const RecordedStatus& record, darling_recorded_regular_stat& output) noexcept {
-	if (!record.readOnlyGuestIdentity || !record.readOnlyObjectOrdinal ||
-		!record.readOnlyGuestStatPolicy || !record.backing) return -ENODATA;
-	const auto& identity = *record.readOnlyGuestIdentity;
-	const auto& policy = *record.readOnlyGuestStatPolicy;
+namespace detail {
+inline int projectKind(const RecordedStatus& record, uint32_t& kind) noexcept {
+	switch (record.metadata.kind) {
+	case Records::Kind::Regular: kind = DARLING_RECORDED_KIND_REGULAR; break;
+	case Records::Kind::Directory: kind = DARLING_RECORDED_KIND_DIRECTORY; break;
+	case Records::Kind::Symlink: kind = DARLING_RECORDED_KIND_SYMLINK; break;
+	default: return -EOPNOTSUPP;
+	}
+	return 0;
+}
+
+inline int projectStatFields(const RecordedStatus& record, int32_t device, uint64_t fileId,
+	const GuestStatPolicy& policy, darling_recorded_regular_stat& output) noexcept {
+	if (!record.backing) return -ENODATA;
 	const auto& backing = *record.backing;
-	if (!identity.device || !identity.fileId || identity.fileId != *record.readOnlyObjectOrdinal ||
-		policy.source != ReadonlyGuestStatSource::BackingObservation ||
+	if (!device || !fileId ||
+		policy.source != GuestStatSource::BackingObservation ||
 		backing.allocatedBlocks512 < 0 || backing.preferredBlockSize <= 0) return -EINVAL;
 	darling_recorded_regular_stat candidate{};
 	candidate.present = DARLING_RECORDED_STAT_BASE;
-	candidate.device = identity.device;
-	candidate.inode = identity.fileId;
+	candidate.device = device;
+	candidate.inode = fileId;
 	candidate.links = record.logicalLinks;
 	candidate.size = record.nativeSize;
 	candidate.blocks512 = static_cast<uint64_t>(backing.allocatedBlocks512);
@@ -51,6 +57,19 @@ inline int recordedStatFields(const RecordedStatus& record, darling_recorded_reg
 	output = candidate;
 	return 0;
 }
+}
+// Only an authority-produced, explicitly policy-bound read-only status is
+// eligible. This is a trusted internal value projection, not authorization,
+// RPC serialization, a public stat call or a claim of namespace uniqueness.
+inline int recordedStatFields(const RecordedStatus& record, darling_recorded_regular_stat& output) noexcept {
+	if (!record.readOnlyGuestIdentity || !record.readOnlyObjectOrdinal ||
+		!record.readOnlyGuestStatPolicy || !record.backing) return -ENODATA;
+	const auto& identity = *record.readOnlyGuestIdentity;
+	const auto& policy = *record.readOnlyGuestStatPolicy;
+	if (identity.fileId != *record.readOnlyObjectOrdinal || record.writableFileNumber || record.writableReporting)
+		return -EINVAL;
+	return detail::projectStatFields(record, identity.device, identity.fileId, policy, output);
+}
 inline int recordedRegularStat(const RecordedStatus& record, darling_recorded_regular_stat& output) noexcept {
 	if (record.metadata.kind != Records::Kind::Regular) return -EOPNOTSUPP;
 	return recordedStatFields(record, output);
@@ -63,13 +82,22 @@ inline int recordedPathStat(const RecordedStatus& record, darling_recorded_path_
 	// without changing that refusal precedence for existing callers.
 	if (regularOnly && record.metadata.kind != Records::Kind::Regular) return -EOPNOTSUPP;
 	darling_recorded_path_stat candidate{};
-	switch (record.metadata.kind) {
-	case Records::Kind::Regular: candidate.kind = DARLING_RECORDED_KIND_REGULAR; break;
-	case Records::Kind::Directory: candidate.kind = DARLING_RECORDED_KIND_DIRECTORY; break;
-	case Records::Kind::Symlink: candidate.kind = DARLING_RECORDED_KIND_SYMLINK; break;
-	default: return -EOPNOTSUPP;
-	}
+	if (int error = detail::projectKind(record, candidate.kind); error) return error;
 	if (int error = recordedStatFields(record, candidate.fields); error) return error;
+	output = candidate;
+	return 0;
+}
+// Internal observations only. Writable numbers never qualify a record for
+// the read-only path or grant access to the underlying object.
+inline int developmentWritablePathStat(const RecordedStatus& record, darling_recorded_path_stat& output) noexcept {
+	darling_recorded_path_stat candidate{};
+	if (int error = detail::projectKind(record, candidate.kind); error) return error;
+	if (!record.writableReporting || !record.writableFileNumber || !record.backing) return -ENODATA;
+	const auto& selection = *record.writableReporting;
+	if (record.readOnlyObjectOrdinal || record.readOnlyGuestIdentity || record.readOnlyGuestStatPolicy ||
+		selection.device <= 0) return -EINVAL;
+	if (int error = detail::projectStatFields(record, selection.device, *record.writableFileNumber,
+		selection.policy, candidate.fields); error) return error;
 	output = candidate;
 	return 0;
 }

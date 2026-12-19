@@ -61,6 +61,8 @@ struct ComponentVolume {
 	bool readOnly;
 	Records::NativeHandleProfile handleProfile = Records::NativeHandleProfile::Export;
 	bool writableFileNumbers = false;
+	// Local to this development session. Never inferred from stored numbers.
+	std::optional<GuestReportingSelection> writableReporting = std::nullopt;
 };
 struct ExplicitSeed {
 	std::string path; // Empty is the required root declaration; otherwise exact relative names.
@@ -118,6 +120,7 @@ struct RecordedStatus {
 	std::optional<ReadonlyGuestStatPolicy> readOnlyGuestStatPolicy = std::nullopt;
 	// Local to one development store. No public device or stat projection.
 	std::optional<uint64_t> writableFileNumber = std::nullopt;
+	std::optional<GuestReportingSelection> writableReporting = std::nullopt;
 };
 enum class ComponentState { ActiveDevelopment, Poisoned, Closed };
 enum class CloseStatus { NotAttempted, ReferencesOutstanding, FailedBeforeRename,

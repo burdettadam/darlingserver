@@ -91,10 +91,10 @@ int nativeMountDeviceCollision(int32_t device) {
 	return entries ? 0 : -EINVAL;
 }
 
-// One protected Composefs authority is supported per mount namespace. Linux
+// One reserved reporting authority is supported per mount namespace. Linux
 // owns the lock lifetime: process death releases it without stale registry
-// records or a userspace allocator. The selected number remains installer-authored.
-int reserveReadonlyGuestDevice(int32_t device, FD& output) {
+// records or a userspace allocator. The caller supplies the device number.
+int reserveGuestDevice(int32_t device, FD& output) {
 	if (device <= 0) return -EINVAL;
 	FD reservation(open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC));
 	if (reservation.fd() < 0) return -errno;
@@ -282,9 +282,9 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 	// of the authority record store. Shared by copies of the authority.
 	std::optional<int32_t> readOnlyGuestDevice;
 	std::optional<ReadonlyGuestStatPolicy> readOnlyGuestStatPolicy;
-	// Held for the complete protected read-only authority lifetime. This
+	// Held for the complete reserved reporting lifetime. This
 	// nsfs flock prevents a second selected authority in the same namespace.
-	FD readOnlyGuestNamespaceReservation;
+	FD guestNamespaceReservation;
 	bool issuedReference = false;
 	Snapshot snapshot;
 	Store store;
@@ -560,6 +560,12 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 			(!binding && (captureImagePins || revalidate || (!fresh && seeds)))) return -EINVAL;
 		if (!getuid() || getuid() != geteuid() || !getgid() || getgid() != getegid()) return -EPERM;
 		auto state = std::make_shared<AuthorityState>(); state->configuration = configuration;
+		if (configuration.writableReporting) {
+			const auto& selection = *configuration.writableReporting;
+			if (!configuration.writableFileNumbers || !selection.valid()) return -EINVAL;
+			int error = reserveGuestDevice(selection.device, state->guestNamespaceReservation);
+			if (error) return error;
+		}
 		state->revalidateImage = std::move(revalidate);
 		if (state->revalidateImage) { int error = state->revalidateImage(); if (error) return error; }
 		int error = privateDirectory(root, state->rootDirectory); if (error) return error;
@@ -683,7 +689,7 @@ int FilesystemAuthority::constructImmutableBound(const Snapshot& snapshot, uint6
 		error = confinement(); if (error) return error;
 		FD namespaceReservation;
 		if (reporting) {
-			error = reserveReadonlyGuestDevice(reporting->device, namespaceReservation);
+			error = reserveGuestDevice(reporting->device, namespaceReservation);
 			if (error) return error;
 		}
 		auto state = std::make_shared<AuthorityState>();
@@ -691,7 +697,7 @@ int FilesystemAuthority::constructImmutableBound(const Snapshot& snapshot, uint6
 		if (reporting) {
 			state->readOnlyGuestDevice = reporting->device;
 			state->readOnlyGuestStatPolicy = reporting->policy;
-			state->readOnlyGuestNamespaceReservation = std::move(namespaceReservation);
+			state->guestNamespaceReservation = std::move(namespaceReservation);
 		}
 		state->snapshot = snapshot; state->mountId = mountId;
 		state->openImmutableObject = std::move(openObject);
@@ -819,14 +825,18 @@ NativeWorkOutcome FilesystemAuthority::status(const NativeWorkContext& work,
 			{native.st_mtim.tv_sec, native.st_mtim.tv_nsec},
 			{native.st_ctim.tv_sec, native.st_ctim.tv_nsec},
 			native.st_blocks, native.st_blksize};
-		if (_state->readOnlyGuestStatPolicy) observeBirthTime(descriptor, backing);
+		if (_state->readOnlyGuestStatPolicy || _state->configuration.writableReporting)
+			observeBirthTime(descriptor, backing);
 		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		RecordedStatus candidate{node->key, value.metadata, value.logicalLinks,
 			static_cast<uint64_t>(native.st_size), backing};
+		if (_state->configuration.writableFileNumbers) {
+			candidate.writableFileNumber = value.fileNumber;
+			candidate.writableReporting = _state->configuration.writableReporting;
+		}
 		// Reuse the index in the validated, unchanged canonical read-only
 		// vector under the existing authority lock. No separate identity table
 		// or truncated hash of the opaque key.
-		if (_state->configuration.writableFileNumbers) candidate.writableFileNumber = value.fileNumber;
 		if (_state->configuration.readOnly) {
 			candidate.readOnlyObjectOrdinal =
 				static_cast<uint64_t>(&value - _state->snapshot.records.data()) + 1;
@@ -1564,7 +1574,7 @@ int FilesystemAuthority::close() {
 		if (_state->openImmutableObject) {
 			_state->nodes.clear();
 			_state->openImmutableObject = {}; _state->immutablePayload = {}; _state->immutableConfinement = {};
-			_state->readOnlyGuestNamespaceReservation = FD();
+			_state->guestNamespaceReservation = FD();
 			_state->phase = ComponentState::Closed; _state->closeState = CloseStatus::Confirmed;
 			return 0;
 		}
@@ -1601,6 +1611,7 @@ int FilesystemAuthority::close() {
 		}
 		_state->closeState = CloseStatus::Confirmed;
 		_state->snapshot = std::move(next); _state->phase = ComponentState::Closed;
+		_state->guestNamespaceReservation = FD();
 		_state->nodes.clear(); _state->rootDirectory = FD(); _state->stagingDirectory = FD(); _state->store = Store();
 		_state->imagePins.clear(); _state->revalidateImage = {};
 		return 0;
