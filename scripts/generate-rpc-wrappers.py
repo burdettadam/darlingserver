@@ -1691,6 +1691,13 @@ calls.extend([
 
 ])
 
+# Development-only projection. The Process must already own an explicit
+# numbered writable attachment. An ordinary startup has none.
+calls.append(('development_filesystem_path_stat', [
+    ('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length'),
+    ('final_symlink', 'uint32_t'),
+], list(_typed_stat), BOUNDED_CALL))
+
 validate_calls(calls)
 
 if len(sys.argv) < 5:

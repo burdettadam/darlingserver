@@ -1320,6 +1320,9 @@ void ordinary(const std::string& base, ComponentVolume config) {
 	DevelopmentHandle handle{999, 888, 777}, prior = handle;
 	check(process.developmentFilesystemOpen(thread, "top", DataAccess::Read, false, handle) == -ENXIO && same(handle, prior),
 		"ordinary Process has no managed attachment and preserves output");
+	darling_recorded_path_stat unattached{}; unattached.kind = 93;
+	check(process.developmentFilesystemPathStat(thread, "/top", PathFinalSymlink::Follow, unattached) == -ENXIO &&
+		unattached.kind == 93, "ordinary Process refuses projected path metadata without an attachment");
 	check(process.attachDevelopmentFilesystem(context(authority), 0022) == 0,
 		"explicit caller-owned context attaches without consulting native identity");
 	check(process.attachDevelopmentFilesystem(context(authority), 0077) == -EBUSY,

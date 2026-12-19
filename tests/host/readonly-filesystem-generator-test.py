@@ -69,7 +69,7 @@ def digest(value):
 
 class GeneratorControls(unittest.TestCase):
     def test_incoming_upstream_calls_follow_all_existing_fork_calls(self):
-        self.assertEqual(tuple(call[0] for call in scope['calls'][162:]), appended_names)
+        self.assertEqual(tuple(call[0] for call in scope['calls'][162:162 + len(appended_names)]), appended_names)
         for number, name in enumerate(appended_names, 163):
             self.assertIn(f'dserver_callnum_{name} = {number}U,', header)
         self.assertEqual(scope['wire_type']('bool'), 'dserver_rpc_bool_t')
@@ -78,7 +78,11 @@ class GeneratorControls(unittest.TestCase):
 
     def test_exec_preparation_is_append_only(self):
         calls = scope['calls']
-        self.assertEqual(len(calls), 162 + len(appended_names))
+        self.assertEqual(len(calls), 163 + len(appended_names))
+        self.assertEqual(calls[-1], ('development_filesystem_path_stat', [
+            ('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length'),
+            ('final_symlink', 'uint32_t')], scope['_typed_stat'], scope['BOUNDED_CALL']))
+        self.assertIn(f'dserver_callnum_development_filesystem_path_stat = {len(calls)}U,', header)
         self.assertEqual(digest(json.dumps(calls[:160], separators=(',', ':'))),
                          '31e8118535cb1c06d0142177e768f4e0697645323ae866184745d6640857677b')
         self.assertEqual(calls[160], ('readonly_filesystem_prepare_exec',
@@ -134,7 +138,7 @@ class GeneratorControls(unittest.TestCase):
     def test_previous_schemas_and_call_numbers_unchanged(self):
         # Frozen from server 6cea720693d667e5ec55ab7be7a8c2b06beb0db1.
         calls = scope['calls']
-        self.assertEqual(len(calls), 162 + len(appended_names))
+        self.assertEqual(len(calls), 163 + len(appended_names))
         # Complete enumeration protocol at e93824c is frozen.
         self.assertEqual(digest(json.dumps(calls[:156], separators=(',', ':'))),
             '25a5076bf1a77c4f177238229c2ecf7707de9b1ca0019bd6b880d0ca5259fe9d')
@@ -169,7 +173,7 @@ class GeneratorControls(unittest.TestCase):
         ]
         for expression, flags, count, expected in selections:
             actual = [line for line in re.findall(expression, header, flags)
-                      if 'readonly_filesystem_' not in line and 'native_pipe_create' not in line
+                      if 'readonly_filesystem_' not in line and 'development_filesystem_path_stat' not in line and 'native_pipe_create' not in line
                       and 'exec_startup' not in line]
             actual = [line.replace('dserver_rpc_bool_t', 'bool') for line in actual
                       if not upstream_definition(line)]
@@ -182,7 +186,7 @@ class GeneratorControls(unittest.TestCase):
         self.assertEqual(digest(json.dumps(scope['calls'][:126], separators=(',', ':'))),
             '30b336051d10a65b5f642904f69745efdd9902f22bed2ab345c98bf7f06b4879')
         new_names = ['readonly_filesystem_' + name for name in readonly_names[3:] + directory_names + enumeration_names + query_names] + [
-            'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_regular_stat', 'readonly_filesystem_regular_path_stat', 'readonly_filesystem_path_stat', 'readonly_filesystem_path_stat_dispatch', 'readonly_filesystem_path_stat_cwd', 'readonly_filesystem_cwd', 'readonly_filesystem_open_cwd', 'readonly_filesystem_classify_dispatch', 'readonly_filesystem_classify_owned_pipe', 'readonly_filesystem_read_guest', 'readonly_filesystem_readv_guest', 'readonly_filesystem_prepare_exec', 'exec_startup']
+            'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_regular_stat', 'readonly_filesystem_regular_path_stat', 'readonly_filesystem_path_stat', 'readonly_filesystem_path_stat_dispatch', 'readonly_filesystem_path_stat_cwd', 'readonly_filesystem_cwd', 'readonly_filesystem_open_cwd', 'readonly_filesystem_classify_dispatch', 'readonly_filesystem_classify_owned_pipe', 'readonly_filesystem_read_guest', 'readonly_filesystem_readv_guest', 'readonly_filesystem_prepare_exec', 'exec_startup', 'development_filesystem_path_stat']
         selections = [
             (r'^struct dserver_(?:rpc_)?(?:call|reply)_\w+ \{\n.*?^\};', re.M | re.S, 410,
              '260c673a4dec32c89422f1d5f1acd335ad30f482da3e9326ceac52cf3506751e'),
@@ -353,6 +357,7 @@ class GeneratorControls(unittest.TestCase):
                       if 'native_pipe_create' not in line and 'readonly_filesystem_open_policy' not in line
                       and 'readonly_filesystem_prepare_exec' not in line and 'exec_startup' not in line
                       and 'readonly_filesystem_regular_stat' not in line and 'readonly_filesystem_regular_path_stat' not in line and 'readonly_filesystem_path_stat' not in line and 'readonly_filesystem_cwd' not in line and 'readonly_filesystem_open_cwd' not in line and 'readonly_filesystem_classify_dispatch' not in line and 'readonly_filesystem_classify_owned_pipe' not in line and 'readonly_filesystem_read_guest' not in line and 'readonly_filesystem_readv_guest' not in line
+                      and 'development_filesystem_path_stat' not in line
                       and not any('readonly_filesystem_' + name in line for name in directory_names + enumeration_names + query_names)
                       and not any(re.search(r'\b' + name + r'\b', line) or
                                   re.search(r'\b\w*_' + name + r'(?:_t)?\b', line) for name in fork_names)]
