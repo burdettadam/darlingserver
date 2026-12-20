@@ -1073,22 +1073,6 @@ static int copyIntoPrefix(int prefixFd) {
 	return fcntl(prefixFd, F_DUPFD_CLOEXEC, 0);
 };
 
-// Gives the user their own copy of every directory of the system image, so that the directories of
-// the assembled prefix are theirs. Done once, when the prefix is created.
-static bool mirrorDirectoriesIntoPrefix(int prefixFd, uid_t uid, gid_t gid) {
-	return runAsUser(uid, gid, [prefixFd]() {
-		const std::string& libexec = DarlingServer::Config::libexecPath();
-		int lowerFd = open(libexec.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-		if (lowerFd < 0) {
-			fprintf(stderr, "Cannot open %s: %s\n", libexec.c_str(), strerror(errno));
-			return false;
-		}
-		DarlingServer::PrefixSetup::mirrorDirectories(lowerFd, prefixFd);
-		close(lowerFd);
-		return true;
-	});
-};
-
 // The directories of the system image are mirrored into the prefix when it is created, so that the user owns
 // them and can create files in them (a root-owned directory that only exists in the read-only lower layer
 // refuses the user, also as the guest's root). A newer Darling can bring directories the prefix has never
@@ -1155,16 +1139,32 @@ static bool prefixMirrorIsCurrent(int prefixFd, const std::string& identity, uid
 	return length > 0 && identity == std::string(buffer, length);
 };
 
-static void recordPrefixMirror(int prefixFd, const std::string& identity, uid_t uid, gid_t gid) {
-	runAsUser(uid, gid, [prefixFd, &identity]() {
+static bool mirrorDirectoriesIntoPrefix(int prefixFd, uid_t uid, gid_t gid, const std::string* identity) {
+	return runAsUser(uid, gid, [prefixFd, identity]() {
+		const std::string& libexec = DarlingServer::Config::libexecPath();
+		int lowerFd = open(libexec.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		if (lowerFd < 0) {
+			fprintf(stderr, "Cannot open %s: %s\n", libexec.c_str(), strerror(errno));
+			return false;
+		}
+		bool complete = DarlingServer::PrefixSetup::mirrorDirectories(lowerFd, prefixFd);
+		close(lowerFd);
+
+		// Keep first launch best-effort. Only a complete walk may suppress the
+		// next refresh, and the stamp is written by the same unprivileged child.
+		if (!complete || !identity) {
+			return true;
+		}
 		int fd = openat(prefixFd, mirrorStampFileName, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
 		if (fd < 0) {
 			fprintf(stderr, "Cannot record the mirroring of the prefix's directories: %s\n", strerror(errno));
-			return false;
+			return true;
 		}
-		bool ok = write(fd, identity.data(), identity.size()) == (ssize_t) identity.size();
+		if (write(fd, identity->data(), identity->size()) != (ssize_t) identity->size()) {
+			fprintf(stderr, "Incomplete write of the prefix mirror stamp\n");
+		}
 		close(fd);
-		return ok;
+		return true;
 	});
 };
 
@@ -1447,13 +1447,11 @@ int main(int argc, char** argv) {
 			fprintf(stderr, "The Darling image has changed: updating the directories of the prefix\n");
 		}
 		if (fix_permissions || imageChanged) {
-			if (!mirrorDirectoriesIntoPrefix(prefixFd, userUID, userGID)) {
+			if (!mirrorDirectoriesIntoPrefix(prefixFd, userUID, userGID, known ? &identity : nullptr)) {
 				fprintf(stderr, "Cannot create the prefix's directories\n");
 				if (fix_permissions) {
 					exit(1);
 				}
-			} else if (known) {
-				recordPrefixMirror(prefixFd, identity, userUID, userGID);
 			}
 		}
 	}

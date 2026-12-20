@@ -121,48 +121,61 @@ std::string procFdPath(int fd) {
 	return "/proc/self/fd/" + std::to_string(fd);
 }
 
-void mirrorBelow(int lowerFd, int upperFd, const std::string& path) {
+bool mirrorBelow(int lowerFd, int upperFd, const std::string& path) {
 	DirList lower(lowerFd);
 	if (!lower.ok()) {
-		failed("read", path.empty() ? std::string("the lower directory") : path);
-		return;
+		return failed("read", path.empty() ? std::string("the lower directory") : path);
 	}
 
+	bool complete = true;
 	while (const char* name = lower.next()) {
 		std::string childPath = join(path, name);
 		struct stat from;
-		if (fstatat(lower.fd(), name, &from, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(from.st_mode)) {
+		if (fstatat(lower.fd(), name, &from, AT_SYMLINK_NOFOLLOW) != 0) {
+			complete = failed("inspect", childPath);
+			continue;
+		}
+		if (!S_ISDIR(from.st_mode)) {
 			continue;
 		}
 
 		bool created = mkdirat(upperFd, name, 0700) == 0;
 		if (!created && errno != EEXIST) {
-			failed("create", childPath);
+			complete = failed("create", childPath);
 			continue;
 		}
 
 		// Whatever is there now, only a real directory is entered.
 		Fd upper(openat(upperFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
 		if (!upper.ok()) {
-			if (!changedMeanwhile(errno)) {
-				failed("open", childPath);
+			// A pre-existing non-directory (including a link) masks this subtree.
+			if (created || (errno != ENOTDIR && errno != ELOOP)) {
+				complete = failed("open", childPath);
 			}
 			continue;
 		}
 		Fd lowerChild(openat(lower.fd(), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
 		if (lowerChild.ok()) {
-			mirrorBelow(lowerChild.get(), upper.get(), childPath);
+			if (!mirrorBelow(lowerChild.get(), upper.get(), childPath)) {
+				complete = false;
+			}
+		} else if (errno != EACCES) {
+			// An unreadable lower subtree is intentionally skipped as this user.
+			complete = failed("read", childPath);
 		}
 
 		// After the subdirectories, as the lower mode may not let the user create them.
 		struct stat now;
-		if (created && fstat(upper.get(), &now) == 0 && now.st_uid == geteuid() && fchmod(upper.get(), from.st_mode & ALLPERMS) != 0) {
-			failed("set the permissions of", childPath);
+		if (created && fstat(upper.get(), &now) != 0) {
+			complete = failed("inspect", childPath);
+		} else if (created && now.st_uid == geteuid() && fchmod(upper.get(), from.st_mode & ALLPERMS) != 0) {
+			complete = failed("set the permissions of", childPath);
 		}
 	}
 	if (errno != 0) {
-		failed("read", path);
+		return failed("read", path);
 	}
+	return complete;
 }
 
 // Only copies created in this traversal may supply a hard link. Pin the copy
@@ -654,8 +667,8 @@ bool privateRootDirAcceptable(const struct stat& st) {
 	return S_ISDIR(st.st_mode) && st.st_uid == 0 && !(st.st_mode & (S_IRWXG | S_IRWXO));
 }
 
-void mirrorDirectories(int lowerFd, int upperFd) {
-	mirrorBelow(lowerFd, upperFd, "");
+bool mirrorDirectories(int lowerFd, int upperFd) {
+	return mirrorBelow(lowerFd, upperFd, "");
 }
 
 bool copyTree(int lowerFd, int upperFd, bool giveLowerOwners) {

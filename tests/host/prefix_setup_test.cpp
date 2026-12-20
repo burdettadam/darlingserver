@@ -196,7 +196,7 @@ static void testMirror() {
 	mkdirs("m/upper/sub", 0700);
 
 	int lower = openDir("m/lower"), upper = openDir("m/upper");
-	mirrorDirectories(lower, upper);
+	CHECK(mirrorDirectories(lower, upper), "existing upper links mask lower directories without failing the walk");
 	close(lower);
 	close(upper);
 
@@ -208,6 +208,28 @@ static void testMirror() {
 	outsideUntouched("m/outside", "mirroring does not follow a link in the user's tree");
 	chmod(at("m/upper/ro").c_str(), 0755);
 	chmod(at("m/lower/ro").c_str(), 0755);
+}
+
+static void testMirrorRetry() {
+	mkdirs("retry");
+	mkdirs("retry/lower");
+	mkdirs("retry/lower/locked");
+	mkdirs("retry/lower/locked/nested", 0750);
+	mkdirs("retry/lower/sibling");
+	mkdirs("retry/upper");
+	mkdirs("retry/upper/locked", 0555);
+	int lower = openDir("retry/lower"), upper = openDir("retry/upper");
+	if (geteuid() != 0) {
+		CHECK(!mirrorDirectories(lower, upper), "a nested creation failure prevents recording a complete refresh");
+		CHECK(!exists("retry/upper/locked/nested") && modeOf("retry/upper/locked") == 0555,
+			"the walk does not change an existing directory to make it writable");
+		CHECK(exists("retry/upper/sibling"), "a failed subtree does not prevent mirroring its sibling");
+	}
+	CHECK(chmod(at("retry/upper/locked").c_str(), 0755) == 0, "restore fixture access before retry");
+	CHECK(mirrorDirectories(lower, upper), "retry completes after access is restored");
+	CHECK(modeOf("retry/upper/locked/nested") == 0750, "retry creates the missing directory with its lower mode");
+	close(lower);
+	close(upper);
 }
 
 static void testCopy() {
@@ -530,6 +552,7 @@ int main(int argc, char** argv) {
 	testSplitPath();
 	testDirChecks();
 	testMirror();
+	testMirrorRetry();
 	testCopy();
 	testCopyWithoutOwners();
 	testCopiedLinks();
