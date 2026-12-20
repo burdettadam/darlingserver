@@ -5,7 +5,7 @@
 #include <darlingserver/thread.hpp>
 #include <darlingserver/server.hpp>
 #include <darlingserver/startup-filesystem.hpp>
-#include <darlingserver/development-declarations.hpp>
+#include <darlingserver/development-copy.hpp>
 #include <fcntl.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -25,8 +25,6 @@ int fixture(PathContext& context) {
 	if (mount.fd() < 0) return -errno;
 	FD base(openat(mount.fd(), "stat-fixture", directory));
 	if (base.fd() < 0) return -errno;
-	FD root(openat(base.fd(), "data", directory));
-	if (root.fd() < 0) return -errno;
 	FD stage(openat(base.fd(), "stage", directory));
 	if (stage.fd() < 0) return -errno;
 	FD store(openat(base.fd(), "store", directory));
@@ -61,15 +59,24 @@ int fixture(PathContext& context) {
 		{"source", file}, {"alias", file},
 		{"sudoers", {Records::Kind::Regular, 0, 0, 0440, 1}}
 	};
-	WritableObjectPins pins;
+	FD lower(openat(trial.fd(), "stat-input", directory));
+	if (lower.fd() < 0) return -errno;
+	FD data(openat(lower.fd(), "data", directory));
+	if (data.fd() < 0) return -errno;
+	WritableObjectPins source, pins;
 	for (const auto& seed : expected.seeds) {
 		const int flags = seed.path.empty() ? directory : O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC;
-		FD fd(openat(root.fd(), seed.path.empty() ? "." : seed.path.c_str(), flags));
+		FD fd(openat(data.fd(), seed.path.empty() ? "." : seed.path.c_str(), flags));
 		if (fd.fd() < 0) return -errno;
 		auto pin = std::make_shared<Object>();
 		if (int error = Object::pin(fd.fd(), *pin)) return error;
-		pins.emplace(seed.path, std::move(pin));
+		source.emplace(seed.path, std::move(pin));
 	}
+	InstallationDeclarations original;
+	if (int error = InstallationDeclarations::snapshotAt(lower.fd(), catalog.fd(), original)) return error;
+	if (int error = copyDeclaredDevelopment(base.fd(), "data", volume, expected, original, source, pins)) return error;
+	FD root(openat(base.fd(), "data", directory));
+	if (root.fd() < 0) return -errno;
 	FilesystemAuthority authority;
 	InstallationDeclarations input;
 	if (int error = InstallationDeclarations::snapshotAt(base.fd(), catalog.fd(), input)) return error;
