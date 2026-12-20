@@ -1081,7 +1081,6 @@ static int copyIntoPrefix(int prefixFd) {
 // the top levels of the image. Adding or removing a directory changes its parent's modification time, so
 // this finds every change that creates something in the top levels, without walking the whole image; one
 // deeper than the levels examined is only found together with a change above it.
-static const char mirrorStampFileName[] = ".darling-image-mirror";
 static const int mirrorStampDepth = 4;
 
 static void measureImage(int dirFd, int depth, long long& newest, size_t& count) {
@@ -1128,7 +1127,7 @@ static bool imageIdentity(std::string& identity) {
 };
 
 static bool prefixMirrorIsCurrent(int prefixFd, const std::string& identity, uid_t uid, gid_t gid) {
-	int fd = openAsUser(prefixFd, mirrorStampFileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, uid, gid);
+	int fd = openAsUser(prefixFd, DarlingServer::PrefixSetup::mirrorStampFileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, uid, gid);
 	if (fd < 0) {
 		return false;
 	}
@@ -1147,23 +1146,10 @@ static bool mirrorDirectoriesIntoPrefix(int prefixFd, uid_t uid, gid_t gid, cons
 			fprintf(stderr, "Cannot open %s: %s\n", libexec.c_str(), strerror(errno));
 			return false;
 		}
-		bool complete = DarlingServer::PrefixSetup::mirrorDirectories(lowerFd, prefixFd);
+		// Keep first launch best-effort. The walker records a successful
+		// refresh itself, leaving incomplete updates eligible for retry.
+		DarlingServer::PrefixSetup::mirrorDirectories(lowerFd, prefixFd, identity);
 		close(lowerFd);
-
-		// Keep first launch best-effort. Only a complete walk may suppress the
-		// next refresh, and the stamp is written by the same unprivileged child.
-		if (!complete || !identity) {
-			return true;
-		}
-		int fd = openat(prefixFd, mirrorStampFileName, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
-		if (fd < 0) {
-			fprintf(stderr, "Cannot record the mirroring of the prefix's directories: %s\n", strerror(errno));
-			return true;
-		}
-		if (write(fd, identity->data(), identity->size()) != (ssize_t) identity->size()) {
-			fprintf(stderr, "Incomplete write of the prefix mirror stamp\n");
-		}
-		close(fd);
 		return true;
 	});
 };

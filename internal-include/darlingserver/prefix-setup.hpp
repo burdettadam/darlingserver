@@ -58,8 +58,10 @@ namespace DarlingServer::PrefixSetup {
 	// in the upper tree is followed if it is not a real directory. Run as the user, this makes the
 	// directories of the assembled prefix the user's, without root changing any owner. Continue
 	// with siblings on errors, but return false so startup can retry an incomplete refresh.
-	// This result is only for the image refresh stamp. It does not certify ownership.
-	bool mirrorDirectories(int lowerFd, int upperFd);
+	// Supply the image identity to record it after a complete walk. Neither the
+	// return value nor the user-owned refresh stamp certifies guest ownership.
+	inline constexpr char mirrorStampFileName[] = ".darling-image-mirror";
+	bool mirrorDirectories(int lowerFd, int upperFd, const std::string* identity = nullptr);
 
 	// Copies the tree below lowerFd into upperFd (the copy mode). A file or symbolic link replaces an
 	// older one of the same kind, gets the attributes of the lower one when both have the same

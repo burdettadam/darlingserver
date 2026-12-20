@@ -219,14 +219,19 @@ static void testMirrorRetry() {
 	mkdirs("retry/upper");
 	mkdirs("retry/upper/locked", 0555);
 	int lower = openDir("retry/lower"), upper = openDir("retry/upper");
+	const std::string identity = "updated\n";
+	const std::string stamp = "retry/upper/.darling-image-mirror";
+	writeFile(stamp, "old\n", 0644, 1000);
 	if (geteuid() != 0) {
-		CHECK(!mirrorDirectories(lower, upper), "a nested creation failure prevents recording a complete refresh");
+		CHECK(!mirrorDirectories(lower, upper, &identity), "a nested creation failure prevents recording a complete refresh");
+		CHECK(readFile(stamp) == "old\n", "an incomplete walk leaves the old image stamp untouched");
 		CHECK(!exists("retry/upper/locked/nested") && modeOf("retry/upper/locked") == 0555,
 			"the walk does not change an existing directory to make it writable");
 		CHECK(exists("retry/upper/sibling"), "a failed subtree does not prevent mirroring its sibling");
 	}
 	CHECK(chmod(at("retry/upper/locked").c_str(), 0755) == 0, "restore fixture access before retry");
-	CHECK(mirrorDirectories(lower, upper), "retry completes after access is restored");
+	CHECK(mirrorDirectories(lower, upper, &identity), "retry completes after access is restored");
+	CHECK(readFile(stamp) == identity, "the complete retry records the updated image stamp");
 	CHECK(modeOf("retry/upper/locked/nested") == 0750, "retry creates the missing directory with its lower mode");
 	close(lower);
 	close(upper);

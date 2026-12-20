@@ -667,8 +667,24 @@ bool privateRootDirAcceptable(const struct stat& st) {
 	return S_ISDIR(st.st_mode) && st.st_uid == 0 && !(st.st_mode & (S_IRWXG | S_IRWXO));
 }
 
-bool mirrorDirectories(int lowerFd, int upperFd) {
-	return mirrorBelow(lowerFd, upperFd, "");
+bool mirrorDirectories(int lowerFd, int upperFd, const std::string* identity) {
+	if (!mirrorBelow(lowerFd, upperFd, "")) {
+		return false;
+	}
+	if (!identity) {
+		return true;
+	}
+	int fd = openat(upperFd, mirrorStampFileName, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+	if (fd < 0) {
+		fprintf(stderr, "Cannot record the mirroring of the prefix's directories: %s\n", strerror(errno));
+		return false;
+	}
+	bool written = write(fd, identity->data(), identity->size()) == (ssize_t) identity->size();
+	if (close(fd) != 0 || !written) {
+		fprintf(stderr, "Incomplete write of the prefix mirror stamp\n");
+		return false;
+	}
+	return true;
 }
 
 bool copyTree(int lowerFd, int upperFd, bool giveLowerOwners) {
