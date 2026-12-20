@@ -166,6 +166,51 @@ static bool backingMatches(const RecordedStatus& recorded, const struct stat& na
 		backing.allocatedBlocks512 == native.st_blocks &&
 		backing.preferredBlockSize == native.st_blksize;
 }
+static void restartOwners(const std::string& base, int32_t device) {
+	Fixture f(base, "restart-owners", metadata(Kind::Directory, 0, 0, 0755));
+	f.file("config", "data", metadata(Kind::Regular, 0, 0, 0644));
+	f.dir("home", metadata(Kind::Directory, 60010, 60020, 0700));
+	auto config = volume();
+	config.writableFileNumbers = true;
+	config.writableReporting = GuestReportingSelection{device, {GuestStatSource::BackingObservation, 0, 0}};
+	WritableObjectPins pins;
+	for (const auto& item : f.seed)
+		pins[item.path] = retainObject(f.root.fd(), item.path.empty() ? "." : item.path.c_str());
+	FilesystemAuthority a;
+	okay(FilesystemAuthority::seedDevelopment(f.root.fd(), f.stage.fd(), f.store.fd(), config, f.seed, {}, a, &pins), "seed private tree");
+	okay(a.close(), "checkpoint private tree");
+	auto expected = f.seed;
+	auto resume = [&](const WritableObjectPins* retained) {
+		return FilesystemAuthority::resumeDevelopment(f.root.fd(), f.stage.fd(), f.store.fd(), config, {}, a, retained, &expected);
+	};
+	check(resume(nullptr) == -EINVAL, "expectations cannot replace object pins");
+	expected[1].metadata.uid = getuid();
+	check(resume(&pins) == -ESTALE, "native file owner cannot replace persisted guest owner");
+	expected = f.seed;
+	expected[2].metadata.gid++;
+	check(resume(&pins) == -ESTALE, "wrong home group rejects restart");
+	expected = f.seed;
+	expected[1].metadata.contentRevision++;
+	check(resume(&pins) == -ESTALE, "wrong file revision rejects restart");
+	expected = f.seed;
+	expected[2].metadata.mode = 0755;
+	check(resume(&pins) == -ESTALE, "wrong home mode rejects restart");
+	expected = f.seed;
+	expected.pop_back();
+	check(resume(&pins) == -ENODATA, "partial inventory rejects restart");
+	expected = f.seed;
+	std::swap(expected.front(), expected.back());
+	okay(resume(&pins), "retry exact inventory in different order");
+	RecordedReference root, home;
+	okay(a.root(root), "resumed private tree");
+	okay(a.lookup(root, "home", credentials(), home), "resumed home");
+	auto owner = status(a, home).metadata;
+	struct stat native{};
+	require(fstatat(f.root.fd(), "home", &native, AT_SYMLINK_NOFOLLOW) == 0, "native home");
+	check(owner.uid == 60010 && owner.gid == 60020 && owner.mode == 0700 &&
+		native.st_uid == getuid() && native.st_gid == getgid(), "guest owner survives without native ownership changes");
+	home.reset(); root.reset(); okay(a.close(), "close checked restart");
+}
 static void writableFileNumbers(const std::string& base, int32_t device) {
 	Fixture f(base, "numbered"); auto owner = credentials(); auto config = volume();
 	// Same declared lower owner and ordinary write as the guest copy-up gate.
@@ -667,7 +712,7 @@ int main(int argc, char** argv) {
 	try {
 		if (argc == 3) return resumeChild(argv[2]);
 		auto device = readonlyGuestDeviceNamespace(); nativeCapability(argv[1]); admission(argv[1]); permissions(argv[1]); dataAndLinks(argv[1]);
-		writableFileNumbers(argv[1], device); splitWritableAlias(argv[1]); creationAndNamespace(argv[1]);
+		restartOwners(argv[1], device); writableFileNumbers(argv[1], device); splitWritableAlias(argv[1]); creationAndNamespace(argv[1]);
 		readonlyOrdinals(argv[1]); readonlyAndForeign(argv[1]); mutationFailures(argv[1]); closeFailures(argv[1]); restartAndExternalMismatch(argv[1]); serialWrites(argv[1]);
 	} catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
 	return finish("filesystem authority actual-native component");

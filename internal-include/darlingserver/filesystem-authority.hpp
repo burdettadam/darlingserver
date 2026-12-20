@@ -204,9 +204,11 @@ public:
 		const ComponentVolume& volume, const std::vector<ExplicitSeed>& seed,
 		std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output,
 		const WritableObjectPins* pins = nullptr);
+	// For a pinned writable tree, expected may require an exact current
+	// inventory (including content revisions). It can only veto a resume.
 	static int resumeDevelopment(int borrowedRoot, int borrowedPrivateStage, int borrowedStore,
 		const ComponentVolume& volume, std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output,
-		const WritableObjectPins* pins = nullptr);
+		const WritableObjectPins* pins = nullptr, const std::vector<ExplicitSeed>* expected = nullptr);
 	// Read-only development join. The exact root and declarations
 	// come from one retained published input; no alternate root is accepted.
 	// A production generation cannot use these routes. Resume requires a clean

@@ -578,7 +578,7 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 			(configuration.readOnly && configuration.writableFileNumbers)) return -EINVAL;
 		if (writablePins && !configuration.writableReporting) return -EINVAL;
 		if ((fresh && !seeds) || (binding && (!seeds || !configuration.readOnly || !captureImagePins || !revalidate)) ||
-			(!binding && (captureImagePins || revalidate || (!fresh && seeds)))) return -EINVAL;
+			(!binding && (captureImagePins || revalidate || (!fresh && seeds && !writablePins)))) return -EINVAL;
 		if (!getuid() || getuid() != geteuid() || !getgid() || getgid() != getegid()) return -EPERM;
 		auto state = std::make_shared<AuthorityState>(); state->configuration = configuration;
 		if (configuration.writableReporting) {
@@ -766,9 +766,9 @@ int FilesystemAuthority::seedDevelopment(int root, int stage, int store, const C
 }
 int FilesystemAuthority::resumeDevelopment(int root, int stage, int store, const ComponentVolume& volume,
 	std::shared_ptr<Faults> faults, FilesystemAuthority& output,
-	const WritableObjectPins* pins) {
+	const WritableObjectPins* pins, const std::vector<ExplicitSeed>* expected) {
 	if (output._state && output._state->phase != ComponentState::Closed) return -EBUSY;
-	std::shared_ptr<AuthorityState> state; int error = construct(root, stage, store, volume, false, nullptr, std::move(faults), state, nullptr, {}, {}, pins);
+	std::shared_ptr<AuthorityState> state; int error = construct(root, stage, store, volume, false, expected, std::move(faults), state, nullptr, {}, {}, pins);
 	if (!error) output._state = std::move(state);
 	return error;
 }
