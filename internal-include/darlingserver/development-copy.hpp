@@ -9,10 +9,16 @@
 
 namespace DarlingServer::Filesystem {
 
-// Rebuild readable pins after process restart. Requiring private modes here
-// complements the authority's independent key, namespace and metadata checks.
-// The tree must be quiescent. No pin is returned for a partial walk.
-inline int pinPrivateDevelopment(int root, const DevelopmentDeclarations& expected, WritableObjectPins& output) {
+// Walk a quiescent tree one descriptor at a time. No pins escape a partial walk.
+enum class DevelopmentTree { Private, ReadOnlyInput };
+
+inline int pinDevelopmentTree(int root, const DevelopmentDeclarations& expected,
+		WritableObjectPins& output, DevelopmentTree tree) {
+	const bool input = tree == DevelopmentTree::ReadOnlyInput;
+	const uid_t owner = input ? 0 : getuid();
+	const gid_t group = input ? 0 : getgid();
+	const mode_t directoryMode = S_IFDIR | (input ? 0555 : 0700);
+	const mode_t fileMode = S_IFREG | (input ? 0444 : 0600);
 	if (!output.empty() || expected.seeds.empty() || expected.seeds.size() > InstallationDeclarations::maxEntries)
 		return -EINVAL;
 	try {
@@ -35,8 +41,8 @@ inline int pinPrivateDevelopment(int root, const DevelopmentDeclarations& expect
 			}
 			struct stat before{};
 			if (fstatat(parent, leaf.c_str(), &before, AT_SYMLINK_NOFOLLOW)) return -errno;
-			if (before.st_uid != getuid() || before.st_gid != getgid() ||
-				before.st_mode != (directory ? (S_IFDIR | 0700) : (S_IFREG | 0600))) return -EPERM;
+			if (before.st_uid != owner || before.st_gid != group ||
+				before.st_mode != (directory ? directoryMode : fileMode)) return -EPERM;
 			FD fd(openat(parent, leaf.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW |
 				(directory ? O_DIRECTORY : 0)));
 			if (fd.fd() < 0) return -errno;
@@ -52,6 +58,10 @@ inline int pinPrivateDevelopment(int root, const DevelopmentDeclarations& expect
 		output.swap(pins);
 		return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+inline int pinPrivateDevelopment(int root, const DevelopmentDeclarations& expected, WritableObjectPins& output) {
+	return pinDevelopmentTree(root, expected, output, DevelopmentTree::Private);
 }
 
 // Disposable, quiescent development backing only. The caller provides an

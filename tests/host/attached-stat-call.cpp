@@ -54,10 +54,21 @@ int fixture(PathContext& context, bool resume) {
 		pread(receipt.fd(), expected.payloadGeneration.data(), 32, 32) != 32) return -EIO;
 	expected.subtree = "data";
 	expected.regularAliases = {{"alias", "source"}};
+	const Records::Metadata ancestor{Records::Kind::Directory, 0, 0, 0755, 1};
 	expected.seeds = {
 		{"", {Records::Kind::Directory, 60010, 60020, 0755, 1}},
 		{"source", file}, {"alias", file},
-		{"sudoers", {Records::Kind::Regular, 0, 0, 0440, 1}}
+		{"sudoers", {Records::Kind::Regular, 0, 0, 0440, 1}},
+		{"private", ancestor},
+		{"private/etc", ancestor},
+		{"private/var", ancestor},
+		{"private/var/db", ancestor},
+		{"private/var/run", ancestor},
+		{"private/etc/sudoers", {Records::Kind::Regular, 0, 0, 0440, 1}},
+		{"private/etc/sudoers.d", {Records::Kind::Directory, 0, 0, 0750, 1}},
+		{"private/var/db/sudo", {Records::Kind::Directory, 0, 0, 0711, 1}},
+		{"private/var/db/sudo/lectured", {Records::Kind::Directory, 0, 0, 0700, 1}},
+		{"private/var/run/sudo", {Records::Kind::Directory, 0, 0, 0711, 1}}
 	};
 	WritableObjectPins pins;
 	if (!resume) {
@@ -66,14 +77,7 @@ int fixture(PathContext& context, bool resume) {
 		FD data(openat(lower.fd(), "data", directory));
 		if (data.fd() < 0) return -errno;
 		WritableObjectPins source;
-		for (const auto& seed : expected.seeds) {
-			const int flags = seed.path.empty() ? directory : O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC;
-			FD fd(openat(data.fd(), seed.path.empty() ? "." : seed.path.c_str(), flags));
-			if (fd.fd() < 0) return -errno;
-			auto pin = std::make_shared<Object>();
-			if (int error = Object::pin(fd.fd(), *pin)) return error;
-			source.emplace(seed.path, std::move(pin));
-		}
+		if (int error = pinDevelopmentTree(data.fd(), expected, source, DevelopmentTree::ReadOnlyInput)) return error;
 		InstallationDeclarations original;
 		if (int error = InstallationDeclarations::snapshotAt(lower.fd(), catalog.fd(), original)) return error;
 		if (int error = copyDeclaredDevelopment(base.fd(), "data", volume, expected, original, source, pins)) return error;
@@ -156,8 +160,9 @@ int runStatFixture(const std::weak_ptr<Thread>& caller, Phase phase) {
 				DevelopmentHandle handle;
 				if (!code) code = process->developmentFilesystemOpen(thread, "/source", DataAccess::Read, true, handle);
 				if (!code) code = process->developmentFilesystemClose(thread, handle);
-				if (!code) {
-					const int denied = process->developmentFilesystemOpen(thread, "/sudoers", DataAccess::Read, true, handle);
+				for (const char* path : {"/sudoers", "/private/etc/sudoers"}) {
+					if (code) break;
+					const int denied = process->developmentFilesystemOpen(thread, path, DataAccess::Read, true, handle);
 					if (denied != -EACCES) code = denied ? denied : -EIO;
 				}
 			}
