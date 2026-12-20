@@ -8,8 +8,10 @@
 
 namespace DarlingServer::Filesystem {
 
-// A fresh, quiescent private development tree only. The installation snapshot
-// can veto independently supplied seeds, never provide ownership or access.
+// A quiescent private development tree with its original installation contents.
+// After guest edits, resume against a separate current inventory instead.
+// The installation snapshot can veto independently supplied seeds,
+// never provide ownership or access.
 // Regular pins must already be readable. No path reopen or lower/upper match.
 struct DevelopmentDeclarations {
 	std::string subtree;
@@ -19,9 +21,9 @@ struct DevelopmentDeclarations {
 	std::vector<std::vector<std::string>> regularAliases;
 };
 
-inline int seedDeclaredDevelopment(int root, int stage, int store, const ComponentVolume& volume,
+inline int checkDevelopmentDeclarations(const ComponentVolume& volume,
 	const DevelopmentDeclarations& expected, const InstallationDeclarations& input,
-	const WritableObjectPins& pins, FilesystemAuthority& output) {
+	const WritableObjectPins& pins) {
 	if (!volume.writableReporting || !volume.writableFileNumbers || volume.readOnly ||
 		expected.subtree.empty() || input.state() != InstallationDeclarations::State::Snapshot ||
 		!input.generation() || !input.payloadGeneration()) return -EINVAL;
@@ -70,10 +72,24 @@ inline int seedDeclaredDevelopment(int root, int stage, int store, const Compone
 			if (int error = pin->second->metadata(native)) return error;
 			if (native.links != (group ? group->size() : 1)) return -ESTALE;
 		}
-		// The authority independently checks the complete namespace, mount
-		// and opaque keys against these same pins before publishing records.
-		return FilesystemAuthority::seedDevelopment(root, stage, store, volume, expected.seeds, {}, output, &pins);
+		return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+// The authority independently checks the complete namespace, mount and
+// opaque keys against these same pins before publishing records.
+inline int seedDeclaredDevelopment(int root, int stage, int store, const ComponentVolume& volume,
+	const DevelopmentDeclarations& expected, const InstallationDeclarations& input,
+	const WritableObjectPins& pins, FilesystemAuthority& output) {
+	if (int error = checkDevelopmentDeclarations(volume, expected, input, pins)) return error;
+	return FilesystemAuthority::seedDevelopment(root, stage, store, volume, expected.seeds, {}, output, &pins);
+}
+
+inline int resumeDeclaredDevelopment(int root, int stage, int store, const ComponentVolume& volume,
+	const DevelopmentDeclarations& expected, const InstallationDeclarations& input,
+	const WritableObjectPins& pins, FilesystemAuthority& output) {
+	if (int error = checkDevelopmentDeclarations(volume, expected, input, pins)) return error;
+	return FilesystemAuthority::resumeDevelopment(root, stage, store, volume, {}, output, &pins, &expected.seeds);
 }
 }
 #endif

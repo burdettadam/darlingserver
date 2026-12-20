@@ -5,8 +5,11 @@
 #include <darlingserver/thread.hpp>
 #include <darlingserver/server.hpp>
 #include <darlingserver/startup-filesystem.hpp>
+#include <darlingserver/development-declarations.hpp>
 #include <fcntl.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #ifndef DSERVER_TEST_ATTACHED_STAT
 #error Missing matched test RPC definitions
@@ -36,24 +39,45 @@ int fixture(PathContext& context) {
 	volume.writableFileNumbers = true;
 	volume.writableReporting = GuestReportingSelection{INT32_MAX, {GuestStatSource::BackingObservation, 0, 0}};
 	const Records::Metadata file{Records::Kind::Regular, 60010, 60020, 0644, 1};
-	const std::vector<ExplicitSeed> seeds{
+	// Keep the build's receipt outside the writable tree. No guest input
+	// chooses a declaration, a digest or a native descriptor.
+	FD trial(open("/trial", directory));
+	if (trial.fd() < 0) return -errno;
+	FD catalog(openat(trial.fd(), "stat-catalog", directory));
+	if (catalog.fd() < 0) return -errno;
+	FD receipt(openat(trial.fd(), "stat-digests", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+	if (receipt.fd() < 0) return -errno;
+	struct stat metadata{};
+	if (fstat(receipt.fd(), &metadata)) return -errno;
+	if (!S_ISREG(metadata.st_mode) || metadata.st_uid || metadata.st_gid || (metadata.st_mode & 0222) ||
+		metadata.st_nlink != 1 || metadata.st_size != 64) return -EINVAL;
+	DevelopmentDeclarations expected{};
+	if (pread(receipt.fd(), expected.generation.data(), 32, 0) != 32 ||
+		pread(receipt.fd(), expected.payloadGeneration.data(), 32, 32) != 32) return -EIO;
+	expected.subtree = "data";
+	expected.regularAliases = {{"alias", "source"}};
+	expected.seeds = {
 		{"", {Records::Kind::Directory, 60010, 60020, 0755, 1}},
-		{"source", file}, {"alias", file}
+		{"source", file}, {"alias", file},
+		{"sudoers", {Records::Kind::Regular, 0, 0, 0440, 1}}
 	};
 	WritableObjectPins pins;
-	for (const auto& seed : seeds) {
-		FD fd(openat(root.fd(), seed.path.empty() ? "." : seed.path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+	for (const auto& seed : expected.seeds) {
+		const int flags = seed.path.empty() ? directory : O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC;
+		FD fd(openat(root.fd(), seed.path.empty() ? "." : seed.path.c_str(), flags));
 		if (fd.fd() < 0) return -errno;
 		auto pin = std::make_shared<Object>();
 		if (int error = Object::pin(fd.fd(), *pin)) return error;
 		pins.emplace(seed.path, std::move(pin));
 	}
 	FilesystemAuthority authority;
-	if (int error = FilesystemAuthority::seedDevelopment(root.fd(), stage.fd(), store.fd(), volume,
-		seeds, {}, authority, &pins)) return error;
+	InstallationDeclarations input;
+	if (int error = InstallationDeclarations::snapshotAt(base.fd(), catalog.fd(), input)) return error;
+	if (int error = seedDeclaredDevelopment(root.fd(), stage.fd(), store.fd(), volume,
+		expected, input, pins, authority)) return error;
 	if (int error = authority.close()) return error;
-	if (int error = FilesystemAuthority::resumeDevelopment(root.fd(), stage.fd(), store.fd(), volume,
-		{}, authority, &pins, &seeds)) return error;
+	if (int error = resumeDeclaredDevelopment(root.fd(), stage.fd(), store.fd(), volume,
+		expected, input, pins, authority)) return error;
 	return PathContext::create(authority, context);
 }
 }
@@ -88,9 +112,18 @@ int Process::attachStatFixture(const std::shared_ptr<Thread>& thread, const Star
 void Call::TestAttachedStat::processCall() {
 	int code = -ESRCH;
 	try {
-		if (auto thread = _thread.lock())
-			if (auto process = thread->process())
+		if (auto thread = _thread.lock()) {
+			if (auto process = thread->process()) {
 				code = process->attachStatFixture(thread, Server::sharedInstance().startupFilesystem());
+				DevelopmentHandle handle;
+				if (!code) code = process->developmentFilesystemOpen(thread, "/source", DataAccess::Read, true, handle);
+				if (!code) code = process->developmentFilesystemClose(thread, handle);
+				if (!code) {
+					const int denied = process->developmentFilesystemOpen(thread, "/sudoers", DataAccess::Read, true, handle);
+					if (denied != -EACCES) code = denied ? denied : -EIO;
+				}
+			}
+		}
 	} catch (const std::bad_alloc&) { code = -ENOMEM; }
 	catch (...) { code = -EIO; }
 	_sendReply(code > 0 ? -EIO : code);
