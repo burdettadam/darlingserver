@@ -68,6 +68,10 @@ namespace DarlingServer::PrefixSetup {
 	// Never refresh an existing tree or write the eager mirror's stamp.
 	bool mirrorFreshOverlayDirectories(int lowerFd, int upperFd);
 
+	// Retry a partial setup on the same quiescent, unmounted overlay.
+	// Preserve existing upper entries. Never issue an eager mirror stamp.
+	bool resumeOverlayDirectories(int lowerFd, int upperFd);
+
 	// Copies the tree below lowerFd into upperFd (the copy mode). A file or symbolic link replaces an
 	// older one of the same kind, gets the attributes of the lower one when both have the same
 	// modification time, and is left alone when it is newer or of a different kind. A new directory

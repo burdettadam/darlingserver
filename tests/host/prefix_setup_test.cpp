@@ -224,6 +224,18 @@ static void testFreshOverlay() {
 	mkdirs("fresh/lower/added");
 	CHECK(!mirrorFreshOverlayDirectories(lower, upper) && !exists("fresh/upper/added"),
 		"never apply fresh-overlay setup to an existing prefix");
+	CHECK(chmod(at("fresh/upper").c_str(), 0777) == 0 &&
+		!resumeOverlayDirectories(lower, upper) && !exists("fresh/upper/added"),
+		"reject a shared upper on resume");
+	CHECK(chmod(at("fresh/upper").c_str(), 0700) == 0 &&
+		chmod(at("fresh/upper/links").c_str(), 0555) == 0, "prepare partial overlay");
+	mkdirs("fresh/lower/links/nested");
+	CHECK(!resumeOverlayDirectories(lower, upper) && !exists("fresh/upper/links/nested") &&
+		modeOf("fresh/upper/links") == 0555, "resume leaves inaccessible parents unchanged");
+	CHECK(chmod(at("fresh/upper/links").c_str(), 0750) == 0 &&
+		resumeOverlayDirectories(lower, upper) && exists("fresh/upper/links/nested") &&
+		exists("fresh/upper/added") && modeOf("fresh/upper/links") == 0750 &&
+		!exists("fresh/upper/.darling-image-mirror"), "resume completes missing directories without restamping");
 	close(lower);
 	close(upper);
 }

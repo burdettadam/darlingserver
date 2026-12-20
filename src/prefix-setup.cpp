@@ -146,7 +146,9 @@ bool writableOverlayLeaf(int parent, const char* name, const struct stat& from) 
 	return errno == 0;
 }
 
-bool mirrorBelow(int lowerFd, int upperFd, const std::string& path, bool freshOverlay) {
+enum class MirrorMode { Eager, FreshOverlay, ResumeOverlay };
+
+bool mirrorBelow(int lowerFd, int upperFd, const std::string& path, MirrorMode mode) {
 	DirList lower(lowerFd);
 	if (!lower.ok()) {
 		return failed("read", path.empty() ? std::string("the lower directory") : path);
@@ -164,10 +166,18 @@ bool mirrorBelow(int lowerFd, int upperFd, const std::string& path, bool freshOv
 			continue;
 		}
 
-		if (freshOverlay && writableOverlayLeaf(lower.fd(), name, from))
-			continue;
+		if (mode != MirrorMode::Eager && writableOverlayLeaf(lower.fd(), name, from)) {
+			// Only absent entries can inherit the lower owner. On retry, keep
+			// existing upper entries subject to the usual no-follow walk.
+			struct stat existing;
+			if (fstatat(upperFd, name, &existing, AT_SYMLINK_NOFOLLOW) != 0) {
+				if (errno != ENOENT)
+					complete = failed("inspect", childPath);
+				continue;
+			}
+		}
 		bool created = mkdirat(upperFd, name, 0700) == 0;
-		if (!created && (freshOverlay || errno != EEXIST)) {
+		if (!created && (mode == MirrorMode::FreshOverlay || errno != EEXIST)) {
 			complete = failed("create", childPath);
 			continue;
 		}
@@ -183,7 +193,7 @@ bool mirrorBelow(int lowerFd, int upperFd, const std::string& path, bool freshOv
 		}
 		Fd lowerChild(openat(lower.fd(), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
 		if (lowerChild.ok()) {
-			if (!mirrorBelow(lowerChild.get(), upper.get(), childPath, freshOverlay)) {
+			if (!mirrorBelow(lowerChild.get(), upper.get(), childPath, mode)) {
 				complete = false;
 			}
 		} else if (errno != EACCES) {
@@ -694,18 +704,25 @@ bool privateRootDirAcceptable(const struct stat& st) {
 	return S_ISDIR(st.st_mode) && st.st_uid == 0 && !(st.st_mode & (S_IRWXG | S_IRWXO));
 }
 
-bool mirrorFreshOverlayDirectories(int lowerFd, int upperFd) {
+static bool ordinaryOverlayUpper(int upperFd) {
 	struct stat upper;
-	if (!getuid() || getuid() != geteuid() || !getgid() || getgid() != getegid() ||
-		fstat(upperFd, &upper) || upper.st_uid != geteuid() || (upper.st_mode & 0022))
-		return false;
+	return getuid() && getuid() == geteuid() && getgid() && getgid() == getegid() &&
+		!fstat(upperFd, &upper) && S_ISDIR(upper.st_mode) && upper.st_uid == geteuid() && !(upper.st_mode & 0022);
+}
+
+bool mirrorFreshOverlayDirectories(int lowerFd, int upperFd) {
+	if (!ordinaryOverlayUpper(upperFd)) return false;
 	DirList entries(upperFd);
 	if (!entries.ok() || entries.next() || errno != 0) return false;
-	return mirrorBelow(lowerFd, upperFd, "", true);
+	return mirrorBelow(lowerFd, upperFd, "", MirrorMode::FreshOverlay);
+}
+
+bool resumeOverlayDirectories(int lowerFd, int upperFd) {
+	return ordinaryOverlayUpper(upperFd) && mirrorBelow(lowerFd, upperFd, "", MirrorMode::ResumeOverlay);
 }
 
 bool mirrorDirectories(int lowerFd, int upperFd, const std::string* identity) {
-	if (!mirrorBelow(lowerFd, upperFd, "", false)) {
+	if (!mirrorBelow(lowerFd, upperFd, "", MirrorMode::Eager)) {
 		return false;
 	}
 	if (!identity) {
