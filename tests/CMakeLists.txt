@@ -455,6 +455,8 @@ foreach(topic call_peer_uid call_pid_order call_push_reply_pipe call_thread_owne
 	add_dependencies(dserver_${topic}_test dserver_test_call_inc)
 endforeach()
 target_compile_definitions(dserver_call_thread_owner_test PRIVATE CALL_THREAD_PENDING=1)
+# Match run-host.sh for the selected fork check-in fixture only.
+target_compile_definitions(dserver_call_fork_checkin_test PRIVATE DARLING_TEST_FORK_BIRTH=1)
 
 dserver_host_test(arg_parse SOURCES ${host}/arg_parse_test.cpp ${gen}/arg_parse.inc)
 target_compile_definitions(dserver_arg_parse_test PRIVATE ARG_PARSE_INC="${gen}/arg_parse.inc")

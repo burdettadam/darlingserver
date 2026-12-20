@@ -27,8 +27,8 @@
 
 #define DSERVER_CALL_UNMANAGED_FLAG 0x80000000U
 enum : uint32_t { dserver_callnum_fork_checkin = 88, dserver_callnum_fork_checkin_selected = 89, dserver_callnum_checkin = 1, dserver_callnum_dummy = 2, dserver_callnum_host_self_trap = 3, dserver_callnum_sigprocess = 4, dserver_callnum_exec_checkin = 5, dserver_callnum_s2c = 0xdead, dserver_callnum_push_reply = 0xbadca11, dserver_callnum_dbg = 0x80000003U };
-#define DSERVER_VALID_CALLNUM_CASES case dserver_callnum_fork_checkin: case dserver_callnum_fork_checkin_selected: case dserver_callnum_checkin: case dserver_callnum_dummy: case dserver_callnum_sigprocess: case dserver_callnum_exec_checkin: case dserver_callnum_dbg:
-#define DSERVER_CONSTRUCT_CASES CALL_CASE(fork_checkin, ForkCheckinCall) CALL_CASE(fork_checkin_selected, ForkCheckinSelectedCall) CALL_CASE(checkin, CheckinCall) CALL_CASE(dummy, DummyCall) CALL_CASE(sigprocess, SigprocessCall) CALL_CASE(exec_checkin, ExecCheckinCall) CALL_CASE(dbg, DbgCall)
+#define DSERVER_VALID_CALLNUM_CASES case dserver_callnum_fork_checkin: case dserver_callnum_fork_checkin_selected: case dserver_callnum_checkin: case dserver_callnum_dummy: case dserver_callnum_host_self_trap: case dserver_callnum_sigprocess: case dserver_callnum_exec_checkin: case dserver_callnum_dbg:
+#define DSERVER_CONSTRUCT_CASES CALL_CASE(fork_checkin, ForkCheckinCall) CALL_CASE(fork_checkin_selected, ForkCheckinSelectedCall) CALL_CASE(checkin, CheckinCall) CALL_CASE(dummy, DummyCall) CALL_CASE(host_self_trap, HostSelfCall) CALL_CASE(sigprocess, SigprocessCall) CALL_CASE(exec_checkin, ExecCheckinCall) CALL_CASE(dbg, DbgCall)
 
 typedef struct { uint32_t number; pid_t pid; pid_t tid; uint32_t architecture; } dserver_rpc_callhdr_t;
 typedef struct { dserver_rpc_callhdr_t header; struct { int lifetime_listener_pipe; uint64_t stack_hint; bool is_fork; int parent_pid; } body; } dserver_rpc_call_checkin_t;
