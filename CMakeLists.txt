@@ -98,9 +98,17 @@ include_directories(
 )
 
 option(DARLING_TEST_ATTACHED_STAT "Enable the disposable Linux VM stat fixture" OFF)
+option(DARLING_TEST_FORK_BIRTH "Observe ordinary fork birth in a matched development runtime" OFF)
+# The standalone Server build shares the configured SOURCES list. Keep
+# disabled observers out of that list as well as the compiler commands.
+set(server_test_sources "")
 set(stat_fixture_arg)
 if(DARLING_TEST_ATTACHED_STAT)
 	set(stat_fixture_arg --test-attached-stat)
+	list(APPEND server_test_sources tests/host/attached-stat-call.cpp)
+endif()
+if(DARLING_TEST_FORK_BIRTH)
+	list(APPEND server_test_sources src/native-fork-birth.cpp)
 endif()
 add_custom_command(
 	OUTPUT
@@ -127,7 +135,6 @@ add_custom_target(generate_dserver_rpc_wrappers
 		${CMAKE_CURRENT_BINARY_DIR}/src/rpc.c
 )
 
-option(DARLING_TEST_FORK_BIRTH "Observe ordinary fork birth in a matched development runtime" OFF)
 add_executable(darlingserver
 	rpc/rpc-ring-memory.c
 	src/rpc-ring-lane.cpp
@@ -135,8 +142,7 @@ add_executable(darlingserver
 	src/server.cpp
 	src/message.cpp
 	src/call.cpp
-	$<$<BOOL:${DARLING_TEST_ATTACHED_STAT}>:tests/host/attached-stat-call.cpp>
-	$<$<BOOL:${DARLING_TEST_FORK_BIRTH}>:src/native-fork-birth.cpp>
+	${server_test_sources}
 	src/registry.cpp
 	src/logging.cpp
 	src/process.cpp
