@@ -19,7 +19,7 @@ using namespace DarlingServer;
 using namespace DarlingServer::Filesystem;
 
 namespace {
-int fixture(PathContext& context) {
+int fixture(PathContext& context, bool resume) {
 	constexpr int directory = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
 	FD mount(open("/mnt", directory));
 	if (mount.fd() < 0) return -errno;
@@ -59,37 +59,44 @@ int fixture(PathContext& context) {
 		{"source", file}, {"alias", file},
 		{"sudoers", {Records::Kind::Regular, 0, 0, 0440, 1}}
 	};
-	FD lower(openat(trial.fd(), "stat-input", directory));
-	if (lower.fd() < 0) return -errno;
-	FD data(openat(lower.fd(), "data", directory));
-	if (data.fd() < 0) return -errno;
-	WritableObjectPins source, pins;
-	for (const auto& seed : expected.seeds) {
-		const int flags = seed.path.empty() ? directory : O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC;
-		FD fd(openat(data.fd(), seed.path.empty() ? "." : seed.path.c_str(), flags));
-		if (fd.fd() < 0) return -errno;
-		auto pin = std::make_shared<Object>();
-		if (int error = Object::pin(fd.fd(), *pin)) return error;
-		source.emplace(seed.path, std::move(pin));
+	WritableObjectPins pins;
+	if (!resume) {
+		FD lower(openat(trial.fd(), "stat-input", directory));
+		if (lower.fd() < 0) return -errno;
+		FD data(openat(lower.fd(), "data", directory));
+		if (data.fd() < 0) return -errno;
+		WritableObjectPins source;
+		for (const auto& seed : expected.seeds) {
+			const int flags = seed.path.empty() ? directory : O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC;
+			FD fd(openat(data.fd(), seed.path.empty() ? "." : seed.path.c_str(), flags));
+			if (fd.fd() < 0) return -errno;
+			auto pin = std::make_shared<Object>();
+			if (int error = Object::pin(fd.fd(), *pin)) return error;
+			source.emplace(seed.path, std::move(pin));
+		}
+		InstallationDeclarations original;
+		if (int error = InstallationDeclarations::snapshotAt(lower.fd(), catalog.fd(), original)) return error;
+		if (int error = copyDeclaredDevelopment(base.fd(), "data", volume, expected, original, source, pins)) return error;
 	}
-	InstallationDeclarations original;
-	if (int error = InstallationDeclarations::snapshotAt(lower.fd(), catalog.fd(), original)) return error;
-	if (int error = copyDeclaredDevelopment(base.fd(), "data", volume, expected, original, source, pins)) return error;
 	FD root(openat(base.fd(), "data", directory));
 	if (root.fd() < 0) return -errno;
 	FilesystemAuthority authority;
 	InstallationDeclarations input;
 	if (int error = InstallationDeclarations::snapshotAt(base.fd(), catalog.fd(), input)) return error;
-	if (int error = seedDeclaredDevelopment(root.fd(), stage.fd(), store.fd(), volume,
-		expected, input, pins, authority)) return error;
-	if (int error = authority.close()) return error;
+	if (resume) {
+		if (int error = pinPrivateDevelopment(root.fd(), expected, pins)) return error;
+	} else {
+		if (int error = seedDeclaredDevelopment(root.fd(), stage.fd(), store.fd(), volume,
+			expected, input, pins, authority)) return error;
+		if (int error = authority.close()) return error;
+	}
 	if (int error = resumeDeclaredDevelopment(root.fd(), stage.fd(), store.fd(), volume,
 		expected, input, pins, authority)) return error;
 	return PathContext::create(authority, context);
 }
 }
 
-int Process::attachStatFixture(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup) {
+int Process::attachStatFixture(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup, bool resume) {
 	if (startup.source() != StartupFilesystem::Source::Legacy ||
 		getuid() != 1000 || geteuid() != 1000 || getgid() != 1000 || getegid() != 1000 ||
 		prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return -EPERM;
@@ -101,7 +108,7 @@ int Process::attachStatFixture(const std::shared_ptr<Thread>& thread, const Star
 	if (ids.real_uid != 1000 || ids.effective_uid != 1000 || ids.saved_uid != 1000 ||
 		ids.real_gid != 1000 || ids.effective_gid != 1000 || ids.saved_gid != 1000) return -EPERM;
 	PathContext context;
-	if (int error = fixture(context)) return error;
+	if (int error = fixture(context, resume)) return error;
 	std::shared_ptr<ProcessState> candidate;
 	if (int error = ProcessState::prepare(std::move(context), 0022, 1, 0, candidate)) return error;
 	std::unique_lock lock(_rwlock, std::defer_lock);
@@ -116,12 +123,36 @@ int Process::attachStatFixture(const std::shared_ptr<Thread>& thread, const Star
 	return 0;
 }
 
-void Call::TestAttachedStat::processCall() {
+int Process::finishStatFixture(const std::shared_ptr<Thread>& thread) {
+	if (!thread) return -EINVAL;
+	std::shared_ptr<ProcessState> retired;
+	{
+		std::unique_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+		std::lock(lock, threadLock);
+		if (int error = _filesystemAdmissionStatusLocked()) return error;
+		if (!_filesystemThreadMatchesLocked(thread, thread->eternalID()) ||
+			!_execForkCheckinCompleteLocked() || _threads.size() != 1) return -EBUSY;
+		if (!_developmentFilesystem || !_developmentFilesystem->writableReporting) return -ENXIO;
+		if (int error = _detachDevelopmentFilesystemLocked(retired)) return error;
+	}
+	// Release cwd and directory references outside both locks. An outstanding
+	// reference or failed publication must leave the store unconfirmed.
+	auto authority = std::move(retired->authority);
+	retired.reset();
+	return authority.close();
+}
+
+namespace {
+enum class Phase { Seed, Resume, Finish };
+
+int runStatFixture(const std::weak_ptr<Thread>& caller, Phase phase) {
 	int code = -ESRCH;
 	try {
-		if (auto thread = _thread.lock()) {
+		if (auto thread = caller.lock()) {
 			if (auto process = thread->process()) {
-				code = process->attachStatFixture(thread, Server::sharedInstance().startupFilesystem());
+				if (phase == Phase::Finish) return process->finishStatFixture(thread);
+				code = process->attachStatFixture(thread, Server::sharedInstance().startupFilesystem(), phase == Phase::Resume);
 				DevelopmentHandle handle;
 				if (!code) code = process->developmentFilesystemOpen(thread, "/source", DataAccess::Read, true, handle);
 				if (!code) code = process->developmentFilesystemClose(thread, handle);
@@ -133,5 +164,16 @@ void Call::TestAttachedStat::processCall() {
 		}
 	} catch (const std::bad_alloc&) { code = -ENOMEM; }
 	catch (...) { code = -EIO; }
-	_sendReply(code > 0 ? -EIO : code);
+	return code > 0 ? -EIO : code;
+}
+}
+
+void Call::TestAttachedStat::processCall() {
+	_sendReply(runStatFixture(_thread, Phase::Seed));
+}
+void Call::TestResumedStat::processCall() {
+	_sendReply(runStatFixture(_thread, Phase::Resume));
+}
+void Call::TestFinishStat::processCall() {
+	_sendReply(runStatFixture(_thread, Phase::Finish));
 }

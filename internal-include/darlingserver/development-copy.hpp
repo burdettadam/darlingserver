@@ -9,6 +9,51 @@
 
 namespace DarlingServer::Filesystem {
 
+// Rebuild readable pins after process restart. Requiring private modes here
+// complements the authority's independent key, namespace and metadata checks.
+// The tree must be quiescent. No pin is returned for a partial walk.
+inline int pinPrivateDevelopment(int root, const DevelopmentDeclarations& expected, WritableObjectPins& output) {
+	if (!output.empty() || expected.seeds.empty() || expected.seeds.size() > InstallationDeclarations::maxEntries)
+		return -EINVAL;
+	try {
+		std::map<std::string, Records::Kind> ordered;
+		for (const auto& seed : expected.seeds)
+			if (!ordered.emplace(seed.path, seed.metadata.kind).second) return -EINVAL;
+		if (ordered.begin()->first != "" || ordered.begin()->second != Records::Kind::Directory) return -EINVAL;
+		WritableObjectPins pins;
+		for (const auto& [path, kind] : ordered) {
+			const bool directory = kind == Records::Kind::Directory;
+			if (!directory && kind != Records::Kind::Regular) return -EOPNOTSUPP;
+			const auto slash = path.rfind('/');
+			const auto leaf = path.empty() ? "." : path.substr(slash + 1);
+			int parent = root;
+			if (!path.empty()) {
+				if (path.front() == '/' || !Records::validName(leaf)) return -EINVAL;
+				const auto it = pins.find(slash == std::string::npos ? "" : path.substr(0, slash));
+				if (it == pins.end()) return -EINVAL;
+				parent = it->second->descriptor();
+			}
+			struct stat before{};
+			if (fstatat(parent, leaf.c_str(), &before, AT_SYMLINK_NOFOLLOW)) return -errno;
+			if (before.st_uid != getuid() || before.st_gid != getgid() ||
+				before.st_mode != (directory ? (S_IFDIR | 0700) : (S_IFREG | 0600))) return -EPERM;
+			FD fd(openat(parent, leaf.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW |
+				(directory ? O_DIRECTORY : 0)));
+			if (fd.fd() < 0) return -errno;
+			struct stat current{};
+			if (fstat(fd.fd(), &current)) return -errno;
+			if (before.st_dev != current.st_dev || before.st_ino != current.st_ino ||
+				before.st_mode != current.st_mode || before.st_uid != current.st_uid ||
+				before.st_gid != current.st_gid) return -ESTALE;
+			auto pin = std::make_shared<Object>();
+			if (int error = Object::pin(fd.fd(), *pin)) return error;
+			pins.emplace(path, std::move(pin));
+		}
+		output.swap(pins);
+		return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
 // Disposable, quiescent development backing only. The caller provides an
 // exclusive private parent and readable installation pins. On any failure
 // discard the entire scratch tree. Never merge, repair or adopt existing data.

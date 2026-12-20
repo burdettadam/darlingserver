@@ -1701,6 +1701,8 @@ calls.append(('development_filesystem_path_stat', [
 test_attached_stat = sys.argv[5:] == ['--test-attached-stat']
 if test_attached_stat:
 	calls.append(('test_attached_stat', [], []))
+	calls.append(('test_resumed_stat', [], []))
+	calls.append(('test_finish_stat', [], []))
 
 validate_calls(calls)
 

@@ -531,19 +531,21 @@ int DarlingServer::Process::attachDevelopmentFilesystem(PathContext context, uin
 
 int DarlingServer::Process::detachDevelopmentFilesystem() {
 	std::shared_ptr<ProcessState> retired;
-	{
-		std::unique_lock lock(_rwlock);
-		if (!_developmentFilesystem) return -ENXIO;
-		// Startup owns this binding for the Process lifetime. Development
-		// detach/rebind must not discard or replace the selected origin.
-		if (_developmentFilesystem->startupIdentity) return -EOPNOTSUPP;
-		// A selected operation may still use this exact session. Never replace
-		// its table/context while it is outside the Process lock.
-		if (_developmentFilesystem.use_count() != 1) return -EBUSY;
-		for (const auto& entry : _developmentFilesystem->handles)
-			if (entry.serial != 0) return -EBUSY;
-		retired.swap(_developmentFilesystem);
-	}
+	std::unique_lock lock(_rwlock);
+	return _detachDevelopmentFilesystemLocked(retired);
+}
+
+int DarlingServer::Process::_detachDevelopmentFilesystemLocked(std::shared_ptr<ProcessState>& retired) {
+	if (!_developmentFilesystem) return -ENXIO;
+	// Startup owns this binding for the Process lifetime. Development
+	// detach/rebind must not discard or replace the selected origin.
+	if (_developmentFilesystem->startupIdentity) return -EOPNOTSUPP;
+	// A selected operation may still use this exact session. Never replace
+	// its table/context while it is outside the Process lock.
+	if (_developmentFilesystem.use_count() != 1) return -EBUSY;
+	for (const auto& entry : _developmentFilesystem->handles)
+		if (entry.serial != 0) return -EBUSY;
+	retired.swap(_developmentFilesystem);
 	return 0;
 }
 

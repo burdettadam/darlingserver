@@ -400,6 +400,7 @@ namespace DarlingServer {
 			const std::shared_ptr<Thread>& caller = {});
 		void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries& retired) noexcept;
 		int _filesystemAdmissionStatusLocked() const;
+		int _detachDevelopmentFilesystemLocked(std::shared_ptr<Filesystem::ProcessState>& retired);
 		bool _hasSelectedStartupFilesystemLocked() const noexcept;
 		bool _filesystemThreadMatchesLocked(const std::shared_ptr<Thread>& thread, uint64_t identity) const;
 		int _selectDevelopmentFilesystem(const std::shared_ptr<Thread>& thread,
@@ -717,7 +718,8 @@ namespace DarlingServer {
 		// and never accept externally supplied credentials or native FDs.
 		// These opaque handles and internal flags are not a guest descriptor ABI.
 #ifdef DSERVER_TEST_ATTACHED_STAT
-		int attachStatFixture(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup);
+		int attachStatFixture(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup, bool resume);
+		int finishStatFixture(const std::shared_ptr<Thread>& thread);
 #endif
 		int attachDevelopmentFilesystem(Filesystem::PathContext context, uint16_t mask,
 			size_t handleLimit = 256, size_t threadDirectoryLimit = 64);
