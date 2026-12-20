@@ -16,6 +16,7 @@ int DarlingServer::Filesystem::ProcessState::prepare(PathContext context, uint16
 	try {
 		auto candidate = std::make_shared<ProcessState>();
 		candidate->authority = context._authority;
+		candidate->writableReporting = root.writableReporting.has_value();
 		candidate->context = std::move(context);
 		candidate->mask = mask & 0777;
 		candidate->handleLimit = handles;

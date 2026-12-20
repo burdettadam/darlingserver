@@ -274,6 +274,8 @@ void nativePathNamespace(const std::string& base, ComponentVolume config) {
 		"invalid namespace operands preserve route and metadata");
 	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "native conflict authority");
 	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "attach development namespace conflict");
+	check(process.readonlyFilesystemCapabilities(thread, retained, capabilities) == -EOPNOTSUPP && capabilities == 97,
+		"ordinary attachment without reporting cannot negotiate development stat");
 	check(process.readonlyFilesystemPathStatDispatch(thread, retained, "/x", PathFinalSymlink::Follow, route, output) == -EOPNOTSUPP,
 		"a Legacy owner cannot override an attached development namespace");
 	okay(process.detachDevelopmentFilesystem(), "retire development namespace conflict");
@@ -1481,6 +1483,15 @@ void writableObservation(const std::string& base, ComponentVolume config) {
 	Process reader(&other.value);
 	auto next = reader.addThread();
 	okay(reader.attachDevelopmentFilesystem(context(resumed), 0022), "attach resumed tree");
+	StartupFilesystem legacy({}, {}, {}, nullptr);
+	uint32_t caps = 0;
+	check(reader.readonlyFilesystemCapabilities(next, legacy, caps) == 0 &&
+		caps == DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT,
+		"checked writable attachment negotiates only development path stat");
+	ReadonlyDescriptorDisposition route = ReadonlyDescriptorDisposition::Managed;
+	check(reader.readonlyFilesystemPathStatDispatch(next, legacy, "/home", PathFinalSymlink::Follow, route, named)
+		== -EOPNOTSUPP && route == ReadonlyDescriptorDisposition::Managed && named.fields.size == 999,
+		"development observation cannot select a public namespace");
 	DevelopmentHandle reopened;
 	okay(reader.developmentFilesystemOpen(next, "/source", DataAccess::Read, false, reopened), "reopen edited file");
 	darling_recorded_path_stat byHandle{}, byPath{}, home{};
@@ -1495,6 +1506,9 @@ void writableObservation(const std::string& base, ComponentVolume config) {
 		home.fields.gid == 60020 && home.fields.permissions == 0700, "resumed directory retains distinct owner");
 	closeHandle(reader, next, reopened);
 	okay(reader.detachDevelopmentFilesystem(), "detach resumed process");
+	caps = 0;
+	check(reader.readonlyFilesystemCapabilities(next, legacy, caps) == -EOPNOTSUPP && caps == 0,
+		"detached process cannot negotiate development or native dispatch");
 	okay(resumed.close(), "close resumed process authority");
 }
 

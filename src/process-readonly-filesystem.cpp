@@ -100,9 +100,13 @@ int Process::readonlyFilesystemStatus(const std::shared_ptr<Thread>& thread) {
 
 int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& thread,
 	const StartupFilesystem& startup, uint32_t& capabilities) {
-	ReadonlyDescriptorDisposition route;
-	if (int error = _readonlyFilesystemNamespace(thread, startup, route); error) return error;
-	if (route == ReadonlyDescriptorDisposition::Managed) {
+	FilesystemPeer peer;
+	if (int error = _filesystemPeer(thread, startup, peer); error) return error;
+	if (peer == FilesystemPeer::DevelopmentStat) {
+		capabilities = DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT;
+		return 0;
+	}
+	if (peer == FilesystemPeer::Managed) {
 		ProcessOperation operation;
 		if (int error = _selectReadonlyFilesystem(thread, nullptr, operation, false, false); error) return error;
 		std::shared_lock lock(_rwlock, std::defer_lock);
@@ -121,13 +125,13 @@ int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& threa
 				capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_MANAGED_EXEC |
 					DSERVER_READONLY_FILESYSTEM_CAP_EXEC_STARTUP;
 		}
-	} else {
+	} else if (peer == FilesystemPeer::Native) {
 		// Legacy callers can negotiate the appended dispatcher without being
 		// told that managed open/read or descriptor operations were admitted.
 		capabilities = DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH |
 			DSERVER_READONLY_FILESYSTEM_CAP_CWD | DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH |
 			DSERVER_READONLY_FILESYSTEM_CAP_OWNED_PIPE_DISPATCH;
-	}
+	} else return -EOPNOTSUPP;
 	return 0;
 }
 
@@ -1031,6 +1035,16 @@ int Process::readonlyFilesystemRegularPathStat(const std::shared_ptr<Thread>& th
 
 int Process::_readonlyFilesystemNamespace(const std::shared_ptr<Thread>& thread,
 	const StartupFilesystem& startup, ReadonlyDescriptorDisposition& route) {
+	FilesystemPeer peer;
+	if (int error = _filesystemPeer(thread, startup, peer); error) return error;
+	if (peer == FilesystemPeer::Native) route = ReadonlyDescriptorDisposition::Native;
+	else if (peer == FilesystemPeer::Managed) route = ReadonlyDescriptorDisposition::Managed;
+	else return -EOPNOTSUPP;
+	return 0;
+}
+
+int Process::_filesystemPeer(const std::shared_ptr<Thread>& thread,
+	const StartupFilesystem& startup, FilesystemPeer& peer) {
 	if (!thread) return -ESRCH;
 	if (startup._source != StartupFilesystem::Source::Legacy &&
 		startup._source != StartupFilesystem::Source::Composefs) return -ENXIO;
@@ -1044,18 +1058,25 @@ int Process::_readonlyFilesystemNamespace(const std::shared_ptr<Thread>& thread,
 		if (int error = _filesystemAdmissionStatusLocked(); error) return error;
 		if (!_filesystemThreadMatchesLocked(thread, thread->eternalID())) return -ESRCH;
 		if (startup._source == StartupFilesystem::Source::Legacy) {
+			// The explicit development attachment can report metadata only.
+			// It never selects either public namespace.
+			if (_developmentFilesystem && !_developmentFilesystem->startupIdentity &&
+				_developmentFilesystem->writableReporting) {
+				peer = FilesystemPeer::DevelopmentStat;
+				return 0;
+			}
 			// The immutable Server startup owner positively selects the native
 			// namespace. Absence of an object, attachment or capability is never
 			// sufficient. Refuse mixed or previously replaced development state.
 			if (_developmentFilesystem || _lastFilesystemAttachment) return -EOPNOTSUPP;
-			route = ReadonlyDescriptorDisposition::Native;
+			peer = FilesystemPeer::Native;
 			return 0;
 		}
 		if (startup._source != StartupFilesystem::Source::Composefs || !startup._identity) return -ENXIO;
 		if (!_developmentFilesystem) return -ENXIO;
 		if (_developmentFilesystem->startupIdentity != startup._identity) return -EOPNOTSUPP;
 	}
-	route = ReadonlyDescriptorDisposition::Managed;
+	peer = FilesystemPeer::Managed;
 	return 0;
 }
 

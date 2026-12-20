@@ -55,6 +55,7 @@ class ProcessState {
 	};
 	FilesystemAuthority authority;
 	PathContext context;
+	bool writableReporting = false;
 	// Only the closed Server startup join supplies this identity. It preserves
 	// one selected immutable origin through repeated check-in and exact exec
 	// completion; a development context cannot manufacture that provenance.
