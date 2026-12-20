@@ -1419,6 +1419,7 @@ void writableObservation(const std::string& base, ComponentVolume config) {
 	auto data = metadata(Kind::Regular, 0, 0, 0666);
 	f.file("source", "original", data);
 	f.alias("source", "alias", data);
+	f.dir("home", metadata(Kind::Directory, 60010, 60020, 0700));
 	config.writableFileNumbers = true;
 	config.writableReporting = GuestReportingSelection{INT32_MAX, {GuestStatSource::BackingObservation, 0, 0}};
 	WritableObjectPins pins;
@@ -1464,6 +1465,37 @@ void writableObservation(const std::string& base, ComponentVolume config) {
 	closeHandle(process, thread, root);
 	okay(process.detachDevelopmentFilesystem(), "detach observation fixture");
 	okay(authority.close(), "close observation fixture");
+
+	// Reacquire pins after the rename. A new process with different IDs
+	// must see the checkpoint's owners through both stat routes.
+	pins.clear();
+	for (auto& item : f.seed) {
+		if (item.path == "alias") item.path = "renamed";
+		if (item.metadata.kind == Kind::Regular) ++item.metadata.contentRevision;
+		pins.emplace(item.path, retainObject(f.root.fd(), item.path.empty() ? "." : item.path.c_str()));
+	}
+	FilesystemAuthority resumed;
+	okay(FilesystemAuthority::resumeDevelopment(f.root.fd(), f.stage.fd(), f.store.fd(), config, {}, resumed, &pins, &f.seed),
+		"resume checked process inventory");
+	Task other(501, 601);
+	Process reader(&other.value);
+	auto next = reader.addThread();
+	okay(reader.attachDevelopmentFilesystem(context(resumed), 0022), "attach resumed tree");
+	DevelopmentHandle reopened;
+	okay(reader.developmentFilesystemOpen(next, "/source", DataAccess::Read, false, reopened), "reopen edited file");
+	darling_recorded_path_stat byHandle{}, byPath{}, home{};
+	okay(reader.developmentFilesystemStat(next, reopened, byHandle), "stat reopened file");
+	okay(reader.developmentFilesystemPathStat(next, "/renamed", PathFinalSymlink::Follow, byPath), "stat resumed alias");
+	okay(reader.developmentFilesystemPathStat(next, "/home", PathFinalSymlink::Retain, home), "stat resumed directory");
+	for (const auto& value : {byHandle.fields, byPath.fields})
+		check(value.inode == held.fields.inode && value.device == held.fields.device && value.links == 2 &&
+			value.size == 11 && value.uid == 0 && value.gid == 0 && value.permissions == 0666,
+			"restarted process reports persisted identity independently of caller");
+	check(home.kind == DARLING_RECORDED_KIND_DIRECTORY && home.fields.uid == 60010 &&
+		home.fields.gid == 60020 && home.fields.permissions == 0700, "resumed directory retains distinct owner");
+	closeHandle(reader, next, reopened);
+	okay(reader.detachDevelopmentFilesystem(), "detach resumed process");
+	okay(resumed.close(), "close resumed process authority");
 }
 
 void pathnameOperations(const std::string& base, ComponentVolume config) {
