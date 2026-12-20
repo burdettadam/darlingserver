@@ -97,6 +97,11 @@ include_directories(
 	${CMAKE_BINARY_DIR}/src/startup # for `rtsig.h`
 )
 
+option(DARLING_TEST_ATTACHED_STAT "Enable the disposable Linux VM stat fixture" OFF)
+set(stat_fixture_arg)
+if(DARLING_TEST_ATTACHED_STAT)
+	set(stat_fixture_arg --test-attached-stat)
+endif()
 add_custom_command(
 	OUTPUT
 		${CMAKE_CURRENT_BINARY_DIR}/include/darlingserver/rpc.h
@@ -108,6 +113,7 @@ add_custom_command(
 		${CMAKE_CURRENT_BINARY_DIR}/internal-include/darlingserver/rpc.internal.h
 		${CMAKE_CURRENT_BINARY_DIR}/src/rpc.c
 		\"../include/darlingserver/rpc.h\"
+		${stat_fixture_arg}
 	VERBATIM
 	MAIN_DEPENDENCY
 		${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate-rpc-wrappers.py
@@ -129,6 +135,7 @@ add_executable(darlingserver
 	src/server.cpp
 	src/message.cpp
 	src/call.cpp
+	$<$<BOOL:${DARLING_TEST_ATTACHED_STAT}>:tests/host/attached-stat-call.cpp>
 	$<$<BOOL:${DARLING_TEST_FORK_BIRTH}>:src/native-fork-birth.cpp>
 	src/registry.cpp
 	src/logging.cpp

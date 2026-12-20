@@ -716,6 +716,9 @@ namespace DarlingServer {
 		// attachment and an exact registered Thread, sample current task IDs,
 		// and never accept externally supplied credentials or native FDs.
 		// These opaque handles and internal flags are not a guest descriptor ABI.
+#ifdef DSERVER_TEST_ATTACHED_STAT
+		int attachStatFixture(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup);
+#endif
 		int attachDevelopmentFilesystem(Filesystem::PathContext context, uint16_t mask,
 			size_t handleLimit = 256, size_t threadDirectoryLimit = 64);
 		int detachDevelopmentFilesystem();

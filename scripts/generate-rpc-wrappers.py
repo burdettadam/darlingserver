@@ -1698,6 +1698,10 @@ calls.append(('development_filesystem_path_stat', [
     ('final_symlink', 'uint32_t'),
 ], list(_typed_stat), BOUNDED_CALL))
 
+test_attached_stat = sys.argv[5:] == ['--test-attached-stat']
+if test_attached_stat:
+	calls.append(('test_attached_stat', [], []))
+
 validate_calls(calls)
 
 if len(sys.argv) < 5:
@@ -1778,6 +1782,8 @@ DSERVER_RPC_WIRE_BEGIN
 
 """)
 
+if test_attached_stat:
+	public_header.write("#define DSERVER_TEST_ATTACHED_STAT 1\n")
 public_header.write("#define DSERVER_CALL_UNMANAGED_FLAG 0x80000000U\n\n")
 public_header.write("enum dserver_callnum {\n")
 # "52ccall" -> "s2c call"
