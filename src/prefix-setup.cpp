@@ -27,6 +27,8 @@
 #include <fcntl.h>
 #include <map>
 #include <sys/resource.h>
+#include <sys/statvfs.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 #include <vector>
 
@@ -121,7 +123,30 @@ std::string procFdPath(int fd) {
 	return "/proc/self/fd/" + std::to_string(fd);
 }
 
-bool mirrorBelow(int lowerFd, int upperFd, const std::string& path) {
+// Eager mkdir replaces the directory's visible owner. For a plain, fully
+// writable leaf the kernel can retain the original metadata at copy-up.
+// Any uncertainty, ACL, special mode or child directory needs the normal walk.
+bool writableOverlayLeaf(int parent, const char* name, const struct stat& from) {
+	if ((from.st_mode & ALLPERMS) != 0777 || from.st_uid != 0 || from.st_gid != 0)
+		return false;
+	Fd held(openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+	struct stat now;
+	struct statvfs fs;
+	if (!held.ok() || fstat(held.get(), &now) || now.st_dev != from.st_dev || now.st_ino != from.st_ino ||
+		now.st_mode != from.st_mode || now.st_uid != from.st_uid || now.st_gid != from.st_gid ||
+		fstatvfs(held.get(), &fs) || !(fs.f_flag & ST_RDONLY) || flistxattr(held.get(), nullptr, 0) != 0)
+		return false;
+	DirList children(held.get());
+	if (!children.ok()) return false;
+	while (const char* child = children.next()) {
+		struct stat entry;
+		if (fstatat(children.fd(), child, &entry, AT_SYMLINK_NOFOLLOW) || S_ISDIR(entry.st_mode))
+			return false;
+	}
+	return errno == 0;
+}
+
+bool mirrorBelow(int lowerFd, int upperFd, const std::string& path, bool freshOverlay) {
 	DirList lower(lowerFd);
 	if (!lower.ok()) {
 		return failed("read", path.empty() ? std::string("the lower directory") : path);
@@ -139,8 +164,10 @@ bool mirrorBelow(int lowerFd, int upperFd, const std::string& path) {
 			continue;
 		}
 
+		if (freshOverlay && writableOverlayLeaf(lower.fd(), name, from))
+			continue;
 		bool created = mkdirat(upperFd, name, 0700) == 0;
-		if (!created && errno != EEXIST) {
+		if (!created && (freshOverlay || errno != EEXIST)) {
 			complete = failed("create", childPath);
 			continue;
 		}
@@ -156,7 +183,7 @@ bool mirrorBelow(int lowerFd, int upperFd, const std::string& path) {
 		}
 		Fd lowerChild(openat(lower.fd(), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
 		if (lowerChild.ok()) {
-			if (!mirrorBelow(lowerChild.get(), upper.get(), childPath)) {
+			if (!mirrorBelow(lowerChild.get(), upper.get(), childPath, freshOverlay)) {
 				complete = false;
 			}
 		} else if (errno != EACCES) {
@@ -667,8 +694,18 @@ bool privateRootDirAcceptable(const struct stat& st) {
 	return S_ISDIR(st.st_mode) && st.st_uid == 0 && !(st.st_mode & (S_IRWXG | S_IRWXO));
 }
 
+bool mirrorFreshOverlayDirectories(int lowerFd, int upperFd) {
+	struct stat upper;
+	if (!getuid() || getuid() != geteuid() || !getgid() || getgid() != getegid() ||
+		fstat(upperFd, &upper) || upper.st_uid != geteuid() || (upper.st_mode & 0022))
+		return false;
+	DirList entries(upperFd);
+	if (!entries.ok() || entries.next() || errno != 0) return false;
+	return mirrorBelow(lowerFd, upperFd, "", true);
+}
+
 bool mirrorDirectories(int lowerFd, int upperFd, const std::string* identity) {
-	if (!mirrorBelow(lowerFd, upperFd, "")) {
+	if (!mirrorBelow(lowerFd, upperFd, "", false)) {
 		return false;
 	}
 	if (!identity) {

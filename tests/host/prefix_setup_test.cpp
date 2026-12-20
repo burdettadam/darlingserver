@@ -210,6 +210,24 @@ static void testMirror() {
 	chmod(at("m/lower/ro").c_str(), 0755);
 }
 
+static void testFreshOverlay() {
+	if (!getuid() || !getgid()) return;
+	mkdirs("fresh");
+	mkdirs("fresh/lower");
+	mkdirs("fresh/lower/links");
+	chmod(at("fresh/lower/links").c_str(), 0777);
+	mkdirs("fresh/upper", 0700);
+	int lower = openDir("fresh/lower"), upper = openDir("fresh/upper");
+	CHECK(mirrorFreshOverlayDirectories(lower, upper), "prepare ordinary writable lower");
+	CHECK(modeOf("fresh/upper/links") == 0777, "a writable user lower still needs its mirror");
+	CHECK(!exists("fresh/upper/.darling-image-mirror"), "overlay setup cannot certify an eager refresh");
+	mkdirs("fresh/lower/added");
+	CHECK(!mirrorFreshOverlayDirectories(lower, upper) && !exists("fresh/upper/added"),
+		"never apply fresh-overlay setup to an existing prefix");
+	close(lower);
+	close(upper);
+}
+
 static void testMirrorRetry() {
 	mkdirs("retry");
 	mkdirs("retry/lower");
@@ -557,6 +575,7 @@ int main(int argc, char** argv) {
 	testSplitPath();
 	testDirChecks();
 	testMirror();
+	testFreshOverlay();
 	testMirrorRetry();
 	testCopy();
 	testCopyWithoutOwners();
