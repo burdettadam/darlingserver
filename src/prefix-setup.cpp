@@ -338,10 +338,30 @@ bool updateFileAttributes(int upperFd, const char* name, const struct stat& from
 	return true;
 }
 
-bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& from, const std::string& path, CopiedLinks* links) {
+bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& from, const std::string& path,
+		CopiedLinks* links, const struct stat* previous = nullptr) {
+	// Only ordinary refreshes pass a previous entry. Recheck it after staging
+	// so a local edit made during the copy is not mistaken for the old file.
+	auto retirePrevious = [&]() {
+		if (!previous) return true;
+		struct stat current;
+		if (fstatat(upperFd, name, &current, AT_SYMLINK_NOFOLLOW) != 0)
+			return failed("recheck", path);
+		if (!S_ISREG(current.st_mode) || current.st_dev != previous->st_dev ||
+			current.st_ino != previous->st_ino || compareTimespec(current.st_ctim, previous->st_ctim) != 0) {
+			errno = ESTALE;
+			return failed("replace changed file", path);
+		}
+		if (unlinkat(upperFd, name, 0) != 0) return failed("remove the old", path);
+		previous = nullptr;
+		return true;
+	};
 	Fd in(openat(lowerFd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
 	if (!in.ok()) {
 		if (unreadableByCopier(errno)) {
+			// As before, an unreadable image entry is omitted, including
+			// when it supersedes a previously readable copy.
+			if (!retirePrevious()) return false;
 			skipped(path, "this user cannot read it");
 			return true;
 		}
@@ -372,6 +392,7 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 				errno = ESTALE;
 				return failed("link changed copy of", path);
 			}
+			if (!retirePrevious()) return false;
 			// Follow only our own descriptor. linkat never replaces the destination.
 			if (linkat(AT_FDCWD, procFdPath(copy.fd.get()).c_str(), upperFd, name, AT_SYMLINK_FOLLOW) != 0) {
 				if (errno == EEXIST) {
@@ -401,6 +422,7 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 		}
 	}
 	// Keep exclusive creation on filesystems without unnamed temporary files.
+	if (staged < 0 && !retirePrevious()) return false;
 	Fd out(staged >= 0 ? staged :
 		openat(upperFd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
 	if (!out.ok()) {
@@ -450,6 +472,7 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 	if (futimens(out.get(), times) != 0) {
 		return failed("set the times of", path);
 	}
+	if (!retirePrevious()) return false;
 	// Follow only our held descriptor; linkat never replaces an existing name.
 	if (staged >= 0 && linkat(AT_FDCWD, procFdPath(out.get()).c_str(), upperFd, name, AT_SYMLINK_FOLLOW) != 0) {
 		if (errno == EEXIST) {
@@ -622,6 +645,9 @@ bool copyEntry(int lowerFd, int upperFd, const char* name, const std::string& pa
 		} else if (newer == 0) {
 			// presumably the same; refresh the attributes in case they changed
 			return S_ISREG(from.st_mode) ? updateFileAttributes(upperFd, name, from, to, path) : setLinkAttributes(upperFd, name, from, path);
+		}
+		if (!keepOwners && S_ISREG(from.st_mode)) {
+			return copyFile(lowerFd, upperFd, name, from, path, links, &to);
 		}
 		if (unlinkat(upperFd, name, 0) != 0) {
 			if (changedMeanwhile(errno)) {

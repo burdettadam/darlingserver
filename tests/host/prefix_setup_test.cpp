@@ -388,12 +388,16 @@ static void testCopiedLinks() {
 			"prepare installed hard links");
 	}
 	writeFile("links/upper/local", "mine", 0600, 3000);
+	writeFile("links/upper/a", "old", 0600, 1000);
+	CHECK(link(at("links/upper/a").c_str(), at("links/upper/b").c_str()) == 0,
+		"prepare an older installed link pair");
 	int lower = openDir("links/lower"), upper = openDir("links/upper");
 	CHECK(copyTree(lower, upper, false), "copy installed links without owners");
 	struct stat a, b, c;
 	CHECK(lstatOk("links/upper/a", a) && lstatOk("links/upper/b", b) && lstatOk("links/upper/sub/c", c) &&
 		a.st_dev == b.st_dev && a.st_dev == c.st_dev && a.st_ino == b.st_ino && a.st_ino == c.st_ino &&
 		a.st_nlink == 3 && (a.st_mode & 07777) == 0755, "new names share one private copy with set-ID stripped");
+	CHECK(readFile("links/upper/b") == "installed", "older linked copies receive the new payload");
 	writeFile("links/upper/sub/c", "updated", 0644, 4000);
 	CHECK(copyTree(lower, upper, false), "repeat the copy with edited links");
 	CHECK(readFile("links/upper/a") == "updated" && readFile("links/upper/b") == "updated",
@@ -448,18 +452,21 @@ static void testInterruptedCopy() {
 	}
 	close(probe);
 	writeFile("interrupted/lower/data", "complete", 04755, 2000);
-	// Stop the writer after one byte, before it can clean up a partial copy.
-	pid_t child = fork();
-	if (child == 0) {
-		const struct rlimit limit = { 1, 1 }, noCore = { 0, 0 };
-		if (setrlimit(RLIMIT_CORE, &noCore) != 0 || signal(SIGXFSZ, SIG_DFL) == SIG_ERR ||
-			setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(2);
-		copyTree(lower, upper, false);
-		_exit(3);
-	}
-	int status = 0;
-	CHECK(child > 0 && waitpid(child, &status, 0) == child &&
-		WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ, "interrupt a partial prefix write");
+	auto interrupt = [&] {
+		// Stop the writer after one byte, before it can clean up a partial copy.
+		pid_t child = fork();
+		if (child == 0) {
+			const struct rlimit limit = { 1, 1 }, noCore = { 0, 0 };
+			if (setrlimit(RLIMIT_CORE, &noCore) != 0 || signal(SIGXFSZ, SIG_DFL) == SIG_ERR ||
+				setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(2);
+			copyTree(lower, upper, false);
+			_exit(3);
+		}
+		int status = 0;
+		CHECK(child > 0 && waitpid(child, &status, 0) == child &&
+			WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ, "interrupt a partial prefix write");
+	};
+	interrupt();
 	struct stat st;
 	CHECK(fstatat(upper, "data", &st, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT,
 		"an interrupted copy leaves no partial installation name");
@@ -467,6 +474,16 @@ static void testInterruptedCopy() {
 		modeOf("interrupted/upper/data") == 0755 && lstatOk("interrupted/upper/data", st) &&
 		st.st_mtime == 2000 && readFile("interrupted/lower/data") == "complete",
 		"retry publishes complete contents and metadata with set-ID stripped");
+	writeFile("interrupted/lower/data", "replacement", 02755, 3000);
+	interrupt();
+	struct stat retained;
+	CHECK(lstatOk("interrupted/upper/data", retained) && retained.st_ino == st.st_ino &&
+		retained.st_mtime == 2000 && modeOf("interrupted/upper/data") == 0755 &&
+		readFile("interrupted/upper/data") == "complete",
+		"an interrupted refresh retains the installed file");
+	CHECK(copyTree(lower, upper, false) && readFile("interrupted/upper/data") == "replacement" &&
+		modeOf("interrupted/upper/data") == 0755 && lstatOk("interrupted/upper/data", st) &&
+		st.st_mtime == 3000, "retry upgrades the retained copy without set-ID bits");
 	close(upper);
 	close(lower);
 }
@@ -570,7 +587,7 @@ static void testUserDirs() {
 	const char* config =
 		"# This file is written by xdg-user-dirs-update\n"
 		"XDG_DESKTOP_DIR=\"$HOME/Desktop\"\n"
-		"XDG_DOWNLOAD_DIR=\"$HOME/Stažené\"\n"
+		"XDG_DOWNLOAD_DIR=\"$HOME/StaÃ…Â¾enÃƒÂ©\"\n"
 		"  XDG_MUSIC_DIR=\"/data/music\"  \n"
 		"XDG_PICTURES_DIR=\"$HOME\"\n"
 		"XDG_VIDEOS_DIR=\"$HOME/a \\\"b\\\" \\$c \\\\d\"\n"
@@ -585,7 +602,7 @@ static void testUserDirs() {
 	std::string dir;
 
 	CHECK(findUserDir(config, "DESKTOP", "/home/u", dir) && dir == "/home/u/Desktop", "$HOME is expanded");
-	CHECK(findUserDir(config, "DOWNLOAD", "/home/u", dir) && dir == "/home/u/Stažené", "non-ASCII names are kept");
+	CHECK(findUserDir(config, "DOWNLOAD", "/home/u", dir) && dir == "/home/u/StaÃ…Â¾enÃƒÂ©", "non-ASCII names are kept");
 	CHECK(findUserDir(config, "MUSIC", "/home/u", dir) && dir == "/data/music", "an absolute path and surrounding blanks are accepted");
 	CHECK(findUserDir(config, "PICTURES", "/home/u", dir) && dir == "/home/u", "$HOME alone is the home directory");
 	CHECK(findUserDir(config, "VIDEOS", "/home/u", dir) && dir == "/home/u/a \"b\" $c \\d", "escapes inside the quotes are undone");

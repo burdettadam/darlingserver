@@ -89,7 +89,8 @@ namespace DarlingServer::PrefixSetup {
 	// instead of the lower owner, are dropped.
 	// For ordinary copies on filesystems supporting O_TMPFILE, a new regular
 	// file gets its first name only after its data and metadata are complete.
-	// This does not make removal of an older file and its replacement atomic.
+	// Staging a readable replacement retains the old name until publication.
+	// Removing that name and linking the ready file are still separate operations.
 	bool copyTree(int lowerFd, int upperFd, bool giveLowerOwners = true);
 
 	// Gives the tree at upperFd what it lacks of the tree below lowerFd (what a new account gets from the
