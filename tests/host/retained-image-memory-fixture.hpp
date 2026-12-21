@@ -298,6 +298,53 @@ public:
 	// together; never import an owner, clear a phase, or grant an execution.
 	// Success requires all preparation/checkout/completion owners to be idle.
 	// Credential contention returns EAGAIN without suspending or changing output.
+private:
+	static int observeCredentialsLocked(Process& process, SelectedExecObservation& candidate) {
+		if (process._groups.size() > DSERVER_GROUPS_MAX) return -EOVERFLOW;
+		if (!dtape_task_try_lock_credentials(process._dtapeTask)) return -EAGAIN;
+		dtape_credentials_t ids{};
+		bool publish = false;
+		const auto status = dtape_task_credentials_locked(process._dtapeTask, dserver_credential_get,
+			0, 0, &ids, &publish);
+		if (status == dtape_credential_success)
+			candidate.tainted = dtape_task_is_tainted_locked(process._dtapeTask);
+		dtape_task_unlock_credentials(process._dtapeTask);
+		if (status != dtape_credential_success || publish) return -EINVAL;
+		candidate.credentials.eternal_id = process.eternalID();
+		candidate.credentials.real_uid = ids.real_uid;
+		candidate.credentials.effective_uid = ids.effective_uid;
+		candidate.credentials.saved_uid = ids.saved_uid;
+		candidate.credentials.real_gid = ids.real_gid;
+		candidate.credentials.effective_gid = ids.effective_gid;
+		candidate.credentials.saved_gid = ids.saved_gid;
+		candidate.credentials.group_count = process._groups.size();
+		std::copy(process._groups.begin(), process._groups.end(), candidate.credentials.groups);
+		return 0;
+	}
+
+public:
+	// Fixture only. The authenticated completion request has been decoded
+	// but has not been dispatched. Never wait on another task or publish.
+	static int observeBeforeCompletion(Process& process, const std::shared_ptr<Thread>& thread,
+		uint64_t identity, uint64_t attempt, SelectedExecObservation& output) {
+		std::shared_lock lock(process._rwlock, std::try_to_lock);
+		if (!lock.owns_lock()) return -EAGAIN;
+		if (process._dead || !process._dtapeTask || !thread || process.eternalID() != identity)
+			return -ESRCH;
+		auto main = process._threads.find(process.nsid());
+		if (main == process._threads.end() || main->second.lock() != thread ||
+			thread->nsid() != process.nsid() || !attempt || !process._execReplacementReady ||
+			process._activeExecAttempt != attempt || process._lastExecAttempt != attempt ||
+			process._execImageSequence != attempt || !process._imageMemory ||
+			!process._imageMemory->matches(identity, attempt)) return -ESTALE;
+		if (int error = process._selectedExecCompletionStatusLocked(attempt)) return error;
+		SelectedExecObservation candidate{};
+		if (int error = observeCredentialsLocked(process, candidate)) return error;
+		candidate.lastExecAttempt = attempt;
+		output = candidate;
+		return 0;
+	}
+
 	static int observeSelectedExecIdle(Process& process, SelectedExecObservation& output,
 		std::weak_ptr<const RetainedImageMemory>& lifetime) {
 		std::shared_ptr<const RetainedImageMemory> image;
@@ -312,25 +359,7 @@ public:
 				process._activeSelectedExec || process._activeExecImage) return -EBUSY;
 			image = process._imageMemory;
 			if (!image || !image->matches(process.eternalID(), process._execImageSequence)) return -ENOENT;
-			if (process._groups.size() > DSERVER_GROUPS_MAX) return -EOVERFLOW;
-			if (!dtape_task_try_lock_credentials(process._dtapeTask)) return -EAGAIN;
-			dtape_credentials_t ids{};
-			bool publish = false;
-			const auto status = dtape_task_credentials_locked(process._dtapeTask, dserver_credential_get,
-				0, 0, &ids, &publish);
-			if (status == dtape_credential_success)
-				candidate.tainted = dtape_task_is_tainted_locked(process._dtapeTask);
-			dtape_task_unlock_credentials(process._dtapeTask);
-			if (status != dtape_credential_success || publish) return -EINVAL;
-			candidate.credentials.eternal_id = process.eternalID();
-			candidate.credentials.real_uid = ids.real_uid;
-			candidate.credentials.effective_uid = ids.effective_uid;
-			candidate.credentials.saved_uid = ids.saved_uid;
-			candidate.credentials.real_gid = ids.real_gid;
-			candidate.credentials.effective_gid = ids.effective_gid;
-			candidate.credentials.saved_gid = ids.saved_gid;
-			candidate.credentials.group_count = process._groups.size();
-			std::copy(process._groups.begin(), process._groups.end(), candidate.credentials.groups);
+			if (int error = observeCredentialsLocked(process, candidate)) return error;
 			candidate.memory.binding = {process._execImageSequence ? 2u : 1u, process.id(),
 				image->_processIdentity, image->_imageSequence};
 			candidate.lastExecAttempt = process._lastExecAttempt;
