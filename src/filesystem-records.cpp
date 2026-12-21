@@ -28,6 +28,12 @@ bool stable(const struct stat& a, const struct stat& b) {
 		a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec &&
 		a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
 }
+// The same private backing contract must hold at read and publication.
+bool privateRecord(const struct stat& value) {
+	return S_ISREG(value.st_mode) && value.st_uid == geteuid() &&
+		(value.st_mode & 07777) == 0600 && value.st_nlink == 1 &&
+		value.st_size >= 0 && uint64_t(value.st_size) <= maxBytes;
+}
 int directoryContents(int fd, bool fresh) {
 	FD copy(openat(fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
 	if (copy.fd() < 0) return -errno;
@@ -355,8 +361,7 @@ int Store::read(Snapshot& output) {
 		if (file.fd() < 0) return -errno;
 		struct stat before{}, after{}, named{};
 		if (fstat(file.fd(), &before) < 0) return -errno;
-		if (!S_ISREG(before.st_mode) || before.st_uid != geteuid() || (before.st_mode & 07777) != 0600 ||
-			before.st_nlink != 1 || before.st_size < 0 || uint64_t(before.st_size) > maxBytes) return -EPERM;
+		if (!privateRecord(before)) return -EPERM;
 		std::vector<uint8_t> bytes(before.st_size); size_t used = 0;
 		while (used < bytes.size()) {
 			ssize_t count = ::read(file.fd(), bytes.data() + used, bytes.size() - used);
@@ -366,7 +371,8 @@ int Store::read(Snapshot& output) {
 		}
 		uint8_t extra;
 		if (::read(file.fd(), &extra, 1) != 0 || fstat(file.fd(), &after) < 0 || !stable(before, after) ||
-			fstatat(_directory.fd(), "records", &named, AT_SYMLINK_NOFOLLOW) < 0 || !sameFile(after, named)) return -ESTALE;
+			fstatat(_directory.fd(), "records", &named, AT_SYMLINK_NOFOLLOW) < 0 ||
+			!privateRecord(named) || !stable(after, named)) return -ESTALE;
 		Snapshot candidate; error = decode(bytes, candidate); if (error) return error;
 		_current = std::move(file); output = std::move(candidate); return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -377,7 +383,7 @@ int Store::publish(const Snapshot& snapshot) {
 	struct stat name{}, held{};
 	if (_current.fd() >= 0) {
 		if (fstat(_current.fd(), &held) < 0 || fstatat(_directory.fd(), "records", &name, AT_SYMLINK_NOFOLLOW) < 0) return -errno;
-		if (!sameFile(name, held) || !S_ISREG(name.st_mode)) return -ESTALE;
+		if (!privateRecord(held) || !privateRecord(name) || !stable(held, name)) return -ESTALE;
 	} else {
 		if (fstatat(_directory.fd(), "records", &name, AT_SYMLINK_NOFOLLOW) == 0) return -EEXIST;
 		if (errno != ENOENT) return -errno;
@@ -396,7 +402,8 @@ int Store::publish(const Snapshot& snapshot) {
 	if ((error = fault(FaultPoint::RecordWritten)) || (error = fault(FaultPoint::RecordSync))) return error;
 	if (fsync(pending.fd()) < 0) return -errno;
 	if (fstat(pending.fd(), &held) < 0 || fstatat(_directory.fd(), "records.pending", &name, AT_SYMLINK_NOFOLLOW) < 0) return -errno;
-	if (!sameFile(held, name) || !S_ISREG(name.st_mode) || name.st_nlink != 1) return -ESTALE;
+	if (!privateRecord(held) || !privateRecord(name) || !stable(held, name) ||
+		static_cast<uint64_t>(held.st_size) != bytes.size()) return -ESTALE;
 	if ((error = fault(FaultPoint::RecordRename))) return error;
 	if (renameat(_directory.fd(), "records.pending", _directory.fd(), "records") < 0) return -errno;
 	_publicationRenamed = true;

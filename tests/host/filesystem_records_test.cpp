@@ -164,6 +164,62 @@ static void publications(const std::string& base) {
 	okay(Store::openAt(corrupt.store.fd(), false, {}, store), "open damaged snapshot");
 	check(store.read(loaded) == -EBADMSG, "corrupt persisted bytes refuse instead of becoming defaults");
 }
+// Every private backing file must retain the store's existing metadata
+// contract across a publication, not just when first opened.
+static void publicationMetadataDrift(const std::string& base) {
+	for (bool mode : {true, false}) {
+		Fixture fixture(base, mode ? "record-mode-drift" : "record-link-drift");
+		Store store;
+		okay(Store::openAt(fixture.store.fd(), true, {}, store), "open metadata continuity store");
+		auto original = snapshot();
+		okay(store.publish(original), "publish metadata continuity snapshot");
+		Snapshot loaded;
+		okay(store.read(loaded), "read metadata continuity snapshot");
+		const auto bytes = nativeRead(fixture.store.fd(), "records");
+		const auto before = nativeStat(fixture.store.fd(), "records");
+		if (mode) {
+			require(fchmodat(fixture.store.fd(), "records", 0640, 0) == 0, "controlled mode drift");
+		} else {
+			require(linkat(fixture.store.fd(), "records", fixture.hidden.fd(), "record-alias", 0) == 0,
+				"controlled extra link");
+		}
+		auto next = original;
+		++next.sequence;
+		check(store.publish(next) == -ESTALE && !store.publicationRenamed(),
+			mode ? "publication rejects a changed private mode" : "publication rejects an unexpected extra link");
+		struct stat pending{};
+		const bool noPending = fstatat(fixture.store.fd(), "records.pending", &pending, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
+		const auto after = nativeStat(fixture.store.fd(), "records");
+		check(noPending && before.st_dev == after.st_dev && before.st_ino == after.st_ino &&
+			nativeRead(fixture.store.fd(), "records") == bytes,
+			"refused publication preserves original file, bytes and clean staging");
+	}
+}
+
+static void ownershipRoundtrip(const std::string& base) {
+	Fixture fixture(base, "record-ownership-roundtrip");
+	auto value = snapshot();
+	Store store;
+	okay(Store::openAt(fixture.store.fd(), true, {}, store), "open ownership persistence store");
+	okay(store.publish(value), "publish original ownership records");
+	value.sequence++;
+	value.records[3].metadata = metadata(Kind::Regular, 321, 654, 0640);
+	value.records[4].metadata = metadata(Kind::Symlink, 543, 987, 0777);
+	okay(store.publish(value), "publish synthetic updated ownership records");
+	store = Store();
+	okay(Store::openAt(fixture.store.fd(), false, {}, store), "reopen ownership persistence store");
+	Snapshot loaded;
+	okay(store.read(loaded), "reload ownership persistence records");
+	bool identical = loaded.sequence == value.sequence && loaded.edges == value.edges &&
+		loaded.records.size() == value.records.size();
+	for (size_t i = 0; identical && i < value.records.size(); ++i) {
+		const auto& a = loaded.records[i]; const auto& b = value.records[i];
+		identical = a.key == b.key && a.metadata == b.metadata &&
+			a.logicalLinks == b.logicalLinks && a.fileNumber == b.fileNumber;
+	}
+	check(identical, "all explicit ownership values and alias relationships survive close and reopen");
+}
+
 static void numberedCodec() {
 	auto original = snapshot();
 	original.writableFileNumbers = true;
@@ -244,7 +300,7 @@ static void failedPublications(const std::string& base) {
 }
 int main(int argc, char** argv) {
 	require(argc == 2 && geteuid() != 0, "ordinary private-directory invocation"); alarm(30);
-	try { codec(); numberedCodec(); generationCodec(); capacityCodec(argv[1]); publications(argv[1]); failedPublications(argv[1]); }
+	try { codec(); numberedCodec(); generationCodec(); capacityCodec(argv[1]); publications(argv[1]); publicationMetadataDrift(argv[1]); ownershipRoundtrip(argv[1]); failedPublications(argv[1]); }
 	catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
 	return finish("filesystem records");
 }
