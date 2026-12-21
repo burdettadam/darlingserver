@@ -132,8 +132,7 @@ bool writableOverlayLeaf(int parent, const char* name, const struct stat& from) 
 	Fd held(openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
 	struct stat now;
 	struct statvfs fs;
-	if (!held.ok() || fstat(held.get(), &now) || now.st_dev != from.st_dev || now.st_ino != from.st_ino ||
-		now.st_mode != from.st_mode || now.st_uid != from.st_uid || now.st_gid != from.st_gid ||
+	if (!held.ok() || fstat(held.get(), &now) || !sameDirectorySnapshot(from, now) ||
 		fstatvfs(held.get(), &fs) || !(fs.f_flag & ST_RDONLY) || flistxattr(held.get(), nullptr, 0) != 0)
 		return false;
 	DirList children(held.get());
@@ -143,7 +142,15 @@ bool writableOverlayLeaf(int parent, const char* name, const struct stat& from) 
 		if (fstatat(children.fd(), child, &entry, AT_SYMLINK_NOFOLLOW) || S_ISDIR(entry.st_mode))
 			return false;
 	}
-	return errno == 0;
+	if (errno != 0) return false;
+	// A read-only mount does not preclude changes via another writable view.
+	// Reject a changed held directory or name and recheck the mount and xattrs
+	// after the scan. This is conservative observation, not an immutable seal.
+	struct stat named;
+	return !fstatvfs(held.get(), &fs) && (fs.f_flag & ST_RDONLY) &&
+		flistxattr(held.get(), nullptr, 0) == 0 &&
+		!fstat(held.get(), &now) && sameDirectorySnapshot(from, now) &&
+		!fstatat(parent, name, &named, AT_SYMLINK_NOFOLLOW) && sameDirectorySnapshot(from, named);
 }
 
 enum class MirrorMode { Eager, FreshOverlay, ResumeOverlay };
@@ -677,6 +684,16 @@ bool copyBelow(int lowerFd, int upperFd, const std::string& path, CopiedLinks* l
 	return true;
 }
 
+}
+
+bool sameDirectorySnapshot(const struct stat& before, const struct stat& after) {
+	return S_ISDIR(before.st_mode) && S_ISDIR(after.st_mode) &&
+		before.st_dev == after.st_dev && before.st_ino == after.st_ino &&
+		before.st_mode == after.st_mode && before.st_uid == after.st_uid &&
+		before.st_gid == after.st_gid && before.st_nlink == after.st_nlink &&
+		before.st_size == after.st_size &&
+		compareTimespec(before.st_mtim, after.st_mtim) == 0 &&
+		compareTimespec(before.st_ctim, after.st_ctim) == 0;
 }
 
 bool isPlainOptionPath(std::string_view path) {

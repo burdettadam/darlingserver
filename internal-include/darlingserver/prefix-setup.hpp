@@ -53,6 +53,12 @@ namespace DarlingServer::PrefixSetup {
 	// Whether a directory is root's and closed to everybody else.
 	bool privateRootDirAcceptable(const struct stat& st);
 
+	// Compare observations of one physical directory during a single walk.
+	// Directory reads can change atime. Other metadata changes invalidate the
+	// observation; matching values alone do not prove immutable contents or
+	// guest ownership.
+	bool sameDirectorySnapshot(const struct stat& before, const struct stat& after);
+
 	// Creates in the directory upperFd every directory of the tree below lowerFd that it lacks, with
 	// the permission bits of the lower directory. Existing entries are left as they are, and nothing
 	// in the upper tree is followed if it is not a real directory. Run as the user, this makes the

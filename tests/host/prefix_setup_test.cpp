@@ -276,6 +276,37 @@ static void testFreshOverlay() {
 	close(upper);
 }
 
+static void testDirectorySnapshot() {
+	mkdirs("directory-observation");
+	int held = openDir("directory-observation");
+	struct stat before{}, current{};
+	if (fstat(held, &before) != 0) std::exit(2);
+	CHECK(sameDirectorySnapshot(before, before), "unchanged held directory is a matching observation");
+	current = before; current.st_atim.tv_sec++;
+	CHECK(sameDirectorySnapshot(before, current), "read-induced atime is not an ownership or membership change");
+	current = before; current.st_uid++;
+	CHECK(!sameDirectorySnapshot(before, current), "directory owner changes invalidate observation");
+	current = before; current.st_gid++;
+	CHECK(!sameDirectorySnapshot(before, current), "directory group changes invalidate observation");
+	current = before; current.st_mode ^= S_IWUSR;
+	CHECK(!sameDirectorySnapshot(before, current), "directory mode changes invalidate observation");
+	current = before; current.st_dev++;
+	CHECK(!sameDirectorySnapshot(before, current), "a different device invalidates observation");
+	current = before; current.st_ino++;
+	CHECK(!sameDirectorySnapshot(before, current), "a substituted inode invalidates observation");
+	current = before; current.st_mtim.tv_nsec ^= 1;
+	CHECK(!sameDirectorySnapshot(before, current), "directory modification time changes invalidate observation");
+	current = before; current.st_ctim.tv_nsec ^= 1;
+	CHECK(!sameDirectorySnapshot(before, current), "directory change time changes invalidate observation");
+	current = before; current.st_size++;
+	CHECK(!sameDirectorySnapshot(before, current), "directory size changes invalidate observation");
+	current = before; current.st_nlink++;
+	CHECK(!sameDirectorySnapshot(before, current), "directory link count changes invalidate observation");
+	CHECK(mkdirat(held, "nested", 0700) == 0 && fstat(held, &current) == 0 &&
+		!sameDirectorySnapshot(before, current), "actual new directory membership invalidates observation");
+	close(held);
+}
+
 static void testMirrorRetry() {
 	mkdirs("retry");
 	mkdirs("retry/lower");
@@ -642,6 +673,7 @@ int main(int argc, char** argv) {
 	testMirror();
 	if (geteuid() != 0) testMirrorUnwritableDirectory();
 	testFreshOverlay();
+	testDirectorySnapshot();
 	testMirrorRetry();
 	testCopy();
 	testCopyWithoutOwners();
