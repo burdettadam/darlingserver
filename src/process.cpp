@@ -1069,14 +1069,8 @@ int DarlingServer::Process::_selectedExecCompletionStatusLocked(ExecAttemptID at
 		selected->session->attachment, _execImageSequence, attempt)) return -ESTALE;
 	if (int error = _selectedExecStandardObservationStatusLocked(*selected)) return error;
 	if (int error = _selectedExecStandardPlanStatusLocked(*selected, true)) return error;
-	const auto& metadata = selected->executable->metadata();
-	const auto& plan = *selected->credentialPlan;
-	// This route still admits ordinary execution only. Keeping metadata and a
-	// future-capable credential plan does not activate executable privilege.
-	if (selected->executable->policy() != Filesystem::ExecutablePrivilegePolicy::OrdinaryOnly ||
-		(metadata.mode & 06000) || plan.policy != dtape_exec_credential_policy_ordinary) return -EOPNOTSUPP;
-	if (plan.executable_uid != metadata.uid || plan.executable_gid != metadata.gid ||
-		plan.executable_mode != metadata.mode) return -ESTALE;
+	if (int error = ExecAdmission::ordinaryExecutableStatus(selected->executable->policy(),
+		selected->executable->metadata(), *selected->credentialPlan)) return error;
 	// A valid flag from another registration is not this source's completion.
 	// The exact source was matched at registration under this generation.
 	if (_csState.code_signing_policy != dserver_code_signing_policy_enforce ||
@@ -1473,12 +1467,8 @@ int DarlingServer::Process::_execStartupStatusLocked(const std::shared_ptr<Threa
 		!selected->credentialPlan) return -ESTALE;
 	if (!_filesystemThreadMatchesLocked(thread, selected->threadIdentity) ||
 		selected->thread.owner_before(thread) || thread.owner_before(selected->thread)) return -ESRCH;
-	const auto& metadata = selected->executable->metadata();
-	const auto& plan = *selected->credentialPlan;
-	if (selected->executable->policy() != Filesystem::ExecutablePrivilegePolicy::OrdinaryOnly ||
-		(metadata.mode & 06000) || plan.policy != dtape_exec_credential_policy_ordinary) return -EOPNOTSUPP;
-	if (plan.executable_uid != metadata.uid || plan.executable_gid != metadata.gid ||
-		plan.executable_mode != metadata.mode) return -ESTALE;
+	if (int error = ExecAdmission::ordinaryExecutableStatus(selected->executable->policy(),
+		selected->executable->metadata(), *selected->credentialPlan)) return error;
 	if (phase == dserver_exec_startup_bind) {
 		auto pending = _pendingExecAttempts.find(attempt);
 		if (_activeExecAttempt || _pendingSelectedExec != selected || _lastExecAttempt != attempt ||

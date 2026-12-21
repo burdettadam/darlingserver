@@ -592,6 +592,45 @@ static void standardDispositionControls() {
 
 int main() {
 	const auto plan = ordinaryPlan();
+	using Policy = Filesystem::ExecutablePrivilegePolicy;
+	using Metadata = Filesystem::Records::Metadata;
+	Metadata metadata{};
+	metadata.uid = plan.executable_uid;
+	metadata.gid = plan.executable_gid;
+	metadata.mode = plan.executable_mode;
+	const auto ordinaryStatus = [&](const Metadata& value, const dtape_exec_credential_plan_t& credentials,
+		Policy policy = Policy::OrdinaryOnly) {
+		return ExecAdmission::ordinaryExecutableStatus(policy, value, credentials);
+	};
+	check(ordinaryStatus(metadata, plan) == 0, "ordinary selected metadata matches the credential plan");
+	for (unsigned field = 0; field < 3; ++field) {
+		auto changed = metadata;
+		switch (field) {
+			case 0: ++changed.uid; break;
+			case 1: ++changed.gid; break;
+			default: changed.mode ^= 0010; break;
+		}
+		check(ordinaryStatus(changed, plan) == -ESTALE, "each selected metadata field must match");
+		check(ordinaryStatus(changed, plan, static_cast<Policy>(0)) == -EOPNOTSUPP,
+			"unsupported image policy is refused before stale metadata");
+	}
+	for (uint16_t bit : {04000, 02000}) {
+		auto changed = metadata;
+		changed.mode |= bit;
+		auto changedPlan = plan;
+		changedPlan.executable_mode = changed.mode;
+		check(ordinaryStatus(changed, changedPlan) == -EOPNOTSUPP,
+			"matching set-ID metadata is not ordinary admission");
+	}
+	auto restrictedMetadataPlan = plan;
+	restrictedMetadataPlan.policy = dtape_exec_credential_policy_trusted_set_id;
+	check(ordinaryStatus(metadata, restrictedMetadataPlan) == -EOPNOTSUPP,
+		"restricted credential policy is not ordinary admission");
+	auto highMetadata = metadata;
+	auto highPlan = plan;
+	highMetadata.uid = highPlan.executable_uid = UINT32_MAX - 1;
+	highMetadata.gid = highPlan.executable_gid = UINT32_MAX - 2;
+	check(ordinaryStatus(highMetadata, highPlan) == 0, "high unsigned ordinary IDs retain exact equality");
 	auto admission = ExecAdmission::prepare(17, 3, plan);
 	check(bool(admission), "ordinary admission preserves distinct IDs and existing taint");
 	check(admission->observers() == ExecAdmission::Observers::PreserveExisting &&

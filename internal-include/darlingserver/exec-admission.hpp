@@ -4,6 +4,7 @@
 
 #include <darlingserver/duct-tape/credentials.h>
 #include <darlingserver/exec-startup.h>
+#include <darlingserver/filesystem-authority.hpp>
 #include <cerrno>
 #include <cstdint>
 #include <limits>
@@ -33,14 +34,25 @@ private:
 
 	static bool sameCredentials(const dtape_exec_credential_plan_t& a,
 		const dtape_exec_credential_plan_t& b) noexcept {
-		return a.before.real_uid == b.before.real_uid && a.before.effective_uid == b.before.effective_uid &&
-			a.before.saved_uid == b.before.saved_uid && a.before.real_gid == b.before.real_gid &&
-			a.before.effective_gid == b.before.effective_gid && a.before.saved_gid == b.before.saved_gid &&
+		return dtape_credentials_equal(&a.before, &b.before) &&
 			a.before_tainted == b.before_tainted && a.executable_uid == b.executable_uid &&
 			a.executable_gid == b.executable_gid && a.executable_mode == b.executable_mode && a.policy == b.policy;
 	}
 
 public:
+	// Both startup and completion must match the exact selected ordinary image.
+	// A retained credential plan alone does not establish executable privilege.
+	static int ordinaryExecutableStatus(Filesystem::ExecutablePrivilegePolicy policy,
+		const Filesystem::Records::Metadata& metadata,
+		const dtape_exec_credential_plan_t& plan) noexcept {
+		if (policy != Filesystem::ExecutablePrivilegePolicy::OrdinaryOnly ||
+			(metadata.mode & 06000) || plan.policy != dtape_exec_credential_policy_ordinary)
+			return -EOPNOTSUPP;
+		if (plan.executable_uid != metadata.uid || plan.executable_gid != metadata.gid ||
+			plan.executable_mode != metadata.mode) return -ESTALE;
+		return 0;
+	}
+
 	static std::optional<ExecAdmission> prepare(uint64_t processIdentity, uint64_t attempt,
 		const dtape_exec_credential_plan_t& credentials) noexcept {
 		constexpr auto reserved = std::numeric_limits<uint32_t>::max();
