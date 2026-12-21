@@ -57,6 +57,22 @@ set_tests_properties(darlingserver_credential_exec_plans PROPERTIES TIMEOUT 20)
 add_test(NAME darlingserver_credential_token_readers COMMAND dserver_task_credentials_test readers)
 set_tests_properties(darlingserver_credential_token_readers PROPERTIES TIMEOUT 25)
 
+# Exercise both production BSD credential adapters with the real locked snapshot.
+add_custom_command(
+	OUTPUT ${gen}/proc_credential_readers.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/proc_credential_readers.inc
+		${host}/extract-static.sh ${root}/duct-tape/src/task.c proc_getuid proc_getgid
+	DEPENDS ${host}/extract-static.sh ${root}/duct-tape/src/task.c
+	VERBATIM
+)
+dserver_host_test(proc_credential_readers SOURCES ${host}/proc_credential_readers_test.c
+	${root}/duct-tape/src/task-credentials.c ${gen}/proc_credential_readers.inc)
+target_include_directories(dserver_proc_credential_readers_test BEFORE PRIVATE ${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
+target_compile_definitions(dserver_proc_credential_readers_test PRIVATE PROC_CREDENTIAL_READERS_INC="${gen}/proc_credential_readers.inc")
+target_compile_options(dserver_proc_credential_readers_test PRIVATE -std=gnu11)
+set_tests_properties(darlingserver_proc_credential_readers PROPERTIES TIMEOUT 15)
+
 # Fork reservation foundation: real pipe/SCM_RIGHTS lifetime and coherent capture.
 dserver_host_test(fork_reservation SOURCES ${host}/fork_reservation_test.cpp ${root}/src/fork-reservation.cpp
 	${root}/src/utility.cpp ${root}/src/message.cpp ${host}/log_stub.cpp)

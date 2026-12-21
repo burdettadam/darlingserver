@@ -501,15 +501,15 @@ uint32_t proc_persona_id(proc_t proc) {
 }
 
 uint32_t proc_getuid(proc_t proc) {
-	int uid;
-	dtape_task_uidgid(dtape_task_for_proc(proc), -1, -1, &uid, NULL);
-	return uid;
+	dtape_credentials_t credentials;
+	dtape_task_get_credentials(dtape_task_for_proc(proc), &credentials);
+	return credentials.effective_uid;
 }
 
 uint32_t proc_getgid(proc_t proc) {
-	int gid;
-	dtape_task_uidgid(dtape_task_for_proc(proc), -1, -1, NULL, &gid);
-	return gid;
+	dtape_credentials_t credentials;
+	dtape_task_get_credentials(dtape_task_for_proc(proc), &credentials);
+	return credentials.effective_gid;
 }
 
 void dtape_task_destroy(dtape_task_t* task) {
