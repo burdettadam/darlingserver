@@ -839,6 +839,22 @@ static void checkSubmissionCompletionAndExceptions() {
 	std::puts("PASS explicit submission transfers completed results and preserves callback exceptions");
 }
 
+static void checkCompletionWithRetainedWorker() {
+	using namespace DarlingServer;
+	// The queue callback may still hold the state after waking the caller.
+	auto work = std::make_shared<BlockingWorkState>();
+	auto worker = work;
+	auto owner = std::make_shared<int>(81);
+	std::weak_ptr<int> result = owner;
+	work->function = [owner = std::move(owner)](const BlockingCancellation&) {};
+	{
+		BlockingCompletion completion(std::move(work));
+		BlockingCompletion moved(std::move(completion));
+		check(!result.expired(), "moving a delivered completion retains the callback result");
+	}
+	check(result.expired() && worker, "worker tail cannot retain a released completion's result");
+}
+
 static void checkConstructedExhaustedSubmission() {
 	using namespace DarlingServer;
 	std::weak_ptr<int> retained;
@@ -982,6 +998,7 @@ int main(int argc, char** argv) {
 	checkDomainHierarchyAndSealing();
 	checkRefusedSubmissionOwnership();
 	checkSubmissionCompletionAndExceptions();
+	checkCompletionWithRetainedWorker();
 	checkConstructedExhaustedSubmission();
 	checkQueuedDomainActivity();
 	checkConcurrentAdmissionAndSeal();

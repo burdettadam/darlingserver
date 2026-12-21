@@ -264,10 +264,16 @@ struct BlockingWorkState {
 class BlockingCompletion {
 	std::function<void()> _captures;
 	std::shared_ptr<BlockingWorkState> _work;
+	std::function<void(const BlockingCancellation&)> _delivered;
 public:
 	BlockingCompletion() = default;
 	explicit BlockingCompletion(std::function<void()>&& captures) noexcept: _captures(std::move(captures)) {}
-	explicit BlockingCompletion(std::shared_ptr<BlockingWorkState>&& work) noexcept: _work(std::move(work)) {}
+	explicit BlockingCompletion(std::shared_ptr<BlockingWorkState>&& work) noexcept: _work(std::move(work)) {
+		// The caller has detached the completed work, but the worker may still
+		// be draining its queue entry. Keep the control for cancellation and
+		// provenance while giving this token sole ownership of the callable.
+		if (_work) _delivered.swap(_work->function);
+	}
 	BlockingCompletion(BlockingCompletion&&) noexcept = default;
 	BlockingCompletion& operator=(BlockingCompletion&&) noexcept = default;
 	BlockingCompletion(const BlockingCompletion&) = delete;

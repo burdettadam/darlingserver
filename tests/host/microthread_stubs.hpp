@@ -60,14 +60,20 @@ struct libsimple_lock_t {
 	bool held = false;
 };
 #define LIBSIMPLE_LOCK_INITIALIZER {}
+// libc declares pthread_self constant, but a suspended microthread may
+// resume on another host. Force a fresh call for each lock observation.
+inline pthread_t currentLockHost() {
+	auto volatile current = &pthread_self;
+	return current();
+}
 inline void libsimple_lock_lock(libsimple_lock_t* lock) {
 	std::unique_lock guard(lock->mutex);
 	lock->cv.wait(guard, [&] { return !lock->held; });
 	lock->held = true;
-	lock->owner = pthread_self();
+	lock->owner = currentLockHost();
 }
 inline void libsimple_lock_unlock(libsimple_lock_t* lock) {
-	check(pthread_equal(lock->owner, pthread_self()), "suspension lock is released by its host");
+	check(pthread_equal(lock->owner, currentLockHost()), "suspension lock is released by its host");
 	++lock->unlocks;
 	{
 		std::lock_guard guard(lock->mutex);
