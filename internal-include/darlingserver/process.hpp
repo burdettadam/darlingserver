@@ -253,7 +253,11 @@ namespace DarlingServer {
 		std::shared_ptr<const Filesystem::ReadableObject> _activeExecImage;
 		bool _execReplacementReady = false;
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
-		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
+		struct ProcessWatch {
+			std::weak_ptr<Kqchan::Process> channel;
+			ExecAttemptID taskGeneration;
+		};
+		std::unordered_map<uintptr_t, ProcessWatch> _listeningKqchannels;
 		// The initial semaphore has generation zero. Successful replacement
 		// publishes its unique attempt ID with the new semaphore. A fork child
 		// retains only the generation observed when selecting its parent task.
@@ -505,7 +509,7 @@ namespace DarlingServer {
 
 		bool _readOrWriteMemory(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode) const;
 
-		void _notifyListeningKqchannels(uint32_t event, int64_t data);
+		void _notifyListeningKqchannels(uint32_t event, int64_t data, ExecAttemptID execGeneration = 0);
 
 #if DSERVER_EXTENDED_DEBUG
 		void _registerName(uint32_t name, uintptr_t pointer);

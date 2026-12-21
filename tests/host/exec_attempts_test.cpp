@@ -521,7 +521,8 @@ struct Process: std::enable_shared_from_this<Process> {
     void _closeSmapsDescriptor() {}
     std::atomic<bool> _smapsStale{false};
     void _resetCodeSigningState() { _csState.darling_flags = 0; }
-    void _notifyListeningKqchannels(unsigned event, int) {
+    void _notifyListeningKqchannels(unsigned event, int, uint64_t generation = 0) {
+        if (event == NOTE_EXEC && (!generation || generation != _forkWaitGeneration)) std::abort();
         if (event == NOTE_EXEC) ++execNotifications;
         if (event == NOTE_EXIT) ++exitNotifications;
         if (event == NOTE_FORK) ++forkNotifications;

@@ -93,7 +93,7 @@ public:
 	uint64_t nsid() const { return namespaceID; }
 	static uint64_t operationImageSequence(const Filesystem::ProcessOperation& operation) { return operation.imageSequence; }
 	static uint64_t operationAdmissionSequence(const Filesystem::ProcessOperation& operation) { return operation.execSequence; }
-	void _notifyListeningKqchannels(uint32_t, int64_t) { ++execNotifications; }
+	void _notifyListeningKqchannels(uint32_t, int64_t, ExecAttemptID) { ++execNotifications; }
 	int completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt);
 	int cancelExecCheckout(uint64_t processIdentity, ExecAttemptID attempt);
 	void noteExecFailed(ExecAttemptID attempt);

@@ -1151,7 +1151,7 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 			continue;
 		}
 		if (publish) dtape_task_publish_credentials(task.get());
-		_notifyListeningKqchannels(NOTE_EXEC, 0);
+		_notifyListeningKqchannels(NOTE_EXEC, 0, attempt);
 		return 0;
 	}
 };
@@ -1846,7 +1846,9 @@ bool DarlingServer::Process::waitForChildAfterFork() {
 void DarlingServer::Process::registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan) {
 	std::unique_lock lock(_rwlock);
 	uintptr_t id = static_cast<std::shared_ptr<Kqchan>>(kqchan)->_idForProcess();
-	_listeningKqchannels[id] = kqchan;
+	// The fork-wait generation is published with the task under this lock.
+	// Unlike _execImageSequence, it never advances before the new PID version.
+	_listeningKqchannels[id] = {kqchan, _forkWaitGeneration};
 };
 
 void DarlingServer::Process::unregisterListeningKqchan(uintptr_t kqchanID) {
@@ -1854,7 +1856,7 @@ void DarlingServer::Process::unregisterListeningKqchan(uintptr_t kqchanID) {
 	_listeningKqchannels.erase(kqchanID);
 };
 
-void DarlingServer::Process::_notifyListeningKqchannels(uint32_t event, int64_t data) {
+void DarlingServer::Process::_notifyListeningKqchannels(uint32_t event, int64_t data, ExecAttemptID execGeneration) {
 	decltype(_listeningKqchannels) listeningKqchannels;
 
 	// we do NOT want to be holding our rwlock when we notify the kqchannels; that can lead to deadlocks
@@ -1863,8 +1865,12 @@ void DarlingServer::Process::_notifyListeningKqchannels(uint32_t event, int64_t 
 		listeningKqchannels = _listeningKqchannels;
 	}
 
-	for (auto& [id, maybeKqchan]: listeningKqchannels) {
-		auto kqchan = maybeKqchan.lock();
+	for (auto& [id, watch]: listeningKqchannels) {
+		// Completion may follow task publication. A watch on the new task
+		// must not receive its own activation or a delayed earlier one.
+		if (event == NOTE_EXEC && watch.taskGeneration >= execGeneration)
+			continue;
+		auto kqchan = watch.channel.lock();
 
 		if (!kqchan) {
 			continue;

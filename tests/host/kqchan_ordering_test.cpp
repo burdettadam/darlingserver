@@ -13,6 +13,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
+#include <shared_mutex>
+#include <unordered_map>
 
 static unsigned checks, failures;
 static void check(bool condition, const char* description) {
@@ -83,10 +85,17 @@ public:
 	}
 	static void releaseDeferred(Kqchan::Process& channel) { channel._sendDeferredNotification(); }
 	static void closeServer(Kqchan::Process& channel) { channel._socket.reset(); }
-	void unregisterListeningKqchan(uintptr_t) {}
-	void registerListeningKqchan(std::shared_ptr<Kqchan::Process>) {
-		throw std::runtime_error("fork tracking is outside this fixture");
-	}
+	using ExecAttemptID = uint64_t;
+	std::shared_mutex _rwlock;
+	ExecAttemptID _forkWaitGeneration = 0;
+	struct ProcessWatch {
+		std::weak_ptr<Kqchan::Process> channel;
+		ExecAttemptID taskGeneration;
+	};
+	std::unordered_map<uintptr_t, ProcessWatch> _listeningKqchannels;
+	void unregisterListeningKqchan(uintptr_t);
+	void registerListeningKqchan(std::shared_ptr<Kqchan::Process>);
+	void _notifyListeningKqchannels(uint32_t, int64_t, ExecAttemptID);
 	void registerKqchan(std::shared_ptr<Kqchan::Process>) {
 		throw std::runtime_error("fork tracking is outside this fixture");
 	}
@@ -303,11 +312,28 @@ static void observationGuards() {
 	check((packet.flags & MSG_TRUNC) && !packet.modifyReply(), "fixture rejects native packet truncation");
 }
 
+static void replacementWatchBoundary() {
+	Pair before, after;
+	Driver target;
+	target.registerListeningKqchan(before.channel);
+	// Task publication and loader completion are separate server calls.
+	target._forkWaitGeneration = 7;
+	target.registerListeningKqchan(after.channel);
+	target._notifyListeningKqchannels(NOTE_EXEC, 0, 7);
+	check(Driver::events(*before.channel) == 1 && Driver::fresh(*after.channel),
+		"only a watch on the previous task sees its replacement");
+	target._forkWaitGeneration = 9;
+	target._notifyListeningKqchannels(NOTE_EXEC, 0, 9);
+	check(Driver::events(*after.channel) == 1, "a late watch observes the next exec");
+	DarlingServer::Thread::drain();
+}
+
 int main() {
 	alarm(15);
 	try {
 		freshEmpty();
 		priorEvent();
+		replacementWatchBoundary();
 		backpressure();
 		deferredCounterexample();
 		endpointFailure();

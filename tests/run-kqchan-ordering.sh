@@ -40,6 +40,10 @@ sh "$root/tests/host/extract-static.sh" "$source_root/src/kqchan.cpp" \
     DarlingServer::Kqchan::Process::_checkForEventsAsyncFactory \
     DarlingServer::Kqchan::Process::_idForProcess \
     DarlingServer::Kqchan::Process::sharedFromRoot > "$work/methods.inc"
+sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
+    DarlingServer::Process::registerListeningKqchan \
+    DarlingServer::Process::unregisterListeningKqchan \
+    DarlingServer::Process::_notifyListeningKqchannels >> "$work/methods.inc"
 set -- -std=c++17 -g -O1 -Wall -Wextra -Werror -pthread \
     -I"$work/include" -I"$source_root/internal-include" -I"$source_root/include" \
     -DKQCHAN_CONSTRUCTORS_INC=\""$work/constructors.inc"\" \
