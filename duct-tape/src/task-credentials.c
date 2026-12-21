@@ -194,6 +194,14 @@ static bool exec_metadata_valid(uint32_t uid, uint32_t gid, uint32_t mode,
 	return policy == dtape_exec_credential_policy_trusted_set_id;
 }
 
+// Successful image completion records the resulting effective IDs as saved.
+// This is only a value transformation: the caller still selects the policy,
+// validates completion, preserves history and coordinates token publication.
+static void record_exec_saved_ids(dtape_credentials_t* ids) {
+	ids->saved_uid = ids->effective_uid;
+	ids->saved_gid = ids->effective_gid;
+}
+
 bool dtape_task_plan_exec_credentials_locked(dtape_task_t* task, uint32_t uid,
 	uint32_t gid, uint32_t mode, dtape_exec_credential_policy_t policy,
 	dtape_exec_credential_plan_t* plan) {
@@ -224,8 +232,7 @@ bool dtape_task_apply_exec_credentials_locked(dtape_task_t* task,
 	// Executable mode processing changes effective IDs only, then records
 	// them as saved IDs. Real IDs and Process-owned groups remain unchanged.
 	// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/execve.2.html
-	next.saved_uid = next.effective_uid;
-	next.saved_gid = next.effective_gid;
+	record_exec_saved_ids(&next);
 	// Keep ordinary exec's established sticky-taint behavior. A trusted
 	// executable identity change taints the new image; a reset needs a
 	// separately established clean-exec policy, never merely equal IDs.
@@ -239,8 +246,7 @@ bool dtape_task_apply_exec_credentials_locked(dtape_task_t* task,
 void dtape_task_credentials_on_exec_locked(dtape_task_t* task) {
 	// execve preserves real IDs and records the resulting effective IDs as saved
 	// IDs: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/execve.2.html
-	task->credentials.saved_uid = task->credentials.effective_uid;
-	task->credentials.saved_gid = task->credentials.effective_gid;
+	record_exec_saved_ids(&task->credentials);
 	// Preserve known taint. This caller has no trusted set-ID/clean-exec
 	// provenance, so equal IDs alone cannot establish the documented reset.
 	// TODO: apply the clean-exec reset with authoritative exec policy.

@@ -748,6 +748,62 @@ static void test_exec_plans(void) {
 	pthread_mutex_destroy(&task.xnu_task.lock);
 }
 
+// Exercise the two existing ordinary completion routes on identical coherent
+// input values. Expected tuples are independent of the production helper.
+// This is a host-only value parity check, not executable identity evidence.
+static void test_ordinary_exec_completion_parity(void) {
+	const struct {
+		dtape_credentials_t before, after;
+	} cases[] = {
+		{{501, 501, 501, 20, 20, 20}, {501, 501, 501, 20, 20, 20}},
+		{{501, 502, 503, 20, 21, 22}, {501, 502, 502, 20, 21, 21}},
+		{{501, 502, 502, 20, 21, 22}, {501, 502, 502, 20, 21, 21}},
+		{{501, 502, 503, 20, 21, 21}, {501, 502, 502, 20, 21, 21}},
+		{{UINT32_MAX - 1, UINT32_MAX - 2, 503, 20, 21, 22},
+		 {UINT32_MAX - 1, UINT32_MAX - 2, UINT32_MAX - 2, 20, 21, 21}},
+		{{501, 502, 503, UINT32_MAX - 1, UINT32_MAX - 2, 22},
+		 {501, 502, 502, UINT32_MAX - 1, UINT32_MAX - 2, UINT32_MAX - 2}},
+	};
+	for (size_t index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+		for (unsigned history = 0; history <= 1; ++history) {
+			dtape_task_t planned, legacy;
+			dtape_task_t* tasks[] = {&planned, &legacy};
+			const dtape_credentials_t before = cases[index].before;
+			const security_token_t security = {{before.effective_uid, before.effective_gid}};
+			const audit_token_t audit = {{777, before.effective_uid, before.effective_gid,
+				before.real_uid, before.real_gid, 120, 888, 999}};
+			for (size_t route = 0; route < sizeof(tasks) / sizeof(tasks[0]); ++route) {
+				prepare_task(tasks[route], 120);
+				tasks[route]->credentials = before;
+				tasks[route]->credentials_tainted = history != 0;
+				tasks[route]->xnu_task.sec_token = security;
+				tasks[route]->xnu_task.audit_token = audit;
+			}
+			dtape_exec_credential_plan_t plan;
+			bool publish = true;
+			task_lock(&planned.xnu_task);
+			bool prepared = dtape_task_plan_exec_credentials_locked(&planned, 501, 20,
+				0755, dtape_exec_credential_policy_ordinary, &plan);
+			bool applied = prepared && dtape_task_apply_exec_credentials_locked(&planned, &plan, &publish);
+			task_unlock(&planned.xnu_task);
+			dtape_task_credentials_on_exec(&legacy);
+			char label[160];
+			snprintf(label, sizeof(label), "ordinary completion parity case %zu history %u: independent tuple", index, history);
+			CHECK(applied && equal_credentials(&planned.credentials, &cases[index].after) &&
+				equal_credentials(&legacy.credentials, &cases[index].after), label);
+			snprintf(label, sizeof(label), "ordinary completion parity case %zu history %u: tokens, history and notifications", index, history);
+			CHECK(!publish && planned.notifications == 0 && legacy.notifications == 0 &&
+				planned.credentials_tainted == (history != 0) && legacy.credentials_tainted == (history != 0) &&
+				memcmp(&planned.xnu_task.sec_token, &security, sizeof(security)) == 0 &&
+				memcmp(&legacy.xnu_task.sec_token, &security, sizeof(security)) == 0 &&
+				memcmp(&planned.xnu_task.audit_token, &audit, sizeof(audit)) == 0 &&
+				memcmp(&legacy.xnu_task.audit_token, &audit, sizeof(audit)) == 0, label);
+			pthread_mutex_destroy(&planned.xnu_task.lock);
+			pthread_mutex_destroy(&legacy.xnu_task.lock);
+		}
+	}
+}
+
 int main(int argc, char** argv) {
 	if (argc > 1 && strcmp(argv[1], "operations") == 0) {
 		test_typed_operations();
@@ -763,6 +819,7 @@ int main(int argc, char** argv) {
 	} else if (argc > 1 && strcmp(argv[1], "exec-plans") == 0) {
 		alarm(20);
 		test_exec_plans();
+		test_ordinary_exec_completion_parity();
 	} else {
 		test_numeric_credential_equality();
 		test_initial_and_legacy_state();
