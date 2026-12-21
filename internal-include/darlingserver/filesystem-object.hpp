@@ -22,6 +22,11 @@ struct NativeMetadata {
 	bool mountRoot;
 };
 
+// Compare live references only. This does not certify contents or ownership.
+inline bool sameNativeIdentity(const NativeMetadata& a, const NativeMetadata& b) {
+	return a.mountId == b.mountId && a.deviceMajor == b.deviceMajor && a.deviceMinor == b.deviceMinor && a.inode == b.inode;
+}
+
 // An internal server-owned reference, independent of a client's descriptor
 // number after pin() succeeds. The caller must keep the borrowed input open
 // until it is duplicated. Owning a reference does not grant access rights.

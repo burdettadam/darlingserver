@@ -7,8 +7,15 @@ compiler=${1:-${CXX:-c++}}
 startup_source=${2:-$root/src/darlingserver.cpp}
 work=$(mktemp -d "${TMPDIR:-/tmp}/darling-startup-directories.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
-sh "$root/tests/host/extract-static.sh" "$startup_source" \
-    procFdPath moveOntoPrefix mountOverlayfs > "$work/startup.inc"
+set -- procFdPath moveOntoPrefix
+if grep -q '^static int checkImageSource(' "$startup_source"; then
+    echo '#define STARTUP_HAS_SOURCE_CHECK 1' > "$work/startup.inc"
+    grep '^static const int mirrorStampDepth =' "$startup_source" >> "$work/startup.inc"
+    set -- "$@" checkImageSource measureImage imageIdentity mirrorDirectoriesIntoPrefix
+else
+    echo '#define STARTUP_HAS_SOURCE_CHECK 0' > "$work/startup.inc"
+fi
+sh "$root/tests/host/extract-static.sh" "$startup_source" "$@" mountOverlayfs >> "$work/startup.inc"
 binding=$(python3 -B - "$work/startup.inc" <<'PY'
 from pathlib import Path
 import sys
@@ -23,7 +30,7 @@ if [ "${STARTUP_DIRECTORIES_SANITIZE:-0}" = 1 ]; then
 fi
 "$compiler" "$@" "$root/tests/host/startup_directories_test.cpp" \
     "$root/src/startup-directories.cpp" "$root/src/filesystem-object.cpp" \
-    "$root/src/utility.cpp" -Wl,--wrap=fcntl -Wl,--wrap=syscall -o "$work/test"
+    "$root/src/utility.cpp" "$root/src/prefix-setup.cpp" -Wl,--wrap=fcntl -Wl,--wrap=syscall -o "$work/test"
 mkdir "$work/fixture"
 if [ "${STARTUP_MOUNT_ONLY:-0}" = 1 ]; then
     "$work/test" "$work/fixture" --mount-only

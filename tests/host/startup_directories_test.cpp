@@ -4,6 +4,7 @@
 // selected lower-open failure; the other fault injections are labeled below.
 #include <darlingserver/startup-directories.hpp>
 #include <darlingserver/kernel-overlay.hpp>
+#include <darlingserver/prefix-setup.hpp>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
@@ -350,6 +351,11 @@ static int controlled_mount(const char*, const char*, const char*, unsigned long
     if (error) { errno = error; return -1; }
     return 0;
 }
+// Exercise the real directory walker as the current caller without changing IDs.
+template<class Fn>
+static bool runAsUser(uid_t uid, gid_t gid, Fn&& fn) {
+    return uid == getuid() && gid == getgid() && fn();
+}
 #define open controlled_open
 #define mount controlled_mount
 #include STARTUP_HELPERS_INC
@@ -390,6 +396,48 @@ static void mountControls(const std::string& root) {
     const unsigned initialCount = descriptorCount();
     std::string setup;
     FD prefix, work, lower;
+#if STARTUP_HAS_SOURCE_CHECK
+    {
+        beginMountCase(root, setup, prefix, work);
+        const auto& path = DarlingServer::Config::lowerPath;
+        FD source(::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        Object measured;
+        require(Object::pin(source.fd(), measured) == 0, "hold the observed installation directory");
+        std::string identity;
+        require(mkdirat(source.fd(), "original", 0700) == 0, "original lower entry");
+        CHECK(imageIdentity(identity, &measured) && !identity.empty() &&
+            lseek(source.fd(), 0, SEEK_CUR) == 0, "measurement leaves the held directory offset unchanged");
+        CHECK(mirrorDirectoriesIntoPrefix(prefix.fd(), getuid(), getgid(), &identity, &measured) &&
+            faccessat(prefix.fd(), "original", F_OK, 0) == 0, "user mirror sees the measured directory");
+        int error = -999;
+        FD first(mountOverlayfs(prefix.fd(), work.fd(), &lower, &error, &measured));
+        CHECK(first.fd() >= 0 && error == 0 && sameObject(lower.fd(), source.fd()),
+            "independent open of the measured source publishes the mounted binding");
+        first = FD();
+        lower = FD();
+        mountCalls = moveCalls = 0;
+        error = -999;
+        unsigned count = descriptorCount();
+        bindingOpenFails = true;
+        CHECK(mountOverlayfs(prefix.fd(), work.fd(), &lower, &error, &measured) < 0 &&
+            errno == EACCES && !mountCalls, "measured source cannot fall back to a pathname");
+        bindingOpenFails = false;
+        CHECK(mountOverlayfs(prefix.fd(), work.fd(), nullptr, nullptr, &measured) < 0 &&
+            errno == EINVAL && !mountCalls, "measured source requires the registered mount path");
+        require(rename(path.c_str(), retiredLowerPath.c_str()) == 0 && mkdir(path.c_str(), 0700) == 0,
+            "replace the installation name before assembly");
+        std::string changed;
+        require(mkdir((path + "/replacement").c_str(), 0700) == 0, "replacement lower entry");
+        CHECK(!imageIdentity(changed, &measured) && changed.empty(), "do not measure a replacement lower");
+        CHECK(!mirrorDirectoriesIntoPrefix(prefix.fd(), getuid(), getgid(), &identity, &measured) &&
+            faccessat(prefix.fd(), "replacement", F_OK, 0) < 0 && errno == ENOENT,
+            "do not mirror replacement entries with the original stamp");
+        CHECK(mountOverlayfs(prefix.fd(), work.fd(), &lower, &error, &measured) < 0 &&
+            errno == ESTALE && !mountCalls && !moveCalls, "reject a new lower before any mount or move");
+        CHECK(error == -999 && lower.fd() == -1 && descriptorCount() == count,
+            "source mismatch publishes nothing and closes temporary references");
+    }
+#endif
     for (int failure : {0, EINVAL, EPERM}) {
         beginMountCase(root, setup, prefix, work);
         firstMountError = failure;

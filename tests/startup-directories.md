@@ -16,11 +16,18 @@ the existing retry without that option. The helper publishes its owned lower
 descriptor only after `moveOntoPrefix` succeeds. Failure leaves the caller's
 descriptor and binding-error outputs unchanged.
 
-If the optional lower open fails, ordinary setup retains its existing pathname
-mount input. The registration records `BindingUnavailable` and the negative
-native error; it does not reopen a lower afterward and describe that object as
-the mount's source. Rootless does not request this binding. FUSE, NonRoot/copy,
-and the earlier directory-mirroring operation keep their existing paths.
+Before measurement, Root kernel-overlay startup tries to hold a user-opened
+reference to the installation directory. When available, measurement, the
+user mirror and mount assembly each reopen the configured path independently
+and compare mount ID, device and inode with that reference. A mismatch
+prevents the affected operation. Assembly cannot fall back to a pathname
+once a reference has been selected. This checks the directory identity only.
+It establishes neither immutable contents nor guest ownership.
+
+If the initial user open fails or native mount IDs are unsupported, the
+legacy route retains its optional binding. If that binding fails, the mount
+uses the configured pathname and registration records `BindingUnavailable`
+with the native error. Rootless, FUSE and NonRoot/copy retain their paths.
 
 After a successful Root kernel-overlay assembly, the factory borrows the exact
 lower descriptor and `mergedFd`. It opens `.` relative to each held directory
@@ -82,9 +89,9 @@ sh tests/run-startup-directories.sh clang++
 ```
 
 The driver compiles the complete current `startup-directories.cpp`,
-`filesystem-object.cpp`, and `utility.cpp`. It also extracts complete,
-unchanged `procFdPath`, `moveOntoPrefix`, and `mountOverlayfs` bodies from
-`darlingserver.cpp`. The fixture substitutes the private setup location and its
+`filesystem-object.cpp`, `prefix-setup.cpp` and `utility.cpp`. It extracts the
+measurement, mirror and kernel mount helpers from `darlingserver.cpp`.
+The fixture runs the mirror as the existing caller, substitutes the setup location and its
 root-owned-directory checks, controls the native mount endpoints, and injects
 selected lower-open, duplication, `statx`, and allocation failures. Other native
 operations use the real interfaces. It does not perform privileged mounts or

@@ -661,9 +661,6 @@ struct ProtectedAncestor {
 	NativeMetadata native{};
 	struct stat observed{};
 };
-bool sameNativeIdentity(const NativeMetadata& a, const NativeMetadata& b) {
-	return a.mountId == b.mountId && a.deviceMajor == b.deviceMajor && a.deviceMinor == b.deviceMinor && a.inode == b.inode;
-}
 int captureAncestors(int borrowed, std::vector<ProtectedAncestor>& output) {
 	std::vector<ProtectedAncestor> candidate;
 	Object current; int error = Object::pin(borrowed, current); if (error) return error;
