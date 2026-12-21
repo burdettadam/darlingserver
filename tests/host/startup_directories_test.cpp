@@ -3,6 +3,7 @@
 // The extracted kernel mount helpers use controlled mount endpoints and a
 // selected lower-open failure; the other fault injections are labeled below.
 #include <darlingserver/startup-directories.hpp>
+#include <darlingserver/kernel-overlay.hpp>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
@@ -389,6 +390,21 @@ static void mountControls(const std::string& root) {
     const unsigned initialCount = descriptorCount();
     std::string setup;
     FD prefix, work, lower;
+    for (int failure : {0, EINVAL, EPERM}) {
+        beginMountCase(root, setup, prefix, work);
+        firstMountError = failure;
+        using namespace DarlingServer::PrefixSetup;
+        const auto& source = DarlingServer::Config::lowerPath;
+        int result = mountKernelOverlay<OverlayIndex::Required>(
+            controlled_mount, setup.c_str(), source, "/upper", "/work");
+        int error = errno;
+        CHECK(mountCalls == 1 && moveCalls == 0 &&
+            (failure ? (result == -1 && error == failure) : result == 0),
+            "required indexing propagates the first result without fallback");
+        CHECK(mountOptions.size() == 1 && mountOptions.front() == "lowerdir=" + source +
+            ",upperdir=/upper,workdir=/work,index=on,nfs_export=off,uuid=on,metacopy=off,redirect_dir=on,xino=on",
+            "indexed assembly requests the complete linked copy-up profile");
+    }
     beginMountCase(root, setup, prefix, work);
     replaceLowerAtMount = true;
     int error = -999;

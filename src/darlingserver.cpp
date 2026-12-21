@@ -56,6 +56,7 @@
 #include <darlingserver/server.hpp>
 #include <darlingserver/config.hpp>
 #include <darlingserver/prefix-setup.hpp>
+#include <darlingserver/kernel-overlay.hpp>
 #include <darlingserver/run-mode.hpp>
 #include <darlingserver/container-enrollment.hpp>
 #include <darlingserver/startup-composefs-coordinator.hpp>
@@ -988,10 +989,8 @@ static int mountOverlayfs(int prefixFd, int workFd, DarlingServer::FD* installed
 			bindingError = -errno;
 		}
 	}
-	std::string opts = "lowerdir=" + lowerPath + ",upperdir=" + upper + ",workdir=" + work;
-	if (mount("overlay", merged.c_str(), "overlay", 0, (opts + ",index=off").c_str()) != 0 &&
-		(errno != EINVAL || mount("overlay", merged.c_str(), "overlay", 0, opts.c_str()) != 0))
-	{
+	if (DarlingServer::PrefixSetup::mountKernelOverlay<DarlingServer::PrefixSetup::OverlayIndex::Legacy>(
+				mount, merged.c_str(), lowerPath, upper, work) != 0) {
 		fprintf(stderr, "Cannot mount overlay: %s\n", strerror(errno));
 		return -1;
 	}
