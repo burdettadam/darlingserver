@@ -41,23 +41,24 @@ int fixture(PathContext& context, bool resume) {
 	// chooses a declaration, a digest or a native descriptor.
 	FD trial(open("/trial", directory));
 	if (trial.fd() < 0) return -errno;
-	FD catalog(openat(trial.fd(), "stat-catalog", directory));
+	FD catalog(openat(trial.fd(), resume ? "stat-current" : "stat-catalog", directory));
 	if (catalog.fd() < 0) return -errno;
 	FD receipt(openat(trial.fd(), "stat-digests", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
 	if (receipt.fd() < 0) return -errno;
 	struct stat metadata{};
 	if (fstat(receipt.fd(), &metadata)) return -errno;
 	if (!S_ISREG(metadata.st_mode) || metadata.st_uid || metadata.st_gid || (metadata.st_mode & 0222) ||
-		metadata.st_nlink != 1 || metadata.st_size != 64) return -EINVAL;
+		metadata.st_nlink != 1 || metadata.st_size != 96) return -EINVAL;
 	DevelopmentDeclarations expected{};
 	if (pread(receipt.fd(), expected.generation.data(), 32, 0) != 32 ||
-		pread(receipt.fd(), expected.payloadGeneration.data(), 32, 32) != 32) return -EIO;
+		pread(receipt.fd(), expected.payloadGeneration.data(), 32, resume ? 64 : 32) != 32) return -EIO;
 	expected.subtree = "data";
 	expected.regularAliases = {{"alias", "source"}};
 	const Records::Metadata ancestor{Records::Kind::Directory, 0, 0, 0755, 1};
 	expected.seeds = {
 		{"", {Records::Kind::Directory, 60010, 60020, 0755, 1}},
 		{"source", file}, {"alias", file},
+		{"ordinary", {Records::Kind::Regular, 1000, 1000, 0640, 1}},
 		{"sudoers", {Records::Kind::Regular, 0, 0, 0440, 1}},
 		{"private", ancestor},
 		{"private/etc", ancestor},
@@ -89,13 +90,21 @@ int fixture(PathContext& context, bool resume) {
 	if (int error = InstallationDeclarations::snapshotAt(base.fd(), catalog.fd(), input)) return error;
 	if (resume) {
 		if (int error = pinPrivateDevelopment(root.fd(), expected, pins)) return error;
+		// The build supplied the complete expected post-write inventory.
+		// Check all bytes and aliases before checking the revised store.
+		if (int error = checkDevelopmentDeclarations(volume, expected, input, pins)) return error;
+		for (auto& seed : expected.seeds) {
+			if (seed.path == "ordinary") ++seed.metadata.contentRevision;
+		}
+		if (int error = FilesystemAuthority::resumeDevelopment(root.fd(), stage.fd(), store.fd(),
+			volume, {}, authority, &pins, &expected.seeds)) return error;
 	} else {
 		if (int error = seedDeclaredDevelopment(root.fd(), stage.fd(), store.fd(), volume,
 			expected, input, pins, authority)) return error;
 		if (int error = authority.close()) return error;
+		if (int error = resumeDeclaredDevelopment(root.fd(), stage.fd(), store.fd(), volume,
+			expected, input, pins, authority)) return error;
 	}
-	if (int error = resumeDeclaredDevelopment(root.fd(), stage.fd(), store.fd(), volume,
-		expected, input, pins, authority)) return error;
 	return PathContext::create(authority, context);
 }
 }
@@ -150,6 +159,30 @@ int Process::finishStatFixture(const std::shared_ptr<Thread>& thread) {
 namespace {
 enum class Phase { Seed, Resume, Finish };
 
+// Only the fixture performs this fixed ordinary edit. The guest RPC stays
+// stat-only and cannot supply a path, file handle or write data.
+int checkOrdinaryEdit(Process& process, const std::shared_ptr<Thread>& thread, Phase phase) {
+	const std::vector<uint8_t> before{'b', 'e', 'f', 'o', 'r', 'e'};
+	const std::vector<uint8_t> after{'a', 'f', 't', 'e', 'r', '-', 'w', 'r', 'i', 't', 'e'};
+	DevelopmentHandle handle;
+	const auto access = phase == Phase::Seed ? DataAccess::ReadWrite : DataAccess::Read;
+	if (int error = process.developmentFilesystemOpen(thread, "/ordinary", access, true, handle)) return error;
+	auto verify = [&](const std::vector<uint8_t>& expected) {
+		std::vector<uint8_t> data;
+		if (int error = process.developmentFilesystemRead(thread, handle, 0, expected.size() + 1, data)) return error;
+		return data == expected ? 0 : -EIO;
+	};
+	int code = 0;
+	if (phase == Phase::Seed) {
+		code = verify(before);
+		if (!code) code = process.developmentFilesystemWrite(thread, handle, 0, after);
+		if (!code) code = process.developmentFilesystemSyncFile(thread, handle);
+	}
+	if (!code) code = verify(after);
+	const int closed = process.developmentFilesystemClose(thread, handle);
+	return code ? code : closed;
+}
+
 int runStatFixture(const std::weak_ptr<Thread>& caller, Phase phase) {
 	int code = -ESRCH;
 	try {
@@ -165,6 +198,7 @@ int runStatFixture(const std::weak_ptr<Thread>& caller, Phase phase) {
 					const int denied = process->developmentFilesystemOpen(thread, path, DataAccess::Read, true, handle);
 					if (denied != -EACCES) code = denied ? denied : -EIO;
 				}
+				if (!code) code = checkOrdinaryEdit(*process, thread, phase);
 			}
 		}
 	} catch (const std::bad_alloc&) { code = -ENOMEM; }
