@@ -210,6 +210,42 @@ static void testMirror() {
 	chmod(at("m/lower/ro").c_str(), 0755);
 }
 
+// Also exercise an unstamped refresh of an existing framework tree.
+static void testMirrorUnwritableDirectory() {
+	mkdirs("u");
+	mkdirs("u/lower");
+	mkdirs("u/lower/System");
+	mkdirs("u/lower/System/Frameworks");
+	mkdirs("u/lower/System/Frameworks/New.framework");
+	mkdirs("u/lower/System/Frameworks/New.framework/Versions");
+	mkdirs("u/lower/Other");
+	mkdirs("u/lower/Other/New.framework");
+	mkdirs("u/upper");
+	mkdirs("u/upper/System");
+	mkdirs("u/upper/System/Frameworks", 0555);
+	mkdirs("u/upper/Other");
+
+	// what the update prints goes to a file
+	std::fflush(stderr);
+	int saved = dup(STDERR_FILENO);
+	int log = open(at("u/messages").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	CHECK(saved >= 0 && log >= 0 && dup2(log, STDERR_FILENO) == STDERR_FILENO, "capture mirror diagnostics");
+	close(log);
+	int lower = openDir("u/lower"), upper = openDir("u/upper");
+	bool complete = mirrorDirectories(lower, upper);
+	close(lower);
+	close(upper);
+	std::fflush(stderr);
+	CHECK(dup2(saved, STDERR_FILENO) == STDERR_FILENO, "restore stderr after mirror refresh");
+	close(saved);
+
+	CHECK(!complete, "an unwritable directory still leaves the refresh pending");
+	CHECK(!exists("u/upper/System/Frameworks/New.framework"), "a directory is not created below one the user cannot write to");
+	CHECK(readFile("u/messages").empty(), "an expected write refusal is quiet during refresh");
+	CHECK(exists("u/upper/Other/New.framework"), "a missing directory below a writable one is still created");
+	chmod(at("u/upper/System/Frameworks").c_str(), 0755);
+}
+
 static void testFreshOverlay() {
 	if (!getuid() || !getgid()) return;
 	mkdirs("fresh");
@@ -587,6 +623,7 @@ int main(int argc, char** argv) {
 	testSplitPath();
 	testDirChecks();
 	testMirror();
+	if (geteuid() != 0) testMirrorUnwritableDirectory();
 	testFreshOverlay();
 	testMirrorRetry();
 	testCopy();

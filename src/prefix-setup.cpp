@@ -177,6 +177,12 @@ bool mirrorBelow(int lowerFd, int upperFd, const std::string& path, MirrorMode m
 			}
 		}
 		bool created = mkdirat(upperFd, name, 0700) == 0;
+		if (!created && mode == MirrorMode::Eager && (errno == EACCES || errno == EPERM)) {
+			// Leave the image visible below a directory the user cannot write.
+			// Keep the previous stamp so a later refresh can retry this subtree.
+			complete = false;
+			continue;
+		}
 		if (!created && (mode == MirrorMode::FreshOverlay || errno != EEXIST)) {
 			complete = failed("create", childPath);
 			continue;
