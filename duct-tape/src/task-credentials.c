@@ -3,12 +3,6 @@
 #include <darlingserver/duct-tape/mach_sq.h>
 #include <darlingserver/rpc-supplement.h>
 
-static bool credentials_differ(const dtape_credentials_t* before, const dtape_credentials_t* after) {
-	return before->real_uid != after->real_uid || before->effective_uid != after->effective_uid ||
-		before->saved_uid != after->saved_uid || before->real_gid != after->real_gid ||
-		before->effective_gid != after->effective_gid || before->saved_gid != after->saved_gid;
-}
-
 // The caller holds the credential lock, or is initializing an unpublished task.
 // Keep non-identity audit fields intact; they are not derived from the six IDs.
 static bool update_token_ids(dtape_task_t* task) {
@@ -95,7 +89,7 @@ dtape_credential_status_t dtape_task_credentials_locked(dtape_task_t* task, uint
 		// Apple's public issetugid(2) contract makes any real/effective/saved
 		// ID change sticky until a qualifying exec. A no-op is not a change.
 		// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/issetugid.2.html
-		task->credentials_tainted |= credentials_differ(&task->credentials, &next);
+		task->credentials_tainted |= !dtape_credentials_equal(&task->credentials, &next);
 		task->credentials = next;
 		*publish = update_token_ids(task);
 	}
@@ -221,7 +215,7 @@ bool dtape_task_apply_exec_credentials_locked(dtape_task_t* task,
 	if (publish) *publish = false;
 	if (!task || !plan || !publish || !exec_metadata_valid(plan->executable_uid,
 		plan->executable_gid, plan->executable_mode, plan->policy)) return false;
-	if (credentials_differ(&task->credentials, &plan->before) ||
+	if (!dtape_credentials_equal(&task->credentials, &plan->before) ||
 		task->credentials_tainted != plan->before_tainted) return false;
 
 	dtape_credentials_t next = task->credentials;
@@ -280,7 +274,7 @@ void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_ui
 		task->credentials.effective_gid = (uint32_t)new_gid;
 		task->credentials.saved_gid = (uint32_t)new_gid;
 	}
-	task->credentials_tainted |= credentials_differ(&previous, &task->credentials);
+	task->credentials_tainted |= !dtape_credentials_equal(&previous, &task->credentials);
 	if (new_uid != -1 || new_gid != -1) {
 		update_token_ids(task);
 	}

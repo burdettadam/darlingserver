@@ -17,6 +17,14 @@ typedef struct dtape_credentials {
 	uint32_t saved_gid;
 } dtape_credentials_t;
 
+// Compare only the six numeric guest IDs, not padding, tokens, groups or history.
+// Callers compare those other parts of the credential state separately.
+static inline bool dtape_credentials_equal(const dtape_credentials_t* left, const dtape_credentials_t* right) {
+	return left->real_uid == right->real_uid && left->effective_uid == right->effective_uid &&
+		left->saved_uid == right->saved_uid && left->real_gid == right->real_gid &&
+		left->effective_gid == right->effective_gid && left->saved_gid == right->saved_gid;
+}
+
 // Internal collapsed-ID interface; guest legacy RPC writes are rejected.
 // Returns previous effective IDs and projects mutations into coherent tokens.
 // -1 leaves that tuple unchanged; every other bit pattern, including -2, is an ID.

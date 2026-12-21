@@ -16,6 +16,7 @@
 #include <limits>
 #include <new>
 #include <darlingserver/process-lifetime.hpp>
+#include <darlingserver/credential-projection.hpp>
 #include <sys/stat.h>
 
 using namespace DarlingServer::Filesystem;
@@ -578,9 +579,8 @@ int DarlingServer::Process::_selectDevelopmentFilesystemAnchors(const std::share
 			task.reset(_dtapeTask);
 			if (dtape_task_try_lock_credentials(task.get())) {
 				dtape_credentials_t ids{};
-				bool publish = false;
-				auto status = dtape_task_credentials_locked(task.get(), dserver_credential_get, 0, 0, &ids, &publish);
-				if (status == dtape_credential_success) {
+				if (copyCredentialProjectionLocked(task.get(), _groups, ids, groups.data(),
+					groups.size(), groupCount)) {
 					selected.session = _developmentFilesystem;
 					selected.thread = thread;
 					selected.threadIdentity = thread->eternalID();
@@ -589,8 +589,6 @@ int DarlingServer::Process::_selectDevelopmentFilesystemAnchors(const std::share
 					selected.blockingDomain = _blockingImageDomain;
 					selected.context = _filesystemContextLocked(thread);
 					selected.credentials = {ids.real_uid, ids.effective_uid, ids.real_gid, ids.effective_gid, {}, selected.session->mask};
-					groupCount = _groups.size();
-					std::copy(_groups.begin(), _groups.end(), groups.begin());
 					complete = true;
 				}
 				dtape_task_unlock_credentials(task.get());

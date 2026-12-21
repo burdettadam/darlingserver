@@ -6,6 +6,7 @@
 #include <darlingserver/rpc-supplement.h>
 #include <darlingserver/utility.hpp>
 #include <darlingserver/process-lifetime.hpp>
+#include <darlingserver/credential-projection.hpp>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -148,6 +149,34 @@ static bool complete(const dserver_process_info_t& info, uint32_t generation) {
 		info.saved_uid == generation + 2 && info.real_gid == generation + 3 &&
 		info.effective_gid == generation + 4 && info.saved_gid == generation + 5 &&
 		info.group_count == 2 && info.groups[0] == generation + 6 && info.groups[1] == generation + 7;
+}
+
+static void testCredentialProjection() {
+	dtape_task_t task;
+	initTask(task, 501);
+	const auto unchanged = task.credentials;
+	const std::vector<uint32_t> installed = {21, 20, 21, UINT32_MAX - 1};
+	uint32_t groups[] = {99, 99, 99, 99, 99};
+	dtape_credentials_t ids{};
+	size_t count = 99;
+	task_lock(&task.xnu_task);
+	CHECK(!DarlingServer::copyCredentialProjectionLocked(&task, installed, ids,
+		groups, 3, count) && count == 99 && ids.real_uid == 0 &&
+		std::all_of(std::begin(groups), std::end(groups), [](uint32_t group) { return group == 99; }),
+		"insufficient projection capacity leaves outputs unchanged");
+	CHECK(DarlingServer::copyCredentialProjectionLocked(&task, installed, ids,
+		groups, 5, count) && count == installed.size() &&
+		std::equal(installed.begin(), installed.end(), groups) && groups[4] == 99 &&
+		ids.real_uid == 501 && ids.effective_uid == 502 && ids.saved_uid == 503 &&
+		ids.real_gid == 504 && ids.effective_gid == 505 && ids.saved_gid == 506,
+		"projection preserves all IDs, group order, duplicates and unused slots");
+	CHECK(DarlingServer::copyCredentialProjectionLocked(&task, {}, ids, groups, 5, count) &&
+		count == 0 && groups[0] == installed[0], "empty groups do not overwrite output slots");
+	task_unlock(&task.xnu_task);
+	CHECK(!std::memcmp(&task.credentials, &unchanged, sizeof(unchanged)) &&
+		task.notifications == 0 && !task.credentials_tainted,
+		"projection leaves task credentials, notification and history unchanged");
+	pthread_mutex_destroy(&task.xnu_task.lock);
 }
 
 static void testSnapshot() {
@@ -468,6 +497,7 @@ int main(int argc, char** argv) {
 	if (argc == 5 && !std::strcmp(argv[1], "--lifetime-child"))
 		return lifetimeChild(std::atoi(argv[2]), std::atoi(argv[3]), std::atoi(argv[4]));
 	alarm(20);
+	testCredentialProjection();
 	testSnapshot();
 	testRetry(Race::Replace);
 	testRetry(Race::Death);

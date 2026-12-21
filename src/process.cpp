@@ -19,6 +19,7 @@
 
 #include <darlingserver/process.hpp>
 #include <darlingserver/process-lifetime.hpp>
+#include <darlingserver/credential-projection.hpp>
 #include <darlingserver/registry.hpp>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -1513,9 +1514,7 @@ int DarlingServer::Process::_execStartupCredentialsLocked(const PreparedExec& se
 		&current, &publish);
 	const auto& before = selected.credentialPlan->before;
 	const bool matches = status == dtape_credential_success &&
-		current.real_uid == before.real_uid && current.effective_uid == before.effective_uid &&
-		current.saved_uid == before.saved_uid && current.real_gid == before.real_gid &&
-		current.effective_gid == before.effective_gid && current.saved_gid == before.saved_gid &&
+		dtape_credentials_equal(&current, &before) &&
 		dtape_task_is_tainted_locked(_dtapeTask) == selected.credentialPlan->before_tainted &&
 		_groups == selected.credentials.supplementaryGroups;
 	dtape_task_unlock_credentials(_dtapeTask);
@@ -2749,10 +2748,9 @@ int DarlingServer::Process::credentialSnapshot(dserver_process_info_t& result) {
 			task.reset(_dtapeTask);
 			if (dtape_task_try_lock_credentials(task.get())) {
 				dtape_credentials_t ids;
-				bool publish = false;
-				auto status = dtape_task_credentials_locked(task.get(), dserver_credential_get,
-					0, 0, &ids, &publish);
-				if (status == dtape_credential_success) {
+				size_t groupCount = 0;
+				if (copyCredentialProjectionLocked(task.get(), _groups, ids, snapshot.groups,
+					DSERVER_GROUPS_MAX, groupCount)) {
 					snapshot.eternal_id = eternalID();
 					snapshot.real_uid = ids.real_uid;
 					snapshot.effective_uid = ids.effective_uid;
@@ -2760,9 +2758,8 @@ int DarlingServer::Process::credentialSnapshot(dserver_process_info_t& result) {
 					snapshot.real_gid = ids.real_gid;
 					snapshot.effective_gid = ids.effective_gid;
 					snapshot.saved_gid = ids.saved_gid;
-					snapshot.group_count = _groups.size();
+					snapshot.group_count = groupCount;
 					snapshot.is_64_bit = is64Bit();
-					std::copy(_groups.begin(), _groups.end(), snapshot.groups);
 					complete = true;
 				}
 				dtape_task_unlock_credentials(task.get());

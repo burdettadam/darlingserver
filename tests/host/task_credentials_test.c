@@ -45,6 +45,26 @@ static int equal_credentials(const dtape_credentials_t* left, const dtape_creden
 		left->effective_gid == right->effective_gid && left->saved_gid == right->saved_gid;
 }
 
+// Keep the test oracle independent of the production equality helper.
+static void test_numeric_credential_equality(void) {
+	const dtape_credentials_t before = {0, 1, UINT32_MAX - 1, 20, 21, 22};
+	dtape_credentials_t copy = before;
+	CHECK(dtape_credentials_equal(&before, &copy), "equal values compare equal");
+	uint32_t* fields[] = {&copy.real_uid, &copy.effective_uid, &copy.saved_uid,
+		&copy.real_gid, &copy.effective_gid, &copy.saved_gid};
+	const char* names[] = {"real UID", "effective UID", "saved UID",
+		"real GID", "effective GID", "saved GID"};
+	for (size_t index = 0; index < sizeof(fields) / sizeof(fields[0]); ++index) {
+		*fields[index] ^= UINT32_MAX;
+		char label[128];
+		snprintf(label, sizeof(label), "changing only %s compares unequal in both directions", names[index]);
+		CHECK(!equal_credentials(&before, &copy) &&
+			!dtape_credentials_equal(&before, &copy) && !dtape_credentials_equal(&copy, &before), label);
+		*fields[index] ^= UINT32_MAX;
+	}
+	CHECK(dtape_credentials_equal(&before, &copy), "restored values compare equal");
+}
+
 static int credential_tokens_match(const dtape_task_t* task) {
 	const dtape_credentials_t* c = &task->credentials;
 	return task->xnu_task.sec_token.val[0] == c->effective_uid &&
@@ -744,6 +764,7 @@ int main(int argc, char** argv) {
 		alarm(20);
 		test_exec_plans();
 	} else {
+		test_numeric_credential_equality();
 		test_initial_and_legacy_state();
 		test_task_copy_and_exec_state();
 		test_concurrent_snapshot();
