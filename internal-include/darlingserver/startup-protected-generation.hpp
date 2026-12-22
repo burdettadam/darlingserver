@@ -2,6 +2,7 @@
 #define _DARLINGSERVER_STARTUP_PROTECTED_GENERATION_HPP_
 
 #include <darlingserver/image-generation.hpp>
+#include <darlingserver/overlay-owner-index.hpp>
 #include <cerrno>
 #include <sys/types.h>
 #include <system_error>
@@ -17,6 +18,7 @@ class Server;
 // final ordinary native IDs and the capturing process's confinement.
 class StartupProtectedGeneration {
 	Filesystem::ProtectedGeneration _generation;
+	std::shared_ptr<const Filesystem::OverlayOwnerIndex> _origins;
 	uid_t _nativeUid = static_cast<uid_t>(-1);
 	gid_t _nativeGid = static_cast<gid_t>(-1);
 
@@ -81,6 +83,9 @@ public:
 
 	// Compare against the actual retained kernel overlay lower before ready.
 	int verifyLower(const Filesystem::Object& lower) const;
+	int bindOverlay(const Filesystem::Object& lower, const Filesystem::Object& merged,
+		const Filesystem::MountDomain& reference);
+	int overlayOwner(const Filesystem::Object& held, Filesystem::GuestOwner& output) const;
 
 	explicit operator bool() const noexcept { return static_cast<bool>(_generation); }
 

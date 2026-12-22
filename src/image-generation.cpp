@@ -1143,8 +1143,7 @@ int erofsMount(int descriptor) {
 #endif
 }
 
-int immutableMount(int descriptor, ImmutableImageProfile profile) {
-	if (profile == ImmutableImageProfile::Erofs) return erofsMount(descriptor);
+int readonlyOverlayMount(int descriptor) {
 #if !defined(OVERLAYFS_SUPER_MAGIC)
 	(void)descriptor;
 	return -ENOTSUP;
@@ -1155,6 +1154,10 @@ int immutableMount(int descriptor, ImmutableImageProfile profile) {
 	return filesystem.f_type == OVERLAYFS_SUPER_MAGIC &&
 		(static_cast<unsigned long>(filesystem.f_flags) & required) == required ? 0 : -ENOTSUP;
 #endif
+}
+
+int immutableMount(int descriptor, ImmutableImageProfile profile) {
+	return profile == ImmutableImageProfile::Erofs ? erofsMount(descriptor) : readonlyOverlayMount(descriptor);
 }
 
 // Capture-time profile observation. statmount requires native privilege;
@@ -1751,4 +1754,66 @@ int DarlingServer::StartupProtectedGeneration::verifyLower(const Filesystem::Obj
 	if (int error = lower.metadata(actual)) return error;
 	if (!Filesystem::sameNativeIdentity(expected, actual)) return -ESTALE;
 	return generation->observeRetained();
+}
+
+namespace DarlingServer {
+namespace {
+int overlayIdentity(const Filesystem::Object& object, const Filesystem::DeclarationGeneration& digest,
+	Filesystem::Records::Key& key, uint64_t& mount) {
+	// Local discriminator only. The entire manifest digest and separately
+	// pinned live mount scope this in-memory index, never a persisted volume.
+	Filesystem::Records::VolumeId domain{'o','v','l','-','o','w','n','e','r'};
+	return Filesystem::Records::captureKey(object.descriptor(), domain, digest,
+		Filesystem::Records::NativeHandleProfile::IdentityOnly, key, mount);
+}
+}
+
+int StartupProtectedGeneration::bindOverlay(const Filesystem::Object& lower, const Filesystem::Object& merged,
+	const Filesystem::MountDomain& reference) {
+	if (_origins) return -EBUSY;
+	if (int error = verifyLower(lower)) return error;
+	if (int error = Filesystem::readonlyOverlayMount(reference.root().descriptor())) return error;
+	Filesystem::NativeMetadata live{}, source{};
+	if (int error = merged.metadata(live)) return error;
+	if (int error = reference.root().metadata(source)) return error;
+	if (!live.mountRootKnown || !live.mountRoot || live.mountId == source.mountId) return -EXDEV;
+	try {
+		auto index = std::make_shared<Filesystem::OverlayOwnerIndex>(live.mountId);
+		const auto& input = *_generation._contents;
+		for (const auto& entry : input.manifest.entries) {
+			Filesystem::Object object;
+			int error = reference.openAt(reference.root(), entry.path.c_str(),
+				Filesystem::FinalSymlink::NoFollow, object);
+			if (error) return error;
+			const auto& pin = input.pins.at("tree/" + entry.path);
+			struct stat current{};
+			if (fstat(object.descriptor(), &current)) return -errno;
+			if ((current.st_mode & S_IFMT) != (pin.observed.st_mode & S_IFMT)) return -ESTALE;
+			Filesystem::Records::Key key;
+			uint64_t mount = 0;
+			if ((error = overlayIdentity(object, input.manifestHash, key, mount))) return error;
+			if (mount != source.mountId) return -EXDEV;
+			if ((error = index->add(key, pin.object))) return error;
+		}
+		if (int error = _generation.observeRetained()) return error;
+		_origins = std::move(index);
+		return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int StartupProtectedGeneration::overlayOwner(const Filesystem::Object& held, Filesystem::GuestOwner& output) const {
+	const Filesystem::ProtectedGeneration* generation = nullptr;
+	if (int error = get(generation)) return error;
+	if (!generation) return -ENODATA;
+	if (!_origins) return generation->ownerOf(held, output);
+	Filesystem::NativeMetadata observed{};
+	if (int error = held.metadata(observed)) return error;
+	if (!_origins->containsMount(observed.mountId)) return -EXDEV;
+	Filesystem::Records::Key key;
+	uint64_t mount = 0;
+	if (int error = overlayIdentity(held, generation->manifestDigest(), key, mount)) return error;
+	const Filesystem::Object* lower = nullptr;
+	if (int error = _origins->find(key, mount, observed, lower)) return error;
+	return generation->ownerOf(*lower, output);
+}
 }

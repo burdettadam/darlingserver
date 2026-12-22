@@ -7,7 +7,6 @@
 #include <darlingserver/filesystem-authority.hpp>
 #include <cerrno>
 #include <cstdint>
-#include <limits>
 #include <optional>
 
 namespace DarlingServer {
@@ -40,10 +39,7 @@ private:
 	}
 
 	static bool validPlanInputs(const dtape_exec_credential_plan_t& plan) noexcept {
-		constexpr auto reserved = std::numeric_limits<uint32_t>::max();
-		const auto& before = plan.before;
-		return before.real_uid != reserved && before.effective_uid != reserved && before.saved_uid != reserved &&
-			before.real_gid != reserved && before.effective_gid != reserved && before.saved_gid != reserved &&
+		return dtape_exec_baseline_valid(&plan.before) &&
 			dtape_exec_fields_valid(plan.executable_uid, plan.executable_gid, plan.executable_mode);
 	}
 

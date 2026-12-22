@@ -82,6 +82,12 @@ typedef enum dtape_exec_credential_policy {
 
 // Shared by image admission, planning and the locked commit. These checks
 // establish only internal consistency, never authority to activate a plan.
+static inline bool dtape_exec_baseline_valid(const dtape_credentials_t* ids) {
+	const uint32_t reserved = (uint32_t)-1;
+	return ids->real_uid != reserved && ids->effective_uid != reserved && ids->saved_uid != reserved &&
+		ids->real_gid != reserved && ids->effective_gid != reserved && ids->saved_gid != reserved;
+}
+
 static inline bool dtape_exec_fields_valid(uint32_t uid, uint32_t gid, uint32_t mode) {
 	return uid != (uint32_t)-1 && gid != (uint32_t)-1 && !(mode & ~07777u);
 }

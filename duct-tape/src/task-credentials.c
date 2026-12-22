@@ -140,7 +140,8 @@ static bool exec_metadata_valid(uint32_t uid, uint32_t gid, uint32_t mode,
 bool dtape_task_plan_exec_credentials_locked(dtape_task_t* task, uint32_t uid,
 	uint32_t gid, uint32_t mode, dtape_exec_credential_policy_t policy,
 	dtape_exec_credential_plan_t* plan) {
-	if (!task || !plan || !exec_metadata_valid(uid, gid, mode, policy)) return false;
+	if (!task || !plan || !dtape_exec_baseline_valid(&task->credentials) ||
+		!exec_metadata_valid(uid, gid, mode, policy)) return false;
 	const dtape_exec_credential_plan_t candidate = {
 		.before = task->credentials,
 		.executable_uid = uid,
@@ -158,7 +159,8 @@ bool dtape_task_apply_exec_credentials_locked(dtape_task_t* task,
 	if (publish) *publish = false;
 	if (!task || !plan || !publish || !exec_metadata_valid(plan->executable_uid,
 		plan->executable_gid, plan->executable_mode, plan->policy)) return false;
-	if (!dtape_credentials_equal(&task->credentials, &plan->before) ||
+	if (!dtape_exec_baseline_valid(&plan->before) ||
+		!dtape_credentials_equal(&task->credentials, &plan->before) ||
 		task->credentials_tainted != plan->before_tainted) return false;
 
 	dtape_credentials_t next = task->credentials;

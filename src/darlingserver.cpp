@@ -1043,6 +1043,42 @@ static int mountOverlayfs(int prefixFd, int workFd, DarlingServer::FD* installed
 	return mergedFd;
 };
 
+// Obtain kernel overlay identifiers for the measured lower without consulting
+// the user's writable prefix. A read-only overlay needs a second, empty layer.
+// Create it only after clone, inside the launcher's private setup directory.
+// The detached reference is closed before the waiting child is released.
+static int captureOwnerReference(const DarlingServer::Filesystem::Object& lower,
+	DarlingServer::Filesystem::MountDomain& output) {
+	const std::string target = std::string(setupDir) + "/owner-view";
+	const std::string empty = std::string(setupDir) + "/owner-empty";
+	const std::string options = "lowerdir=" + procFdPath(lower.descriptor()) + ":" + empty +
+		",nfs_export=off,uuid=on,metacopy=off";
+	if (!makeSetupDir(setupDir)) return -EPERM;
+	if (mkdir(empty.c_str(), 0700)) return -errno;
+	if (mkdir(target.c_str(), 0700)) {
+		int error = -errno;
+		rmdir(empty.c_str());
+		return error;
+	}
+	int error = 0;
+	if (mount("overlay", target.c_str(), "overlay", MS_RDONLY | MS_NODEV | MS_NOSUID | MS_NOEXEC,
+		options.c_str()) < 0) {
+		error = -errno;
+	} else {
+		DarlingServer::FD root(open(target.c_str(), O_PATH | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC));
+		error = root.fd() < 0 ? -errno : DarlingServer::Filesystem::MountDomain::capture(root.fd(), output);
+		if (umount2(target.c_str(), MNT_DETACH) < 0) return -errno;
+	}
+	if (rmdir(target.c_str()) && !error) error = -errno;
+	// The detached reference still uses the empty layer. Leave its private
+	// directory intact until the launcher's private tmpfs is retired.
+	if (error) {
+		rmdir(empty.c_str());
+		rmdir(setupDir);
+	}
+	return error;
+}
+
 // Unlike the kernel's overlayfs, fuse-overlayfs does not place restrictions on the filesystem holding the upper layer.
 // It takes paths, and resolves them again after starting, so it gets paths in root's setup directory,
 // where the prefix and the work directory are bind-mounted (through their descriptors) for as long as
@@ -1728,11 +1764,16 @@ int main(int argc, char** argv) {
 					generationError = DarlingServer::StartupComposefsRequest::installedSelection(
 						DARLING_COMPOSEFS_INSTALLATION_ROOT, originalUID, originalGID, launcherGroups, composefsRequest);
 				} else {
-					generationError = DarlingServer::StartupProtectedGeneration::captureAndDrop(
+					DarlingServer::Filesystem::MountDomain reference;
+					if (indexed) generationError = captureOwnerReference(*startupDirectories.installedLower(), reference);
+					if (!generationError) generationError = DarlingServer::StartupProtectedGeneration::captureAndDrop(
 						DarlingServer::ProtectedLegacy::root, DarlingServer::ProtectedLegacy::selection(),
 						originalUID, originalGID, launcherGroups, preparedGeneration);
-					if (!generationError)
-						generationError = preparedGeneration.verifyLower(*startupDirectories.installedLower());
+					if (!generationError) {
+						const auto& lower = *startupDirectories.installedLower();
+						generationError = indexed ? preparedGeneration.bindOverlay(lower,
+							*startupDirectories.assembledPrefix(), reference) : preparedGeneration.verifyLower(lower);
+					}
 				}
 			}
 		} catch (const std::bad_alloc&) {

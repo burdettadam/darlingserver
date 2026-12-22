@@ -103,7 +103,8 @@ int StartupFilesystem::legacyOwnerOf(const Filesystem::Object& held, Filesystem:
 	const Filesystem::Object* lower = nullptr;
 	int error = _directories.lowerForPrefixRoot(held, lower);
 	if (error && error != -ENODATA) return error;
-	return generation->ownerOf(lower ? *lower : held, output);
+	if (lower) return generation->ownerOf(*lower, output);
+	return _protectedGeneration.overlayOwner(held, output);
 }
 
 int StartupFilesystem::protectedGeneration(const Filesystem::ProtectedGeneration*& output) const {

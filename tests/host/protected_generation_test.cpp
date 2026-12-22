@@ -179,11 +179,89 @@ static void actualConfinementPredicates() {
 	check(joinedError == 0, "actual startup thread is admitted after the exited fixture retires from procfs");
 }
 
+// Real pinned publication objects, synthetic kernel identifiers. This tests
+// index semantics only and does not qualify a native overlay mount.
+static void overlayReporting(const GenerationContents& model) {
+	const auto& tool = model.pins.at("tree/bin/tool").object;
+	const auto& alias = model.pins.at("tree/bin/tool-alias").object;
+	const auto& directory = model.pins.at("tree/bin").object;
+	NativeMetadata observed{};
+	require(tool->metadata(observed) == 0, "observe fixture file");
+	OverlayOwnerIndex index(observed.mountId);
+	Records::Key key{{1}, model.manifestHash, 17, {1, 2, 3}, Records::NativeHandleProfile::IdentityOnly};
+	check(!index.add(key, tool) && !index.add(key, alias),
+		"two retained hard links can share one overlay origin");
+	check(index.add(key, directory) == -ESTALE, "a conflicting pin cannot replace an origin");
+	const Object* result = nullptr;
+	auto copy = observed;
+	copy.inode++;
+	copy.owner++;
+	check(!index.find(key, observed.mountId, copy, result) && result == tool.get(),
+		"indexed copy-up retaining its origin selects the original reporting object");
+	result = nullptr;
+	auto unrelated = key;
+	unrelated.bytes.back() ^= 1;
+	check(index.add(unrelated, alias) == -ESTALE, "one lower object cannot acquire two origin keys");
+	check(index.find(unrelated, observed.mountId, observed, result) == -ENODATA && !result,
+		"independent copy with the same native observation cannot claim the lower owner");
+	unrelated = key;
+	unrelated.generation[0] ^= 1;
+	check(index.find(unrelated, observed.mountId, observed, result) == -ENODATA && !result,
+		"a different generation cannot reuse a handle");
+	unrelated = key;
+	unrelated.handleProfile = Records::NativeHandleProfile::Export;
+	check(index.add(unrelated, tool) == -EINVAL &&
+		index.find(unrelated, observed.mountId, observed, result) == -ENODATA && !result,
+		"export handles never substitute for identity-only handles");
+	copy.mountId++;
+	check(index.find(key, copy.mountId, observed, result) == -EXDEV &&
+		index.find(key, observed.mountId, copy, result) == -EXDEV && !result,
+		"both handle and descriptor must match the registered live mount");
+	copy = observed;
+	copy.mode = S_IFDIR | 0755;
+	check(index.find(key, observed.mountId, copy, result) == -ESTALE && !result,
+		"an object of another kind cannot inherit a file owner");
+}
+
+static void nativeOriginControls(const GenerationContents& model) {
+	const auto& tool = model.pins.at("tree/bin/tool").object;
+	const auto& alias = model.pins.at("tree/bin/tool-alias").object;
+	Records::Key key;
+	uint64_t mount = 0;
+	int error = overlayIdentity(*tool, model.manifestHash, key, mount);
+	if (error == -EOPNOTSUPP || error == -ENOSYS || error == -EINVAL || error == -EPERM) {
+		std::printf("SKIP: native identity-only handles unavailable (%d)\n", error);
+		return;
+	}
+	require(!error, "native identity-only handle");
+	OverlayOwnerIndex index(mount);
+	require(!index.add(key, tool), "bind real handle");
+	NativeMetadata observed{};
+	const Object* result = nullptr;
+	check(!overlayIdentity(*alias, model.manifestHash, key, mount) && !alias->metadata(observed) &&
+		!index.find(key, mount, observed, result) && result == tool.get(),
+		"actual hard-link descriptors select the same retained object");
+	char name[] = "/tmp/darling-origin-copy-XXXXXX";
+	FD fd(mkstemp(name));
+	require(fd.fd() >= 0 && !unlink(name), "independent temporary file");
+	std::vector<uint8_t> bytes;
+	require(!readHeldRegular(model, "bin/tool", 0, ProtectedGeneration::maxReadBytes, bytes) &&
+		write(fd.fd(), bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()), "copy actual bytes");
+	Object copy;
+	require(!Object::pin(fd.fd(), copy) && !copy.metadata(observed), "retain independent file");
+	result = nullptr;
+	check(!overlayIdentity(copy, model.manifestHash, key, mount) &&
+		index.find(key, mount, observed, result) == -ENODATA && !result,
+		"actual independent copy of identical bytes cannot inherit the origin");
+}
+
 static void heldModel(int generation, const PublishedGeneration& development) {
 	GenerationContents model; model.uid = getuid(); model.gid = getgid();
 	auto selectedDigest = development.manifestDigest();
 	require(readGenerationAt(generation, development.identifier(), &model, &selectedDigest) == 0 && model.verify() == 0,
 		"shared reader consumes actual complete ordinary publisher output");
+	overlayReporting(model);
+	nativeOriginControls(model);
 	GuestOwner owner{11, 12};
 	check(model.owners.lookup(*model.pins.at("tree").object, owner) == -ENODATA &&
 		owner.uid == 11 && owner.gid == 12,

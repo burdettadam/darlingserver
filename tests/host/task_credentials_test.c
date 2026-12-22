@@ -746,6 +746,20 @@ static void test_exec_plans(void) {
 		snprintf(label, sizeof(label), "%s apply refuses without changing task state or publishing", invalid[index].name);
 		check_exec_plan_refusal(&task, &plan, label);
 	}
+	uint32_t* ids[] = {&task.credentials.real_uid, &task.credentials.effective_uid, &task.credentials.saved_uid,
+		&task.credentials.real_gid, &task.credentials.effective_gid, &task.credentials.saved_gid};
+	for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+		const uint32_t prior = *ids[i];
+		*ids[i] = UINT32_MAX;
+		dtape_exec_credential_plan_t output = {0};
+		CHECK(!dtape_task_plan_exec_credentials_locked(&task, 0, 80, 06755,
+			dtape_exec_credential_policy_trusted_set_id, &output) && !output.executable_mode,
+			"reserved baseline refuses restricted planning");
+		const dtape_exec_credential_plan_t plan = {task.credentials, 0, 80, 06755,
+			dtape_exec_credential_policy_trusted_set_id, task.credentials_tainted};
+		check_exec_plan_refusal(&task, &plan, "matching reserved baseline refuses restricted commit");
+		*ids[i] = prior;
+	}
 	task_unlock(&task.xnu_task);
 	pthread_mutex_destroy(&task.xnu_task.lock);
 }
