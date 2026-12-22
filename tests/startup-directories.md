@@ -11,7 +11,7 @@ of native references; it supplies no guest ownership metadata or authorization.
 In Root mode, `mountOverlayfs` optionally opens the configured installed lower
 with `O_PATH | O_DIRECTORY | O_CLOEXEC` before making the mount request. A
 successful open supplies `/proc/self/fd/<fd>` as `lowerdir` in both existing
-attempts. The first attempt still requests `index=off`; only `EINVAL` permits
+attempts. The legacy first attempt requests `index=off`; only `EINVAL` permits
 the existing retry without that option. The helper publishes its owned lower
 descriptor only after `moveOntoPrefix` succeeds. Failure leaves the caller's
 descriptor and binding-error outputs unchanged.
@@ -28,6 +28,26 @@ If the initial user open fails or native mount IDs are unsupported, the
 legacy route retains its optional binding. If that binding fails, the mount
 uses the configured pathname and registration records `BindingUnavailable`
 with the native error. Rootless, FUSE and NonRoot/copy retain their paths.
+
+## Explicit indexed development profile
+
+For an independently prepared, new disposable prefix, the recorded
+`indexed-overlayfs` choice connects the existing ordinary overlay resume
+walker and required-index mount helper to normal Root startup. It requires the
+configured installed lower to be observed read-only across independent opens
+and rejects the eager mirror stamp rather than migrating such a prefix. A
+retry repeats the ordinary walk without overwriting existing entries or writing
+the eager stamp. The mount requests the required indexed options exactly once;
+a failure does not offer the legacy, FUSE or copy fallback to the launcher.
+
+This is an opt-in development path, not the default for existing or writable
+installations. A read-only view and a user-owned mode record do not establish
+an immutable installation, guest ownership authority, completed guest exec or
+PAM qualification. Migration of populated prefixes is not supported here.
+The host controls exercise the extracted selection, mirror and mount-dispatch
+code, including writable-source refusal, same-object binding, no fallback,
+legacy stamp refusal and restart. The actual normal-path guest runtime
+requires separate qualification on a suitable installed lower.
 
 After a successful Root kernel-overlay assembly, the factory borrows the exact
 lower descriptor and `mergedFd`. It opens `.` relative to each held directory

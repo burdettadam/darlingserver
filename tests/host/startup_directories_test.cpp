@@ -357,6 +357,13 @@ template<class Fn>
 static bool runAsUser(uid_t uid, gid_t gid, Fn&& fn) {
     return uid == getuid() && gid == getgid() && fn();
 }
+// Adapters for the actual recorded selection helper. No mode is inferred
+// from the test environment or a WSL host probe.
+[[maybe_unused]] static int openAsUser(int dirFd, const char* path, int flags, uid_t uid, gid_t gid) {
+    if (uid != getuid() || gid != getgid()) { errno = EACCES; return -1; }
+    return openat(dirFd, path, flags | O_CLOEXEC);
+}
+[[maybe_unused]] static bool isOnWsl1() { return false; }
 #define open controlled_open
 #define mount controlled_mount
 #include STARTUP_HELPERS_INC
@@ -481,6 +488,85 @@ static void mountControls(const std::string& root) {
             errno == ESTALE && !mountCalls && !moveCalls, "reject a new lower before any mount or move");
         CHECK(error == -999 && lower.fd() == -1 && descriptorCount() == count,
             "source mismatch publishes nothing and closes temporary references");
+    }
+#endif
+#ifdef STARTUP_HAS_INDEXED_PROFILE
+    {
+        using DarlingServer::Filesystem::OverlaySource;
+        using DarlingServer::PrefixSetup::OverlayIndex;
+        beginMountCase(root, setup, prefix, work);
+        const auto& path = DarlingServer::Config::lowerPath;
+        FD source(::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        OverlaySource writable, readOnly;
+        require(OverlaySource::observe(source.fd(), writable) == 0 && !writable.readOnly,
+            "retain ordinary writable source");
+        const auto required = OverlayIndex::Required;
+        int error = -999;
+        CHECK(!mirrorDirectoriesIntoPrefix(prefix.fd(), getuid(), getgid(), nullptr, &writable, required) &&
+            mountOverlayfs(prefix.fd(), work.fd(), &lower, &error, &writable, required) < 0 &&
+            !mountCalls && !moveCalls && error == -999 && lower.fd() < 0,
+            "indexed profile rejects a writable source before walk or mount");
+        CHECK(!mirrorDirectoriesIntoPrefix(prefix.fd(), getuid(), getgid(), nullptr, nullptr, required) &&
+            mountOverlayfs(prefix.fd(), work.fd(), &lower, &error, nullptr, required) < 0 && !mountCalls,
+            "indexed profile cannot use optional pathname fallback");
+        flipReadOnly = true;
+        require(OverlaySource::observe(source.fd(), readOnly) == 0 && readOnly.readOnly,
+            "observe read-only source for indexed dispatch control");
+        require(mkdirat(source.fd(), "ordinary", 0700) == 0, "make ordinary directory");
+        CHECK(mirrorDirectoriesIntoPrefix(prefix.fd(), getuid(), getgid(), nullptr, &readOnly, required) &&
+            faccessat(prefix.fd(), "ordinary", F_OK, 0) == 0 &&
+            faccessat(prefix.fd(), DarlingServer::PrefixSetup::mirrorStampFileName, F_OK, 0) < 0,
+            "indexed startup reuses the ordinary resume walker without the eager stamp");
+        require(mkdirat(source.fd(), "added", 0700) == 0, "new directory for retry");
+        CHECK(mirrorDirectoriesIntoPrefix(prefix.fd(), getuid(), getgid(), nullptr, &readOnly, required) &&
+            faccessat(prefix.fd(), "added", F_OK, 0) == 0 &&
+            faccessat(prefix.fd(), "ordinary", F_OK, 0) == 0,
+            "indexed restart preserves existing upper directories and fills missing ones");
+        FD stamp(openat(prefix.fd(), DarlingServer::PrefixSetup::mirrorStampFileName,
+            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+        require(stamp.fd() >= 0, "legacy-stamp control");
+        require(mkdirat(source.fd(), "not-migrated", 0700) == 0, "legacy migration control entry");
+        CHECK(!mirrorDirectoriesIntoPrefix(prefix.fd(), getuid(), getgid(), nullptr, &readOnly, required) &&
+            faccessat(prefix.fd(), "not-migrated", F_OK, 0) < 0,
+            "indexed profile refuses a legacy eager-mirror stamp before modifying the upper");
+        stamp = FD();
+        require(unlinkat(prefix.fd(), DarlingServer::PrefixSetup::mirrorStampFileName, 0) == 0, "remove control stamp");
+        firstMountError = EINVAL;
+        CHECK(mountOverlayfs(prefix.fd(), work.fd(), &lower, &error, &readOnly, required) < 0 &&
+            mountCalls == 1 && moveCalls == 0 && lower.fd() < 0 && error == -999 &&
+            mountOptions[0].find(",index=on,nfs_export=off,uuid=on,metacopy=off,redirect_dir=on,xino=on") != std::string::npos,
+            "production required-index mount propagates failure without legacy fallback");
+        mountCalls = moveCalls = 0;
+        firstMountError = 0;
+        mountOptions.clear();
+        FD merged(mountOverlayfs(prefix.fd(), work.fd(), &lower, &error, &readOnly, required));
+        CHECK(merged.fd() >= 0 && mountCalls == 1 && moveCalls == 1 && error == 0 &&
+            sameObject(lower.fd(), source.fd()), "indexed mount publishes the exact held lower on success");
+        merged = FD();
+        lower = FD();
+        flipReadOnly = false;
+        mountCalls = moveCalls = 0;
+        CHECK(!mirrorDirectoriesIntoPrefix(prefix.fd(), getuid(), getgid(), nullptr, &readOnly, required) &&
+            mountOverlayfs(prefix.fd(), work.fd(), &lower, &error, &readOnly, required) < 0 &&
+            !mountCalls && !moveCalls, "indexed profile rejects remount of the observed source as writable");
+        FD marker(openat(prefix.fd(), fsModeFileName, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600));
+        const char mode[] = "indexed-overlayfs\n";
+        require(marker.fd() >= 0 && write(marker.fd(), mode, sizeof(mode)-1) == sizeof(mode)-1,
+            "explicit indexed mode record");
+        marker = FD();
+        // The explicit indexed mode is not converted to copy by a legacy
+        // setting; the normal launcher will reject unavailable Root mode.
+        const char* old = getenv("DARLING_NOOVERLAYFS");
+        const bool hadOld = old != nullptr;
+        const std::string oldValue = old ? old : "";
+        require(setenv("DARLING_NOOVERLAYFS", "1", 1) == 0, "legacy environment override control");
+        CHECK(resolveFsMode(path.c_str(), prefix.fd(), getuid(), getgid()) == FsMode::IndexedOverlayfs,
+            "recorded indexed mode cannot be silently changed by the legacy override");
+        require(unlinkat(prefix.fd(), fsModeFileName, 0) == 0, "remove mode record");
+        CHECK(resolveFsMode(path.c_str(), prefix.fd(), getuid(), getgid()) == FsMode::Copy,
+            "legacy override still chooses copy without an indexed record");
+        if (hadOld) require(setenv("DARLING_NOOVERLAYFS", oldValue.c_str(), 1) == 0, "restore original environment");
+        else require(unsetenv("DARLING_NOOVERLAYFS") == 0, "restore unset environment");
     }
 #endif
     for (int failure : {0, EINVAL, EPERM}) {

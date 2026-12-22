@@ -18,6 +18,12 @@ if grep -q '^static int checkImageSource(' "$startup_source"; then
 else
     echo '#define STARTUP_HAS_SOURCE_CHECK 0' > "$work/startup.inc"
 fi
+if grep -q 'IndexedOverlayfs,' "$startup_source"; then
+    echo '#define STARTUP_HAS_INDEXED_PROFILE 1' >> "$work/startup.inc"
+    sed -n '/^enum class FsMode {/,/^};/p' "$startup_source" >> "$work/startup.inc"
+    grep '^static const char fsModeFileName\[\]' "$startup_source" >> "$work/startup.inc"
+    set -- "$@" testEnvVar readRecordedFsMode resolveFsMode
+fi
 sh "$root/tests/host/extract-static.sh" "$startup_source" "$@" mountOverlayfs >> "$work/startup.inc"
 binding=$(python3 -B - "$work/startup.inc" <<'PY'
 from pathlib import Path

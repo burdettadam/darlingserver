@@ -899,12 +899,14 @@ static int moveOntoPrefix(const std::string& mountPoint, int prefixFd) {
 // How the prefix is assembled on top of the read-only system image.
 enum class FsMode {
 	Overlayfs,
+	IndexedOverlayfs,
 	FuseOverlayfs,
 	Copy,
 };
 
 // The mode chosen for a prefix is recorded in this file at the root of the prefix by the darling client
-// (the plain-text values are "overlayfs", "fuse-overlayfs" and "copy").
+// The legacy choices are "overlayfs", "fuse-overlayfs" and "copy".
+// "indexed-overlayfs" is an explicit new-prefix development profile.
 static const char fsModeFileName[] = ".darling-fsmode";
 
 static bool readRecordedFsMode(const char* prefix, int prefixFd, uid_t uid, gid_t gid, FsMode& mode) {
@@ -931,6 +933,8 @@ static bool readRecordedFsMode(const char* prefix, int prefixFd, uid_t uid, gid_
 
 	if (strcmp(buffer, "overlayfs") == 0) {
 		mode = FsMode::Overlayfs;
+	} else if (strcmp(buffer, "indexed-overlayfs") == 0) {
+		mode = FsMode::IndexedOverlayfs;
 	} else if (strcmp(buffer, "fuse-overlayfs") == 0) {
 		mode = FsMode::FuseOverlayfs;
 	} else if (strcmp(buffer, "copy") == 0) {
@@ -943,15 +947,18 @@ static bool readRecordedFsMode(const char* prefix, int prefixFd, uid_t uid, gid_
 };
 
 static FsMode resolveFsMode(const char* prefix, int prefixFd, uid_t uid, gid_t gid) {
-	// an explicit environment setting wins over everything else
+	FsMode recorded;
+	bool hasRecorded = readRecordedFsMode(prefix, prefixFd, uid, gid, recorded);
+	// An indexed prefix must not silently reopen with a different backend.
+	if (hasRecorded && recorded == FsMode::IndexedOverlayfs) return recorded;
+	// For legacy choices an explicit environment setting wins.
 	if (testEnvVar("DARLING_NOOVERLAYFS")) {
 		return FsMode::Copy;
 	} else if (getenv("DARLING_NOOVERLAYFS")) {
 		return FsMode::Overlayfs;
 	}
 
-	FsMode recorded;
-	if (readRecordedFsMode(prefix, prefixFd, uid, gid, recorded)) {
+	if (hasRecorded) {
 		return recorded;
 	}
 
@@ -974,7 +981,15 @@ static int checkImageSource(const DarlingServer::Filesystem::OverlaySource* meas
 // Mounts the kernel's overlayfs with the prefix as its upper directory. The upper and work
 // directories are named through their descriptors, so the option string holds no path the user chose.
 static int mountOverlayfs(int prefixFd, int workFd, DarlingServer::FD* installedLower = nullptr,
-	int* lowerBindingError = nullptr, const DarlingServer::Filesystem::OverlaySource* measured = nullptr) {
+	int* lowerBindingError = nullptr, const DarlingServer::Filesystem::OverlaySource* measured = nullptr,
+	DarlingServer::PrefixSetup::OverlayIndex index = DarlingServer::PrefixSetup::OverlayIndex::Legacy) {
+	using DarlingServer::PrefixSetup::OverlayIndex;
+	// Indexing is a distinct profile requiring the exact read-only lower.
+	// Do not begin an assembly or permit the legacy pathname fallback without it.
+	if (index == OverlayIndex::Required && (!installedLower || !measured || !measured->readOnly)) {
+		errno = EINVAL;
+		return -1;
+	}
 	std::string merged = std::string(setupDir) + "/merged";
 	std::string upper = procFdPath(prefixFd);
 	std::string work = procFdPath(workFd);
@@ -1008,8 +1023,10 @@ static int mountOverlayfs(int prefixFd, int workFd, DarlingServer::FD* installed
 			bindingError = -errno;
 		}
 	}
-	if (DarlingServer::PrefixSetup::mountKernelOverlay<DarlingServer::PrefixSetup::OverlayIndex::Legacy>(
-				mount, merged.c_str(), lowerPath, upper, work) != 0) {
+	int mounted = index == OverlayIndex::Required ?
+		DarlingServer::PrefixSetup::mountKernelOverlay<OverlayIndex::Required>(mount, merged.c_str(), lowerPath, upper, work) :
+		DarlingServer::PrefixSetup::mountKernelOverlay<OverlayIndex::Legacy>(mount, merged.c_str(), lowerPath, upper, work);
+	if (mounted != 0) {
 		fprintf(stderr, "Cannot mount overlay: %s\n", strerror(errno));
 		return -1;
 	}
@@ -1161,8 +1178,11 @@ static bool prefixMirrorIsCurrent(int prefixFd, const std::string& identity, uid
 };
 
 static bool mirrorDirectoriesIntoPrefix(int prefixFd, uid_t uid, gid_t gid, const std::string* identity,
-		const DarlingServer::Filesystem::OverlaySource* measured) {
-	return runAsUser(uid, gid, [prefixFd, identity, measured]() {
+		const DarlingServer::Filesystem::OverlaySource* measured,
+		DarlingServer::PrefixSetup::OverlayIndex index = DarlingServer::PrefixSetup::OverlayIndex::Legacy) {
+	using DarlingServer::PrefixSetup::OverlayIndex;
+	if (index == OverlayIndex::Required && (!measured || !measured->readOnly)) return false;
+	return runAsUser(uid, gid, [prefixFd, identity, measured, index]() {
 		const std::string& libexec = DarlingServer::Config::libexecPath();
 		int lowerFd = open(libexec.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 		if (lowerFd < 0) {
@@ -1173,7 +1193,28 @@ static bool mirrorDirectoriesIntoPrefix(int prefixFd, uid_t uid, gid_t gid, cons
 			close(lowerFd);
 			return false;
 		}
-		// Keep first launch best-effort. The walker records a successful
+		if (index == OverlayIndex::Required) {
+			// Refuse an eager-mirrored prefix; switching a populated legacy
+			// tree cannot reconstruct origin or hard-link identity.
+			struct stat stamp;
+			if (fstatat(prefixFd, DarlingServer::PrefixSetup::mirrorStampFileName,
+				&stamp, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) {
+				close(lowerFd);
+				return false;
+			}
+			// This is the ordinary, quiescent resume walker on both initial
+			// startup and retries. It never writes an eager mirror stamp.
+			bool complete = DarlingServer::PrefixSetup::resumeOverlayDirectories(lowerFd, prefixFd);
+			// Reopen the configured name once more: the held descriptor alone
+			// would not detect a replacement of the pathname during the walk.
+			int reopened = open(libexec.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+			bool stable = reopened >= 0 && checkImageSource(measured, lowerFd) == 0 &&
+				checkImageSource(measured, reopened) == 0;
+			if (reopened >= 0) close(reopened);
+			close(lowerFd);
+			return complete && stable;
+		}
+		// Keep legacy first launch best-effort. The walker records a successful
 		// refresh itself, leaving incomplete updates eligible for retry.
 		DarlingServer::PrefixSetup::mirrorDirectories(lowerFd, prefixFd, identity);
 		close(lowerFd);
@@ -1440,7 +1481,18 @@ int main(int argc, char** argv) {
 	const int prefixFd = pinnedPrefix.fd;
 
 	// Without a mount namespace there is nothing to overlay the prefix with.
-	FsMode fsMode = (runMode == DarlingServer::RunMode::Mode::NonRoot) ? FsMode::Copy : resolveFsMode(prefix, prefixFd, userUID, userGID);
+	// An explicitly recorded indexed profile must fail instead of silently
+	// changing backends when Root mode is unavailable.
+	FsMode fsMode = resolveFsMode(prefix, prefixFd, userUID, userGID);
+	const bool indexed = fsMode == FsMode::IndexedOverlayfs;
+	using DarlingServer::PrefixSetup::OverlayIndex;
+	const auto index = indexed ? OverlayIndex::Required : OverlayIndex::Legacy;
+	if (indexed && !runningAsRoot()) {
+		fprintf(stderr, "The indexed overlay development profile requires Root mode\n");
+		exit(1);
+	}
+	if (runMode == DarlingServer::RunMode::Mode::NonRoot) fsMode = FsMode::Copy;
+	const bool kernelOverlay = fsMode == FsMode::Overlayfs || indexed;
 	auto startupDirectories = DarlingServer::Filesystem::StartupDirectories::unregistered(runMode);
 	DarlingServer::FD installedLower;
 	DarlingServer::Filesystem::OverlaySource imageSource;
@@ -1455,7 +1507,7 @@ int main(int argc, char** argv) {
 	// the image (see imageIdentity).
 	if (runMode != DarlingServer::RunMode::Mode::NonRoot) {
 		std::string identity;
-		if (runningAsRoot() && fsMode == FsMode::Overlayfs) {
+		if (runningAsRoot() && kernelOverlay) {
 			// Retain a user-opened reference across measurement, mirror and mount.
 			// Older systems lacking native mount IDs keep the legacy route.
 			DarlingServer::FD source(openAsUser(AT_FDCWD, DarlingServer::Config::libexecPath().c_str(),
@@ -1470,17 +1522,25 @@ int main(int argc, char** argv) {
 				}
 			}
 		}
-		bool known = imageIdentity(identity, measured);
-		bool imageChanged = known && !fix_permissions && !prefixMirrorIsCurrent(prefixFd, identity, userUID, userGID);
+		if (indexed) {
+			if (!measured || !measured->readOnly ||
+				!mirrorDirectoriesIntoPrefix(prefixFd, userUID, userGID, nullptr, measured, index)) {
+				fprintf(stderr, "Cannot prepare the indexed overlay profile; use a new prefix and an observed read-only lower\n");
+				exit(1);
+			}
+		} else {
+			bool known = imageIdentity(identity, measured);
+			bool imageChanged = known && !fix_permissions && !prefixMirrorIsCurrent(prefixFd, identity, userUID, userGID);
 
-		if (imageChanged) {
-			fprintf(stderr, "The Darling image has changed: updating the directories of the prefix\n");
-		}
-		if (fix_permissions || imageChanged) {
-			if (!mirrorDirectoriesIntoPrefix(prefixFd, userUID, userGID, known ? &identity : nullptr, measured)) {
-				fprintf(stderr, "Cannot create the prefix's directories\n");
-				if (fix_permissions || measured) {
-					exit(1);
+			if (imageChanged) {
+				fprintf(stderr, "The Darling image has changed: updating the directories of the prefix\n");
+			}
+			if (fix_permissions || imageChanged) {
+				if (!mirrorDirectoriesIntoPrefix(prefixFd, userUID, userGID, known ? &identity : nullptr, measured)) {
+					fprintf(stderr, "Cannot create the prefix's directories\n");
+					if (fix_permissions || measured) {
+						exit(1);
+					}
 				}
 			}
 		}
@@ -1490,19 +1550,20 @@ int main(int argc, char** argv) {
 		exit(1);
 	}
 
-	// Failing to assemble the prefix exits with EX_UNAVAILABLE, which lets the darling client offer a different mode.
-	if (fsMode == FsMode::Overlayfs || fsMode == FsMode::FuseOverlayfs) {
+	// Only legacy assembly failure offers a different mode to the client.
+	// An indexed prefix must retain its selected backend across retries.
+	if (kernelOverlay || fsMode == FsMode::FuseOverlayfs) {
 		int workFd = openOverlayWorkDir(pinnedPrefix, userUID, userGID);
 		if (workFd < 0) {
-			exit(EX_UNAVAILABLE);
+			exit(indexed ? 1 : EX_UNAVAILABLE);
 		}
-		mergedFd = (fsMode == FsMode::Overlayfs) ?
+		mergedFd = kernelOverlay ?
 			mountOverlayfs(prefixFd, workFd, runningAsRoot() ? &installedLower : nullptr,
-				runningAsRoot() ? &lowerBindingError : nullptr, measured) : mountFuseOverlayfs(prefixFd, workFd);
+				runningAsRoot() ? &lowerBindingError : nullptr, measured, index) : mountFuseOverlayfs(prefixFd, workFd);
 		close(workFd);
 		if (mergedFd < 0) {
-			fprintf(stderr, "Cannot mount %s onto %s\n", (fsMode == FsMode::Overlayfs) ? "an overlay" : "fuse-overlayfs", prefix);
-			exit(EX_UNAVAILABLE);
+			fprintf(stderr, "Cannot mount %s onto %s\n", kernelOverlay ? "an overlay" : "fuse-overlayfs", prefix);
+			exit(indexed ? 1 : EX_UNAVAILABLE);
 		}
 	} else {
 		mergedFd = copyIntoPrefix(prefixFd);
@@ -1514,7 +1575,7 @@ int main(int argc, char** argv) {
 		}
 	}
 
-	if (runningAsRoot() && fsMode == FsMode::Overlayfs) {
+	if (runningAsRoot() && kernelOverlay) {
 		startupDirectories = installedLower.fd() >= 0 ?
 			DarlingServer::Filesystem::StartupDirectories::captureRootKernelOverlay(installedLower.fd(), mergedFd) :
 			DarlingServer::Filesystem::StartupDirectories::bindingUnavailable(lowerBindingError);
