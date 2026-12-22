@@ -650,34 +650,56 @@ set_tests_properties(darlingserver_filesystem_capabilities PROPERTIES TIMEOUT 30
 
 # Development-only retained native objects, explicit records and bounded
 # namespace operations. These do not activate guest filesystem authority.
+# Reuse only identical host filesystem-test source objects. The test-specific
+# source-inclusion fixtures retain their original object/link boundaries.
+option(DSERVER_FILESYSTEM_TEST_OBJECT_REUSE "Share identical native filesystem-test objects" ON)
+function(dserver_filesystem_test_source variable source)
+	if (DSERVER_FILESYSTEM_TEST_OBJECT_REUSE)
+		add_library(dserver_${variable}_object OBJECT "${source}")
+		target_compile_options(dserver_${variable}_object PRIVATE -pthread -Wall -Wextra -Werror $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
+		if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
+			target_include_directories(dserver_${variable}_object PRIVATE ${OPENSSL_INCLUDE_DIR})
+		endif()
+		set(${variable} $<TARGET_OBJECTS:dserver_${variable}_object> PARENT_SCOPE)
+	else()
+		set(${variable} "${source}" PARENT_SCOPE)
+	endif()
+endfunction()
+dserver_filesystem_test_source(fs_records ${root}/src/filesystem-records.cpp)
+dserver_filesystem_test_source(fs_utility ${root}/src/utility.cpp)
+dserver_filesystem_test_source(fs_object ${root}/src/filesystem-object.cpp)
+dserver_filesystem_test_source(fs_authority ${root}/src/filesystem-authority.cpp)
+dserver_filesystem_test_source(fs_resolver ${root}/src/filesystem-path-resolver.cpp)
+dserver_filesystem_test_source(fs_context ${root}/src/filesystem-path-context.cpp)
+dserver_filesystem_test_source(fs_readable ${root}/src/readable-object.cpp)
 dserver_host_test(filesystem_records TEMP_DIR SOURCES ${host}/filesystem_records_test.cpp
-	${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+	${fs_records} ${fs_utility})
 # The accounting control includes the actual authority implementation body.
 dserver_host_test(filesystem_account SOURCES ${host}/filesystem_account_test.cpp
-	${root}/src/filesystem-object.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+	${fs_object} ${fs_records} ${fs_utility})
 foreach(topic filesystem_authority filesystem_path_bound)
 	dserver_host_test(${topic} TEMP_DIR SOURCES ${host}/${topic}_test.cpp
-		${root}/src/filesystem-authority.cpp ${root}/src/filesystem-object.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+		${fs_authority} ${fs_object} ${fs_records} ${fs_utility})
 endforeach()
 # General retained pathname operations; still no production filesystem routing.
 dserver_host_test(filesystem_path_context TEMP_DIR SOURCES ${host}/filesystem_path_context_test.cpp
-	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
-	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-object.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+	${fs_resolver} ${fs_context}
+	${fs_authority} ${fs_object} ${fs_records} ${fs_utility})
 # The resolver control includes its actual source once for language-only boundaries.
 dserver_host_test(filesystem_path_resolver TEMP_DIR SOURCES ${host}/filesystem_path_resolver_test.cpp
-	${root}/src/filesystem-path-context.cpp ${root}/src/filesystem-authority.cpp ${root}/src/filesystem-object.cpp
-	${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+	${fs_context} ${fs_authority} ${fs_object}
+	${fs_records} ${fs_utility})
 # Explicit native identity domains; successful captures always use the real ABI.
 dserver_host_test(filesystem_identity_profile TEMP_DIR SOURCES ${host}/filesystem_identity_profile_test.cpp
-	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
-	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-object.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+	${fs_resolver} ${fs_context}
+	${fs_authority} ${fs_object} ${fs_records} ${fs_utility})
 target_link_options(dserver_filesystem_identity_profile_test PRIVATE -Wl,--wrap=name_to_handle_at)
 dserver_host_test(filesystem_path_mutations TEMP_DIR SOURCES ${host}/filesystem_path_mutation_test.cpp
-	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
-	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-object.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp)
+	${fs_resolver} ${fs_context}
+	${fs_authority} ${fs_object} ${fs_records} ${fs_utility})
 foreach(topic filesystem_account filesystem_authority filesystem_path_bound filesystem_path_context
 	filesystem_path_resolver filesystem_identity_profile filesystem_path_mutations)
-	target_sources(dserver_${topic}_test PRIVATE ${root}/src/readable-object.cpp)
+	target_sources(dserver_${topic}_test PRIVATE ${fs_readable})
 endforeach()
 foreach(topic filesystem_records filesystem_account filesystem_authority filesystem_path_bound
 	filesystem_path_context filesystem_path_resolver filesystem_identity_profile filesystem_path_mutations)
