@@ -3,6 +3,7 @@
 // fixture entry to immutable admission; the complete authority also links below.
 #include "filesystem_authority_support.hpp"
 #include <darlingserver/sealed-payload.hpp>
+#include <darlingserver/recorded-stat-projection.hpp>
 #include <atomic>
 #include <dirent.h>
 using namespace ComponentTest;
@@ -53,6 +54,86 @@ static ReadableObject sourceAt(const std::string& path, const std::vector<uint8_
     return source;
 }
 
+// Real native objects, complete explicit pinned seed, the actual record
+// store and common stat projection. This covers metadata needed by PAM
+// without authenticating anyone or granting legacy prefix authority.
+static void accountOwnership(const std::string& base) {
+    Fixture fixture(base, "account-ownership", metadata(Kind::Directory, 0, 0, 0755));
+    fixture.dir("private", metadata(Kind::Directory, 0, 0, 0755));
+    fixture.dir("private/etc", metadata(Kind::Directory, 0, 0, 0755));
+    const auto protectedAccount = metadata(Kind::Regular, 0, 0, 0600);
+    fixture.file("private/etc/master.passwd", "disposable metadata only", protectedAccount);
+    fixture.alias("private/etc/master.passwd", "private/etc/account-alias", protectedAccount);
+    fixture.dir("private/etc/pam.d", metadata(Kind::Directory, 0, 0, 0755));
+    fixture.file("private/etc/pam.d/test", "disposable service metadata only", metadata(Kind::Regular, 0, 0, 0644));
+    fixture.dir("Users", metadata(Kind::Directory, 0, 0, 0755));
+    fixture.dir("Users/disposable", metadata(Kind::Directory, 60010, 60020, 0700));
+    const auto backing = nativeStat(fixture.root.fd(), "private/etc/master.passwd");
+    const auto nativeHome = nativeStat(fixture.root.fd(), "Users/disposable");
+    auto config = volume();
+    config.handleProfile = NativeHandleProfile::IdentityOnly;
+    config.writableFileNumbers = true;
+    config.writableReporting = GuestReportingSelection{INT32_MAX, {GuestStatSource::BackingObservation, 0, 0}};
+    WritableObjectPins pins;
+    for (const auto& seed : fixture.seed)
+        pins.emplace(seed.path, retainObject(fixture.root.fd(), seed.path.empty() ? "." : seed.path.c_str()));
+    FilesystemAuthority authority;
+    okay(FilesystemAuthority::seedDevelopment(fixture.root.fd(), fixture.stage.fd(), fixture.store.fd(),
+        config, fixture.seed, {}, authority, &pins), "admit complete account metadata component");
+    const auto rootCredentials = credentials(0, 0);
+    const auto ordinary = credentials(60010, 60020);
+    uint64_t accountNumber = 0, homeNumber = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        RecordedReference root, privateDir, etc, account, alias, pamDir, service, users, home;
+        okay(authority.root(root), "account root");
+        okay(authority.lookup(root, "private", ordinary, privateDir), "private directory");
+        okay(authority.lookup(privateDir, "etc", ordinary, etc), "account directory");
+        okay(authority.lookup(etc, "master.passwd", ordinary, account), "protected account object");
+        okay(authority.lookup(etc, "account-alias", ordinary, alias), "account alias");
+        okay(authority.lookup(etc, "pam.d", ordinary, pamDir), "service directory");
+        okay(authority.lookup(pamDir, "test", ordinary, service), "service object");
+        okay(authority.lookup(root, "Users", ordinary, users), "users directory");
+        okay(authority.lookup(users, "disposable", ordinary, home), "account home");
+        const auto accountRecord = status(authority, account), aliasRecord = status(authority, alias);
+        darling_recorded_path_stat accountStat{}, aliasStat{}, serviceStat{}, homeStat{};
+        okay(developmentWritablePathStat(accountRecord, accountStat), "account projection");
+        okay(developmentWritablePathStat(aliasRecord, aliasStat), "alias projection");
+        okay(developmentWritablePathStat(status(authority, service), serviceStat), "service projection");
+        okay(developmentWritablePathStat(status(authority, home), homeStat), "home projection");
+        check(accountRecord.key == aliasRecord.key && accountStat.fields.inode == aliasStat.fields.inode &&
+            accountStat.fields.links == 2 && aliasStat.fields.links == 2 &&
+            accountStat.fields.uid == 0 && accountStat.fields.gid == 0 && accountStat.fields.permissions == 0600 &&
+            aliasStat.fields.uid == 0 && aliasStat.fields.gid == 0,
+            "account hard-link aliases use one authored guest owner, mode and reporting identity");
+        check(serviceStat.fields.uid == 0 && serviceStat.fields.gid == 0 && serviceStat.fields.permissions == 0644 &&
+            homeStat.fields.uid == 60010 && homeStat.fields.gid == 60020 && homeStat.fields.permissions == 0700,
+            "service and account-home ownership come from records, not the native invoking user");
+        check(authority.accessRetained(account, ordinary, R_OK, CredentialBasis::Effective) == -EACCES &&
+            authority.accessRetained(account, rootCredentials, R_OK, CredentialBasis::Effective) == 0 &&
+            authority.accessRetained(home, ordinary, W_OK | X_OK, CredentialBasis::Effective) == 0,
+            "access uses the same guest owner records without granting ordinary account-database reads");
+        if (pass == 0) {
+            accountNumber = accountStat.fields.inode;
+            homeNumber = homeStat.fields.inode;
+        } else {
+            check(accountStat.fields.inode == accountNumber && homeStat.fields.inode == homeNumber,
+                "guest file identity survives a clean record-store close and resume");
+        }
+        root.reset(); privateDir.reset(); etc.reset(); account.reset(); alias.reset();
+        pamDir.reset(); service.reset(); users.reset(); home.reset();
+        okay(authority.close(), "close account metadata component");
+        if (pass == 0)
+            okay(FilesystemAuthority::resumeDevelopment(fixture.root.fd(), fixture.stage.fd(), fixture.store.fd(),
+                config, {}, authority, &pins), "resume clean account metadata component");
+    }
+    const auto afterAccount = nativeStat(fixture.root.fd(), "private/etc/master.passwd");
+    const auto afterHome = nativeStat(fixture.root.fd(), "Users/disposable");
+    check(backing.st_uid == afterAccount.st_uid && backing.st_gid == afterAccount.st_gid &&
+        backing.st_mode == afterAccount.st_mode && nativeHome.st_uid == afterHome.st_uid &&
+        nativeHome.st_gid == afterHome.st_gid && nativeHome.st_mode == afterHome.st_mode,
+        "guest record admission and reporting never chown or chmod native backing objects");
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
     alarm(20);
@@ -68,6 +149,23 @@ int main(int argc, char** argv) {
             "execute-only does not gain exported read bytes");
         check(executablePreparationPolicy(metadata(Kind::Regular, 502, 505, 04500), user) == -EOPNOTSUPP,
             "set-ID preparation remains unsupported");
+        using Policy = ExecutablePrivilegePolicy;
+        for (uint16_t mode : {04755, 02755, 06755}) {
+            check(executablePreparationPolicy(metadata(Kind::Regular, 0, 42, mode), user,
+                Policy::RestrictedCandidate) == 0, "authored set-ID mode is eligible only for restricted candidate staging");
+            check(executablePreparationPolicy(metadata(Kind::Regular, 0, 42, mode), user) == -EOPNOTSUPP,
+                "ordinary staging does not suppress set-ID mode");
+        }
+        check(executablePreparationPolicy(metadata(Kind::Regular, 0, 0, 0755), user,
+            Policy::RestrictedCandidate) == -EOPNOTSUPP, "ordinary modes cannot manufacture restricted candidates");
+        check(executablePreparationPolicy(metadata(Kind::Regular, 502, 505, 04100), user,
+            Policy::RestrictedCandidate) == -EOPNOTSUPP, "restricted execute-only cannot gain read bytes");
+        check(executablePreparationPolicy(metadata(Kind::Regular, 0, 0, 04700), user,
+            Policy::RestrictedCandidate) == -EACCES, "restricted staging uses effective guest access");
+        check(executablePreparationPolicy(metadata(Kind::Regular, UINT32_MAX, 0, 04755), user,
+            Policy::RestrictedCandidate) == -EINVAL, "invalid owner record cannot prepare a restricted image");
+        check(executablePreparationPolicy(metadata(Kind::Regular, 0, 0, 014755), user,
+            Policy::RestrictedCandidate) == -EINVAL, "invalid mode record cannot prepare a restricted image");
         user.effectiveUid = 0;
         check(executablePreparationPolicy(metadata(Kind::Regular, 0, 0, 0644), user) == -EACCES,
             "root still requires a recorded execute bit");
@@ -141,7 +239,7 @@ int main(int argc, char** argv) {
             "load-command span cannot exceed the admitted image");
 
         Fixture fixture(argv[1], "development");
-        fixture.file("program", "untrusted", metadata(Kind::Regular, 0, 0, 0755));
+        fixture.file("program", "untrusted", metadata(Kind::Regular, 0, 0, 06755));
         fixture.symlink("link", "program");
         auto config = volume(true); config.handleProfile = NativeHandleProfile::IdentityOnly;
         FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "development authority");
@@ -171,10 +269,17 @@ int main(int argc, char** argv) {
             authority.state() == ComponentState::ActiveDevelopment,
             "retired authority pathname stages preserve outputs without poisoning the authority");
         std::shared_ptr<const ExecutableImage> prepared;
+        const auto denied = authority.prepareRestrictedExecutableCandidate(NativeWorkContext(), program, user, 64, prepared);
+        check(denied.error == -EOPNOTSUPP && !prepared && authority.state() == ComponentState::ActiveDevelopment,
+            "development set-ID record cannot manufacture a restricted image or poison state");
+        stopped = authority.prepareRestrictedExecutableCandidate(retired, program, user, 64, prepared);
+        check(!stopped.error && stopped.stop == NativeWorkStop::Cancelled && !prepared,
+            "retired restricted candidate request publishes nothing");
         stopped = authority.prepareExecutableImage(retired, program, user, 64, prepared);
         check(!stopped.error && stopped.stop == NativeWorkStop::Cancelled && !prepared &&
             authority.state() == ComponentState::ActiveDevelopment,
             "retired executable authority admission cannot publish a candidate or poison state");
+        accountOwnership(argv[1]);
     } catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
     return finish("executable_preparation");
 }

@@ -221,12 +221,17 @@ bool validCredentials(const OperationCredentials& credentials) {
 		credentials.realGid != UINT32_MAX && credentials.effectiveGid != UINT32_MAX &&
 		std::find(credentials.supplementaryGroups.begin(), credentials.supplementaryGroups.end(), UINT32_MAX) == credentials.supplementaryGroups.end();
 }
-int executablePreparationPolicy(const Metadata& metadata, const OperationCredentials& credentials) {
-	if (!validCredentials(credentials)) return -EINVAL;
+int executablePreparationPolicy(const Metadata& metadata, const OperationCredentials& credentials,
+	ExecutablePrivilegePolicy policy = ExecutablePrivilegePolicy::OrdinaryOnly) {
+	if (!validCredentials(credentials) || metadata.uid == UINT32_MAX || metadata.gid == UINT32_MAX ||
+		(metadata.mode & ~07777u)) return -EINVAL;
 	if (metadata.kind != Kind::Regular || !(metadata.mode & 0111)) return -EACCES;
-	// Ordinary preparation never suppresses set-ID bits and silently treats
-	// the result as ordinary execution; that independent contract is absent.
-	if (metadata.mode & 06000) return -EOPNOTSUPP;
+	// Keep ordinary and restricted staging disjoint. Candidate eligibility
+	// uses authored object metadata, not the caller or native st_uid/st_gid.
+	if (policy != ExecutablePrivilegePolicy::OrdinaryOnly &&
+		policy != ExecutablePrivilegePolicy::RestrictedCandidate) return -EINVAL;
+	if (bool(metadata.mode & 06000) != (policy == ExecutablePrivilegePolicy::RestrictedCandidate))
+		return -EOPNOTSUPP;
 	if (int error = permission(metadata, credentials, X_OK, false)) return error;
 	// A returned read-only image descriptor exposes bytes. Execute-only
 	// programs need an opaque loader handoff, not an implicit read grant.
@@ -1178,6 +1183,20 @@ int FilesystemAuthority::prepareExecutableImage(const RecordedReference& object,
 NativeWorkOutcome FilesystemAuthority::prepareExecutableImage(const NativeWorkContext& work,
 	const RecordedReference& object, const OperationCredentials& credentials,
 	uint64_t maximumSize, std::shared_ptr<const ExecutableImage>& output) {
+	return prepareExecutableImageImpl(work, object, credentials, maximumSize,
+		ExecutablePrivilegePolicy::OrdinaryOnly, output);
+}
+
+NativeWorkOutcome FilesystemAuthority::prepareRestrictedExecutableCandidate(const NativeWorkContext& work,
+	const RecordedReference& object, const OperationCredentials& credentials,
+	uint64_t maximumSize, std::shared_ptr<const ExecutableImage>& output) {
+	return prepareExecutableImageImpl(work, object, credentials, maximumSize,
+		ExecutablePrivilegePolicy::RestrictedCandidate, output);
+}
+
+NativeWorkOutcome FilesystemAuthority::prepareExecutableImageImpl(const NativeWorkContext& work,
+	const RecordedReference& object, const OperationCredentials& credentials,
+	uint64_t maximumSize, ExecutablePrivilegePolicy policy, std::shared_ptr<const ExecutableImage>& output) {
 	if (!_state) return {-EBADF};
 	return _state->perform(work, [&]() -> NativeWorkOutcome {
 		if (!maximumSize) return {-EINVAL};
@@ -1188,7 +1207,7 @@ NativeWorkOutcome FilesystemAuthority::prepareExecutableImage(const NativeWorkCo
 		std::shared_ptr<Node> node;
 		int error = _state->reference(object, node); if (error) return {error};
 		const auto& metadata = record(_state->snapshot, node->key)->metadata;
-		error = executablePreparationPolicy(metadata, credentials); if (error) return {error};
+		error = executablePreparationPolicy(metadata, credentials, policy); if (error) return {error};
 		ImmutablePayload expected;
 		error = _state->immutablePayload(node->key, expected); if (error) return {error};
 		if (expected.size > maximumSize) return {-EFBIG};
@@ -1208,7 +1227,7 @@ NativeWorkOutcome FilesystemAuthority::prepareExecutableImage(const NativeWorkCo
 		// transaction. No later path lookup or native stat can replace them.
 		auto held = std::make_shared<const ReadableObject>(std::move(candidate));
 		std::shared_ptr<const ExecutableImage> prepared(new ExecutableImage(std::move(held),
-			node->key, metadata, expected, ExecutablePrivilegePolicy::OrdinaryOnly));
+			node->key, metadata, expected, policy));
 		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		output = std::move(prepared);
 		return {};

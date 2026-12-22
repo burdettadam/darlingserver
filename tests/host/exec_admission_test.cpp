@@ -706,7 +706,27 @@ int main() {
 	check(!ExecAdmission::prepare(17, 3, restrictedPlan),
 		"restricted policy cannot be issued for an ordinary-mode executable");
 	restrictedPlan.executable_mode |= 04000;
-	auto restricted = ExecAdmission::prepare(17, 3, restrictedPlan);
+	auto restrictedMetadata = metadata;
+	restrictedMetadata.mode = restrictedPlan.executable_mode;
+	auto restricted = ExecAdmission::prepareForImage(17, 3, Policy::RestrictedCandidate,
+		restrictedMetadata, restrictedPlan);
+	check(!ExecAdmission::prepareForImage(17, 3, Policy::OrdinaryOnly, restrictedMetadata, restrictedPlan),
+		"ordinary image cannot be substituted into restricted candidate requirements");
+	check(!ExecAdmission::prepareForImage(17, 3, Policy::RestrictedCandidate, metadata, restrictedPlan),
+		"restricted candidate requires authored set-ID mode");
+	auto mismatchedRestricted = restrictedMetadata;
+	++mismatchedRestricted.uid;
+	check(!ExecAdmission::prepareForImage(17, 3, Policy::RestrictedCandidate, mismatchedRestricted, restrictedPlan),
+		"restricted candidate cannot substitute a different guest owner");
+	check(!ExecAdmission::prepareForImage(17, 3, Policy::RestrictedCandidate, restrictedMetadata, plan),
+		"restricted candidate cannot use an ordinary credential plan");
+	auto noExecuteMetadata = restrictedMetadata;
+	auto noExecutePlan = restrictedPlan;
+	noExecuteMetadata.mode = noExecutePlan.executable_mode = 06000;
+	check(!ExecAdmission::prepareForImage(17, 3, Policy::RestrictedCandidate, noExecuteMetadata, noExecutePlan),
+		"restricted candidate cannot enter requirements without an execute bit");
+	check(ordinaryStatus(restrictedMetadata, restrictedPlan, Policy::RestrictedCandidate) == -EOPNOTSUPP,
+		"restricted candidate remains ineligible for ordinary startup or completion");
 	check(restricted && restricted->observers() == ExecAdmission::Observers::ResetBeforeCredentials &&
 		restricted->standardDescriptors() == ExecAdmission::StandardDescriptors::AuthoritativeSlots &&
 		restricted->status(17, 3, restrictedPlan, dserver_exec_startup_restricted) == -EOPNOTSUPP,

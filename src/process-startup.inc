@@ -236,7 +236,8 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 	if (!work->expected) {
 		work->candidate = std::make_shared<ExecStartup>();
 		work->candidate->version = DSERVER_EXEC_STARTUP_CONTRACT_VERSION;
-		work->candidate->admission = ExecAdmission::prepare(processIdentity, attempt, *work->selected->credentialPlan);
+		work->candidate->admission = ExecAdmission::prepareForImage(processIdentity, attempt,
+			work->selected->executable->policy(), work->selected->executable->metadata(), *work->selected->credentialPlan);
 		if (!work->candidate->admission) return -EINVAL;
 		work->candidate->disposition = work->candidate->admission->disposition();
 		if (int error = work->candidate->admission->status(processIdentity, attempt,

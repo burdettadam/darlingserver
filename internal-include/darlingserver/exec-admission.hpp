@@ -55,20 +55,38 @@ private:
 	}
 
 public:
-	// Both startup and completion must match the exact selected ordinary image.
-	// A retained credential plan alone does not establish executable privilege.
-	static int ordinaryExecutableStatus(Filesystem::ExecutablePrivilegePolicy policy,
+	// Candidate classification is distinct from admission status. Only the
+	// immutable filesystem authority can issue the corresponding image.
+	static int executableCandidateStatus(Filesystem::ExecutablePrivilegePolicy policy,
 		const Filesystem::Records::Metadata& metadata,
 		const dtape_exec_credential_plan_t& plan) noexcept {
-		if (policy != Filesystem::ExecutablePrivilegePolicy::OrdinaryOnly ||
-			(metadata.mode & 06000) || plan.policy != dtape_exec_credential_policy_ordinary)
-			return -EOPNOTSUPP;
+		using Policy = Filesystem::ExecutablePrivilegePolicy;
+		switch (policy) {
+			case Policy::OrdinaryOnly:
+				if ((metadata.mode & 06000) || plan.policy != dtape_exec_credential_policy_ordinary)
+					return -EOPNOTSUPP;
+				break;
+			case Policy::RestrictedCandidate:
+				if (!(metadata.mode & 06000) || plan.policy != dtape_exec_credential_policy_trusted_set_id)
+					return -EOPNOTSUPP;
+				break;
+			default: return -EOPNOTSUPP;
+		}
 		if (metadata.kind != Filesystem::Records::Kind::Regular ||
 			!validExecutableFields(metadata.uid, metadata.gid, metadata.mode) || !validPlanInputs(plan))
 			return -EINVAL;
+		if (!(metadata.mode & 0111)) return -EACCES;
 		if (plan.executable_uid != metadata.uid || plan.executable_gid != metadata.gid ||
 			plan.executable_mode != metadata.mode) return -ESTALE;
 		return 0;
+	}
+
+	// Both startup and completion still allow only ordinary activation.
+	static int ordinaryExecutableStatus(Filesystem::ExecutablePrivilegePolicy policy,
+		const Filesystem::Records::Metadata& metadata,
+		const dtape_exec_credential_plan_t& plan) noexcept {
+		if (policy != Filesystem::ExecutablePrivilegePolicy::OrdinaryOnly) return -EOPNOTSUPP;
+		return executableCandidateStatus(policy, metadata, plan);
 	}
 
 	static std::optional<ExecAdmission> prepare(uint64_t processIdentity, uint64_t attempt,
@@ -90,6 +108,15 @@ public:
 					StandardDescriptors::AuthoritativeSlots, dserver_exec_startup_restricted);
 			default: return std::nullopt;
 		}
+	}
+
+	// Match the prepared image before selecting lifecycle requirements. The
+	// subsequent status() check still refuses any unproven restricted entry.
+	static std::optional<ExecAdmission> prepareForImage(uint64_t processIdentity, uint64_t attempt,
+		Filesystem::ExecutablePrivilegePolicy policy, const Filesystem::Records::Metadata& metadata,
+		const dtape_exec_credential_plan_t& credentials) noexcept {
+		if (executableCandidateStatus(policy, metadata, credentials)) return std::nullopt;
+		return prepare(processIdentity, attempt, credentials);
 	}
 
 	Observers observers() const noexcept { return _observers; }

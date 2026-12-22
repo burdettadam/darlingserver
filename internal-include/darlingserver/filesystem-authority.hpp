@@ -26,7 +26,10 @@ struct ImmutablePayload {
 	std::array<uint8_t, 32> digest{};
 };
 
-enum class ExecutablePrivilegePolicy : uint8_t { OrdinaryOnly = 1 };
+// A restricted candidate has immutable authored identity and payload, but
+// is not a grant to activate set-ID credentials. That requires separately
+// established startup/retirement evidence from the Process.
+enum class ExecutablePrivilegePolicy : uint8_t { OrdinaryOnly = 1, RestrictedCandidate = 2 };
 
 // One authority-issued image and the installation record that authorized it.
 // Only immutable executable preparation can construct this owner. Native file
@@ -183,6 +186,9 @@ class FilesystemAuthority {
 		std::function<int(const Records::Key&, ImmutablePayload&)> payload,
 		std::function<int()> confinement, FilesystemAuthority& output,
 		std::optional<ReadonlyGuestReportingSelection> reporting = std::nullopt);
+	NativeWorkOutcome prepareExecutableImageImpl(const NativeWorkContext& work, const RecordedReference& object,
+		const OperationCredentials& credentials, uint64_t maximumSize, ExecutablePrivilegePolicy policy,
+		std::shared_ptr<const ExecutableImage>& output);
 	int createImpl(const RecordedReference& directory, const std::string& name,
 		const OperationCredentials& credentials, Records::Kind kind, uint16_t mode,
 		const std::string& symlinkTarget, DataAccess initialAccess, RecordedReference& output, bool retained);
@@ -302,14 +308,19 @@ public:
 	int prepareExecutable(const RecordedReference& object, const OperationCredentials& credentials,
 		uint64_t maximumSize, ReadableObject& output, uint64_t& imageSize);
 	// The Process adapter keeps the image and metadata together through the
-	// exact checkout and replacement. Only OrdinaryOnly is issued; set-ID
-	// activation requires a separate complete loader and privilege contract.
+	// exact checkout and replacement. This existing route issues OrdinaryOnly.
+	// Restricted preparation has its own explicit internal entry below.
 	int prepareExecutableImage(const RecordedReference& object, const OperationCredentials& credentials,
 		uint64_t maximumSize, std::shared_ptr<const ExecutableImage>& output);
 	// Controlled native work retains the same authority transaction and output
 	// rules. Its stop outcome is internal; the Process adapter chooses its
 	// existing admission/publication status rather than a cancellation errno.
 	NativeWorkOutcome prepareExecutableImage(const NativeWorkContext& work, const RecordedReference& object,
+		const OperationCredentials& credentials, uint64_t maximumSize, std::shared_ptr<const ExecutableImage>& output);
+	// Internal staging only: require the same authenticated immutable source,
+	// recorded set-ID bits, read/execute permission and sealed expected bytes.
+	// No RPC selects this route, and no credential activation follows from it.
+	NativeWorkOutcome prepareRestrictedExecutableCandidate(const NativeWorkContext& work, const RecordedReference& object,
 		const OperationCredentials& credentials, uint64_t maximumSize, std::shared_ptr<const ExecutableImage>& output);
 	// Rechecks the directory, final permissions and expected identity under one
 	// volume lock. A different managed leaf returns ESTALE without poisoning;
