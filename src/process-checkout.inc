@@ -35,8 +35,9 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 	}
 	if (!prepared || !prepared->image || !prepared->executable ||
 		prepared->image != prepared->executable->source()) return -ESTALE;
-	if (prepared->executable->policy() != Filesystem::ExecutablePrivilegePolicy::OrdinaryOnly ||
-		(prepared->executable->metadata().mode & 06000)) return -EOPNOTSUPP;
+	const auto& metadata = prepared->executable->metadata();
+	const auto policy = ExecAdmission::credentialPolicy(prepared->executable->policy(), metadata);
+	if (!policy) return -EOPNOTSUPP;
 	int error = Filesystem::ReadableObject::pin(imageFD, presented);
 	if (error) return error;
 	bool matches = false;
@@ -77,11 +78,13 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 			ids.real_gid != admitted.realGid || ids.effective_gid != admitted.effectiveGid ||
 			_groups != admitted.supplementaryGroups) error = -ESTALE;
 		else {
-			const auto& metadata = prepared->executable->metadata();
 			dtape_exec_credential_plan_t plan{};
 			if (!dtape_task_plan_exec_credentials_locked(_dtapeTask, metadata.uid, metadata.gid,
-				metadata.mode, dtape_exec_credential_policy_ordinary, &plan)) error = -EINVAL;
-			else {
+				metadata.mode, *policy, &plan)) error = -EINVAL;
+			// Never publish a restricted attempt before native retirement and
+			// standard-slot authority are available.
+			else if (!(error = ExecAdmission::ordinaryExecutableStatus(
+				prepared->executable->policy(), metadata, plan))) {
 				prepared->credentialPlan = plan;
 				prepared->attempt = next;
 				_pendingExecAttempts.swap(candidate);

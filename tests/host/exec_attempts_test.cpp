@@ -373,6 +373,19 @@ enum class ExecutablePrivilegePolicy { OrdinaryOnly };
 // covered with the same extracted completion body in process_filesystem_test.
 struct ProcessState { struct RetiredEntries {}; };
 }
+// Inject admission failure after planning to exercise publication rollback.
+struct ExecAdmission {
+    template<class Metadata>
+    static std::optional<unsigned> credentialPolicy(Filesystem::ExecutablePrivilegePolicy, const Metadata& image) {
+        if (image.mode & 06000) return std::nullopt;
+        return dtape_exec_credential_policy_ordinary;
+    }
+    template<class Metadata>
+    static int ordinaryExecutableStatus(Filesystem::ExecutablePrivilegePolicy, const Metadata& image,
+                                        const dtape_exec_credential_plan_t&) {
+        return image.admissionStatus;
+    }
+};
 struct IOSurfaceRegistry {
     static IOSurfaceRegistry& sharedInstance() { static IOSurfaceRegistry registry; return registry; }
     void forgetProcess(int) {}
@@ -427,7 +440,7 @@ struct Process: std::enable_shared_from_this<Process> {
         std::shared_ptr<ExecSource> image;
         struct ExecutableControl {
             std::shared_ptr<ExecSource> image;
-            struct Metadata { uint32_t uid = 1001, gid = 1001, mode = 0755; } value;
+            struct Metadata { uint32_t uid = 1001, gid = 1001, mode = 0755; int admissionStatus = 0; } value;
             const std::shared_ptr<ExecSource>& source() const { return image; }
             Filesystem::ExecutablePrivilegePolicy policy() const { return Filesystem::ExecutablePrivilegePolicy::OrdinaryOnly; }
             const Metadata& metadata() const { return value; }
@@ -1981,7 +1994,15 @@ static void imageActivityAcrossAdmissions() {
         HeldImageCallback first(original);
         Process::ExecAttemptID attempt = 0;
         std::shared_ptr<Process::PreparedExec> prepared;
-        if (selected) prepared = selectedAccountingPreparation(fixture, files.first.fd());
+        if (selected) {
+            prepared = selectedAccountingPreparation(fixture, files.first.fd());
+            prepared->executable->value.admissionStatus = -EOPNOTSUPP;
+            CHECK(fixture.process->noteExecCheckout(attempt, files.first.fd(), fixture.main.get()) == -EOPNOTSUPP &&
+                !attempt && !prepared->attempt && !prepared->credentialPlan &&
+                fixture.process->_pendingExecAttempts.empty() && fixture.process->_blockingImageDomain == original &&
+                !original->cancellationRequested(), "refused admission publishes no plan and preserves the image domain");
+            prepared->executable->value.admissionStatus = 0;
+        }
         int result = selected ? fixture.process->noteExecCheckout(attempt, files.first.fd(), fixture.main.get()) :
             begin(*fixture.process, attempt);
         CHECK(result == 0 && fixture.process->_blockingImageLifetime == parent && parent->activity().outstanding == 1,

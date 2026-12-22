@@ -55,23 +55,21 @@ private:
 	}
 
 public:
-	// Candidate classification is distinct from admission status. Only the
-	// immutable filesystem authority can issue the corresponding image.
+	// Select the plan from the immutable image. This grants no activation.
+	static std::optional<dtape_exec_credential_policy_t> credentialPolicy(
+		Filesystem::ExecutablePrivilegePolicy policy, const Filesystem::Records::Metadata& metadata) noexcept {
+		using Policy = Filesystem::ExecutablePrivilegePolicy;
+		if (policy == Policy::OrdinaryOnly && !(metadata.mode & 06000))
+			return dtape_exec_credential_policy_ordinary;
+		if (policy == Policy::RestrictedCandidate && (metadata.mode & 06000))
+			return dtape_exec_credential_policy_trusted_set_id;
+		return std::nullopt;
+	}
+
 	static int executableCandidateStatus(Filesystem::ExecutablePrivilegePolicy policy,
 		const Filesystem::Records::Metadata& metadata,
 		const dtape_exec_credential_plan_t& plan) noexcept {
-		using Policy = Filesystem::ExecutablePrivilegePolicy;
-		switch (policy) {
-			case Policy::OrdinaryOnly:
-				if ((metadata.mode & 06000) || plan.policy != dtape_exec_credential_policy_ordinary)
-					return -EOPNOTSUPP;
-				break;
-			case Policy::RestrictedCandidate:
-				if (!(metadata.mode & 06000) || plan.policy != dtape_exec_credential_policy_trusted_set_id)
-					return -EOPNOTSUPP;
-				break;
-			default: return -EOPNOTSUPP;
-		}
+		if (credentialPolicy(policy, metadata) != plan.policy) return -EOPNOTSUPP;
 		if (metadata.kind != Filesystem::Records::Kind::Regular ||
 			!validExecutableFields(metadata.uid, metadata.gid, metadata.mode) || !validPlanInputs(plan))
 			return -EINVAL;
