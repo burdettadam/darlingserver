@@ -22,6 +22,9 @@ int DarlingServer::Process::_selectedExecStartupStatusLocked(const PreparedExec&
 	if (!selected.credentialPlan || !selected.startup || !selected.startup->admission ||
 		!selected.startup->standardDescriptors ||
 		selected.startup->version != DSERVER_EXEC_STARTUP_CONTRACT_VERSION) return -EPROTO;
+	// Group membership belongs to Process, outside the task credential
+	// plan. Recheck it under the Process lock through final completion.
+	if (_groups != selected.credentials.supplementaryGroups) return -ESTALE;
 	if (!selected.session || !selected.startup->standardDescriptors->matches(selected.session,
 		eternalID(), selected.session->attachment, selected.imageSequence, selected.attempt)) return -ESTALE;
 	return selected.startup->admission->status(eternalID(), selected.attempt,

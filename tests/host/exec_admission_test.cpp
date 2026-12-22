@@ -21,6 +21,7 @@
 #include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace DarlingServer {
 class Process {
@@ -38,7 +39,9 @@ public:
 		std::shared_ptr<const SupervisorStandardObservation> supervisor;
 		std::shared_ptr<FD> lifetime;
 	};
+	std::vector<uint32_t> _groups;
 	struct PreparedExec {
+		struct { std::vector<uint32_t> supplementaryGroups; } credentials;
 		std::optional<dtape_exec_credential_plan_t> credentialPlan;
 		std::shared_ptr<ExecStartup> startup;
 		std::shared_ptr<Filesystem::ProcessState> session;
@@ -756,6 +759,16 @@ int main() {
 	check(process._selectedExecStartupStatusLocked(selected) == -EPROTO, "admission needs its Bind snapshot");
 	selected.startup->standardDescriptors = Process::snapshot(selected.session, 17, 11, 2, 3);
 	check(process._selectedExecStartupStatusLocked(selected) == 0, "the exact ordinary phase owner is accepted");
+	selected.credentials.supplementaryGroups = {20, 80};
+	process._groups = {20, 81};
+	check(process._selectedExecStartupStatusLocked(selected) == -ESTALE,
+		"changed membership invalidates the selected credential snapshot");
+	process._groups = selected.credentials.supplementaryGroups;
+	check(process._selectedExecStartupStatusLocked(selected) == 0, "matching supplementary groups accepted");
+	process._groups.pop_back();
+	check(process._selectedExecStartupStatusLocked(selected) == -ESTALE, "lost group invalidates completion");
+	process._groups.clear();
+	selected.credentials.supplementaryGroups.clear();
 	for (unsigned field = 0; field < 5; ++field) {
 		selected.startup->standardDescriptors = Process::snapshot(field == 0 ? Process::session(11) : selected.session,
 			field == 1 ? 18 : 17, field == 2 ? 12 : 11, field == 3 ? 3 : 2, field == 4 ? 4 : 3);
