@@ -30,7 +30,7 @@ endfunction()
 # All six message contracts compile the same two implementation files with
 # identical flags and directory-level definitions. Reuse objects only in this
 # homogeneous group; each test keeps its original executable and CTest entry.
-option(DSERVER_MESSAGE_TEST_OBJECT_REUSE "Share identical native message-test objects" OFF)
+option(DSERVER_MESSAGE_TEST_OBJECT_REUSE "Share identical native message-test objects" ON)
 set(message_test_sources ${root}/src/message.cpp ${host}/log_stub.cpp)
 if (DSERVER_MESSAGE_TEST_OBJECT_REUSE)
 	add_library(dserver_message_test_objects OBJECT ${message_test_sources})
