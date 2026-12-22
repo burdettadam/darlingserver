@@ -54,6 +54,9 @@ inline int projectStatFields(const RecordedStatus& record, int32_t device, uint6
 	}
 	// Missing native birth time remains explicitly absent. Preserve the
 	// original query error in RecordedStatus; the wide ABI supplies zero.
+	// Use the same structural contract as the RPC producer and consumer.
+	// Do not report success for fields that cannot be transported.
+	if (!darling_recorded_regular_stat_valid_transport(&candidate)) return -EINVAL;
 	output = candidate;
 	return 0;
 }

@@ -86,6 +86,15 @@ trap 'rm -rf "$work"' EXIT
 
 flags="-std=c++17 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined -I$root/internal-include"
 case $test in
+	recorded_stat_projection)
+		$cxx $flags -Wall -Wextra -Werror -Wno-attributes -I"$root/include" -I"$root/duct-tape/include" \
+			-o "$work/t" "$here/host/recorded_stat_projection_test.cpp"
+		;;
+	credential_transition)
+		$cc -std=gnu11 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined \
+			-I"$root/duct-tape/src" -I"$root/duct-tape/include" -I"$root/include" \
+			-o "$work/t" "$here/host/credential_transition_test.c"
+		;;
 	filesystem_authority)
 		# Keep one aggregate standalone entry; CTest registers its four binaries.
 		sh "$here/run-filesystem-authority.sh" "$root"
