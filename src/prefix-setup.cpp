@@ -155,7 +155,33 @@ bool writableOverlayLeaf(int parent, const char* name, const struct stat& from) 
 
 enum class MirrorMode { Eager, FreshOverlay, ResumeOverlay };
 
+// Bind the metadata used by the directory walk to the opened child and its
+// name. This detects an incomplete refresh, not an immutable installation.
+bool checkLowerDirectory(int parent, const char* name, const struct stat& observed, int child) {
+	struct stat current;
+	if (child >= 0) {
+		if (fstat(child, &current) != 0)
+			return false;
+		if (!sameDirectorySnapshot(observed, current)) {
+			errno = ESTALE;
+			return false;
+		}
+	}
+	if (fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) != 0)
+		return false;
+	if (!sameDirectorySnapshot(observed, current)) {
+		errno = ESTALE;
+		return false;
+	}
+	return true;
+}
+
 bool mirrorBelow(int lowerFd, int upperFd, const std::string& path, MirrorMode mode) {
+	struct stat rootBefore;
+	// Recursive calls are checked by their parent; the top-level directory
+	// has no parent entry in this walk, so check its held snapshot here.
+	if (path.empty() && fstat(lowerFd, &rootBefore) != 0)
+		return failed("inspect", "the lower directory");
 	DirList lower(lowerFd);
 	if (!lower.ok()) {
 		return failed("read", path.empty() ? std::string("the lower directory") : path);
@@ -183,6 +209,18 @@ bool mirrorBelow(int lowerFd, int upperFd, const std::string& path, MirrorMode m
 				continue;
 			}
 		}
+		// Hold the source directory before creating anything in the upper
+		// tree. An unreadable lower subtree retains its existing skip behavior,
+		// but its named metadata must still match the observation.
+		Fd lowerChild(openat(lower.fd(), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+		if (!lowerChild.ok() && errno != EACCES) {
+			complete = failed("read", childPath);
+			continue;
+		}
+		if (!checkLowerDirectory(lower.fd(), name, from, lowerChild.get())) {
+			complete = failed("revalidate the lower directory", childPath);
+			continue;
+		}
 		bool created = mkdirat(upperFd, name, 0700) == 0;
 		if (!created && mode == MirrorMode::Eager && (errno == EACCES || errno == EPERM)) {
 			// Leave the image visible below a directory the user cannot write.
@@ -204,14 +242,10 @@ bool mirrorBelow(int lowerFd, int upperFd, const std::string& path, MirrorMode m
 			}
 			continue;
 		}
-		Fd lowerChild(openat(lower.fd(), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
 		if (lowerChild.ok()) {
 			if (!mirrorBelow(lowerChild.get(), upper.get(), childPath, mode)) {
 				complete = false;
 			}
-		} else if (errno != EACCES) {
-			// An unreadable lower subtree is intentionally skipped as this user.
-			complete = failed("read", childPath);
 		}
 
 		// After the subdirectories, as the lower mode may not let the user create them.
@@ -221,9 +255,23 @@ bool mirrorBelow(int lowerFd, int upperFd, const std::string& path, MirrorMode m
 		} else if (created && now.st_uid == geteuid() && fchmod(upper.get(), from.st_mode & ALLPERMS) != 0) {
 			complete = failed("set the permissions of", childPath);
 		}
+		// Do not stamp a complete mirror if the installed directory changed
+		// during the walk. Any ordinary upper entries already made are kept for
+		// the next retry; this is not a transactional rollback.
+		if (!checkLowerDirectory(lower.fd(), name, from, lowerChild.get()))
+			complete = failed("revalidate the lower directory", childPath);
 	}
 	if (errno != 0) {
 		return failed("read", path);
+	}
+	if (path.empty()) {
+		struct stat rootAfter;
+		if (fstat(lowerFd, &rootAfter) != 0)
+			return failed("inspect", "the lower directory");
+		if (!sameDirectorySnapshot(rootBefore, rootAfter)) {
+			errno = ESTALE;
+			return failed("revalidate", "the lower directory");
+		}
 	}
 	return complete;
 }

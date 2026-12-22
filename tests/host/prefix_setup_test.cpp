@@ -161,6 +161,96 @@ static int openDir(const std::string& rel) {
 	return fd;
 }
 
+#ifdef PREFIX_SETUP_SOURCE_CONTROLS
+// A deterministic change to an ordinary private source fixture immediately
+// after its native directory observation. No simulated metadata, mount or UID.
+enum class MirrorChange { None, Replace, Repermission, AddSibling };
+static MirrorChange mirrorChange = MirrorChange::None;
+static bool mirrorChanged = false;
+extern "C" int __real_fstatat(int, const char*, struct stat*, int);
+extern "C" int __wrap_fstatat(int fd, const char* name, struct stat* st, int flags) {
+	int result = __real_fstatat(fd, name, st, flags);
+	if (result == 0 && mirrorChange == MirrorChange::Replace && !strcmp(name, "moving")) {
+		mirrorChange = MirrorChange::None;
+		mirrorChanged = renameat(fd, name, AT_FDCWD, at("changing/retired").c_str()) == 0 &&
+			renameat(AT_FDCWD, at("changing/replacement").c_str(), fd, name) == 0;
+	} else if (result == 0 && mirrorChange == MirrorChange::Repermission && !strcmp(name, "inside")) {
+		mirrorChange = MirrorChange::None;
+		mirrorChanged = fchmod(fd, 0700) == 0;
+	} else if (result == 0 && mirrorChange == MirrorChange::AddSibling && !strcmp(name, "entry")) {
+		mirrorChange = MirrorChange::None;
+		mirrorChanged = mkdirat(fd, "sibling-added", 0755) == 0;
+	}
+	return result;
+}
+
+static void testMirrorSourceChange() {
+	mkdirs("changing");
+	mkdirs("changing/lower");
+	mkdirs("changing/lower/moving", 0750);
+	mkdirs("changing/replacement", 0755);
+	mkdirs("changing/replacement/inside", 0711);
+	mkdirs("changing/upper");
+	const std::string stamp = "changing/upper/.darling-image-mirror";
+	const std::string identity = "updated\n";
+	writeFile(stamp, "old\n", 0644, 1000);
+	int lower = openDir("changing/lower"), upper = openDir("changing/upper");
+	mirrorChanged = false;
+	mirrorChange = MirrorChange::Replace;
+	bool complete = mirrorDirectories(lower, upper, &identity);
+	mirrorChange = MirrorChange::None;
+	CHECK(mirrorChanged, "the ordinary fixture really replaced the observed source directory");
+	CHECK(!complete && readFile(stamp) == "old\n", "source substitution leaves refresh pending");
+	CHECK(!exists("changing/upper/moving"), "source substitution is rejected before creating an upper directory");
+	CHECK(mirrorDirectories(lower, upper, &identity), "stable source replacement can be mirrored on retry");
+	CHECK(modeOf("changing/upper/moving") == 0755 && modeOf("changing/upper/moving/inside") == 0711,
+		"retry uses the actual replacement directory and its mode");
+	CHECK(readFile(stamp) == identity, "stable retry records the new image stamp");
+	close(lower);
+	close(upper);
+
+	mkdirs("changed-during");
+	mkdirs("changed-during/lower");
+	mkdirs("changed-during/lower/moving", 0755);
+	mkdirs("changed-during/lower/moving/inside");
+	mkdirs("changed-during/upper");
+	const std::string secondStamp = "changed-during/upper/.darling-image-mirror";
+	writeFile(secondStamp, "old\n", 0644, 1000);
+	lower = openDir("changed-during/lower");
+	upper = openDir("changed-during/upper");
+	mirrorChanged = false;
+	mirrorChange = MirrorChange::Repermission;
+	complete = mirrorDirectories(lower, upper, &identity);
+	mirrorChange = MirrorChange::None;
+	CHECK(mirrorChanged && modeOf("changed-during/lower/moving") == 0700,
+		"the traversal really changed lower directory metadata");
+	CHECK(!complete && readFile(secondStamp) == "old\n", "changed lower directory cannot certify a completed refresh");
+	CHECK(mirrorDirectories(lower, upper, &identity) && readFile(secondStamp) == identity,
+		"the next stable traversal completes while preserving existing upper metadata");
+	close(lower);
+	close(upper);
+
+	mkdirs("changed-root");
+	mkdirs("changed-root/lower");
+	mkdirs("changed-root/lower/entry", 0711);
+	mkdirs("changed-root/upper");
+	const std::string thirdStamp = "changed-root/upper/.darling-image-mirror";
+	writeFile(thirdStamp, "old\n", 0644, 1000);
+	lower = openDir("changed-root/lower");
+	upper = openDir("changed-root/upper");
+	mirrorChanged = false;
+	mirrorChange = MirrorChange::AddSibling;
+	complete = mirrorDirectories(lower, upper, &identity);
+	mirrorChange = MirrorChange::None;
+	CHECK(mirrorChanged && exists("changed-root/lower/sibling-added"), "source root membership actually changed");
+	CHECK(!complete && readFile(thirdStamp) == "old\n", "changed source root cannot certify a completed refresh");
+	CHECK(mirrorDirectories(lower, upper, &identity) && readFile(thirdStamp) == identity &&
+		exists("changed-root/upper/sibling-added"), "stable retry includes the new root member");
+	close(lower);
+	close(upper);
+}
+#endif
+
 // What the walks must never touch: a directory outside the upper tree, with a file in it, that
 // symbolic links planted in the upper tree point at.
 static void makeOutside(const std::string& dir) {
@@ -675,6 +765,9 @@ int main(int argc, char** argv) {
 	testFreshOverlay();
 	testDirectorySnapshot();
 	testMirrorRetry();
+#ifdef PREFIX_SETUP_SOURCE_CONTROLS
+	testMirrorSourceChange();
+#endif
 	testCopy();
 	testCopyWithoutOwners();
 	testCopiedLinks();

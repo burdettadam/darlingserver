@@ -302,7 +302,8 @@ case $test in
 		$cxx $flags -DGUEST_CORE_LIMIT_INC="\"$work/guest_core_limit.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	prefix_setup)
-		$cxx $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/prefix-setup.cpp"
+		$cxx $flags -DPREFIX_SETUP_SOURCE_CONTROLS=1 -Wl,--wrap=fstatat \
+			-o "$work/t" "$here/host/${test}_test.cpp" "$root/src/prefix-setup.cpp"
 		;;
 	run_mode)
 		echo "#define LIBEXEC_PATH \"/usr/local/libexec/darling\"" > "$work/darling-config.h"

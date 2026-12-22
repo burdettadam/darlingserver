@@ -16,6 +16,13 @@ temporary directory. It checks:
 - the directory mirroring done at prefix creation: missing directories are created with the lower
   mode (a read-only one after its subdirectories), and a symbolic link planted in the upper tree
   where the lower tree has a directory is not followed;
+- lower directory continuity during an ordinary refresh: a real private source directory
+  replaced after its metadata observation is rejected before upper creation, and a change
+  during descent or a new entry in the source root leaves the old mirror stamp untouched.
+  A stable retry completes without
+  rewriting existing upper metadata. The host test wraps only the observation call to time
+  actual ordinary fixture mutations; it does not simulate lower ownership or qualify guest
+  persistence. A failed walk may have created ordinary entries before detecting a change;
 - conservative overlay leaf observation: the physical directory's metadata is
   compared before and after the scan and against its final named observation;
   a change in owner, identity, mode, timestamps or membership prevents using
