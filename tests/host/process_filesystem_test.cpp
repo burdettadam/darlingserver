@@ -2183,8 +2183,15 @@ void successfulExecFilesystem(const std::string& base, ComponentVolume config) {
 	std::vector<uint8_t> bytes;
 	RecordedStatus status{};
 	okay(process.developmentFilesystemReadSequential(thread, kept, 2, bytes), "exec cursor before checkout");
+	const dtape_credentials_t beforeExec = task.value.credentials;
+	task.value.credentials_tainted = true;
+	auto checkCredentials = [&](const dtape_credentials_t& expected, const char* message) {
+		check(dtape_credentials_equal(&task.value.credentials, &expected) &&
+			task.value.credentials_tainted && task.value.notifications == 0, message);
+	};
 	process._lastExecAttempt = 1; process._pendingExecAttempts.emplace(1, nullptr);
 	process.noteExecFailed(1);
+	checkCredentials(beforeExec, "failed checkout preserves the full credential tuple and history");
 	check(process.closeOnExec(flagged) && readHandle(process, thread, flagged) == "FLAGGED",
 		"returning exec failure preserves the existing CLOEXEC entry");
 	process._lastExecAttempt = 2; process._pendingExecAttempts.emplace(2, nullptr);
@@ -2194,6 +2201,7 @@ void successfulExecFilesystem(const std::string& base, ComponentVolume config) {
 		readHandle(process, thread, cancelledCwd) == "OVERRIDE",
 		"acknowledged exec cancellation preserves managed descriptors and cwd selection");
 	closeHandle(process, thread, cancelledCwd);
+	checkCredentials(beforeExec, "cancelled checkout does not commit saved IDs");
 	// Exact completion preconditions, then a forced retirement allocation fault.
 	process._lastExecAttempt = 3; process._activeExecAttempt = 3;
 	check(process.completeExecReplacement(process.eternalID(), 3) == -EBUSY && process.closeOnExec(flagged),
@@ -2211,12 +2219,15 @@ void successfulExecFilesystem(const std::string& base, ComponentVolume config) {
 	check(allocationResult == -ENOMEM && retirementAllocationFailed && process._activeExecAttempt == 3 &&
 		process.closeOnExec(flagged) && process.execNotifications == 0,
 		"retirement storage failure preserves the active attempt and descriptor table for retry");
+	checkCredentials(beforeExec, "refused and allocation-failed completions do not commit saved IDs");
 	check(process.completeExecReplacement(process.eternalID(), 3) == 0 && process.execNotifications == 1 &&
 		process.developmentFilesystemRead(thread, flagged, 0, 1, bytes) == -EBADF &&
 		process.developmentFilesystemStatus(thread, directory, status) == -EBADF,
 		"the exact successful exec consumes both data and directory close-on-exec entries");
 	check(process.capturedRead(admitted, bytes) == 0 && std::string(bytes.begin(), bytes.end()) == "FLAGGED",
 		"an operation admitted before successful exec retains its own object grant");
+	const dtape_credentials_t afterExec = {102, 101, 101, 202, 201, 201};
+	checkCredentials(afterExec, "ordinary completion saves effective IDs without clearing taint or publishing tokens");
 	admitted = ProcessOperation();
 	check(process.developmentFilesystemReadSequential(thread, kept, 2, bytes) == 0 &&
 		std::string(bytes.begin(), bytes.end()) == "RK",
@@ -2225,10 +2236,15 @@ void successfulExecFilesystem(const std::string& base, ComponentVolume config) {
 	check(process.developmentFilesystemOpen(thread, "data", DataAccess::Read, false, relative) == 0 &&
 		readHandle(process, thread, relative) == "WORK" && relative.serial > directory.serial,
 		"exec retires old thread cwd overrides while retaining process cwd and monotonic handle identity");
+	// A replay must not overwrite saved IDs established since the last commit.
+	task.value.credentials.saved_uid = 107;
+	task.value.credentials.saved_gid = 207;
+	const auto afterChange = task.value.credentials;
 	uint16_t previous = 0;
 	check(process.developmentFilesystemUmask(thread, 0022, previous) == 0 && previous == 0027 &&
 		process.completeExecReplacement(process.eternalID(), 3) == -ESTALE && process.execNotifications == 1,
 		"successful exec preserves umask and a replay cannot repeat completion");
+	checkCredentials(afterChange, "stale completion leaves intervening saved ID changes intact");
 	closeHandle(process, thread, relative);
 	// An open admitted before checkout may finish, but cannot publish its slot
 	// after the exact exec commit has retired reserved predecessor entries.
@@ -2241,6 +2257,7 @@ void successfulExecFilesystem(const std::string& base, ComponentVolume config) {
 	check(completion == 0 && pendingResult == -ESTALE && same(pending, sentinel) &&
 		process.developmentFilesystemOpen(thread, "data", DataAccess::Read, false, relative) == 0,
 		"successful exec prevents delayed predecessor handle publication and releases its reserved slot");
+	checkCredentials(afterExec, "the next exact completion saves IDs despite delayed predecessor work");
 	closeHandle(process, thread, relative); closeHandle(process, thread, kept);
 	okay(process.detachDevelopmentFilesystem(), "exec filesystem detach");
 	okay(authority.close(), "exec authority close");
