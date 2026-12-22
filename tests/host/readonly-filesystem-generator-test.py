@@ -50,12 +50,12 @@ appended_names = upstream_names + fork_names + current_upstream_names
 def upstream_definition(line):
     return any(re.search(r'\b' + name + r'\b', line) or
                re.search(r'\b\w*_' + name + r'(?:_t)?\b', line)
-               for name in appended_names)
+               for name in appended_names + ('legacy_held_owner',))
 
 
 caller_fd_names = tuple('readonly_filesystem_' + name for name in
                         ('open_at', 'stat_at', 'descriptor_cwd', 'classify_node',
-                         'directory_read', 'directory_seek', 'statfs_descriptor', 'readlink_at', 'access_at')) + ('exec_startup', 'fork_checkin', 'fork_checkin_selected')
+                         'directory_read', 'directory_seek', 'statfs_descriptor', 'readlink_at', 'access_at')) + ('exec_startup', 'fork_checkin', 'fork_checkin_selected', 'legacy_held_owner')
 readonly_classes = ('Status', 'Open', 'ReadAt', 'Classify', 'Read', 'Seek', 'Describe', 'SetFlags', 'OpenPolicy', 'RegularStat', 'RegularPathStat', 'PathStat', 'PathStatDispatch', 'PathStatCwd', 'Cwd', 'OpenCwd', 'ClassifyDispatch', 'ClassifyOwnedPipe', 'ReadGuest', 'ReadvGuest',
                     'OpenPath', 'OpenAt', 'StatAt', 'DescriptorStat', 'DescriptorCwd',
                     'DescriptorPath', 'ClassifyNode', 'DescriptorFlags',
@@ -76,13 +76,19 @@ class GeneratorControls(unittest.TestCase):
         self.assertIn('typedef uint8_t dserver_rpc_bool_t;',
                       (root / 'include/darlingserver/rpc-supplement.h').read_text())
 
+    def test_legacy_owner_appends_one_descriptor_and_fixed_width_reply(self):
+        self.assertEqual(scope['calls'][204], ('legacy_held_owner', [('descriptor', '@fd')],
+            [('bound', 'uint32_t'), ('uid', 'uint32_t'), ('gid', 'uint32_t')],
+            scope['BOUNDED_CALL'] | scope['CALLER_FD_SEND_ERRORS']))
+        self.assertIn('dserver_callnum_legacy_held_owner = 205U,', header)
+
     def test_exec_preparation_is_append_only(self):
         calls = scope['calls']
-        self.assertEqual(len(calls), 163 + len(appended_names))
-        self.assertEqual(calls[-1], ('development_filesystem_path_stat', [
+        self.assertEqual(len(calls), 164 + len(appended_names))
+        self.assertEqual(calls[203], ('development_filesystem_path_stat', [
             ('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length'),
             ('final_symlink', 'uint32_t')], scope['_typed_stat'], scope['BOUNDED_CALL']))
-        self.assertIn(f'dserver_callnum_development_filesystem_path_stat = {len(calls)}U,', header)
+        self.assertIn('dserver_callnum_development_filesystem_path_stat = 204U,', header)
         self.assertEqual(digest(json.dumps(calls[:160], separators=(',', ':'))),
                          '31e8118535cb1c06d0142177e768f4e0697645323ae866184745d6640857677b')
         self.assertEqual(calls[160], ('readonly_filesystem_prepare_exec',
@@ -138,7 +144,7 @@ class GeneratorControls(unittest.TestCase):
     def test_previous_schemas_and_call_numbers_unchanged(self):
         # Frozen from server 6cea720693d667e5ec55ab7be7a8c2b06beb0db1.
         calls = scope['calls']
-        self.assertEqual(len(calls), 163 + len(appended_names))
+        self.assertEqual(len(calls), 164 + len(appended_names))
         # Complete enumeration protocol at e93824c is frozen.
         self.assertEqual(digest(json.dumps(calls[:156], separators=(',', ':'))),
             '25a5076bf1a77c4f177238229c2ecf7707de9b1ca0019bd6b880d0ca5259fe9d')
