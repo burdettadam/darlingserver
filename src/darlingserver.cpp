@@ -57,6 +57,7 @@
 #include <darlingserver/config.hpp>
 #include <darlingserver/prefix-setup.hpp>
 #include <darlingserver/kernel-overlay.hpp>
+#include <darlingserver/indexed-overlay-preparation.hpp>
 #include <darlingserver/startup-directories.hpp>
 #include <darlingserver/filesystem-object.hpp>
 #include <darlingserver/run-mode.hpp>
@@ -1184,6 +1185,10 @@ static bool mirrorDirectoriesIntoPrefix(int prefixFd, uid_t uid, gid_t gid, cons
 	if (index == OverlayIndex::Required && (!measured || !measured->readOnly)) return false;
 	return runAsUser(uid, gid, [prefixFd, identity, measured, index]() {
 		const std::string& libexec = DarlingServer::Config::libexecPath();
+		if (index == OverlayIndex::Required) {
+			using namespace DarlingServer::PrefixSetup;
+			return prepareIndexedOverlay(*measured, libexec, prefixFd) == IndexedPreparation::Complete;
+		}
 		int lowerFd = open(libexec.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 		if (lowerFd < 0) {
 			fprintf(stderr, "Cannot open %s: %s\n", libexec.c_str(), strerror(errno));
@@ -1192,27 +1197,6 @@ static bool mirrorDirectoriesIntoPrefix(int prefixFd, uid_t uid, gid_t gid, cons
 		if (checkImageSource(measured, lowerFd)) {
 			close(lowerFd);
 			return false;
-		}
-		if (index == OverlayIndex::Required) {
-			// Refuse an eager-mirrored prefix; switching a populated legacy
-			// tree cannot reconstruct origin or hard-link identity.
-			struct stat stamp;
-			if (fstatat(prefixFd, DarlingServer::PrefixSetup::mirrorStampFileName,
-				&stamp, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) {
-				close(lowerFd);
-				return false;
-			}
-			// This is the ordinary, quiescent resume walker on both initial
-			// startup and retries. It never writes an eager mirror stamp.
-			bool complete = DarlingServer::PrefixSetup::resumeOverlayDirectories(lowerFd, prefixFd);
-			// Reopen the configured name once more: the held descriptor alone
-			// would not detect a replacement of the pathname during the walk.
-			int reopened = open(libexec.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-			bool stable = reopened >= 0 && checkImageSource(measured, lowerFd) == 0 &&
-				checkImageSource(measured, reopened) == 0;
-			if (reopened >= 0) close(reopened);
-			close(lowerFd);
-			return complete && stable;
 		}
 		// Keep legacy first launch best-effort. The walker records a successful
 		// refresh itself, leaving incomplete updates eligible for retry.

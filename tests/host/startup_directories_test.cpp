@@ -4,6 +4,7 @@
 // selected lower-open failure; the other fault injections are labeled below.
 #include <darlingserver/startup-directories.hpp>
 #include <darlingserver/kernel-overlay.hpp>
+#include <darlingserver/indexed-overlay-preparation.hpp>
 #include <darlingserver/prefix-setup.hpp>
 #include <cerrno>
 #include <cstdarg>
@@ -512,11 +513,27 @@ static void mountControls(const std::string& root) {
         flipReadOnly = true;
         require(OverlaySource::observe(source.fd(), readOnly) == 0 && readOnly.readOnly,
             "observe read-only source for indexed dispatch control");
+        using DarlingServer::PrefixSetup::IndexedPreparation;
+        using DarlingServer::PrefixSetup::prepareIndexedOverlay;
+        CHECK(prepareIndexedOverlay(writable, path, prefix.fd()) == IndexedPreparation::InvalidSource,
+            "shared indexed preparation does not classify writable source as retryable");
+        CHECK(prepareIndexedOverlay(readOnly, path + "/absent", prefix.fd()) == IndexedPreparation::InvalidSource,
+            "shared indexed preparation rejects missing configured source");
+        CHECK(prepareIndexedOverlay(readOnly, setup, prefix.fd()) == IndexedPreparation::InvalidSource,
+            "shared indexed preparation rejects another directory on the same mount");
         require(mkdirat(source.fd(), "ordinary", 0700) == 0, "make ordinary directory");
         CHECK(mirrorDirectoriesIntoPrefix(prefix.fd(), getuid(), getgid(), nullptr, &readOnly, required) &&
             faccessat(prefix.fd(), "ordinary", F_OK, 0) == 0 &&
             faccessat(prefix.fd(), DarlingServer::PrefixSetup::mirrorStampFileName, F_OK, 0) < 0,
             "indexed startup reuses the ordinary resume walker without the eager stamp");
+        require(mkdirat(source.fd(), "blocked", 0700) == 0, "make blocked source directory");
+        require(mkdirat(source.fd(), "blocked/nested", 0700) == 0 &&
+            mkdirat(prefix.fd(), "blocked", 0500) == 0, "make incomplete ordinary upper subtree");
+        CHECK(prepareIndexedOverlay(readOnly, path, prefix.fd()) == IndexedPreparation::Incomplete,
+            "shared indexed preparation distinguishes stable incomplete walk from invalid source");
+        require(fchmodat(prefix.fd(), "blocked", 0700, 0) == 0, "make incomplete ordinary upper subtree writable");
+        CHECK(prepareIndexedOverlay(readOnly, path, prefix.fd()) == IndexedPreparation::Complete,
+            "shared indexed preparation retries after removing ordinary upper conflict");
         require(mkdirat(source.fd(), "added", 0700) == 0, "new directory for retry");
         CHECK(mirrorDirectoriesIntoPrefix(prefix.fd(), getuid(), getgid(), nullptr, &readOnly, required) &&
             faccessat(prefix.fd(), "added", F_OK, 0) == 0 &&
@@ -529,6 +546,8 @@ static void mountControls(const std::string& root) {
         CHECK(!mirrorDirectoriesIntoPrefix(prefix.fd(), getuid(), getgid(), nullptr, &readOnly, required) &&
             faccessat(prefix.fd(), "not-migrated", F_OK, 0) < 0,
             "indexed profile refuses a legacy eager-mirror stamp before modifying the upper");
+        CHECK(prepareIndexedOverlay(readOnly, path, prefix.fd()) == IndexedPreparation::InvalidSource,
+            "shared indexed preparation rejects the legacy stamp rather than retrying it");
         stamp = FD();
         require(unlinkat(prefix.fd(), DarlingServer::PrefixSetup::mirrorStampFileName, 0) == 0, "remove control stamp");
         firstMountError = EINVAL;
