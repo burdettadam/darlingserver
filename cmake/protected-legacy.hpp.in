@@ -1,0 +1,10 @@
+#pragma once
+#include <darlingserver/image-generation.hpp>
+
+namespace DarlingServer::ProtectedLegacy {
+inline constexpr char root[] = "@DARLING_LEGACY_GENERATION_ROOT@";
+inline constexpr bool selected = root[0] != '\0';
+inline Filesystem::ProtectedGenerationSelection selection() {
+	return {"@DARLING_LEGACY_GENERATION_ID@", {@legacy_manifest_bytes@}};
+}
+}

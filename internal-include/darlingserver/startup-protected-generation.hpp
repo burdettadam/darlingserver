@@ -49,7 +49,7 @@ public:
 	StartupProtectedGeneration(StartupProtectedGeneration&&) noexcept = default;
 	StartupProtectedGeneration& operator=(StartupProtectedGeneration&&) noexcept = default;
 
-	// Dormant native-root bootstrap, separate from selecting an installed image.
+	// Native-root bootstrap for a pinned legacy installation.
 	// Trusted startup supplies an absolute native source path and independently
 	// bound generation identity/digest. No source descriptor is opened until
 	// all effective/filesystem ID changes are complete and the still-empty
@@ -59,7 +59,6 @@ public:
 	// Any failure after the first attempted native mutation retires captured
 	// input and terminates the process; it cannot fall back to legacy startup.
 	// Call only in the parent after the guest clone, before workers exist.
-	// There is intentionally no production selector or live caller yet.
 	static int captureAndDrop(const char* absolutePath,
 		const Filesystem::ProtectedGenerationSelection& expected, uid_t uid, gid_t gid,
 		const std::vector<gid_t>& groups, StartupProtectedGeneration& output);
@@ -79,6 +78,9 @@ public:
 		output._generation = std::move(captured);
 		return 0;
 	}
+
+	// Compare against the actual retained kernel overlay lower before ready.
+	int verifyLower(const Filesystem::Object& lower) const;
 
 	explicit operator bool() const noexcept { return static_cast<bool>(_generation); }
 

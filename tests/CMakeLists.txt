@@ -27,9 +27,20 @@ endfunction()
 
 # tests that compile the real source files unchanged
 
+# All six message contracts compile the same two implementation files with
+# identical flags and directory-level definitions. Reuse objects only in this
+# homogeneous group; each test keeps its original executable and CTest entry.
+option(DSERVER_MESSAGE_TEST_OBJECT_REUSE "Share identical native message-test objects" ON)
+set(message_test_sources ${root}/src/message.cpp ${host}/log_stub.cpp)
+if (DSERVER_MESSAGE_TEST_OBJECT_REUSE)
+	add_library(dserver_message_test_objects OBJECT ${message_test_sources})
+	target_compile_options(dserver_message_test_objects PRIVATE -pthread $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
+	set(message_test_sources $<TARGET_OBJECTS:dserver_message_test_objects>)
+endif()
 foreach(topic message_recv message_recv_reuse message_send message_send_stall message_direct_send message_credentials)
-	dserver_host_test(${topic} TEMP_DIR SOURCES ${host}/${topic}_test.cpp ${root}/src/message.cpp ${host}/log_stub.cpp)
+	dserver_host_test(${topic} TEMP_DIR SOURCES ${host}/${topic}_test.cpp ${message_test_sources})
 endforeach()
+unset(message_test_sources)
 
 dserver_host_test(workqueue_inline SOURCES ${host}/workqueue_inline_test.cpp)
 dserver_host_test(workqueue_prepared SOURCES ${host}/workqueue_prepared_test.cpp)
@@ -1131,3 +1142,6 @@ dserver_host_test(exec_retirement SOURCES ${host}/exec_retirement_test.cpp)
 add_dependencies(dserver_exec_retirement_test dserver_lifecycle_bodies)
 target_compile_definitions(dserver_exec_retirement_test PRIVATE PROCESS_FILESYSTEM_LIFECYCLE="${gen}/process_filesystem_lifecycle.inc")
 set_tests_properties(darlingserver_exec_retirement PROPERTIES TIMEOUT 10)
+
+add_test(NAME darlingserver_protected_legacy_config
+	COMMAND python3 "${host}/protected-legacy-config.py" "${CMAKE_COMMAND}")

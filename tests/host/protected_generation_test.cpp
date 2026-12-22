@@ -2,7 +2,16 @@
 // This translation unit cannot populate ProtectedGeneration or manufacture a
 // successful native-root capture. Including the implementation gives the model
 // access to held-object helpers without adding a test hook to the product API.
+// GCC diagnoses internal helper types only when the implementation is
+// included. This fixture links exactly one copy of the reader.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsubobject-linkage"
+#endif
 #include "../../src/image-generation.cpp"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #include <darlingserver/startup-protected-generation.hpp>
 
 #include <cstdarg>
@@ -82,6 +91,10 @@ static void publicContracts(int generation, const PublishedGeneration& developme
 	StartupProtectedGeneration startup;
 	check(StartupProtectedGeneration::prepare(std::move(protectedInput), 0, 0, startup) == 0 && !startup,
 		"empty production handoff preserves the inactive startup state");
+	Object lower;
+	require(Object::pin(generation, lower) == 0, "retain installation directory for lower handoff");
+	check(startup.verifyLower(lower) == -ENODATA,
+		"legacy lower cannot be admitted from a missing protected generation");
 	const ProtectedGeneration* exposed = reinterpret_cast<const ProtectedGeneration*>(1);
 	check(startup.get(exposed) == 0 && exposed == nullptr && prctl(PR_GET_DUMPABLE) == dumpable,
 		"empty production handoff exposes no capsule and does not change dumpability");
@@ -171,6 +184,10 @@ static void heldModel(int generation, const PublishedGeneration& development) {
 	auto selectedDigest = development.manifestDigest();
 	require(readGenerationAt(generation, development.identifier(), &model, &selectedDigest) == 0 && model.verify() == 0,
 		"shared reader consumes actual complete ordinary publisher output");
+	GuestOwner owner{11, 12};
+	check(model.owners.lookup(*model.pins.at("tree").object, owner) == -ENODATA &&
+		owner.uid == 11 && owner.gid == 12,
+		"ordinary publication cannot seed protected legacy ownership");
 	GenerationContents wrong; wrong.uid = getuid(); wrong.gid = getgid();
 	auto otherDigest = selectedDigest; otherDigest[0] ^= 1;
 	check(readGenerationAt(generation, development.identifier(), &wrong, &otherDigest) == -ESTALE,

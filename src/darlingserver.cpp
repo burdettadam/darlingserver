@@ -63,6 +63,7 @@
 #include <darlingserver/run-mode.hpp>
 #include <darlingserver/container-enrollment.hpp>
 #include <darlingserver/startup-composefs-coordinator.hpp>
+#include <darlingserver/protected-legacy.hpp>
 
 #ifndef DARLINGSERVER_INIT_PROCESS
 	#define DARLINGSERVER_INIT_PROCESS "/sbin/launchd"
@@ -1323,8 +1324,9 @@ int main(int argc, char** argv) {
 	// Rootless; given wrongly, they lead to Root, which needs root ids and drops to them.
 	runMode = DarlingServer::RunMode::detect(originalUID, originalGID);
 	const bool composefsSelected = DARLING_COMPOSEFS_INSTALLATION_ROOT[0] != '\0';
-	if (composefsSelected && runMode != DarlingServer::RunMode::Mode::Root) {
-		fprintf(stderr, "The configured protected Composefs installation requires native Root mode\n");
+	const bool protectedStartup = composefsSelected || DarlingServer::ProtectedLegacy::selected;
+	if (protectedStartup && runMode != DarlingServer::RunMode::Mode::Root) {
+		fprintf(stderr, "The configured protected installation requires native Root mode\n");
 		exit(EX_OSERR);
 	}
 
@@ -1564,6 +1566,11 @@ int main(int argc, char** argv) {
 			DarlingServer::Filesystem::StartupDirectories::captureRootKernelOverlay(installedLower.fd(), mergedFd) :
 			DarlingServer::Filesystem::StartupDirectories::bindingUnavailable(lowerBindingError);
 	}
+	if (DarlingServer::ProtectedLegacy::selected &&
+		(!startupDirectories.available() || !measured || !measured->readOnly)) {
+		fprintf(stderr, "Protected legacy startup requires an observed read-only kernel overlay lower\n");
+		exit(EX_UNAVAILABLE);
+	}
 	installedLower = DarlingServer::FD();
 	imageSource = DarlingServer::Filesystem::OverlaySource();
 
@@ -1690,10 +1697,8 @@ int main(int argc, char** argv) {
 		exit(1);
 	}
 
-	// The configured protected installation is distinct from SYSTEM_ROOT and
-	// the legacy mounted lower. Select it only after clone, so launchd cannot
-	// inherit these root-granted descriptors (clone lacks CLONE_FILES).
-	DarlingServer::Filesystem::ProtectedGeneration capturedGeneration;
+	// Open protected installation inputs only after clone. The waiting
+	// child must never inherit the generation's private descriptors.
 	DarlingServer::StartupProtectedGeneration preparedGeneration;
 	DarlingServer::StartupComposefsGeneration preparedComposefsGeneration;
 	DarlingServer::StartupComposefsRequest composefsRequest;
@@ -1703,7 +1708,7 @@ int main(int argc, char** argv) {
 	// selection failure is terminal; no environment, caller pathname or absent
 	// selection record can redirect this branch into legacy startup.
 	int generationError = 0;
-	if (composefsSelected) {
+	if (protectedStartup) {
 		generationError = DarlingServer::StartupComposefsChild::adopt(
 			launchdGlobalPID, childWaitFDs[1], protectedStartupChild);
 		try {
@@ -1714,26 +1719,32 @@ int main(int argc, char** argv) {
 			if (!generationError) {
 				int dumpable = prctl(PR_GET_DUMPABLE);
 				if (dumpable < 0) generationError = -errno;
-				else if (dumpable || capturedGeneration || !groupsAreUsers()) generationError = -EPERM;
+				else if (dumpable || !groupsAreUsers()) generationError = -EPERM;
 			}
 			if (!generationError) {
 				auto launcherGroups = userGroups;
 				std::sort(launcherGroups.begin(), launcherGroups.end());
-				generationError = DarlingServer::StartupComposefsRequest::installedSelection(
-					DARLING_COMPOSEFS_INSTALLATION_ROOT, originalUID, originalGID, launcherGroups, composefsRequest);
+				if (composefsSelected) {
+					generationError = DarlingServer::StartupComposefsRequest::installedSelection(
+						DARLING_COMPOSEFS_INSTALLATION_ROOT, originalUID, originalGID, launcherGroups, composefsRequest);
+				} else {
+					generationError = DarlingServer::StartupProtectedGeneration::captureAndDrop(
+						DarlingServer::ProtectedLegacy::root, DarlingServer::ProtectedLegacy::selection(),
+						originalUID, originalGID, launcherGroups, preparedGeneration);
+					if (!generationError)
+						generationError = preparedGeneration.verifyLower(*startupDirectories.installedLower());
+				}
 			}
 		} catch (const std::bad_alloc&) {
 			generationError = -ENOMEM;
 		}
-		if (!generationError && !composefsRequest.matchesNativeIdentity(originalUID, originalGID))
+		if (composefsSelected && !generationError && !composefsRequest.matchesNativeIdentity(originalUID, originalGID))
 			generationError = -EPERM;
-		if (!generationError) generationError = DarlingServer::StartupComposefsCoordinator::prepare(
+		if (composefsSelected && !generationError) generationError = DarlingServer::StartupComposefsCoordinator::prepare(
 			std::move(composefsRequest), protectedStartupChild, preparedComposefsGeneration);
 	} else {
 		perma_drop_privileges(originalUID, originalGID);
-		if (!capturedGeneration) prctl(PR_SET_DUMPABLE, 1UL, 0UL, 0UL, 0UL);
-		generationError = DarlingServer::StartupProtectedGeneration::prepare(
-			std::move(capturedGeneration), originalUID, originalGID, preparedGeneration);
+		prctl(PR_SET_DUMPABLE, 1UL, 0UL, 0UL, 0UL);
 	}
 	if (generationError) {
 		protectedStartupChild.retire();
@@ -1776,7 +1787,7 @@ int main(int argc, char** argv) {
 	leaveEvidence(prefix);
 
 	// tell the child to go ahead; the socket has been created
-	if (composefsSelected) {
+	if (protectedStartup) {
 		int readyError = protectedStartupChild.allowReady();
 		if (readyError) {
 			fprintf(stderr, "Cannot release protected startup child: %s\n", strerror(-readyError));

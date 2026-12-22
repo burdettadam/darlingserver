@@ -1738,3 +1738,17 @@ int DarlingServer::StartupProtectedGeneration::captureAndDrop(const char* path,
 	}
 	return 0;
 }
+
+int DarlingServer::StartupProtectedGeneration::verifyLower(const Filesystem::Object& lower) const {
+	const Filesystem::ProtectedGeneration* generation = nullptr;
+	if (int error = get(generation)) return error;
+	if (!generation) return -ENODATA;
+	const auto& pins = generation->_contents->pins;
+	const auto root = pins.find("tree");
+	if (root == pins.end()) return -ESTALE;
+	Filesystem::NativeMetadata expected{}, actual{};
+	if (int error = root->second.object->metadata(expected)) return error;
+	if (int error = lower.metadata(actual)) return error;
+	if (!Filesystem::sameNativeIdentity(expected, actual)) return -ESTALE;
+	return generation->observeRetained();
+}

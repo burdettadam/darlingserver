@@ -198,6 +198,7 @@ if (NOT DARLING_COMPOSEFS_INSTALLATION_ROOT STREQUAL "")
 	endif()
 endif()
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ProtectedLegacy.cmake")
 target_compile_definitions(darlingserver PRIVATE
 	$<$<BOOL:${DARLING_TEST_FORK_BIRTH}>:DARLING_TEST_FORK_BIRTH=1>
 	DARLING_GUEST_METADATA_PATH="${CMAKE_INSTALL_PREFIX}/share/darling/guest-metadata"
