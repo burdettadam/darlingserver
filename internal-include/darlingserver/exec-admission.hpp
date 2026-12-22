@@ -39,6 +39,21 @@ private:
 			a.executable_gid == b.executable_gid && a.executable_mode == b.executable_mode && a.policy == b.policy;
 	}
 
+	// Shared validity checks for preparation and selected completion. The
+	// all-ones ID is reserved; high nonreserved unsigned IDs remain valid.
+	static bool validExecutableFields(uint32_t uid, uint32_t gid, uint32_t mode) noexcept {
+		constexpr auto reserved = std::numeric_limits<uint32_t>::max();
+		return uid != reserved && gid != reserved && !(mode & ~UINT32_C(07777));
+	}
+
+	static bool validPlanInputs(const dtape_exec_credential_plan_t& plan) noexcept {
+		constexpr auto reserved = std::numeric_limits<uint32_t>::max();
+		const auto& before = plan.before;
+		return before.real_uid != reserved && before.effective_uid != reserved && before.saved_uid != reserved &&
+			before.real_gid != reserved && before.effective_gid != reserved && before.saved_gid != reserved &&
+			validExecutableFields(plan.executable_uid, plan.executable_gid, plan.executable_mode);
+	}
+
 public:
 	// Both startup and completion must match the exact selected ordinary image.
 	// A retained credential plan alone does not establish executable privilege.
@@ -48,6 +63,9 @@ public:
 		if (policy != Filesystem::ExecutablePrivilegePolicy::OrdinaryOnly ||
 			(metadata.mode & 06000) || plan.policy != dtape_exec_credential_policy_ordinary)
 			return -EOPNOTSUPP;
+		if (metadata.kind != Filesystem::Records::Kind::Regular ||
+			!validExecutableFields(metadata.uid, metadata.gid, metadata.mode) || !validPlanInputs(plan))
+			return -EINVAL;
 		if (plan.executable_uid != metadata.uid || plan.executable_gid != metadata.gid ||
 			plan.executable_mode != metadata.mode) return -ESTALE;
 		return 0;
@@ -55,15 +73,7 @@ public:
 
 	static std::optional<ExecAdmission> prepare(uint64_t processIdentity, uint64_t attempt,
 		const dtape_exec_credential_plan_t& credentials) noexcept {
-		constexpr auto reserved = std::numeric_limits<uint32_t>::max();
-		const auto& before = credentials.before;
-		// The reserved all-ones ID cannot be a published guest identity.
-		// Keep high unsigned (nonreserved) IDs valid.
-		if (!processIdentity || !attempt ||
-			before.real_uid == reserved || before.effective_uid == reserved || before.saved_uid == reserved ||
-			before.real_gid == reserved || before.effective_gid == reserved || before.saved_gid == reserved ||
-			credentials.executable_uid == reserved || credentials.executable_gid == reserved ||
-			(credentials.executable_mode & ~UINT32_C(07777))) return std::nullopt;
+		if (!processIdentity || !attempt || !validPlanInputs(credentials)) return std::nullopt;
 		switch (credentials.policy) {
 			case dtape_exec_credential_policy_ordinary:
 				if (credentials.executable_mode & 06000) return std::nullopt;

@@ -595,6 +595,7 @@ int main() {
 	using Policy = Filesystem::ExecutablePrivilegePolicy;
 	using Metadata = Filesystem::Records::Metadata;
 	Metadata metadata{};
+	metadata.kind = Filesystem::Records::Kind::Regular;
 	metadata.uid = plan.executable_uid;
 	metadata.gid = plan.executable_gid;
 	metadata.mode = plan.executable_mode;
@@ -603,6 +604,24 @@ int main() {
 		return ExecAdmission::ordinaryExecutableStatus(policy, value, credentials);
 	};
 	check(ordinaryStatus(metadata, plan) == 0, "ordinary selected metadata matches the credential plan");
+	for (auto kind : {Filesystem::Records::Kind::Directory, Filesystem::Records::Kind::Symlink,
+		static_cast<Filesystem::Records::Kind>(0)}) {
+		auto invalid = metadata;
+		invalid.kind = kind;
+		check(ordinaryStatus(invalid, plan) == -EINVAL, "non-regular metadata cannot complete executable admission");
+	}
+	for (unsigned field = 0; field < 3; ++field) {
+		auto invalid = metadata;
+		auto invalidPlan = plan;
+		switch (field) {
+			case 0: invalid.uid = invalidPlan.executable_uid = UINT32_MAX; break;
+			case 1: invalid.gid = invalidPlan.executable_gid = UINT32_MAX; break;
+			default: invalid.mode = invalidPlan.executable_mode = 010000; break;
+		}
+		check(ordinaryStatus(invalid, invalidPlan) == -EINVAL,
+			"matching malformed executable metadata is not an admission");
+	}
+
 	for (unsigned field = 0; field < 3; ++field) {
 		auto changed = metadata;
 		switch (field) {
@@ -654,6 +673,8 @@ int main() {
 		reserved.before.*field = UINT32_MAX;
 		check(!ExecAdmission::prepare(17, 3, reserved),
 			"no reserved real, effective or saved UID/GID can create an admission");
+		check(ordinaryStatus(metadata, reserved) == -EINVAL,
+			"completion cannot accept a reserved credential baseline");
 	}
 	for (unsigned field = 0; field < 5; ++field) {
 		auto changed = plan;
