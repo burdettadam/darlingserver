@@ -5,6 +5,10 @@
 set(host ${CMAKE_CURRENT_SOURCE_DIR}/host)
 set(root ${CMAKE_CURRENT_SOURCE_DIR}/..)
 set(gen ${CMAKE_CURRENT_BINARY_DIR}/generated)
+set(process_parts
+	${root}/src/process-checkin.inc ${root}/src/process-replacement.inc
+	${root}/src/process-completion.inc ${root}/src/process-checkout.inc
+	${root}/src/process-startup.inc ${root}/src/process-credentials.inc)
 
 # dserver_host_test(<topic> [TEMP_DIR] SOURCES <file>...)
 # builds dserver_<topic>_test and registers it as darlingserver_<topic>;
@@ -156,7 +160,7 @@ add_custom_command(
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_memory.inc
 		${host}/extract-static.sh ${root}/src/process.cpp
 		DarlingServer::Process::_readOrWriteMemory DarlingServer::Process::readMemory DarlingServer::Process::writeMemory
-	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp ${process_parts}
 	VERBATIM
 )
 dserver_host_test(process_memory SOURCES ${host}/process_memory_test.cpp ${host}/log_stub.cpp ${gen}/process_memory.inc)
@@ -244,7 +248,7 @@ add_custom_command(
 	OUTPUT ${gen}/process_ctor.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh ${host}/process-ctor-inc.sh ${root} ${gen}/process_ctor.inc
-	DEPENDS ${host}/process-ctor-inc.sh ${root}/src/process.cpp
+	DEPENDS ${host}/process-ctor-inc.sh ${root}/src/process.cpp ${process_parts}
 	VERBATIM
 )
 add_custom_command(
@@ -259,7 +263,7 @@ add_custom_command(
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_credentials.inc
 		${host}/extract-static.sh ${root}/src/process.cpp DarlingServer::Process::credentials
-	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp ${process_parts}
 	VERBATIM
 )
 dserver_host_test(process_credentials SOURCES ${host}/process_credentials_test.cpp
@@ -277,7 +281,7 @@ add_custom_command(
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/guest_uid.inc
 		${host}/extract-static.sh ${root}/src/process.cpp DarlingServer::Process::guestUID
-	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp ${process_parts}
 	VERBATIM
 )
 add_custom_command(
@@ -285,7 +289,7 @@ add_custom_command(
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_groups.inc
 		${host}/extract-static.sh ${root}/src/process.cpp DarlingServer::Process::groups DarlingServer::Process::setGroups
-	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp ${process_parts}
 	VERBATIM
 )
 add_custom_command(
@@ -349,7 +353,7 @@ target_compile_definitions(dserver_mach_sq_attach_test PRIVATE MACH_SQ_ATTACH_IN
 add_custom_command(
 	OUTPUT ${gen}/vchroot/process.inc ${gen}/vchroot/call.inc ${gen}/vchroot/destructor.inc ${gen}/vchroot/include/darlingserver/rpc.h
 	COMMAND sh ${host}/vchroot-inc.sh ${root} ${gen}/vchroot
-	DEPENDS ${host}/vchroot-inc.sh ${host}/extract-static.sh ${root}/src/process.cpp ${root}/src/call.cpp
+	DEPENDS ${host}/vchroot-inc.sh ${host}/extract-static.sh ${root}/src/process.cpp ${process_parts} ${root}/src/call.cpp
 		${root}/scripts/generate-rpc-wrappers.py
 	VERBATIM
 )
@@ -364,7 +368,7 @@ add_custom_command(
 	OUTPUT ${gen}/ordinary_lifetime.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh ${host}/ordinary-lifetime-inc.sh ${root} ${gen}/ordinary_lifetime.inc
-	DEPENDS ${host}/ordinary-lifetime-inc.sh ${root}/src/process.cpp ${root}/src/thread.cpp
+	DEPENDS ${host}/ordinary-lifetime-inc.sh ${root}/src/process.cpp ${process_parts} ${root}/src/thread.cpp
 	VERBATIM
 )
 add_custom_command(
@@ -417,7 +421,7 @@ add_custom_command(
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_maps.inc
 		${host}/extract-static.sh ${root}/src/process.cpp parseMapsLine procmapQuery procmapProtection
-	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp ${process_parts}
 	VERBATIM
 )
 add_custom_command(
@@ -430,7 +434,7 @@ add_custom_command(
 		DarlingServer::Process::_scanSmaps DarlingServer::Process::regionResidency DarlingServer::Process::changeProtection
 	COMMAND sh -c "grep '^static constexpr uintptr_t procmapGateAreaLowest' \"$1\" > \"$0\""
 		${gen}/region_consts.inc ${root}/src/process.cpp
-	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp ${process_parts}
 	VERBATIM
 )
 add_custom_command(
@@ -489,7 +493,7 @@ add_custom_command(
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_memory.inc
 		${host}/extract-static.sh ${root}/src/process.cpp DarlingServer::Process::_readOrWriteMemory DarlingServer::Process::readMemory DarlingServer::Process::writeMemory
-	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp ${process_parts}
 	VERBATIM
 )
 dserver_host_test(process_memory_transfer SOURCES ${host}/process_memory_transfer_test.cpp ${gen}/process_memory.inc)
@@ -721,7 +725,7 @@ add_custom_command(
 		${host}/extract-static.sh ${root}/src/process.cpp DarlingServer::Process::credentialSnapshot
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_info_call.inc
 		${host}/extract-static.sh ${root}/src/call.cpp DarlingServer::Call::ProcessInfo::processCall
-	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp ${root}/src/call.cpp
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp ${process_parts} ${root}/src/call.cpp
 	VERBATIM
 )
 dserver_host_test(process_info SOURCES ${host}/process_info_test.cpp
@@ -750,7 +754,7 @@ add_custom_command(
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_native_work_status.inc
 		${host}/extract-static.sh ${root}/src/process.cpp DarlingServer::Process::_nativeWorkStatus
-	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp ${process_parts}
 	VERBATIM
 )
 add_executable(dserver_process_filesystem_test ${host}/process_filesystem_test.cpp
@@ -770,7 +774,7 @@ add_custom_command(
 	OUTPUT ${gen}/process_filesystem_lifecycle.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh ${host}/process-filesystem-lifecycle-inc.sh ${root} ${gen}/process_filesystem_lifecycle.inc
-	DEPENDS ${host}/process-filesystem-lifecycle-inc.sh ${host}/extract-static.sh ${root}/src/process.cpp
+	DEPENDS ${host}/process-filesystem-lifecycle-inc.sh ${host}/extract-static.sh ${root}/src/process.cpp ${process_parts}
 	VERBATIM
 )
 target_include_directories(dserver_process_filesystem_test BEFORE PRIVATE
@@ -925,7 +929,7 @@ add_custom_command(
 	COMMAND python3 -I -B ${host}/process-exec-startup-inc.py
 		${root}/src/process.cpp ${root}/src/process-filesystem.cpp
 		${host}/exec_admission_test.cpp ${gen}/process_exec_startup.inc
-	DEPENDS ${host}/process-exec-startup-inc.py ${root}/src/process.cpp
+	DEPENDS ${host}/process-exec-startup-inc.py ${root}/src/process.cpp ${process_parts}
 		${root}/src/process-filesystem.cpp ${host}/exec_admission_test.cpp
 	VERBATIM
 )
@@ -1116,3 +1120,10 @@ set_tests_properties(darlingserver_kqchan_ordering PROPERTIES TIMEOUT 30 FAIL_RE
 add_test(NAME darlingserver_guest_metadata
     COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-guest-metadata.sh" "${CMAKE_CXX_COMPILER}" "${CMAKE_COMMAND}")
 set_tests_properties(darlingserver_guest_metadata PROPERTIES TIMEOUT 40 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
+add_custom_target(dserver_lifecycle_bodies DEPENDS ${gen}/process_filesystem_lifecycle.inc)
+add_dependencies(dserver_process_filesystem_test dserver_lifecycle_bodies)
+dserver_host_test(exec_retirement SOURCES ${host}/exec_retirement_test.cpp)
+add_dependencies(dserver_exec_retirement_test dserver_lifecycle_bodies)
+target_compile_definitions(dserver_exec_retirement_test PRIVATE PROCESS_FILESYSTEM_LIFECYCLE="${gen}/process_filesystem_lifecycle.inc")
+set_tests_properties(darlingserver_exec_retirement PROPERTIES TIMEOUT 10)

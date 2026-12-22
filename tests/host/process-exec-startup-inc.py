@@ -15,6 +15,8 @@ def one(text, pattern, label):
 
 
 text = source.read_text()
+if '#include "process-startup.inc"' in text:
+    text = text.replace('#include "process-startup.inc"', source.with_name("process-startup.inc").read_text())
 helpers = [one(text, r"^int " + name + r"\([^\n]*\n.*?^}\n", name)
            for name in ("execRuntimeRoot", "validateExecEnvironment")]
 method = one(text, r"^int DarlingServer::Process::execStartup\([^\n]*\n.*?^};\n", "consumer")
