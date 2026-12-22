@@ -41,6 +41,10 @@ target_include_directories(dserver_registry_test BEFORE PRIVATE ${host}/registry
 target_compile_definitions(dserver_registry_test PRIVATE REGISTRY_BEFORE_PUBLICATION=1)
 set_tests_properties(darlingserver_registry PROPERTIES TIMEOUT 20)
 
+dserver_host_test(credential_transition SOURCES ${host}/credential_transition_test.c)
+target_include_directories(dserver_credential_transition_test PRIVATE ${root}/duct-tape/src ${root}/duct-tape/include ${root}/include)
+target_compile_options(dserver_credential_transition_test PRIVATE -std=gnu11)
+
 # Process credential state with the real implementation and a pthread task lock.
 dserver_host_test(task_credentials SOURCES ${host}/task_credentials_test.c ${root}/duct-tape/src/task-credentials.c)
 target_include_directories(dserver_task_credentials_test BEFORE PRIVATE ${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
