@@ -76,6 +76,7 @@ public:
 	// In selected-image mode this is Empty: no legacy catalog was opened and
 	// none of its native identities are attributed to the private image.
 	const Filesystem::InstallationDeclarations& legacyDeclarations() const noexcept { return _legacyDeclarations; }
+	int legacyOwnerOf(const Filesystem::Object& held, Filesystem::GuestOwner& output) const;
 	int protectedGeneration(const Filesystem::ProtectedGeneration*& output) const;
 	// Current retained-state validation. It never repairs native confinement.
 	int status() const;

@@ -93,6 +93,14 @@ StartupFilesystem& StartupFilesystem::operator=(StartupFilesystem&& other) noexc
 	return *this;
 }
 
+int StartupFilesystem::legacyOwnerOf(const Filesystem::Object& held, Filesystem::GuestOwner& output) const {
+	if (_source != Source::Legacy) return -ENXIO;
+	const Filesystem::ProtectedGeneration* generation = nullptr;
+	if (int error = protectedGeneration(generation)) return error;
+	if (!generation) return -ENODATA;
+	return generation->ownerOf(held, output);
+}
+
 int StartupFilesystem::protectedGeneration(const Filesystem::ProtectedGeneration*& output) const {
 	return _protectedGeneration.get(output);
 }

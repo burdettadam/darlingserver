@@ -1698,6 +1698,11 @@ calls.append(('development_filesystem_path_stat', [
     ('final_symlink', 'uint32_t'),
 ], list(_typed_stat), BOUNDED_CALL))
 
+# Append after all existing production methods to preserve their call numbers.
+calls.append(('legacy_held_owner', [('descriptor', '@fd')],
+    [('bound', 'uint32_t'), ('uid', 'uint32_t'), ('gid', 'uint32_t')],
+    BOUNDED_CALL | CALLER_FD_SEND_ERRORS))
+
 test_attached_stat = sys.argv[5:] == ['--test-attached-stat']
 if test_attached_stat:
 	calls.append(('test_attached_stat', [], []))

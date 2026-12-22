@@ -223,12 +223,6 @@ int ordinary(uint32_t& uid, uint32_t& gid) {
 		!realGroup || realGroup == UINT32_MAX || realGroup != effectiveGroup || realGroup != savedGroup) return -EPERM;
 	uid = real; gid = realGroup; return 0;
 }
-bool sameObservation(const struct stat& a, const struct stat& b) {
-	return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_mode == b.st_mode && a.st_uid == b.st_uid &&
-		a.st_gid == b.st_gid && a.st_nlink == b.st_nlink && a.st_size == b.st_size &&
-		a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec &&
-		a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
-}
 struct Held {
 	std::shared_ptr<const Object> object;
 	struct stat observed{};
@@ -270,7 +264,7 @@ int readBytes(const Held& held, size_t limit, std::string& output) {
 		bytes.append(buffer, count);
 	}
 	struct stat after{}; if (fstat(held.object->descriptor(), &after) < 0) return -errno;
-	if (!sameObservation(held.observed, after) || bytes.size() != static_cast<uint64_t>(after.st_size)) return -ESTALE;
+	if (!HeldOwnership::unchanged(held.observed, after) || bytes.size() != static_cast<uint64_t>(after.st_size)) return -ESTALE;
 	output = std::move(bytes); return 0;
 }
 int hashBytes(const Held& held, Hash& output) {
@@ -287,7 +281,7 @@ int hashBytes(const Held& held, Hash& output) {
 		offset += count;
 	}
 	struct stat after{}; if (fstat(held.object->descriptor(), &after) < 0) return -errno;
-	if (!sameObservation(held.observed, after)) return -ESTALE;
+	if (!HeldOwnership::unchanged(held.observed, after)) return -ESTALE;
 	Hash hash{}; unsigned length = 0;
 	if (EVP_DigestFinal_ex(context.get(), hash.data(), &length) != 1 || length != hash.size()) return -EIO;
 	output = hash; return 0;
@@ -711,6 +705,7 @@ struct GenerationContents {
 	uint64_t mount = 0;
 	bool protectedInput = false;
 	Pins pins;
+	HeldOwnership owners;
 	std::map<std::string, std::vector<std::string>> children;
 
 	int pin(const std::string& path, int borrowed, Declaration::Kind kind) {
@@ -760,7 +755,7 @@ struct GenerationContents {
 			const auto& held = item.second; struct stat now{}; NativeMetadata native{};
 			if (fstat(held.object->descriptor(), &now) < 0) return -errno;
 			error = held.object->metadata(native); if (error) return error;
-			if (native.mountId != mount || !sameObservation(now, held.observed)) return -ESTALE;
+			if (native.mountId != mount || !HeldOwnership::unchanged(now, held.observed)) return -ESTALE;
 			if (verifyNames && !item.first.empty()) {
 				auto parts = parentAndName(item.first);
 				FD named(openat(pins.at(parts.first).object->descriptor(), parts.second.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
@@ -768,7 +763,7 @@ struct GenerationContents {
 				Object object; error = Object::pin(named.fd(), object); if (error) return error;
 				error = object.metadata(native); if (error) return error;
 				if (fstat(named.fd(), &now) < 0) return -errno;
-				if (native.mountId != mount || !sameObservation(now, held.observed)) return -ESTALE;
+				if (native.mountId != mount || !HeldOwnership::unchanged(now, held.observed)) return -ESTALE;
 			}
 			if (S_ISDIR(held.observed.st_mode)) {
 				if (!verifyNames) continue;
@@ -802,7 +797,7 @@ int readGenerationPolicyAt(int borrowed, const PublishedGenerationId& expected,
 		FD directory(openat(borrowed, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
 		if (directory.fd() < 0) return -errno;
 		error = candidate->pin("", directory.fd(), Declaration::Kind::Directory); if (error) return error;
-		if (!sameObservation(original, candidate->pins.at("").observed)) return -ESTALE;
+		if (!HeldOwnership::unchanged(original, candidate->pins.at("").observed)) return -ESTALE;
 		candidate->mount = candidate->pins.at("").mount;
 		std::string manifestBytes;
 		error = candidate->input("generation.json", maxInput, manifestBytes); if (error) return error;
@@ -927,6 +922,15 @@ int readGenerationAt(int borrowed, const PublishedGenerationId& expected,
 			const auto& expectedGroup = explicitGroup == aliasGroups.end() ? single : *explicitGroup->second;
 			if (item.second != expectedGroup || candidate->pins.at("tree/" + path).observed.st_nlink != expectedGroup.size()) return -ESTALE;
 		}
+		if (candidate->protectedInput) {
+			auto bind = [&](const Held& held, const Declaration& declaration) {
+				return candidate->owners.add(held.object, held.mount, held.observed,
+					{declaration.uid, declaration.gid});
+			};
+			if ((error = bind(candidate->pins.at("tree"), manifest.root))) return error;
+			for (const auto& entry : manifest.entries)
+				if ((error = bind(candidate->pins.at("tree/" + entry.path), entry))) return error;
+		}
 		for (auto& item : candidate->children) std::sort(item.second.begin(), item.second.end());
 		return 0;
 }
@@ -957,7 +961,7 @@ int readHeldRegular(const GenerationContents& input, std::string_view path,
 		used += read;
 	}
 	struct stat after{}; if (fstat(held.object->descriptor(), &after) < 0) return -errno;
-	if (!sameObservation(held.observed, after)) return -ESTALE;
+	if (!HeldOwnership::unchanged(held.observed, after)) return -ESTALE;
 	output = std::move(bytes); return 0;
 }
 }
@@ -1088,6 +1092,14 @@ int ProtectedGeneration::observeRetained() const {
 		error = _contents->verify(false); if (error) return error;
 		return confinementStatus();
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+int ProtectedGeneration::ownerOf(const Object& held, GuestOwner& output) const {
+	if (int error = confinementStatus()) return error;
+	GuestOwner owner{};
+	if (int error = _contents->owners.lookup(held, owner)) return error;
+	if (int error = confinementStatus()) return error;
+	output = owner;
+	return 0;
 }
 int ProtectedGeneration::readRegular(std::string_view path, uint64_t offset, size_t count, std::vector<uint8_t>& output) const {
 	int error = confinementStatus(); if (error) return error;
@@ -1223,7 +1235,7 @@ int verityImageDigest(const Held& image, Hash& output) {
 		le64toh(descriptor.data_size) != static_cast<uint64_t>(image.observed.st_size)) return -ENOTSUP;
 	struct stat after{};
 	if (fstat(image.object->descriptor(), &after) < 0) return -errno;
-	if (!sameObservation(image.observed, after)) return -ESTALE;
+	if (!HeldOwnership::unchanged(image.observed, after)) return -ESTALE;
 	std::copy(digest->digest, digest->digest + output.size(), output.begin());
 	return 0;
 #endif
@@ -1305,7 +1317,7 @@ struct ImmutableGenerationContents : private ProtectedCaptureLifetime {
 		if (opened < 0) return opened;
 		FD candidate(opened); struct stat current{};
 		if (fstat(candidate.fd(), &current) < 0) return -errno;
-		if (!sameObservation(observed.native, current)) return -ESTALE;
+		if (!HeldOwnership::unchanged(observed.native, current)) return -ESTALE;
 		error = immutableMount(candidate.fd(), profile); if (error) return error;
 		Records::Key actual; uint64_t actualMount = 0;
 		error = Records::captureKey(candidate.fd(), snapshot.volume, snapshot.generation,
@@ -1435,7 +1447,7 @@ int captureImmutableGeneration(int borrowedRoot, int borrowedImage, int borrowed
 		}
 		struct stat heldRoot{};
 		if (fstat(candidate->root.fd(), &heldRoot) < 0) return -errno;
-		if (!sameObservation(borrowedObservation, heldRoot)) return -ESTALE;
+		if (!HeldOwnership::unchanged(borrowedObservation, heldRoot)) return -ESTALE;
 
 		std::map<std::string, Records::Key> paths;
 		std::map<std::string, std::vector<std::string>> children{{"", {}}};
@@ -1464,7 +1476,7 @@ int captureImmutableGeneration(int borrowedRoot, int borrowedImage, int borrowed
 			auto previous = metadata.emplace(key, guest);
 			if (!previous.second && (!(previous.first->second == guest) || guest.kind != Records::Kind::Regular)) return -ESTALE;
 			auto retained = candidate->objects.emplace(key, ImmutableObjectObservation{declaration.path, guest.kind, native, std::nullopt});
-			if (!retained.second && !sameObservation(retained.first->second.native, native)) return -ESTALE;
+			if (!retained.second && !HeldOwnership::unchanged(retained.first->second.native, native)) return -ESTALE;
 			if (!paths.emplace(declaration.path, key).second) return -EINVAL;
 			if (!declaration.path.empty()) {
 				auto parent = parentAndName(declaration.path);
@@ -1493,7 +1505,7 @@ int captureImmutableGeneration(int borrowedRoot, int borrowedImage, int borrowed
 				aliases[key].push_back(declaration.path);
 			}
 			struct stat after{}; if (fstat(descriptor.fd(), &after) < 0) return -errno;
-			return sameObservation(native, after) ? 0 : -ESTALE;
+			return HeldOwnership::unchanged(native, after) ? 0 : -ESTALE;
 		};
 		error = capture(manifest.root); if (error) return error;
 		for (const auto& declaration : manifest.entries) { error = capture(declaration); if (error) return error; }

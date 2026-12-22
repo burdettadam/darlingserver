@@ -2,6 +2,7 @@
 #define _DARLINGSERVER_IMAGE_GENERATION_HPP_
 
 #include <darlingserver/guest-metadata.hpp>
+#include <darlingserver/held-ownership.hpp>
 #include <darlingserver/filesystem-records.hpp>
 #include <string_view>
 #include <sys/types.h>
@@ -97,6 +98,8 @@ public:
 	// literal symlink text. No parent, child name or directory membership is
 	// reopened, so this is deliberately different from revalidate().
 	int observeRetained() const;
+	// Reporting for the same retained object only. No path or executable rights.
+	int ownerOf(const Object& held, GuestOwner& output) const;
 	// Bounded internal read of an exact captured regular path under tree/.
 	// This is not guest pathname resolution or a guest authorization decision.
 	// The selected object's captured content/observations and confinement must

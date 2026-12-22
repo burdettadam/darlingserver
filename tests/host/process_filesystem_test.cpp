@@ -2338,9 +2338,18 @@ void imageAndAdmissionSequences(const std::string& base) {
 	Fixture fixture(base, "image-admission-sequences");
 	FilesystemAuthority authority; okay(fixture.admit(authority, {}, config), "sequence authority");
 	Task task; Process process(&task.value); process.nativeID = getpid(); auto thread = process.addThread();
-	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "sequence development context");
+	StartupFilesystem legacy({}, {}, {}, nullptr);
 	FD directory(open("/proc/self", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
 	require(directory.fd() >= 0, "retain this fixture's own native process directory");
+	uint32_t bound = 9, uid = 10, gid = 11;
+	check(process.legacyHeldOwner(thread, legacy, directory.fd(), bound, uid, gid) == 0 &&
+		!bound && !uid && !gid, "unselected legacy startup reports an explicit unbound tuple");
+	bound = 9; uid = 10; gid = 11;
+	check(process.legacyHeldOwner(nullptr, legacy, directory.fd(), bound, uid, gid) == -ESRCH &&
+		bound == 9 && uid == 10 && gid == 11, "absent peer cannot publish ownership");
+	okay(process.attachDevelopmentFilesystem(context(authority), 0022), "sequence development context");
+	check(process.legacyHeldOwner(thread, legacy, directory.fd(), bound, uid, gid) == -EOPNOTSUPP &&
+		bound == 9 && uid == 10 && gid == 11, "development attachment cannot answer legacy ownership");
 	std::shared_ptr<const RetainedImageMemory> image;
 	okay(RetainedImageMemoryFixture::capture(process, directory.fd(), image), "capture this fixture's unchanged address space");
 	process._imageMemory = image;

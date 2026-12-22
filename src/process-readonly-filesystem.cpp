@@ -679,6 +679,38 @@ int Process::readonlyFilesystemMldrPath(std::shared_ptr<Thread> thread, std::str
 	return result->error;
 }
 
+int Process::legacyHeldOwner(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup,
+	int descriptor, uint32_t& bound, uint32_t& uid, uint32_t& gid) {
+	ExecAttemptID sequence, attempt;
+	{
+		std::shared_lock lock(_rwlock);
+		sequence = _execImageSequence;
+		attempt = _lastExecAttempt;
+	}
+	FilesystemPeer peer;
+	if (int error = _filesystemPeer(thread, startup, peer)) return error;
+	if (peer != FilesystemPeer::Native) return -EOPNOTSUPP;
+	const ProtectedGeneration* generation = nullptr;
+	if (int error = startup.protectedGeneration(generation)) return error;
+	GuestOwner selected{};
+	if (generation) {
+		Object held;
+		if (int error = Object::pin(descriptor, held)) return error;
+		if (int error = startup.legacyOwnerOf(held, selected)) return error;
+	}
+	std::shared_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+	std::lock(lock, threadLock);
+	if (int error = _filesystemAdmissionStatusLocked()) return error;
+	if (!_filesystemThreadMatchesLocked(thread, thread->eternalID())) return -ESRCH;
+	if (_execImageSequence != sequence || _lastExecAttempt != attempt ||
+		_developmentFilesystem || _lastFilesystemAttachment) return -ESTALE;
+	bound = generation ? 1 : 0;
+	uid = selected.uid;
+	gid = selected.gid;
+	return 0;
+}
+
 int Process::readonlyFilesystemDescriptorStat(const std::shared_ptr<Thread>& thread, int descriptor,
 	darling_recorded_path_stat& output) {
 	ProcessOperation operation; FD captured;

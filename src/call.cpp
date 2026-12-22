@@ -1764,6 +1764,21 @@ void DarlingServer::Call::ReadonlyFilesystemStatAt::processCall() {
 		values.birth.seconds, values.birth.nanoseconds);
 };
 
+void DarlingServer::Call::LegacyHeldOwner::processCall() {
+	int code = -ESRCH;
+	uint32_t bound = 0, uid = 0, gid = 0;
+	try {
+		if (auto thread = _thread.lock()) {
+			if (auto process = thread->process())
+				code = process->legacyHeldOwner(thread, Server::sharedInstance().startupFilesystem(),
+					_body.descriptor, bound, uid, gid);
+		}
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
+	catch (...) { code = -EIO; }
+	_sendReply(code > 0 ? -EIO : code, bound, uid, gid);
+}
+
 void DarlingServer::Call::ReadonlyFilesystemDescriptorStat::processCall() {
 	int code = -ESRCH;
 	darling_recorded_path_stat selected{};

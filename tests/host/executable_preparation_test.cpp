@@ -4,6 +4,7 @@
 #include "filesystem_authority_support.hpp"
 #include <darlingserver/sealed-payload.hpp>
 #include <darlingserver/recorded-stat-projection.hpp>
+#include <darlingserver/held-ownership.hpp>
 #include <atomic>
 #include <dirent.h>
 using namespace ComponentTest;
@@ -134,9 +135,46 @@ static void accountOwnership(const std::string& base) {
         "guest record admission and reporting never chown or chmod native backing objects");
 }
 
+static void heldOwnershipControls(const std::string& directory) {
+    const auto path = directory + "/owner", alias = directory + "/alias";
+    FD file(open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600));
+    require(file.fd() >= 0 && link(path.c_str(), alias.c_str()) == 0, "create owner aliases");
+    FD other(open(alias.c_str(), O_PATH | O_CLOEXEC));
+    auto original = std::make_shared<Object>();
+    Object linked;
+    require(Object::pin(file.fd(), *original) == 0 && Object::pin(other.fd(), linked) == 0, "pin aliases");
+    struct stat observed{};
+    NativeMetadata native{};
+    require(!fstat(file.fd(), &observed) && !original->metadata(native), "observe ownership fixture");
+    HeldOwnership table;
+    GuestOwner out{99, 100};
+    check(table.lookup(linked, out) == -ENODATA && out.uid == 99 && out.gid == 100,
+        "unbound files do not inherit backing owners");
+    check(table.add(original, native.mountId + 1, observed, {23, 24}) == -ESTALE &&
+        table.add(original, native.mountId, observed, {UINT32_MAX, 24}) == -EINVAL,
+        "mount mismatch and reserved identity refuse binding");
+    check(table.add(original, native.mountId, observed, {23, 24}) == 0 &&
+        table.add(original, native.mountId, observed, {23, 25}) == -ESTALE,
+        "conflicting owner cannot replace a held binding");
+    original.reset();
+    check(!table.lookup(linked, out) && out.uid == 23 && out.gid == 24,
+        "separately opened hard link reports the authored owner pair");
+    require(!unlink(path.c_str()), "remove original alias");
+    FD replacement(open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600));
+    Object fresh;
+    require(!Object::pin(replacement.fd(), fresh), "pin replacement");
+    out = {99, 100};
+    check(table.lookup(fresh, out) == -ENODATA && out.uid == 99 && out.gid == 100,
+        "same-name replacement has no retained ownership");
+    check(table.lookup(linked, out) == -ESTALE && out.uid == 99 && out.gid == 100,
+        "changed link count invalidates the retained observation");
+    require(!unlink(path.c_str()) && !unlink(alias.c_str()), "remove ownership fixture");
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
     alarm(20);
+    heldOwnershipControls(argv[1]);
     try {
         OperationCredentials user{0, 502, 0, 505, {503}, 0022};
         check(executablePreparationPolicy(metadata(Kind::Regular, 502, 505, 0500), user) == 0,
