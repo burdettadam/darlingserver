@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <memory>
 #include <optional>
+#include <mutex>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <thread>
@@ -56,6 +57,10 @@ public:
 	std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
 	std::shared_ptr<const RetainedImageMemory> _imageMemory;
 	std::shared_ptr<FD> _pidfd;
+	std::mutex _rwlock;
+	std::weak_ptr<Process> _tracerProcess;
+	std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec;
+	bool setTracerProcess(std::shared_ptr<Process>);
 	uint64_t identity = 17, _execImageSequence = 3;
 	pid_t nativeProcess = getpid();
 	uint64_t eternalID() const { return identity; }
@@ -769,6 +774,32 @@ int main() {
 	check(process._selectedExecStartupStatusLocked(selected) == -ESTALE, "lost group invalidates completion");
 	process._groups.clear();
 	selected.credentials.supplementaryGroups.clear();
+	{
+		auto tracer = std::make_shared<Process>();
+		auto image = std::make_shared<Process::PreparedExec>(selected);
+		process._pendingSelectedExec = image;
+		image->credentialPlan.reset();
+		check(!process.setTracerProcess(tracer), "unclassified selected attempt blocks attach");
+		image->credentialPlan = restrictedPlan;
+		check(!process.setTracerProcess(tracer), "pending restricted attempt blocks attach");
+		process._activeSelectedExec = std::move(process._pendingSelectedExec);
+		check(!process.setTracerProcess(tracer), "active restricted attempt blocks attach");
+		image->credentialPlan = plan;
+		check(process.setTracerProcess(tracer), "ordinary attempt allows attach");
+		check(!process.setTracerProcess(tracer), "duplicate attach remains denied");
+		check(process._selectedExecStartupStatusLocked(selected) == 0, "ordinary phase preserves tracer");
+		process._activeSelectedExec.reset();
+		selected.credentialPlan = restrictedPlan;
+		selected.startup->admission = restricted;
+		selected.startup->disposition = dserver_exec_startup_restricted;
+		check(process._selectedExecStartupStatusLocked(selected) == -EPERM, "existing tracer refuses restricted phase");
+		tracer.reset();
+		check(process._selectedExecStartupStatusLocked(selected) == -EOPNOTSUPP,
+			"tracer expiry does not prove observer retirement");
+		selected.credentialPlan = plan;
+		selected.startup->admission = admission;
+		selected.startup->disposition = dserver_exec_startup_ordinary_restore;
+	}
 	for (unsigned field = 0; field < 5; ++field) {
 		selected.startup->standardDescriptors = Process::snapshot(field == 0 ? Process::session(11) : selected.session,
 			field == 1 ? 18 : 17, field == 2 ? 12 : 11, field == 3 ? 3 : 2, field == 4 ? 4 : 3);

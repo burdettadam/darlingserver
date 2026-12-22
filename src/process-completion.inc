@@ -22,6 +22,10 @@ int DarlingServer::Process::_selectedExecStartupStatusLocked(const PreparedExec&
 	if (!selected.credentialPlan || !selected.startup || !selected.startup->admission ||
 		!selected.startup->standardDescriptors ||
 		selected.startup->version != DSERVER_EXEC_STARTUP_CONTRACT_VERSION) return -EPROTO;
+	// A preexisting guest tracer must block a restricted handoff. Absence
+	// of a guest tracer alone cannot establish native observer retirement.
+	if (selected.startup->admission->observers() == ExecAdmission::Observers::ResetBeforeCredentials &&
+		!_tracerProcess.expired()) return -EPERM;
 	// Group membership belongs to Process, outside the task credential
 	// plan. Recheck it under the Process lock through final completion.
 	if (_groups != selected.credentials.supplementaryGroups) return -ESTALE;

@@ -6,6 +6,7 @@ root=$(CDPATH= cd -- "${1:-$here/..}" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/darling-exec-admission.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 sh "$here/host/extract-static.sh" "$root/src/process.cpp" \
+    DarlingServer::Process::setTracerProcess \
     DarlingServer::Process::_selectedExecStartupStatusLocked \
     DarlingServer::Process::_selectedExecStandardObservationStatusLocked \
     DarlingServer::Process::_selectedExecStandardPlanStatusLocked > "$work/process.inc"
