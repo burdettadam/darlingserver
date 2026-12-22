@@ -648,7 +648,7 @@ set_tests_properties(darlingserver_filesystem_capabilities PROPERTIES TIMEOUT 30
 # namespace operations. These do not activate guest filesystem authority.
 # Reuse only identical host filesystem-test source objects. The test-specific
 # source-inclusion fixtures retain their original object/link boundaries.
-option(DSERVER_FILESYSTEM_TEST_OBJECT_REUSE "Share identical native filesystem-test objects" OFF)
+option(DSERVER_FILESYSTEM_TEST_OBJECT_REUSE "Share identical native filesystem-test objects" ON)
 function(dserver_filesystem_test_source variable source)
 	if (DSERVER_FILESYSTEM_TEST_OBJECT_REUSE)
 		add_library(dserver_${variable}_object OBJECT "${source}")
