@@ -39,19 +39,12 @@ private:
 			a.executable_gid == b.executable_gid && a.executable_mode == b.executable_mode && a.policy == b.policy;
 	}
 
-	// Shared validity checks for preparation and selected completion. The
-	// all-ones ID is reserved; high nonreserved unsigned IDs remain valid.
-	static bool validExecutableFields(uint32_t uid, uint32_t gid, uint32_t mode) noexcept {
-		constexpr auto reserved = std::numeric_limits<uint32_t>::max();
-		return uid != reserved && gid != reserved && !(mode & ~UINT32_C(07777));
-	}
-
 	static bool validPlanInputs(const dtape_exec_credential_plan_t& plan) noexcept {
 		constexpr auto reserved = std::numeric_limits<uint32_t>::max();
 		const auto& before = plan.before;
 		return before.real_uid != reserved && before.effective_uid != reserved && before.saved_uid != reserved &&
 			before.real_gid != reserved && before.effective_gid != reserved && before.saved_gid != reserved &&
-			validExecutableFields(plan.executable_uid, plan.executable_gid, plan.executable_mode);
+			dtape_exec_fields_valid(plan.executable_uid, plan.executable_gid, plan.executable_mode);
 	}
 
 public:
@@ -59,9 +52,11 @@ public:
 	static std::optional<dtape_exec_credential_policy_t> credentialPolicy(
 		Filesystem::ExecutablePrivilegePolicy policy, const Filesystem::Records::Metadata& metadata) noexcept {
 		using Policy = Filesystem::ExecutablePrivilegePolicy;
-		if (policy == Policy::OrdinaryOnly && !(metadata.mode & 06000))
+		if (policy == Policy::OrdinaryOnly &&
+			dtape_exec_policy_matches_mode(dtape_exec_credential_policy_ordinary, metadata.mode))
 			return dtape_exec_credential_policy_ordinary;
-		if (policy == Policy::RestrictedCandidate && (metadata.mode & 06000))
+		if (policy == Policy::RestrictedCandidate &&
+			dtape_exec_policy_matches_mode(dtape_exec_credential_policy_trusted_set_id, metadata.mode))
 			return dtape_exec_credential_policy_trusted_set_id;
 		return std::nullopt;
 	}
@@ -71,7 +66,7 @@ public:
 		const dtape_exec_credential_plan_t& plan) noexcept {
 		if (credentialPolicy(policy, metadata) != plan.policy) return -EOPNOTSUPP;
 		if (metadata.kind != Filesystem::Records::Kind::Regular ||
-			!validExecutableFields(metadata.uid, metadata.gid, metadata.mode) || !validPlanInputs(plan))
+			!dtape_exec_fields_valid(metadata.uid, metadata.gid, metadata.mode) || !validPlanInputs(plan))
 			return -EINVAL;
 		if (!(metadata.mode & 0111)) return -EACCES;
 		if (plan.executable_uid != metadata.uid || plan.executable_gid != metadata.gid ||
@@ -89,19 +84,15 @@ public:
 
 	static std::optional<ExecAdmission> prepare(uint64_t processIdentity, uint64_t attempt,
 		const dtape_exec_credential_plan_t& credentials) noexcept {
-		if (!processIdentity || !attempt || !validPlanInputs(credentials)) return std::nullopt;
+		if (!processIdentity || !attempt || !validPlanInputs(credentials) ||
+			!dtape_exec_policy_matches_mode(credentials.policy, credentials.executable_mode)) return std::nullopt;
 		switch (credentials.policy) {
 			case dtape_exec_credential_policy_ordinary:
-				if (credentials.executable_mode & 06000) return std::nullopt;
 				// Ordinary completion preserves its existing saved-ID/taint
 				// behavior. This plan does not infer a clean credential reset.
 				return ExecAdmission(processIdentity, attempt, credentials, Observers::PreserveExisting,
 					StandardDescriptors::PreserveExisting, dserver_exec_startup_ordinary_restore);
 			case dtape_exec_credential_policy_trusted_set_id:
-				// A restricted set-ID disposition is meaningful only when the
-				// authority-selected executable actually carries set-ID metadata.
-				// This does not issue either native retirement guarantee.
-				if (!(credentials.executable_mode & 06000)) return std::nullopt;
 				return ExecAdmission(processIdentity, attempt, credentials, Observers::ResetBeforeCredentials,
 					StandardDescriptors::AuthoritativeSlots, dserver_exec_startup_restricted);
 			default: return std::nullopt;

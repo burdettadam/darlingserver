@@ -98,7 +98,12 @@ int StartupFilesystem::legacyOwnerOf(const Filesystem::Object& held, Filesystem:
 	const Filesystem::ProtectedGeneration* generation = nullptr;
 	if (int error = protectedGeneration(generation)) return error;
 	if (!generation) return -ENODATA;
-	return generation->ownerOf(held, output);
+	// Resolve only the exact pair pinned during assembly. Even the lower
+	// must independently match the authenticated generation's live pin.
+	const Filesystem::Object* lower = nullptr;
+	int error = _directories.lowerForPrefixRoot(held, lower);
+	if (error && error != -ENODATA) return error;
+	return generation->ownerOf(lower ? *lower : held, output);
 }
 
 int StartupFilesystem::protectedGeneration(const Filesystem::ProtectedGeneration*& output) const {

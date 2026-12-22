@@ -134,9 +134,7 @@ bool dtape_task_is_tainted(dtape_task_t* task) {
 
 static bool exec_metadata_valid(uint32_t uid, uint32_t gid, uint32_t mode,
 	dtape_exec_credential_policy_t policy) {
-	if (uid == UINT32_MAX || gid == UINT32_MAX || (mode & ~07777u)) return false;
-	if (policy == dtape_exec_credential_policy_ordinary) return !(mode & 06000u);
-	return policy == dtape_exec_credential_policy_trusted_set_id;
+	return dtape_exec_fields_valid(uid, gid, mode) && dtape_exec_policy_matches_mode(policy, mode);
 }
 
 bool dtape_task_plan_exec_credentials_locked(dtape_task_t* task, uint32_t uid,

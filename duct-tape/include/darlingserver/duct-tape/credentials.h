@@ -80,6 +80,17 @@ typedef enum dtape_exec_credential_policy {
 	dtape_exec_credential_policy_trusted_set_id,
 } dtape_exec_credential_policy_t;
 
+// Shared by image admission, planning and the locked commit. These checks
+// establish only internal consistency, never authority to activate a plan.
+static inline bool dtape_exec_fields_valid(uint32_t uid, uint32_t gid, uint32_t mode) {
+	return uid != (uint32_t)-1 && gid != (uint32_t)-1 && !(mode & ~07777u);
+}
+
+static inline bool dtape_exec_policy_matches_mode(dtape_exec_credential_policy_t policy, uint32_t mode) {
+	if (policy == dtape_exec_credential_policy_ordinary) return !(mode & 06000u);
+	return policy == dtape_exec_credential_policy_trusted_set_id && (mode & 06000u);
+}
+
 // Retain this value beside the exact executable source that supplied the
 // installation metadata. It is neither a wire format nor execution authority
 // by itself. The baseline prevents applying a plan to a different credential

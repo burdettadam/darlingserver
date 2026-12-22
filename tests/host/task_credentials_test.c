@@ -725,6 +725,8 @@ static void test_exec_plans(void) {
 		{"invalid owner", UINT32_MAX, 80, 06755, dtape_exec_credential_policy_trusted_set_id},
 		{"invalid group", 0, UINT32_MAX, 06755, dtape_exec_credential_policy_trusted_set_id},
 		{"non-permission mode bits", 0, 80, 0100755, dtape_exec_credential_policy_trusted_set_id},
+		{"restricted without set-ID", 0, 80, 0755, dtape_exec_credential_policy_trusted_set_id},
+		{"restricted sticky only", 0, 80, 01755, dtape_exec_credential_policy_trusted_set_id},
 		{"ordinary setuid", 0, 80, 04755, dtape_exec_credential_policy_ordinary},
 		{"ordinary setgid", 0, 80, 02755, dtape_exec_credential_policy_ordinary},
 		{"unknown policy", 0, 80, 0755, (dtape_exec_credential_policy_t)99},

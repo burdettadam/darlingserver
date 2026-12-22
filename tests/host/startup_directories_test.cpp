@@ -173,6 +173,28 @@ static void registrationControls(const std::string& root) {
     CHECK(S_ISDIR(lowerMetadata.mode) && S_ISDIR(prefixMetadata.mode), "native metadata describes directory objects");
     CHECK(lowerMetadata.owner == getuid() && prefixMetadata.owner == getuid(), "native metadata does not project a guest owner");
 
+    {
+        Object held, unrelated;
+        const Object* selected = nullptr;
+        require(Object::pin(prefix.fd(), held) == 0, "pin second reference to merged directory");
+        CHECK(pair.lowerForPrefixRoot(held, selected) == 0 && selected == pair.installedLower(),
+            "only the assembled root selects the installation root");
+        selected = nullptr;
+        CHECK(pair.lowerForPrefixRoot(*pair.installedLower(), selected) == -ENODATA && !selected,
+            "lower and assembled references cannot be reversed");
+        CHECK(StartupDirectories().lowerForPrefixRoot(held, selected) == -ENXIO && !selected,
+            "an absent registration never selects a root");
+        require(rename((root + "/prefix").c_str(), (root + "/old-prefix").c_str()) == 0, "move prefix");
+        FD other(openDirectory(root + "/prefix"));
+        require(Object::pin(other.fd(), unrelated) == 0, "hold new prefix");
+        CHECK(pair.lowerForPrefixRoot(unrelated, selected) == -ENODATA && !selected,
+            "same-name replacement cannot inherit root ownership");
+        CHECK(pair.lowerForPrefixRoot(held, selected) == 0 && selected == pair.installedLower(),
+            "rename cannot redirect the live pair");
+        require(rmdir((root + "/prefix").c_str()) == 0 &&
+            rename((root + "/old-prefix").c_str(), (root + "/prefix").c_str()) == 0, "restore prefix");
+    }
+
     require(rename((root + "/lower").c_str(), (root + "/renamed-lower").c_str()) == 0, "rename lower fixture");
     FD replacement(openDirectory(root + "/lower"));
     CHECK(sameObject(lowerRef, lower.fd()) && !sameObject(lowerRef, replacement.fd()), "pathname replacement does not redirect the retained lower");

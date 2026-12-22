@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <new>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <utility>
 
@@ -121,6 +122,16 @@ const Object* StartupDirectories::installedLower() const noexcept {
 }
 const Object* StartupDirectories::assembledPrefix() const noexcept {
 	return _references ? &_references->assembledPrefix : nullptr;
+}
+
+int StartupDirectories::lowerForPrefixRoot(const Object& held, const Object*& lower) const {
+	if (!_references) return -ENXIO;
+	NativeMetadata root{}, observed{};
+	if (int error = _references->assembledPrefix.metadata(root)) return error;
+	if (int error = held.metadata(observed)) return error;
+	if (!S_ISDIR(observed.mode) || !sameNativeIdentity(root, observed)) return -ENODATA;
+	lower = &_references->installedLower;
+	return 0;
 }
 
 void StartupDirectories::reset() noexcept {

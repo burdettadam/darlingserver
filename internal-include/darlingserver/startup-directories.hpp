@@ -61,6 +61,9 @@ public:
 	bool available() const noexcept;
 	const Object* installedLower() const noexcept;
 	const Object* assembledPrefix() const noexcept;
+	// The assembly transaction establishes exactly one cross-mount pair.
+	// Descendants, including copied files, do not inherit this correspondence.
+	int lowerForPrefixRoot(const Object& held, const Object*& lower) const;
 	void reset() noexcept;
 };
 
