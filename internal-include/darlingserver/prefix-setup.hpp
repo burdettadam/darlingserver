@@ -69,13 +69,10 @@ namespace DarlingServer::PrefixSetup {
 	inline constexpr char mirrorStampFileName[] = ".darling-image-mirror";
 	bool mirrorDirectories(int lowerFd, int upperFd, const std::string* identity = nullptr);
 
-	// For a quiescent, fresh kernel OverlayFS tree with a read-only lower.
-	// Allow the kernel to copy up already writable leaf directories on use.
-	// Never refresh an existing tree or write the eager mirror's stamp.
-	bool mirrorFreshOverlayDirectories(int lowerFd, int upperFd);
-
-	// Retry a partial setup on the same quiescent, unmounted overlay.
-	// Preserve existing upper entries. Never issue an eager mirror stamp.
+	// Prepare or retry a quiescent, unmounted kernel OverlayFS prefix.
+	// Allow the kernel to copy up eligible lower directories on use.
+	// Preserve existing upper entries and never issue an eager mirror stamp.
+	// The indexed startup caller observes the read-only lower separately.
 	bool resumeOverlayDirectories(int lowerFd, int upperFd);
 
 	// Copies the tree below lowerFd into upperFd (the copy mode). A file or symbolic link replaces an

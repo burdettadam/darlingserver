@@ -29,6 +29,11 @@ temporary directory. It checks:
   that observation to omit the eager mirror. An access-time change alone is
   not a directory metadata transition. This check does not establish immutable
   backing or qualify guest ownership;
+- indexed directory preparation uses the same ordinary resume walker on an empty and a
+  partially populated upper; a retry preserves local objects, fills missing directories,
+  refuses a shared upper and leaves an inaccessible subtree unchanged. The production
+  observer separately requires a read-only source and refuses a legacy eager stamp;
+  these host checks do not qualify the actual kernel mount or guest ownership;
 - the copy mode: new, older, newer and same-time files and links, entries of another kind, and
   symbolic links and a hard link planted in the upper tree that lead out of it. Nothing outside
   the upper tree may change, a file with another hard link is not changed, and a set-group-ID bit is

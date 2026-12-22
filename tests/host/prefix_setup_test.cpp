@@ -336,7 +336,7 @@ static void testMirrorUnwritableDirectory() {
 	chmod(at("u/upper/System/Frameworks").c_str(), 0755);
 }
 
-static void testFreshOverlay() {
+static void testIndexedPreparation() {
 	if (!getuid() || !getgid()) return;
 	mkdirs("fresh");
 	mkdirs("fresh/lower");
@@ -344,14 +344,18 @@ static void testFreshOverlay() {
 	chmod(at("fresh/lower/links").c_str(), 0777);
 	mkdirs("fresh/upper", 0700);
 	int lower = openDir("fresh/lower"), upper = openDir("fresh/upper");
-	CHECK(mirrorFreshOverlayDirectories(lower, upper), "prepare ordinary writable lower");
+	CHECK(resumeOverlayDirectories(lower, upper), "prepare fresh ordinary upper with the resume walker");
 	CHECK(modeOf("fresh/upper/links") == 0777, "a writable user lower still needs its mirror");
 	CHECK(!exists("fresh/upper/.darling-image-mirror"), "overlay setup cannot certify an eager refresh");
 	mkdirs("fresh/lower/added");
-	CHECK(!mirrorFreshOverlayDirectories(lower, upper) && !exists("fresh/upper/added"),
-		"never apply fresh-overlay setup to an existing prefix");
+	mkdirs("fresh/lower/masked");
+	writeFile("fresh/upper/masked", "local\n", 0600, 100);
+	CHECK(resumeOverlayDirectories(lower, upper) && exists("fresh/upper/added") &&
+		readFile("fresh/upper/masked") == "local\n",
+		"repeated preparation fills missing directories without replacing a local object");
+	mkdirs("fresh/lower/shared-rejected");
 	CHECK(chmod(at("fresh/upper").c_str(), 0777) == 0 &&
-		!resumeOverlayDirectories(lower, upper) && !exists("fresh/upper/added"),
+		!resumeOverlayDirectories(lower, upper) && !exists("fresh/upper/shared-rejected"),
 		"reject a shared upper on resume");
 	CHECK(chmod(at("fresh/upper").c_str(), 0700) == 0 &&
 		chmod(at("fresh/upper/links").c_str(), 0555) == 0, "prepare partial overlay");
@@ -762,7 +766,7 @@ int main(int argc, char** argv) {
 	testDirChecks();
 	testMirror();
 	if (geteuid() != 0) testMirrorUnwritableDirectory();
-	testFreshOverlay();
+	testIndexedPreparation();
 	testDirectorySnapshot();
 	testMirrorRetry();
 #ifdef PREFIX_SETUP_SOURCE_CONTROLS

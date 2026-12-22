@@ -153,7 +153,7 @@ bool writableOverlayLeaf(int parent, const char* name, const struct stat& from) 
 		!fstatat(parent, name, &named, AT_SYMLINK_NOFOLLOW) && sameDirectorySnapshot(from, named);
 }
 
-enum class MirrorMode { Eager, FreshOverlay, ResumeOverlay };
+enum class MirrorMode { Eager, ResumeOverlay };
 
 // Bind the metadata used by the directory walk to the opened child and its
 // name. This detects an incomplete refresh, not an immutable installation.
@@ -228,7 +228,7 @@ bool mirrorBelow(int lowerFd, int upperFd, const std::string& path, MirrorMode m
 			complete = false;
 			continue;
 		}
-		if (!created && (mode == MirrorMode::FreshOverlay || errno != EEXIST)) {
+		if (!created && errno != EEXIST) {
 			complete = failed("create", childPath);
 			continue;
 		}
@@ -805,13 +805,6 @@ static bool ordinaryOverlayUpper(int upperFd) {
 	struct stat upper;
 	return getuid() && getuid() == geteuid() && getgid() && getgid() == getegid() &&
 		!fstat(upperFd, &upper) && S_ISDIR(upper.st_mode) && upper.st_uid == geteuid() && !(upper.st_mode & 0022);
-}
-
-bool mirrorFreshOverlayDirectories(int lowerFd, int upperFd) {
-	if (!ordinaryOverlayUpper(upperFd)) return false;
-	DirList entries(upperFd);
-	if (!entries.ok() || entries.next() || errno != 0) return false;
-	return mirrorBelow(lowerFd, upperFd, "", MirrorMode::FreshOverlay);
 }
 
 bool resumeOverlayDirectories(int lowerFd, int upperFd) {
