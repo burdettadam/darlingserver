@@ -5,18 +5,28 @@ compiler=${1:-${CXX_FOR_BUILD:-${CXX:-c++}}}
 source_root=${2:-$root}
 work=$(mktemp -d "${TMPDIR:-/tmp}/darling-exec-attempts.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
+# Use the same explicitly included Process implementation as the production driver
+# for feature detection and body extraction. Historical sources may be monolithic.
+driver=$source_root/src/process.cpp
+process_source=$work/process-expanded.cpp
+cat "$driver" > "$process_source"
+for part in $(sed -n 's/^#include "\(process-[a-z]*\.inc\)"$/\1/p' "$driver"); do
+    cat "$source_root/src/$part" >> "$process_source"
+done
+sed -n '/^template<class Attempts, class Selected, class ID, class Reason>$/,/^}$/p' \
+    "$process_source" > "$work/process.inc"
 checkout_method=noteExecCheckout
 renamed_checkout=0
-if grep -q '^int DarlingServer::Process::noteSelectedExecCheckout(' "$source_root/src/process.cpp"; then
+if grep -q '^int DarlingServer::Process::noteSelectedExecCheckout(' "$process_source"; then
     checkout_method=noteSelectedExecCheckout
     renamed_checkout=1
 fi
 for method in notifyCheckin "$checkout_method" noteExecFailed notifyDead credentials setGroups _dispose; do
-    sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
+    sh "$root/tests/host/extract-static.sh" "$process_source" \
         "DarlingServer::Process::$method" >> "$work/process.inc"
 done
-if grep -q '^int DarlingServer::Process::_nativeWorkStatus(' "$source_root/src/process.cpp"; then
-    sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
+if grep -q '^int DarlingServer::Process::_nativeWorkStatus(' "$process_source"; then
+    sh "$root/tests/host/extract-static.sh" "$process_source" \
         DarlingServer::Process::_nativeWorkStatus >> "$work/process.inc"
 fi
 if [ -f "$source_root/src/process-filesystem.cpp" ] && \
@@ -24,8 +34,8 @@ if [ -f "$source_root/src/process-filesystem.cpp" ] && \
     sh "$root/tests/host/extract-static.sh" "$source_root/src/process-filesystem.cpp" \
         sameThreadOwner DarlingServer::Process::_filesystemThreadMatchesLocked >> "$work/process.inc"
 fi
-if grep -q '^void DarlingServer::Process::_releasePrimaryResources(' "$source_root/src/process.cpp"; then
-    sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
+if grep -q '^void DarlingServer::Process::_releasePrimaryResources(' "$process_source"; then
+    sh "$root/tests/host/extract-static.sh" "$process_source" \
         DarlingServer::Process::_releasePrimaryResources >> "$work/process.inc"
 fi
 protocol=0
@@ -34,29 +44,29 @@ managed_checkout=0
 authority_executable=0
 readable_object=0
 cancel_protocol=0
-if grep -q 'int DarlingServer::Process::beginExecReplacement(' "$source_root/src/process.cpp"; then
+if grep -q 'int DarlingServer::Process::beginExecReplacement(' "$process_source"; then
     protocol=1
     for method in beginExecReplacement completeExecReplacement; do
-        sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
+        sh "$root/tests/host/extract-static.sh" "$process_source" \
             "DarlingServer::Process::$method" >> "$work/process.inc"
     done
     sh "$root/tests/host/extract-static.sh" "$source_root/src/thread.cpp" \
         DarlingServer::Thread::_dispose >> "$work/process.inc"
 fi
-if grep -q '_activeExecImage' "$source_root/src/process.cpp"; then
+if grep -q '_activeExecImage' "$process_source"; then
     image_protocol=1
 fi
-if grep -q 'int DarlingServer::Process::_noteSelectedExecCheckout(' "$source_root/src/process.cpp"; then
+if grep -q 'int DarlingServer::Process::_noteSelectedExecCheckout(' "$process_source"; then
     managed_checkout=1
-    sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
+    sh "$root/tests/host/extract-static.sh" "$process_source" \
         DarlingServer::Process::_noteSelectedExecCheckout >> "$work/process.inc"
 fi
-if grep -q 'int DarlingServer::Process::_selectedExecCompletionStatusLocked(' "$source_root/src/process.cpp"; then
+if grep -q 'int DarlingServer::Process::_selectedExecCompletionStatusLocked(' "$process_source"; then
     authority_executable=1
 fi
-if grep -q 'int DarlingServer::Process::cancelExecCheckout(' "$source_root/src/process.cpp"; then
+if grep -q 'int DarlingServer::Process::cancelExecCheckout(' "$process_source"; then
     cancel_protocol=1
-    sh "$root/tests/host/extract-static.sh" "$source_root/src/process.cpp" \
+    sh "$root/tests/host/extract-static.sh" "$process_source" \
         DarlingServer::Process::cancelExecCheckout >> "$work/process.inc"
 fi
 if [ -f "$source_root/internal-include/darlingserver/readable-object.hpp" ]; then
@@ -71,10 +81,10 @@ if [ "$protocol" = 1 ]; then
     done
 fi
 replacement_capture=0
-if grep -q 'struct CaptureOwners {' "$source_root/src/process.cpp"; then
+if grep -q 'struct CaptureOwners {' "$process_source"; then
     replacement_capture=1
     python3 -I -B "$root/tests/host/process-replacement-capture-inc.py" \
-        "${EXEC_REPLACEMENT_CAPTURE_SOURCE:-$source_root/src/process.cpp}" "$work/replacement-capture.inc"
+        "${EXEC_REPLACEMENT_CAPTURE_SOURCE:-$process_source}" "$work/replacement-capture.inc"
 elif [ "${EXEC_REPLACEMENT_CAPTURE_ONLY:-0}" = 1 ]; then
     echo 'replacement capture controls require the retained capture body' >&2
     exit 1
@@ -103,7 +113,7 @@ if [ "$readable_object" = 1 ]; then
         "$source_root/src/readable-object.cpp" "$source_root/src/filesystem-object.cpp" \
         "$source_root/src/utility.cpp" -Wl,--wrap=close
 fi
-if [ "$renamed_checkout" = 0 ] && ! grep -q 'int DarlingServer::Process::noteExecCheckout(' "$source_root/src/process.cpp"; then
+if [ "$renamed_checkout" = 0 ] && ! grep -q 'int DarlingServer::Process::noteExecCheckout(' "$process_source"; then
     # The historical API cannot carry the cancellation identity. Adapt only
     # its signature; the actual Process and Checkout bodies remain unchanged.
     set -- "$@" -DEXEC_ATTEMPTS_LEGACY=1
