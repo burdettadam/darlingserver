@@ -14,6 +14,7 @@ struct OverlaySource {
 	bool readOnly = false;
 
 	static int observe(int borrowed, OverlaySource& output);
+	int check(int opened) const;
 };
 
 // Startup's directory references, not an installation/ownership authority.

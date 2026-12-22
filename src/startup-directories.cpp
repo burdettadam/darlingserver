@@ -22,6 +22,17 @@ int OverlaySource::observe(int borrowed, OverlaySource& output) {
 	return 0;
 }
 
+int OverlaySource::check(int opened) const {
+	OverlaySource current;
+	NativeMetadata before{}, now{};
+	int error = OverlaySource::observe(opened, current);
+	if (!error) error = directory.metadata(before);
+	if (!error) error = current.directory.metadata(now);
+	if (error) return error;
+	// A remount can change ST_RDONLY without changing any identity field.
+	return sameNativeIdentity(before, now) && readOnly == current.readOnly ? 0 : -ESTALE;
+}
+
 struct StartupDirectories::References {
 	Object installedLower;
 	Object assembledPrefix;

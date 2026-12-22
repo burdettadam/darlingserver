@@ -968,16 +968,7 @@ static FsMode resolveFsMode(const char* prefix, int prefixFd, uid_t uid, gid_t g
 // A measured lower is an observation, never the source of mount authority.
 // Compare the independently opened directory while both references are live.
 static int checkImageSource(const DarlingServer::Filesystem::OverlaySource* measured, int opened) {
-	if (!measured) return 0;
-	using namespace DarlingServer::Filesystem;
-	OverlaySource current;
-	NativeMetadata before{}, now{};
-	int error = OverlaySource::observe(opened, current);
-	if (!error) error = measured->directory.metadata(before);
-	if (!error) error = current.directory.metadata(now);
-	if (error) return error;
-	// A remount can change ST_RDONLY without changing any identity field.
-	return sameNativeIdentity(before, now) && measured->readOnly == current.readOnly ? 0 : -ESTALE;
+	return measured ? measured->check(opened) : 0;
 };
 
 // Mounts the kernel's overlayfs with the prefix as its upper directory. The upper and work
