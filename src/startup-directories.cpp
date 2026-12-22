@@ -3,9 +3,24 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <new>
+#include <sys/statvfs.h>
 #include <utility>
 
 namespace DarlingServer::Filesystem {
+
+int OverlaySource::observe(int borrowed, OverlaySource& output) {
+	OverlaySource candidate;
+	int error = Object::pin(borrowed, candidate.directory);
+	if (error) return error;
+	struct statvfs mount{};
+	if (fstatvfs(candidate.directory.descriptor(), &mount) < 0) {
+		// Only missing mount IDs from pin() allow legacy startup.
+		return errno == ENOSYS || errno == ENOTSUP ? -EIO : -errno;
+	}
+	candidate.readOnly = (mount.f_flag & ST_RDONLY) != 0;
+	output = std::move(candidate);
+	return 0;
+}
 
 struct StartupDirectories::References {
 	Object installedLower;

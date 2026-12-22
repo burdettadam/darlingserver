@@ -7,6 +7,15 @@
 
 namespace DarlingServer::Filesystem {
 
+// One startup attempt only. A stable read-only view is a prerequisite for
+// preserving lower metadata, not proof that no other view can write it.
+struct OverlaySource {
+	Object directory;
+	bool readOnly = false;
+
+	static int observe(int borrowed, OverlaySource& output);
+};
+
 // Startup's directory references, not an installation/ownership authority.
 // Only main's successful Root/kernel-overlay path supplies a captured pair.
 // Neither member classifies arbitrary objects or records mirrored origins.

@@ -57,6 +57,7 @@
 #include <darlingserver/config.hpp>
 #include <darlingserver/prefix-setup.hpp>
 #include <darlingserver/kernel-overlay.hpp>
+#include <darlingserver/startup-directories.hpp>
 #include <darlingserver/filesystem-object.hpp>
 #include <darlingserver/run-mode.hpp>
 #include <darlingserver/container-enrollment.hpp>
@@ -966,22 +967,23 @@ static FsMode resolveFsMode(const char* prefix, int prefixFd, uid_t uid, gid_t g
 
 // A measured lower is an observation, never the source of mount authority.
 // Compare the independently opened directory while both references are live.
-static int checkImageSource(const DarlingServer::Filesystem::Object* measured, int opened) {
+static int checkImageSource(const DarlingServer::Filesystem::OverlaySource* measured, int opened) {
 	if (!measured) return 0;
 	using namespace DarlingServer::Filesystem;
-	Object current;
+	OverlaySource current;
 	NativeMetadata before{}, now{};
-	int error = Object::pin(opened, current);
-	if (!error) error = measured->metadata(before);
-	if (!error) error = current.metadata(now);
+	int error = OverlaySource::observe(opened, current);
+	if (!error) error = measured->directory.metadata(before);
+	if (!error) error = current.directory.metadata(now);
 	if (error) return error;
-	return sameNativeIdentity(before, now) ? 0 : -ESTALE;
+	// A remount can change ST_RDONLY without changing any identity field.
+	return sameNativeIdentity(before, now) && measured->readOnly == current.readOnly ? 0 : -ESTALE;
 };
 
 // Mounts the kernel's overlayfs with the prefix as its upper directory. The upper and work
 // directories are named through their descriptors, so the option string holds no path the user chose.
 static int mountOverlayfs(int prefixFd, int workFd, DarlingServer::FD* installedLower = nullptr,
-	int* lowerBindingError = nullptr, const DarlingServer::Filesystem::Object* measured = nullptr) {
+	int* lowerBindingError = nullptr, const DarlingServer::Filesystem::OverlaySource* measured = nullptr) {
 	std::string merged = std::string(setupDir) + "/merged";
 	std::string upper = procFdPath(prefixFd);
 	std::string work = procFdPath(workFd);
@@ -1139,7 +1141,7 @@ static void measureImage(int dirFd, int depth, long long& newest, size_t& count)
 	closedir(dir);
 };
 
-static bool imageIdentity(std::string& identity, const DarlingServer::Filesystem::Object* measured) {
+static bool imageIdentity(std::string& identity, const DarlingServer::Filesystem::OverlaySource* measured) {
 	// Reopen the configured path independently. The user's reference is only
 	// for comparison, and measureImage consumes its own directory descriptor.
 	int fd = open(DarlingServer::Config::libexecPath().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -1168,7 +1170,7 @@ static bool prefixMirrorIsCurrent(int prefixFd, const std::string& identity, uid
 };
 
 static bool mirrorDirectoriesIntoPrefix(int prefixFd, uid_t uid, gid_t gid, const std::string* identity,
-		const DarlingServer::Filesystem::Object* measured) {
+		const DarlingServer::Filesystem::OverlaySource* measured) {
 	return runAsUser(uid, gid, [prefixFd, identity, measured]() {
 		const std::string& libexec = DarlingServer::Config::libexecPath();
 		int lowerFd = open(libexec.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -1450,8 +1452,8 @@ int main(int argc, char** argv) {
 	FsMode fsMode = (runMode == DarlingServer::RunMode::Mode::NonRoot) ? FsMode::Copy : resolveFsMode(prefix, prefixFd, userUID, userGID);
 	auto startupDirectories = DarlingServer::Filesystem::StartupDirectories::unregistered(runMode);
 	DarlingServer::FD installedLower;
-	DarlingServer::Filesystem::Object imageSource;
-	const DarlingServer::Filesystem::Object* measured = nullptr;
+	DarlingServer::Filesystem::OverlaySource imageSource;
+	const DarlingServer::Filesystem::OverlaySource* measured = nullptr;
 	int lowerBindingError = 0;
 
 	// This is executed once at prefix creation. The directories are created in the prefix itself, which
@@ -1468,7 +1470,7 @@ int main(int argc, char** argv) {
 			DarlingServer::FD source(openAsUser(AT_FDCWD, DarlingServer::Config::libexecPath().c_str(),
 				O_RDONLY | O_DIRECTORY, userUID, userGID));
 			if (source.fd() >= 0) {
-				int error = DarlingServer::Filesystem::Object::pin(source.fd(), imageSource);
+				int error = DarlingServer::Filesystem::OverlaySource::observe(source.fd(), imageSource);
 				if (!error) {
 					measured = &imageSource;
 				} else if (error != -ENOSYS && error != -ENOTSUP) {
@@ -1527,7 +1529,7 @@ int main(int argc, char** argv) {
 			DarlingServer::Filesystem::StartupDirectories::bindingUnavailable(lowerBindingError);
 	}
 	installedLower = DarlingServer::FD();
-	imageSource = DarlingServer::Filesystem::Object();
+	imageSource = DarlingServer::Filesystem::OverlaySource();
 
 	// temporarily drop privileges and do some prefix work
 	temp_drop_privileges(originalUID, originalGID);

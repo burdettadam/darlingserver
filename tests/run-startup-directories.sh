@@ -10,6 +10,9 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
 set -- procFdPath moveOntoPrefix
 if grep -q '^static int checkImageSource(' "$startup_source"; then
     echo '#define STARTUP_HAS_SOURCE_CHECK 1' > "$work/startup.inc"
+    if grep -q 'OverlaySource\* measured' "$startup_source"; then
+        echo '#define STARTUP_HAS_MOUNT_STATE 1' >> "$work/startup.inc"
+    fi
     grep '^static const int mirrorStampDepth =' "$startup_source" >> "$work/startup.inc"
     set -- "$@" checkImageSource measureImage imageIdentity mirrorDirectoriesIntoPrefix
 else
@@ -30,7 +33,7 @@ if [ "${STARTUP_DIRECTORIES_SANITIZE:-0}" = 1 ]; then
 fi
 "$compiler" "$@" "$root/tests/host/startup_directories_test.cpp" \
     "$root/src/startup-directories.cpp" "$root/src/filesystem-object.cpp" \
-    "$root/src/utility.cpp" "$root/src/prefix-setup.cpp" -Wl,--wrap=fcntl -Wl,--wrap=syscall -o "$work/test"
+    "$root/src/utility.cpp" "$root/src/prefix-setup.cpp" -Wl,--wrap=fstatvfs -Wl,--wrap=fcntl -Wl,--wrap=syscall -o "$work/test"
 mkdir "$work/fixture"
 if [ "${STARTUP_MOUNT_ONLY:-0}" = 1 ]; then
     "$work/test" "$work/fixture" --mount-only

@@ -19,6 +19,7 @@
 #include <string>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <type_traits>
@@ -372,6 +373,17 @@ static int invokeMount(int prefix, int work, FD* lower, int* error) {
     return mountOverlayfs(prefix, work);
 #endif
 }
+// Simulate remounting the same directory, never changing its mount ID.
+static bool flipReadOnly;
+static int mountObservationError;
+extern "C" int __real_fstatvfs(int, struct statvfs*);
+extern "C" int __wrap_fstatvfs(int fd, struct statvfs* state) {
+    if (mountObservationError) { errno = mountObservationError; return -1; }
+    int result = __real_fstatvfs(fd, state);
+    if (!result && flipReadOnly) state->f_flag ^= ST_RDONLY;
+    return result;
+}
+
 static unsigned mountCase;
 static void beginMountCase(const std::string& root, std::string& setup, FD& prefix, FD& work) {
     const std::string base = root + "/mount-" + std::to_string(++mountCase);
@@ -401,8 +413,15 @@ static void mountControls(const std::string& root) {
         beginMountCase(root, setup, prefix, work);
         const auto& path = DarlingServer::Config::lowerPath;
         FD source(::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+#ifdef STARTUP_HAS_MOUNT_STATE
+        using DarlingServer::Filesystem::OverlaySource;
+        OverlaySource measured;
+        require(OverlaySource::observe(source.fd(), measured) == 0 && !measured.readOnly,
+            "ordinary writable installation remains supported");
+#else
         Object measured;
         require(Object::pin(source.fd(), measured) == 0, "hold the observed installation directory");
+#endif
         std::string identity;
         require(mkdirat(source.fd(), "original", 0700) == 0, "original lower entry");
         CHECK(imageIdentity(identity, &measured) && !identity.empty() &&
@@ -418,6 +437,32 @@ static void mountControls(const std::string& root) {
         mountCalls = moveCalls = 0;
         error = -999;
         unsigned count = descriptorCount();
+#ifdef STARTUP_HAS_MOUNT_STATE
+        flipReadOnly = true;
+        OverlaySource readOnly;
+        require(OverlaySource::observe(source.fd(), readOnly) == 0 && readOnly.readOnly,
+            "retain initial read-only observation");
+        CHECK(!imageIdentity(identity, &measured) && imageIdentity(identity, &readOnly),
+            "measurement compares mount state with its initial observation");
+        flipReadOnly = false;
+        CHECK(!mirrorDirectoriesIntoPrefix(prefix.fd(), getuid(), getgid(), &identity, &readOnly),
+            "a writable remount cannot start a read-only mirror pass");
+        CHECK(mountOverlayfs(prefix.fd(), work.fd(), &lower, &error, &readOnly) < 0 &&
+            errno == ESTALE && !mountCalls && !moveCalls && lower.fd() < 0,
+            "a writable remount of the same lower fails before mount");
+        for (int unsupported : {ENOSYS, ENOTSUP}) {
+            mountObservationError = unsupported;
+            CHECK(OverlaySource::observe(source.fd(), readOnly) == -EIO && readOnly.readOnly,
+                "unsupported mount observation must not trigger the legacy mount-ID fallback");
+        }
+        mountObservationError = EIO;
+        CHECK(OverlaySource::observe(source.fd(), readOnly) == -EIO && readOnly.readOnly &&
+            mountOverlayfs(prefix.fd(), work.fd(), &lower, &error, &measured) < 0 &&
+            errno == EIO && !mountCalls && !moveCalls, "failed mount observation cannot publish a replacement");
+        mountObservationError = 0;
+        readOnly = OverlaySource();
+        CHECK(descriptorCount() == count, "mount-state rejection releases temporary references");
+#endif
         bindingOpenFails = true;
         CHECK(mountOverlayfs(prefix.fd(), work.fd(), &lower, &error, &measured) < 0 &&
             errno == EACCES && !mountCalls, "measured source cannot fall back to a pathname");
