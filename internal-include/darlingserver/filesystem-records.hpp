@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <sys/stat.h>
 #include <vector>
 
 namespace DarlingServer::Filesystem::Records {
@@ -114,6 +115,11 @@ public:
 class Store {
 	FD _directory;
 	FD _current;
+	dev_t _device = 0;
+	ino_t _inode = 0;
+	uid_t _owner = 0;
+	gid_t _group = 0;
+	int directoryStatus() const;
 	std::shared_ptr<Faults> _faults;
 	bool _publicationRenamed = false;
 public:

@@ -196,6 +196,94 @@ static void publicationMetadataDrift(const std::string& base) {
 	}
 }
 
+// The store must detect drift both between operations and during its
+// publication, before it exchanges the authoritative record name.
+struct DirectoryDrift final : Faults {
+	int fd;
+	bool armed = false;
+	bool changed = false;
+	FaultPoint boundary = FaultPoint::RecordRename;
+	explicit DirectoryDrift(int fd): fd(fd) {}
+	int at(FaultPoint point) noexcept override {
+		if (armed && point == boundary) {
+			changed = fchmod(fd, 0755) == 0;
+			return changed ? 0 : -errno;
+		}
+		return 0;
+	}
+};
+static void directoryContinuity(const std::string& base) {
+	Fixture fixture(base, "record-directory-continuity");
+	Store store;
+	okay(Store::openAt(fixture.store.fd(), true, {}, store), "open directory continuity store");
+	auto original = snapshot();
+	okay(store.publish(original), "publish directory continuity snapshot");
+	const auto originalBytes = nativeRead(fixture.store.fd(), "records");
+	auto next = original; ++next.sequence;
+	auto unchanged = next; unchanged.sequence = 123;
+	require(fchmod(fixture.store.fd(), 0755) == 0, "directory mode drift");
+	check(store.read(unchanged) == -ESTALE && unchanged.sequence == 123,
+		"read rejects private directory mode drift without replacing output");
+	check(store.publish(next) == -ESTALE && !store.publicationRenamed() &&
+		nativeRead(fixture.store.fd(), "records") == originalBytes,
+		"publication refuses changed private directory before staging");
+	require(fchmod(fixture.store.fd(), 0700) == 0, "restore directory mode");
+	FD extra(openat(fixture.store.fd(), "unknown", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+	require(extra.fd() >= 0, "unknown native record entry");
+	check(store.publish(next) == -EUCLEAN && !store.publicationRenamed() &&
+		nativeRead(fixture.store.fd(), "records") == originalBytes,
+		"publication refuses unrecognized directory membership without overwriting records");
+	check(store.read(unchanged) == -EUCLEAN && unchanged.sequence == 123,
+		"read refuses unrecognized membership without replacing output");
+	require(unlinkat(fixture.store.fd(), "unknown", 0) == 0, "remove controlled unknown entry");
+	okay(store.publish(next), "valid directory resumes ordinary publication");
+
+	// Object identity is part of an open session even if the substitute is
+	// byte-for-byte canonical and owned by the ordinary native account.
+	const auto published = nativeRead(fixture.store.fd(), "records");
+	require(renameat(fixture.store.fd(), "records", fixture.hidden.fd(), "old-records") == 0,
+		"move active record out of store");
+	FD substitute(openat(fixture.store.fd(), "records", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+	require(substitute.fd() >= 0 && write(substitute.fd(), published.data(), published.size()) ==
+		static_cast<ssize_t>(published.size()), "stage byte-identical replacement");
+	check(store.read(unchanged) == -ESTALE && unchanged.sequence == 123,
+		"open session refuses a byte-identical replacement record identity");
+	check(store.publish(original) == -ESTALE && !store.publicationRenamed() &&
+		nativeRead(fixture.store.fd(), "records") == published,
+		"publication cannot overwrite the substituted active record");
+
+	Fixture during(base, "record-directory-rename-drift");
+	auto drift = std::make_shared<DirectoryDrift>(during.store.fd());
+	Store guarded;
+	okay(Store::openAt(during.store.fd(), true, drift, guarded), "open rename boundary store");
+	okay(guarded.publish(original), "publish original rename boundary record");
+	const auto before = nativeRead(during.store.fd(), "records");
+	drift->armed = true;
+	check(guarded.publish(next) == -ESTALE && drift->changed && !guarded.publicationRenamed() &&
+		nativeRead(during.store.fd(), "records") == before,
+		"directory drift at rename boundary refuses publication and preserves previous record");
+	require(fchmod(during.store.fd(), 0700) == 0, "restore controlled changed directory");
+	guarded = Store();
+	check(Store::openAt(during.store.fd(), false, {}, guarded) == -EUCLEAN,
+		"interrupted pre-rename residue remains explicit on reopen");
+
+	Fixture after(base, "record-directory-post-rename-drift");
+	auto late = std::make_shared<DirectoryDrift>(after.store.fd());
+	late->boundary = FaultPoint::RecordRenamed;
+	Store committed;
+	okay(Store::openAt(after.store.fd(), true, late, committed), "open post-rename store");
+	okay(committed.publish(original), "publish original post-rename record");
+	late->armed = true;
+	check(committed.publish(next) == -ESTALE && late->changed && committed.publicationRenamed(),
+		"directory drift after rename is reported as indeterminate, never success");
+	require(fchmod(after.store.fd(), 0700) == 0, "restore controlled post-rename directory");
+	committed = Store();
+	okay(Store::openAt(after.store.fd(), false, {}, committed), "reopen post-rename store");
+	Snapshot reloaded;
+	check(committed.read(reloaded) == 0 && reloaded.sequence == next.sequence,
+		"post-rename error preserves complete new bytes for explicit recovery");
+}
+
 static void ownershipRoundtrip(const std::string& base) {
 	Fixture fixture(base, "record-ownership-roundtrip");
 	auto value = snapshot();
@@ -307,7 +395,7 @@ int main(int argc, char** argv) {
 			codec(); numberedCodec(); generationCodec(); capacityCodec(argv[1]);
 		}
 		if (selection == "all" || selection == "store") {
-			publications(argv[1]); publicationMetadataDrift(argv[1]); ownershipRoundtrip(argv[1]); failedPublications(argv[1]);
+			publications(argv[1]); publicationMetadataDrift(argv[1]); directoryContinuity(argv[1]); ownershipRoundtrip(argv[1]); failedPublications(argv[1]);
 		}
 	}
 	catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
