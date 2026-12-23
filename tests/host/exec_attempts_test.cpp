@@ -92,8 +92,8 @@ struct dtape_credentials_t {
     uint32_t real_uid = 1001, effective_uid = 1001, saved_uid = 1001;
     uint32_t real_gid = 1001, effective_gid = 1001, saved_gid = 1001;
 };
-struct dtape_exec_credential_plan_t { unsigned selected = 0; };
-static constexpr unsigned dtape_exec_credential_policy_ordinary = 1;
+static constexpr unsigned dtape_exec_credential_policy_ordinary = 1, dtape_exec_credential_policy_trusted_set_id = 2;
+struct dtape_exec_credential_plan_t { unsigned selected = 0, policy = dtape_exec_credential_policy_ordinary; };
 enum dtape_credential_status_t {
     dtape_credential_success, dtape_credential_invalid,
     dtape_credential_denied, dtape_credential_unsupported
@@ -135,6 +135,11 @@ static dtape_task_t* dtape_task_create(dtape_task_t* parent, int, void* context,
     tasks.back()->generation = parent ? parent->generation + 1 : 0;
     if (parent) { tasks.back()->ids = parent->ids; tasks.back()->tainted = parent->tainted; }
     return tasks.back().get();
+}
+// Restricted startup is still refused by the actual admission boundary.
+// A regression reaching this constructor in the ordinary-only fixture fails.
+[[maybe_unused]] static dtape_task_t* dtape_task_create_restricted_exec(dtape_task_t*, int, void*, int) {
+    std::abort();
 }
 // Observe calls into the ordinary credential effect. This adapter deliberately
 // does not reimplement saved-ID or taint rules; task-credentials has its own tests.

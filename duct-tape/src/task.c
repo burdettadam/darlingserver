@@ -213,7 +213,7 @@ task_t kernel_task = NULL;
 // Kernel role is selected only by the internal initialization call below, never
 // by a request's PID, parent pointer or effective credentials.
 static dtape_task_t* dtape_task_create_internal(dtape_task_t* parent_task, uint32_t nsid,
-	void* context, dserver_rpc_architecture_t architecture, bool is_kernel);
+	void* context, dserver_rpc_architecture_t architecture, bool is_kernel, bool restricted_exec);
 
 static uint64_t dtape_next_uniqueid = 1;
 static int dtape_next_pidversion;
@@ -262,7 +262,7 @@ void dtape_task_init(void) {
 	#error Unknown architecture
 #endif
 
-	if (!dtape_task_create_internal(NULL, 0, NULL, arch, true)) {
+	if (!dtape_task_create_internal(NULL, 0, NULL, arch, true, false)) {
 		panic("Failed to create kernel task");
 	}
 };
@@ -277,8 +277,34 @@ uint64_t dtape_current_task_ns_to_mach_units(uint64_t ns) {
 }
 
 dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* context, dserver_rpc_architecture_t architecture) {
-	return dtape_task_create_internal(parent_task, nsid, context, architecture, false);
+	return dtape_task_create_internal(parent_task, nsid, context, architecture, false, false);
 };
+
+// A privileged replacement candidate is a new task of the exact same
+// Process, not a fork or a separate public task constructor. No credential
+// change is made here, and no assertion about old task port retirement follows.
+dtape_task_t* dtape_task_create_restricted_exec(dtape_task_t* parent_task, uint32_t nsid,
+	void* context, dserver_rpc_architecture_t architecture) {
+	if (!parent_task || !context || !nsid || parent_task->context != context ||
+		!parent_task->bsd_proc || parent_task->bsd_proc->p_pid != nsid ||
+		&parent_task->xnu_task == kernel_task) return NULL;
+	return dtape_task_create_internal(parent_task, nsid, context, architecture, false, true);
+};
+
+// ipc_task_init copies every inherited exception action. A new unpublished
+// restricted candidate must not retain any of these send rights, including
+// ones marked privileged in the old guest task. The original task owns its
+// independent rights; only the new candidate's copies are released.
+static void dtape_task_clear_inherited_exec_observers(task_t task) {
+	for (int i = FIRST_EXCEPTION; i < EXC_TYPES_COUNT; ++i) {
+		ipc_port_t inherited = task->exc_actions[i].port;
+		task->exc_actions[i].port = IP_NULL;
+		task->exc_actions[i].behavior = 0;
+		task->exc_actions[i].flavor = 0;
+		task->exc_actions[i].privileged = FALSE;
+		if (IP_VALID(inherited)) ipc_port_release_send(inherited);
+	}
+}
 
 dtape_task_t* dtape_task_attach_kernel_context(void* context) {
 	if (!kernel_task || !context) {
@@ -294,7 +320,7 @@ dtape_task_t* dtape_task_attach_kernel_context(void* context) {
 };
 
 static dtape_task_t* dtape_task_create_internal(dtape_task_t* parent_task, uint32_t nsid,
-	void* context, dserver_rpc_architecture_t architecture, bool is_kernel) {
+	void* context, dserver_rpc_architecture_t architecture, bool is_kernel, bool restricted_exec) {
 	dtape_task_t* task = malloc(sizeof(dtape_task_t));
 	if (!task) {
 		return NULL;
@@ -383,6 +409,10 @@ static dtape_task_t* dtape_task_create_internal(dtape_task_t* parent_task, uint3
 	queue_init(&task->xnu_task.semaphore_list);
 
 	ipc_task_init(&task->xnu_task, parent_task ? &parent_task->xnu_task : NULL);
+	if (restricted_exec) {
+		// Before IPC enablement or insertion into the proc registry.
+		dtape_task_clear_inherited_exec_observers(&task->xnu_task);
+	}
 
 	if (parent_task) {
 		task_importance_init_from_parent(&task->xnu_task, &parent_task->xnu_task);
