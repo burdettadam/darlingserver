@@ -97,7 +97,17 @@ static struct fixture_map* dtape_vm_map_create(dtape_task_t* task) {
 	return map;
 }
 static void ipc_task_init(task_t task, task_t parent) {
-	(void)parent; task->ipc_initialized = true;
+	task->ipc_initialized = true;
+	if (parent) {
+		for (int i = FIRST_EXCEPTION; i < EXC_TYPES_COUNT; ++i) {
+			task->exc_actions[i] = parent->exc_actions[i];
+			if (IP_VALID(task->exc_actions[i].port)) ++task->exc_actions[i].port->send_rights;
+		}
+	}
+}
+static void ipc_port_release_send(ipc_port_t port) {
+	if (!port || !port->send_rights) abort();
+	--port->send_rights;
 }
 static void task_importance_init_from_parent(task_t task, task_t parent) {
 	(void)task; (void)parent;
@@ -111,6 +121,9 @@ static void task_set_64Bit_addr(task_t task) { task->addr64 = true; }
 static void task_set_64Bit_data(task_t task) { task->data64 = true; }
 static void ipc_task_enable(task_t task) {
 	if (!task->ipc_initialized) abort();
+	for (int i = FIRST_EXCEPTION; i < EXC_TYPES_COUNT; ++i) {
+		if (IP_VALID(task->exc_actions[i].port)) ++task->enabled_exception_rights;
+	}
 	task->enabled_security = task->sec_token;
 	task->enabled_audit = task->audit_token;
 	task->ipc_enabled = true;
@@ -308,6 +321,38 @@ static void test_parent_and_replacement(void) {
 		"guest inheritance and replacement leave kernel role and identity intact");
 }
 
+#if TASK_CONSTRUCTION_RESTRICTED_EXEC
+static void test_restricted_candidate(void) {
+	dtape_task_init();
+	dtape_task_t* kernel = attach_context(&kernel_context);
+	dtape_task_t* parent = dtape_task_create(kernel, 50, &other_context, native_architecture());
+	dtape_task_uidgid(parent, 501, 20, NULL, NULL);
+	struct fixture_ipc_port unprivileged = {1}, privileged = {1};
+	parent->xnu_task.exc_actions[1] = (struct fixture_exception_action){&unprivileged, 1, 2, false};
+	parent->xnu_task.exc_actions[2] = (struct fixture_exception_action){&privileged, 3, 4, true};
+	dtape_task_t* ordinary = dtape_task_create(parent, 50, &other_context, native_architecture());
+	CHECK(ordinary && ordinary->xnu_task.enabled_exception_rights == 2 &&
+		unprivileged.send_rights == 2 && privileged.send_rights == 2,
+		"ordinary replacement retains its existing exception inheritance");
+	dtape_task_t* restricted = dtape_task_create_restricted_exec(parent, 50, &other_context, native_architecture());
+	CHECK(restricted && restricted->xnu_task.enabled_exception_rights == 0 &&
+		restricted->xnu_task.exc_actions[1].port == IP_NULL && restricted->xnu_task.exc_actions[2].port == IP_NULL &&
+		!restricted->xnu_task.exc_actions[2].privileged,
+		"restricted candidate discards both inherited exception observers before IPC enablement");
+	CHECK(unprivileged.send_rights == 2 && privileged.send_rights == 2 &&
+		parent->xnu_task.exc_actions[1].port == &unprivileged && parent->xnu_task.exc_actions[2].port == &privileged,
+		"only candidate copies are released; previous task and ordinary replacement retain their rights");
+	CHECK(restricted && restricted->credentials.effective_uid == 501 && restricted->credentials.effective_gid == 20 &&
+		restricted->credentials_tainted && enabled_with_final_tokens(restricted),
+		"observer-free restricted candidate retains prior credentials and taint");
+	CHECK(!dtape_task_create_restricted_exec(parent, 51, &other_context, native_architecture()) &&
+		!dtape_task_create_restricted_exec(parent, 50, &kernel_context, native_architecture()) &&
+		!dtape_task_create_restricted_exec(NULL, 50, &other_context, native_architecture()) &&
+		!dtape_task_create_restricted_exec(kernel, 0, &kernel_context, native_architecture()),
+		"restricted constructor never accepts unrelated process, absent parent or kernel task");
+}
+#endif
+
 static void test_allocation_failures(void) {
 	fail_next_allocation = true;
 	expect_panic(initialize_kernel, "kernel allocation failure is reported through the existing fatal path");
@@ -327,6 +372,13 @@ static void run_case(void (*test)(void), const char* name) {
 	if (setjmp(unexpected) == 0) test();
 	else { ++checks; ++failures; printf("FAIL %s: unexpected panic: %s\n", name, panic_message); }
 	panic_target = NULL;
+#if TASK_CONSTRUCTION_NATIVE_PROC
+	// Each case models a fresh server lifetime. The fixture frees native proc
+	// allocations directly instead of using the full production task destructor;
+	// detach the registry head before those objects cease to exist.
+	if (dtape_proc_list_lock.locked) abort();
+	LIST_INIT(&dtape_proc_list);
+#endif
 	for (size_t index = 0; index < allocation_count; ++index) {
 		dtape_task_t* task = allocations[index];
 		if (!task) continue;
@@ -348,6 +400,9 @@ int main(void) {
 	run_case(test_guest_before_attachment, "guest before attachment");
 	run_case(test_guest_after_kernel, "guest after kernel");
 	run_case(test_parent_and_replacement, "parent and replacement");
+#if TASK_CONSTRUCTION_RESTRICTED_EXEC
+	run_case(test_restricted_candidate, "restricted candidate");
+#endif
 	run_case(test_allocation_failures, "allocation failures");
 	printf("%s (%d failures, %d checks)\n", failures ? "FAILED" : "OK", failures, checks);
 	fflush(stdout);

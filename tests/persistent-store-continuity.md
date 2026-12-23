@@ -60,3 +60,26 @@ namespace-pin refusals, and publishes/reloads records across independent
 writer processes. No host accounts are created. This boundary is not a
 production provisioning service, a guest request authentication channel, or
 an activation of guest ownership or privileged execution.
+
+## Authenticated native writer channel and authority join
+
+The native startup coordinator must create the private credential-enabled
+socketpair before exposing guest RPCs and retain both exact child pidfds.
+The channel authenticates every packet with kernel SCM_CREDENTIALS
+(PID, UID, GID) against the startup-bound peer, verifies the retained pidfd
+and its live PID, and requires nondumpable, permanently ordinary credentials
+with no-new-privileges. Only immutable, fully sealed record memfds cross this
+channel. Requests are serial, bounded, and checked for an exact next snapshot
+sequence and unchanged volume/root/generation profile. An uncertain
+post-send publication is indeterminate; never retry it on another channel.
+
+The typed mutable authority join uses the same existing pinned inventory,
+permission, mutation, and orderly-close code as the ordinary development
+store, but routes publications through the isolated writer without retaining
+a local store FD. It requires explicit complete writable object pins and
+reporting selection. The native fixture exercises wrong PID, same-UID
+inherited endpoint, replay, different volume, and hard-link owner persistence
+across separately created processes. These are component joins, not an
+activation of the general guest overlay access path: trusted production
+provisioning, protection of the data namespace and guest request binding
+remain distinct. No ordinary startup or restricted execution gate is relaxed.

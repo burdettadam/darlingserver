@@ -42,3 +42,24 @@ for phase in seed resume; do
     [[ ! -r "$native/store/records" && ! -w "$native/store" ]]
 done
 echo "PASS: actual native guest cannot read or modify independently persisted writer records"
+
+# A root coordinator owns both child lifetimes until session completion. The
+# separately confined authority and writer communicate only via inherited
+# credentials-enabled channels and the coordinator's retained peer pidfds.
+"${CXX:-c++}" -std=c++17 -g -O1 -Wall -Wextra -Werror -I"$root/internal-include" -I"$root/include" -pthread \
+    "$here/host/protected_writer_channel_test.cpp" "$root/src/filesystem-writer-channel.cpp" \
+    "$root/src/filesystem-writer-authority.cpp" "$root/src/filesystem-authority.cpp" "$root/src/readable-object.cpp" \
+    "$root/src/filesystem-protected-writer.cpp" "$root/src/filesystem-records.cpp" \
+    "$root/src/filesystem-object.cpp" "$root/src/protected-installation.cpp" "$root/src/utility.cpp" \
+    -lcrypto -o "$work/channel-test"
+sudo -n install -m 0555 -o 0 -g 0 "$work/channel-test" "$native/channel-test"
+sudo -n install -d -m 0700 -o "$writer" -g "$writer" "$native/channel-store"
+sudo -n install -d -m 0700 -o "$writer" -g "$writer" "$native/authority-store"
+sudo -n install -d -m 0700 -o "$(id -u)" -g "$(id -g)" "$native/authority-root" "$native/authority-stage"
+install -m 0644 /dev/null "$native/authority-root/file"
+ln "$native/authority-root/file" "$native/authority-root/alias"
+sudo -n timeout 60s "$native/channel-test" "$native" "$writer" "$writer" "$(id -u)" "$(id -g)" "$userDev" "$userIno"
+[[ $(sudo -n stat -c '%u:%g:%a' "$native/channel-store/records") == "$writer:$writer:600" ]]
+[[ ! -r "$native/channel-store/records" && ! -w "$native/channel-store" ]]
+[[ $(sudo -n stat -c '%u:%g:%a' "$native/authority-store/records") == "$writer:$writer:600" ]]
+[[ ! -r "$native/authority-store/records" && ! -w "$native/authority-store" ]]

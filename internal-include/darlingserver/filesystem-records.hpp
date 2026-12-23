@@ -109,10 +109,21 @@ public:
 	virtual int at(FaultPoint point) noexcept = 0;
 };
 
+// Internal storage owner. Authority's exact same graph/operation logic uses
+// either the ordinary test backing or the private native writer channel.
+class Backend {
+public:
+	virtual ~Backend() = default;
+	virtual int read(Snapshot&) = 0;
+	virtual int publish(const Snapshot&) = 0;
+	virtual int fault(FaultPoint) const noexcept = 0;
+	virtual bool publicationRenamed() const noexcept = 0;
+};
+
 // Bounded atomic snapshot publication, not a transaction over native data and
 // records and not a trusted metadata publisher. The ordinary owner can tamper
 // with its store. Production protection/admission remains unavailable.
-class Store {
+class Store : public Backend {
 	FD _directory;
 	FD _current;
 	// The exact observed active bytes and native stamp, not a fresh fstat
@@ -137,10 +148,10 @@ public:
 	Store(const Store&) = delete;
 	Store& operator=(const Store&) = delete;
 	static int openAt(int borrowedDirectory, bool fresh, std::shared_ptr<Faults> faults, Store& output);
-	int read(Snapshot& output);
-	int publish(const Snapshot& snapshot);
-	int fault(FaultPoint point) const noexcept;
-	bool publicationRenamed() const noexcept { return _publicationRenamed; }
+	int read(Snapshot& output) override;
+	int publish(const Snapshot& snapshot) override;
+	int fault(FaultPoint point) const noexcept override;
+	bool publicationRenamed() const noexcept override { return _publicationRenamed; }
 };
 
 }

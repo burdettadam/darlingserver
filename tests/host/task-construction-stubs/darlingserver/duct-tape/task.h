@@ -41,6 +41,17 @@ typedef void* vm_map_copy_t;
 typedef long clock_sec_t;
 typedef long clock_usec_t;
 struct fixture_map { uint64_t max_offset; };
+typedef struct fixture_ipc_port { unsigned send_rights; } *ipc_port_t;
+#define IP_NULL NULL
+#define IP_VALID(port) ((port) != IP_NULL)
+#define FIRST_EXCEPTION 1
+#define EXC_TYPES_COUNT 4
+#define FALSE false
+struct fixture_exception_action {
+	ipc_port_t port;
+	int behavior, flavor;
+	bool privileged;
+};
 struct task {
 	pthread_mutex_t lock;
 	unsigned int ref_count, threads, semaphore_list;
@@ -52,6 +63,8 @@ struct task {
 	security_token_t sec_token;
 	audit_token_t audit_token;
 	// Snapshots taken by the IPC-enable stand-in expose initialization order.
+	struct fixture_exception_action exc_actions[EXC_TYPES_COUNT];
+	unsigned enabled_exception_rights;
 	security_token_t enabled_security;
 	audit_token_t enabled_audit;
 };

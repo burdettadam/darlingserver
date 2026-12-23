@@ -10,10 +10,12 @@ awk '
 	/^void dtape_task_destroy\(/ { on = 0; ended = 1 }
 	on { lines[++count] = $0 }
 	/^dtape_task_t\* dtape_task_attach_kernel_context\(/ { separate_attach = 1 }
+	/^dtape_task_t\* dtape_task_create_restricted_exec\(/ { restricted_exec = 1 }
 	END {
 		if (!found || !ended || count == 0) exit 1
 		print "#define TASK_CONSTRUCTION_NATIVE_PROC " (native_proc ? 1 : 0)
 		print "#define TASK_CONSTRUCTION_SEPARATE_ATTACH " (separate_attach ? 1 : 0)
+		print "#define TASK_CONSTRUCTION_RESTRICTED_EXEC " (restricted_exec ? 1 : 0)
 		for (i = 1; i <= count; ++i) print lines[i]
 	}
 ' "$1/duct-tape/src/task.c" > "$2" || {

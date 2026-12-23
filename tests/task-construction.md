@@ -99,3 +99,15 @@ The fixture uses this public fork's existing task construction, credential
 implementation, headers and testing conventions. It adds no public API
 interpretation or saved-ID rule. No external implementation, restricted Apple
 source or binary inspection informed it.
+
+## Restricted replacement preparation
+
+The exact selected credential plan selects a same-process replacement
+constructor that drops both ordinary and privileged exception send rights
+inherited by the new unpublished task. This happens before IPC enablement
+and registry insertion; the old task's own rights and credentials are
+unchanged. The controlled construction fixture verifies reference balance,
+ordinary inheritance, unchanged pre-exec credentials/taint, and refusal of a
+different process or kernel task. This is **candidate observer exclusion**,
+not retirement of the old task's ports or authorization of privileged
+credentials. The restricted admission and completion guards remain unchanged.

@@ -11,6 +11,8 @@
 #include <optional>
 
 namespace DarlingServer::Filesystem {
+namespace Records { class WriterChannel; }
+
 struct AuthorityState;
 struct AuthorityReference;
 class PublishedGeneration;
@@ -202,6 +204,11 @@ class FilesystemAuthority {
 	int removeImpl(const RecordedReference& directory, const std::string& name,
 		const OperationCredentials& credentials, bool removeDirectory, bool retained,
 		const RecordedReference* expectedObject);
+	static int seedProtectedBackend(int root, int stage, std::unique_ptr<Records::Backend> writer,
+		const ComponentVolume& volume, const std::vector<ExplicitSeed>& seed,
+		const WritableObjectPins& pins, FilesystemAuthority& output);
+	static int resumeProtectedBackend(int root, int stage, std::unique_ptr<Records::Backend> writer,
+		const ComponentVolume& volume, const WritableObjectPins& pins, FilesystemAuthority& output);
 public:
 	FilesystemAuthority() = default;
 	// Selecting writable reporting requires complete object pins on both
@@ -215,6 +222,16 @@ public:
 	static int resumeDevelopment(int borrowedRoot, int borrowedPrivateStage, int borrowedStore,
 		const ComponentVolume& volume, std::shared_ptr<Records::Faults> faults, FilesystemAuthority& output,
 		const WritableObjectPins* pins = nullptr, const std::vector<ExplicitSeed>* expected = nullptr);
+	// Explicit native owner join, not a guest RPC or production activation.
+	// Keep the same full inventory/pin validation and mutation sequence;
+	// the only persistent backing is the authenticated private channel.
+	static int seedProtectedWritable(int borrowedRoot, int borrowedPrivateStage,
+		std::unique_ptr<Records::WriterChannel> writer, const ComponentVolume& volume,
+		const std::vector<ExplicitSeed>& seed, const WritableObjectPins& pins,
+		FilesystemAuthority& output);
+	static int resumeProtectedWritable(int borrowedRoot, int borrowedPrivateStage,
+		std::unique_ptr<Records::WriterChannel> writer, const ComponentVolume& volume,
+		const WritableObjectPins& pins, FilesystemAuthority& output);
 	// Read-only development join. The exact root and declarations
 	// come from one retained published input; no alternate root is accepted.
 	// A production generation cannot use these routes. Resume requires a clean

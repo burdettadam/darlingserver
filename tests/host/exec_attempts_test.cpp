@@ -3,6 +3,7 @@
 // bodies with native pipes and controlled monitor dispatch. The task/thread
 // adapters observe lifecycle effects; they do not qualify guest credentials.
 #include "../../internal-include/darlingserver/native-context-owners.hpp"
+#include "../../internal-include/darlingserver/exec-replacement-admission.hpp"
 #include <condition_variable>
 #include <chrono>
 #include <algorithm>
@@ -92,8 +93,8 @@ struct dtape_credentials_t {
     uint32_t real_uid = 1001, effective_uid = 1001, saved_uid = 1001;
     uint32_t real_gid = 1001, effective_gid = 1001, saved_gid = 1001;
 };
-struct dtape_exec_credential_plan_t { unsigned selected = 0; };
-static constexpr unsigned dtape_exec_credential_policy_ordinary = 1;
+static constexpr unsigned dtape_exec_credential_policy_ordinary = 1, dtape_exec_credential_policy_trusted_set_id = 2;
+struct dtape_exec_credential_plan_t { unsigned selected = 0, policy = dtape_exec_credential_policy_ordinary; };
 enum dtape_credential_status_t {
     dtape_credential_success, dtape_credential_invalid,
     dtape_credential_denied, dtape_credential_unsupported
@@ -135,6 +136,11 @@ static dtape_task_t* dtape_task_create(dtape_task_t* parent, int, void* context,
     tasks.back()->generation = parent ? parent->generation + 1 : 0;
     if (parent) { tasks.back()->ids = parent->ids; tasks.back()->tainted = parent->tainted; }
     return tasks.back().get();
+}
+// Restricted startup is still refused by the actual admission boundary.
+// A regression reaching this constructor in the ordinary-only fixture fails.
+[[maybe_unused]] static dtape_task_t* dtape_task_create_restricted_exec(dtape_task_t*, int, void*, int) {
+    std::abort();
 }
 // Observe calls into the ordinary credential effect. This adapter deliberately
 // does not reimplement saved-ID or taint rules; task-credentials has its own tests.
@@ -466,6 +472,7 @@ struct Process: std::enable_shared_from_this<Process> {
     // Closed-condition seam only; this fixture creates no selected authority.
     bool selectedStartupFilesystem = false;
     bool selectedAdmissionControl = false;
+    bool selectedReplacementPreflightControl = false;
     bool _hasSelectedStartupFilesystemLocked() const noexcept { return selectedStartupFilesystem; }
     int _selectedExecAdmissionStatusLocked() const {
         if (!selectedStartupFilesystem || !selectedAdmissionControl) return -EOPNOTSUPP;
@@ -473,7 +480,9 @@ struct Process: std::enable_shared_from_this<Process> {
         if (!_pendingExecAttempts.empty() || _activeExecAttempt) return -EBUSY;
         return 0;
     }
-    int _selectedExecStartupStatusLocked(const PreparedExec&) const { return -EOPNOTSUPP; }
+    int _selectedExecStartupStatusLocked(const PreparedExec&) const {
+        return selectedReplacementPreflightControl ? 0 : -EOPNOTSUPP;
+    }
     int _selectedExecCompletionStatusLocked(ExecAttemptID) const { return -EOPNOTSUPP; }
     int _applySelectedExecCredentialsLocked(ExecAttemptID, bool&) { return -EOPNOTSUPP; }
     void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries&) noexcept {}
@@ -1985,6 +1994,44 @@ static std::shared_ptr<Process::PreparedExec> selectedAccountingPreparation(Fixt
 #endif
 
 #if EXEC_PROTOCOL && EXEC_MANAGED_CHECKOUT && EXEC_CANCEL_PROTOCOL
+static void selectedReplacementPreflightRefusals() {
+    ImageFiles files;
+    // Stub only the selected authority status, never a successful replacement
+    // or credential commit. Run the real beginExecReplacement refusal paths.
+    for (unsigned row = 0; row != 6; ++row) {
+        Fixture fixture;
+        auto prepared = selectedAccountingPreparation(fixture, files.first.fd());
+        Process::ExecAttemptID attempt = 0;
+        if (fixture.process->noteExecCheckout(attempt, files.first.fd(), fixture.main.get()) != 0)
+            std::abort();
+        auto& process = *fixture.process;
+        process.selectedReplacementPreflightControl = true;
+        auto imageLifetime = process._blockingImageLifetime;
+        auto imageDomain = process._blockingImageDomain;
+        auto* task = process._dtapeTask;
+        auto sequence = process._execImageSequence;
+        auto architecture = Process::Architecture::Native;
+        if (row == 0) architecture = Process::Architecture::i386;
+        if (row == 1) architecture = Process::Architecture::ARM32;
+        if (row == 2) architecture = Process::Architecture::ARM64;
+        if (row != 3) process._replacementImageMemoryCapture = std::make_shared<ReplacementImageMemoryCapture>();
+        if (row != 4) process._pidfd = std::make_shared<FD>(dup(files.first.fd()));
+        // Simulate capture authority disappearing during the unlocked
+        // allocation window: the second lock acquisition must refuse too.
+        std::function<void()> revoke = [&] { process._replacementImageMemoryCapture.reset(); };
+        if (row == 5) allocationObserver = &revoke;
+        int result = activate(process, process.eternalID(), attempt, true, architecture, files.first.fd());
+        allocationObserver = nullptr;
+        CHECK(result == (row == 4 ? -ESRCH : -EOPNOTSUPP) &&
+            process._dtapeTask == task && process._execImageSequence == sequence &&
+            process._activeExecAttempt == 0 && process._pendingSelectedExec == prepared &&
+            !process._activeSelectedExec && pending(process) == 1 &&
+            process._blockingImageLifetime == imageLifetime && process._blockingImageDomain == imageDomain &&
+            !imageLifetime->cancellationRequested() && !imageDomain->cancellationRequested(),
+            "unsupported selected replacement leaves predecessor, prepared plan and pending attempt intact");
+    }
+}
+
 static void imageActivityAcrossAdmissions() {
     ImageFiles files;
     for (bool selected : {false, true}) {
@@ -2630,6 +2677,7 @@ int main() {
 #if EXEC_READABLE_OBJECT && EXEC_PROTOCOL
     const unsigned beforeImages = nativeFDCount();
 #if EXEC_MANAGED_CHECKOUT && EXEC_CANCEL_PROTOCOL
+    selectedReplacementPreflightRefusals();
     imageActivityAcrossAdmissions();
 #endif
 #if EXEC_CANCEL_PROTOCOL

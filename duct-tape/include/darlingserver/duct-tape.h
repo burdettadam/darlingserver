@@ -58,6 +58,9 @@ typedef void (*dtape_kqchan_mach_port_notification_callback_f)(void* context);
  * construction is private to initialization; its tagged Process attaches below.
  */
 dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* context, dserver_rpc_architecture_t architecture);
+// Exact same-Process replacement candidate; excludes inherited exception
+// observers before IPC enablement, with credentials still unchanged.
+dtape_task_t* dtape_task_create_restricted_exec(dtape_task_t* parent_task, uint32_t nsid, void* context, dserver_rpc_architecture_t architecture);
 // Attaches the trusted KernelProcess context to the existing kernel task once.
 // Transfers the original owning reference; it does not acquire another one.
 dtape_task_t* dtape_task_attach_kernel_context(void* context);

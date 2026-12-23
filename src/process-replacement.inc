@@ -40,6 +40,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	std::unique_ptr<TaskContext> predecessorTaskContext, candidateTaskContext;
 	std::unique_ptr<ThreadContext> predecessorThreadContext, candidateThreadContext;
 	BlockingWorkOptions captureOptions;
+	bool restrictedReplacement = false;
 	Filesystem::ReadableObject presentedImage;
 	decltype(_pendingExecAttempts) retiredAttempts;
 	TaskOwner retainedTask(nullptr, dtape_task_release);
@@ -142,6 +143,10 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	_blockingImageDomain = std::move(replacementDomain);
 	_activeExecImage = std::move(sourceImage);
 	_activeSelectedExec = std::move(_pendingSelectedExec);
+	// The selected immutable credential plan determines the constructor;
+	// no check-in flag or native executable mode can request this branch.
+	restrictedReplacement = _activeSelectedExec && _activeSelectedExec->credentialPlan &&
+		_activeSelectedExec->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id;
 	_execReplacementReady = false;
 	_pendingExecAttempts.swap(retiredAttempts);
 	retiredMemory = std::move(_imageMemory);
@@ -295,8 +300,10 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	// The native image has already changed. On preparation failure the loader
 	// must exit; the prior committed credentials remain observable, but the
 	// old native image cannot be resumed. Never publish a partial replacement.
-	replacementTask.reset(dtape_task_create(retainedTask.get(), _nspid, this,
-		static_cast<dserver_rpc_architecture_t>(architecture)));
+	const auto nativeArchitecture = static_cast<dserver_rpc_architecture_t>(architecture);
+	replacementTask.reset(restrictedReplacement ?
+		dtape_task_create_restricted_exec(retainedTask.get(), _nspid, this, nativeArchitecture) :
+		dtape_task_create(retainedTask.get(), _nspid, this, nativeArchitecture));
 	if (!replacementTask) return -ENOMEM;
 	{
 		std::unique_lock contextLock(_rwlock);
