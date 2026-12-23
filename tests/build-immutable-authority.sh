@@ -34,7 +34,9 @@ python3 -I -B "$root/scripts/generate-rpc-wrappers.py" "$work/include/darlingser
 python3 -I -B "$here/host/process-filesystem-declarations.py" "$root/internal-include/darlingserver/process.hpp" > "$work/declarations.inc"
 sh "$here/host/extract-static.sh" "$root/src/process.cpp" \
     DarlingServer::Process::_nativeWorkStatus > "$work/native-work-status.inc"
-set -- -g -O1 -Wall -Wextra -Werror -Wno-attributes -pthread \
+# The guest consumes a bounded ELF. Unused debug sections can exceed its
+# packaging limit even when the loaded code and data fit.
+set -- -O1 -Wall -Wextra -Werror -Wno-attributes -pthread \
     -isystem "$work/include" -I"$here/host/process-filesystem-stubs" -I"$here/host/credentials-stubs" \
     -I"$root/duct-tape/include" -I"$root/include" -I"$root/internal-include"
 "${CC:-cc}" "$@" -std=gnu11 -c "$root/duct-tape/src/task-credentials.c" -o "$work/task.o"
