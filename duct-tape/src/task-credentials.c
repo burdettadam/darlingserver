@@ -160,8 +160,7 @@ bool dtape_task_apply_exec_credentials_locked(dtape_task_t* task,
 	if (!task || !plan || !publish || !exec_metadata_valid(plan->executable_uid,
 		plan->executable_gid, plan->executable_mode, plan->policy)) return false;
 	if (!dtape_exec_baseline_valid(&plan->before) ||
-		!dtape_credentials_equal(&task->credentials, &plan->before) ||
-		task->credentials_tainted != plan->before_tainted) return false;
+		!dtape_exec_baseline_matches(plan, &task->credentials, task->credentials_tainted)) return false;
 
 	dtape_credentials_t next = task->credentials;
 	if (plan->executable_mode & 04000u) next.effective_uid = plan->executable_uid;

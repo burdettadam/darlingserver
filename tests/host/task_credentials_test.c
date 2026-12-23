@@ -65,6 +65,28 @@ static void test_numeric_credential_equality(void) {
 	CHECK(dtape_credentials_equal(&before, &copy), "restored values compare equal");
 }
 
+static void test_exec_baseline_equality(void) {
+	const dtape_credentials_t before = {101, 102, 103, 104, 105, 106};
+	for (int tainted = 0; tainted < 2; ++tainted) {
+		dtape_exec_credential_plan_t plan = {.before = before, .before_tainted = tainted != 0};
+		dtape_credentials_t current = before;
+		CHECK(dtape_exec_baseline_matches(&plan, &current, tainted != 0),
+			"exact baseline matches");
+		CHECK(!dtape_exec_baseline_matches(&plan, &current, tainted == 0),
+			"changed history rejects otherwise identical IDs");
+		uint32_t* fields[] = {&current.real_uid, &current.effective_uid, &current.saved_uid,
+			&current.real_gid, &current.effective_gid, &current.saved_gid};
+		for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+			++*fields[i];
+			CHECK(!dtape_exec_baseline_matches(&plan, &current, tainted != 0),
+				"each numeric baseline member is independently required");
+			--*fields[i];
+		}
+		CHECK(equal_credentials(&before, &current) && equal_credentials(&before, &plan.before),
+			"baseline comparison does not mutate either tuple");
+	}
+}
+
 static int credential_tokens_match(const dtape_task_t* task) {
 	const dtape_credentials_t* c = &task->credentials;
 	return task->xnu_task.sec_token.val[0] == c->effective_uid &&
@@ -838,6 +860,7 @@ int main(int argc, char** argv) {
 		test_ordinary_exec_completion_parity();
 	} else {
 		test_numeric_credential_equality();
+		test_exec_baseline_equality();
 		test_initial_and_legacy_state();
 		test_task_copy_and_exec_state();
 		test_concurrent_snapshot();

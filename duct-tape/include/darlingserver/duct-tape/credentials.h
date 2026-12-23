@@ -110,6 +110,15 @@ typedef struct dtape_exec_credential_plan {
 	bool before_tainted;
 } dtape_exec_credential_plan_t;
 
+// Compare the captured credential state consistently at admission, startup
+// and completion. Numeric equality alone does not establish matching history.
+// Groups, image identity, liveness and authority remain separate checks.
+static inline bool dtape_exec_baseline_matches(const dtape_exec_credential_plan_t* plan,
+	const dtape_credentials_t* current, bool current_tainted) {
+	return dtape_credentials_equal(&plan->before, current) &&
+		plan->before_tainted == current_tainted;
+}
+
 // Snapshot a plan without changing the task. UID/GID and permission bits must
 // come from the retained executable's trusted guest installation metadata.
 // Both operations require the caller to retain task and hold its credential

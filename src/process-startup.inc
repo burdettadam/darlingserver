@@ -115,10 +115,9 @@ int DarlingServer::Process::_execStartupCredentialsLocked(const PreparedExec& se
 	bool publish = false;
 	const auto status = dtape_task_credentials_locked(_dtapeTask, dserver_credential_get, 0, 0,
 		&current, &publish);
-	const auto& before = selected.credentialPlan->before;
 	const bool matches = status == dtape_credential_success &&
-		dtape_credentials_equal(&current, &before) &&
-		dtape_task_is_tainted_locked(_dtapeTask) == selected.credentialPlan->before_tainted &&
+		dtape_exec_baseline_matches(&*selected.credentialPlan, &current,
+			dtape_task_is_tainted_locked(_dtapeTask)) &&
 		_groups == selected.credentials.supplementaryGroups;
 	dtape_task_unlock_credentials(_dtapeTask);
 	return matches ? 0 : -ESTALE;

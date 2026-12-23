@@ -33,8 +33,8 @@ private:
 
 	static bool sameCredentials(const dtape_exec_credential_plan_t& a,
 		const dtape_exec_credential_plan_t& b) noexcept {
-		return dtape_credentials_equal(&a.before, &b.before) &&
-			a.before_tainted == b.before_tainted && a.executable_uid == b.executable_uid &&
+		return dtape_exec_baseline_matches(&a, &b.before, b.before_tainted) &&
+			a.executable_uid == b.executable_uid &&
 			a.executable_gid == b.executable_gid && a.executable_mode == b.executable_mode && a.policy == b.policy;
 	}
 
