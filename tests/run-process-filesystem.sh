@@ -19,6 +19,10 @@ set -- -g -O1 -Wall -Wextra -Werror -Wno-attributes -pthread \
 if [ "${PROCESS_FILESYSTEM_PATH_QUERIES_ONLY:-0}" = 1 ]; then
     set -- "$@" -DPROCESS_FILESYSTEM_PATH_QUERIES_ONLY -Wno-unused-function
 fi
+if [ "${PROCESS_FILESYSTEM_WRITABLE_STAT_ONLY:-0}" = 1 ]; then
+    PROCESS_FILESYSTEM_PATH_QUERIES_ONLY=1
+    set -- "$@" -DPROCESS_FILESYSTEM_WRITABLE_STAT_ONLY -DDSERVER_TEST_WRITABLE_PUBLIC_STAT=1 -Wno-unused-function
+fi
 if [ "${PROCESS_FILESYSTEM_IMAGE_SEQUENCE_ONLY:-0}" = 1 ]; then
     set -- "$@" -DPROCESS_FILESYSTEM_IMAGE_SEQUENCE_ONLY -Wno-unused-function
 fi
@@ -106,7 +110,8 @@ fi
     "$root/src/protected-installation.cpp" "$root/src/filesystem-object.cpp" "$root/src/readable-object.cpp" \
     -Wl,--wrap=dtape_task_try_lock_credentials,--wrap=dtape_task_unlock_credentials,--wrap=dtape_task_wait_for_credentials \
     -Wl,--wrap=name_to_handle_at,--wrap=close,--wrap=open -lcrypto -o "$work/test"
-if [ "${PROCESS_FILESYSTEM_IMAGE_SEQUENCE_ONLY:-0}" = 1 ] || [ "${PROCESS_FILESYSTEM_EXEC_STANDARDS_ONLY:-0}" = 1 ]; then
+if [ "${PROCESS_FILESYSTEM_IMAGE_SEQUENCE_ONLY:-0}" = 1 ] || [ "${PROCESS_FILESYSTEM_EXEC_STANDARDS_ONLY:-0}" = 1 ] ||
+    [ "${PROCESS_FILESYSTEM_WRITABLE_STAT_ONLY:-0}" = 1 ]; then
     # This case has no published-image input. Keep the existing full runner
     # unchanged and avoid unrelated publisher work for the focused selection.
     "$work/test" "$work/fixture" unused-generation unused-digest

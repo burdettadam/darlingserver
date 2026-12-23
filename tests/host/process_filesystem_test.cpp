@@ -1492,6 +1492,41 @@ void writableObservation(const std::string& base, ComponentVolume config) {
 	check(reader.readonlyFilesystemPathStatDispatch(next, legacy, "/home", PathFinalSymlink::Follow, route, named)
 		== -EOPNOTSUPP && route == ReadonlyDescriptorDisposition::Managed && named.fields.size == 999,
 		"development observation cannot select a public namespace");
+#ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
+	constexpr char publicPath[] = "/opt/darling-ownership-contracts/writable-stat-fixture/data/renamed";
+	reader.markPublicStatFixture(next, reader.eternalID());
+	check(reader.readonlyFilesystemCapabilities(next, legacy, caps) == 0 &&
+		caps == (DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT | DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH),
+		"marked fixture negotiates only the development stat and public pathname stat capabilities");
+	for (auto final : {PathFinalSymlink::Follow, PathFinalSymlink::Retain}) {
+		okay(reader.readonlyFilesystemPathStatDispatch(next, legacy, publicPath, final, route, named),
+			"marked fixture publishes public pathname metadata");
+		check(route == ReadonlyDescriptorDisposition::Managed && named.fields.uid == 0 &&
+			named.fields.gid == 0 && named.fields.size == 11 && named.fields.inode == held.fields.inode,
+			"public pathname stat reports declared ownership on the retained fixture inode");
+	}
+	route = ReadonlyDescriptorDisposition::Native;
+	named.fields.size = 999;
+	check(reader.readonlyFilesystemPathStatDispatch(next, legacy,
+			"/opt/darling-ownership-contracts/writable-stat-fixture/neighbor/renamed",
+			PathFinalSymlink::Follow, route, named) == -EOPNOTSUPP &&
+		reader.readonlyFilesystemPathStatDispatch(next, legacy,
+			"/opt/darling-ownership-contracts/writable-stat-fixture/data/unlisted",
+			PathFinalSymlink::Follow, route, named) == -ENOENT &&
+		reader.readonlyFilesystemPathStatCwd(next, legacy, publicPath,
+			PathFinalSymlink::Follow, route, named) == -EOPNOTSUPP &&
+		route == ReadonlyDescriptorDisposition::Native && named.fields.size == 999,
+		"neighboring scope, unlisted objects and CWD requests preserve output on refusal");
+	reader.markPublicStatFixture(next, reader.eternalID(), 1);
+	check(reader.readonlyFilesystemPathStatDispatch(next, legacy, publicPath, PathFinalSymlink::Follow, route, named)
+		== -EOPNOTSUPP && route == ReadonlyDescriptorDisposition::Native && named.fields.size == 999,
+		"a different image epoch cannot use the public fixture");
+	reader.markPublicStatFixture(next, reader.eternalID() + 1);
+	check(reader.readonlyFilesystemPathStatDispatch(next, legacy, publicPath, PathFinalSymlink::Follow, route, named)
+		== -EOPNOTSUPP && route == ReadonlyDescriptorDisposition::Native && named.fields.size == 999,
+		"a different process cannot use the public fixture");
+	reader.markPublicStatFixture(next, 0);
+#endif
 	DevelopmentHandle reopened;
 	okay(reader.developmentFilesystemOpen(next, "/source", DataAccess::Read, false, reopened), "reopen edited file");
 	darling_recorded_path_stat byHandle{}, byPath{}, home{};
@@ -2396,6 +2431,9 @@ int main(int argc, char** argv) {
 		execNativeNullObservations(argv[1], config);
 #elif defined(PROCESS_FILESYSTEM_PATH_QUERIES_ONLY)
         pathQueryAdmissionRefusals(argv[1]);
+#elif defined(PROCESS_FILESYSTEM_WRITABLE_STAT_ONLY)
+		auto config = volume(); config.handleProfile = NativeHandleProfile::IdentityOnly;
+		writableObservation(argv[1], config);
 #else
 		forkLifetime();
 		pathNativePrerequisite(argv[1]);

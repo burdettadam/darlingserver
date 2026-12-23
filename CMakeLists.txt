@@ -98,7 +98,13 @@ include_directories(
 )
 
 option(DARLING_TEST_ATTACHED_STAT "Enable the disposable Linux VM stat fixture" OFF)
+option(DARLING_TEST_WRITABLE_PUBLIC_STAT "Exercise public pathname stat on the disposable writable fixture" OFF)
 option(DARLING_TEST_FORK_BIRTH "Observe ordinary fork birth in a matched development runtime" OFF)
+if(DARLING_TEST_WRITABLE_PUBLIC_STAT AND
+	(NOT DARLING_TEST_ATTACHED_STAT OR NOT DARLING_TEST_PATH_STAT_DISPATCH OR
+	 DARLING_MANAGED_PATH_STAT OR DARLING_TEST_CWD_DISPATCH))
+	message(FATAL_ERROR "Writable public stat requires the matched test fixture and test-only pathname dispatcher")
+endif()
 # The standalone Server build shares the configured SOURCES list. Keep
 # disabled observers out of that list as well as the compiler commands.
 set(server_test_sources "")
@@ -291,6 +297,10 @@ if (DSERVER_EXTENDED_DEBUG)
 endif()
 
 install(TARGETS darlingserver DESTINATION bin)
+
+if(DARLING_TEST_WRITABLE_PUBLIC_STAT)
+	target_compile_definitions(darlingserver PRIVATE DSERVER_TEST_WRITABLE_PUBLIC_STAT=1)
+endif()
 
 #file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/${DARLING_SDK_RELATIVE_PATH}/usr/include/darlingserver")
 #create_symlink(

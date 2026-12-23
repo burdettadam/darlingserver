@@ -56,6 +56,15 @@ class ProcessState {
 	FilesystemAuthority authority;
 	PathContext context;
 	bool writableReporting = false;
+	// Set only by the disposable stat fixture. Copying a table across fork
+	// or retaining it through exec cannot transfer this reporting selection.
+	struct StatFixtureSelection {
+		uint64_t process = 0, thread = 0, execSequence = 0, imageSequence = 0;
+		bool matches(uint64_t owner, uint64_t caller, uint64_t exec, uint64_t image) const noexcept {
+			return process && process == owner && thread == caller &&
+				execSequence == exec && imageSequence == image;
+		}
+	} publicStatFixture;
 	// Only the closed Server startup join supplies this identity. It preserves
 	// one selected immutable origin through repeated check-in and exact exec
 	// completion; a development context cannot manufacture that provenance.

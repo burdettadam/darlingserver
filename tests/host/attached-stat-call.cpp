@@ -9,6 +9,10 @@
 #include <fcntl.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
+#include <linux/magic.h>
+#include <sys/vfs.h>
+#endif
 #include <unistd.h>
 
 #ifndef DSERVER_TEST_ATTACHED_STAT
@@ -21,14 +25,50 @@ using namespace DarlingServer::Filesystem;
 namespace {
 int fixture(PathContext& context, bool resume) {
 	constexpr int directory = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+#ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
+	// The indexed VM boots with this exact child overlay mounted. Resolve
+	// each fixed component without symlinks and independently pin its root.
+	FD trialAnchor(open("/trial", directory));
+	if (trialAnchor.fd() < 0) return -errno;
+	FD home(openat(trialAnchor.fd(), "home", directory));
+	if (home.fd() < 0) return -errno;
+	FD prefix(openat(home.fd(), "prefix", directory));
+	if (prefix.fd() < 0) return -errno;
+	FD opt(openat(prefix.fd(), "opt", directory));
+	if (opt.fd() < 0) return -errno;
+	FD mount(openat(opt.fd(), "darling-ownership-contracts", directory));
+	if (mount.fd() < 0) return -errno;
+	struct statfs filesystem{};
+	if (fstatfs(mount.fd(), &filesystem)) return -errno;
+	if (filesystem.f_type != OVERLAYFS_SUPER_MAGIC) return -EXDEV;
+	MountDomain domain;
+	if (int error = MountDomain::capture(mount.fd(), domain)) return error;
+	auto onOverlay = [&](int fd, bool expected) {
+		Object object;
+		if (int error = Object::pin(fd, object)) return error;
+		bool member;
+		if (int error = domain.contains(object, member)) return error;
+		return member == expected ? 0 : -EXDEV;
+	};
+	if (int error = onOverlay(opt.fd(), false)) return error;
+	Object held;
+	if (int error = domain.openAt(domain.root(), "writable-stat-fixture", FinalSymlink::NoFollow, held))
+		return error;
+	FD base(openat(held.descriptor(), ".", directory));
+#else
 	FD mount(open("/mnt", directory));
 	if (mount.fd() < 0) return -errno;
 	FD base(openat(mount.fd(), "stat-fixture", directory));
+#endif
 	if (base.fd() < 0) return -errno;
 	FD stage(openat(base.fd(), "stage", directory));
 	if (stage.fd() < 0) return -errno;
 	FD store(openat(base.fd(), "store", directory));
 	if (store.fd() < 0) return -errno;
+#ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
+	for (int fd : {base.fd(), stage.fd(), store.fd()})
+		if (int error = onOverlay(fd, true)) return error;
+#endif
 
 	ComponentVolume volume{};
 	volume.volume[0] = 0x71;
@@ -85,6 +125,9 @@ int fixture(PathContext& context, bool resume) {
 	}
 	FD root(openat(base.fd(), "data", directory));
 	if (root.fd() < 0) return -errno;
+#ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
+	if (int error = onOverlay(root.fd(), true)) return error;
+#endif
 	FilesystemAuthority authority;
 	InstallationDeclarations input;
 	if (int error = InstallationDeclarations::snapshotAt(base.fd(), catalog.fd(), input)) return error;
@@ -113,17 +156,27 @@ int Process::attachStatFixture(const std::shared_ptr<Thread>& thread, const Star
 	if (startup.source() != StartupFilesystem::Source::Legacy ||
 		getuid() != 1000 || geteuid() != 1000 || getgid() != 1000 || getegid() != 1000 ||
 		prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return -EPERM;
+	uint64_t initialExec, initialImage;
+	{
+		std::shared_lock lock(_rwlock);
+		initialExec = _lastExecAttempt;
+		initialImage = _execImageSequence;
+	}
 	FilesystemPeer peer;
 	if (int error = _filesystemPeer(thread, startup, peer)) return error;
 	if (peer != FilesystemPeer::Native || thread->id() != id() || thread->nsid() != nsid()) return -EPERM;
-	dserver_process_info_t ids{};
-	if (int error = credentialSnapshot(ids)) return error;
-	if (ids.real_uid != 1000 || ids.effective_uid != 1000 || ids.saved_uid != 1000 ||
-		ids.real_gid != 1000 || ids.effective_gid != 1000 || ids.saved_gid != 1000) return -EPERM;
+	auto ordinary = [&] {
+		dserver_process_info_t ids{};
+		if (int error = credentialSnapshot(ids)) return error;
+		return ids.real_uid == 1000 && ids.effective_uid == 1000 && ids.saved_uid == 1000 &&
+			ids.real_gid == 1000 && ids.effective_gid == 1000 && ids.saved_gid == 1000 ? 0 : -EPERM;
+	};
+	if (int error = ordinary()) return error;
 	PathContext context;
 	if (int error = fixture(context, resume)) return error;
 	std::shared_ptr<ProcessState> candidate;
 	if (int error = ProcessState::prepare(std::move(context), 0022, 1, 0, candidate)) return error;
+	if (int error = ordinary()) return error;
 	std::unique_lock lock(_rwlock, std::defer_lock);
 	std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
 	std::lock(lock, threadLock);
@@ -131,6 +184,10 @@ int Process::attachStatFixture(const std::shared_ptr<Thread>& thread, const Star
 	if (!_filesystemThreadMatchesLocked(thread, thread->eternalID()) || !_execForkCheckinCompleteLocked() ||
 		_architecture != Architecture::x86_64 || _threads.size() != 1 || _developmentFilesystem ||
 		_lastFilesystemAttachment || !candidate->writableReporting) return -EBUSY;
+	if (_lastExecAttempt != initialExec || _execImageSequence != initialImage) return -ESTALE;
+#ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
+	candidate->publicStatFixture = {eternalID(), thread->eternalID(), initialExec, initialImage};
+#endif
 	candidate->attachment = ++_lastFilesystemAttachment;
 	_developmentFilesystem = std::move(candidate);
 	return 0;

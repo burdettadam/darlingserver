@@ -420,7 +420,7 @@ namespace DarlingServer {
 			const Filesystem::RecordedStatus& record, darling_recorded_path_stat& output);
 		int _filesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
 		int _readonlyFilesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
-		enum class FilesystemPeer { Native, Managed, DevelopmentStat };
+		enum class FilesystemPeer { Native, Managed, DevelopmentStat, PublicStatFixture };
 		int _filesystemPeer(const std::shared_ptr<Thread>& thread,
 			const StartupFilesystem& startup, FilesystemPeer& peer);
 		int _readonlyFilesystemNamespace(const std::shared_ptr<Thread>& thread,

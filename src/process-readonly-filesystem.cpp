@@ -102,8 +102,10 @@ int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& threa
 	const StartupFilesystem& startup, uint32_t& capabilities) {
 	FilesystemPeer peer;
 	if (int error = _filesystemPeer(thread, startup, peer); error) return error;
-	if (peer == FilesystemPeer::DevelopmentStat) {
+	if (peer == FilesystemPeer::DevelopmentStat || peer == FilesystemPeer::PublicStatFixture) {
 		capabilities = DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT;
+		if (peer == FilesystemPeer::PublicStatFixture)
+			capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH;
 		return 0;
 	}
 	if (peer == FilesystemPeer::Managed) {
@@ -1090,10 +1092,16 @@ int Process::_filesystemPeer(const std::shared_ptr<Thread>& thread,
 		if (int error = _filesystemAdmissionStatusLocked(); error) return error;
 		if (!_filesystemThreadMatchesLocked(thread, thread->eternalID())) return -ESRCH;
 		if (startup._source == StartupFilesystem::Source::Legacy) {
-			// The explicit development attachment can report metadata only.
-			// It never selects either public namespace.
+			// Development observations cannot select a general public namespace.
 			if (_developmentFilesystem && !_developmentFilesystem->startupIdentity &&
 				_developmentFilesystem->writableReporting) {
+#ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
+				if (_developmentFilesystem->publicStatFixture.matches(eternalID(), thread->eternalID(),
+					_lastExecAttempt, _execImageSequence)) {
+					peer = FilesystemPeer::PublicStatFixture;
+					return 0;
+				}
+#endif
 				peer = FilesystemPeer::DevelopmentStat;
 				return 0;
 			}
@@ -1130,13 +1138,30 @@ int Process::_readonlyFilesystemPathStatDispatch(const std::shared_ptr<Thread>& 
 	if (finalSymlink != PathFinalSymlink::Follow && finalSymlink != PathFinalSymlink::Retain) return -EINVAL;
 	if (path.size() >= readonlyDescriptorPathCapacity) return -ENAMETOOLONG;
 	if (path.empty() || path.find('\0') != std::string::npos) return -EINVAL;
-	ReadonlyDescriptorDisposition selectedRoute;
-	if (int error = _readonlyFilesystemNamespace(thread, startup, selectedRoute); error) return error;
-	if (selectedRoute == ReadonlyDescriptorDisposition::Native) {
+	FilesystemPeer peer;
+	if (int error = _filesystemPeer(thread, startup, peer)) return error;
+	if (peer == FilesystemPeer::Native) {
 		output = {};
-		route = selectedRoute;
+		route = ReadonlyDescriptorDisposition::Native;
 		return 0;
 	}
+#ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
+	if (peer == FilesystemPeer::PublicStatFixture) {
+		constexpr std::string_view prefix = "/opt/darling-ownership-contracts/writable-stat-fixture/data/";
+		if (allowRelative || path.compare(0, prefix.size(), prefix)) return -EOPNOTSUPP;
+		ProcessOperation operation;
+		if (int error = _selectDevelopmentFilesystem(thread, nullptr, operation)) return error;
+		if (!operation.session->publicStatFixture.matches(eternalID(), operation.threadIdentity,
+			operation.execSequence, operation.imageSequence)) return -ESTALE;
+		RecordedStatus record;
+		if (int error = PathResolver(operation.context).status(path.substr(prefix.size() - 1),
+			operation.credentials, finalSymlink, record)) return error;
+		if (int error = _projectDevelopmentStatus(operation, record, output)) return error;
+		route = ReadonlyDescriptorDisposition::Managed;
+		return 0;
+	}
+#endif
+	if (peer != FilesystemPeer::Managed) return -EOPNOTSUPP;
 	// A selected startup binding cannot detach or rebind. The shared helper
 	// selects credentials and context together, resolves once, then rechecks
 	// that exact binding and image epoch before publishing the complete tuple.

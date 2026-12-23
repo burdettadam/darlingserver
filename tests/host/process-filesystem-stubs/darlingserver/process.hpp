@@ -222,6 +222,13 @@ public:
 		std::unique_lock lock(_rwlock);
 		_developmentFilesystem->startupIdentity = marker;
 	}
+#ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
+	void markPublicStatFixture(const std::shared_ptr<Thread>& caller, uint64_t owner, uint64_t extraImage = 0) {
+		std::unique_lock lock(_rwlock);
+		_developmentFilesystem->publicStatFixture = {owner, caller->eternalID(), _lastExecAttempt,
+			_execImageSequence + extraImage};
+	}
+#endif
 	bool matchesCapturedContext(const std::shared_ptr<const Filesystem::ProcessState>& saved,
 		const std::shared_ptr<Thread>& caller) {
 		std::shared_lock lock(_rwlock, std::defer_lock);
