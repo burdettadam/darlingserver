@@ -186,6 +186,8 @@ class FilesystemAuthority {
 		std::function<int(const Records::Key&, ImmutablePayload&)> payload,
 		std::function<int()> confinement, FilesystemAuthority& output,
 		std::optional<ReadonlyGuestReportingSelection> reporting = std::nullopt);
+	NativeWorkOutcome statusHeldNode(const NativeWorkContext& work, const Object& held,
+		Records::Kind kind, RecordedStatus& output);
 	NativeWorkOutcome prepareExecutableImageImpl(const NativeWorkContext& work, const RecordedReference& object,
 		const OperationCredentials& credentials, uint64_t maximumSize, ExecutablePrivilegePolicy policy,
 		std::shared_ptr<const ExecutableImage>& output);
@@ -260,6 +262,8 @@ public:
 	// Reporting-only observation for a held, still-linked regular file in
 	// this writable authority. Does not issue a reference or grant access.
 	NativeWorkOutcome statusHeldFile(const NativeWorkContext& work, const Object& held, RecordedStatus& output);
+	// The matching writable directory route also only observes an existing held node.
+	NativeWorkOutcome statusHeldDirectory(const NativeWorkContext& work, const Object& held, RecordedStatus& output);
 	int readlink(const RecordedReference& object, std::string& output);
 	NativeWorkOutcome readlink(const NativeWorkContext& work, const RecordedReference& object, std::string& output);
 	int access(const RecordedReference& directory, const std::string& name,

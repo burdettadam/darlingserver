@@ -1479,6 +1479,26 @@ void writableObservation(const std::string& base, ComponentVolume config) {
 			"unexpected native link count refuses held status");
 		require(unlinkat(f.hidden.fd(), "unlisted-alias", 0) == 0, "retire unrecorded native link");
 		okay(authority.statusHeldFile(NativeWorkContext(), linked, result).error, "an unrelated descriptor does not poison the authority");
+
+		RecordedStatus directoryResult{};
+		okay(authority.statusHeldDirectory(NativeWorkContext(), *pins.at("home"), directoryResult).error,
+			"report on a held registered home directory");
+		darling_recorded_path_stat directoryByName{}, directoryByFd{};
+		okay(process.developmentFilesystemPathStat(thread, "home", PathFinalSymlink::Reject, directoryByName, &root),
+			"report the same registered home by name");
+		okay(developmentWritablePathStat(directoryResult, directoryByFd), "project the held directory observation");
+		check(directoryByFd.kind == DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY &&
+			directoryByFd.fields.uid == 60010 && directoryByFd.fields.gid == 60020 &&
+			directoryByFd.fields.permissions == 0700 && directoryByFd.fields.links == directoryByName.fields.links &&
+			directoryByFd.fields.inode == directoryByName.fields.inode &&
+			directoryByFd.fields.device == directoryByName.fields.device,
+			"held and named directory status share guest ownership and identity");
+		auto nativeDirectory = retainObject(f.hidden.fd(), ".");
+		directoryResult.nativeSize = 999;
+		check(authority.statusHeldDirectory(NativeWorkContext(), *nativeDirectory, directoryResult).error == -ENOENT &&
+			authority.statusHeldDirectory(NativeWorkContext(), linked, directoryResult).error == -EOPNOTSUPP &&
+			authority.statusHeldDirectory(NativeWorkContext(), foreignMount, directoryResult).error == -EXDEV &&
+			directoryResult.nativeSize == 999, "unregistered, foreign and non-directory objects preserve output");
 	}
 	named.fields.size = 999;
 	check(process.developmentFilesystemPathStat(thread, "alias", PathFinalSymlink::Follow, named, &root) == -ENOENT &&
@@ -1516,6 +1536,11 @@ void writableObservation(const std::string& base, ComponentVolume config) {
 		check(reopened.metadata.uid == 0 && reopened.metadata.gid == 0 && reopened.logicalLinks == 2 &&
 			reopened.writableFileNumber == held.fields.inode && reopened.nativeSize == held.fields.size,
 			"held metadata and file number survive clean restart");
+		okay(resumed.statusHeldDirectory(NativeWorkContext(), *pins.at("home"), reopened).error,
+			"report a newly held home after clean restart");
+		check(reopened.metadata.kind == Kind::Directory && reopened.metadata.uid == 60010 &&
+			reopened.metadata.gid == 60020 && reopened.logicalLinks == 2,
+			"reopened directory retains the declared owner and guest link count");
 	}
 	Task other(501, 601);
 	Process reader(&other.value);

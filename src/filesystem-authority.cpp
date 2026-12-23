@@ -843,12 +843,18 @@ static void observeBirthTime(int descriptor, BackingStatObservations& backing) {
 #endif
 }
 
+static bool matchesHeldLinks(Kind kind, uint64_t links, const Record& record) {
+	// OverlayFS can report one native link for a merged directory. Keep the
+	// registered directory's guest link count and reject a detached native object.
+	return kind == Kind::Directory ? links != 0 : links == record.logicalLinks;
+}
+
 static NativeWorkOutcome observeRecordedStatus(AuthorityState& state, const NativeWorkContext& work,
-	const Node& node, const Record& value, int descriptor, RecordedStatus& output, bool heldFile = false) {
+	const Node& node, const Record& value, int descriptor, RecordedStatus& output, bool held = false) {
 	struct stat native{}; if (fstat(descriptor, &native) < 0) return {-errno};
 	Kind kind; int error = nativeKind(native.st_mode, kind);
-	if (error || kind != node.kind || native.st_size < 0) return {heldFile ? -ESTALE : state.poison()};
-	if (heldFile && native.st_nlink != value.logicalLinks) return {-ESTALE};
+	if (error || kind != node.kind || native.st_size < 0) return {held ? -ESTALE : state.poison()};
+	if (held && !matchesHeldLinks(kind, native.st_nlink, value)) return {-ESTALE};
 	auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 	// Keep backing timestamps and allocation separate from the guest record.
 	BackingStatObservations backing{
@@ -895,6 +901,16 @@ NativeWorkOutcome FilesystemAuthority::status(const NativeWorkContext& work,
 
 NativeWorkOutcome FilesystemAuthority::statusHeldFile(const NativeWorkContext& work,
 	const Object& held, RecordedStatus& output) {
+	return statusHeldNode(work, held, Kind::Regular, output);
+}
+
+NativeWorkOutcome FilesystemAuthority::statusHeldDirectory(const NativeWorkContext& work,
+	const Object& held, RecordedStatus& output) {
+	return statusHeldNode(work, held, Kind::Directory, output);
+}
+
+NativeWorkOutcome FilesystemAuthority::statusHeldNode(const NativeWorkContext& work,
+	const Object& held, Kind expected, RecordedStatus& output) {
 	if (!_state) return {-EBADF};
 	return _state->perform(work, [&]() -> NativeWorkOutcome {
 		const auto& configuration = _state->configuration;
@@ -903,7 +919,8 @@ NativeWorkOutcome FilesystemAuthority::statusHeldFile(const NativeWorkContext& w
 		NativeMetadata supplied{};
 		if (int error = held.metadata(supplied)) return {error};
 		if (supplied.mountId != _state->mountId) return {-EXDEV};
-		if (!S_ISREG(supplied.mode)) return {-EOPNOTSUPP};
+		Kind suppliedKind;
+		if (nativeKind(supplied.mode, suppliedKind) || suppliedKind != expected) return {-EOPNOTSUPP};
 		Key key;
 		uint64_t mount = 0;
 		if (int error = captureKey(held.descriptor(), configuration.volume, configuration.generation,
@@ -913,14 +930,15 @@ NativeWorkOutcome FilesystemAuthority::statusHeldFile(const NativeWorkContext& w
 		const auto* value = record(_state->snapshot, key);
 		if (found == _state->nodes.end() || !value || !value->logicalLinks) return {-ENOENT};
 		const auto& node = *found->second;
-		if (node.kind != Kind::Regular || value->metadata.kind != Kind::Regular ||
-			supplied.links != value->logicalLinks) return {-ESTALE};
+		if (node.kind != expected || value->metadata.kind != expected ||
+			!matchesHeldLinks(expected, supplied.links, *value)) return {-ESTALE};
 		Object retained;
 		if (int error = Object::pin(node.fd(), retained)) return {error};
 		NativeMetadata registered{};
 		if (int error = retained.metadata(registered)) return {error};
-		if (!sameNativeIdentity(supplied, registered) || !S_ISREG(registered.mode) ||
-			registered.links != value->logicalLinks) return {-ESTALE};
+		Kind registeredKind;
+		if (!sameNativeIdentity(supplied, registered) || nativeKind(registered.mode, registeredKind) ||
+			registeredKind != expected || !matchesHeldLinks(expected, registered.links, *value)) return {-ESTALE};
 		auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 		return observeRecordedStatus(*_state, work, node, *value, held.descriptor(), output, true);
 	});
