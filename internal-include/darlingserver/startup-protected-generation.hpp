@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+namespace DarlingServer::Filesystem { class LegacyProjectionRoot; }
+
 namespace DarlingServer {
 class Server;
 
@@ -19,6 +21,7 @@ class Server;
 class StartupProtectedGeneration {
 	Filesystem::ProtectedGeneration _generation;
 	std::shared_ptr<const Filesystem::OverlayOwnerIndex> _origins;
+	std::shared_ptr<const Filesystem::Object> _projectedLower;
 	uid_t _nativeUid = static_cast<uid_t>(-1);
 	gid_t _nativeGid = static_cast<gid_t>(-1);
 
@@ -84,7 +87,8 @@ public:
 	// Compare against the actual retained kernel overlay lower before ready.
 	int verifyLower(const Filesystem::Object& lower) const;
 	int bindOverlay(const Filesystem::Object& lower, const Filesystem::Object& merged,
-		const Filesystem::MountDomain& reference);
+		const Filesystem::MountDomain& reference, const Filesystem::LegacyProjectionRoot* publicProjection = nullptr);
+	int lowerOwner(const Filesystem::Object& held, Filesystem::GuestOwner& output) const;
 	int overlayOwner(const Filesystem::Object& held, Filesystem::GuestOwner& output) const;
 
 	explicit operator bool() const noexcept { return static_cast<bool>(_generation); }

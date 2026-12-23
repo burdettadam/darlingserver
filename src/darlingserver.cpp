@@ -64,6 +64,7 @@
 #include <darlingserver/container-enrollment.hpp>
 #include <darlingserver/startup-composefs-coordinator.hpp>
 #include <darlingserver/protected-legacy.hpp>
+#include <darlingserver/legacy-lower-projection.hpp>
 
 #ifndef DARLINGSERVER_INIT_PROCESS
 	#define DARLINGSERVER_INIT_PROCESS "/sbin/launchd"
@@ -1765,14 +1766,26 @@ int main(int argc, char** argv) {
 						DARLING_COMPOSEFS_INSTALLATION_ROOT, originalUID, originalGID, launcherGroups, composefsRequest);
 				} else {
 					DarlingServer::Filesystem::MountDomain reference;
-					if (indexed) generationError = captureOwnerReference(*startupDirectories.installedLower(), reference);
+					DarlingServer::Filesystem::LegacyProjectionRoot projection;
+					if (indexed) {
+						generationError = captureOwnerReference(*startupDirectories.installedLower(), reference);
+						// The ordinary lower is distinct from the private publisher tree.
+						// Capture its mount proof before the permanent native drop. An
+						// unavailable proof cannot authorize the separate-projection path.
+						if (!generationError) {
+							int projectionError = DarlingServer::Filesystem::LegacyProjectionRoot::capture(
+								*startupDirectories.installedLower(), projection);
+							if (projectionError) fprintf(stderr, "Protected legacy public lower proof unavailable: %s\n",
+								strerror(-projectionError));
+						}
+					}
 					if (!generationError) generationError = DarlingServer::StartupProtectedGeneration::captureAndDrop(
 						DarlingServer::ProtectedLegacy::root, DarlingServer::ProtectedLegacy::selection(),
 						originalUID, originalGID, launcherGroups, preparedGeneration);
 					if (!generationError) {
 						const auto& lower = *startupDirectories.installedLower();
 						generationError = indexed ? preparedGeneration.bindOverlay(lower,
-							*startupDirectories.assembledPrefix(), reference) : preparedGeneration.verifyLower(lower);
+							*startupDirectories.assembledPrefix(), reference, &projection) : preparedGeneration.verifyLower(lower);
 					}
 				}
 			}

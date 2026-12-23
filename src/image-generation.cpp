@@ -4,6 +4,7 @@
 #include <darlingserver/protected-installation.hpp>
 #include <darlingserver/startup-protected-generation.hpp>
 #include <darlingserver/native-generation-transition.hpp>
+#include <darlingserver/legacy-lower-projection.hpp>
 
 #include <algorithm>
 #include <array>
@@ -1769,9 +1770,12 @@ int overlayIdentity(const Filesystem::Object& object, const Filesystem::Declarat
 }
 
 int StartupProtectedGeneration::bindOverlay(const Filesystem::Object& lower, const Filesystem::Object& merged,
-	const Filesystem::MountDomain& reference) {
-	if (_origins) return -EBUSY;
-	if (int error = verifyLower(lower)) return error;
+	const Filesystem::MountDomain& reference, const Filesystem::LegacyProjectionRoot* publicProjection) {
+	if (_origins || _projectedLower) return -EBUSY;
+	const int exact = verifyLower(lower);
+	// A projection is a separate, explicitly verified input, never a blanket
+	// replacement for an identity failure or an unselected protected input.
+	if (exact && (exact != -ESTALE || !publicProjection)) return exact;
 	if (int error = Filesystem::readonlyOverlayMount(reference.root().descriptor())) return error;
 	Filesystem::NativeMetadata live{}, source{};
 	if (int error = merged.metadata(live)) return error;
@@ -1780,6 +1784,35 @@ int StartupProtectedGeneration::bindOverlay(const Filesystem::Object& lower, con
 	try {
 		auto index = std::make_shared<Filesystem::OverlayOwnerIndex>(live.mountId);
 		const auto& input = *_generation._contents;
+		std::shared_ptr<const Filesystem::Object> projected;
+		if (exact) {
+			if (int error = _generation.observeRetained()) return error;
+			std::map<std::string, std::string> aliases;
+			for (const auto& group : input.manifest.aliases)
+				for (const auto& path : group) aliases.emplace(path, group.front());
+			std::vector<Filesystem::LegacyProjectionEntry> entries;
+			entries.push_back({input.manifest.root, 0, {}, {}});
+			for (const auto& entry : input.manifest.entries) {
+				const auto& pin = input.pins.at("tree/" + entry.path);
+				Filesystem::LegacyProjectionEntry record{entry, 0, {}, {}};
+				if (entry.kind == Filesystem::GuestMetadataDeclaration::Kind::File) {
+					if (!pin.hashed || pin.observed.st_size < 0) return -ESTALE;
+					record.size = static_cast<uint64_t>(pin.observed.st_size);
+					record.digest = pin.hash;
+					auto alias = aliases.find(entry.path);
+					record.alias = alias == aliases.end() ? entry.path : alias->second;
+				}
+				entries.push_back(std::move(record));
+			}
+			// The private manifest supplies the complete graph and payloads. The
+			// actual lower and the reference overlay must each match it. Never
+			// make the private generation's own tree public or executable.
+			if (int error = publicProjection->verify(lower, entries)) return error;
+			if (int error = Filesystem::LegacyProjectionDetail::verifyContents(reference.root(), entries, 0, 0)) return error;
+			Filesystem::Object held;
+			if (int error = Filesystem::Object::pin(lower.descriptor(), held)) return error;
+			projected = std::make_shared<const Filesystem::Object>(std::move(held));
+		}
 		for (const auto& entry : input.manifest.entries) {
 			Filesystem::Object object;
 			int error = reference.openAt(reference.root(), entry.path.c_str(),
@@ -1796,15 +1829,39 @@ int StartupProtectedGeneration::bindOverlay(const Filesystem::Object& lower, con
 			if ((error = index->add(key, pin.object))) return error;
 		}
 		if (int error = _generation.observeRetained()) return error;
+		if (projected) {
+			if (int error = publicProjection->status(lower)) return error;
+			if (int error = Filesystem::readonlyOverlayMount(reference.root().descriptor())) return error;
+		}
+		_projectedLower = std::move(projected);
 		_origins = std::move(index);
 		return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
+int StartupProtectedGeneration::lowerOwner(const Filesystem::Object& held, Filesystem::GuestOwner& output) const {
+	const Filesystem::ProtectedGeneration* generation = nullptr;
+	if (int error = get(generation)) return error;
+	if (!generation) return -ENODATA;
+	if (!_projectedLower) return generation->ownerOf(held, output);
+	Filesystem::NativeMetadata root{}, current{};
+	if (int error = _projectedLower->metadata(root)) return error;
+	if (int error = held.metadata(current)) return error;
+	if (!Filesystem::sameNativeIdentity(root, current)) return -ESTALE;
+	if (int error = Filesystem::LegacyProjectionDetail::readOnlyMount(held)) return error;
+	const auto& declaration = generation->_contents->manifest.root;
+	if (int error = generation->confinementStatus()) return error;
+	output = {declaration.uid, declaration.gid};
+	return 0;
 }
 
 int StartupProtectedGeneration::overlayOwner(const Filesystem::Object& held, Filesystem::GuestOwner& output) const {
 	const Filesystem::ProtectedGeneration* generation = nullptr;
 	if (int error = get(generation)) return error;
 	if (!generation) return -ENODATA;
+	if (_projectedLower) {
+		if (int error = Filesystem::LegacyProjectionDetail::readOnlyMount(*_projectedLower)) return error;
+	}
 	if (!_origins) return generation->ownerOf(held, output);
 	Filesystem::NativeMetadata observed{};
 	if (int error = held.metadata(observed)) return error;
