@@ -834,6 +834,20 @@ static void protectionControls(const std::string& base) {
 int main(int argc, char** argv) {
 	require(argc == 2 || argc == 3 || argc == 4, "private fixture argument");
 	alarm(20);
+	if (argc == 3 && std::string(argv[2]) == "--schema-only") {
+		parserControls();
+		manifestControls();
+		std::printf("guest metadata schema: %u checks, %u failures\n", checks, failures);
+		return failures ? 1 : 0;
+	}
+	if (argc == 3 && std::string(argv[2]) == "--binding-only") {
+		bindingControls(argv[1]);
+		membershipControls(argv[1]);
+		payloadControls(argv[1]);
+		protectionControls(argv[1]);
+		std::printf("guest metadata binding: %u checks, %u failures\n", checks, failures);
+		return failures ? 1 : 0;
+	}
 	parserControls();
 	bindingControls(argv[1]);
 	manifestControls();

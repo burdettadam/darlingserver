@@ -4,6 +4,11 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 compiler=${1:-${CXX:-c++}}
 cmake=${2:-${CMAKE:-cmake}}
+selection=${3:-full}
+case "$selection" in
+    full|native) ;;
+    *) printf '%s\n' 'Expected full or native' >&2; exit 2 ;;
+esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/darling-guest-metadata.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 set -- -std=c++17 -g -O1 -Wall -Wextra -Werror -I"$root/internal-include"
@@ -14,6 +19,12 @@ fi
     "$root/src/guest-metadata.cpp" "$root/src/startup-directories.cpp" \
     "$root/src/protected-installation.cpp" "$root/src/filesystem-object.cpp" "$root/src/readable-object.cpp" \
     "$root/src/utility.cpp" -lcrypto -Wl,--wrap=pwrite -o "$work/test"
+if [ "$selection" = native ]; then
+    mkdir "$work/schema" "$work/binding"
+    "$work/test" "$work/schema" --schema-only
+    "$work/test" "$work/binding" --binding-only
+    exit 0
+fi
 mkdir "$work/fixture" "$work/producer"
 python3 -B - "$root/../../../cmake/darling_guest_metadata.cmake" "$work/producer/CMakeLists.txt" <<'PY'
 from pathlib import Path
