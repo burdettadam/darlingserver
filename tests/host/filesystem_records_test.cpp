@@ -284,6 +284,80 @@ static void directoryContinuity(const std::string& base) {
 		"post-rename error preserves complete new bytes for explicit recovery");
 }
 
+// A cooperating test actor rewrites canonical, checksummed bytes in the same
+// inode. This is not a claim that the ordinary-UID directory is trustworthy.
+class RecordRewrite final : public Faults {
+	int _directory;
+	std::vector<uint8_t> _replacement;
+public:
+	FaultPoint boundary = FaultPoint::RecordWritten;
+	bool armed = false, changed = false;
+	RecordRewrite(int directory, std::vector<uint8_t> replacement):
+		_directory(directory), _replacement(std::move(replacement)) {}
+	int at(FaultPoint point) noexcept override {
+		if (!armed || point != boundary) return 0;
+		FD file(openat(_directory, point == FaultPoint::RecordRenamed ? "records" : "records.pending",
+			O_WRONLY | O_NOFOLLOW | O_CLOEXEC));
+		if (file.fd() < 0) return -errno;
+		size_t written = 0;
+		while (written < _replacement.size()) {
+			auto count = pwrite(file.fd(), _replacement.data() + written, _replacement.size() - written, written);
+			if (count < 0 && errno == EINTR) continue;
+			if (count <= 0) return count < 0 ? -errno : -EIO;
+			written += count;
+		}
+		changed = true; return 0;
+	}
+};
+
+static void recordByteContinuity(const std::string& base) {
+	auto original = snapshot();
+	auto forged = original; forged.records[3].metadata.uid = 321;
+	std::vector<uint8_t> alternate; okay(encode(forged, alternate), "encode controlled same-inode record rewrite");
+	Fixture held(base, "record-byte-continuity"); Store store;
+	okay(Store::openAt(held.store.fd(), true, {}, store), "open byte continuity store");
+	okay(store.publish(original), "publish original canonical bytes");
+	auto native = nativeStat(held.store.fd(), "records");
+	FD writable(openat(held.store.fd(), "records", O_WRONLY | O_NOFOLLOW | O_CLOEXEC));
+	require(writable.fd() >= 0 && pwrite(writable.fd(), alternate.data(), alternate.size(), 0) ==
+		static_cast<ssize_t>(alternate.size()), "rewrite valid canonical bytes in retained inode");
+	auto after = nativeStat(held.store.fd(), "records");
+	require(native.st_ino == after.st_ino && native.st_size == after.st_size, "same inode and width");
+	Snapshot untouched; untouched.sequence = 999;
+	check(store.read(untouched) == -ESTALE && untouched.sequence == 999,
+		"retained record observation refuses a valid same-inode rewrite");
+	auto next = original; next.sequence++;
+	check(store.publish(next) == -ESTALE && !store.publicationRenamed() &&
+		nativeRead(held.store.fd(), "records") == std::string(alternate.begin(), alternate.end()),
+		"publisher refuses to overwrite the rewritten active bytes");
+
+	auto forgedNext = next; forgedNext.records[3].metadata.uid = 654;
+	okay(encode(forgedNext, alternate), "encode controlled replacement candidate");
+	for (auto boundary : {FaultPoint::RecordWritten, FaultPoint::RecordRenamed}) {
+		bool afterRename = boundary == FaultPoint::RecordRenamed;
+		Fixture fixture(base, afterRename ? "record-rewrite-after-rename" : "record-rewrite-before-rename");
+		auto rewrite = std::make_shared<RecordRewrite>(fixture.store.fd(), alternate);
+		rewrite->boundary = boundary;
+		Store guarded;
+		okay(Store::openAt(fixture.store.fd(), true, rewrite, guarded), "open rewrite-boundary store");
+		okay(guarded.publish(original), "publish initial rewrite-boundary snapshot");
+		const auto previous = nativeRead(fixture.store.fd(), "records");
+		rewrite->armed = true;
+		check(guarded.publish(next) == -ESTALE && rewrite->changed &&
+			guarded.publicationRenamed() == afterRename,
+			afterRename ? "post-rename canonical rewrite remains indeterminate" :
+				"pre-rename canonical rewrite fails exact pending-byte verification");
+		if (afterRename) {
+			check(guarded.read(untouched) == -ESTALE && untouched.sequence == 999,
+				"an indeterminate open session cannot read an unconfirmed record");
+		} else {
+			check(nativeRead(fixture.store.fd(), "records") == previous &&
+				nativeRead(fixture.store.fd(), "records.pending") == std::string(alternate.begin(), alternate.end()),
+				"wrong pending bytes remain explicit while the original active record is preserved");
+		}
+	}
+}
+
 static void ownershipRoundtrip(const std::string& base) {
 	Fixture fixture(base, "record-ownership-roundtrip");
 	auto value = snapshot();
@@ -395,7 +469,7 @@ int main(int argc, char** argv) {
 			codec(); numberedCodec(); generationCodec(); capacityCodec(argv[1]);
 		}
 		if (selection == "all" || selection == "store") {
-			publications(argv[1]); publicationMetadataDrift(argv[1]); directoryContinuity(argv[1]); ownershipRoundtrip(argv[1]); failedPublications(argv[1]);
+			publications(argv[1]); publicationMetadataDrift(argv[1]); directoryContinuity(argv[1]); recordByteContinuity(argv[1]); ownershipRoundtrip(argv[1]); failedPublications(argv[1]);
 		}
 	}
 	catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }

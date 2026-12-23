@@ -115,6 +115,14 @@ public:
 class Store {
 	FD _directory;
 	FD _current;
+	// The exact observed active bytes and native stamp, not a fresh fstat
+	// baseline on every operation. An uncertain post-rename result leaves
+	// this absent until an explicit close and reopen.
+	struct Observation {
+		struct stat native{};
+		std::array<uint8_t, 32> checksum{};
+	};
+	std::optional<Observation> _currentObservation;
 	dev_t _device = 0;
 	ino_t _inode = 0;
 	uid_t _owner = 0;
