@@ -42,3 +42,21 @@ residue; the latter reports indeterminate publication and refuses further reads
 of that open session. A reopen still depends on an independently trusted
 storage owner: these bounded observations are not an authentication mechanism,
 a protected root writer channel, or a defense against all same-UID races.
+
+## Separate native writer storage candidate
+
+ProtectedWriterStore wraps the existing record codec and store, without
+giving the guest supervisor a writer descriptor. Native startup must provision
+a distinct, exclusive nonroot UID and GID and a private 0700 directory below
+a root-controlled physical parent. The writer must run without capabilities
+or supplementary groups, with no-new-privileges and nondumpable state, in
+the explicitly pinned native user and mount namespaces. Conditions and
+directory identities are revalidated before and after storage operations;
+a failed post-rename observation requires an explicit reopen.
+
+The disposable native qualification runs the same binary as the ordinary
+guest account and a separately confined writer, checks writable parent and
+namespace-pin refusals, and publishes/reloads records across independent
+writer processes. No host accounts are created. This boundary is not a
+production provisioning service, a guest request authentication channel, or
+an activation of guest ownership or privileged execution.
