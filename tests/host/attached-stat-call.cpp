@@ -23,6 +23,35 @@ using namespace DarlingServer;
 using namespace DarlingServer::Filesystem;
 
 namespace {
+#ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
+int checkHeldDirectory(FilesystemAuthority& authority, const Records::Metadata& expected,
+	int nativeDirectory, int unregisteredDirectory, int foreignDirectory) {
+	Object held, unregistered, foreign;
+	if (int error = Object::pin(nativeDirectory, held)) return error;
+	if (int error = Object::pin(unregisteredDirectory, unregistered)) return error;
+	if (int error = Object::pin(foreignDirectory, foreign)) return error;
+	RecordedReference registered;
+	if (int error = authority.root(registered)) return error;
+	RecordedStatus named{}, observed{};
+	if (int error = authority.status(registered, named)) return error;
+	if (int error = authority.statusHeldDirectory(NativeWorkContext(), held, observed).error) return error;
+	if (observed.metadata.kind != Records::Kind::Directory || observed.metadata.uid != expected.uid ||
+		observed.metadata.gid != expected.gid || observed.metadata.mode != expected.mode ||
+		named.metadata.kind != observed.metadata.kind || named.metadata.uid != observed.metadata.uid ||
+		named.metadata.gid != observed.metadata.gid || named.metadata.mode != observed.metadata.mode ||
+		observed.logicalLinks < 2 || observed.logicalLinks != named.logicalLinks ||
+		!(observed.key == named.key) || !observed.writableFileNumber ||
+		observed.writableFileNumber != named.writableFileNumber) return -ESTALE;
+
+	observed.nativeSize = UINT64_MAX;
+	if (authority.statusHeldDirectory(NativeWorkContext(), unregistered, observed).error != -ENOENT ||
+		observed.nativeSize != UINT64_MAX ||
+		authority.statusHeldDirectory(NativeWorkContext(), foreign, observed).error != -EXDEV ||
+		observed.nativeSize != UINT64_MAX) return -EIO;
+	return 0;
+}
+#endif
+
 int fixture(PathContext& context, bool resume) {
 	constexpr int directory = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
 #ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
@@ -148,6 +177,10 @@ int fixture(PathContext& context, bool resume) {
 		if (int error = resumeDeclaredDevelopment(root.fd(), stage.fd(), store.fd(), volume,
 			expected, input, pins, authority)) return error;
 	}
+#ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
+	if (int error = checkHeldDirectory(authority, expected.seeds.front().metadata,
+		root.fd(), stage.fd(), opt.fd())) return error;
+#endif
 	return PathContext::create(authority, context);
 }
 }
