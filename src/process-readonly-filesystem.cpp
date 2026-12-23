@@ -105,7 +105,8 @@ int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& threa
 	if (peer == FilesystemPeer::DevelopmentStat || peer == FilesystemPeer::PublicStatFixture) {
 		capabilities = DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT;
 		if (peer == FilesystemPeer::PublicStatFixture)
-			capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH;
+			capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH |
+				DSERVER_READONLY_FILESYSTEM_CAP_WRITABLE_FIXTURE_FSTAT;
 		return 0;
 	}
 	if (peer == FilesystemPeer::Managed) {
@@ -714,7 +715,25 @@ int Process::legacyHeldOwner(const std::shared_ptr<Thread>& thread, const Startu
 }
 
 int Process::readonlyFilesystemDescriptorStat(const std::shared_ptr<Thread>& thread, int descriptor,
-	darling_recorded_path_stat& output) {
+	darling_recorded_path_stat& output, [[maybe_unused]] const StartupFilesystem* startup) {
+#ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
+	if (startup) {
+		FilesystemPeer peer;
+		if (int error = _filesystemPeer(thread, *startup, peer)) return error;
+		if (peer == FilesystemPeer::PublicStatFixture) {
+			ProcessOperation selected;
+			if (int error = _selectDevelopmentFilesystem(thread, nullptr, selected)) return error;
+			if (!selected.session->publicStatFixture.matches(eternalID(), selected.threadIdentity,
+				selected.execSequence, selected.imageSequence)) return -ESTALE;
+			Object held;
+			if (int error = Object::pin(descriptor, held)) return error;
+			RecordedStatus record;
+			auto observed = selected.session->authority.statusHeldFile(NativeWorkContext(), held, record);
+			if (!observed.succeeded()) return observed.error;
+			return _projectDevelopmentStatus(selected, record, output);
+		}
+	}
+#endif
 	ProcessOperation operation; FD captured;
 	if (int error = _selectReadonlyFilesystemNode(thread, descriptor, captured, operation)) return error;
 	if (operation.nativePipe) return -EOPNOTSUPP;

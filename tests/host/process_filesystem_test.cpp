@@ -1534,8 +1534,15 @@ void writableObservation(const std::string& base, ComponentVolume config) {
 	constexpr char publicPath[] = "/opt/darling-ownership-contracts/writable-stat-fixture/data/renamed";
 	reader.markPublicStatFixture(next, reader.eternalID());
 	check(reader.readonlyFilesystemCapabilities(next, legacy, caps) == 0 &&
-		caps == (DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT | DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH),
-		"marked fixture negotiates only the development stat and public pathname stat capabilities");
+		caps == (DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT |
+			DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH | DSERVER_READONLY_FILESYSTEM_CAP_WRITABLE_FIXTURE_FSTAT),
+		"marked fixture negotiates only the selected stat capabilities");
+	FD nativeAlias(openat(f.root.fd(), "renamed", O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+	okay(reader.readonlyFilesystemDescriptorStat(next, nativeAlias.fd(), named, &legacy),
+		"marked fixture accepts the registered native alias for reporting");
+	check(named.fields.uid == 0 && named.fields.gid == 0 && named.fields.inode == held.fields.inode &&
+		named.fields.size == held.fields.size && named.fields.links == held.fields.links,
+		"descriptor stat observes the declared owner and recorded identity");
 	for (auto final : {PathFinalSymlink::Follow, PathFinalSymlink::Retain}) {
 		okay(reader.readonlyFilesystemPathStatDispatch(next, legacy, publicPath, final, route, named),
 			"marked fixture publishes public pathname metadata");
@@ -1556,6 +1563,8 @@ void writableObservation(const std::string& base, ComponentVolume config) {
 		route == ReadonlyDescriptorDisposition::Native && named.fields.size == 999,
 		"neighboring scope, unlisted objects and CWD requests preserve output on refusal");
 	reader.markPublicStatFixture(next, reader.eternalID(), 1);
+	check(reader.readonlyFilesystemDescriptorStat(next, nativeAlias.fd(), named, &legacy) != 0 &&
+		named.fields.size == 999, "a stale stat fixture cannot publish descriptor metadata");
 	check(reader.readonlyFilesystemPathStatDispatch(next, legacy, publicPath, PathFinalSymlink::Follow, route, named)
 		== -EOPNOTSUPP && route == ReadonlyDescriptorDisposition::Native && named.fields.size == 999,
 		"a different image epoch cannot use the public fixture");

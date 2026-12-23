@@ -314,7 +314,8 @@ public:
         return readonlyFilesystemRegularStat(thread, directory, output.fields);
     }
     int readonlyFilesystemDescriptorStat(const std::shared_ptr<Thread>& thread, int descriptor,
-            darling_recorded_path_stat& output) {
+            darling_recorded_path_stat& output, const StartupFilesystem* startup) {
+        if (startup != &Server::sharedInstance().startupFilesystem()) return -EINVAL;
         output.kind = kind;
         return readonlyFilesystemRegularStat(thread, descriptor, output.fields);
     }

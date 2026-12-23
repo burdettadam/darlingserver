@@ -791,7 +791,7 @@ namespace DarlingServer {
 		int legacyHeldOwner(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup,
 			int descriptor, uint32_t& bound, uint32_t& uid, uint32_t& gid);
 		int readonlyFilesystemDescriptorStat(const std::shared_ptr<Thread>& thread, int descriptor,
-			darling_recorded_path_stat& output);
+			darling_recorded_path_stat& output, const StartupFilesystem* startup = nullptr);
 		int readonlyFilesystemDescriptorCwd(const std::shared_ptr<Thread>& thread, int descriptor, uint32_t operation);
 		int readonlyFilesystemDescriptorPath(const std::shared_ptr<Thread>& thread, int descriptor,
 			uint32_t capacity, std::string& output);

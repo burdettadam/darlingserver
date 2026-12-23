@@ -1785,7 +1785,8 @@ void DarlingServer::Call::ReadonlyFilesystemDescriptorStat::processCall() {
 	try {
 		if (auto thread = _thread.lock()) {
 			if (auto process = thread->process())
-				code = process->readonlyFilesystemDescriptorStat(thread, _body.descriptor, selected);
+				code = process->readonlyFilesystemDescriptorStat(thread, _body.descriptor, selected,
+					&Server::sharedInstance().startupFilesystem());
 		}
 		if (code == 0 && (!darling_recorded_path_stat_valid_transport(&selected) ||
 			(selected.kind != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR && selected.kind != DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY)))
