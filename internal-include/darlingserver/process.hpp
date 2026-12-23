@@ -352,6 +352,10 @@ namespace DarlingServer {
 			// separate post-install observation; neither is restricted authority.
 			std::shared_ptr<const ExecStandardPlan> standardPlan;
 			std::shared_ptr<const ExecStandardConfirmation> standardConfirmation;
+			// Restricted replacement must retire the exact predecessor's IPC
+			// space before credential publication; this receipt does not prove
+			// retirement of in-flight native observers or descriptor disposition.
+			bool predecessorIPCRetired = false;
 			bool startupAdmitted = false;
 		};
 		// One unconsumed sealed source issued by this selected Process. A new

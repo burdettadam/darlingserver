@@ -83,3 +83,33 @@ across separately created processes. These are component joins, not an
 activation of the general guest overlay access path: trusted production
 provisioning, protection of the data namespace and guest request binding
 remain distinct. No ordinary startup or restricted execution gate is relaxed.
+
+## Native startup writer and private writable roots
+
+StartupRecordWriter supplies a single-threaded native root bootstrap after
+the waiting guest has been cloned. It retains the exact authority and writer
+pidfds, isolates the writer child to three startup descriptors before dropping
+all native IDs, and waits for the actual channel's peer/store-ready receipt.
+Only the same permanently ordinary, nondumpable, no-new-privileges parent
+can consume the private channel; early adoption refuses and retires it.
+The configured writer identity and physical store remain administrator
+provisioned (not selected by guest RPC or the user-controlled prefix).
+
+StartupWritableRoots retains exact data/stage sibling directory pins from a
+root-only physical parent before that drop. It verifies the protected ext
+filesystem and unmapped mount, refuses writable/unprotected parents, and
+after the drop requires actual denial of native search on the parent. The
+typed authority join uses this exact root-captured sibling proof instead of
+walking '..' through an intentionally inaccessible directory. The ordinary
+ancestry checks remain unchanged; the proof is checked before operations
+and around publication and close. The existing independent complete
+inventory and record graph validations still control every seed/resume.
+This captures a private backing substrate, not a public mount or a proof
+against arbitrary administrator-created alternative mount aliases.
+
+The native hosted test drives the complete coordinator, real native IDs,
+root-private data/stage, actual shared hard links, a protected writer-backed
+mutation and successful close/restart; it also checks that native pathname
+traversal is denied and the backing owner is unchanged. Local compilation
+does not qualify the native root test. Neither the selected runtime mount
+registry nor general guest overlay path dispatch uses this substrate yet.

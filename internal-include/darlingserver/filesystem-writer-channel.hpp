@@ -32,7 +32,10 @@ public:
 	static int adopt(FD endpoint, FD peerLifetime, const WriterPeer& peer, WriterChannel& output);
 	// Runs in the separately confined writer process, never on a guest-facing
 	// worker. An invalid peer, invalid packet or uncertain I/O retires the channel.
-	static int serve(FD endpoint, FD peerLifetime, const WriterPeer& peer, ProtectedWriterStore& store, bool fresh);
+	// Optional private startup pipe is consumed only after peer and store
+	// readiness checks; no guest-facing request can set it.
+	static int serve(FD endpoint, FD peerLifetime, const WriterPeer& peer, ProtectedWriterStore& store,
+		bool fresh, FD* startupReady = nullptr);
 	int read(Snapshot& output) override;
 	int publish(const Snapshot& snapshot) override;
 	bool publicationRenamed() const noexcept override { return _renamed; }

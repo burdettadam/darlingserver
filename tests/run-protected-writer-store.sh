@@ -48,18 +48,29 @@ echo "PASS: actual native guest cannot read or modify independently persisted wr
 # credentials-enabled channels and the coordinator's retained peer pidfds.
 "${CXX:-c++}" -std=c++17 -g -O1 -Wall -Wextra -Werror -I"$root/internal-include" -I"$root/include" -pthread \
     "$here/host/protected_writer_channel_test.cpp" "$root/src/filesystem-writer-channel.cpp" \
+    "$root/src/startup-record-writer.cpp" "$root/src/startup-writable-roots.cpp" \
     "$root/src/filesystem-writer-authority.cpp" "$root/src/filesystem-authority.cpp" "$root/src/readable-object.cpp" \
     "$root/src/filesystem-protected-writer.cpp" "$root/src/filesystem-records.cpp" \
     "$root/src/filesystem-object.cpp" "$root/src/protected-installation.cpp" "$root/src/utility.cpp" \
     -lcrypto -o "$work/channel-test"
 sudo -n install -m 0555 -o 0 -g 0 "$work/channel-test" "$native/channel-test"
 sudo -n install -d -m 0700 -o "$writer" -g "$writer" "$native/channel-store"
-sudo -n install -d -m 0700 -o "$writer" -g "$writer" "$native/authority-store"
+sudo -n install -d -m 0700 -o "$writer" -g "$writer" "$native/authority-store" "$native/bootstrap-store" "$native/bootstrap-refusal"
 sudo -n install -d -m 0700 -o "$(id -u)" -g "$(id -g)" "$native/authority-root" "$native/authority-stage"
 install -m 0644 /dev/null "$native/authority-root/file"
 ln "$native/authority-root/file" "$native/authority-root/alias"
+sudo -n install -d -m 0700 -o 0 -g 0 "$native/private-data"
+sudo -n install -d -m 0700 -o "$(id -u)" -g "$(id -g)" "$native/private-data/data" "$native/private-data/stage"
+sudo -n install -m 0644 -o "$(id -u)" -g "$(id -g)" /dev/null "$native/private-data/data/file"
+sudo -n ln "$native/private-data/data/file" "$native/private-data/data/alias"
+[[ ! -x "$native/private-data" ]]
+
 sudo -n timeout 60s "$native/channel-test" "$native" "$writer" "$writer" "$(id -u)" "$(id -g)" "$userDev" "$userIno"
 [[ $(sudo -n stat -c '%u:%g:%a' "$native/channel-store/records") == "$writer:$writer:600" ]]
 [[ ! -r "$native/channel-store/records" && ! -w "$native/channel-store" ]]
 [[ $(sudo -n stat -c '%u:%g:%a' "$native/authority-store/records") == "$writer:$writer:600" ]]
 [[ ! -r "$native/authority-store/records" && ! -w "$native/authority-store" ]]
+[[ $(sudo -n stat -c '%u:%g:%a' "$native/bootstrap-store/records") == "$writer:$writer:600" ]]
+[[ ! -r "$native/bootstrap-store/records" && ! -w "$native/bootstrap-store" ]]
+! sudo -n test -e "$native/bootstrap-refusal/records"
+[[ $(sudo -n stat -c '%u:%g' "$native/private-data/data/alias") == "$(id -u):$(id -g)" ]]

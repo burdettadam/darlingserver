@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/filesystem-writer-channel.hpp>
+#include <darlingserver/startup-record-writer.hpp>
+#include <darlingserver/startup-writable-roots.hpp>
 #include <darlingserver/filesystem-authority.hpp>
 #include <cerrno>
 #include <cstdio>
@@ -60,16 +62,23 @@ static void waitChild(pid_t pid, int expected) {
 		"child exits with expected status", status);
 }
 static void joinAuthority(const std::string& parent, const WriterIdentity& id, bool fresh,
-	std::unique_ptr<WriterChannel> channel) {
-	FD data(open((parent+"/authority-root").c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)),
-		stage(open((parent+"/authority-stage").c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
-	require(data.fd()>=0 && stage.fd()>=0,"authority holds actual data and staging roots");
+	std::unique_ptr<WriterChannel> channel, std::shared_ptr<const StartupWritableRoots> privateRoots = {}) {
+	FD data,stage;
 	WritableObjectPins pins;
-	for (const char* name : {"", "file", "alias"}) {
-		FD source(openat(data.fd(),*name?name:".",O_PATH|O_NOFOLLOW|O_CLOEXEC));
-		auto object=std::make_shared<Object>();
-		require(source.fd()>=0 && !Object::pin(source.fd(),*object),"retain actual tree member");
-		pins.emplace(name,std::move(object));
+	if (privateRoots) {
+		require(open((parent+"/private-data/data").c_str(),O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)<0 && errno==EACCES,
+			"ordinary native identity cannot traverse protected data parent by pathname");
+		require(!privateRoots->pin({"","file","alias"},pins),"root-captured private siblings supply exact pinned inventory");
+	} else {
+		data=FD(open((parent+"/authority-root").c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+		stage=FD(open((parent+"/authority-stage").c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+		require(data.fd()>=0 && stage.fd()>=0,"authority holds actual data and staging roots");
+		for (const char* name : {"", "file", "alias"}) {
+			FD source(openat(data.fd(),*name?name:".",O_PATH|O_NOFOLLOW|O_CLOEXEC));
+			auto object=std::make_shared<Object>();
+			require(source.fd()>=0 && !Object::pin(source.fd(),*object),"retain actual tree member");
+			pins.emplace(name,std::move(object));
+		}
 	}
 	ComponentVolume volume{};
 	volume.volume[0]=0x41; volume.generation[0]=0x42;
@@ -80,7 +89,9 @@ static void joinAuthority(const std::string& parent, const WriterIdentity& id, b
 	std::vector<ExplicitSeed> declarations={{"",{Kind::Directory,0,0,0755,1}},
 		{"file",{Kind::Regular,0,0,0644,1}},{"alias",{Kind::Regular,0,0,0644,1}}};
 	FilesystemAuthority authority;
-	int err=fresh?FilesystemAuthority::seedProtectedWritable(data.fd(),stage.fd(),std::move(channel),volume,declarations,pins,authority):
+	int err=privateRoots ?
+		FilesystemAuthority::joinStartupWritable(privateRoots,std::move(channel),volume,fresh?&declarations:nullptr,pins,authority) :
+		fresh?FilesystemAuthority::seedProtectedWritable(data.fd(),stage.fd(),std::move(channel),volume,declarations,pins,authority):
 		FilesystemAuthority::resumeProtectedWritable(data.fd(),stage.fd(),std::move(channel),volume,pins,authority);
 	require(!err,"validated writable authority joins authenticated record backend",err);
 	OperationCredentials root{0,0,0,0,{},0022}, ordinary{501,501,501,501,{},0022};
@@ -98,7 +109,7 @@ static void joinAuthority(const std::string& parent, const WriterIdentity& id, b
 			"all aliases observe the one published guest ownership record");
 	}
 	struct stat native{};
-	require(!fstatat(data.fd(),"alias",&native,AT_SYMLINK_NOFOLLOW) && native.st_uid==id.guestUid,
+	if (!privateRoots) require(!fstatat(data.fd(),"alias",&native,AT_SYMLINK_NOFOLLOW) && native.st_uid==id.guestUid,
 		"recorded ownership never changes native backing owner");
 	rootRef.reset(); file.reset(); alias.reset();
 	err=authority.close();
@@ -169,6 +180,63 @@ static void session(const std::string& parent, const WriterIdentity& id, bool fr
 	bootstrapSend(bootParent.fd(),writerPid,writerLife.fd()); bootParent=FD();
 	waitChild(client,0); waitChild(writerPid,0);
 }
+// Exercise the actual native startup parent after a guest has already
+// been forked: it provisions only its own writer, permanently drops, and
+// uses the same private channel join as the normal authority component.
+static void nativeStartupSession(const std::string& parent, const WriterIdentity& id, bool fresh) {
+	pid_t server = fork(); require(server >= 0, "fork single-threaded native startup parent");
+	if (!server) {
+		// The production caller joins after its waiting guest was cloned.
+		// Simulate a previously inherited privileged fd at a high number.
+		FD inherited(open("/dev/null", O_RDONLY | O_CLOEXEC));
+		FD high(fcntl(inherited.fd(), F_DUPFD_CLOEXEC, 100));
+		require(high.fd() >= 100, "startup parent owns unrelated high descriptor");
+		std::shared_ptr<const StartupWritableRoots> roots;
+		int err=StartupWritableRoots::capture((parent+"/private-data").c_str(),id.guestUid,id.guestGid,roots);
+		require(!err && roots,"native root startup captures inaccessible data and staging siblings",err);
+		StartupRecordWriter startup;
+		err = StartupRecordWriter::launch(parent.c_str(), "bootstrap-store",
+			id.writerUid,id.writerGid,id.guestUid,id.guestGid,fresh,startup);
+		require(!err && startup.pending(), "actual root startup launched isolated writer", err);
+		require(StartupRecordWriter::launch(parent.c_str(), "bootstrap-store",
+			id.writerUid,id.writerGid,id.guestUid,id.guestGid,fresh,startup) == -EBUSY,
+			"startup cannot replace a pending writer");
+		require(fcntl(high.fd(), F_GETFD) >= 0, "writer isolation never closes parent descriptor");
+		drop(id.guestUid,id.guestGid);
+		std::unique_ptr<WriterChannel> channel;
+		err = startup.take(channel);
+		require(!err && channel && !startup.pending(), "same permanently dropped parent consumes startup writer",err);
+		std::unique_ptr<WriterChannel> repeated;
+		require(startup.take(repeated) == -ENOENT && !repeated, "startup writer handoff is single-use");
+		joinAuthority(parent,id,fresh,std::move(channel),std::move(roots));
+		int status=0;
+		require(waitpid(-1,&status,0)>0 && WIFEXITED(status) && WEXITSTATUS(status)==0,
+			"startup writer exits with its clean authority",status);
+		_exit(0);
+	}
+	waitChild(server,0);
+}
+static void nativeStartupRefusals(const std::string& parent, const WriterIdentity& id) {
+	StartupRecordWriter startup;
+	std::shared_ptr<const StartupWritableRoots> rejected;
+	require(StartupWritableRoots::capture(parent.c_str(),id.guestUid,id.guestGid,rejected)==-EPERM && !rejected,
+		"publicly searchable native parent cannot prove protected writable roots");
+	require(StartupRecordWriter::launch(parent.c_str(),"bootstrap-refusal",
+		id.guestUid,id.guestGid,id.guestUid,id.guestGid,true,startup)==-EINVAL && !startup.pending(),
+		"native startup rejects shared writer identity");
+	require(StartupRecordWriter::launch(parent.c_str(),"missing-store",
+		id.writerUid,id.writerGid,id.guestUid,id.guestGid,true,startup)<0 && !startup.pending(),
+		"native startup fails closed when writer store cannot be opened");
+	int err=StartupRecordWriter::launch(parent.c_str(),"bootstrap-refusal",
+		id.writerUid,id.writerGid,id.guestUid,id.guestGid,true,startup);
+	require(!err && startup.pending(),"native startup prepares a writer before drop",err);
+	std::unique_ptr<WriterChannel> channel;
+	require(startup.take(channel)==-EPERM && !channel && !startup.pending(),
+		"root parent cannot adopt writer before permanent ordinary drop");
+	int status=0;
+	require(waitpid(-1,&status,0)>0 && WIFEXITED(status) && WEXITSTATUS(status)==0,
+		"refused adoption retires writer without mutation",status);
+}
 int main(int argc, char** argv) {
 	setvbuf(stdout,nullptr,_IONBF,0);
 	if (argc!=8 || geteuid()!=0) return 64;
@@ -183,6 +251,9 @@ int main(int argc, char** argv) {
 	session(argv[1],id,false);
 	session(argv[1],id,true,true);
 	session(argv[1],id,false,true);
+	nativeStartupRefusals(argv[1],id);
+	nativeStartupSession(argv[1],id,true);
+	nativeStartupSession(argv[1],id,false);
 	// Validate final persistent value through a new independently confined
 	// writer, not by reading the private record bytes as native root.
 	pid_t child=fork(); require(child>=0,"fork verification writer");

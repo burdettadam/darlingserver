@@ -19,6 +19,7 @@ class PublishedGeneration;
 class ErofsGeneration;
 class ComposefsGeneration;
 class Object;
+class StartupWritableRoots;
 class ReadableObject;
 
 // Size and SHA-256 retained from the authenticated immutable generation's
@@ -209,6 +210,9 @@ class FilesystemAuthority {
 		const WritableObjectPins& pins, FilesystemAuthority& output);
 	static int resumeProtectedBackend(int root, int stage, std::unique_ptr<Records::Backend> writer,
 		const ComponentVolume& volume, const WritableObjectPins& pins, FilesystemAuthority& output);
+	static int joinStartupBackend(int data, int stage, std::unique_ptr<Records::Backend> writer,
+		const ComponentVolume& volume, const std::vector<ExplicitSeed>* seed, const WritableObjectPins& pins,
+		std::function<int(int,int)> rootProof, FilesystemAuthority& output);
 public:
 	FilesystemAuthority() = default;
 	// Selecting writable reporting requires complete object pins on both
@@ -232,6 +236,13 @@ public:
 	static int resumeProtectedWritable(int borrowedRoot, int borrowedPrivateStage,
 		std::unique_ptr<Records::WriterChannel> writer, const ComponentVolume& volume,
 		const WritableObjectPins& pins, FilesystemAuthority& output);
+	// Typed startup join: the root-only parent is not searchable after
+	// the native drop, so only its root-captured sibling proof may replace
+	// the ordinary descriptor ancestry walk. No direct guest route is opened.
+	static int joinStartupWritable(std::shared_ptr<const StartupWritableRoots> roots,
+		std::unique_ptr<Records::WriterChannel> writer, const ComponentVolume& volume,
+		const std::vector<ExplicitSeed>* seed, const WritableObjectPins& pins,
+		FilesystemAuthority& output);
 	// Read-only development join. The exact root and declarations
 	// come from one retained published input; no alternate root is accepted.
 	// A production generation cannot use these routes. Resume requires a clean

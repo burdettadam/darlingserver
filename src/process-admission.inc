@@ -85,6 +85,11 @@ int DarlingServer::Process::_selectedExecCompletionStatusLocked(ExecAttemptID at
 		!selected->executable || selected->executable->source() != _activeExecImage ||
 		!selected->credentialPlan) return -ESTALE;
 	if (!selected->startupAdmitted || !selected->admittedStandardDescriptors) return -EPROTO;
+	// Never claim restricted completion before the exact old task IPC
+	// space is retired. This is necessary, not sufficient: the remaining
+	// native observer and standard-slot admission guards are unchanged.
+	if (selected->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id &&
+		!selected->predecessorIPCRetired) return -EPROTO;
 	if (int error = _selectedExecStartupStatusLocked(*selected)) return error;
 	if (!selected->admittedStandardDescriptors->matches(selected->session, eternalID(),
 		selected->session->attachment, _execImageSequence, attempt)) return -ESTALE;

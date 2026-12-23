@@ -296,6 +296,10 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 	std::unique_ptr<Backend> protectedWriter;
 	Backend& backing() { return protectedWriter ? *protectedWriter : store; }
 	FD rootDirectory, stagingDirectory;
+	std::function<int(int,int)> privateRootProof;
+	int checkPrivateRoots() const {
+		return privateRootProof ? privateRootProof(rootDirectory.fd(), stagingDirectory.fd()) : 0;
+	}
 	uint64_t mountId = 0;
 	Nodes nodes;
 	// Nonempty only for typed published-generation construction/resume.
@@ -320,6 +324,7 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 		mutating = false;
 		try {
 			auto outcome = work.checkpoint(); if (!outcome.succeeded()) return completed(outcome);
+			if (int error = checkPrivateRoots()) return completed({poison(error)});
 			if (immutableConfinement) {
 				int error = immutableConfinement();
 				if (error) return completed({poison(error)});
@@ -564,7 +569,9 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 	}
 	int commit(Snapshot& next) {
 		int error = backing().fault(FaultPoint::AfterNativeMutation); if (error) return error;
+		if (int status = checkPrivateRoots()) return poison(status);
 		account(next); error = backing().publish(next); if (error) return error;
+		if (int status = checkPrivateRoots()) return poison(status);
 		snapshot = std::move(next); return 0;
 	}
 };
@@ -579,11 +586,13 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 	bool fresh, const std::vector<ExplicitSeed>* seeds, std::shared_ptr<Faults> faults, std::shared_ptr<AuthorityState>& output,
 	const DevelopmentGenerationDigest* binding = nullptr,
 	std::function<int(std::vector<Key>&, std::vector<std::shared_ptr<const Object>>&)> captureImagePins = {}, std::function<int()> revalidate = {},
-	const WritableObjectPins* writablePins = nullptr, std::unique_ptr<Backend> writer = {}) {
+	const WritableObjectPins* writablePins = nullptr, std::unique_ptr<Backend> writer = {},
+	std::function<int(int,int)> privateRootProof = {}) {
 	try {
 		if (!validNativeHandleProfile(configuration.handleProfile) ||
 			(configuration.readOnly && configuration.writableFileNumbers)) return -EINVAL;
 		if (writablePins && !configuration.writableReporting) return -EINVAL;
+		if (privateRootProof && !writer) return -EINVAL;
 		if (writer && (store != -1 || faults || binding || configuration.readOnly ||
 			!configuration.writableReporting || !writablePins)) return -EINVAL;
 		if ((fresh && !seeds) || (binding && (!seeds || !configuration.readOnly || !captureImagePins || !revalidate)) ||
@@ -591,6 +600,7 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 		if (!getuid() || getuid() != geteuid() || !getgid() || getgid() != getegid()) return -EPERM;
 		auto state = std::make_shared<AuthorityState>(); state->configuration = configuration;
 		state->protectedWriter = std::move(writer);
+		state->privateRootProof = std::move(privateRootProof);
 		if (configuration.writableReporting) {
 			const auto& selection = *configuration.writableReporting;
 			if (!configuration.writableFileNumbers || !selection.valid()) return -EINVAL;
@@ -602,7 +612,9 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 		if (state->revalidateImage) { int error = state->revalidateImage(); if (error) return error; }
 		int error = privateDirectory(root, state->rootDirectory); if (error) return error;
 		error = privateDirectory(stage, state->stagingDirectory); if (error) return error;
-		error = distinctDirectories(state->rootDirectory.fd(), state->stagingDirectory.fd(), store, bool(state->protectedWriter)); if (error) return error;
+		error = state->privateRootProof ? state->checkPrivateRoots() :
+			distinctDirectories(state->rootDirectory.fd(), state->stagingDirectory.fd(), store, bool(state->protectedWriter));
+		if (error) return error;
 		std::vector<std::string> staged; error = names(state->stagingDirectory.fd(), staged); if (error) return error;
 		if (!staged.empty()) return -EUCLEAN;
 		// A persisted profile is a constraint on an explicit request, never an
@@ -698,7 +710,9 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 		// A persisted active session encloses every operation. Restart requires a
 		// later successful orderly-close checkpoint, even if no operation ran.
 		if (state->revalidateImage) { error = state->revalidateImage(); if (error) return error; }
+		if (int status = state->checkPrivateRoots()) return status;
 		error = state->backing().publish(state->snapshot); if (error) return error;
+		if (int status = state->checkPrivateRoots()) return status;
 		// A change after publication must not expose authority. Leave the active
 		// checkpoint in place: generic resume refuses it, and no cleanup guesses
 		// remove a caller-owned record file after the publication boundary.
@@ -798,6 +812,17 @@ int FilesystemAuthority::resumeProtectedBackend(int root, int stage, std::unique
 	if (output._state && output._state->phase != ComponentState::Closed) return -EBUSY;
 	std::shared_ptr<AuthorityState> state;
 	int error = construct(root, stage, -1, volume, false, nullptr, {}, state, nullptr, {}, {}, &pins, std::move(writer));
+	if (!error) output._state = std::move(state);
+	return error;
+}
+int FilesystemAuthority::joinStartupBackend(int data, int stage, std::unique_ptr<Records::Backend> writer,
+	const ComponentVolume& volume, const std::vector<ExplicitSeed>* seed, const WritableObjectPins& pins,
+	std::function<int(int,int)> rootProof, FilesystemAuthority& output) {
+	if (!writer || !rootProof) return -EINVAL;
+	if (output._state && output._state->phase != ComponentState::Closed) return -EBUSY;
+	std::shared_ptr<AuthorityState> state;
+	int error = construct(data, stage, -1, volume, seed != nullptr, seed, {}, state,
+		nullptr, {}, {}, &pins, std::move(writer), std::move(rootProof));
 	if (!error) output._state = std::move(state);
 	return error;
 }
@@ -1690,6 +1715,7 @@ int FilesystemAuthority::close() {
 		std::vector<std::string> staged; error = names(_state->stagingDirectory.fd(), staged); if (error) return _state->poison(error);
 		if (!staged.empty()) return _state->poison(-EUCLEAN);
 		if (_state->revalidateImage) { error = _state->revalidateImage(); if (error) return _state->poison(error); }
+		if (int status = _state->checkPrivateRoots()) return _state->poison(status);
 		next.clean = true; _state->mutating = true;
 		error = _state->backing().publish(next);
 		if (error) {
@@ -1699,6 +1725,7 @@ int FilesystemAuthority::close() {
 		// Record replacement has happened even if the following verification
 		// throws (for example, while allocating its complete namespace scan).
 		_state->closeState = CloseStatus::IndeterminateAfterRename;
+		if (int status = _state->checkPrivateRoots()) return _state->poison(status);
 		if (_state->revalidateImage) {
 			error = _state->revalidateImage();
 			if (error) return _state->poison(error);
@@ -1707,7 +1734,7 @@ int FilesystemAuthority::close() {
 		_state->snapshot = std::move(next); _state->phase = ComponentState::Closed;
 		_state->guestNamespaceReservation = FD();
 		_state->nodes.clear(); _state->rootDirectory = FD(); _state->stagingDirectory = FD(); _state->store = Store(); _state->protectedWriter.reset();
-		_state->imagePins.clear(); _state->revalidateImage = {};
+		_state->imagePins.clear(); _state->revalidateImage = {}; _state->privateRootProof = {};
 		return 0;
 	});
 }

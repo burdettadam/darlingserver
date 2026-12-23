@@ -399,6 +399,13 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	threadLock.unlock();
 	lock.unlock();
 
+	// Old Mach send rights can keep the predecessor alive after its owning
+	// Process reference is swapped. A restricted candidate cannot wait for
+	// last-reference destruction to disable the old IPC space. This is the
+	// same native operation used on process death, while the exact old task
+	// is still pinned and neither the Process nor Thread lock is held.
+	if (restrictedReplacement) dtape_task_dying(retainedTask.get());
+
 	interruptExit.reset();
 	interruptEnter.reset();
 	reply.reset();
@@ -415,6 +422,13 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 			_pidfd != memoryLifetime || !replacementMemory ||
 			!replacementMemory->matches(processIdentity, _execImageSequence)) return -ESTALE;
 		_imageMemory = std::move(replacementMemory);
+	}
+	if (restrictedReplacement) {
+		if (!_activeSelectedExec || _activeSelectedExec->attempt != attempt ||
+			!_activeSelectedExec->credentialPlan ||
+			_activeSelectedExec->credentialPlan->policy != dtape_exec_credential_policy_trusted_set_id)
+			return -ESTALE;
+		_activeSelectedExec->predecessorIPCRetired = true;
 	}
 	_execReplacementReady = true;
 	lock.unlock();

@@ -111,3 +111,13 @@ ordinary inheritance, unchanged pre-exec credentials/taint, and refusal of a
 different process or kernel task. This is **candidate observer exclusion**,
 not retirement of the old task's ports or authorization of privileged
 credentials. The restricted admission and completion guards remain unchanged.
+
+Restricted replacement now invokes the existing native task-death IPC
+retirement on the exact retained predecessor after swapping the new
+candidate, outside Process/Thread locks and before publishing readiness.
+The selected attempt records this IPC-space retirement, and restricted
+completion requires its receipt. Ordinary replacement does not take this
+path. This is not a proof that outstanding native observers have all
+retired or that authoritative standard-descriptor disposition is complete;
+the ordinary-only admission guards remain in effect. The host fixture
+checks ordinary replacement never executes the restricted retirement.

@@ -106,6 +106,7 @@ struct dtape_task_t {
     dtape_credentials_t ids;
     bool tainted = true, blocked = false, locked = false;
     unsigned ordinaryExecCommits = 0, planned = 0, waits = 0, retains = 0, releases = 0;
+    unsigned ipcRetirements = 0;
 };
 struct dtape_thread_t { unsigned retains = 0, releases = 0; void* context = nullptr; };
 struct dtape_semaphore_t { std::atomic<unsigned> wakes{0}; unsigned destroys = 0; };
@@ -209,7 +210,7 @@ static void dtape_thread_release(dtape_thread_t* thread) {
         disposeThreadContext(thread->context, thread);
 #endif
 }
-static void dtape_task_dying(dtape_task_t*) {}
+static void dtape_task_dying(dtape_task_t* task) { ++task->ipcRetirements; }
 static void dtape_task_release(dtape_task_t* task) {
     if (duringNativeDispose) duringNativeDispose("task");
     ++task->releases;
@@ -463,6 +464,7 @@ struct Process: std::enable_shared_from_this<Process> {
         std::shared_ptr<BlockingCancellationDomain> bindBlockingDomain =
             std::make_shared<BlockingCancellationDomain>(blockingDomain);
         std::optional<dtape_exec_credential_plan_t> credentialPlan;
+        bool predecessorIPCRetired = false;
         bool startup = false;
     };
     std::shared_ptr<PreparedExec> _preparedExec;
@@ -1530,6 +1532,8 @@ static void retainedNativeContexts() {
                 activate(*process, process->eternalID(), attempt) == 0 &&
                 complete(*process, process->eternalID(), attempt) == 0,
                 "each ordinary replacement preserves an independently retained predecessor");
+            CHECK(previousTasks[i]->ipcRetirements == 0,
+                "ordinary replacement never uses restricted predecessor IPC retirement");
         }
         auto* currentTask = process->_dtapeTask;
         auto* currentThread = thread->_dtapeThread;

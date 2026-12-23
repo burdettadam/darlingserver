@@ -223,13 +223,18 @@ int WriterChannel::exchange(uint32_t operation, const Snapshot* input, Snapshot*
 int WriterChannel::read(Snapshot& output) { return exchange(readOperation, nullptr, &output); }
 int WriterChannel::publish(const Snapshot& snapshot) { return exchange(publishOperation, &snapshot, nullptr); }
 
-int WriterChannel::serve(FD endpoint, FD lifetime, const WriterPeer& peer, ProtectedWriterStore& store, bool fresh) {
+int WriterChannel::serve(FD endpoint, FD lifetime, const WriterPeer& peer, ProtectedWriterStore& store, bool fresh, FD* startupReady) {
 	if (int error = confined()) return error;
 	if (int error = endpointStatus(endpoint.fd())) return error;
 	if (int error = peerHandle(peer, lifetime)) return error;
 	Snapshot current;
 	bool hasCurrent = !fresh;
 	if (hasCurrent) { if (int error = store.read(current)) return error; }
+	if (startupReady) {
+		const int32_t ready = 0;
+		if (write(startupReady->fd(), &ready, sizeof(ready)) != sizeof(ready)) return -EIO;
+		*startupReady = FD();
+	}
 	uint64_t serial = 0;
 	for (;;) {
 		if (int error = waitOn(endpoint.fd(), lifetime.fd(), POLLIN, -1))
