@@ -1599,7 +1599,7 @@ int main(int argc, char** argv) {
 
 	if (runningAsRoot() && kernelOverlay) {
 		startupDirectories = installedLower.fd() >= 0 ?
-			DarlingServer::Filesystem::StartupDirectories::captureRootKernelOverlay(installedLower.fd(), mergedFd) :
+			DarlingServer::Filesystem::StartupDirectories::captureRootKernelOverlay(installedLower.fd(), mergedFd, prefixFd) :
 			DarlingServer::Filesystem::StartupDirectories::bindingUnavailable(lowerBindingError);
 	}
 	if (DarlingServer::ProtectedLegacy::selected &&

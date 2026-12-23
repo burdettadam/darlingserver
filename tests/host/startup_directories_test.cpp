@@ -143,6 +143,51 @@ static int openDirectory(const std::string& path) {
     return result;
 }
 
+static void upperObservationControls(const std::string& root) {
+    FD lower(openDirectory(root + "/origin-lower"));
+    FD upper(openDirectory(root + "/origin-upper"));
+    FD mounted(open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC));
+    FD otherMounted(open("/proc/self", O_PATH | O_DIRECTORY | O_CLOEXEC));
+    require(mounted.fd() >= 0 && otherMounted.fd() >= 0, "hold distinct roots on the native proc mount");
+    Object heldUpper, heldMerged, unrelatedMerged;
+    require(Object::pin(upper.fd(), heldUpper) == 0 && Object::pin(mounted.fd(), heldMerged) == 0 &&
+        Object::pin(otherMounted.fd(), unrelatedMerged) == 0, "hold native root observations");
+    require(nativeMetadata(heldMerged).mountId == nativeMetadata(unrelatedMerged).mountId,
+        "the proc child is on the captured comparison mount");
+    const unsigned count = descriptorCount();
+    auto captured = StartupDirectories::captureRootKernelOverlay(lower.fd(), mounted.fd(), upper.fd());
+    CHECK(captured.available() && captured.nativeError() == 0 && descriptorCount() == count + 2,
+        "upper observation leaves the existing descriptor count unchanged");
+    CHECK(captured.checkWritableUpperRoot(heldMerged, heldUpper) == 0 &&
+        captured.checkWritableUpperRoot(unrelatedMerged, heldUpper) == -ESTALE,
+        "upper observation is paired with the exact assembled root");
+
+    require(rename((root + "/origin-upper").c_str(), (root + "/origin-old-upper").c_str()) == 0, "move the observed upper");
+    FD replacement(openDirectory(root + "/origin-upper"));
+    Object unrelatedUpper;
+    require(Object::pin(replacement.fd(), unrelatedUpper) == 0, "hold a replacement upper");
+    CHECK(captured.checkWritableUpperRoot(heldMerged, heldUpper) == 0 &&
+        captured.checkWritableUpperRoot(heldMerged, unrelatedUpper) == -ESTALE,
+        "a replacement path cannot select the observed upper");
+    auto moved = std::move(captured);
+    CHECK(captured.checkWritableUpperRoot(heldMerged, heldUpper) == -ENXIO &&
+        moved.checkWritableUpperRoot(heldMerged, heldUpper) == 0,
+        "moving startup state transfers the observation with the pair");
+    moved.reset();
+    CHECK(moved.checkWritableUpperRoot(heldMerged, heldUpper) == -ENXIO, "reset retires the upper observation");
+
+    auto rejected = [&](std::optional<int> candidate, int error) {
+        const unsigned before = descriptorCount();
+        auto pair = StartupDirectories::captureRootKernelOverlay(lower.fd(), mounted.fd(), candidate);
+        return pair.available() && pair.nativeError() == 0 &&
+            pair.checkWritableUpperRoot(heldMerged, heldUpper) == error && descriptorCount() == before + 2;
+    };
+    CHECK(rejected(std::nullopt, -ENODATA) && rejected(-1, -EBADF),
+        "absent and invalid uppers preserve the legacy pair");
+    CHECK(rejected(lower.fd(), -ESTALE) && rejected(otherMounted.fd(), -EXDEV),
+        "the installed lower and alternate directory on the assembled mount cannot supply upper evidence");
+}
+
 static void registrationControls(const std::string& root) {
     const unsigned startCount = descriptorCount();
     FD lower(openDirectory(root + "/lower"));
@@ -633,6 +678,8 @@ static void mountControls(const std::string& root) {
     CHECK(observedLowerInodes.size() == 1 && observedLowerInodes[0] == expectedLowerInode,
         "mount request resolves the opened lower despite a replaced pathname");
     CHECK(mountOptions[0].find("lowerdir=/proc/self/fd/") == 0, "Root registration uses a held-descriptor lower mount option");
+    CHECK(mountOptions[0].find(",upperdir=" + procFdPath(prefix.fd()) + ",") != std::string::npos,
+        "Root assembly uses the exact held descriptor for its writable upper");
     CHECK(lower.fd() >= 0 && error == 0, "successful assembly publishes its actual lower descriptor");
     struct stat held{};
     CHECK(lower.fd() >= 0 && fstat(lower.fd(), &held) == 0 && held.st_ino == expectedLowerInode,
@@ -729,7 +776,10 @@ int main(int argc, char** argv) {
         "ordinary native identity and private fixture argument");
     const uid_t uid = getuid(), euid = geteuid();
     const gid_t gid = getgid(), egid = getegid();
-    if (argc == 2) registrationControls(argv[1]);
+    if (argc == 2) {
+        registrationControls(argv[1]);
+        upperObservationControls(argv[1]);
+    }
     mountControls(argv[1]);
     CHECK(getuid() == uid && geteuid() == euid && getgid() == gid && getegid() == egid, "native control identity is unchanged");
     std::printf("startup directories: %u checks, %u failures\n", checks, failures);

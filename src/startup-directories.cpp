@@ -37,6 +37,8 @@ int OverlaySource::check(int opened) const {
 struct StartupDirectories::References {
 	Object installedLower;
 	Object assembledPrefix;
+	NativeMetadata upperIdentity{};
+	int upperError = -ENODATA;
 };
 
 namespace {
@@ -95,7 +97,8 @@ StartupDirectories StartupDirectories::bindingUnavailable(int nativeError) noexc
 	return result;
 }
 
-StartupDirectories StartupDirectories::captureRootKernelOverlay(int borrowedLower, int borrowedPrefix) {
+StartupDirectories StartupDirectories::captureRootKernelOverlay(int borrowedLower, int borrowedPrefix,
+	std::optional<int> borrowedUpper) {
 	StartupDirectories result;
 	result._state = State::CaptureUnavailable;
 	try {
@@ -105,6 +108,23 @@ StartupDirectories StartupDirectories::captureRootKernelOverlay(int borrowedLowe
 		if (error < 0) {
 			result._nativeError = error;
 			return result;
+		}
+		if (borrowedUpper) {
+			Object upper;
+			NativeMetadata lower{}, assembled{}, observed{};
+			int upperError = pinDirectory(*borrowedUpper, upper);
+			if (!upperError) upperError = upper.metadata(observed);
+			if (!upperError) upperError = candidate->installedLower.metadata(lower);
+			if (!upperError) upperError = candidate->assembledPrefix.metadata(assembled);
+			if (!upperError) {
+				if (!observed.links || !assembled.links || sameNativeIdentity(lower, observed))
+					upperError = -ESTALE;
+				else if (observed.mountId == assembled.mountId)
+					upperError = -EXDEV;
+				else
+					candidate->upperIdentity = observed;
+			}
+			candidate->upperError = upperError;
 		}
 		result._references = std::move(candidate);
 		result._state = State::Captured;
@@ -131,6 +151,20 @@ int StartupDirectories::lowerForPrefixRoot(const Object& held, const Object*& lo
 	if (int error = held.metadata(observed)) return error;
 	if (!S_ISDIR(observed.mode) || !sameNativeIdentity(root, observed)) return -ENODATA;
 	lower = &_references->installedLower;
+	return 0;
+}
+
+int StartupDirectories::checkWritableUpperRoot(const Object& assembled, const Object& upper) const {
+	if (!_references) return -ENXIO;
+	if (_references->upperError) return _references->upperError;
+	NativeMetadata retained{}, actualAssembled{}, actualUpper{};
+	if (int error = _references->assembledPrefix.metadata(retained)) return error;
+	if (int error = assembled.metadata(actualAssembled)) return error;
+	if (int error = upper.metadata(actualUpper)) return error;
+	if (!S_ISDIR(actualAssembled.mode) || !S_ISDIR(actualUpper.mode) ||
+		!actualAssembled.links || !actualUpper.links ||
+		!sameNativeIdentity(retained, actualAssembled) ||
+		!sameNativeIdentity(_references->upperIdentity, actualUpper)) return -ESTALE;
 	return 0;
 }
 

@@ -4,6 +4,7 @@
 #include <darlingserver/filesystem-object.hpp>
 #include <darlingserver/run-mode.hpp>
 #include <memory>
+#include <optional>
 
 namespace DarlingServer::Filesystem {
 
@@ -54,7 +55,10 @@ public:
 	// remain the caller's; keep them open throughout this call. Both retained
 	// references are O_PATH | O_CLOEXEC. Failure preserves its negative native
 	// error and retains neither half; ordinary startup need not fail with it.
-	static StartupDirectories captureRootKernelOverlay(int borrowedLower, int borrowedPrefix);
+	// A supplied upper is the descriptor passed to this same kernel mount.
+	// Only its identity is recorded. An unavailable upper leaves the pair usable.
+	static StartupDirectories captureRootKernelOverlay(int borrowedLower, int borrowedPrefix,
+		std::optional<int> borrowedUpper = std::nullopt);
 
 	State state() const noexcept;
 	int nativeError() const noexcept;
@@ -64,6 +68,9 @@ public:
 	// The assembly transaction establishes exactly one cross-mount pair.
 	// Descendants, including copied files, do not inherit this correspondence.
 	int lowerForPrefixRoot(const Object& held, const Object*& lower) const;
+	// Confirm the two exact roots of this startup attempt. This does not
+	// classify descendants or provide an upper descriptor or ownership authority.
+	int checkWritableUpperRoot(const Object& assembled, const Object& upper) const;
 	void reset() noexcept;
 };
 
