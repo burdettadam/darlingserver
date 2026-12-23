@@ -257,6 +257,9 @@ public:
 		const OperationCredentials& credentials, RecordedReference& output);
 	int status(const RecordedReference& object, RecordedStatus& output);
 	NativeWorkOutcome status(const NativeWorkContext& work, const RecordedReference& object, RecordedStatus& output);
+	// Reporting-only observation for a held, still-linked regular file in
+	// this writable authority. Does not issue a reference or grant access.
+	NativeWorkOutcome statusHeldFile(const NativeWorkContext& work, const Object& held, RecordedStatus& output);
 	int readlink(const RecordedReference& object, std::string& output);
 	NativeWorkOutcome readlink(const NativeWorkContext& work, const RecordedReference& object, std::string& output);
 	int access(const RecordedReference& directory, const std::string& name,

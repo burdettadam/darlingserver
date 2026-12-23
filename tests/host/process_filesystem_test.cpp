@@ -1,5 +1,6 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/recorded-dirent.h>
+#include <darlingserver/recorded-stat-projection.hpp>
 #include <darlingserver/image-generation.hpp>
 #include <darlingserver/startup-filesystem.hpp>
 #include <darlingserver/readonly-filesystem-protocol.h>
@@ -1450,6 +1451,35 @@ void writableObservation(const std::string& base, ComponentVolume config) {
 		held.fields.uid == 0 && held.fields.gid == 0 && named.fields.uid == 0 && named.fields.gid == 0 &&
 		held.fields.permissions == 0666 && named.fields.permissions == 0666 && held.fields.links == 2 && named.fields.links == 2,
 		"held and renamed process files report the same recorded owner, mode, identity and current size");
+	if (config.handleProfile == NativeHandleProfile::IdentityOnly) {
+		FD native(openat(f.root.fd(), "renamed", O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+		Object linked;
+		okay(Object::pin(native.fd(), linked), "retain the independently opened native alias");
+		RecordedStatus result{};
+		okay(authority.statusHeldFile(NativeWorkContext(), linked, result).error, "report on the held registered file");
+		darling_recorded_path_stat projected{};
+		okay(developmentWritablePathStat(result, projected), "project the held native observation");
+		check(projected.fields.uid == held.fields.uid && projected.fields.gid == held.fields.gid &&
+			projected.fields.permissions == held.fields.permissions && projected.fields.size == held.fields.size &&
+			projected.fields.inode == held.fields.inode && projected.fields.device == held.fields.device &&
+			projected.fields.links == held.fields.links, "native alias reports the same recorded identity and metadata");
+
+		FD unknown(openat(f.hidden.fd(), "unknown", O_CREAT | O_EXCL | O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0600));
+		FD foreign(open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC));
+		Object unregistered, foreignMount;
+		okay(Object::pin(unknown.fd(), unregistered), "retain same-mount file outside the records");
+		okay(Object::pin(foreign.fd(), foreignMount), "retain a file on another mount");
+		result.nativeSize = 999;
+		check(authority.statusHeldFile(NativeWorkContext(), unregistered, result).error == -ENOENT &&
+			authority.statusHeldFile(NativeWorkContext(), foreignMount, result).error == -EXDEV &&
+			authority.statusHeldFile(NativeWorkContext(), *pins.at(""), result).error == -EOPNOTSUPP &&
+			result.nativeSize == 999, "unregistered, foreign and non-file descriptors preserve output");
+		require(linkat(f.root.fd(), "source", f.hidden.fd(), "unlisted-alias", 0) == 0, "introduce unrecorded native link");
+		check(authority.statusHeldFile(NativeWorkContext(), linked, result).error == -ESTALE && result.nativeSize == 999,
+			"unexpected native link count refuses held status");
+		require(unlinkat(f.hidden.fd(), "unlisted-alias", 0) == 0, "retire unrecorded native link");
+		okay(authority.statusHeldFile(NativeWorkContext(), linked, result).error, "an unrelated descriptor does not poison the authority");
+	}
 	named.fields.size = 999;
 	check(process.developmentFilesystemPathStat(thread, "alias", PathFinalSymlink::Follow, named, &root) == -ENOENT &&
 		named.fields.size == 999, "missing alias preserves output");
@@ -1479,6 +1509,14 @@ void writableObservation(const std::string& base, ComponentVolume config) {
 	FilesystemAuthority resumed;
 	okay(FilesystemAuthority::resumeDevelopment(f.root.fd(), f.stage.fd(), f.store.fd(), config, {}, resumed, &pins, &f.seed),
 		"resume checked process inventory");
+	if (config.handleProfile == NativeHandleProfile::IdentityOnly) {
+		RecordedStatus reopened{};
+		okay(resumed.statusHeldFile(NativeWorkContext(), *pins.at("renamed"), reopened).error,
+			"report a newly held file after clean restart");
+		check(reopened.metadata.uid == 0 && reopened.metadata.gid == 0 && reopened.logicalLinks == 2 &&
+			reopened.writableFileNumber == held.fields.inode && reopened.nativeSize == held.fields.size,
+			"held metadata and file number survive clean restart");
+	}
 	Task other(501, 601);
 	Process reader(&other.value);
 	auto next = reader.addThread();

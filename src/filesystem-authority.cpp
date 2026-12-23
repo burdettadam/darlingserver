@@ -843,6 +843,40 @@ static void observeBirthTime(int descriptor, BackingStatObservations& backing) {
 #endif
 }
 
+static NativeWorkOutcome observeRecordedStatus(AuthorityState& state, const NativeWorkContext& work,
+	const Node& node, const Record& value, int descriptor, RecordedStatus& output, bool heldFile = false) {
+	struct stat native{}; if (fstat(descriptor, &native) < 0) return {-errno};
+	Kind kind; int error = nativeKind(native.st_mode, kind);
+	if (error || kind != node.kind || native.st_size < 0) return {heldFile ? -ESTALE : state.poison()};
+	if (heldFile && native.st_nlink != value.logicalLinks) return {-ESTALE};
+	auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+	// Keep backing timestamps and allocation separate from the guest record.
+	BackingStatObservations backing{
+		{native.st_atim.tv_sec, native.st_atim.tv_nsec},
+		{native.st_mtim.tv_sec, native.st_mtim.tv_nsec},
+		{native.st_ctim.tv_sec, native.st_ctim.tv_nsec},
+		native.st_blocks, native.st_blksize};
+	if (state.readOnlyGuestStatPolicy || state.configuration.writableReporting)
+		observeBirthTime(descriptor, backing);
+	outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+	RecordedStatus candidate{node.key, value.metadata, value.logicalLinks,
+		static_cast<uint64_t>(native.st_size), backing};
+	if (state.configuration.writableFileNumbers) {
+		candidate.writableFileNumber = value.fileNumber;
+		candidate.writableReporting = state.configuration.writableReporting;
+	}
+	// The validated read-only vector already supplies the canonical ordinal.
+	if (state.configuration.readOnly) {
+		candidate.readOnlyObjectOrdinal = static_cast<uint64_t>(&value - state.snapshot.records.data()) + 1;
+		if (state.readOnlyGuestDevice)
+			candidate.readOnlyGuestIdentity = ReadonlyGuestObjectIdentity{
+				*state.readOnlyGuestDevice, *candidate.readOnlyObjectOrdinal};
+		candidate.readOnlyGuestStatPolicy = state.readOnlyGuestStatPolicy;
+	}
+	outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+	output = std::move(candidate); return {};
+}
+
 int FilesystemAuthority::status(const RecordedReference& object, RecordedStatus& output) {
 	return status(NativeWorkContext(), object, output).error;
 }
@@ -855,42 +889,43 @@ NativeWorkOutcome FilesystemAuthority::status(const NativeWorkContext& work,
 		FD temporary; int descriptor;
 		error = _state->nativeDescriptor(node, temporary, descriptor); if (error) return {error};
 		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
-		struct stat native{}; if (fstat(descriptor, &native) < 0) return {-errno};
-		Kind kind; error = nativeKind(native.st_mode, kind);
-		if (error || kind != node->kind || native.st_size < 0) return {_state->poison()};
-		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
-		const auto& value = *record(_state->snapshot, node->key);
-		// Preserve the observation we already made on this verified object.
-		// Keep its timestamps/allocation separate from the guest record.
-		BackingStatObservations backing{
-			{native.st_atim.tv_sec, native.st_atim.tv_nsec},
-			{native.st_mtim.tv_sec, native.st_mtim.tv_nsec},
-			{native.st_ctim.tv_sec, native.st_ctim.tv_nsec},
-			native.st_blocks, native.st_blksize};
-		if (_state->readOnlyGuestStatPolicy || _state->configuration.writableReporting)
-			observeBirthTime(descriptor, backing);
-		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
-		RecordedStatus candidate{node->key, value.metadata, value.logicalLinks,
-			static_cast<uint64_t>(native.st_size), backing};
-		if (_state->configuration.writableFileNumbers) {
-			candidate.writableFileNumber = value.fileNumber;
-			candidate.writableReporting = _state->configuration.writableReporting;
-		}
-		// Reuse the index in the validated, unchanged canonical read-only
-		// vector under the existing authority lock. No separate identity table
-		// or truncated hash of the opaque key.
-		if (_state->configuration.readOnly) {
-			candidate.readOnlyObjectOrdinal =
-				static_cast<uint64_t>(&value - _state->snapshot.records.data()) + 1;
-			if (_state->readOnlyGuestDevice)
-				candidate.readOnlyGuestIdentity = ReadonlyGuestObjectIdentity{
-					*_state->readOnlyGuestDevice, *candidate.readOnlyObjectOrdinal};
-			candidate.readOnlyGuestStatPolicy = _state->readOnlyGuestStatPolicy;
-		}
-		outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
-		output = std::move(candidate); return {};
+		return observeRecordedStatus(*_state, work, *node, *record(_state->snapshot, node->key), descriptor, output);
 	});
 }
+
+NativeWorkOutcome FilesystemAuthority::statusHeldFile(const NativeWorkContext& work,
+	const Object& held, RecordedStatus& output) {
+	if (!_state) return {-EBADF};
+	return _state->perform(work, [&]() -> NativeWorkOutcome {
+		const auto& configuration = _state->configuration;
+		if (configuration.readOnly || !configuration.writableReporting || !configuration.writableFileNumbers ||
+			configuration.handleProfile != NativeHandleProfile::IdentityOnly) return {-EOPNOTSUPP};
+		NativeMetadata supplied{};
+		if (int error = held.metadata(supplied)) return {error};
+		if (supplied.mountId != _state->mountId) return {-EXDEV};
+		if (!S_ISREG(supplied.mode)) return {-EOPNOTSUPP};
+		Key key;
+		uint64_t mount = 0;
+		if (int error = captureKey(held.descriptor(), configuration.volume, configuration.generation,
+			configuration.handleProfile, key, mount)) return {error};
+		if (mount != supplied.mountId) return {-EXDEV};
+		auto found = _state->nodes.find(key);
+		const auto* value = record(_state->snapshot, key);
+		if (found == _state->nodes.end() || !value || !value->logicalLinks) return {-ENOENT};
+		const auto& node = *found->second;
+		if (node.kind != Kind::Regular || value->metadata.kind != Kind::Regular ||
+			supplied.links != value->logicalLinks) return {-ESTALE};
+		Object retained;
+		if (int error = Object::pin(node.fd(), retained)) return {error};
+		NativeMetadata registered{};
+		if (int error = retained.metadata(registered)) return {error};
+		if (!sameNativeIdentity(supplied, registered) || !S_ISREG(registered.mode) ||
+			registered.links != value->logicalLinks) return {-ESTALE};
+		auto outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
+		return observeRecordedStatus(*_state, work, node, *value, held.descriptor(), output, true);
+	});
+}
+
 int FilesystemAuthority::readlink(const RecordedReference& object, std::string& output) {
 	return readlink(NativeWorkContext(), object, output).error;
 }
