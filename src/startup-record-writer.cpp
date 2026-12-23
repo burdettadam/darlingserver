@@ -131,7 +131,7 @@ int StartupRecordWriter::launch(const char* parent, const std::string& leaf,
 		// the serving loop has sent readiness this pipe is already retired.
 		if (ready.fd() >= 0) {
 			const int32_t receipt = error ? error : -EPROTO;
-			(void)write(ready.fd(), &receipt, sizeof(receipt));
+			if (write(ready.fd(), &receipt, sizeof(receipt)) != sizeof(receipt)) _exit(1);
 		}
 		_exit(error ? 1 : 0);
 	}
