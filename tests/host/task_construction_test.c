@@ -372,6 +372,13 @@ static void run_case(void (*test)(void), const char* name) {
 	if (setjmp(unexpected) == 0) test();
 	else { ++checks; ++failures; printf("FAIL %s: unexpected panic: %s\n", name, panic_message); }
 	panic_target = NULL;
+#if TASK_CONSTRUCTION_NATIVE_PROC
+	// Each case models a fresh server lifetime. The fixture frees native proc
+	// allocations directly instead of using the full production task destructor;
+	// detach the registry head before those objects cease to exist.
+	if (dtape_proc_list_lock.locked) abort();
+	LIST_INIT(&dtape_proc_list);
+#endif
 	for (size_t index = 0; index < allocation_count; ++index) {
 		dtape_task_t* task = allocations[index];
 		if (!task) continue;
