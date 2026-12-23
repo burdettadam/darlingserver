@@ -567,6 +567,8 @@ bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* lo
 
 #include "process-replacement.inc"
 
+#include "process-admission.inc"
+
 #include "process-completion.inc"
 
 #include "process-checkout.inc"

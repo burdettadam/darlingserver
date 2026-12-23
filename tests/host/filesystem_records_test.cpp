@@ -299,8 +299,17 @@ static void failedPublications(const std::string& base) {
 	}
 }
 int main(int argc, char** argv) {
-	require(argc == 2 && geteuid() != 0, "ordinary private-directory invocation"); alarm(30);
-	try { codec(); numberedCodec(); generationCodec(); capacityCodec(argv[1]); publications(argv[1]); publicationMetadataDrift(argv[1]); ownershipRoundtrip(argv[1]); failedPublications(argv[1]); }
+	require((argc == 2 || argc == 3) && geteuid() != 0, "ordinary private-directory invocation"); alarm(30);
+	const std::string selection = argc == 3 ? argv[2] : "all";
+	require(selection == "all" || selection == "codec" || selection == "store", "record test selection");
+	try {
+		if (selection == "all" || selection == "codec") {
+			codec(); numberedCodec(); generationCodec(); capacityCodec(argv[1]);
+		}
+		if (selection == "all" || selection == "store") {
+			publications(argv[1]); publicationMetadataDrift(argv[1]); ownershipRoundtrip(argv[1]); failedPublications(argv[1]);
+		}
+	}
 	catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
 	return finish("filesystem records");
 }
