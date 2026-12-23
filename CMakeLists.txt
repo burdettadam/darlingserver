@@ -179,6 +179,8 @@ add_executable(darlingserver
 	src/process-startup-filesystem.cpp
 	src/filesystem-records.cpp
 	src/filesystem-protected-writer.cpp
+	src/filesystem-writer-channel.cpp
+	src/filesystem-writer-authority.cpp
 	src/filesystem-authority.cpp
 	src/filesystem-path-context.cpp
 	src/filesystem-path-resolver.cpp
