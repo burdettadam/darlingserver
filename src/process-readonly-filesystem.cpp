@@ -103,10 +103,21 @@ int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& threa
 	FilesystemPeer peer;
 	if (int error = _filesystemPeer(thread, startup, peer); error) return error;
 	if (peer == FilesystemPeer::DevelopmentStat || peer == FilesystemPeer::PublicStatFixture) {
-		capabilities = DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT;
-		if (peer == FilesystemPeer::PublicStatFixture)
-			capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH |
+		uint32_t available = DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT;
+#ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
+		if (peer == FilesystemPeer::PublicStatFixture) {
+			ProcessOperation selected;
+			if (int error = _selectDevelopmentFilesystem(thread, nullptr, selected)) return error;
+			const auto& fixture = selected.session->publicStatFixture;
+			if (!fixture.matches(eternalID(), selected.threadIdentity, selected.execSequence,
+				selected.imageSequence)) return -ESTALE;
+			available |= DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH |
 				DSERVER_READONLY_FILESYSTEM_CAP_WRITABLE_FIXTURE_FSTAT;
+			if (fixture.directoryKey)
+				available |= DSERVER_READONLY_FILESYSTEM_CAP_WRITABLE_FIXTURE_DIRECTORY_FSTAT;
+		}
+#endif
+		capabilities = available;
 		return 0;
 	}
 	if (peer == FilesystemPeer::Managed) {
@@ -728,7 +739,14 @@ int Process::readonlyFilesystemDescriptorStat(const std::shared_ptr<Thread>& thr
 			Object held;
 			if (int error = Object::pin(descriptor, held)) return error;
 			RecordedStatus record;
-			auto observed = selected.session->authority.statusHeldFile(NativeWorkContext(), held, record);
+			auto& authority = selected.session->authority;
+			auto observed = authority.statusHeldFile(NativeWorkContext(), held, record);
+			const auto& directory = selected.session->publicStatFixture.directoryKey;
+			if (observed.error == -EOPNOTSUPP && directory) {
+				observed = authority.statusHeldDirectory(NativeWorkContext(), held, record);
+				if (observed.error == -ENOENT ||
+					(observed.succeeded() && !(record.key == *directory))) return -EOPNOTSUPP;
+			}
 			if (!observed.succeeded()) return observed.error;
 			return _projectDevelopmentStatus(selected, record, output);
 		}

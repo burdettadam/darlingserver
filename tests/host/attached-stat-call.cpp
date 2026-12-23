@@ -52,7 +52,7 @@ int checkHeldDirectory(FilesystemAuthority& authority, const Records::Metadata& 
 }
 #endif
 
-int fixture(PathContext& context, bool resume) {
+int fixture(PathContext& context, bool resume, [[maybe_unused]] std::optional<Records::Key>& directoryKey) {
 	constexpr int directory = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
 #ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
 	// The indexed VM boots with this exact child overlay mounted. Resolve
@@ -180,6 +180,12 @@ int fixture(PathContext& context, bool resume) {
 #ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
 	if (int error = checkHeldDirectory(authority, expected.seeds.front().metadata,
 		root.fd(), stage.fd(), opt.fd())) return error;
+	const auto selectedDirectory = pins.find("private/var/db/sudo/lectured");
+	if (selectedDirectory == pins.end()) return -ENOENT;
+	RecordedStatus observed{};
+	if (int error = authority.statusHeldDirectory(NativeWorkContext(), *selectedDirectory->second, observed).error)
+		return error;
+	directoryKey = observed.key;
 #endif
 	return PathContext::create(authority, context);
 }
@@ -206,7 +212,8 @@ int Process::attachStatFixture(const std::shared_ptr<Thread>& thread, const Star
 	};
 	if (int error = ordinary()) return error;
 	PathContext context;
-	if (int error = fixture(context, resume)) return error;
+	std::optional<Records::Key> directoryKey;
+	if (int error = fixture(context, resume, directoryKey)) return error;
 	std::shared_ptr<ProcessState> candidate;
 	if (int error = ProcessState::prepare(std::move(context), 0022, 1, 0, candidate)) return error;
 	if (int error = ordinary()) return error;
@@ -219,7 +226,7 @@ int Process::attachStatFixture(const std::shared_ptr<Thread>& thread, const Star
 		_lastFilesystemAttachment || !candidate->writableReporting) return -EBUSY;
 	if (_lastExecAttempt != initialExec || _execImageSequence != initialImage) return -ESTALE;
 #ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
-	candidate->publicStatFixture = {eternalID(), thread->eternalID(), initialExec, initialImage};
+	candidate->publicStatFixture = {eternalID(), thread->eternalID(), initialExec, initialImage, directoryKey};
 #endif
 	candidate->attachment = ++_lastFilesystemAttachment;
 	_developmentFilesystem = std::move(candidate);

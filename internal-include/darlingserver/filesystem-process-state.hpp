@@ -8,6 +8,7 @@
 #include <darlingserver/native-pipe.hpp>
 #include <darlingserver/native-null.hpp>
 #include <array>
+#include <optional>
 
 namespace DarlingServer { class Process; class Thread; class StartupFilesystemIdentity; class BlockingCancellationDomain; }
 namespace DarlingServer::Filesystem {
@@ -60,6 +61,7 @@ class ProcessState {
 	// or retaining it through exec cannot transfer this reporting selection.
 	struct StatFixtureSelection {
 		uint64_t process = 0, thread = 0, execSequence = 0, imageSequence = 0;
+		std::optional<Records::Key> directoryKey = std::nullopt;
 		bool matches(uint64_t owner, uint64_t caller, uint64_t exec, uint64_t image) const noexcept {
 			return process && process == owner && thread == caller &&
 				execSequence == exec && imageSequence == image;

@@ -1562,6 +1562,23 @@ void writableObservation(const std::string& base, ComponentVolume config) {
 		caps == (DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT |
 			DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH | DSERVER_READONLY_FILESYSTEM_CAP_WRITABLE_FIXTURE_FSTAT),
 		"marked fixture negotiates only the selected stat capabilities");
+	RecordedStatus selectedDirectory{};
+	okay(resumed.statusHeldDirectory(NativeWorkContext(), *pins.at("home"), selectedDirectory).error,
+		"select the exact retained home directory");
+	reader.markPublicStatFixture(next, reader.eternalID(), 0, selectedDirectory.key);
+	check(reader.readonlyFilesystemCapabilities(next, legacy, caps) == 0 &&
+		caps == (DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT |
+			DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH | DSERVER_READONLY_FILESYSTEM_CAP_WRITABLE_FIXTURE_FSTAT |
+			DSERVER_READONLY_FILESYSTEM_CAP_WRITABLE_FIXTURE_DIRECTORY_FSTAT),
+		"marked fixture negotiates directory stat only with an exact selected key");
+	okay(reader.readonlyFilesystemDescriptorStat(next, pins.at("home")->descriptor(), named, &legacy),
+		"marked fixture reports only the selected registered directory");
+	check(named.kind == DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY && named.fields.uid == 60010 &&
+		named.fields.gid == 60020 && named.fields.permissions == 0700,
+		"selected directory reports independent guest ownership and mode");
+	named.fields.size = 999;
+	check(reader.readonlyFilesystemDescriptorStat(next, pins.at("")->descriptor(), named, &legacy)
+		== -EOPNOTSUPP && named.fields.size == 999, "other registered directories stay refused");
 	FD nativeAlias(openat(f.root.fd(), "renamed", O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
 	okay(reader.readonlyFilesystemDescriptorStat(next, nativeAlias.fd(), named, &legacy),
 		"marked fixture accepts the registered native alias for reporting");

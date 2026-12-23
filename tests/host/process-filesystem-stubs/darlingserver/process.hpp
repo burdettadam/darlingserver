@@ -223,10 +223,11 @@ public:
 		_developmentFilesystem->startupIdentity = marker;
 	}
 #ifdef DSERVER_TEST_WRITABLE_PUBLIC_STAT
-	void markPublicStatFixture(const std::shared_ptr<Thread>& caller, uint64_t owner, uint64_t extraImage = 0) {
+	void markPublicStatFixture(const std::shared_ptr<Thread>& caller, uint64_t owner, uint64_t extraImage = 0,
+		std::optional<Filesystem::Records::Key> directory = std::nullopt) {
 		std::unique_lock lock(_rwlock);
 		_developmentFilesystem->publicStatFixture = {owner, caller->eternalID(), _lastExecAttempt,
-			_execImageSequence + extraImage};
+			_execImageSequence + extraImage, directory};
 	}
 #endif
 	bool matchesCapturedContext(const std::shared_ptr<const Filesystem::ProcessState>& saved,
