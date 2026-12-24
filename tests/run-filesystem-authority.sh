@@ -12,11 +12,11 @@ if [ "${FILESYSTEM_AUTHORITY_SANITIZE:-0}" = 1 ]; then
 	set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
 fi
 "$compiler" "$@" "$here/host/filesystem_account_test.cpp" \
-	"$root/src/readable-object.cpp" "$root/src/filesystem-object.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" -lcrypto -o "$work/account"
+	"$root/src/readable-object.cpp" "$root/src/filesystem-object.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" -lcrypto -lmount -o "$work/account"
 "$compiler" "$@" "$here/host/filesystem_authority_test.cpp" \
-	"$root/src/filesystem-authority.cpp" "$root/src/readable-object.cpp" "$root/src/filesystem-object.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" -lcrypto -o "$work/authority"
+	"$root/src/filesystem-authority.cpp" "$root/src/readable-object.cpp" "$root/src/filesystem-object.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" -lcrypto -lmount -o "$work/authority"
 "$compiler" "$@" "$here/host/filesystem_path_bound_test.cpp" \
-	"$root/src/filesystem-authority.cpp" "$root/src/readable-object.cpp" "$root/src/filesystem-object.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" -lcrypto -o "$work/path-bound"
+	"$root/src/filesystem-authority.cpp" "$root/src/readable-object.cpp" "$root/src/filesystem-object.cpp" "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" -lcrypto -lmount -o "$work/path-bound"
 mkdir "$work/authority-fixture" "$work/path-fixture"
 sh "$here/run-filesystem-records.sh" all "$root"
 "$work/account"

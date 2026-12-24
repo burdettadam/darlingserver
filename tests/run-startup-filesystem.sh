@@ -14,6 +14,6 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
     "$root/src/filesystem-records.cpp" "$root/src/image-generation.cpp" \
     "$root/src/guest-metadata.cpp" "$root/src/startup-directories.cpp" \
     "$root/src/protected-installation.cpp" "$root/src/filesystem-object.cpp" \
-    "$root/src/readable-object.cpp" "$root/src/utility.cpp" -lcrypto -o "$work/test"
+    "$root/src/readable-object.cpp" "$root/src/utility.cpp" -lcrypto -lmount -o "$work/test"
 mkdir "$work/fixture"
 "$work/test" "$work/fixture"

@@ -2,8 +2,10 @@
 #define DARLINGSERVER_GUEST_DEVICE_RESERVATION_HPP
 
 #include <darlingserver/utility.hpp>
+#include <algorithm>
 #include <cerrno>
-#include <charconv>
+#include <cstdio>
+#include <libmount/libmount.h>
 #include <cstdint>
 #include <fcntl.h>
 #include <map>
@@ -12,11 +14,9 @@
 #include <new>
 #include <set>
 #include <string>
-#include <string_view>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
-#include <sys/sysmacros.h>
 #include <linux/magic.h>
 #include <unistd.h>
 #include <utility>
@@ -26,52 +26,57 @@ namespace GuestDeviceDetail {
 constexpr size_t maxMountInfoBytes = 4 * 1024 * 1024;
 constexpr size_t maxMountInfoEntries = 8192;
 
-// mountinfo's third field is the major:minor pair used for st_dev on every
-// mount point. Compare the same Linux dev_t encoding that the guest mount
-// adapter exposes; do not reserve a value already visible as a native volume.
+// Parse the kernel snapshot with util-linux rather than implementing the
+// mountinfo grammar. Bound input before passing it to libmount; reject a
+// partial/malformed table instead of treating omitted devices as available.
+inline int mountTableDeviceCollision(std::string& contents, int32_t device) {
+    if (device <= 0 || contents.empty() || contents.back() != '\n' ||
+        contents.find('\0') != std::string::npos) return -EINVAL;
+    if (contents.size() > maxMountInfoBytes) return -E2BIG;
+    const auto expected = static_cast<size_t>(std::count(contents.begin(), contents.end(), '\n'));
+    if (expected > maxMountInfoEntries) return -E2BIG;
+
+    auto closeStream = [](FILE* stream) { fclose(stream); };
+    std::unique_ptr<FILE, decltype(closeStream)> input(
+        fmemopen(contents.data(), contents.size(), "r"), closeStream);
+    if (!input) return -errno;
+    std::unique_ptr<libmnt_table, decltype(&mnt_free_table)> table(mnt_new_table(), &mnt_free_table);
+    if (!table) return -ENOMEM;
+    int ret = mnt_table_set_parser_errcb(table.get(), [](libmnt_table*, const char*, int) { return -EINVAL; });
+    if (ret) return ret < 0 ? ret : -EINVAL;
+    ret = mnt_table_parse_stream(table.get(), input.get(), "/proc/self/mountinfo");
+    if (ret) return ret < 0 ? ret : -EINVAL;
+    if (ferror(input.get()) || mnt_table_get_nents(table.get()) != static_cast<int>(expected)) return -EINVAL;
+    std::unique_ptr<libmnt_iter, decltype(&mnt_free_iter)> iterator(mnt_new_iter(MNT_ITER_FORWARD), &mnt_free_iter);
+    if (!iterator) return -ENOMEM;
+    bool collision = false;
+    size_t seen = 0;
+    libmnt_fs* fs = nullptr;
+    while ((ret = mnt_table_next_fs(table.get(), iterator.get(), &fs)) == 0) {
+        if (!fs || mnt_fs_get_id(fs) <= 0 || !mnt_fs_get_root(fs) ||
+            !mnt_fs_get_target(fs) || !mnt_fs_get_fstype(fs)) return -EINVAL;
+        // Preserve the guest transport's existing 32-bit encoded dev_t.
+        if (static_cast<uint32_t>(mnt_fs_get_devno(fs)) == static_cast<uint32_t>(device)) collision = true;
+        if (++seen > expected) return -EINVAL;
+    }
+    if (ret != 1 || seen != expected) return ret < 0 ? ret : -EINVAL;
+    return collision ? -EADDRINUSE : 0;
+}
+
 inline int nativeMountDeviceCollision(int32_t device) {
-	if (device <= 0) return -EINVAL;
-	FD input(open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-	if (input.fd() < 0) return -errno;
-	std::string contents;
-	char buffer[8192];
-	for (;;) {
-		ssize_t count = read(input.fd(), buffer, sizeof(buffer));
-		if (count < 0) { if (errno == EINTR) continue; return -errno; }
-		if (!count) break;
-		if (contents.size() > maxMountInfoBytes - static_cast<size_t>(count)) return -E2BIG;
-		contents.append(buffer, static_cast<size_t>(count));
-	}
-	size_t position = 0, entries = 0;
-	while (position < contents.size()) {
-		size_t end = contents.find('\n', position);
-		if (end == std::string::npos) end = contents.size();
-		std::string_view line(contents.data() + position, end - position);
-		if (!line.empty()) {
-			size_t cursor = 0;
-			auto token = [&]() -> std::string_view {
-				while (cursor < line.size() && line[cursor] == ' ') ++cursor;
-				size_t start = cursor;
-				while (cursor < line.size() && line[cursor] != ' ') ++cursor;
-				return line.substr(start, cursor - start);
-			};
-			(void)token(); (void)token();
-			auto field = token();
-			auto separator = field.find(':');
-			if (separator == std::string_view::npos || separator == 0 || separator + 1 == field.size())
-				return -EINVAL;
-			unsigned int major = 0, minor = 0;
-			auto majorResult = std::from_chars(field.data(), field.data() + separator, major);
-			auto minorResult = std::from_chars(field.data() + separator + 1, field.data() + field.size(), minor);
-			if (majorResult.ec != std::errc{} || majorResult.ptr != field.data() + separator ||
-				minorResult.ec != std::errc{} || minorResult.ptr != field.data() + field.size()) return -EINVAL;
-			if (static_cast<uint32_t>(makedev(major, minor)) == static_cast<uint32_t>(device))
-				return -EADDRINUSE;
-			if (++entries > maxMountInfoEntries) return -E2BIG;
-		}
-		position = end + 1;
-	}
-	return entries ? 0 : -EINVAL;
+    if (device <= 0) return -EINVAL;
+    FD input(open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (input.fd() < 0) return -errno;
+    std::string contents;
+    char buffer[8192];
+    for (;;) {
+        ssize_t count = read(input.fd(), buffer, sizeof(buffer));
+        if (count < 0) { if (errno == EINTR) continue; return -errno; }
+        if (!count) break;
+        if (contents.size() > maxMountInfoBytes - static_cast<size_t>(count)) return -E2BIG;
+        contents.append(buffer, static_cast<size_t>(count));
+    }
+    return mountTableDeviceCollision(contents, device);
 }
 
 // Linux retains the namespace-wide exclusive lease. Its owner can hold

@@ -52,7 +52,7 @@ echo "PASS: actual native guest cannot read or modify independently persisted wr
     "$root/src/filesystem-writer-authority.cpp" "$root/src/filesystem-authority.cpp" "$root/src/readable-object.cpp" \
     "$root/src/filesystem-protected-writer.cpp" "$root/src/filesystem-records.cpp" \
     "$root/src/filesystem-object.cpp" "$root/src/protected-installation.cpp" "$root/src/utility.cpp" \
-    -lcrypto -o "$work/channel-test"
+    -lcrypto -lmount -o "$work/channel-test"
 sudo -n install -m 0555 -o 0 -g 0 "$work/channel-test" "$native/channel-test"
 sudo -n install -d -m 0700 -o "$writer" -g "$writer" "$native/channel-store"
 sudo -n install -d -m 0700 -o "$writer" -g "$writer" "$native/authority-store" "$native/bootstrap-store" "$native/bootstrap-refusal"

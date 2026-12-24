@@ -216,6 +216,14 @@ add_dependencies(darlingserver
 )
 
 find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
+find_path(LIBMOUNT_INCLUDE_DIR NAMES libmount/libmount.h)
+find_library(LIBMOUNT_LIBRARY NAMES mount)
+if (NOT LIBMOUNT_INCLUDE_DIR OR NOT LIBMOUNT_LIBRARY)
+    message(FATAL_ERROR "util-linux libmount development headers and library are required")
+endif()
+if (NOT LIBMOUNT_INCLUDE_DIR STREQUAL "/usr/include")
+    include_directories(${LIBMOUNT_INCLUDE_DIR})
+endif()
 
 # Link the library file rather than OpenSSL::Crypto: the imported target adds
 # its include directory (usually /usr/include) as a system include, which
@@ -229,6 +237,7 @@ target_link_libraries(darlingserver PRIVATE
 	darlingserver_duct_tape
 	darlingserver_dc_codesign
 	${OPENSSL_CRYPTO_LIBRARY}
+	${LIBMOUNT_LIBRARY}
 )
 
 find_package(LibXml2 REQUIRED)

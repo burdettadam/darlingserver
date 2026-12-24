@@ -5,10 +5,38 @@
 #include <darlingserver/filesystem-object.hpp>
 #include <darlingserver/guest-device-reservation.hpp>
 #include <sys/wait.h>
+#include <sys/sysmacros.h>
 #include <thread>
 using namespace ComponentTest;
 static std::string executable;
 
+static void mountInventoryParser() {
+    std::string records = "42 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
+        "43 42 0:25 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"
+        "44 42 8:2 / /with\\040space rw - ext4 /dev/sda2 rw\n";
+    const int32_t disk = static_cast<int32_t>(makedev(8, 1));
+    const int32_t proc = static_cast<int32_t>(makedev(0, 25));
+    const int32_t other = static_cast<int32_t>(makedev(8, 2));
+    using GuestDeviceDetail::mountTableDeviceCollision;
+    check(mountTableDeviceCollision(records, disk) == -EADDRINUSE &&
+        mountTableDeviceCollision(records, proc) == -EADDRINUSE &&
+        mountTableDeviceCollision(records, other) == -EADDRINUSE,
+        "libmount sees all devices including escaped mount targets");
+    check(mountTableDeviceCollision(records, INT32_MAX) == 0, "libmount accepts absent device");
+    std::string malformed = records + "not a mountinfo entry\n";
+    check(mountTableDeviceCollision(malformed, disk) < 0 &&
+        mountTableDeviceCollision(malformed, INT32_MAX) < 0,
+        "malformed table cannot silently omit a native mount");
+    auto truncated = records.substr(0, records.size() - 1);
+    check(mountTableDeviceCollision(truncated, INT32_MAX) == -EINVAL, "truncated mount snapshot rejected");
+    std::string empty;
+    check(mountTableDeviceCollision(empty, INT32_MAX) == -EINVAL, "empty mount snapshot rejected");
+    std::string tooMany(GuestDeviceDetail::maxMountInfoEntries + 1, '\n');
+    check(mountTableDeviceCollision(tooMany, INT32_MAX) == -E2BIG, "mount entry bound enforced");
+    std::string tooLarge(GuestDeviceDetail::maxMountInfoBytes + 1, 'x');
+    tooLarge.back() = '\n';
+    check(mountTableDeviceCollision(tooLarge, INT32_MAX) == -E2BIG, "mount snapshot byte bound enforced");
+}
 static int32_t readonlyGuestDeviceNamespace() {
 	int32_t nativeDevice = 0;
 	for (const char* path : {"/", "/proc", "/dev", "/sys", "/tmp"}) {
@@ -786,7 +814,7 @@ int main(int argc, char** argv) {
 		"ordinary private-directory invocation"); alarm(60); executable = argv[0];
 	try {
 		if (argc == 3) return resumeChild(argv[2]);
-		auto device = readonlyGuestDeviceNamespace(); sharedDeviceNamespace(device); nativeCapability(argv[1]); admission(argv[1]); permissions(argv[1]); dataAndLinks(argv[1]);
+		mountInventoryParser(); auto device = readonlyGuestDeviceNamespace(); sharedDeviceNamespace(device); nativeCapability(argv[1]); admission(argv[1]); permissions(argv[1]); dataAndLinks(argv[1]);
 		restartOwners(argv[1], device); writableFileNumbers(argv[1], device); splitWritableAlias(argv[1]); creationAndNamespace(argv[1]);
 		readonlyOrdinals(argv[1]); readonlyAndForeign(argv[1]); mutationFailures(argv[1]); closeFailures(argv[1]); restartAndExternalMismatch(argv[1]); serialWrites(argv[1]);
 	} catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }

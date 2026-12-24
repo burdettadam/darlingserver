@@ -710,7 +710,7 @@ foreach(topic filesystem_records filesystem_account filesystem_authority filesys
 	if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
 		target_include_directories(dserver_${topic}_test PRIVATE ${OPENSSL_INCLUDE_DIR})
 	endif()
-	target_link_libraries(dserver_${topic}_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+	target_link_libraries(dserver_${topic}_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY} ${LIBMOUNT_LIBRARY})
 	set_tests_properties(darlingserver_${topic} PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 endforeach()
 
@@ -727,7 +727,7 @@ target_include_directories(dserver_image_generation_authority_test PRIVATE ${roo
 if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
 	target_include_directories(dserver_image_generation_authority_test PRIVATE ${OPENSSL_INCLUDE_DIR})
 endif()
-target_link_libraries(dserver_image_generation_authority_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+target_link_libraries(dserver_image_generation_authority_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY} ${LIBMOUNT_LIBRARY})
 add_test(NAME darlingserver_image_generation_authority
 	COMMAND python3 -B ${root}/../../../tests/image-generation-authority.py --consumer $<TARGET_FILE:dserver_image_generation_authority_test>)
 set_tests_properties(darlingserver_image_generation_authority PROPERTIES TIMEOUT 90 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
@@ -745,7 +745,7 @@ target_include_directories(dserver_protected_generation_test PRIVATE ${root}/int
 if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
 	target_include_directories(dserver_protected_generation_test PRIVATE ${OPENSSL_INCLUDE_DIR})
 endif()
-target_link_libraries(dserver_protected_generation_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+target_link_libraries(dserver_protected_generation_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY} ${LIBMOUNT_LIBRARY})
 add_test(NAME darlingserver_protected_generation
 	COMMAND python3 -B ${root}/tests/protected-generation.py --server-root ${root}
 		--consumer $<TARGET_FILE:dserver_protected_generation_test>)
@@ -840,7 +840,7 @@ endif()
 if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
 	target_include_directories(dserver_process_filesystem_test PRIVATE ${OPENSSL_INCLUDE_DIR})
 endif()
-target_link_libraries(dserver_process_filesystem_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+target_link_libraries(dserver_process_filesystem_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY} ${LIBMOUNT_LIBRARY})
 add_dependencies(dserver_process_filesystem_test dserver_test_rpc)
 get_filename_component(dserver_image_publisher_root_default "${root}/../../.." ABSOLUTE)
 set(DSERVER_IMAGE_PUBLISHER_ROOT "${dserver_image_publisher_root_default}" CACHE PATH
@@ -920,7 +920,7 @@ endif()
 if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
 	target_include_directories(dserver_process_prepare_exec_test PRIVATE ${OPENSSL_INCLUDE_DIR})
 endif()
-target_link_libraries(dserver_process_prepare_exec_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+target_link_libraries(dserver_process_prepare_exec_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY} ${LIBMOUNT_LIBRARY})
 add_dependencies(dserver_process_prepare_exec_test dserver_test_rpc)
 add_test(NAME darlingserver_process_prepare_exec
 	COMMAND sh ${host}/with-temp-dir.sh $<TARGET_FILE:dserver_process_prepare_exec_test>)
@@ -1034,7 +1034,7 @@ endif()
 if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
 	target_include_directories(dserver_open_file_description_test PRIVATE ${OPENSSL_INCLUDE_DIR})
 endif()
-target_link_libraries(dserver_open_file_description_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+target_link_libraries(dserver_open_file_description_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY} ${LIBMOUNT_LIBRARY})
 add_dependencies(dserver_open_file_description_test dserver_test_rpc)
 add_test(NAME darlingserver_open_file_description
 	COMMAND python3 -I -B ${root}/tests/process-filesystem-generation.py
@@ -1074,7 +1074,7 @@ target_link_options(dserver_composefs_authority_test PRIVATE -pthread)
 if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
 	target_include_directories(dserver_composefs_authority_test PRIVATE ${OPENSSL_INCLUDE_DIR})
 endif()
-target_link_libraries(dserver_composefs_authority_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+target_link_libraries(dserver_composefs_authority_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY} ${LIBMOUNT_LIBRARY})
 add_dependencies(dserver_composefs_authority_test dserver_test_rpc)
 add_test(NAME darlingserver_composefs_authority_refusal
 	COMMAND dserver_composefs_authority_test --ordinary-refusal)
