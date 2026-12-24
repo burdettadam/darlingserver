@@ -117,6 +117,20 @@ int lifetimeStatus(int descriptor) {
 	return descriptor < 0 ? -EBADF : processLifetimeStatus(descriptor);
 }
 
+// A retained memory descriptor can outlive the process. Apply the same
+// kernel lifetime check to both replay paths before publishing a cached image.
+NativeWorkOutcome replayCapturedImage(const NativeWorkContext& budget, int lifetimeDescriptor,
+	const std::weak_ptr<const RetainedImageMemory>& image,
+	std::shared_ptr<const RetainedImageMemory>& output) {
+	auto retained = image.lock();
+	if (!retained) return {-ESTALE};
+	if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
+	if (int error = lifetimeStatus(lifetimeDescriptor)) return {error};
+	if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
+	output = std::move(retained);
+	return {};
+}
+
 // SO_PEERCRED and SCM_CREDENTIALS remain mandatory. Pin the actual peer of
 // this connected supervisor socket instead of reopening its numeric PID.
 int pinStandardSupervisor(int channel, FD& output) {
@@ -397,13 +411,8 @@ NativeWorkOutcome InitialImageMemoryCapture::capture(const NativeWorkContext& co
 	if (auto outcome = budget.lock(lock); !outcome.succeeded()) return outcome;
 	if (_attempted) {
 		if (std::memcmp(&_binding, &selected, sizeof(selected))) return {-ESTALE};
-		if (!_error) {
-			auto retained = _image.lock();
-			if (!retained) return {-ESTALE};
-			if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
-			output = std::move(retained);
-		}
-		return {_error};
+		if (_error) return {_error};
+		return replayCapturedImage(budget, lifetimeDescriptor, _image, output);
 	}
 	if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
 	NativeWorkOutcome outcome{lifetimeStatus(lifetimeDescriptor)};
@@ -477,11 +486,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::capture(const NativeWorkContext
 	if (_attempted && selected.imageSequence <= _binding.imageSequence) {
 		if (std::memcmp(&_binding, &selected, sizeof(selected))) return {-ESTALE};
 		if (_error) return {_error};
-		auto retained = _image.lock();
-		if (!retained) return {-ESTALE};
-		if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
-		output = std::move(retained);
-		return {};
+		return replayCapturedImage(budget, lifetimeDescriptor, _image, output);
 	}
 	// A failed exchange can leave an unread reply. Retire the channel instead
 	// of retrying it or attributing that reply to another replacement image.

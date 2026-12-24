@@ -22,12 +22,26 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
 namespace DarlingServer {
 class Process {
 public:
+	// Seed only the receipt. The cache lookup and pidfd poll are production code.
+	template<class Capture>
+	static int replayImage(const RetainedImageMemory::CaptureBinding& binding, int lifetime,
+		const std::shared_ptr<const RetainedImageMemory>& image,
+		std::shared_ptr<const RetainedImageMemory>& output) {
+		Capture owner(binding.nativeProcess, FD(), {getpid(), getuid(), getgid()});
+		if constexpr (std::is_same_v<Capture, ReplacementImageMemoryCapture>)
+			owner._processIdentity = binding.processIdentity;
+		owner._attempted = true;
+		owner._binding = binding;
+		owner._image = image;
+		return owner.capture(binding, lifetime, output);
+	}
 	using ExecAttemptID = uint64_t;
 	struct ExecStartup {
 		std::optional<ExecAdmission> admission;
@@ -190,6 +204,37 @@ static void check(bool condition, const char* label) {
 static dtape_exec_credential_plan_t ordinaryPlan() {
 	return {{501, 502, 503, 504, 505, 506}, 501, 502, 0755,
 		dtape_exec_credential_policy_ordinary, true};
+}
+
+static void captureReplayControls() {
+	int gate[2];
+	check(pipe2(gate, O_CLOEXEC) == 0, "create child lifetime gate");
+	FD reader(gate[0]), writer(gate[1]);
+	const auto child = fork();
+	check(child >= 0, "create process for replay lifetime control");
+	if (!child) {
+		close(writer.fd());
+		char c;
+		_exit(read(reader.fd(), &c, 1) == 0 ? 0 : 1);
+	}
+	FD lifetime(static_cast<int>(syscall(SYS_pidfd_open, child, 0)));
+	check(lifetime.fd() >= 0, "pin replay lifetime with Linux pidfd");
+	auto initial = RetainedImageMemoryFixture::image(17, 0);
+	auto replacement = RetainedImageMemoryFixture::image(17, 1);
+	auto replay = [&](int fd, int expected) {
+		auto output = replacement;
+		check(Process::replayImage<InitialImageMemoryCapture>({1, child, 17, 0}, fd, initial, output) == expected &&
+			output == (expected ? replacement : initial), "initial replay requires live process and preserves output on failure");
+		output = initial;
+		check(Process::replayImage<ReplacementImageMemoryCapture>({2, child, 17, 1}, fd, replacement, output) == expected &&
+			output == (expected ? initial : replacement), "replacement replay requires live process and preserves output on failure");
+	};
+	replay(lifetime.fd(), 0);
+	writer = FD();
+	int status = 0;
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status), "retire replay lifetime");
+	replay(lifetime.fd(), -ESRCH);
+	replay(-1, -EBADF);
 }
 
 // The supervisor creates its own socketpair and passes both ends. Keep the
@@ -909,6 +954,7 @@ int main() {
 	selected.startup->disposition = dserver_exec_startup_restricted;
 	check(process._selectedExecStartupStatusLocked(selected) == -EOPNOTSUPP,
 		"a matching standard snapshot does not satisfy restricted observer requirements");
+	captureReplayControls();
 	supervisorExit(true);
 	supervisorExit(false);
 	supervisorPhaseControls();
