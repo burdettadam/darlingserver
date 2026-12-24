@@ -18,6 +18,8 @@ int main(int argc, char** argv) {
 	check(fstat(prefix.fd(), &st), "open fixture");
 	FD target;
 	if (geteuid()) {
+		check(Volume::validLeaf("../other") || Volume::validLeaf(".") || Volume::validLeaf("name/other") ||
+			!Volume::validLeaf("darling-test"), "account leaf validation");
 		check(Volume::destination(prefix.fd(), target) != -ENOENT, "missing target");
 		check(mkdirat(prefix.fd(), "Volumes", 0700), "prepare Volumes");
 		check(symlinkat("/", prefix.fd(), "Volumes/DarlingData"), "make link");
@@ -42,5 +44,10 @@ int main(int argc, char** argv) {
 	check(Volume::destination(prefix.fd(), actual) != -EXDEV, "refuse double mount");
 	check(Volume::destination(prefix.fd(), actual, true), "reopen mounted view");
 	check(Volume::verify(source.fd(), actual.fd()), "verify mapped root");
+	auto lookup = [&](const char* path, int flags, bool mounted, FD& output) {
+		return Volume::openBeneath(prefix.fd(), path, flags, mounted, output);
+	};
+	for (auto tree : {Volume::AccountTree::Homes, Volume::AccountTree::Services})
+		check(Volume::attachAccounts(prefix.fd(), st.st_uid, st.st_gid, tree, lookup), "account volume attachment");
 	std::puts("PASS: native mapped data volume attached by retained descriptors");
 }

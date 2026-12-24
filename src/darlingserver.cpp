@@ -1636,6 +1636,15 @@ int main(int argc, char** argv) {
 				if (!error) error = Volume::verify(source.fd(), actual.fd());
 			}
 		}
+		auto lookup = [&](const char* path, int flags, bool mounted, DarlingServer::FD& result) {
+			temp_drop_privileges(userUID, userGID);
+			int status = Volume::openBeneath(mergedFd, path, flags, mounted, result);
+			regain_privileges();
+			return status;
+		};
+		for (auto kind : {Volume::AccountTree::Homes, Volume::AccountTree::Services}) {
+			if (!error) error = Volume::attachAccounts(prefixFd, userUID, userGID, kind, lookup);
+		}
 		if (error) {
 			fprintf(stderr, "Cannot attach native guest data volume: %s\n", strerror(-error));
 			exit(EX_OSERR);
