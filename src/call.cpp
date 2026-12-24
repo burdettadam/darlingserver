@@ -4331,7 +4331,8 @@ void DarlingServer::Call::CsRegisterImage::processCall() {
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
-			if (!process->imageLaunchRequirement().second.empty()) {
+			auto request = process->signingRequest();
+			if (!request.requirement.empty()) {
 				// An older loader cannot enforce a requirement. Stop it before it can enter the image.
 				thread->sendSignal(SIGKILL);
 				_sendReply(-EPERM, 0);
@@ -4339,12 +4340,10 @@ void DarlingServer::Call::CsRegisterImage::processCall() {
 			}
 			// read before anything is recorded; the descriptor stays ours (and is closed with the call).
 			// pages and the CMS signature are only checked when the process's policy asks for it.
-			auto observed = process->codeSigningState();
-			auto policy = observed.code_signing_policy;
+			auto policy = request.registration.policy;
 			auto image = std::make_shared<CodeSigning::Image>(CodeSigning::verifyImage(_body.image, _body.image_offset, CodeSigning::checksForPolicy(policy), trustStoreContains));
 
-			if (!process->registerCodeSigningImage(image, _body.image, _body.image_offset,
-				observed.generation, observed.code_signing_policy)) {
+			if (!process->registerCodeSigningImage(image, _body.image, _body.image_offset, request)) {
 				code = -EPERM;
 			} else {
 				flags = image->state.flags;
@@ -4367,7 +4366,7 @@ void DarlingServer::Call::CsRegisterImage::processCall() {
 void DarlingServer::Call::CsHasLaunchRequirement::processCall() {
 	auto thread = _thread.lock();
 	auto process = thread ? thread->process() : nullptr;
-	_sendReply(process ? 0 : -ESRCH, process && !process->imageLaunchRequirement().second.empty());
+	_sendReply(process ? 0 : -ESRCH, process && !process->signingRequest().requirement.empty());
 }
 
 void DarlingServer::Call::CsRegisterLaunchImage::processCall() {
@@ -4377,7 +4376,8 @@ void DarlingServer::Call::CsRegisterLaunchImage::processCall() {
 		_sendReply(-ESRCH, 0);
 		return;
 	}
-	auto [generation, bytes] = process->imageLaunchRequirement();
+	auto request = process->signingRequest();
+	const auto& bytes = request.requirement;
 	if (bytes.empty()) {
 		_sendReply(-EINVAL, 0);
 		return;
@@ -4386,7 +4386,7 @@ void DarlingServer::Call::CsRegisterLaunchImage::processCall() {
 	auto image = std::make_shared<CodeSigning::Image>();
 	int code = CodeSigning::verifyLaunchImage(_body.image, _body.image_offset,
 		{bytes.data(), bytes.size()}, trustStoreContains, *image);
-	if (code == 0 && !process->registerLaunchCodeSigningImage(image, generation)) {
+	if (code == 0 && !process->registerCodeSigningImage(image, _body.image, _body.image_offset, request)) {
 		code = -EPERM;
 	}
 	_sendReply(code, code == 0 ? image->state.flags : 0);

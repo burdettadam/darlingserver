@@ -34,6 +34,7 @@
 
 #include <darlingserver/duct-tape.h>
 #include <darlingserver/utility.hpp>
+#include <darlingserver/exec-registration.hpp>
 #include <darlingserver/kqchan.hpp>
 #include <darlingserver/rpc.h>
 #include <darlingserver/logging.hpp>
@@ -499,6 +500,7 @@ namespace DarlingServer {
 
 		// code signing state; see `dserver_cs_state_t`
 		dserver_cs_state_t _csState;
+		ExecRegistration _registrationLocked() const;
 		std::shared_ptr<const CodeSigning::Image> _csImage;
 		bool _csMayRegister = false;
 		void _resetCodeSigningState();
@@ -940,18 +942,13 @@ namespace DarlingServer {
 		std::shared_ptr<const CodeSigning::Image> codeSigningImage() const;
 	bool codeSigningImageForAuditVersion(uint32_t version, std::shared_ptr<const CodeSigning::Image>& image) const;
 
-		/**
-		 * Records the image the process starts from.
-		 *
-		 * @returns `false` if, under the `enforce` policy, the process may not register an image (a
-		 *          forked process, or one that already registered since it started).
-		 */
+		struct SigningRequest {
+			ExecRegistration registration;
+			std::vector<uint8_t> requirement;
+		};
+		SigningRequest signingRequest() const;
 		bool registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image,
-			int sourceFD = -1, uint64_t imageOffset = 0, uint64_t observedGeneration = 0,
-			uint32_t observedPolicy = dserver_code_signing_policy_off,
-			std::optional<uint64_t> launchGeneration = std::nullopt);
-		bool registerLaunchCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image, uint64_t generation);
-		std::pair<uint64_t, std::vector<uint8_t>> imageLaunchRequirement() const;
+			int sourceFD, uint64_t imageOffset, const SigningRequest& request);
 
 		/**
 		 * Sets and clears `CS_*` flags; the caller decides which ones may be changed.

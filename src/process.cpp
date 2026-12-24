@@ -1457,64 +1457,35 @@ bool DarlingServer::Process::codeSigningImageForAuditVersion(uint32_t version,
 	return true;
 }
 
-std::pair<uint64_t, std::vector<uint8_t>> DarlingServer::Process::imageLaunchRequirement() const {
-	std::shared_lock lock(_rwlock);
-	return {_csState.generation, _imageLaunchRequirement};
+DarlingServer::ExecRegistration DarlingServer::Process::_registrationLocked() const {
+	return {_csState.generation, _activeExecAttempt, _execImageSequence,
+		static_cast<uint32_t>(_csState.code_signing_policy), _hasSelectedStartupFilesystemLocked(),
+		_execReplacementReady, _activeExecImage};
 }
 
-bool DarlingServer::Process::registerLaunchCodeSigningImage(
-	std::shared_ptr<const CodeSigning::Image> image, uint64_t generation) {
-	return registerCodeSigningImage(std::move(image), -1, 0, 0,
-		dserver_code_signing_policy_off, generation);
+DarlingServer::Process::SigningRequest DarlingServer::Process::signingRequest() const {
+	std::shared_lock lock(_rwlock);
+	return {_registrationLocked(), _imageLaunchRequirement};
 }
 
 bool DarlingServer::Process::registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image,
-	int sourceFD, uint64_t imageOffset, uint64_t observedGeneration, uint32_t observedPolicy,
-	std::optional<uint64_t> launchGeneration) {
-	std::shared_ptr<PreparedExec> selected;
-	ExecAttemptID attempt = 0;
-	{
-		std::shared_lock lock(_rwlock);
-		if (_dead || !image) return false;
-		if (_hasSelectedStartupFilesystemLocked() && _activeExecAttempt) {
-			selected = _activeSelectedExec;
-			attempt = _activeExecAttempt;
-			if (!selected || !selected->executable || selected->attempt != attempt ||
-				selected->session != _developmentFilesystem || selected->image != _activeExecImage ||
-				selected->executable->source() != _activeExecImage || _execImageSequence != attempt ||
-				!_execReplacementReady || sourceFD < 0 || imageOffset != 0 ||
-				observedPolicy != dserver_code_signing_policy_enforce ||
-				_csState.code_signing_policy != observedPolicy || _csState.generation != observedGeneration)
-				return false;
-		}
-	}
-	if (selected) {
-		bool matches = false;
-		if (selected->image->matches(sourceFD, matches) || !matches) return false;
-	}
+	int sourceFD, uint64_t imageOffset, const SigningRequest& request) {
+	const auto& observed = request.registration;
+	const bool launch = !request.requirement.empty();
+	const bool enforce = observed.policy == dserver_code_signing_policy_enforce;
+	if (!image || !observed.accepts(sourceFD, imageOffset, enforce, launch)) return false;
+
 	std::unique_lock lock(_rwlock);
-	if (_dead) return false;
-	if (selected) {
-		if (!_hasSelectedStartupFilesystemLocked() || _activeSelectedExec != selected ||
-			_activeExecAttempt != attempt || _execImageSequence != attempt || !_execReplacementReady ||
-			selected->session != _developmentFilesystem || _activeExecImage != selected->image ||
-			_csState.generation != observedGeneration || _csState.code_signing_policy != observedPolicy)
-			return false;
-	} else if (_hasSelectedStartupFilesystemLocked() && _activeExecAttempt) {
-		return false;
-	}
+	if (_dead || !observed.current(_registrationLocked()) ||
+		request.requirement != _imageLaunchRequirement ||
+		(!_csMayRegister && (launch || enforce || image->maySetProcessResponsibility))) return false;
 
-	if (launchGeneration) {
-		if (_imageLaunchRequirement.empty() || !_csMayRegister || *launchGeneration != _csState.generation) {
-			return false;
-		}
-	} else if (!_imageLaunchRequirement.empty()) {
-		return false;
-	}
-
-	// registering once per exec only matters when a code signing policy is in effect
-	if (!image || (!_csMayRegister && (_csState.code_signing_policy == dserver_code_signing_policy_enforce ||
-			image->maySetProcessResponsibility))) {
+	auto selected = _activeSelectedExec;
+	if (observed.selected && observed.attempt) {
+		if (!selected || !selected->executable || selected->attempt != observed.attempt ||
+			selected->session != _developmentFilesystem || selected->image != observed.source ||
+			selected->executable->source() != observed.source) return false;
+	} else if (selected) {
 		return false;
 	}
 	_csMayRegister = false;

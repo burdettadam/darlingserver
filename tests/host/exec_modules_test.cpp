@@ -4,6 +4,9 @@
 #include <darlingserver/exec-routing.hpp>
 #include <darlingserver/exec-standard-descriptors.hpp>
 #include <darlingserver/process-lifetime.hpp>
+#include <darlingserver/exec-registration.hpp>
+#include <sys/mman.h>
+#include <sys/sendfile.h>
 #include <cstdio>
 #include <cstring>
 #include <sys/syscall.h>
@@ -56,7 +59,50 @@ static bool routing() {
 	return true;
 }
 
+static bool registration() {
+	auto source = std::make_shared<Filesystem::ReadableObject>();
+	int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+	CHECK(fd >= 0 && !Filesystem::ReadableObject::pin(fd, *source));
+	ExecRegistration state{12, 4, 4, 1, false, true, source};
+	CHECK(state.current(state) && state.accepts(fd, 0, false, false));
+	auto stale = state;
+	stale.generation++;
+	CHECK(!state.current(stale));
+	stale = state; stale.policy++;
+	CHECK(!state.current(stale));
+	stale = state; stale.attempt = 0; stale.source.reset();
+	CHECK(!state.current(stale) && !stale.current(state));
+	stale = state; stale.sequence++;
+	CHECK(!stale.current(stale) && !stale.accepts(fd, 0, false, false));
+	stale = state; stale.ready = false;
+	CHECK(!state.current(stale) && !stale.accepts(fd, 0, false, false));
+	stale = state; stale.selected = true;
+	CHECK(!state.current(stale) && stale.accepts(fd, 0, true, false));
+	CHECK(!stale.accepts(fd, 1, true, false) && !stale.accepts(fd, 0, false, false));
+	CHECK(!stale.accepts(fd, 0, true, true));
+	int copy = memfd_create("registration", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	Filesystem::NativeMetadata held{};
+	CHECK(copy >= 0 && !source->nativeMetadata(held));
+	CHECK(!ftruncate(copy, held.size));
+	CHECK(!state.accepts(copy, 0, false, false) && !state.accepts(copy, 0, true, false));
+	CHECK(!fcntl(copy, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL));
+	CHECK(!state.accepts(copy, 0, true, false) && !state.accepts(copy, 0, false, true));
+	close(copy);
+	copy = memfd_create("snapshot", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	off_t pos = 0;
+	CHECK(copy >= 0 && sendfile(copy, fd, &pos, held.size) == static_cast<ssize_t>(held.size));
+	CHECK(!fcntl(copy, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL));
+	CHECK(state.accepts(copy, 0, true, false) && state.accepts(copy, 0, false, true));
+	CHECK(!state.accepts(copy, held.size, true, false) && !stale.accepts(copy, 0, true, false));
+	CHECK(lseek(fd, 0, SEEK_CUR) == 0 && lseek(copy, 0, SEEK_CUR) == pos);
+	CHECK(!state.accepts(-1, 0, false, false));
+	close(copy);
+	close(fd);
+	return true;
+}
+
 static bool authority() {
+	CHECK(registration());
 	auto check = [](const Metadata& m) {
 		return ExecImageAuthority::executableCandidateStatus(Policy::OrdinaryOnly, m, plan);
 	};
