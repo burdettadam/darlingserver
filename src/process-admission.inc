@@ -39,23 +39,29 @@ int DarlingServer::Process::_selectedExecStandardObservationStatusLocked(const P
 	const auto& observed = selected.admittedSupervisorStandards;
 	const auto& lifetime = selected.admittedSupervisorLifetime;
 	// The trusted startup option is immutable on the retained capture owner.
-	// Memory-only startup keeps its existing ordinary completion behavior.
-	if (!_replacementImageMemoryCapture || !_replacementImageMemoryCapture->standardObservationEnabled())
-		return observed || lifetime ? -ESTALE : 0;
+	// A memory-only capture needs no descriptor receipt, but its child must
+	// still be live at credential publication.
+	if (!_replacementImageMemoryCapture || !_replacementImageMemoryCapture->standardObservationEnabled()) {
+		if (observed || lifetime) return -ESTALE;
+		if (!_replacementImageMemoryCapture) return 0;
+		return _pidfd ? processLifetimeStatus(_pidfd->fd()) : -ESRCH;
+	}
 	if (!observed || !lifetime) return -EPROTO;
 	if (_pidfd != lifetime || !observed->matches(_replacementImageMemoryCapture, _imageMemory,
 		{3, id(), eternalID(), _execImageSequence, selected.attempt, dserver_exec_startup_admit, 0}))
 		return -ESTALE;
-	return 0;
+	// The monitor may still be waiting for this lock after native exit.
+	// Poll the same pinned child lifetime without consuming its notification.
+	return processLifetimeStatus(lifetime->fd());
 };
 
 int DarlingServer::Process::_selectedExecStandardPlanStatusLocked(const PreparedExec& selected,
 	bool requireConfirmation) const {
+	if (int error = _selectedExecStandardObservationStatusLocked(selected)) return error;
 	const auto& plan = selected.standardPlan;
 	const auto& confirmation = selected.standardConfirmation;
 	if (!_replacementImageMemoryCapture || !_replacementImageMemoryCapture->standardDispositionEnabled())
 		return plan || confirmation ? -ESTALE : 0;
-	if (int error = _selectedExecStandardObservationStatusLocked(selected)) return error;
 	if (!selected.startupAdmitted || !selected.admittedStandardDescriptors || !plan) return -EPROTO;
 	if (!selected.session || !selected.admittedStandardDescriptors->matches(selected.session,
 		eternalID(), selected.session->attachment, _execImageSequence, selected.attempt) ||
@@ -93,7 +99,6 @@ int DarlingServer::Process::_selectedExecCompletionStatusLocked(ExecAttemptID at
 	if (int error = _selectedExecStartupStatusLocked(*selected)) return error;
 	if (!selected->admittedStandardDescriptors->matches(selected->session, eternalID(),
 		selected->session->attachment, _execImageSequence, attempt)) return -ESTALE;
-	if (int error = _selectedExecStandardObservationStatusLocked(*selected)) return error;
 	if (int error = _selectedExecStandardPlanStatusLocked(*selected, true)) return error;
 	if (int error = ExecAdmission::ordinaryExecutableStatus(selected->executable->policy(),
 		selected->executable->metadata(), *selected->credentialPlan)) return error;

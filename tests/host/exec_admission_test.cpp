@@ -322,6 +322,10 @@ static void supervisorPhaseControls() {
 		FD(), false, binding, process._imageMemory);
 	check(process._selectedExecStandardObservationStatusLocked(selected) == 0,
 		"memory-only capture does not acquire a standard-observation requirement");
+	auto savedLifetime = std::move(process._pidfd);
+	check(process._selectedExecStandardPlanStatusLocked(selected, true) == -ESRCH,
+		"memory-only completion cannot publish without a native lifetime");
+	process._pidfd = std::move(savedLifetime);
 
 	int sockets[2];
 	check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) == 0,
@@ -397,6 +401,28 @@ static void supervisorPhaseControls() {
 	check(process._selectedExecStandardObservationStatusLocked(selected) == 0 &&
 		selected.admittedSupervisorStandards == observed,
 		"all refusals preserve the original accepted immutable receipt");
+
+	// The native child can exit before the monitor publishes _dead.
+	// Exercise the supported legacy lifetime pipe without consuming any bytes.
+	int events[2];
+	check(pipe2(events, O_CLOEXEC) == 0, "prepare independent child lifetime notification");
+	FD notifier(events[1]);
+	process._pidfd = selected.admittedSupervisorLifetime = std::make_shared<FD>(events[0]);
+	check(process._selectedExecStandardObservationStatusLocked(selected) == 0,
+		"child lifetime remains quiet before retirement");
+	char marker = 'x';
+	check(write(notifier.fd(), &marker, 1) == 1 &&
+		process._selectedExecStandardObservationStatusLocked(selected) == -ESRCH,
+		"child retirement blocks completion while the supervisor remains live");
+	char received = 0;
+	check(read(events[0], &received, 1) == 1 && received == marker,
+		"completion leaves the child notification to its monitor");
+	notifier = FD();
+	check(process._selectedExecStandardObservationStatusLocked(selected) == -ESRCH,
+		"child lifetime hangup blocks completion");
+	check(process._selectedExecStandardPlanStatusLocked(selected, true) == -ESRCH,
+		"observation-only completion cannot skip child retirement");
+	process._pidfd = selected.admittedSupervisorLifetime = lifetime;
 
 	std::weak_ptr<ReplacementImageMemoryCapture> weakCapture = capture;
 	std::weak_ptr<const RetainedImageMemory> weakImage = image;

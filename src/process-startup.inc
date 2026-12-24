@@ -93,7 +93,6 @@ int DarlingServer::Process::_execStartupStatusLocked(const std::shared_ptr<Threa
 		if (!_execReplacementReady) return -EBUSY;
 		if (!selected->startup) return -EPROTO;
 		if (selected->startupAdmitted) {
-			if (int error = _selectedExecStandardObservationStatusLocked(*selected)) return error;
 			if (int error = _selectedExecStandardPlanStatusLocked(*selected, false)) return error;
 		}
 		if (phase == dserver_exec_startup_confirm) {
