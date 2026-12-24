@@ -71,10 +71,11 @@ int DarlingServer::Process::_execStartupStatusLocked(const std::shared_ptr<Threa
 	if (int error = _filesystemAdmissionStatusLocked(); error && error != -EBUSY) return error;
 	if (!processIdentity || !attempt || processIdentity != eternalID()) return -ESRCH;
 	if (!thread || thread->id() != id() || thread->nsid() != nsid()) return -EPERM;
-	if (!_hasSelectedStartupFilesystemLocked() || _architecture != Architecture::x86_64 ||
-		!_execForkCheckinCompleteLocked() || !_replacementImageMemoryCapture ||
-		_csState.code_signing_policy != dserver_code_signing_policy_enforce)
-		return -EOPNOTSUPP;
+	const ExecRouting::Session session{_hasSelectedStartupFilesystemLocked(),
+		_architecture == Architecture::x86_64, _execForkCheckinCompleteLocked(),
+		static_cast<bool>(_replacementImageMemoryCapture),
+		_csState.code_signing_policy == dserver_code_signing_policy_enforce};
+	if (int error = session.status()) return error;
 	if (!selected || selected->attempt != attempt || selected->session != _developmentFilesystem ||
 		!selected->image || !selected->executable || selected->executable->source() != selected->image ||
 		!selected->credentialPlan) return -ESTALE;

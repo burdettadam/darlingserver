@@ -23,6 +23,7 @@
 #include <darlingserver/call.hpp>
 #include <algorithm>
 #include <darlingserver/exec-transition.h>
+#include <darlingserver/exec-routing.hpp>
 #include <darlingserver/exec-startup.h>
 #include <darlingserver/readonly-filesystem-protocol.h>
 #include <darlingserver/recorded-regular-stat.h>
@@ -1380,19 +1381,15 @@ void DarlingServer::Call::Checkout::processCall() {
 	Process::ExecAttemptID execAttempt = 0;
 	uint64_t processIdentity = 0;
 	bool threadDied = false;
-	if (_body.image_fd < -1 || (_body.image_fd >= 0 &&
-		(!_body.executing_macho || _body.exec_listener_pipe < 0))) {
-		_sendReply(-EINVAL, 0, 0);
-		return;
+	ExecRouting::Peer route{};
+	if (_body.exec_listener_pipe >= 0) {
+		code = ExecRouting::checkout(Server::sharedInstance().startupFilesystem().source(),
+			_body.executing_macho, _body.image_fd, route);
+	} else if (_body.image_fd != -1) {
+		code = -EINVAL;
 	}
-	const bool selectedNamespace = Server::sharedInstance().startupFilesystem().source() ==
-		StartupFilesystem::Source::Composefs;
-	// The selected namespace admits only its prepared ordinary Mach-O source.
-	// Process admission below also requires the exact startup attachment;
-	// neither pre-attachment nor native/script checkout gains a fallback.
-	if (_body.exec_listener_pipe >= 0 && selectedNamespace &&
-		(!_body.executing_macho || _body.image_fd < 0)) {
-		_sendReply(-EOPNOTSUPP, 0, 0);
+	if (code) {
+		_sendReply(code, 0, 0);
 		return;
 	}
 
@@ -1421,7 +1418,7 @@ void DarlingServer::Call::Checkout::processCall() {
 						// then always finds it, however late the pipe's hangup is handled (Process::notifyCheckin)
 						if (replacingWithDarlingProcess) {
 							code = process->noteSelectedExecCheckout(execAttempt, _body.image_fd,
-								selectedNamespace ? thread.get() : nullptr);
+								route == ExecRouting::Peer::Managed ? thread.get() : nullptr);
 							if (code == 0) processIdentity = process->eternalID();
 						}
 
@@ -2907,10 +2904,12 @@ void DarlingServer::Call::MldrPath::processCall() {
 				// The loader negotiates with NULL/0 before initial attachment and
 				// before replacement check-in. That query performs no memory I/O.
 				if (_body.buffer_size > 0) {
-					if (Server::sharedInstance().startupFilesystem().source() == StartupFilesystem::Source::Composefs) {
+					ExecRouting::Peer route;
+					code = ExecRouting::transport(Server::sharedInstance().startupFilesystem().source(), route);
+					if (!code && route == ExecRouting::Peer::Managed) {
 						code = process->readonlyFilesystemMldrPath(std::move(thread), std::move(mldrPath),
 							_body.buffer, _body.buffer_size);
-					} else {
+					} else if (!code) {
 						auto tmpstr = mldrPath.substr(0, _body.buffer_size - 1);
 						auto len = std::min(tmpstr.length() + 1, _body.buffer_size);
 						if (!process->writeMemory(_body.buffer, tmpstr.c_str(), len, &code)) code = -code;

@@ -4,6 +4,7 @@
 // adapters observe lifecycle effects; they do not qualify guest credentials.
 #include "../../internal-include/darlingserver/native-context-owners.hpp"
 #include "../../internal-include/darlingserver/exec-replacement-admission.hpp"
+#include <darlingserver/exec-routing.hpp>
 #include <condition_variable>
 #include <chrono>
 #include <algorithm>
@@ -576,7 +577,7 @@ struct Monitor {
     }
 };
 struct StartupFilesystem {
-    enum class Source { Legacy, Composefs };
+    using Source = ExecRouting::Source;
     Source selected = Source::Legacy;
     Source source() const { return selected; }
 };

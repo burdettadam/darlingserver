@@ -55,10 +55,12 @@ ReadonlyDescriptorLease::~ReadonlyDescriptorLease() noexcept {
 
 int Process::_selectedExecAdmissionStatusLocked() const {
 	if (int error = _filesystemAdmissionStatusLocked()) return error;
-	if (!_hasSelectedStartupFilesystemLocked() || _architecture != Architecture::x86_64 ||
-		!_execForkCheckinCompleteLocked() || !_replacementImageMemoryCapture ||
-		_csState.code_signing_policy != dserver_code_signing_policy_enforce ||
-		!Config::hasMldrPathOverride() || !_imageMemory ||
+	const ExecRouting::Session session{_hasSelectedStartupFilesystemLocked(),
+		_architecture == Architecture::x86_64, _execForkCheckinCompleteLocked(),
+		static_cast<bool>(_replacementImageMemoryCapture),
+		_csState.code_signing_policy == dserver_code_signing_policy_enforce};
+	if (int error = session.status()) return error;
+	if (!Config::hasMldrPathOverride() || !_imageMemory ||
 		!_imageMemory->matches(eternalID(), _execImageSequence)) return -EOPNOTSUPP;
 	if (_pendingSelectedExec || _activeSelectedExec) return -ESTALE;
 	return 0;

@@ -27,6 +27,20 @@ static bool routing() {
 	Identity other = std::make_shared<StartupFilesystemIdentity>();
 	Identity borrowed(other, root.get());
 	Peer peer = Peer::DevelopmentStat;
+	CHECK(checkout(Source::Empty, true, 3, peer) == -ENXIO);
+	CHECK(checkout(Source::Legacy, false, 3, peer) == -EINVAL);
+	CHECK(checkout(Source::Legacy, true, -2, peer) == -EINVAL);
+	CHECK(checkout(Source::Composefs, true, -1, peer) == -EOPNOTSUPP);
+	CHECK(checkout(Source::Composefs, false, -1, peer) == -EOPNOTSUPP);
+	CHECK(peer == Peer::DevelopmentStat);
+	CHECK(!checkout(Source::Legacy, false, -1, peer) && peer == Peer::Native);
+	CHECK(!checkout(Source::Legacy, true, 3, peer) && peer == Peer::Native);
+	CHECK(!checkout(Source::Composefs, true, 3, peer) && peer == Peer::Managed);
+	for (unsigned mask = 0; mask < 32; ++mask) {
+		Session session{bool(mask & 1), bool(mask & 2), bool(mask & 4), bool(mask & 8), bool(mask & 16)};
+		CHECK(session.status() == (mask == 31 ? 0 : -EOPNOTSUPP));
+	}
+	peer = Peer::DevelopmentStat;
 	CHECK(select(Source::Empty, none, nullptr, false, false, peer) == -ENXIO && peer == Peer::DevelopmentStat);
 	CHECK(!select(Source::Legacy, none, nullptr, false, false, peer) && peer == Peer::Native);
 	CHECK(select(Source::Legacy, none, nullptr, false, true, peer) == -EOPNOTSUPP);
