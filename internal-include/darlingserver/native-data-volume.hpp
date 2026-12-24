@@ -3,6 +3,7 @@
 #define DARLINGSERVER_NATIVE_DATA_VOLUME_HPP
 #include <darlingserver/utility.hpp>
 #include <cerrno>
+#include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/openat2.h>
@@ -105,6 +106,37 @@ inline bool validLeaf(const std::string& name) {
 		name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") == std::string::npos;
 }
 
+// A direct fixture can already contain the installed public service.
+// Reopen only pinned regular files, never a new lookup in the mutable prefix.
+// The administrator's file is always the source of the mounted policy.
+inline int serviceSlot(int source, int target, uid_t uid) {
+	struct stat policy{}, slot{};
+	if (fstat(source, &policy) || fstat(target, &slot)) return -errno;
+	if (!S_ISREG(slot.st_mode) || slot.st_uid != uid || slot.st_nlink != 1 ||
+		!S_ISREG(policy.st_mode) || policy.st_size <= 0) return -EPERM;
+	if (!slot.st_size) return 0;
+	if ((slot.st_mode & 07777) != 0644 || slot.st_size != policy.st_size ||
+		slot.st_size > 65536) return -ENOTEMPTY;
+	auto reopen = [](int fd) {
+		return open(("/proc/self/fd/" + std::to_string(fd)).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	};
+	FD installed(reopen(target));
+	if (installed.fd() < 0) return -errno;
+	FD trusted(reopen(source));
+	if (trusted.fd() < 0) return -errno;
+	char a[4096], b[4096];
+	for (off_t pos = 0; pos <= slot.st_size;) {
+		ssize_t n = pread(installed.fd(), a, sizeof(a), pos);
+		if (n < 0) return -errno;
+		ssize_t m = pread(trusted.fd(), b, sizeof(b), pos);
+		if (m < 0) return -errno;
+		if (n != m || std::memcmp(a, b, n)) return -ENOTEMPTY;
+		if (!n) return pos == slot.st_size ? 0 : -ESTALE;
+		pos += n;
+	}
+	return -ESTALE;
+}
+
 template<class Lookup>
 int attachAccounts(int prefix, uid_t uid, gid_t gid, AccountTree kind, Lookup lookup) {
 	const bool homes = kind == AccountTree::Homes;
@@ -141,7 +173,7 @@ int attachAccounts(int prefix, uid_t uid, gid_t gid, AccountTree kind, Lookup lo
 		if (slot.st_uid != uid) return -EPERM;
 		if (homes) {
 			if (int error = emptyDirectory(target.fd())) return error;
-		} else if (!S_ISREG(slot.st_mode) || slot.st_nlink != 1 || slot.st_size) return -ENOTEMPTY;
+		} else if (int error = serviceSlot(source.fd(), target.fd(), uid)) return error;
 		if (int error = cloneOnto(source.fd(), target.fd())) return error;
 		if (int error = lookup(path.c_str(), O_PATH, true, actual)) return error;
 		if (int error = verify(source.fd(), actual.fd())) return error;

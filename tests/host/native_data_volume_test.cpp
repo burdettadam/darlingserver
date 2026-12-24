@@ -20,6 +20,15 @@ int main(int argc, char** argv) {
 	if (geteuid()) {
 		check(Volume::validLeaf("../other") || Volume::validLeaf(".") || Volume::validLeaf("name/other") ||
 			!Volume::validLeaf("darling-test"), "account leaf validation");
+		FD policy(openat(prefix.fd(), "policy", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644));
+		FD slot(openat(prefix.fd(), "service", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644));
+		check(fchmod(slot.fd(), 0644) || write(policy.fd(), "deny", 4) != 4, "service setup");
+		check(Volume::serviceSlot(policy.fd(), slot.fd(), geteuid()), "empty service");
+		check(write(slot.fd(), "deny", 4) != 4, "install service");
+		check(Volume::serviceSlot(policy.fd(), slot.fd(), geteuid()), "identical service");
+		check(pwrite(slot.fd(), "diff", 4, 0) != 4, "modify service");
+		check(Volume::serviceSlot(policy.fd(), slot.fd(), geteuid()) != -ENOTEMPTY, "different policy");
+		check(Volume::serviceSlot(policy.fd(), target.fd(), geteuid()) != -EBADF, "bad descriptor");
 		check(Volume::destination(prefix.fd(), target) != -ENOENT, "missing target");
 		check(mkdirat(prefix.fd(), "Volumes", 0700), "prepare Volumes");
 		check(symlinkat("/", prefix.fd(), "Volumes/DarlingData"), "make link");
