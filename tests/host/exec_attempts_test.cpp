@@ -384,12 +384,14 @@ enum class ExecutablePrivilegePolicy { OrdinaryOnly };
 struct ProcessState { struct RetiredEntries {}; };
 }
 // Inject admission failure after planning to exercise publication rollback.
-struct ExecAdmission {
+struct ExecImageAuthority {
     template<class Metadata>
     static std::optional<unsigned> credentialPolicy(Filesystem::ExecutablePrivilegePolicy, const Metadata& image) {
         if (image.mode & 06000) return std::nullopt;
         return dtape_exec_credential_policy_ordinary;
     }
+};
+struct ExecAdmission {
     template<class Metadata>
     static int ordinaryExecutableStatus(Filesystem::ExecutablePrivilegePolicy, const Metadata& image,
                                         const dtape_exec_credential_plan_t&) {

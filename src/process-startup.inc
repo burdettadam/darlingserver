@@ -150,14 +150,12 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		std::shared_ptr<FD> lifetime, expectedSupervisorLifetime;
 		std::shared_ptr<const RetainedImageMemory> imageMemory;
 		std::shared_ptr<const SupervisorStandardObservation> expectedSupervisorStandards, supervisorStandards;
-		std::shared_ptr<Filesystem::ExecStandardDescriptors> classifiedSupervisorStandards;
 		SupervisorStandardObservation::Binding supervisorBinding{};
 		FD imageInput, environmentInput;
 		std::array<FD, 3> standardInputs;
 		std::array<FD, 3> replyPlanDescriptors;
 		std::array<uint32_t, 3> standardFlags{};
 		Filesystem::ExecStandardDescriptors::Observation standardObservation{};
-		Filesystem::ExecStandardDescriptors::Observation supervisorObservation{};
 		Filesystem::ReadableObject image, environment;
 		bool dispositionEnabled = false;
 		int error = 0;
@@ -207,8 +205,6 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		}
 	}
 	work->standards = std::make_shared<Filesystem::ExecStandardDescriptors>();
-	if (work->capture)
-		work->classifiedSupervisorStandards = std::make_shared<Filesystem::ExecStandardDescriptors>();
 	if (phase == dserver_exec_startup_confirm && !work->expectedConfirmation) {
 		work->confirmation = std::make_shared<ExecStandardConfirmation>();
 		work->confirmation->plan = work->expectedPlan;
@@ -323,17 +319,10 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 				work->error = -ESTALE;
 				return;
 			}
-			const auto& slots = work->supervisorStandards->slots();
-			for (size_t index = 0; index < slots.size(); ++index) {
-				const auto& native = slots[index];
-				auto& observed = work->supervisorObservation.slots[index];
-				observed.open = native.present != 0;
-				observed.descriptorFlags = native.descriptorFlags;
-				observed.statusFlags = static_cast<int>(native.statusFlags);
-				observed.device = static_cast<dev_t>(native.device);
-				observed.inode = static_cast<ino_t>(native.inode);
-				observed.mode = static_cast<mode_t>(native.mode);
-				observed.specialDevice = static_cast<dev_t>(native.specialDevice);
+			if (!Filesystem::ExecStandardDescriptors::matchesSupervisor(work->standardObservation,
+					work->supervisorStandards->slots())) {
+				work->error = -ESTALE;
+				return;
 			}
 			if (phase == dserver_exec_startup_admit && work->dispositionEnabled) {
 				if (work->expectedPlan) work->plan = work->expectedPlan;
@@ -383,11 +372,6 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		if (int error = _execStartupCredentialsLocked(*result->selected)) return error;
 		if (int error = _captureExecStandardDescriptorsLocked(result->standardObservation, attempt,
 			*result->standards)) return error;
-		if (result->capture) {
-			if (int error = _captureExecStandardDescriptorsLocked(result->supervisorObservation, attempt,
-				*result->classifiedSupervisorStandards)) return error;
-			if (!result->classifiedSupervisorStandards->sameObservation(*result->standards)) return -ESTALE;
-		}
 		if (result->expectedStandards && !result->expectedStandards->sameObservation(*result->standards))
 			return -ESTALE;
 		if (phase == dserver_exec_startup_admit && result->dispositionEnabled) {

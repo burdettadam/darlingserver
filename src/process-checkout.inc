@@ -36,7 +36,7 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 	if (!prepared || !prepared->image || !prepared->executable ||
 		prepared->image != prepared->executable->source()) return -ESTALE;
 	const auto& metadata = prepared->executable->metadata();
-	const auto policy = ExecAdmission::credentialPolicy(prepared->executable->policy(), metadata);
+	const auto policy = ExecImageAuthority::credentialPolicy(prepared->executable->policy(), metadata);
 	if (!policy) return -EOPNOTSUPP;
 	int error = Filesystem::ReadableObject::pin(imageFD, presented);
 	if (error) return error;

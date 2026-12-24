@@ -2,6 +2,7 @@
 #define _DARLINGSERVER_STARTUP_FILESYSTEM_HPP_
 
 #include <darlingserver/startup-composefs-generation.hpp>
+#include <darlingserver/exec-routing.hpp>
 #include <darlingserver/startup-protected-generation.hpp>
 #include <darlingserver/guest-metadata.hpp>
 #include <darlingserver/filesystem-path-context.hpp>
@@ -28,7 +29,7 @@ class NativeNull;
 // image as the guest's filesystem, or enable public guest descriptor routing.
 class StartupFilesystem {
 public:
-	enum class Source { Empty, Legacy, Composefs };
+	using Source = ExecRouting::Source;
 
 private:
 	Source _source = Source::Empty;

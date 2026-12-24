@@ -4,6 +4,7 @@
 
 #include <darlingserver/filesystem-authority.hpp>
 #include <darlingserver/utility.hpp>
+#include <darlingserver/supervisor-standard-observation.hpp>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -71,6 +72,22 @@ public:
 			sameOwner(left.description, right.description) && sameOwner(left.directoryDescription, right.directoryDescription) &&
 			sameOwner(left.lease, right.lease) && sameOwner(left.nativePipe, right.nativePipe) &&
 			sameOwner(left.nativeNull, right.nativeNull);
+	}
+
+	// Compare the native sample to the independent supervisor reply before
+	// narrowing wire fields or classifying a single snapshot under the lock.
+	static bool matchesSupervisor(const Observation& sample,
+		const SupervisorStandardObservation::Slots& slots) noexcept {
+		for (size_t i = 0; i < count; ++i) {
+			const auto& native = sample.slots[i];
+			const auto& remote = slots[i];
+			if (remote.present != static_cast<uint32_t>(native.open) ||
+				remote.descriptorFlags != native.descriptorFlags || native.statusFlags < 0 ||
+				remote.statusFlags != static_cast<uint32_t>(native.statusFlags) ||
+				remote.device != native.device || remote.inode != native.inode ||
+				remote.mode != native.mode || remote.specialDevice != native.specialDevice) return false;
+		}
+		return true;
 	}
 
 	// Metadata inspection may block and belongs on the existing blocking lane.

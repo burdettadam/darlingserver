@@ -840,9 +840,9 @@ int main() {
 		Policy policy = Policy::OrdinaryOnly) {
 		return ExecAdmission::ordinaryExecutableStatus(policy, value, credentials);
 	};
-	check(ExecAdmission::credentialPolicy(Policy::OrdinaryOnly, metadata) == dtape_exec_credential_policy_ordinary &&
-		!ExecAdmission::credentialPolicy(Policy::RestrictedCandidate, metadata) &&
-		!ExecAdmission::credentialPolicy(static_cast<Policy>(0), metadata),
+	check(ExecImageAuthority::credentialPolicy(Policy::OrdinaryOnly, metadata) == dtape_exec_credential_policy_ordinary &&
+		!ExecImageAuthority::credentialPolicy(Policy::RestrictedCandidate, metadata) &&
+		!ExecImageAuthority::credentialPolicy(static_cast<Policy>(0), metadata),
 		"checkout selects ordinary credentials only for an ordinary image");
 	check(ordinaryStatus(metadata, plan) == 0, "ordinary selected metadata matches the credential plan");
 	for (auto kind : {Filesystem::Records::Kind::Directory, Filesystem::Records::Kind::Symlink,
@@ -877,9 +877,9 @@ int main() {
 	for (uint16_t bit : {04000, 02000}) {
 		auto changed = metadata;
 		changed.mode |= bit;
-		check(ExecAdmission::credentialPolicy(Policy::RestrictedCandidate, changed) ==
+		check(ExecImageAuthority::credentialPolicy(Policy::RestrictedCandidate, changed) ==
 			dtape_exec_credential_policy_trusted_set_id &&
-			!ExecAdmission::credentialPolicy(Policy::OrdinaryOnly, changed),
+			!ExecImageAuthority::credentialPolicy(Policy::OrdinaryOnly, changed),
 			"set-ID images require a restricted plan before publication checks");
 		auto changedPlan = plan;
 		changedPlan.executable_mode = changed.mode;

@@ -118,10 +118,6 @@ NativeWorkOutcome waitCapture(const NativeWorkContext& context, int channel,
 	}
 }
 
-int lifetimeStatus(int descriptor) {
-	return descriptor < 0 ? -EBADF : processLifetimeStatus(descriptor);
-}
-
 // A retained memory descriptor can outlive the process. Apply the same
 // kernel lifetime check to both replay paths before publishing a cached image.
 NativeWorkOutcome replayCapturedImage(const NativeWorkContext& budget, int lifetimeDescriptor,
@@ -130,7 +126,7 @@ NativeWorkOutcome replayCapturedImage(const NativeWorkContext& budget, int lifet
 	auto retained = image.lock();
 	if (!retained) return {-ESTALE};
 	if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
-	if (int error = lifetimeStatus(lifetimeDescriptor)) return {error};
+	if (int error = processLifetimeStatus(lifetimeDescriptor, MissingLifetime::InvalidDescriptor)) return {error};
 	if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
 	output = std::move(retained);
 	return {};
@@ -354,7 +350,7 @@ NativeWorkOutcome RetainedImageMemory::exchangeCaptureOnChannel(const NativeWork
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	if (int error = validateMemory(memory.fd())) return {error};
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
-	if (lifetimeDescriptor >= 0) if (int error = lifetimeStatus(lifetimeDescriptor)) return {error};
+	if (lifetimeDescriptor >= 0) if (int error = processLifetimeStatus(lifetimeDescriptor, MissingLifetime::InvalidDescriptor)) return {error};
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	output = std::move(memory);
 	return {};
@@ -404,7 +400,7 @@ NativeWorkOutcome RetainedImageMemory::exchangeStandardsOnChannel(const NativeWo
 		slot.specialDevice = load64(row + 32);
 		if (!validStandardSlot(slot)) return {-EPROTO};
 	}
-	if (int error = lifetimeStatus(lifetimeDescriptor)) return {error};
+	if (int error = processLifetimeStatus(lifetimeDescriptor, MissingLifetime::InvalidDescriptor)) return {error};
 	if (int error = processLifetimeStatus(peer.fd())) return {error == -ESRCH ? -EPIPE : error};
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	supervisorLifetime = std::move(peer);
@@ -444,7 +440,7 @@ NativeWorkOutcome InitialImageMemoryCapture::capture(const NativeWorkContext& co
 		return replayCapturedImage(budget, lifetimeDescriptor, _image, output);
 	}
 	if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
-	NativeWorkOutcome outcome{lifetimeStatus(lifetimeDescriptor)};
+	NativeWorkOutcome outcome{processLifetimeStatus(lifetimeDescriptor, MissingLifetime::InvalidDescriptor)};
 	FD memory;
 	bool exchangeStarted = false;
 	if (outcome.succeeded())
@@ -522,7 +518,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::capture(const NativeWorkContext
 	if (_error) return {_error};
 	if (_channelError) return {_channelError};
 	if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
-	NativeWorkOutcome outcome{lifetimeStatus(lifetimeDescriptor)};
+	NativeWorkOutcome outcome{processLifetimeStatus(lifetimeDescriptor, MissingLifetime::InvalidDescriptor)};
 	FD memory;
 	bool exchangeStarted = false;
 	if (outcome.succeeded())
@@ -578,7 +574,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::observeStandards(const NativeWo
 	if (!current || !image || current != image || current.owner_before(image) || image.owner_before(current))
 		return {-ESTALE};
 	if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
-	if (int error = lifetimeStatus(lifetimeDescriptor)) return {error};
+	if (int error = processLifetimeStatus(lifetimeDescriptor, MissingLifetime::InvalidDescriptor)) return {error};
 	if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
 	auto self = weak_from_this().lock();
 	if (!self) return {-EINVAL};

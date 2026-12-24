@@ -2,9 +2,9 @@
 #ifndef DARLINGSERVER_EXEC_ADMISSION_HPP
 #define DARLINGSERVER_EXEC_ADMISSION_HPP
 
-#include <darlingserver/duct-tape/credentials.h>
+#include <darlingserver/exec-image-authority.hpp>
+#include <darlingserver/exec-observers.hpp>
 #include <darlingserver/exec-startup.h>
-#include <darlingserver/filesystem-authority.hpp>
 #include <cerrno>
 #include <cstdint>
 #include <optional>
@@ -15,7 +15,7 @@ namespace DarlingServer {
 // executable authority, prove native descriptor positions, or retire observers.
 class ExecAdmission final {
 public:
-	enum class Observers { PreserveExisting, ResetBeforeCredentials };
+	using Observers = ExecObservers::Requirement;
 	enum class StandardDescriptors { PreserveExisting, AuthoritativeSlots };
 
 private:
@@ -31,56 +31,18 @@ private:
 		_processIdentity(processIdentity), _attempt(attempt), _credentials(credentials),
 		_observers(observers), _standardDescriptors(standardDescriptors), _disposition(disposition) {}
 
-	static bool sameCredentials(const dtape_exec_credential_plan_t& a,
-		const dtape_exec_credential_plan_t& b) noexcept {
-		return dtape_exec_baseline_matches(&a, &b.before, b.before_tainted) &&
-			a.executable_uid == b.executable_uid &&
-			a.executable_gid == b.executable_gid && a.executable_mode == b.executable_mode && a.policy == b.policy;
-	}
-
-	static bool validPlanInputs(const dtape_exec_credential_plan_t& plan) noexcept {
-		return dtape_exec_baseline_valid(&plan.before) &&
-			dtape_exec_fields_valid(plan.executable_uid, plan.executable_gid, plan.executable_mode);
-	}
-
 public:
-	// Select the plan from the immutable image. This grants no activation.
-	static std::optional<dtape_exec_credential_policy_t> credentialPolicy(
-		Filesystem::ExecutablePrivilegePolicy policy, const Filesystem::Records::Metadata& metadata) noexcept {
-		using Policy = Filesystem::ExecutablePrivilegePolicy;
-		if (policy == Policy::OrdinaryOnly &&
-			dtape_exec_policy_matches_mode(dtape_exec_credential_policy_ordinary, metadata.mode))
-			return dtape_exec_credential_policy_ordinary;
-		if (policy == Policy::RestrictedCandidate &&
-			dtape_exec_policy_matches_mode(dtape_exec_credential_policy_trusted_set_id, metadata.mode))
-			return dtape_exec_credential_policy_trusted_set_id;
-		return std::nullopt;
-	}
-
-	static int executableCandidateStatus(Filesystem::ExecutablePrivilegePolicy policy,
-		const Filesystem::Records::Metadata& metadata,
-		const dtape_exec_credential_plan_t& plan) noexcept {
-		if (credentialPolicy(policy, metadata) != plan.policy) return -EOPNOTSUPP;
-		if (metadata.kind != Filesystem::Records::Kind::Regular ||
-			!dtape_exec_fields_valid(metadata.uid, metadata.gid, metadata.mode) || !validPlanInputs(plan))
-			return -EINVAL;
-		if (!(metadata.mode & 0111)) return -EACCES;
-		if (plan.executable_uid != metadata.uid || plan.executable_gid != metadata.gid ||
-			plan.executable_mode != metadata.mode) return -ESTALE;
-		return 0;
-	}
-
 	// Both startup and completion still allow only ordinary activation.
 	static int ordinaryExecutableStatus(Filesystem::ExecutablePrivilegePolicy policy,
 		const Filesystem::Records::Metadata& metadata,
 		const dtape_exec_credential_plan_t& plan) noexcept {
 		if (policy != Filesystem::ExecutablePrivilegePolicy::OrdinaryOnly) return -EOPNOTSUPP;
-		return executableCandidateStatus(policy, metadata, plan);
+		return ExecImageAuthority::executableCandidateStatus(policy, metadata, plan);
 	}
 
 	static std::optional<ExecAdmission> prepare(uint64_t processIdentity, uint64_t attempt,
 		const dtape_exec_credential_plan_t& credentials) noexcept {
-		if (!processIdentity || !attempt || !validPlanInputs(credentials) ||
+		if (!processIdentity || !attempt || !ExecCredentials::validPlanInputs(credentials) ||
 			!dtape_exec_policy_matches_mode(credentials.policy, credentials.executable_mode)) return std::nullopt;
 		switch (credentials.policy) {
 			case dtape_exec_credential_policy_ordinary:
@@ -100,7 +62,7 @@ public:
 	static std::optional<ExecAdmission> prepareForImage(uint64_t processIdentity, uint64_t attempt,
 		Filesystem::ExecutablePrivilegePolicy policy, const Filesystem::Records::Metadata& metadata,
 		const dtape_exec_credential_plan_t& credentials) noexcept {
-		if (executableCandidateStatus(policy, metadata, credentials)) return std::nullopt;
+		if (ExecImageAuthority::executableCandidateStatus(policy, metadata, credentials)) return std::nullopt;
 		return prepare(processIdentity, attempt, credentials);
 	}
 
@@ -110,7 +72,7 @@ public:
 
 	int status(uint64_t processIdentity, uint64_t attempt,
 		const dtape_exec_credential_plan_t& credentials, uint32_t disposition) const noexcept {
-		if (_processIdentity != processIdentity || _attempt != attempt || !sameCredentials(_credentials, credentials))
+		if (_processIdentity != processIdentity || _attempt != attempt || !ExecCredentials::sameCredentials(_credentials, credentials))
 			return -ESTALE;
 		if (_disposition != disposition) return -EPROTO;
 		// Replacing the task does not establish retirement of previous task

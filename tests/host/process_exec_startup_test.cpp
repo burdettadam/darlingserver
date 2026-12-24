@@ -182,17 +182,23 @@ struct Case {
 	SupervisorStandardObservation::Binding binding() const {
 		return {3, getpid(), process->eternalID(), process->_execImageSequence, 3, phase, 0};
 	}
-	void admitObservation() {
+	void admitObservation(bool reportReader = true) {
 		require(phase == dserver_exec_startup_admit, "Admit observation fixture phase");
 		int sockets[2]; require(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) == 0, "supervisor pair");
 		process->_replacementImageMemoryCapture = RetainedImageMemoryFixture::capture(FD(sockets[0]), true,
 			binding(), process->_imageMemory, true); weakCapture = process->_replacementImageMemoryCapture;
+		struct stat metadata{};
+		const int flags = fcntl(standardReader.fd(), F_GETFL);
+		require(flags >= 0 && !fstat(standardReader.fd(), &metadata), "inspect actual standard reader");
+		const SupervisorStandardObservation::Slot reader{1, 0, uint32_t(flags), metadata.st_mode,
+			metadata.st_dev, metadata.st_ino, metadata.st_rdev};
 		bool exchanged = false;
-		std::thread supervisor([peer = FD(sockets[1]), &exchanged] {
+		std::thread supervisor([peer = FD(sockets[1]), &exchanged, reader, reportReader] {
 			std::array<uint8_t, SupervisorStandardObservation::requestSize> request{};
 			if (recv(peer.fd(), request.data(), request.size(), 0) != static_cast<ssize_t>(request.size())) return;
 			std::array<uint8_t, SupervisorStandardObservation::responseSize> response{};
 			std::memcpy(response.data(), request.data(), request.size());
+			if (reportReader) std::memcpy(response.data() + request.size(), &reader, sizeof(reader));
 			exchanged = send(peer.fd(), response.data(), response.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(response.size());
 		});
 		int status = process->_replacementImageMemoryCapture->observeStandards(binding(), process->_imageMemory,
@@ -294,6 +300,12 @@ static void accepted() {
 		Case fixture; fixture.environment = inputFile();
 		check(fixture.run() == -ESTALE && observations == 1 && !finalGates && fixture.outputsUnchanged() && fixture.inputsReleased(),
 			"actual environment identity mismatch refuses after retained descriptor inspection");
+	}
+	{
+		Case fixture(dserver_exec_startup_admit, true); fixture.admitObservation(false);
+		check(fixture.run() == -ESTALE && callbacks == 1 && observations == 1 && !finalGates &&
+			fixture.inputsReleased() && fixture.outputsUnchanged() && !fixture.selected->standardPlan,
+			"missing supervisor slot refuses before credential handling and plan publication");
 	}
 	{
 		Case fixture(dserver_exec_startup_admit, true); fixture.admitObservation();

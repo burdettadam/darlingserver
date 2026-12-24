@@ -12,6 +12,7 @@
 #include <darlingserver/readable-object.hpp>
 #include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/exec-admission.hpp>
+#include <darlingserver/exec-routing.hpp>
 #include <darlingserver/exec-standard-descriptors.hpp>
 #include <darlingserver/thread.hpp>
 #include <darlingserver/utility.hpp>

@@ -24,8 +24,8 @@ int DarlingServer::Process::_selectedExecStartupStatusLocked(const PreparedExec&
 		selected.startup->version != DSERVER_EXEC_STARTUP_CONTRACT_VERSION) return -EPROTO;
 	// A preexisting guest tracer must block a restricted handoff. Absence
 	// of a guest tracer alone cannot establish native observer retirement.
-	if (selected.startup->admission->observers() == ExecAdmission::Observers::ResetBeforeCredentials &&
-		!_tracerProcess.expired()) return -EPERM;
+	if (int error = ExecObservers::tracerStatus(selected.startup->admission->observers(),
+		!_tracerProcess.expired())) return error;
 	// Group membership belongs to Process, outside the task credential
 	// plan. Recheck it under the Process lock through final completion.
 	if (_groups != selected.credentials.supplementaryGroups) return -ESTALE;
@@ -94,8 +94,8 @@ int DarlingServer::Process::_selectedExecCompletionStatusLocked(ExecAttemptID at
 	// Never claim restricted completion before the exact old task IPC
 	// space is retired. This is necessary, not sufficient: the remaining
 	// native observer and standard-slot admission guards are unchanged.
-	if (selected->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id &&
-		!selected->predecessorIPCRetired) return -EPROTO;
+	if (int error = ExecObservers::retirementStatus(selected->credentialPlan->policy,
+		selected->predecessorIPCRetired)) return error;
 	if (int error = _selectedExecStartupStatusLocked(*selected)) return error;
 	if (!selected->admittedStandardDescriptors->matches(selected->session, eternalID(),
 		selected->session->attachment, _execImageSequence, attempt)) return -ESTALE;

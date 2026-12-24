@@ -1399,8 +1399,7 @@ bool DarlingServer::Process::setTracerProcess(std::shared_ptr<Process> tracerPro
 	// Serialize attachment with selected exec publication and retirement.
 	// An in-flight selected image must explicitly permit ordinary tracing.
 	auto allowsTracer = [](const std::shared_ptr<PreparedExec>& selected) {
-		return !selected || (selected->credentialPlan &&
-			selected->credentialPlan->policy == dtape_exec_credential_policy_ordinary);
+		return !selected || ExecObservers::permitsAttach(selected->credentialPlan);
 	};
 	if (!_tracerProcess.expired() || !allowsTracer(_pendingSelectedExec) ||
 		!allowsTracer(_activeSelectedExec)) {

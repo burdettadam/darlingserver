@@ -1083,33 +1083,15 @@ int Process::_filesystemPeer(const std::shared_ptr<Thread>& thread,
 	// Confinement checks can inspect native objects. Perform them before
 	// Process/Thread locks, including protected input retained by Legacy.
 	if (int error = startup.status(); error) return error;
-	{
-		std::shared_lock lock(_rwlock, std::defer_lock);
-		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
-		std::lock(lock, threadLock);
-		if (int error = _filesystemAdmissionStatusLocked(); error) return error;
-		if (!_filesystemThreadMatchesLocked(thread, thread->eternalID())) return -ESRCH;
-		if (startup._source == StartupFilesystem::Source::Legacy) {
-			// The explicit development attachment can report metadata only.
-			// It never selects either public namespace.
-			if (_developmentFilesystem && !_developmentFilesystem->startupIdentity &&
-				_developmentFilesystem->writableReporting) {
-				peer = FilesystemPeer::DevelopmentStat;
-				return 0;
-			}
-			// The immutable Server startup owner positively selects the native
-			// namespace. Absence of an object, attachment or capability is never
-			// sufficient. Refuse mixed or previously replaced development state.
-			if (_developmentFilesystem || _lastFilesystemAttachment) return -EOPNOTSUPP;
-			peer = FilesystemPeer::Native;
-			return 0;
-		}
-		if (startup._source != StartupFilesystem::Source::Composefs || !startup._identity) return -ENXIO;
-		if (!_developmentFilesystem) return -ENXIO;
-		if (_developmentFilesystem->startupIdentity != startup._identity) return -EOPNOTSUPP;
-	}
-	peer = FilesystemPeer::Managed;
-	return 0;
+	std::shared_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+	std::lock(lock, threadLock);
+	if (int error = _filesystemAdmissionStatusLocked(); error) return error;
+	if (!_filesystemThreadMatchesLocked(thread, thread->eternalID())) return -ESRCH;
+	return ExecRouting::select(startup._source, startup._identity,
+		_developmentFilesystem ? &_developmentFilesystem->startupIdentity : nullptr,
+		_developmentFilesystem && _developmentFilesystem->writableReporting,
+		_lastFilesystemAttachment != 0, peer);
 }
 
 int Process::readonlyFilesystemPathStatDispatch(const std::shared_ptr<Thread>& thread,

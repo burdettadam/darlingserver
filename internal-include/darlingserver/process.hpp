@@ -48,6 +48,7 @@
 #include <darlingserver/recorded-regular-stat.h>
 #include <darlingserver/fork-reservation.hpp>
 #include <darlingserver/exec-admission.hpp>
+#include <darlingserver/exec-routing.hpp>
 #include <darlingserver/exec-standard-descriptors.hpp>
 
 struct DTapeHooks;
@@ -424,7 +425,7 @@ namespace DarlingServer {
 			const Filesystem::RecordedStatus& record, darling_recorded_path_stat& output);
 		int _filesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
 		int _readonlyFilesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
-		enum class FilesystemPeer { Native, Managed, DevelopmentStat };
+		using FilesystemPeer = ExecRouting::Peer;
 		int _filesystemPeer(const std::shared_ptr<Thread>& thread,
 			const StartupFilesystem& startup, FilesystemPeer& peer);
 		int _readonlyFilesystemNamespace(const std::shared_ptr<Thread>& thread,
