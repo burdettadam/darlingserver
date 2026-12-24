@@ -752,6 +752,12 @@ static void standardDispositionControls() {
 	selected.standardConfirmation = confirmation;
 	check(process._selectedExecStandardPlanStatusLocked(selected, true) == 0,
 		"completion accepts an exact plan and matching confirmed phase owner");
+	check(fcntl(reply[1].fd(), F_SETFL, originalFlags ^ O_NONBLOCK) == 0 &&
+		selected.standardPlan->verifySourceFlags() == -ESTALE,
+		"post-Confirm mutation through a reply alias invalidates the completion sample");
+	check(fcntl(reply[1].fd(), F_SETFL, originalFlags) == 0 &&
+		selected.standardPlan->verifySourceFlags() == 0,
+		"unchanged retained sources pass the pre-commit flag sample");
 	const auto acceptedConfirmation = confirmation->supervisor;
 	confirmation->supervisor = selected.admittedSupervisorStandards;
 	check(process._selectedExecStandardPlanStatusLocked(selected, true) == -ESTALE,
@@ -774,6 +780,23 @@ static void standardDispositionControls() {
 	check(process._selectedExecStandardPlanStatusLocked(selected, true) == -ESTALE,
 		"Confirm retains the exact accepted native lifetime owner");
 	confirmation->lifetime = process._pidfd;
+	// Aliasing shared pointers expose the same address under an unrelated
+	// control block. The fixture keeps each real owner alive throughout.
+	auto foreign = std::make_shared<int>(0);
+	confirmation->lifetime = std::shared_ptr<FD>(foreign, process._pidfd.get());
+	check(process._selectedExecStandardPlanStatusLocked(selected, true) == -ESTALE,
+		"Confirm cannot borrow a lifetime address under an unrelated owner");
+	confirmation->lifetime = process._pidfd;
+	process._pidfd = std::shared_ptr<FD>(foreign, confirmation->lifetime.get());
+	check(process._selectedExecStandardPlanStatusLocked(selected, true) == -ESTALE,
+		"Admit rejects a substituted process lifetime owner");
+	process._pidfd = confirmation->lifetime;
+	auto borrowedPipe = std::shared_ptr<NativePipe>(foreign, pipe.get());
+	auto borrowedSnapshot = Process::pipeSnapshot(selected.session, process.eternalID(),
+		process._execImageSequence, selected.attempt, observed, borrowedPipe);
+	check(!selected.admittedStandardDescriptors->sameObservation(*borrowedSnapshot),
+		"the same pipe address under a different owner cannot confirm an admitted slot");
+	borrowedSnapshot.reset();
 	Process::setAttachment(selected.session, 13);
 	check(process._selectedExecStandardPlanStatusLocked(selected, true) == -ESTALE,
 		"a changed filesystem attachment invalidates the plan and its confirmation");

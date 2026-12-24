@@ -164,18 +164,8 @@ int ExecStandardDescriptors::observe(const std::array<DarlingServer::FD, count>&
 
 bool ExecStandardDescriptors::sameObservation(const ExecStandardDescriptors& other) const noexcept {
 	if (!matches(other._session, other._process, other._attachment, other._image, other._attempt)) return false;
-	for (size_t index = 0; index < count; ++index) {
-		const auto& left = _slots[index];
-		const auto& right = other._slots[index];
-		if (left.native.open != right.native.open || left.native.descriptorFlags != right.native.descriptorFlags ||
-			left.native.statusFlags != right.native.statusFlags || left.native.device != right.native.device ||
-			left.native.inode != right.native.inode || left.native.mode != right.native.mode ||
-			left.native.specialDevice != right.native.specialDevice ||
-			left.kind != right.kind || left.access != right.access || left.serial != right.serial ||
-			bool(left.object) != bool(right.object) || left.description != right.description ||
-			left.directoryDescription != right.directoryDescription || left.lease != right.lease ||
-			left.nativePipe != right.nativePipe || left.nativeNull != right.nativeNull) return false;
-	}
+	for (size_t index = 0; index < count; ++index)
+		if (!sameSlot(_slots[index], other._slots[index])) return false;
 	return true;
 }
 

@@ -164,6 +164,11 @@ class RecordedReference {
 public:
 	RecordedReference() = default;
 	bool sameObject(const RecordedReference& other) const noexcept;
+	// An exec replay must retain its table grant, even if a second open
+	// resolves to the same node. Two empty slots also compare equal.
+	bool sameReference(const RecordedReference& other) const noexcept {
+		return _reference == other._reference;
+	}
 	void reset() noexcept { _reference.reset(); }
 	explicit operator bool() const noexcept { return bool(_reference); }
 };

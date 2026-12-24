@@ -97,26 +97,6 @@ private:
 		} catch (const std::bad_alloc&) { return -ENOMEM; }
 	}
 
-	template <typename T>
-	static bool sameOwner(const std::shared_ptr<T>& left, const std::shared_ptr<T>& right) noexcept {
-		return left == right && !left.owner_before(right) && !right.owner_before(left);
-	}
-
-	static bool sameNative(const Filesystem::ExecStandardDescriptors::NativeObservation& left,
-		const Filesystem::ExecStandardDescriptors::NativeObservation& right) noexcept {
-		return left.open == right.open && left.descriptorFlags == right.descriptorFlags &&
-			left.statusFlags == right.statusFlags && left.device == right.device && left.inode == right.inode &&
-			left.mode == right.mode && left.specialDevice == right.specialDevice;
-	}
-
-	static bool sameSlot(const Filesystem::ExecStandardDescriptors::Slot& left,
-		const Filesystem::ExecStandardDescriptors::Slot& right) noexcept {
-		return sameNative(left.native, right.native) && left.kind == right.kind &&
-			left.access == right.access && left.serial == right.serial && bool(left.object) == bool(right.object) &&
-			left.description == right.description && left.directoryDescription == right.directoryDescription &&
-			left.lease == right.lease && left.nativePipe == right.nativePipe && left.nativeNull == right.nativeNull;
-	}
-
 public:
 	ExecStandardPlan(const ExecStandardPlan&) = delete;
 	ExecStandardPlan& operator=(const ExecStandardPlan&) = delete;
@@ -127,8 +107,9 @@ public:
 	bool matches(const std::shared_ptr<const Filesystem::ExecStandardDescriptors>& standards,
 		const std::shared_ptr<const SupervisorStandardObservation>& supervisor,
 		const std::shared_ptr<FD>& lifetime) const noexcept {
-		return sameOwner(_standards, standards) && sameOwner(_supervisor, supervisor) &&
-			sameOwner(_lifetime, lifetime);
+		return Filesystem::ExecStandardDescriptors::sameOwner(_standards, standards) &&
+			Filesystem::ExecStandardDescriptors::sameOwner(_supervisor, supervisor) &&
+			Filesystem::ExecStandardDescriptors::sameOwner(_lifetime, lifetime);
 	}
 
 	uint32_t openMask() const noexcept {
@@ -201,11 +182,21 @@ public:
 			if (source < 0 && candidate < 0) continue;
 			if (source < 0 || candidate < 0) return -ESTALE;
 			if (int error = dserver_native_standard_verify_alias(source, candidate)) return error;
+		}
+		return verifySourceFlags();
+	}
+
+	// A retained alias keeps the open description alive, but F_SETFL can
+	// still change shared state after Confirm. Sample outside Process and
+	// credential locks. This cannot establish native table quiescence.
+	int verifySourceFlags() const noexcept {
+		for (size_t i = 0; i < _sources.size(); ++i) {
+			const int source = _sources[i].fd();
+			if (source < 0) continue;
 			int result;
-			// F_SETFL affects all aliases without changing their identity.
 			do { result = fcntl(source, F_GETFL); } while (result < 0 && errno == EINTR);
 			if (result < 0) return -errno;
-			const auto& expected = repaired ? _repairs[i] : _standards->slots()[i].native;
+			const auto& expected = (_repairMask & (UINT32_C(1) << i)) ? _repairs[i] : _standards->slots()[i].native;
 			if (result != expected.statusFlags) return -ESTALE;
 		}
 		return 0;
@@ -220,12 +211,12 @@ public:
 		for (size_t index = 0; index < _sources.size(); ++index) {
 			const auto& slot = confirmed.slots()[index];
 			if (!(_repairMask & (UINT32_C(1) << index))) {
-				if (!sameSlot(_standards->slots()[index], slot)) return false;
+				if (!Filesystem::ExecStandardDescriptors::sameSlot(_standards->slots()[index], slot)) return false;
 				continue;
 			}
-			if (!sameNative(_repairs[index], slot.native) ||
+			if (!Filesystem::ExecStandardDescriptors::sameNative(_repairs[index], slot.native) ||
 				slot.kind != Filesystem::ExecStandardDescriptors::Kind::NativeNull ||
-				!sameOwner(slot.nativeNull, _nullDevice) ||
+				!Filesystem::ExecStandardDescriptors::sameOwner(slot.nativeNull, _nullDevice) ||
 				slot.access != (NativePipe::readAccess | NativePipe::writeAccess) || slot.serial || slot.object ||
 				slot.description || slot.directoryDescription || slot.lease || slot.nativePipe) return false;
 		}

@@ -45,14 +45,27 @@ struct Domain {
 	int cancellations = 0;
 	void requestCancellation(BlockingCancellationReason) { ++cancellations; }
 };
-struct PreparedExec { uint64_t attempt; std::shared_ptr<Domain> blockingDomain; };
+struct ExecStandardPlan {
+	Lock* owner;
+	int error = 0;
+	int verifySourceFlags() const {
+		REQUIRE(!owner->held);
+		return error;
+	}
+};
+struct PreparedExec {
+	uint64_t attempt;
+	std::shared_ptr<Domain> blockingDomain;
+	std::shared_ptr<const ExecStandardPlan> standardPlan{};
+};
 constexpr int NOTE_EXEC = 1;
 struct Process {
 	using ExecAttemptID = uint64_t;
 	Lock _rwlock;
 	Task task{&_rwlock};
 	Task* _dtapeTask = &task;
-	bool _dead=false, _execReplacementReady=true, _developmentFilesystem=true, selected=false;
+	bool _dead=false, _execReplacementReady=true, selected=false;
+	std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem = std::make_shared<Filesystem::ProcessState>();
 	uint64_t _lastExecAttempt=3, _activeExecAttempt=3, _execImageSequence=3;
 	std::shared_ptr<Memory> _imageMemory = std::make_shared<Memory>();
 	std::shared_ptr<const Filesystem::ReadableObject> _activeExecImage;
@@ -91,6 +104,11 @@ int main() {
 		REQUIRE(p.completeExecReplacement(8,3)==-ESRCH);
 		REQUIRE(p.completeExecReplacement(7,2)==-ESTALE);
 		if (selected) {
+			auto plan = std::make_shared<ExecStandardPlan>(ExecStandardPlan{&p._rwlock, -ESTALE});
+			p._activeSelectedExec->standardPlan = plan;
+			REQUIRE(p.completeExecReplacement(7,3)==-ESTALE && !p.task.refs && !p.applied);
+			REQUIRE(p._execReplacementReady && !p.retired && !p.notifications && !domain->cancellations);
+			plan->error = 0;
 			REQUIRE(p.completeExecReplacement(7,3)==-EAGAIN && !p.task.waits);
 			p.task.busy=false; p.error=-ESTALE;
 			REQUIRE(p.completeExecReplacement(7,3)==-ESTALE && !p.task.locked);

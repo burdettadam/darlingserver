@@ -4,6 +4,7 @@
 #include <darlingserver/startup-filesystem.hpp>
 #include <darlingserver/readonly-filesystem-protocol.h>
 #include <darlingserver/exec-standard-descriptors.hpp>
+#include <darlingserver/exec-standard-plan.hpp>
 #include <darlingserver/exec-startup.h>
 #include <darlingserver/native-null.hpp>
 #include "filesystem_path_support.hpp"
@@ -798,6 +799,15 @@ void execStandardDescriptorObservations(const std::string& base, ComponentVolume
 		bound.slots()[1].native.descriptorFlags == DSERVER_EXEC_STANDARD_CLOEXEC &&
 		(fcntl(inputs[0].fd(), F_GETFD) & FD_CLOEXEC) && bound.sameObservation(repeated),
 		"producer alias flags stay distinct from receiver CLOEXEC and exact phase retries agree");
+	{
+		auto slot = bound.slots()[0];
+		check(Snapshot::sameSlot(slot, bound.slots()[0]), "a copied standard slot retains its grant");
+		RecordedReference another;
+		okay(authority.root(another), "retain a distinct grant for slot comparison");
+		slot.object = another;
+		check(!Snapshot::sameSlot(slot, bound.slots()[0]),
+			"an unrelated populated reference cannot replace the admitted grant");
+	}
 	check(bound.matches(process._developmentFilesystem, process.eternalID(), regular.attachment, 0, 17) &&
 		!bound.matches(process._developmentFilesystem, process.eternalID(), regular.attachment, 1, 17) &&
 		!bound.matches(process._developmentFilesystem, process.eternalID(), regular.attachment, 0, 18),

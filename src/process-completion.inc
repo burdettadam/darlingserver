@@ -26,6 +26,11 @@ int DarlingServer::Process::_applySelectedExecCredentialsLocked(ExecAttemptID at
 
 int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt) {
 	std::unique_ptr<Filesystem::ProcessState::RetiredEntries> retiredFilesystem;
+	// Retirement allocation drops the Process lock. Retain its exact owners
+	// until completion returns, including across any ordinary credential wait.
+	std::shared_ptr<Filesystem::ProcessState> preparedSession;
+	std::shared_ptr<PreparedExec> preparedSelection;
+	std::shared_ptr<const ExecStandardPlan> preparedPlan;
 	for (;;) {
 		std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)> task(nullptr, dtape_task_release);
 		std::shared_ptr<const Filesystem::ReadableObject> retiredImage;
@@ -39,6 +44,10 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 			if (_activeExecAttempt != attempt) return -ESTALE;
 			if (!_execReplacementReady) return -EBUSY;
 			const bool selected = _hasSelectedStartupFilesystemLocked();
+			if (selected != bool(_activeSelectedExec)) return -ESTALE;
+			if (retiredFilesystem && (preparedSession != _developmentFilesystem ||
+				preparedSelection != _activeSelectedExec ||
+				(selected && preparedPlan != _activeSelectedExec->standardPlan))) return -ESTALE;
 			if (selected &&
 				(!_imageMemory || !_imageMemory->matches(processIdentity, _execImageSequence) ||
 				_execImageSequence != attempt)) return -ESTALE;
@@ -46,9 +55,15 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 				if (int error = _selectedExecCompletionStatusLocked(attempt)) return error;
 			}
 			if (_developmentFilesystem && !retiredFilesystem) {
+				preparedSession = _developmentFilesystem;
+				preparedSelection = _activeSelectedExec;
+				if (selected) preparedPlan = preparedSelection->standardPlan;
 				lock.unlock();
 				try { retiredFilesystem = std::make_unique<Filesystem::ProcessState::RetiredEntries>(); }
 				catch (const std::bad_alloc&) { return -ENOMEM; }
+				if (preparedPlan) {
+					if (int error = preparedPlan->verifySourceFlags()) return error;
+				}
 				continue; // Revalidate the exact attempt after preparation.
 			}
 			dtape_task_retain(_dtapeTask);

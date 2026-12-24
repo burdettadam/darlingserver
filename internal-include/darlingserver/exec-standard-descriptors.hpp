@@ -52,6 +52,27 @@ public:
 		std::shared_ptr<const DarlingServer::NativeNull> nativeNull;
 	};
 
+	template <typename T>
+	static bool sameOwner(const std::shared_ptr<T>& left, const std::shared_ptr<T>& right) noexcept {
+		return left == right && !left.owner_before(right) && !right.owner_before(left);
+	}
+
+	static bool sameNative(const NativeObservation& left,
+		const NativeObservation& right) noexcept {
+		return left.open == right.open && left.descriptorFlags == right.descriptorFlags &&
+			left.statusFlags == right.statusFlags && left.device == right.device && left.inode == right.inode &&
+			left.mode == right.mode && left.specialDevice == right.specialDevice;
+	}
+
+	static bool sameSlot(const Slot& left,
+		const Slot& right) noexcept {
+		return sameNative(left.native, right.native) && left.kind == right.kind &&
+			left.access == right.access && left.serial == right.serial && left.object.sameReference(right.object) &&
+			sameOwner(left.description, right.description) && sameOwner(left.directoryDescription, right.directoryDescription) &&
+			sameOwner(left.lease, right.lease) && sameOwner(left.nativePipe, right.nativePipe) &&
+			sameOwner(left.nativeNull, right.nativeNull);
+	}
+
 	// Metadata inspection may block and belongs on the existing blocking lane.
 	// Inputs stay owned by the caller; no endpoint is retained by the snapshot.
 	// Any refusal preserves output, including failure in a later slot.
@@ -62,7 +83,7 @@ public:
 	bool captured() const noexcept { return bool(_session); }
 	bool matches(const std::shared_ptr<ProcessState>& session, uint64_t process,
 		uint64_t attachment, uint64_t image, uint64_t attempt) const noexcept {
-		return _session && _session == session && _process == process &&
+		return _session && sameOwner(_session, session) && _process == process &&
 			_attachment == attachment && _image == image && _attempt == attempt;
 	}
 	bool sameObservation(const ExecStandardDescriptors& other) const noexcept;

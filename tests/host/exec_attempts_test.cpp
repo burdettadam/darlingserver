@@ -240,6 +240,9 @@ static EternalID nextIdentity = 100;
 struct Process;
 // Ordinary lifecycle controls have no selected memory transport. Keep that
 // boundary explicit when compiling the production replacement body here.
+struct ExecStandardPlan {
+    int verifySourceFlags() const noexcept { return -EOPNOTSUPP; }
+};
 class RetainedImageMemory {
 public:
     struct CaptureBinding {
@@ -443,6 +446,7 @@ struct Process: std::enable_shared_from_this<Process> {
     // exercise lineage publication. They do not authenticate a guest image;
     // selected replacement/completion authority remains closed in this fixture.
     struct PreparedExec {
+        std::shared_ptr<const ExecStandardPlan> standardPlan;
         ExecAttemptID attempt = 0;
         std::shared_ptr<ExecSource> image;
         struct ExecutableControl {
@@ -1321,6 +1325,48 @@ static void selectedTransportExecRefusals() {
     exit->processCall();
     CHECK(exit->reply == 0 && fixture.main->deaths == 1 && fixture.process->_lastExecAttempt == 0,
         "selected Server still accepts ordinary thread-exit checkout without an exec listener");
+#endif
+}
+
+static void completionOwnerChanges() {
+#if EXEC_PROTOCOL && EXEC_MANAGED_CHECKOUT
+    for (unsigned row = 0; row < 4; ++row) {
+        Fixture fixture;
+        auto& process = *fixture.process;
+        Process::ExecAttemptID attempt = 0;
+        if (begin(process, attempt) || activate(process, process.eternalID(), attempt)) std::abort();
+        auto session = std::make_shared<Filesystem::ProcessState>();
+        auto other = std::make_shared<Filesystem::ProcessState>();
+        process._developmentFilesystem = session;
+        auto selection = std::make_shared<Process::PreparedExec>();
+        selection->attempt = attempt;
+        selection->session = session;
+        bool changedOutsideLock = false;
+        std::function<void()> change = [&] {
+            changedOutsideLock = !processLockDepth;
+            if (row == 0) process._developmentFilesystem = other;
+            if (row == 1) process._developmentFilesystem.reset();
+            if (row == 2) process._activeSelectedExec = selection;
+        };
+        if (row == 3) {
+            process._activeSelectedExec = selection;
+            process._dtapeTask->blocked = true;
+        } else {
+            allocationObserver = &change;
+        }
+        int result = complete(process, process.eternalID(), attempt);
+        allocationObserver = nullptr;
+        CHECK(result == -ESTALE && (row == 3 || changedOutsideLock) &&
+            process._activeExecAttempt == attempt && process._execReplacementReady &&
+            !process._dtapeTask->ordinaryExecCommits && !process.execNotifications,
+            "completion rejects changed filesystem or selected owner without ordinary fallback");
+        process._dtapeTask->blocked = false;
+        process._developmentFilesystem = session;
+        process._activeSelectedExec.reset();
+        CHECK(complete(process, process.eternalID(), attempt) == 0 &&
+            process._dtapeTask->ordinaryExecCommits == 1 && process.execNotifications == 1,
+            "unchanged ordinary completion remains available exactly once");
+    }
 #endif
 }
 
@@ -2696,6 +2742,7 @@ int main() {
     validationThenCompletion();
     checkoutAndCheckinRPCs();
     selectedTransportExecRefusals();
+    completionOwnerChanges();
     completionContentionAndDeath();
     deathDuringReplacementCleanup();
     stagedResourceFailures();

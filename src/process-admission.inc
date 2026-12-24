@@ -47,7 +47,8 @@ int DarlingServer::Process::_selectedExecStandardObservationStatusLocked(const P
 		return _pidfd ? processLifetimeStatus(_pidfd->fd()) : -ESRCH;
 	}
 	if (!observed || !lifetime) return -EPROTO;
-	if (_pidfd != lifetime || !observed->matches(_replacementImageMemoryCapture, _imageMemory,
+	if (!Filesystem::ExecStandardDescriptors::sameOwner(_pidfd, lifetime) ||
+		!observed->matches(_replacementImageMemoryCapture, _imageMemory,
 		{3, id(), eternalID(), _execImageSequence, selected.attempt, dserver_exec_startup_admit, 0}))
 		return -ESTALE;
 	// The monitor may still be waiting for this lock after native exit.
@@ -71,9 +72,8 @@ int DarlingServer::Process::_selectedExecStandardPlanStatusLocked(const Prepared
 	if (!confirmation) return requireConfirmation ? -EPROTO : 0;
 	if (!confirmation->plan || !confirmation->standards || !confirmation->supervisor ||
 		!confirmation->lifetime) return -EPROTO;
-	if (confirmation->plan != plan || confirmation->plan.owner_before(plan) ||
-		plan.owner_before(confirmation->plan) || confirmation->lifetime != _pidfd ||
-		confirmation->lifetime != selected.admittedSupervisorLifetime ||
+	if (!Filesystem::ExecStandardDescriptors::sameOwner(confirmation->plan, plan) ||
+		!Filesystem::ExecStandardDescriptors::sameOwner(confirmation->lifetime, selected.admittedSupervisorLifetime) ||
 		!confirmation->standards->matches(selected.session, eternalID(), selected.session->attachment,
 			_execImageSequence, selected.attempt) ||
 		!plan->matchesConfirmedSlots(*confirmation->standards) ||
