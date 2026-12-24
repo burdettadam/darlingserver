@@ -11,6 +11,12 @@ enum class Source { Empty, Legacy, Composefs };
 enum class Peer { Native, Managed, DevelopmentStat };
 using Identity = std::shared_ptr<const StartupFilesystemIdentity>;
 
+// A shared_ptr alias may share just the address or just the owner.
+// Every attachment, fork and route must agree on both.
+inline bool sameIdentity(const Identity& left, const Identity& right) noexcept {
+	return left && left == right && !left.owner_before(right) && !right.owner_before(left);
+}
+
 // Select the transport before a Process is attached. This never grants
 // managed execution. select() still authenticates the attached identity.
 inline int transport(Source source, Peer& result) noexcept {
@@ -53,8 +59,7 @@ inline int select(Source source, const Identity& startup, const Identity* attach
 			return 0;
 		case Source::Composefs:
 			if (!startup || !attachment) return -ENXIO;
-			if (startup != *attachment || startup.owner_before(*attachment) ||
-				attachment->owner_before(startup)) return -EOPNOTSUPP;
+			if (!sameIdentity(startup, *attachment)) return -EOPNOTSUPP;
 			result = Peer::Managed;
 			return 0;
 		default: return -ENXIO;

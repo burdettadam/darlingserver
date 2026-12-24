@@ -26,7 +26,7 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 		if (!_filesystemThreadMatchesLocked(thread, threadIdentity)) return -ESRCH;
 		selected = _developmentFilesystem;
 		if (selected) {
-			if (selected->startupIdentity != startup._identity) return -EBUSY;
+			if (!ExecRouting::sameIdentity(selected->startupIdentity, startup._identity)) return -EBUSY;
 		} else {
 			// The current native fork protocol does not carry the captured
 			// filesystem table. A child or already-replaced image cannot gain
@@ -172,7 +172,7 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 			// Concurrent initial check-ins may have published the same owned
 			// origin. Preserve its current cwd and every existing table entry.
 			if (!selected && _developmentFilesystem &&
-				_developmentFilesystem->startupIdentity == startup._identity) return 0;
+				ExecRouting::sameIdentity(_developmentFilesystem->startupIdentity, startup._identity)) return 0;
 			return -ESTALE;
 		}
 		if (selected) return 0;

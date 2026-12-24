@@ -302,7 +302,7 @@ int DarlingServer::Process::_prepareForkChannels(const PendingRegistration& pend
 		std::shared_lock lock(parent->_rwlock);
 		if (int error = parent->_filesystemAdmissionStatusLocked()) return error;
 		const auto& active = parent->_developmentFilesystem;
-		if (!active || active->startupIdentity != snapshot->filesystem->startupIdentity ||
+		if (!active || !ExecRouting::sameIdentity(active->startupIdentity, snapshot->filesystem->startupIdentity) ||
 			active->attachment != snapshot->filesystem->attachment ||
 			parent->_dtapeTask != snapshot->parentTask.get()) return -ESTALE;
 		if (!parent->_replacementImageMemoryCapture) return -EOPNOTSUPP;

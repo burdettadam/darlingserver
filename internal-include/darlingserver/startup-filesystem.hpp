@@ -72,6 +72,8 @@ public:
 	StartupFilesystem(StartupFilesystem&& other) noexcept;
 	StartupFilesystem& operator=(StartupFilesystem&& other) noexcept;
 
+	// Readiness is independent of managed Process attachment and image rights.
+	int releaseChild(StartupComposefsChild& child) const;
 	Source source() const noexcept { return _source; }
 	const Filesystem::StartupDirectories& directories() const noexcept { return _directories; }
 	// In selected-image mode this is Empty: no legacy catalog was opened and

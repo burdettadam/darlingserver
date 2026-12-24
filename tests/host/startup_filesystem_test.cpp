@@ -158,6 +158,9 @@ int main(int argc, char** argv) {
 		if (!child) { char ready; _exit(read(childSocket.fd(), &ready, 1) == 1 ? 0 : 1); }
 		StartupComposefsChild guard;
 		require(StartupComposefsChild::adopt(child, parent.fd(), guard) == 0, "adopt actual waiting child");
+		StartupFilesystem detached({}, {}, {}, nullptr);
+		check(detached.releaseChild(guard) == -ESTALE && guard,
+			"an unbound filesystem cannot release or consume a waiting child");
 		const size_t beforeNull = descriptors();
 		check(guard.prepareNullDevice() == 0 && descriptors() == beforeNull + 1,
 			"waiting child owns one checked private null capability before startup selection");

@@ -1876,7 +1876,7 @@ int main(int argc, char** argv) {
 		DarlingServer::Message::initializeServerCredentials();
 		server = new DarlingServer::Server(prefix, std::move(startupDirectories),
 			std::move(preparedGeneration), std::move(preparedComposefsGeneration),
-			composefsSelected ? &protectedStartupChild : nullptr);
+			protectedStartup ? &protectedStartupChild : nullptr);
 	} catch (...) {
 		protectedStartupChild.retire();
 		throw;
@@ -1887,8 +1887,9 @@ int main(int argc, char** argv) {
 
 	// tell the child to go ahead; the socket has been created
 	if (protectedStartup) {
-		int readyError = protectedStartupChild.allowReady();
+		int readyError = server->startupFilesystem().releaseChild(protectedStartupChild);
 		if (readyError) {
+			protectedStartupChild.retire();
 			fprintf(stderr, "Cannot release protected startup child: %s\n", strerror(-readyError));
 			exit(EX_OSERR);
 		}

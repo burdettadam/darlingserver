@@ -25,7 +25,13 @@ StartupFilesystem::StartupFilesystem(Filesystem::StartupDirectories directories,
 	if (error) throw std::system_error(-error, std::generic_category(),
 		"Protected generation confinement changed before server startup");
 
-	if (composefsGeneration) {
+	// Both protected inputs originate with a waiting child. A standalone
+	// generation reader has no child and can never release a guest.
+	if (composefsGeneration || startupChild) {
+		if (!composefsGeneration && (!captured || startupChild->_pipeStreams ||
+			startupChild->_nullDevice || startupChild->_imageMemoryCapture ||
+			startupChild->_replacementImageMemoryCapture))
+			throw std::system_error(EINVAL, std::generic_category(), "Invalid legacy startup handoff");
 		if (!startupChild || startupChild->_process <= 0 || startupChild->_pidfd < 0)
 			throw std::system_error(EINVAL, std::generic_category(), "Selected startup lacks its waiting child");
 		// Duplicate the guard's exact existing handle before it releases the
@@ -35,12 +41,14 @@ StartupFilesystem::StartupFilesystem(Filesystem::StartupDirectories directories,
 			"Cannot retain selected startup child identity");
 		_initialProcessFD = FD(descriptor);
 		_initialProcess = startupChild->_process;
+		error = processLifetimeStatus(_initialProcessFD.fd());
+		if (error) throw std::system_error(-error, std::generic_category(), "Protected startup child already exited");
+	}
+	if (composefsGeneration) {
 		_initialPipes = startupChild->_pipeStreams;
 		_initialNullDevice = startupChild->_nullDevice;
 		_initialImageMemory = startupChild->_imageMemoryCapture;
 		_replacementImageMemory = startupChild->_replacementImageMemoryCapture;
-		error = processLifetimeStatus(_initialProcessFD.fd());
-		if (error) throw std::system_error(-error, std::generic_category(), "Selected startup child already exited");
 		// Reuse the consuming typed join. It validates the selected generation
 		// and confinement, retains the one root capability and supplies the
 		// same immutable object/permission core used by path operations.
@@ -51,8 +59,6 @@ StartupFilesystem::StartupFilesystem(Filesystem::StartupDirectories directories,
 		_identity = std::make_shared<const StartupFilesystemIdentity>();
 		_source = Source::Composefs;
 	} else {
-		if (startupChild && *startupChild)
-			throw std::system_error(EINVAL, std::generic_category(), "Legacy startup cannot consume a selected child");
 		_protectedGeneration = std::move(protectedGeneration);
 		_legacyDeclarations = Filesystem::InstallationDeclarations::load(_directories, legacyCatalogDirectory);
 		_source = Source::Legacy;
@@ -136,4 +142,25 @@ int StartupFilesystem::initialProcessStatus(pid_t nativeProcess) const {
 	if (_source != Source::Composefs || !_identity) return -ENOENT;
 	if (nativeProcess <= 0 || nativeProcess != _initialProcess) return -EPERM;
 	return processLifetimeStatus(_initialProcessFD.fd());
+}
+
+// The guard still owns reaping. Its original pidfd and the retained duplicate
+// must name a live child before the one-shot readiness byte can be sent.
+int StartupFilesystem::releaseChild(StartupComposefsChild& child) const {
+	if (!child || _initialProcess <= 0 || child._process != _initialProcess) return -ESTALE;
+	int error = processLifetimeStatus(_initialProcessFD.fd());
+	if (!error && _source == Source::Legacy) {
+		// Recheck the original pinned graph after server construction. Never
+		// transfer a guest executable right from a projected file's owner.
+		const Filesystem::ProtectedGeneration* generation = nullptr;
+		error = protectedGeneration(generation);
+		if (!error) error = generation ? generation->observeRetained() : -ENODATA;
+	} else if (!error) {
+		error = status();
+	}
+	if (error) {
+		child.retire();
+		return error;
+	}
+	return child.allowReady();
 }

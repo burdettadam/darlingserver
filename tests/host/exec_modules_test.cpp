@@ -25,7 +25,9 @@ static const dtape_exec_credential_plan_t plan{{501,501,501,20,20,20},501,20,075
 static bool routing() {
 	Identity root = std::make_shared<StartupFilesystemIdentity>(), none;
 	Identity other = std::make_shared<StartupFilesystemIdentity>();
-	Identity borrowed(other, root.get());
+	Identity borrowed(other, root.get()), alias(root, other.get());
+	CHECK(!sameIdentity(none, none) && !sameIdentity(root, borrowed) && !sameIdentity(root, alias));
+	CHECK(sameIdentity(root, Identity(root)));
 	Peer peer = Peer::DevelopmentStat;
 	CHECK(checkout(Source::Empty, true, 3, peer) == -ENXIO);
 	CHECK(checkout(Source::Legacy, false, 3, peer) == -EINVAL);
