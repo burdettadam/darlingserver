@@ -3,6 +3,7 @@
 #include "filesystem_authority_support.hpp"
 #include <darlingserver/recorded-stat-projection.hpp>
 #include <darlingserver/filesystem-object.hpp>
+#include <darlingserver/guest-device-reservation.hpp>
 #include <sys/wait.h>
 #include <thread>
 using namespace ComponentTest;
@@ -34,6 +35,61 @@ static int32_t readonlyGuestDeviceNamespace() {
 	}
 	check(unused > 0, "a noncolliding explicit guest device can be validated without allocation");
 	return unused;
+}
+static int32_t anotherGuestDevice(int32_t first) {
+    for (int64_t candidate = int64_t(first) - 1; candidate > int64_t(first) - 4096 && candidate > 0; --candidate)
+        if (!FilesystemAuthority::validateReadonlyGuestDevice(static_cast<int32_t>(candidate)))
+            return static_cast<int32_t>(candidate);
+    require(false, "second native-noncolliding device");
+    return 0;
+}
+static bool independentReservation(int32_t device, bool denied) {
+    auto argument = std::to_string(device);
+    pid_t child = fork();
+    require(child >= 0, "fork device reservation control");
+    if (!child) {
+        execl(executable.c_str(), executable.c_str(), "--reserve-device", argument.c_str(), denied ? "denied" : "allowed", nullptr);
+        _exit(127);
+    }
+    int status = 0; pid_t result;
+    do { result = waitpid(child, &status, 0); } while (result < 0 && errno == EINTR);
+    return result == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+static void sharedDeviceNamespace(int32_t first) {
+    auto second = anotherGuestDevice(first);
+    std::shared_ptr<GuestDeviceReservation> a, b, duplicate;
+    okay(GuestDeviceReservation::acquire(first, a), "first namespace device claim");
+    okay(GuestDeviceReservation::acquire(second, b), "second distinct namespace device claim");
+    check(GuestDeviceReservation::acquire(first, duplicate) == -EBUSY && !duplicate,
+        "duplicate device stays excluded even in same process");
+    check(independentReservation(second, true), "independent process cannot allocate a claimed namespace");
+    pid_t child = fork();
+    require(child >= 0, "fork inherited registry control");
+    if (!child) {
+        std::shared_ptr<GuestDeviceReservation> inherited;
+        _exit(GuestDeviceReservation::acquire(second, inherited) == -EBUSY ? 0 : 1);
+    }
+    int status = 0; pid_t result;
+    do { result = waitpid(child, &status, 0); } while (result < 0 && errno == EINTR);
+    check(result == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+        "fork child cannot adopt parent registry");
+    auto retained = a;
+    a.reset();
+    check(GuestDeviceReservation::acquire(first, duplicate) == -EBUSY,
+        "retained device claim survives first owner's release");
+    retained.reset();
+    okay(GuestDeviceReservation::acquire(first, duplicate), "released device can be reclaimed");
+    duplicate.reset();
+    check(independentReservation(first, true), "remaining distinct device keeps namespace exclusively owned");
+    b.reset();
+    check(independentReservation(first, false), "last claim release returns the namespace lease");
+    // Two racing allocations of a single device must admit exactly one.
+    int x = -1, y = -1;
+    std::thread one([&] { x = GuestDeviceReservation::acquire(first, a); });
+    std::thread two([&] { y = GuestDeviceReservation::acquire(first, b); });
+    one.join(); two.join();
+    check((x == 0 && y == -EBUSY) || (x == -EBUSY && y == 0),
+        "concurrent same-device allocation serializes");
 }
 static void nativeCapability(const std::string& base) {
 	Fixture fixture(base, "native-capability"); fixture.file("regular", "bytes"); fixture.symlink("symlink", "regular");
@@ -242,7 +298,20 @@ static void writableFileNumbers(const std::string& base, int32_t device) {
 	require(unlinkat(f.root.fd(), "alias", 0) == 0 &&
 		linkat(f.root.fd(), "file", f.root.fd(), "alias", 0) == 0, "restore exact alias");
 	okay(admit(), "seed numbered volume");
-	check(resume(denied) == -EBUSY, "reporting reservation excludes a second selection");
+	check(resume(denied) == -EBUSY, "reporting reservation excludes a duplicate device selection");
+    Fixture otherVolume(base, "second-numbered");
+    auto otherConfig = config;
+    otherConfig.volume[0] ^= 1;
+    otherConfig.writableReporting->device = anotherGuestDevice(device);
+    WritableObjectPins otherPins{{"", retainObject(otherVolume.root.fd(), ".")}};
+    FilesystemAuthority secondAuthority;
+    okay(FilesystemAuthority::seedDevelopment(otherVolume.root.fd(), otherVolume.stage.fd(), otherVolume.store.fd(),
+        otherConfig, otherVolume.seed, {}, secondAuthority, &otherPins), "second independent authority in same namespace");
+    RecordedReference secondRoot;
+    okay(secondAuthority.root(secondRoot), "second authority root");
+    check(status(secondAuthority, secondRoot).writableReporting->device == otherConfig.writableReporting->device,
+        "second authority reports its own distinct device");
+    secondRoot.reset();
 	auto project = [](const RecordedStatus& record) {
 		darling_recorded_path_stat value{};
 		check(recordedPathStat(record, value) == -ENODATA, "writable records stay outside read-only reporting");
@@ -280,6 +349,7 @@ static void writableFileNumbers(const std::string& base, int32_t device) {
 		status(a, alias).writableFileNumber == first.writableFileNumber, "write, rename and unlink retain file numbers");
 	root.reset(); file.reset(); alias.reset(); fresh.reset();
 	okay(a.close(), "close numbered volume");
+    okay(secondAuthority.close(), "close simultaneous second authority");
 	check(f.resume(denied) == -ESTALE, "ordinary resume cannot discard file numbers");
 	check(f.resume(denied, {}, config) == -ENODATA, "reporting resume requires mounted pins");
 	check(resume(denied) == -ENODATA, "stale declaration set cannot cover a newly created object");
@@ -707,11 +777,16 @@ static void serialWrites(const std::string& base) {
 	root.reset(); file.reset(); okay(a.close(), "serialized close");
 }
 int main(int argc, char** argv) {
-	require((argc == 2 || (argc == 3 && !strcmp(argv[1], "--resume"))) && geteuid() != 0,
+	if (argc == 4 && !strcmp(argv[1], "--reserve-device")) {
+        std::shared_ptr<GuestDeviceReservation> claim;
+        int expected = !strcmp(argv[3], "denied") ? -EBUSY : 0;
+        return GuestDeviceReservation::acquire(static_cast<int32_t>(strtol(argv[2], nullptr, 10)), claim) == expected ? 0 : 1;
+    }
+    require((argc == 2 || (argc == 3 && !strcmp(argv[1], "--resume"))) && geteuid() != 0,
 		"ordinary private-directory invocation"); alarm(60); executable = argv[0];
 	try {
 		if (argc == 3) return resumeChild(argv[2]);
-		auto device = readonlyGuestDeviceNamespace(); nativeCapability(argv[1]); admission(argv[1]); permissions(argv[1]); dataAndLinks(argv[1]);
+		auto device = readonlyGuestDeviceNamespace(); sharedDeviceNamespace(device); nativeCapability(argv[1]); admission(argv[1]); permissions(argv[1]); dataAndLinks(argv[1]);
 		restartOwners(argv[1], device); writableFileNumbers(argv[1], device); splitWritableAlias(argv[1]); creationAndNamespace(argv[1]);
 		readonlyOrdinals(argv[1]); readonlyAndForeign(argv[1]); mutationFailures(argv[1]); closeFailures(argv[1]); restartAndExternalMismatch(argv[1]); serialWrites(argv[1]);
 	} catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
