@@ -1109,6 +1109,17 @@ add_test(NAME darlingserver_executable_preparation
 		sh "${CMAKE_CURRENT_SOURCE_DIR}/run-executable-preparation.sh" "${root}")
 set_tests_properties(darlingserver_executable_preparation PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
+# GuestDeviceReservation takes an exclusive flock on /proc/self/ns/mnt
+# across processes, even when fixtures select distinct guest device numbers.
+# Keep contention controls inside each test, but isolate unrelated fixtures.
+set_tests_properties(
+	darlingserver_filesystem_authority
+	darlingserver_filesystem_mount
+	darlingserver_process_filesystem
+	darlingserver_open_file_description
+	darlingserver_executable_preparation
+	PROPERTIES RESOURCE_LOCK darlingserver_guest_device_namespace)
+
 add_test(NAME darlingserver_exec_admission
 	COMMAND "${CMAKE_COMMAND}" -E env "CXX=${CMAKE_CXX_COMPILER}"
 		sh "${CMAKE_CURRENT_SOURCE_DIR}/run-exec-admission.sh" "${root}")
