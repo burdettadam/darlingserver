@@ -2,6 +2,8 @@
 #ifndef DARLINGSERVER_SUPERVISOR_STANDARD_OBSERVATION_HPP
 #define DARLINGSERVER_SUPERVISOR_STANDARD_OBSERVATION_HPP
 
+#include <darlingserver/process-lifetime.hpp>
+#include <darlingserver/utility.hpp>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -14,7 +16,8 @@ class ReplacementImageMemoryCapture;
 
 // Metadata returned by the already-configured native startup supervisor for
 // one exact image and phase. This retains its private capture capability and
-// memory owner; labels or copied metadata cannot construct another receipt.
+// memory owner and the original supervisor's socket peer pidfd. A cached
+// receipt expires with that process, even if a different task holds the socket.
 // Separate Admit and Confirm observations may surround an ordinary owned plan.
 // Neither proves descriptor-table quiescence or authorizes restricted repair,
 // observer reset, or a credential transition.
@@ -58,7 +61,7 @@ public:
 		const std::shared_ptr<const RetainedImageMemory>& image, const Binding& selected) const noexcept {
 		return _capture == capture && !_capture.owner_before(capture) && !capture.owner_before(_capture) &&
 			_image == image && !_image.owner_before(image) && !image.owner_before(_image) &&
-			sameBinding(_binding, selected);
+			sameBinding(_binding, selected) && processLifetimeStatus(_supervisorLifetime.fd()) == 0;
 	}
 
 private:
@@ -66,10 +69,12 @@ private:
 	const Slots _slots;
 	const std::shared_ptr<ReplacementImageMemoryCapture> _capture;
 	const std::shared_ptr<const RetainedImageMemory> _image;
+	const FD _supervisorLifetime;
 	SupervisorStandardObservation(const Binding& binding, Slots slots,
 		std::shared_ptr<ReplacementImageMemoryCapture> capture,
-		std::shared_ptr<const RetainedImageMemory> image):
-		_binding(binding), _slots(std::move(slots)), _capture(std::move(capture)), _image(std::move(image)) {}
+		std::shared_ptr<const RetainedImageMemory> image, FD supervisorLifetime):
+		_binding(binding), _slots(std::move(slots)), _capture(std::move(capture)), _image(std::move(image)),
+		_supervisorLifetime(std::move(supervisorLifetime)) {}
 };
 }
 #endif

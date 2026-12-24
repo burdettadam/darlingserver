@@ -20,6 +20,7 @@
 #include <mutex>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -165,9 +166,10 @@ public:
 	}
 	static std::shared_ptr<ReplacementImageMemoryCapture> capture(FD channel, bool enabled,
 		const SupervisorStandardObservation::Binding& binding,
-		const std::shared_ptr<const RetainedImageMemory>& image, bool disposition = false) {
+		const std::shared_ptr<const RetainedImageMemory>& image, bool disposition = false,
+		pid_t supervisor = getpid()) {
 		auto result = std::shared_ptr<ReplacementImageMemoryCapture>(new ReplacementImageMemoryCapture(
-			binding.nativeProcess, std::move(channel), {getpid(), getuid(), getgid()}, enabled, disposition));
+			binding.nativeProcess, std::move(channel), {supervisor, getuid(), getgid()}, enabled, disposition));
 		result->_processIdentity = binding.processIdentity;
 		result->_attempted = true;
 		result->_binding = {2, binding.nativeProcess, binding.processIdentity, binding.imageSequence};
@@ -188,6 +190,76 @@ static void check(bool condition, const char* label) {
 static dtape_exec_credential_plan_t ordinaryPlan() {
 	return {{501, 502, 503, 504, 505, 506}, 501, 502, 0755,
 		dtape_exec_credential_policy_ordinary, true};
+}
+
+// The supervisor creates its own socketpair and passes both ends. Keep the
+// extra end open to ensure only the peer pidfd reports supervisor death.
+static void supervisorExit(bool beforeReply) {
+	int transfer[2];
+	check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, transfer) == 0, "create handoff pair");
+	FD server(transfer[0]), child(transfer[1]);
+	int pair[2];
+	char marker = 'S';
+	struct iovec bytes{&marker, 1};
+	alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(sizeof(pair))]{};
+	struct msghdr packet{};
+	packet.msg_iov = &bytes; packet.msg_iovlen = 1;
+	packet.msg_control = control; packet.msg_controllen = sizeof(control);
+	const pid_t supervisor = fork();
+	check(supervisor >= 0, "fork a separate standard observation supervisor");
+	if (!supervisor) {
+		close(server.fd());
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) _exit(1);
+		auto header = CMSG_FIRSTHDR(&packet);
+		header->cmsg_level = SOL_SOCKET; header->cmsg_type = SCM_RIGHTS;
+		header->cmsg_len = CMSG_LEN(sizeof(pair));
+		std::memcpy(CMSG_DATA(header), pair, sizeof(pair));
+		if (sendmsg(child.fd(), &packet, MSG_NOSIGNAL) != 1) _exit(2);
+		close(pair[0]);
+		std::array<uint8_t, SupervisorStandardObservation::responseSize> response{};
+		const auto size = SupervisorStandardObservation::requestSize;
+		if (recv(pair[1], response.data(), size, 0) != static_cast<ssize_t>(size)) _exit(3);
+		if (beforeReply) _exit(0);
+		if (send(pair[1], response.data(), response.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(response.size()))
+			_exit(4);
+		_exit(read(child.fd(), &marker, 1) == 1 ? 0 : 5);
+	}
+	child = FD();
+	check(recvmsg(server.fd(), &packet, MSG_CMSG_CLOEXEC) == 1 && marker == 'S' &&
+		!(packet.msg_flags & (MSG_TRUNC | MSG_CTRUNC)), "receive child-created channel");
+	auto header = CMSG_FIRSTHDR(&packet);
+	check(header && header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS &&
+		header->cmsg_len == CMSG_LEN(sizeof(pair)), "receive both socket references");
+	std::memcpy(pair, CMSG_DATA(header), sizeof(pair));
+	FD extraPeer(pair[1]);
+	Process process;
+	Process::PreparedExec selected;
+	const SupervisorStandardObservation::Binding binding{
+		3, getpid(), process.eternalID(), process._execImageSequence, selected.attempt, dserver_exec_startup_admit, 0};
+	process._pidfd = std::make_shared<FD>(static_cast<int>(syscall(SYS_pidfd_open, getpid(), 0)));
+	check(process._pidfd->fd() >= 0, "independent live guest pidfd");
+	process._imageMemory = RetainedImageMemoryFixture::image(binding.processIdentity, binding.imageSequence);
+	auto capture = RetainedImageMemoryFixture::capture(FD(pair[0]), true, binding, process._imageMemory, false, supervisor);
+	process._replacementImageMemoryCapture = capture;
+	selected.admittedSupervisorLifetime = process._pidfd;
+	auto& observed = selected.admittedSupervisorStandards;
+	const int result = capture->observeStandards(binding, process._imageMemory, process._pidfd->fd(), observed);
+	if (beforeReply) {
+		check(result == -EPIPE && !observed, "supervisor exit interrupts a pending reply despite the open peer");
+	} else {
+		check(!result && observed && !process._selectedExecStandardObservationStatusLocked(selected),
+			"live supervisor authenticates one receipt");
+		check(send(server.fd(), &marker, 1, MSG_NOSIGNAL) == 1, "let the supervisor exit after admission");
+	}
+	int status;
+	check(waitpid(supervisor, &status, 0) == supervisor && WIFEXITED(status) && !WEXITSTATUS(status),
+		"reap original supervisor");
+	if (!beforeReply) {
+		std::shared_ptr<const SupervisorStandardObservation> repeated;
+		check(process._selectedExecStandardObservationStatusLocked(selected) == -ESTALE &&
+			capture->observeStandards(binding, process._imageMemory, process._pidfd->fd(), repeated) == -ESTALE &&
+			!repeated, "expired supervisor invalidates both completion and the cached phase");
+	}
 }
 
 static void supervisorPhaseControls() {
@@ -820,6 +892,8 @@ int main() {
 	selected.startup->disposition = dserver_exec_startup_restricted;
 	check(process._selectedExecStartupStatusLocked(selected) == -EOPNOTSUPP,
 		"a matching standard snapshot does not satisfy restricted observer requirements");
+	supervisorExit(true);
+	supervisorExit(false);
 	supervisorPhaseControls();
 	standardDispositionControls();
 	std::printf("PASS exec_admission %u controls (no native execution or restricted qualification)\n", checks);

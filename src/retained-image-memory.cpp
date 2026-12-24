@@ -1,5 +1,6 @@
 #include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/exec-startup.h>
+#include <darlingserver/process-lifetime.hpp>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -94,28 +95,47 @@ int retiredTransportStatus(const NativeWorkOutcome& outcome) noexcept {
 }
 
 NativeWorkOutcome waitCapture(const NativeWorkContext& context, int channel,
-	int lifetimeDescriptor, short events) {
+	int lifetimeDescriptor, int supervisorLifetime, short events) {
 	for (;;) {
 		if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
-		struct pollfd pending[2]{{channel, events, 0}, {lifetimeDescriptor, POLLIN | POLLHUP, 0}};
-		const int ready = poll(pending, 2, context.pollTimeoutMilliseconds());
+		struct pollfd pending[]{{channel, events, 0}, {lifetimeDescriptor, POLLIN | POLLHUP, 0},
+			{supervisorLifetime, POLLIN | POLLHUP, 0}};
+		const int ready = poll(pending, 3, context.pollTimeoutMilliseconds());
 		if (ready < 0) { if (errno == EINTR) continue; return {-errno}; }
 		if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 		// A slice timeout is a chance to observe retirement. Only the single
 		// entry deadline ends the operation, including across interrupted polls.
 		if (!ready) continue;
 		if (pending[1].revents) return {-ESRCH};
+		if (pending[2].revents) return {-EPIPE};
 		if (pending[0].revents & events) return {};
 		if (pending[0].revents) return {-EPIPE};
 	}
 }
 
 int lifetimeStatus(int descriptor) {
-	if (descriptor < 0) return -EBADF;
-	struct pollfd pending{descriptor, POLLIN | POLLHUP, 0};
-	const int ready = poll(&pending, 1, 0);
-	if (ready < 0) return -errno;
-	return ready || pending.revents ? -ESRCH : 0;
+	return descriptor < 0 ? -EBADF : processLifetimeStatus(descriptor);
+}
+
+// SO_PEERCRED and SCM_CREDENTIALS remain mandatory. Pin the actual peer of
+// this connected supervisor socket instead of reopening its numeric PID.
+int pinStandardSupervisor(int channel, FD& output) {
+#ifdef SO_PEERPIDFD
+	int descriptor = -1;
+	socklen_t size = sizeof(descriptor);
+	if (getsockopt(channel, SOL_SOCKET, SO_PEERPIDFD, &descriptor, &size) < 0)
+		return errno == ENOPROTOOPT ? -EOPNOTSUPP : -errno;
+	FD peer(descriptor);
+	if (size != sizeof(descriptor) || descriptor < 0) return -EPROTO;
+	const int flags = fcntl(descriptor, F_GETFD);
+	if (flags < 0) return -errno;
+	if (!(flags & FD_CLOEXEC)) return -EPROTO;
+	output = std::move(peer);
+	return 0;
+#else
+	(void)channel; (void)output;
+	return -EOPNOTSUPP;
+#endif
 }
 
 // The initial profile requires the documented nonforcing kernel policy.
@@ -151,8 +171,8 @@ int RetainedImageMemory::exchangeCapture(FD channel, const struct ucred& supervi
 }
 
 namespace {
-// The two private packet shapes share only native transport mechanics. Legacy
-// memory replies still carry one owner; metadata replies carry no rights.
+// Both exchanges yield one local owner. Memory replies carry it as a right.
+// Standard metadata carries no rights and retains the kernel's peer pidfd.
 NativeWorkOutcome exchangeSupervisorPacket(const NativeWorkContext& context,
 	int channel, const struct ucred& supervisor,
 	const void* request, size_t requestSize, void* response, size_t responseSize,
@@ -163,9 +183,13 @@ NativeWorkOutcome exchangeSupervisorPacket(const NativeWorkContext& context,
 		responseSize > SupervisorStandardObservation::responseSize || expectedDescriptors > 1) return {-EINVAL};
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	if (int error = InitialImageMemoryCapture::prepareChannel(channel, supervisor)) return {error};
+	FD peer;
+	if (!expectedDescriptors) {
+		if (int error = pinStandardSupervisor(channel, peer)) return {error};
+	}
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	for (;;) {
-		if (auto outcome = waitCapture(context, channel, lifetimeDescriptor, POLLOUT); !outcome.succeeded())
+		if (auto outcome = waitCapture(context, channel, lifetimeDescriptor, peer.fd(), POLLOUT); !outcome.succeeded())
 			return outcome;
 		if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 		// Once a send is attempted, any failure is conservatively uncertain.
@@ -181,7 +205,7 @@ NativeWorkOutcome exchangeSupervisorPacket(const NativeWorkContext& context,
 	struct msghdr message{};
 	ssize_t count;
 	for (;;) {
-		if (auto outcome = waitCapture(context, channel, lifetimeDescriptor, POLLIN); !outcome.succeeded())
+		if (auto outcome = waitCapture(context, channel, lifetimeDescriptor, peer.fd(), POLLIN); !outcome.succeeded())
 			return outcome;
 		message = {};
 		message.msg_iov = &payload; message.msg_iovlen = 1;
@@ -219,7 +243,7 @@ NativeWorkOutcome exchangeSupervisorPacket(const NativeWorkContext& context,
 		!shape || descriptors != expectedDescriptors || (!expectedDescriptors && rightsRecords) || credentials != 1 ||
 		sender.pid != supervisor.pid || sender.uid != supervisor.uid || sender.gid != supervisor.gid) return {-EPROTO};
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
-	if (expectedDescriptors) output = std::move(memory);
+	output = expectedDescriptors ? std::move(memory) : std::move(peer);
 	return {};
 }
 
@@ -296,15 +320,16 @@ NativeWorkOutcome RetainedImageMemory::exchangeCaptureOnChannel(const NativeWork
 int RetainedImageMemory::exchangeStandardsOnChannel(int channel, const struct ucred& supervisor,
 	const SupervisorStandardObservation::Binding& selected, int lifetimeDescriptor,
 	SupervisorStandardObservation::Slots& output, bool& exchangeStarted) {
+	FD supervisorLifetime;
 	return uncancelledTransportStatus(exchangeStandardsOnChannel(
 		NativeWorkContext{}.withDeadline(Clock::now() + captureTimeout), channel, supervisor,
-		selected, lifetimeDescriptor, output, exchangeStarted));
+		selected, lifetimeDescriptor, output, exchangeStarted, supervisorLifetime));
 }
 
 NativeWorkOutcome RetainedImageMemory::exchangeStandardsOnChannel(const NativeWorkContext& context,
 	int channel, const struct ucred& supervisor,
 	const SupervisorStandardObservation::Binding& selected, int lifetimeDescriptor,
-	SupervisorStandardObservation::Slots& output, bool& exchangeStarted) {
+	SupervisorStandardObservation::Slots& output, bool& exchangeStarted, FD& supervisorLifetime) {
 	exchangeStarted = false;
 	if (!validStandardBinding(selected)) return {-EINVAL};
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
@@ -317,9 +342,9 @@ NativeWorkOutcome RetainedImageMemory::exchangeStandardsOnChannel(const NativeWo
 	store32(request.data() + 32, selected.phase);
 	store32(request.data() + 36, selected.reserved);
 	std::array<uint8_t, SupervisorStandardObservation::responseSize> response{};
-	FD unexpectedOwner;
+	FD peer;
 	if (auto outcome = exchangeSupervisorPacket(context, channel, supervisor, request.data(), request.size(),
-		response.data(), response.size(), 0, lifetimeDescriptor, unexpectedOwner, exchangeStarted); !outcome.succeeded())
+		response.data(), response.size(), 0, lifetimeDescriptor, peer, exchangeStarted); !outcome.succeeded())
 		return outcome;
 	if (std::memcmp(request.data(), response.data(), request.size())) return {-EPROTO};
 	SupervisorStandardObservation::Slots candidate{};
@@ -337,7 +362,9 @@ NativeWorkOutcome RetainedImageMemory::exchangeStandardsOnChannel(const NativeWo
 		if (!validStandardSlot(slot)) return {-EPROTO};
 	}
 	if (int error = lifetimeStatus(lifetimeDescriptor)) return {error};
+	if (int error = processLifetimeStatus(peer.fd())) return {error == -ESRCH ? -EPIPE : error};
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
+	supervisorLifetime = std::move(peer);
 	output = candidate;
 	return {};
 }
@@ -540,9 +567,10 @@ NativeWorkOutcome ReplacementImageMemoryCapture::observeStandards(const NativeWo
 		return {};
 	}
 	SupervisorStandardObservation::Slots slots{};
+	FD supervisorLifetime;
 	bool exchangeStarted = false;
 	auto outcome = RetainedImageMemory::exchangeStandardsOnChannel(budget, _channel.fd(), _supervisor,
-		selected, lifetimeDescriptor, slots, exchangeStarted);
+		selected, lifetimeDescriptor, slots, exchangeStarted, supervisorLifetime);
 	if (!outcome.succeeded() && !exchangeStarted) return outcome;
 	// Each completed or uncertain transaction consumes this exact phase tuple.
 	// A lost receipt must never cause a fresh observation of later slot state.
@@ -552,7 +580,8 @@ NativeWorkOutcome ReplacementImageMemoryCapture::observeStandards(const NativeWo
 	if (outcome.succeeded()) {
 		try {
 			auto accepted = std::shared_ptr<const SupervisorStandardObservation>(
-				new SupervisorStandardObservation(selected, std::move(slots), std::move(self), image));
+				new SupervisorStandardObservation(selected, std::move(slots), std::move(self), image,
+					std::move(supervisorLifetime)));
 			outcome = budget.checkpoint();
 			if (outcome.succeeded()) {
 				phase.observation = accepted;

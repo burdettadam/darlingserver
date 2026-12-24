@@ -68,7 +68,7 @@ private:
 	static NativeWorkOutcome exchangeStandardsOnChannel(const NativeWorkContext& context,
 		int channel, const struct ucred& supervisor,
 		const SupervisorStandardObservation::Binding& selected, int lifetimeDescriptor,
-		SupervisorStandardObservation::Slots& output, bool& exchangeStarted);
+		SupervisorStandardObservation::Slots& output, bool& exchangeStarted, FD& supervisorLifetime);
 
 public:
 	~RetainedImageMemory() = default;
