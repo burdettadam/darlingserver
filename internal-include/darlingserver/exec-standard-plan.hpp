@@ -183,6 +183,28 @@ public:
 		return 0;
 	}
 
+	// Run on the blocking lane before accepting a replay or Confirm. Equal
+	// stat fields cannot distinguish a second open of the same device from
+	// an alias of the descriptor retained by Admit.
+	int verifyAliases(const std::array<FD, 3>& received) const noexcept {
+#ifdef F_DUPFD_QUERY
+		constexpr int query = F_DUPFD_QUERY;
+#else
+		// Linux UAPI F_LINUX_SPECIFIC_BASE + 3 on older libc headers.
+		constexpr int query = 1027;
+#endif
+		for (size_t i = 0; i < received.size(); ++i) {
+			const int source = _sources[i].fd(), candidate = received[i].fd();
+			if (source < 0 && candidate < 0) continue;
+			if (source < 0 || candidate < 0) return -ESTALE;
+			int result;
+			do { result = fcntl(source, query, candidate); } while (result < 0 && errno == EINTR);
+			if (result < 0) return errno == EINVAL ? -EOPNOTSUPP : -errno;
+			if (result != 1) return -ESTALE;
+		}
+		return 0;
+	}
+
 	// Pure slot comparison after independent Confirm inspection/classification.
 	// Process separately verifies its exact session, attachment, image, attempt,
 	// supervisor phase and lifetime binding before accepting the confirmation.

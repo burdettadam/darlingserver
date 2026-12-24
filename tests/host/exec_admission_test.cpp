@@ -401,6 +401,15 @@ static void repairDispositionControls(Process& process, const Process::PreparedE
 		(fcntl(reply[0].fd(), F_GETFD) & FD_CLOEXEC) && (fcntl(reply[1].fd(), F_GETFD) & FD_CLOEXEC) &&
 		(fcntl(reply[2].fd(), F_GETFD) & FD_CLOEXEC),
 		"repair replies keep every owned alias private and close-on-exec");
+	check(repair->verifyAliases(reply) == 0, "kernel confirms exact open descriptions across duplication");
+	{
+		FD original = std::move(reply[2]);
+		check(repair->verifyAliases(reply) == -ESTALE, "missing repaired descriptor refuses confirmation");
+		reply[2] = FD(open("/dev/null", O_RDWR | O_CLOEXEC));
+		check(reply[2].fd() >= 0 && repair->verifyAliases(reply) == -ESTALE,
+			"separate open of the same null device cannot confirm an admitted alias");
+		reply[2] = std::move(original);
+	}
 	char byte = 'n';
 	struct stat metadata{};
 	check(read(reply[2].fd(), &byte, 1) == 0 && write(reply[2].fd(), &byte, 1) == 1 &&
