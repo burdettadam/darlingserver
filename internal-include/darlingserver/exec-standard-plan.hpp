@@ -4,6 +4,7 @@
 
 #include <darlingserver/exec-standard-descriptors.hpp>
 #include <darlingserver/native-null.hpp>
+#include <darlingserver/native-standard-descriptors.h>
 #include <darlingserver/native-pipe.hpp>
 #include <darlingserver/supervisor-standard-observation.hpp>
 #include <array>
@@ -188,12 +189,6 @@ public:
 	// an alias of the descriptor retained by Admit.
 	enum class AliasPhase { AdmitReplay, Confirm };
 	int verifyAliases(const std::array<FD, 3>& received, AliasPhase phase = AliasPhase::Confirm) const noexcept {
-#ifdef F_DUPFD_QUERY
-		constexpr int query = F_DUPFD_QUERY;
-#else
-		// Linux UAPI F_LINUX_SPECIFIC_BASE + 3 on older libc headers.
-		constexpr int query = 1027;
-#endif
 		for (size_t i = 0; i < received.size(); ++i) {
 			const int source = _sources[i].fd(), candidate = received[i].fd();
 			// Replay must reproduce the original empty slot. Only Confirm
@@ -205,10 +200,8 @@ public:
 			}
 			if (source < 0 && candidate < 0) continue;
 			if (source < 0 || candidate < 0) return -ESTALE;
+			if (int error = dserver_native_standard_verify_alias(source, candidate)) return error;
 			int result;
-			do { result = fcntl(source, query, candidate); } while (result < 0 && errno == EINTR);
-			if (result < 0) return errno == EINVAL ? -EOPNOTSUPP : -errno;
-			if (result != 1) return -ESTALE;
 			// F_SETFL affects all aliases without changing their identity.
 			do { result = fcntl(source, F_GETFL); } while (result < 0 && errno == EINTR);
 			if (result < 0) return -errno;

@@ -10,6 +10,22 @@
 #define DSERVER_NATIVE_STANDARD_COUNT 3
 #define DSERVER_NATIVE_STANDARD_MASK UINT32_C(7)
 
+// Both loader installation and Server confirmation require the exact open
+// file description. A second open of the same inode cannot satisfy this.
+// The caller holds both references and serializes descriptor-table changes.
+static inline int dserver_native_standard_verify_alias(int original, int received) {
+#ifdef F_DUPFD_QUERY
+	const int query = F_DUPFD_QUERY;
+#else
+	// Linux UAPI F_LINUX_SPECIFIC_BASE + 3 for older libc headers.
+	const int query = 1027;
+#endif
+	int result;
+	do { result = fcntl(original, query, received); } while (result < 0 && errno == EINTR);
+	if (result < 0) return errno == EINVAL ? -EOPNOTSUPP : -errno;
+	return result == 1 ? 0 : -ESTALE;
+}
+
 // This native-only helper executes an already-authorized fixed-slot plan. It
 // opens no pathname and does not establish descriptor or credential authority.
 // The validator must inspect, rather than mutate or close, its borrowed input.
