@@ -231,6 +231,32 @@ inline int verifyContents(const Object& root, const std::vector<LegacyProjection
     } catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
+// For isolated copy qualification only. bindOverlay still verifies the
+// complete graph. Input comes from a fully parsed, retained generation.
+inline int publicSubset(std::vector<LegacyProjectionEntry>& entries) {
+    std::map<std::string, bool> visible;
+    for (const auto& row : entries)
+        if (!visible.emplace(row.declaration.path, publicMode(row.declaration)).second) return -EINVAL;
+    if (!visible.count("") || !visible.at("")) return -EACCES;
+    // A path sorts after its parent regardless of component depth.
+    for (auto& item : visible) {
+        if (item.first.empty()) continue;
+        auto slash = item.first.rfind('/');
+        auto parent = visible.find(slash == std::string::npos ? "" : item.first.substr(0, slash));
+        if (parent == visible.end()) return -EINVAL;
+        item.second = item.second && parent->second;
+    }
+    for (const auto& row : entries) {
+        if (row.declaration.kind != Kind::File) continue;
+        auto first = visible.find(row.alias);
+        if (first == visible.end() || first->second != visible.at(row.declaration.path)) return -EACCES;
+    }
+    entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const auto& row) {
+        return !visible.at(row.declaration.path);
+    }), entries.end());
+    return 0;
+}
+
 inline int readOnlyMount(const Object& root) {
     struct statfs fs{};
     if (fstatfs(root.descriptor(), &fs) < 0) return -errno;

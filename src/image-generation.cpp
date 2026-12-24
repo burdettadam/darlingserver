@@ -1004,7 +1004,40 @@ struct ProtectedGeneration::Contents : private ProtectedCaptureLifetime, Generat
 	Contents() = default;
 	Contents(const Contents&) = delete;
 	Contents& operator=(const Contents&) = delete;
+
+	int projectionEntries(std::vector<LegacyProjectionEntry>& entries) const {
+		std::map<std::string, std::string> aliases;
+		for (const auto& group : manifest.aliases)
+			for (const auto& path : group) aliases.emplace(path, group.front());
+		entries.push_back({manifest.root, 0, {}, {}});
+		for (const auto& entry : manifest.entries) {
+			const auto& pin = pins.at("tree/" + entry.path);
+			LegacyProjectionEntry record{entry, 0, {}, {}};
+			if (entry.kind == GuestMetadataDeclaration::Kind::File) {
+				if (!pin.hashed || pin.observed.st_size < 0) return -ESTALE;
+				record.size = static_cast<uint64_t>(pin.observed.st_size);
+				record.digest = pin.hash;
+				auto alias = aliases.find(entry.path);
+				record.alias = alias == aliases.end() ? entry.path : alias->second;
+			}
+			entries.push_back(std::move(record));
+		}
+		return 0;
+	}
 };
+
+int ProtectedGeneration::verifyPublicCopy(const Object& lower, const LegacyProjectionRoot& proof, size_t& count) const {
+	try {
+		if (int error = observeRetained()) return error;
+		std::vector<LegacyProjectionEntry> entries;
+		if (int error = _contents->projectionEntries(entries)) return error;
+		if (int error = LegacyProjectionDetail::publicSubset(entries)) return error;
+		if (int error = proof.verify(lower, entries)) return error;
+		if (int error = confinementStatus()) return error;
+		count = entries.size() - 1; // Exclude the root, like entryCount().
+		return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
 
 int ProtectedGeneration::captureWithNativeTransition(const char* path,
 	const ProtectedGenerationSelection& expected, uid_t uid, gid_t gid,
@@ -1787,23 +1820,8 @@ int StartupProtectedGeneration::bindOverlay(const Filesystem::Object& lower, con
 		std::shared_ptr<const Filesystem::Object> projected;
 		if (exact) {
 			if (int error = _generation.observeRetained()) return error;
-			std::map<std::string, std::string> aliases;
-			for (const auto& group : input.manifest.aliases)
-				for (const auto& path : group) aliases.emplace(path, group.front());
 			std::vector<Filesystem::LegacyProjectionEntry> entries;
-			entries.push_back({input.manifest.root, 0, {}, {}});
-			for (const auto& entry : input.manifest.entries) {
-				const auto& pin = input.pins.at("tree/" + entry.path);
-				Filesystem::LegacyProjectionEntry record{entry, 0, {}, {}};
-				if (entry.kind == Filesystem::GuestMetadataDeclaration::Kind::File) {
-					if (!pin.hashed || pin.observed.st_size < 0) return -ESTALE;
-					record.size = static_cast<uint64_t>(pin.observed.st_size);
-					record.digest = pin.hash;
-					auto alias = aliases.find(entry.path);
-					record.alias = alias == aliases.end() ? entry.path : alias->second;
-				}
-				entries.push_back(std::move(record));
-			}
+			if (int error = input.projectionEntries(entries)) return error;
 			// The private manifest supplies the complete graph and payloads. The
 			// actual lower and the reference overlay must each match it. Never
 			// make the private generation's own tree public or executable.

@@ -57,6 +57,24 @@ static int controls(const std::string& root) {
         return LegacyProjectionDetail::verifyContents(held, input, getuid(), getgid());
     };
     check(verify(entries) == 0, "different native and authored set-ID modes match public projection");
+    auto partition = entries;
+    partition.push_back(record("hidden/public", Kind::Directory, 0755));
+    partition.push_back(record("hidden", Kind::Directory, 0700));
+    check(LegacyProjectionDetail::publicSubset(partition) == 0 &&
+        partition.size() == entries.size() && verify(partition) == 0,
+        "private subtree omitted even with child declared before parent");
+    auto crossing = entries;
+    crossing[2].declaration.mode = 0700;
+    check(LegacyProjectionDetail::publicSubset(crossing) == -EACCES,
+        "public copy refuses hard links into a private directory");
+    auto hiddenRoot = entries;
+    hiddenRoot[0].declaration.mode = 0700;
+    check(LegacyProjectionDetail::publicSubset(hiddenRoot) == -EACCES,
+        "private root cannot generate public copy");
+    auto orphan = entries;
+    orphan.push_back(record("missing/child", Kind::Directory, 0755));
+    check(LegacyProjectionDetail::publicSubset(orphan) == -EINVAL,
+        "public subset refuses missing ancestor");
     LegacyProjectionRoot proof;
     check(LegacyProjectionRoot::capture(held, proof) == -EPERM &&
         proof.status(held) == -ENODATA, "ordinary content check cannot mint protected lower proof");
