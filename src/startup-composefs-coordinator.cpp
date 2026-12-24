@@ -866,11 +866,8 @@ int StartupComposefsChild::prepareReplacementImageMemory(FD channel, const struc
 	if (!_imageMemoryCapture || supervisor.pid != _imageMemoryCapture->_supervisor.pid ||
 		supervisor.uid != _imageMemoryCapture->_supervisor.uid ||
 		supervisor.gid != _imageMemoryCapture->_supervisor.gid) return refuse(-EINVAL);
-	struct stat initialChannel{}, replacementChannel{};
-	if (fstat(_imageMemoryCapture->_channel.fd(), &initialChannel) < 0 ||
-		fstat(channel.fd(), &replacementChannel) < 0) return refuse(-errno);
-	if (initialChannel.st_dev == replacementChannel.st_dev &&
-		initialChannel.st_ino == replacementChannel.st_ino) return refuse(-EINVAL);
+	if (int error = InitialImageMemoryCapture::prepareChannelPair(
+		_imageMemoryCapture->_channel.fd(), channel.fd(), supervisor)) return refuse(error);
 	if (int error = processLifetimeStatus(_pidfd)) return refuse(error);
 	if (int error = ReplacementImageMemoryCapture::prepare(_process, std::move(channel), supervisor,
 		_replacementImageMemoryCapture, observeStandardDescriptors, disposeStandardDescriptors)) return refuse(error);

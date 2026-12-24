@@ -103,6 +103,9 @@ public:
 	// Call before clone/helper exec when a channel was inherited across native
 	// exec. The original child closes its copy. No capture occurs at this step.
 	static int prepareChannel(int channel, const struct ucred& supervisor);
+	// Caller owns both endpoints and, for fork, holds the parent channel lock.
+	static int prepareChannelPair(int initial, int replacement, const struct ucred& supervisor,
+		int parent = -1);
 	InitialImageMemoryCapture(const InitialImageMemoryCapture&) = delete;
 	InitialImageMemoryCapture& operator=(const InitialImageMemoryCapture&) = delete;
 };

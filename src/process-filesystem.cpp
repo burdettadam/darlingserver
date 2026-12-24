@@ -43,19 +43,13 @@ int DarlingServer::Process::_prepareSelectedForkChannels(uint64_t issuer, int in
 	if (_selectedForkChannels.size() >= 1024) return -EAGAIN;
 	auto supervisor = _replacementImageMemoryCapture;
 	const auto& identity = supervisor->_supervisor;
-	if (int error = InitialImageMemoryCapture::prepareChannel(initial, identity)) return error;
-	if (int error = InitialImageMemoryCapture::prepareChannel(replacement, identity)) return error;
-	struct stat first{}, second{}, original{};
-	if (fstat(initial, &first) || fstat(replacement, &second)) return -errno;
-	if (first.st_dev == second.st_dev && first.st_ino == second.st_ino) return -EINVAL;
 	{
 		std::unique_lock lock(supervisor->_mutex, std::try_to_lock);
 		if (!lock) return -EAGAIN;
 		if (supervisor->_channel.fd() < 0 || supervisor->_channelError ||
 			supervisor->_nativeProcess != id() || supervisor->_processIdentity != eternalID()) return -ESTALE;
-		if (fstat(supervisor->_channel.fd(), &original)) return -errno;
-		if ((first.st_dev == original.st_dev && first.st_ino == original.st_ino) ||
-			(second.st_dev == original.st_dev && second.st_ino == original.st_ino)) return -EINVAL;
+		if (int error = InitialImageMemoryCapture::prepareChannelPair(
+			initial, replacement, identity, supervisor->_channel.fd())) return error;
 	}
 	FD firstCopy(fcntl(initial, F_DUPFD_CLOEXEC, 0));
 	if (firstCopy.fd() < 0) return -errno;
@@ -327,20 +321,14 @@ int DarlingServer::Process::_prepareForkChannels(const PendingRegistration& pend
 		return 0;
 	};
 	if (int error = current()) return error;
-	struct stat a{}, b{}, original{};
-	if (fstat(initial.fd(), &a) || fstat(replacement.fd(), &b)) return -errno;
-	auto same = [](const struct stat& left, const struct stat& right) {
-		return left.st_dev == right.st_dev && left.st_ino == right.st_ino;
-	};
-	if (same(a, b)) return -EINVAL;
 	{
 		std::unique_lock lock(supervisor->_mutex, std::try_to_lock);
 		if (!lock) return -EAGAIN;
 		if (supervisor->_nativeProcess != parent->id() || supervisor->_processIdentity != parent->eternalID() ||
 			supervisor->_channelError ||
 			supervisor->_channel.fd() < 0) return -ESTALE;
-		if (fstat(supervisor->_channel.fd(), &original)) return -errno;
-		if (same(a, original) || same(b, original)) return -EINVAL;
+		if (int error = InitialImageMemoryCapture::prepareChannelPair(
+			initial.fd(), replacement.fd(), supervisor->_supervisor, supervisor->_channel.fd())) return error;
 	}
 	try {
 		auto candidate = std::make_unique<PreparedForkChannels>();

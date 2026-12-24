@@ -55,7 +55,7 @@ int RetainedImageMemory::validateMemory(int descriptor) {
 	return 0;
 }
 
-int InitialImageMemoryCapture::prepareChannel(int channel, const struct ucred& supervisor) {
+static int validateCaptureChannel(int channel, const struct ucred& supervisor) {
 	if (channel < 0 || supervisor.pid <= 0) return -EINVAL;
 	int type = 0, domain = 0;
 	socklen_t size = sizeof(type);
@@ -69,6 +69,11 @@ int InitialImageMemoryCapture::prepareChannel(int channel, const struct ucred& s
 	if (getsockopt(channel, SOL_SOCKET, SO_PEERCRED, &peer, &size) < 0) return -errno;
 	if (size != sizeof(peer) || peer.pid != supervisor.pid ||
 		peer.uid != supervisor.uid || peer.gid != supervisor.gid) return -EPERM;
+	return 0;
+}
+
+int InitialImageMemoryCapture::prepareChannel(int channel, const struct ucred& supervisor) {
+	if (int error = validateCaptureChannel(channel, supervisor)) return error;
 	const int enabled = 1, flags = fcntl(channel, F_GETFD);
 	if (flags < 0) return -errno;
 	if (setsockopt(channel, SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)) < 0 ||
@@ -133,7 +138,7 @@ NativeWorkOutcome replayCapturedImage(const NativeWorkContext& budget, int lifet
 
 // SO_PEERCRED and SCM_CREDENTIALS remain mandatory. Pin the actual peer of
 // this connected supervisor socket instead of reopening its numeric PID.
-int pinStandardSupervisor(int channel, FD& output) {
+int pinCaptureSupervisor(int channel, FD& output) {
 #ifdef SO_PEERPIDFD
 	int descriptor = -1;
 	socklen_t size = sizeof(descriptor);
@@ -177,6 +182,30 @@ int nonforcingMemoryPolicy() {
 }
 }
 
+int InitialImageMemoryCapture::prepareChannelPair(int initial, int replacement,
+	const struct ucred& supervisor, int parent) {
+	if (initial < 0 || replacement < 0 || parent < -1 || initial == replacement) return -EINVAL;
+	// All SO_PEERCRED observations must name the same live process. Hold
+	// the kernel peers until every identity has been checked so a reused
+	// numeric PID cannot join an earlier supervisor's channel to a new one.
+	const int endpoints[] = {initial, replacement, parent};
+	const unsigned count = parent < 0 ? 2 : 3;
+	FD peers[3];
+	struct stat sockets[3]{};
+	for (unsigned i = 0; i < count; ++i) {
+		if (int error = validateCaptureChannel(endpoints[i], supervisor)) return error;
+		if (int error = pinCaptureSupervisor(endpoints[i], peers[i])) return error;
+		if (fstat(endpoints[i], &sockets[i])) return -errno;
+		for (unsigned j = 0; j < i; ++j)
+			if (sockets[i].st_dev == sockets[j].st_dev && sockets[i].st_ino == sockets[j].st_ino)
+				return -EINVAL;
+	}
+	for (unsigned i = 0; i < count; ++i)
+		if (int error = processLifetimeStatus(peers[i].fd())) return error == -ESRCH ? -EPIPE : error;
+	if (int error = prepareChannel(initial, supervisor)) return error;
+	return prepareChannel(replacement, supervisor);
+}
+
 int RetainedImageMemory::exchangeCapture(FD channel, const struct ucred& supervisor,
 	const CaptureBinding& selected, int lifetimeDescriptor, FD& output) {
 	// The initial protocol consumes this owner on every return. Replacement
@@ -198,9 +227,9 @@ NativeWorkOutcome exchangeSupervisorPacket(const NativeWorkContext& context,
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	if (int error = InitialImageMemoryCapture::prepareChannel(channel, supervisor)) return {error};
 	FD peer;
-	if (!expectedDescriptors) {
-		if (int error = pinStandardSupervisor(channel, peer)) return {error};
-	}
+	// An inherited socket can remain writable after its supervisor exits.
+	// Watch the kernel peer during both memory and standard-slot exchanges.
+	if (int error = pinCaptureSupervisor(channel, peer)) return {error};
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	for (;;) {
 		if (auto outcome = waitCapture(context, channel, lifetimeDescriptor, peer.fd(), POLLOUT); !outcome.succeeded())

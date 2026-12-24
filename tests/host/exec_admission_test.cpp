@@ -172,6 +172,17 @@ public:
 // address space. The real authenticated exchange alone constructs its receipt.
 class RetainedImageMemoryFixture {
 public:
+	static bool interruptedCapture(int channel, pid_t supervisor, int lifetime, uint32_t format) {
+		const RetainedImageMemory::CaptureBinding binding{format, getpid(), 17, format == 1 ? 0u : 1u};
+		const auto deadline = NativeWorkContext::Clock::now() + std::chrono::seconds(2);
+		FD output;
+		bool started = false;
+		auto result = RetainedImageMemory::exchangeCaptureOnChannel(
+			NativeWorkContext{}.withDeadline(deadline), channel, {supervisor, getuid(), getgid()},
+			binding, lifetime, output, started);
+		return started && result.error == -EPIPE && result.stop == NativeWorkStop::None && !output;
+	}
+
 	static std::shared_ptr<const RetainedImageMemory> image(uint64_t process, uint64_t sequence) {
 		FD memory(open("/proc/self/mem", O_WRONLY | O_CLOEXEC));
 		if (RetainedImageMemory::validateMemory(memory.fd())) std::abort();
@@ -204,6 +215,29 @@ static void check(bool condition, const char* label) {
 static dtape_exec_credential_plan_t ordinaryPlan() {
 	return {{501, 502, 503, 504, 505, 506}, 501, 502, 0755,
 		dtape_exec_credential_policy_ordinary, true};
+}
+
+static void supervisorPairControls() {
+	int a[2], b[2], c[2];
+	for (int* pair : {a, b, c})
+		check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0, "create supervisor pair");
+	FD initial(a[0]), replacement(b[0]), parent(c[0]), left(a[1]), right(b[1]), original(c[1]);
+	FD alias(dup(initial.fd()));
+	check(alias.fd() >= 0, "duplicate initial channel");
+	const struct ucred self{getpid(), getuid(), getgid()};
+	auto prepare = [&](int second, int prior) {
+		return InitialImageMemoryCapture::prepareChannelPair(initial.fd(), second, self, prior);
+	};
+	check(prepare(alias.fd(), -1) == -EINVAL && prepare(replacement.fd(), alias.fd()) == -EINVAL,
+		"startup and fork reject socket aliases even with different descriptor numbers");
+	check(InitialImageMemoryCapture::prepareChannelPair(initial.fd(), replacement.fd(),
+		{getpid() + 1, getuid(), getgid()}) == -EPERM, "reject wrong supervisor before channel publication");
+	check(prepare(replacement.fd(), -1) == 0 && prepare(replacement.fd(), parent.fd()) == 0,
+		"distinct startup and fork channels share one live supervisor");
+	int enabled = -1;
+	socklen_t size = sizeof(enabled);
+	check(!getsockopt(parent.fd(), SOL_SOCKET, SO_PASSCRED, &enabled, &size) && !enabled,
+		"pair preparation leaves the existing parent endpoint unchanged");
 }
 
 static void captureReplayControls() {
@@ -239,7 +273,7 @@ static void captureReplayControls() {
 
 // The supervisor creates its own socketpair and passes both ends. Keep the
 // extra end open to ensure only the peer pidfd reports supervisor death.
-static void supervisorExit(bool beforeReply) {
+static void supervisorExit(bool beforeReply, uint32_t captureFormat = 0) {
 	int transfer[2];
 	check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, transfer) == 0, "create handoff pair");
 	FD server(transfer[0]), child(transfer[1]);
@@ -251,7 +285,7 @@ static void supervisorExit(bool beforeReply) {
 	packet.msg_iov = &bytes; packet.msg_iovlen = 1;
 	packet.msg_control = control; packet.msg_controllen = sizeof(control);
 	const pid_t supervisor = fork();
-	check(supervisor >= 0, "fork a separate standard observation supervisor");
+	check(supervisor >= 0, "fork a separate capture or observation supervisor");
 	if (!supervisor) {
 		close(server.fd());
 		if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) _exit(1);
@@ -262,7 +296,7 @@ static void supervisorExit(bool beforeReply) {
 		if (sendmsg(child.fd(), &packet, MSG_NOSIGNAL) != 1) _exit(2);
 		close(pair[0]);
 		std::array<uint8_t, SupervisorStandardObservation::responseSize> response{};
-		const auto size = SupervisorStandardObservation::requestSize;
+		const auto size = captureFormat ? sizeof(RetainedImageMemory::CaptureBinding) : SupervisorStandardObservation::requestSize;
 		if (recv(pair[1], response.data(), size, 0) != static_cast<ssize_t>(size)) _exit(3);
 		if (beforeReply) _exit(0);
 		if (send(pair[1], response.data(), response.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(response.size()))
@@ -283,6 +317,18 @@ static void supervisorExit(bool beforeReply) {
 		3, getpid(), process.eternalID(), process._execImageSequence, selected.attempt, dserver_exec_startup_admit, 0};
 	process._pidfd = std::make_shared<FD>(static_cast<int>(syscall(SYS_pidfd_open, getpid(), 0)));
 	check(process._pidfd->fd() >= 0, "independent live guest pidfd");
+	if (captureFormat) {
+		FD channel(pair[0]);
+		const bool interrupted = RetainedImageMemoryFixture::interruptedCapture(
+			channel.fd(), supervisor, process._pidfd->fd(), captureFormat);
+		int status;
+		check(waitpid(supervisor, &status, 0) == supervisor && WIFEXITED(status) && !WEXITSTATUS(status),
+			"capture supervisor received the request before exiting");
+		check(interrupted, "capture stops on peer death despite a retained socket alias");
+		check(InitialImageMemoryCapture::prepareChannelPair(channel.fd(), extraPeer.fd(),
+			{supervisor, getuid(), getgid()}) < 0, "refuse stale supervisor during channel pairing");
+		return;
+	}
 	process._imageMemory = RetainedImageMemoryFixture::image(binding.processIdentity, binding.imageSequence);
 	auto capture = RetainedImageMemoryFixture::capture(FD(pair[0]), true, binding, process._imageMemory, false, supervisor);
 	process._replacementImageMemoryCapture = capture;
@@ -981,6 +1027,9 @@ int main() {
 	check(process._selectedExecStartupStatusLocked(selected) == -EOPNOTSUPP,
 		"a matching standard snapshot does not satisfy restricted observer requirements");
 	captureReplayControls();
+	supervisorPairControls();
+	supervisorExit(true, 1);
+	supervisorExit(true, 2);
 	supervisorExit(true);
 	supervisorExit(false);
 	supervisorPhaseControls();
