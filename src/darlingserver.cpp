@@ -64,6 +64,7 @@
 #include <darlingserver/container-enrollment.hpp>
 #include <darlingserver/startup-composefs-coordinator.hpp>
 #include <darlingserver/startup-readiness.hpp>
+#include <darlingserver/native-data-volume.hpp>
 #include <darlingserver/protected-legacy.hpp>
 #include <darlingserver/legacy-lower-projection.hpp>
 
@@ -1616,6 +1617,30 @@ int main(int argc, char** argv) {
 	temp_drop_privileges(originalUID, originalGID);
 	darlingPreInit(prefix);
 	regain_privileges();
+
+	// Opt in only through a native root-owned, per-prefix mount. An absent
+	// registration leaves the existing startup path unchanged.
+	if (runningAsRoot() && kernelOverlay && !protectedStartup) {
+		namespace Volume = DarlingServer::NativeDataVolume;
+		DarlingServer::FD source, destination, actual;
+		int error = Volume::select(prefixFd, userUID, userGID, source);
+		if (!error && source.fd() >= 0) {
+			temp_drop_privileges(userUID, userGID);
+			error = Volume::destination(mergedFd, destination);
+			regain_privileges();
+			if (!error) error = Volume::attach(source.fd(), destination.fd());
+			if (!error) {
+				temp_drop_privileges(userUID, userGID);
+				error = Volume::destination(mergedFd, actual, true);
+				regain_privileges();
+				if (!error) error = Volume::verify(source.fd(), actual.fd());
+			}
+		}
+		if (error) {
+			fprintf(stderr, "Cannot attach native guest data volume: %s\n", strerror(-error));
+			exit(EX_OSERR);
+		}
+	}
 
 	// Tell the parent we're ready
 	write(pipefd, ".", 1);
