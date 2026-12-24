@@ -3,6 +3,7 @@
 // bodies with native pipes and controlled monitor dispatch. The task/thread
 // adapters observe lifecycle effects; they do not qualify guest credentials.
 #include "../../internal-include/darlingserver/native-context-owners.hpp"
+#include "../../internal-include/darlingserver/exec-replacement-admission.hpp"
 #include <condition_variable>
 #include <chrono>
 #include <algorithm>
@@ -473,6 +474,7 @@ struct Process: std::enable_shared_from_this<Process> {
     // Closed-condition seam only; this fixture creates no selected authority.
     bool selectedStartupFilesystem = false;
     bool selectedAdmissionControl = false;
+    bool selectedReplacementPreflightControl = false;
     bool _hasSelectedStartupFilesystemLocked() const noexcept { return selectedStartupFilesystem; }
     int _selectedExecAdmissionStatusLocked() const {
         if (!selectedStartupFilesystem || !selectedAdmissionControl) return -EOPNOTSUPP;
@@ -480,7 +482,9 @@ struct Process: std::enable_shared_from_this<Process> {
         if (!_pendingExecAttempts.empty() || _activeExecAttempt) return -EBUSY;
         return 0;
     }
-    int _selectedExecStartupStatusLocked(const PreparedExec&) const { return -EOPNOTSUPP; }
+    int _selectedExecStartupStatusLocked(const PreparedExec&) const {
+        return selectedReplacementPreflightControl ? 0 : -EOPNOTSUPP;
+    }
     int _selectedExecCompletionStatusLocked(ExecAttemptID) const { return -EOPNOTSUPP; }
     int _applySelectedExecCredentialsLocked(ExecAttemptID, bool&) { return -EOPNOTSUPP; }
     void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries&) noexcept {}
@@ -1994,6 +1998,44 @@ static std::shared_ptr<Process::PreparedExec> selectedAccountingPreparation(Fixt
 #endif
 
 #if EXEC_PROTOCOL && EXEC_MANAGED_CHECKOUT && EXEC_CANCEL_PROTOCOL
+static void selectedReplacementPreflightRefusals() {
+    ImageFiles files;
+    // Stub only the selected authority status, never a successful replacement
+    // or credential commit. Run the real beginExecReplacement refusal paths.
+    for (unsigned row = 0; row != 6; ++row) {
+        Fixture fixture;
+        auto prepared = selectedAccountingPreparation(fixture, files.first.fd());
+        Process::ExecAttemptID attempt = 0;
+        if (fixture.process->noteExecCheckout(attempt, files.first.fd(), fixture.main.get()) != 0)
+            std::abort();
+        auto& process = *fixture.process;
+        process.selectedReplacementPreflightControl = true;
+        auto imageLifetime = process._blockingImageLifetime;
+        auto imageDomain = process._blockingImageDomain;
+        auto* task = process._dtapeTask;
+        auto sequence = process._execImageSequence;
+        auto architecture = Process::Architecture::Native;
+        if (row == 0) architecture = Process::Architecture::i386;
+        if (row == 1) architecture = Process::Architecture::ARM32;
+        if (row == 2) architecture = Process::Architecture::ARM64;
+        if (row != 3) process._replacementImageMemoryCapture = std::make_shared<ReplacementImageMemoryCapture>();
+        if (row != 4) process._pidfd = std::make_shared<FD>(dup(files.first.fd()));
+        // Simulate capture authority disappearing during the unlocked
+        // allocation window: the second lock acquisition must refuse too.
+        std::function<void()> revoke = [&] { process._replacementImageMemoryCapture.reset(); };
+        if (row == 5) allocationObserver = &revoke;
+        int result = activate(process, process.eternalID(), attempt, true, architecture, files.first.fd());
+        allocationObserver = nullptr;
+        CHECK(result == (row == 4 ? -ESRCH : -EOPNOTSUPP) &&
+            process._dtapeTask == task && process._execImageSequence == sequence &&
+            process._activeExecAttempt == 0 && process._pendingSelectedExec == prepared &&
+            !process._activeSelectedExec && pending(process) == 1 &&
+            process._blockingImageLifetime == imageLifetime && process._blockingImageDomain == imageDomain &&
+            !imageLifetime->cancellationRequested() && !imageDomain->cancellationRequested(),
+            "unsupported selected replacement leaves predecessor, prepared plan and pending attempt intact");
+    }
+}
+
 static void imageActivityAcrossAdmissions() {
     ImageFiles files;
     for (bool selected : {false, true}) {
@@ -2639,6 +2681,7 @@ int main() {
 #if EXEC_READABLE_OBJECT && EXEC_PROTOCOL
     const unsigned beforeImages = nativeFDCount();
 #if EXEC_MANAGED_CHECKOUT && EXEC_CANCEL_PROTOCOL
+    selectedReplacementPreflightRefusals();
     imageActivityAcrossAdmissions();
 #endif
 #if EXEC_CANCEL_PROTOCOL

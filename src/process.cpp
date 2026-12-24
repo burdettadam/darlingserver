@@ -19,6 +19,7 @@
 
 #include <darlingserver/process.hpp>
 #include <darlingserver/process-lifetime.hpp>
+#include <darlingserver/exec-replacement-admission.hpp>
 #include <darlingserver/credential-projection.hpp>
 #include <darlingserver/registry.hpp>
 #include <sys/syscall.h>

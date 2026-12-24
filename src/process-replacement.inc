@@ -74,6 +74,11 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 		_pendingSelectedExec->session != _developmentFilesystem)) return -ESTALE;
 	if (_hasSelectedStartupFilesystemLocked()) {
 		if (int error = _selectedExecStartupStatusLocked(*_pendingSelectedExec)) return error;
+		// Reject unsupported replacement capture before publishing an attempt,
+		// moving the credential plan, or cancelling the previous image.
+		if (int error = replacementCaptureAdmission(true,
+				architecture == Architecture::x86_64, bool(_replacementImageMemoryCapture),
+				_pidfd && _pidfd->fd() >= 0)) return error;
 	}
 	auto mainEntry = _threads.find(_nspid);
 	if (mainEntry == _threads.end() || !(mainThread = mainEntry->second.lock())) return -ESRCH;
@@ -113,6 +118,11 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 		_pendingSelectedExec->session != _developmentFilesystem)) return -ESTALE;
 	if (_hasSelectedStartupFilesystemLocked()) {
 		if (int error = _selectedExecStartupStatusLocked(*_pendingSelectedExec)) return error;
+		// Reject unsupported replacement capture before publishing an attempt,
+		// moving the credential plan, or cancelling the previous image.
+		if (int error = replacementCaptureAdmission(true,
+				architecture == Architecture::x86_64, bool(_replacementImageMemoryCapture),
+				_pidfd && _pidfd->fd() >= 0)) return error;
 	}
 	mainEntry = _threads.find(_nspid);
 	if (mainEntry == _threads.end() || mainEntry->second.lock() != mainThread) return -ESRCH;
