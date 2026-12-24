@@ -1005,7 +1005,7 @@ struct ProtectedGeneration::Contents : private ProtectedCaptureLifetime, Generat
 	Contents(const Contents&) = delete;
 	Contents& operator=(const Contents&) = delete;
 
-	int projectionEntries(std::vector<LegacyProjectionEntry>& entries) const {
+	int publicProjectionEntries(std::vector<LegacyProjectionEntry>& entries) const {
 		std::map<std::string, std::string> aliases;
 		for (const auto& group : manifest.aliases)
 			for (const auto& path : group) aliases.emplace(path, group.front());
@@ -1022,7 +1022,7 @@ struct ProtectedGeneration::Contents : private ProtectedCaptureLifetime, Generat
 			}
 			entries.push_back(std::move(record));
 		}
-		return 0;
+		return LegacyProjectionDetail::publicSubset(entries);
 	}
 };
 
@@ -1030,8 +1030,7 @@ int ProtectedGeneration::verifyPublicCopy(const Object& lower, const LegacyProje
 	try {
 		if (int error = observeRetained()) return error;
 		std::vector<LegacyProjectionEntry> entries;
-		if (int error = _contents->projectionEntries(entries)) return error;
-		if (int error = LegacyProjectionDetail::publicSubset(entries)) return error;
+		if (int error = _contents->publicProjectionEntries(entries)) return error;
 		if (int error = proof.verify(lower, entries)) return error;
 		if (int error = confinementStatus()) return error;
 		count = entries.size() - 1; // Exclude the root, like entryCount().
@@ -1818,11 +1817,11 @@ int StartupProtectedGeneration::bindOverlay(const Filesystem::Object& lower, con
 		auto index = std::make_shared<Filesystem::OverlayOwnerIndex>(live.mountId);
 		const auto& input = *_generation._contents;
 		std::shared_ptr<const Filesystem::Object> projected;
+		std::vector<Filesystem::LegacyProjectionEntry> entries;
 		if (exact) {
 			if (int error = _generation.observeRetained()) return error;
-			std::vector<Filesystem::LegacyProjectionEntry> entries;
-			if (int error = input.projectionEntries(entries)) return error;
-			// The private manifest supplies the complete graph and payloads. The
+			if (int error = input.publicProjectionEntries(entries)) return error;
+			// The private manifest supplies the complete public graph and payloads. The
 			// actual lower and the reference overlay must each match it. Never
 			// make the private generation's own tree public or executable.
 			if (int error = publicProjection->verify(lower, entries)) return error;
@@ -1831,7 +1830,7 @@ int StartupProtectedGeneration::bindOverlay(const Filesystem::Object& lower, con
 			if (int error = Filesystem::Object::pin(lower.descriptor(), held)) return error;
 			projected = std::make_shared<const Filesystem::Object>(std::move(held));
 		}
-		for (const auto& entry : input.manifest.entries) {
+		auto addOrigin = [&](const auto& entry) -> int {
 			Filesystem::Object object;
 			int error = reference.openAt(reference.root(), entry.path.c_str(),
 				Filesystem::FinalSymlink::NoFollow, object);
@@ -1844,7 +1843,14 @@ int StartupProtectedGeneration::bindOverlay(const Filesystem::Object& lower, con
 			uint64_t mount = 0;
 			if ((error = overlayIdentity(object, input.manifestHash, key, mount))) return error;
 			if (mount != source.mountId) return -EXDEV;
-			if ((error = index->add(key, pin.object))) return error;
+			return index->add(key, pin.object);
+		};
+		if (projected) {
+			if (int error = Filesystem::LegacyProjectionDetail::indexPublicOrigins(entries, addOrigin))
+				return error;
+		} else {
+			for (const auto& entry : input.manifest.entries)
+				if (int error = addOrigin(entry)) return error;
 		}
 		if (int error = _generation.observeRetained()) return error;
 		if (projected) {

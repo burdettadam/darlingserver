@@ -1786,6 +1786,7 @@ int main(int argc, char** argv) {
 	// selection failure is terminal; no environment, caller pathname or absent
 	// selection record can redirect this branch into legacy startup.
 	int generationError = 0;
+	const char* generationStage = "child readiness";
 	if (protectedStartup) {
 		// Pin the direct child before receiving its post-drop credentials so a
 		// refused handshake takes the same kill-and-reap path as failed setup.
@@ -1796,6 +1797,7 @@ int main(int argc, char** argv) {
 		try {
 			// The temporary ID changes above can reset dumpability. Re-establish
 			// it before opening any protected input, with the child already owned.
+			if (!generationError) generationStage = "native confinement";
 			if (!generationError && prctl(PR_SET_DUMPABLE, 0UL, 0UL, 0UL, 0UL) < 0)
 				generationError = -errno;
 			if (!generationError) {
@@ -1807,12 +1809,14 @@ int main(int argc, char** argv) {
 				auto launcherGroups = userGroups;
 				std::sort(launcherGroups.begin(), launcherGroups.end());
 				if (composefsSelected) {
+					generationStage = "installed selection";
 					generationError = DarlingServer::StartupComposefsRequest::installedSelection(
 						DARLING_COMPOSEFS_INSTALLATION_ROOT, originalUID, originalGID, launcherGroups, composefsRequest);
 				} else {
 					DarlingServer::Filesystem::MountDomain reference;
 					DarlingServer::Filesystem::LegacyProjectionRoot projection;
 					if (indexed) {
+						generationStage = "overlay reference";
 						generationError = captureOwnerReference(*startupDirectories.installedLower(), reference);
 						// The ordinary lower is distinct from the private publisher tree.
 						// Capture its mount proof before the permanent native drop. An
@@ -1824,11 +1828,13 @@ int main(int argc, char** argv) {
 								strerror(-projectionError));
 						}
 					}
+					if (!generationError) generationStage = "generation capture and drop";
 					if (!generationError) generationError = DarlingServer::StartupProtectedGeneration::captureAndDrop(
 						DarlingServer::ProtectedLegacy::root, DarlingServer::ProtectedLegacy::selection(),
 						originalUID, originalGID, launcherGroups, preparedGeneration);
 					if (!generationError) {
 						const auto& lower = *startupDirectories.installedLower();
+						generationStage = indexed ? "overlay ownership binding" : "lower verification";
 						generationError = indexed ? preparedGeneration.bindOverlay(lower,
 							*startupDirectories.assembledPrefix(), reference, &projection) : preparedGeneration.verifyLower(lower);
 					}
@@ -1837,6 +1843,7 @@ int main(int argc, char** argv) {
 		} catch (const std::bad_alloc&) {
 			generationError = -ENOMEM;
 		}
+		if (composefsSelected && !generationError) generationStage = "Composefs preparation";
 		if (composefsSelected && !generationError && !composefsRequest.matchesNativeIdentity(originalUID, originalGID))
 			generationError = -EPERM;
 		if (composefsSelected && !generationError) generationError = DarlingServer::StartupComposefsCoordinator::prepare(
@@ -1847,7 +1854,7 @@ int main(int argc, char** argv) {
 	}
 	if (generationError) {
 		protectedStartupChild.retire();
-		fprintf(stderr, "Cannot prepare protected generation for server startup: %s\n", strerror(-generationError));
+		fprintf(stderr, "Cannot prepare protected generation for server startup (%s): %s\n", generationStage, strerror(-generationError));
 		exit(1);
 	}
 	umask(userUmask);

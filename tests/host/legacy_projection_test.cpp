@@ -63,6 +63,14 @@ static int controls(const std::string& root) {
     check(LegacyProjectionDetail::publicSubset(partition) == 0 &&
         partition.size() == entries.size() && verify(partition) == 0,
         "private subtree omitted even with child declared before parent");
+    std::set<std::string> indexed;
+    check(!LegacyProjectionDetail::indexPublicOrigins(partition, [&](const auto& entry) {
+        return indexed.insert(entry.path).second ? 0 : -EEXIST;
+    }) && indexed.size() + 1 == entries.size() && !indexed.count("") &&
+        !indexed.count("hidden") && !indexed.count("hidden/public"),
+        "projected ownership only indexes verified non-root public entries");
+    check(LegacyProjectionDetail::indexPublicOrigins(partition,
+        [](const auto&) { return -ESTALE; }) == -ESTALE, "refuse a stale public origin");
     auto crossing = entries;
     crossing[2].declaration.mode = 0700;
     check(LegacyProjectionDetail::publicSubset(crossing) == -EACCES,

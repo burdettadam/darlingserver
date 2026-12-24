@@ -231,8 +231,8 @@ inline int verifyContents(const Object& root, const std::vector<LegacyProjection
     } catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
-// For isolated copy qualification only. bindOverlay still verifies the
-// complete graph. Input comes from a fully parsed, retained generation.
+// Both copy verification and overlay admission derive this exact public
+// graph from the retained generation. Neither trusts a runtime listing.
 inline int publicSubset(std::vector<LegacyProjectionEntry>& entries) {
     std::map<std::string, bool> visible;
     for (const auto& row : entries)
@@ -254,6 +254,17 @@ inline int publicSubset(std::vector<LegacyProjectionEntry>& entries) {
     entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const auto& row) {
         return !visible.at(row.declaration.path);
     }), entries.end());
+    return 0;
+}
+
+// A projected root is handled separately by lowerOwner. Only paths
+// verified on both the public lower and reference overlay can be indexed.
+template<class Add>
+int indexPublicOrigins(const std::vector<LegacyProjectionEntry>& verified, Add add) {
+    for (const auto& row : verified) {
+        if (row.declaration.path.empty()) continue;
+        if (int error = add(row.declaration)) return error;
+    }
     return 0;
 }
 
