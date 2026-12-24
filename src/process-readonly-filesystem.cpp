@@ -426,10 +426,10 @@ int Process::_readonlyFilesystemOpenNode(const std::shared_ptr<Thread>& thread, 
 				directoryDescription->_nonblocking = options & DSERVER_READONLY_FILESYSTEM_OPEN_NONBLOCK;
 			}
 		} else if (!status && recorded.metadata.kind == Records::Kind::Regular) {
-			status = RegularOpenDescription::prepare(operation.session->authority, DataAccess::Read, description);
+			status = RegularOpenDescription::prepare(DataAccess::Read, description);
 			if (!status) status = resolver.openSelected(selected, operation.credentials, DataAccess::Read, opened);
 			if (!status) {
-				description->bind(opened);
+				description->bind(operation.session->authority, opened);
 				description->_nonblocking = options & DSERVER_READONLY_FILESYSTEM_OPEN_NONBLOCK;
 			}
 		} else if (!status) status = -EOPNOTSUPP;

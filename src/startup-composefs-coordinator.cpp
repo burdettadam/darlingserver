@@ -3,6 +3,7 @@
 #include <darlingserver/startup-composefs-selection.hpp>
 #include <darlingserver/protected-installation.hpp>
 #include <darlingserver/utility.hpp>
+#include <darlingserver/process-lifetime.hpp>
 #include <darlingserver/native-null.hpp>
 #include <darlingserver/native-standard-descriptors.h>
 
@@ -609,6 +610,13 @@ int runHelper(int executable, int repository, int target, const std::string& dig
 
 constexpr int pipeHandoffMilliseconds = 15000;
 
+// Report a lost recipient as a broken handoff even if an inherited socket
+// reference still permits writes. Preserve errors observing the pidfd.
+int startupRecipientStatus(int pidfd) {
+	const int error = processLifetimeStatus(pidfd);
+	return error == -ESRCH ? -EPIPE : error;
+}
+
 int streamSocket(int descriptor) {
 	if (descriptor < 3) return -EINVAL;
 	int type = 0, domain = 0;
@@ -829,11 +837,7 @@ int StartupComposefsChild::prepareNullDevice() {
 		return refuse(-errno);
 	if (!real || real != effective || real != saved || !group || group != effectiveGroup || group != savedGroup)
 		return refuse(-EPERM);
-	struct pollfd lifetime{_pidfd, POLLIN | POLLHUP, 0};
-	int ready;
-	do { ready = poll(&lifetime, 1, 0); } while (ready < 0 && errno == EINTR);
-	if (ready < 0) return refuse(-errno);
-	if (ready || lifetime.revents) return refuse(-ESRCH);
+	if (int error = processLifetimeStatus(_pidfd)) return refuse(error);
 	if (int error = NativeNull::capture(_nullDevice)) return refuse(error);
 	return 0;
 }
@@ -848,10 +852,7 @@ int StartupComposefsChild::prepareImageMemory(FD channel, const struct ucred& su
 		return refuse(-errno);
 	if (!real || real != effective || real != saved || !group || group != effectiveGroup || group != savedGroup)
 		return refuse(-EPERM);
-	struct pollfd lifetime{_pidfd, POLLIN | POLLHUP, 0};
-	const int ready = poll(&lifetime, 1, 0);
-	if (ready < 0) return refuse(-errno);
-	if (ready || lifetime.revents) return refuse(-ESRCH);
+	if (int error = processLifetimeStatus(_pidfd)) return refuse(error);
 	if (int error = InitialImageMemoryCapture::prepare(_process, std::move(channel), supervisor,
 		_imageMemoryCapture)) return refuse(error);
 	return 0;
@@ -870,10 +871,7 @@ int StartupComposefsChild::prepareReplacementImageMemory(FD channel, const struc
 		fstat(channel.fd(), &replacementChannel) < 0) return refuse(-errno);
 	if (initialChannel.st_dev == replacementChannel.st_dev &&
 		initialChannel.st_ino == replacementChannel.st_ino) return refuse(-EINVAL);
-	struct pollfd lifetime{_pidfd, POLLIN | POLLHUP, 0};
-	const int ready = poll(&lifetime, 1, 0);
-	if (ready < 0) return refuse(-errno);
-	if (ready || lifetime.revents) return refuse(-ESRCH);
+	if (int error = processLifetimeStatus(_pidfd)) return refuse(error);
 	if (int error = ReplacementImageMemoryCapture::prepare(_process, std::move(channel), supervisor,
 		_replacementImageMemoryCapture, observeStandardDescriptors, disposeStandardDescriptors)) return refuse(error);
 	return 0;
@@ -884,6 +882,7 @@ int StartupComposefsChild::preparePipeStreams(StartupPipePeers& output) {
 	auto refuse = [&](int error) { retire(); return error; };
 	if (_pipeStreams || output.input || output.output || output.error) return refuse(-EBUSY);
 	if (int error = streamSocket(_readiness); error) return refuse(error);
+	if (int error = startupRecipientStatus(_pidfd)) return refuse(error);
 	uid_t real, effective, saved;
 	gid_t group, effectiveGroup, savedGroup;
 	if (getresuid(&real, &effective, &saved) < 0 || getresgid(&group, &effectiveGroup, &savedGroup) < 0)
@@ -992,6 +991,7 @@ int StartupComposefsChild::receivePipeStreams(int readiness) {
 
 int StartupComposefsChild::allowReady() {
 	if (_pidfd < 0) return -ENOENT;
+	if (int error = startupRecipientStatus(_pidfd)) { retire(); return error; }
 	ssize_t sent;
 	do { sent = send(_readiness, ".", 1, MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
 	if (sent != 1) { int error = sent < 0 ? -errno : -EIO; retire(); return error; }

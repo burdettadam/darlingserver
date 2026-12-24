@@ -49,6 +49,7 @@ NativeWorkOutcome PathResolver::resolveWith(const NativeWorkContext& work, Files
 	if (!outcome.succeeded()) return outcome;
 	RecordedReference current = path.front() == '/' ? _context._root :
 		dirfd ? *dirfd : _context._currentDirectory;
+	authority = _context.authorityFor(current);
 	std::string remaining = path;
 	size_t offset = 0;
 	unsigned links = 0;
@@ -75,6 +76,12 @@ NativeWorkOutcome PathResolver::resolveWith(const NativeWorkContext& work, Files
 			if (!outcome.succeeded()) return outcome;
 			candidate.object = current;
 		} else if (name == "..") {
+			if (const auto* mount = _context.mountedRoot(current)) {
+				outcome = authority.searchRetainedDirectory(work, current, credentials, options.credentialBasis);
+				if (!outcome.succeeded()) return outcome;
+				current = mount->covered;
+				authority = _context._authority;
+			}
 			outcome = authority.parentRetainedDirectory(work, current, credentials, options.credentialBasis, candidate.object);
 			if (!outcome.succeeded()) return outcome;
 		} else {
@@ -89,6 +96,13 @@ NativeWorkOutcome PathResolver::resolveWith(const NativeWorkContext& work, Files
 				// parent write/search, read-only, kind and atomic existence checks.
 				outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 				output = std::move(candidate); return {};
+			}
+			if (const auto* mount = _context.mountedAt(candidate.object)) {
+				// Crossing consumes the name on the base. The mounted root
+				// has no mutable leaf in the containing directory.
+				candidate = {};
+				candidate.object = mount->root;
+				authority = mount->authority;
 			}
 		}
 		RecordedStatus state;
@@ -105,7 +119,10 @@ NativeWorkOutcome PathResolver::resolveWith(const NativeWorkContext& work, Files
 				outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
 				std::string next;
 				error = substituteSymlink(target, remaining, end, next, reservedSuffix); if (error) return {error};
-				if (target.front() == '/') current = _context._root;
+				if (target.front() == '/') {
+					current = _context._root;
+					authority = _context._authority;
+				}
 				// Otherwise current is still the retained containing directory.
 				remaining = std::move(next); offset = 0; continue;
 			}
@@ -146,7 +163,7 @@ NativeWorkOutcome PathResolver::status(const NativeWorkContext& work, const std:
 	PathSelection selected;
 	auto outcome = resolve(work, path, credentials, {finalSymlink, MissingFinal::Reject, CredentialBasis::Effective}, selected, dirfd);
 	if (!outcome.succeeded()) return outcome;
-	auto authority = _context._authority;
+	auto authority = _context.authorityFor(selected.object);
 	RecordedStatus candidate;
 	outcome = authority.status(work, selected.object, candidate); if (!outcome.succeeded()) return outcome;
 	outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
@@ -163,7 +180,7 @@ NativeWorkOutcome PathResolver::readlink(const NativeWorkContext& work, const st
 	PathSelection selected;
 	auto outcome = resolve(work, path, credentials, {PathFinalSymlink::Retain, MissingFinal::Reject, CredentialBasis::Effective}, selected, dirfd);
 	if (!outcome.succeeded()) return outcome;
-	auto authority = _context._authority;
+	auto authority = _context.authorityFor(selected.object);
 	std::string candidate;
 	outcome = authority.readlink(work, selected.object, candidate); if (!outcome.succeeded()) return outcome;
 	outcome = work.checkpoint(); if (!outcome.succeeded()) return outcome;
@@ -183,7 +200,7 @@ NativeWorkOutcome PathResolver::access(const NativeWorkContext& work, const std:
 	PathSelection selected;
 	auto outcome = resolve(work, path, credentials, {finalSymlink, MissingFinal::Reject, basis}, selected, dirfd);
 	if (!outcome.succeeded()) return outcome;
-	auto authority = _context._authority;
+	auto authority = _context.authorityFor(selected.object);
 	outcome = authority.accessRetained(work, selected.object, credentials, mask, basis, finalSymlink == PathFinalSymlink::Retain);
 	return outcome.succeeded() ? work.checkpoint() : outcome;
 }
@@ -211,7 +228,7 @@ NativeWorkOutcome PathResolver::openSelected(const NativeWorkContext& work, cons
 	const OperationCredentials& credentials, DataAccess accessValue, RecordedReference& output) const {
 	if (accessValue != DataAccess::Read && accessValue != DataAccess::Write && accessValue != DataAccess::ReadWrite) return {-EINVAL};
 	if (!selected.object) return {-ENOENT};
-	auto authority = _context._authority;
+	auto authority = _context.authorityFor(selected.object);
 	RecordedStatus state;
 	auto outcome = authority.status(work, selected.object, state); if (!outcome.succeeded()) return outcome;
 	if (selected.requiresDirectory && state.metadata.kind != Records::Kind::Directory) return {-ENOTDIR};
@@ -250,6 +267,7 @@ int PathResolver::namespaceLeaf(const std::string& path, const OperationCredenti
 		error = authority.lookupRetained(candidate.parent, candidate.name, credentials,
 			CredentialBasis::Effective, candidate.object);
 		if (error && (error != -ENOENT || !allowMissing)) return error;
+		if (!error && _context.mountedAt(candidate.object)) return -EBUSY;
 		output = std::move(candidate); return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }
@@ -262,7 +280,7 @@ int PathResolver::create(const std::string& path, const OperationCredentials& cr
 	if (selected.object) return -EEXIST;
 	if (!selected.hasNamedLeaf()) return -EINVAL;
 	if (selected.requiresDirectory && kind != Records::Kind::Directory) return -ENOENT;
-	auto authority = _context._authority;
+	auto authority = _context.authorityFor(selected.parent);
 	return authority.createRetained(selected.parent, selected.name, credentials, kind, mode,
 		symlinkTarget, initialAccess, output);
 }
@@ -272,7 +290,7 @@ int PathResolver::chmod(const std::string& path, const OperationCredentials& cre
 	PathSelection selected;
 	int error = resolve(path, credentials, {finalSymlink, MissingFinal::Reject, CredentialBasis::Effective}, selected, dirfd);
 	if (error) return error;
-	auto authority = _context._authority;
+	auto authority = _context.authorityFor(selected.object);
 	return authority.chmod(selected.object, credentials, mode);
 }
 
@@ -282,7 +300,7 @@ int PathResolver::chown(const std::string& path, const OperationCredentials& cre
 	PathSelection selected;
 	int error = resolve(path, credentials, {finalSymlink, MissingFinal::Reject, CredentialBasis::Effective}, selected, dirfd);
 	if (error) return error;
-	auto authority = _context._authority;
+	auto authority = _context.authorityFor(selected.object);
 	return authority.chown(selected.object, credentials, uid, gid);
 }
 
@@ -290,7 +308,7 @@ int PathResolver::truncate(const std::string& path, const OperationCredentials& 
 	PathFinalSymlink finalSymlink, const RecordedReference* dirfd) const {
 	RecordedReference data;
 	int error = open(path, credentials, DataAccess::Write, finalSymlink, data, dirfd); if (error) return error;
-	auto authority = _context._authority;
+	auto authority = _context.authorityFor(data);
 	return authority.truncate(data, credentials, size);
 }
 
@@ -300,7 +318,7 @@ int PathResolver::link(const std::string& source, const RecordedReference* sourc
 	PathSelection from, to;
 	int error = resolve(source, credentials, {sourceSymlink, MissingFinal::Reject, CredentialBasis::Effective}, from, sourceDirectory);
 	if (error) return error;
-	auto authority = _context._authority;
+	auto authority = _context.authorityFor(from.object);
 	RecordedStatus state;
 	error = authority.status(from.object, state); if (error) return error;
 	if (state.metadata.kind == Records::Kind::Directory) return -EPERM;
@@ -309,6 +327,7 @@ int PathResolver::link(const std::string& source, const RecordedReference* sourc
 	if (to.object) return -EEXIST;
 	if (!to.hasNamedLeaf()) return -EINVAL;
 	if (to.requiresDirectory) return -ENOTDIR;
+	if (!authority.owns(to.parent)) return -EXDEV;
 	return authority.linkRetained(from.parent, from.name, from.object, to.parent, to.name, credentials);
 }
 
@@ -319,7 +338,8 @@ int PathResolver::rename(const std::string& source, const RecordedReference* sou
 	int error = namespaceLeaf(source, credentials, false, from, sourceDirectory); if (error) return error;
 	error = namespaceLeaf(target, credentials, true, to, targetDirectory); if (error) return error;
 	if (!from.hasNamedLeaf() || !to.hasNamedLeaf()) return -EINVAL;
-	auto authority = _context._authority;
+	auto authority = _context.authorityFor(from.parent);
+	if (!authority.owns(to.parent)) return -EXDEV;
 	for (const auto* selected : {&from, &to}) {
 		if (!selected->requiresDirectory) continue;
 		if (!selected->object) return -ENOENT;
@@ -335,7 +355,7 @@ int PathResolver::remove(const std::string& path, const OperationCredentials& cr
 	PathSelection selected;
 	int error = namespaceLeaf(path, credentials, false, selected, dirfd); if (error) return error;
 	if (!selected.hasNamedLeaf()) return path.find_first_not_of('/') == std::string::npos ? -EBUSY : -EINVAL;
-	auto authority = _context._authority;
+	auto authority = _context.authorityFor(selected.object);
 	if (selected.requiresDirectory) {
 		RecordedStatus state;
 		error = authority.status(selected.object, state); if (error) return error;

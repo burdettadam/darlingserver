@@ -3,6 +3,7 @@
 #include <darlingserver/startup-record-writer.hpp>
 #include <darlingserver/startup-writable-roots.hpp>
 #include <darlingserver/filesystem-authority.hpp>
+#include <darlingserver/filesystem-path-resolver.hpp>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -61,6 +62,47 @@ static void waitChild(pid_t pid, int expected) {
 	int status = 0; require(waitpid(pid,&status,0)==pid && WIFEXITED(status) && WEXITSTATUS(status)==expected,
 		"child exits with expected status", status);
 }
+// A real protected writer is mounted on an empty read-only fixture.
+// Reopen both stores in the next server, then check the same routes again.
+static void checkMountedWriter(const std::string& parent, FilesystemAuthority writer, bool fresh) {
+	auto openDirectory = [&](const char* name) {
+		return FD(open((parent + name).c_str(), O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC));
+	};
+	auto root = openDirectory("/image"), stage = openDirectory("/image-stage"), store = openDirectory("/image-store");
+	ComponentVolume image{};
+	image.volume[0] = 0x71; image.generation[0] = 0x72; image.readOnly = true;
+	std::vector<ExplicitSeed> seed = {{"", {Kind::Directory, 0, 0, 0755, 1}},
+		{"private", {Kind::Directory, 0, 0, 0755, 1}}};
+	FilesystemAuthority lower;
+	int error = fresh ? FilesystemAuthority::seedDevelopment(root.fd(), stage.fd(), store.fd(), image, seed, {}, lower)
+		: FilesystemAuthority::resumeDevelopment(root.fd(), stage.fd(), store.fd(), image, {}, lower);
+	require(!error && !lower.bindReadonlyGuestDevice(0x12345679), "read-only base is present", error);
+	{
+		PathContext context;
+		OperationCredentials ordinary{501,501,501,501,{},0022}, admin{0,0,0,0,{},0022};
+		RecordedReference point, held;
+		require(!PathContext::create(lower, context) && !lower.lookup(context.root(), "private", ordinary, point)
+			&& !context.withWritableMount(point, writer, context), "mount protected writer at retained image directory");
+		PathResolver resolver(context);
+		constexpr auto follow = PathFinalSymlink::Follow;
+		require(!resolver.open("/private/alias", ordinary, DataAccess::Read, follow, held),
+			"open mounted alias before ownership change");
+		if (fresh) {
+			require(resolver.chown("/private/file", ordinary, 501, 501, follow) == -EPERM,
+				"ordinary mounted chown refused");
+			require(!resolver.chown("/private/file", admin, 501, 501, follow), "mounted chown reaches protected backend");
+		}
+		RecordedStatus pathStatus{}, heldStatus{};
+		require(!resolver.status("/private/file", ordinary, follow, pathStatus)
+			&& !context.authorityFor(held).status(held, heldStatus)
+			&& pathStatus.key == heldStatus.key && pathStatus.logicalLinks == 2
+			&& pathStatus.metadata.uid == 501 && pathStatus.metadata.gid == 501
+			&& heldStatus.metadata.uid == 501 && heldStatus.metadata.gid == 501,
+			fresh ? "mounted owner agrees on path and held alias" : "mounted owner survives server and writer restart");
+	}
+	require(!lower.close(), "mounted base closes after context release");
+}
+
 static void joinAuthority(const std::string& parent, const WriterIdentity& id, bool fresh,
 	std::unique_ptr<WriterChannel> channel, std::shared_ptr<const StartupWritableRoots> privateRoots = {}) {
 	FD data,stage;
@@ -102,7 +144,9 @@ static void joinAuthority(const std::string& parent, const WriterIdentity& id, b
 	require(!authority.status(file,first) && !authority.status(alias,second) &&
 		first.key==second.key && first.logicalLinks==2 && first.writableFileNumber==second.writableFileNumber &&
 		first.metadata.uid==(fresh?0u:501u),"exact hard-link ownership is shared and resumed");
-	if (fresh) {
+	if (privateRoots) {
+		checkMountedWriter(parent, authority, fresh);
+	} else if (fresh) {
 		require(authority.chown(file,ordinary,501,501)==-EPERM,"ordinary guest ownership change refuses before storage publication");
 		require(!authority.chown(file,root,501,501),"authorized record chown uses protected backend");
 		require(!authority.status(alias,second) && second.metadata.uid==501 && second.metadata.gid==501,

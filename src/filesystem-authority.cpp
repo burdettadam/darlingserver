@@ -773,6 +773,41 @@ int FilesystemAuthority::bindReadonlyGuestDevice(int32_t device, std::optional<R
 	});
 }
 
+bool RecordedReference::sameObject(const RecordedReference& other) const noexcept {
+	return _reference && other._reference && _reference->owner == other._reference->owner &&
+		_reference->node == other._reference->node;
+}
+
+bool FilesystemAuthority::owns(const RecordedReference& object) const noexcept {
+	return object._reference && object._reference->owner == _state;
+}
+
+int FilesystemAuthority::validateMountPoint(const RecordedReference& covered, const FilesystemAuthority& writable) {
+	if (!_state || !writable._state) return -EBADF;
+	// A retained root keeps the writer alive. Never nest the two volume locks.
+	bool requireProtected = false;
+	int error = _state->perform([&] {
+		std::shared_ptr<Node> node;
+		if (int result = _state->reference(covered, node)) return result;
+		if (!_state->configuration.readOnly || !_state->readOnlyGuestDevice) return -EOPNOTSUPP;
+		if (node->kind != Kind::Directory) return -ENOTDIR;
+		if (node->key == _state->snapshot.root) return -EBUSY;
+		if (hasChildren(_state->snapshot, node->key)) return -ENOTEMPTY;
+		requireProtected = bool(_state->immutableConfinement);
+		return 0;
+	});
+	if (error) return error;
+	return writable._state->perform([&] {
+		const auto& config = writable._state->configuration;
+		if (config.readOnly || !config.writableReporting) return -EOPNOTSUPP;
+		if (config.volume == _state->configuration.volume ||
+			config.writableReporting->device == *_state->readOnlyGuestDevice) return -EBUSY;
+		if (requireProtected && (!writable._state->protectedWriter || !writable._state->privateRootProof))
+			return -EPERM;
+		return 0;
+	});
+}
+
 int FilesystemAuthority::root(RecordedReference& output) {
 	if (!_state) return -EBADF;
 	return _state->perform([&] {

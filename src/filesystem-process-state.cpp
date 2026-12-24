@@ -9,7 +9,7 @@ int DarlingServer::Filesystem::ProcessState::prepare(PathContext context, uint16
 	RecordedStatus root{}, cwd{};
 	int error = context._authority.status(context.root(), root);
 	if (error) return error;
-	error = context._authority.status(context.currentDirectory(), cwd);
+	error = context.authorityFor(context.currentDirectory()).status(context.currentDirectory(), cwd);
 	if (error) return error;
 	if (root.metadata.kind != Records::Kind::Directory || cwd.metadata.kind != Records::Kind::Directory)
 		return -ENOTDIR;

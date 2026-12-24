@@ -3,10 +3,17 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 compiler=${1:-${CXX:-c++}}
+case "$compiler" in
+    /*) ;;
+    */*) compiler="$PWD/$compiler" ;;
+esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/darling-startup-filesystem.XXXXXX")
+work=$(CDPATH= cd -- "$work" && pwd)
 trap 'rm -rf "$work"' EXIT HUP INT TERM
-"$compiler" -std=c++17 -g -O1 -Wall -Wextra -Werror -pthread \
-    -I"$root/internal-include" -I"$root/include" "$root/tests/host/startup_filesystem_test.cpp" \
+set -- -std=c++17 -g1 -O0 -Wall -Wextra -Werror -pthread -I"$root/internal-include" -I"$root/include"
+# Build the real child guard and its dependencies once for both host tests.
+cd "$work"
+"$compiler" "$@" -c \
     "$root/src/startup-filesystem.cpp" "$root/src/startup-composefs-generation.cpp" \
     "$root/src/startup-composefs-coordinator.cpp" "$root/src/startup-composefs-selection.cpp" \
     "$root/src/retained-image-memory.cpp" \
@@ -14,6 +21,10 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
     "$root/src/filesystem-records.cpp" "$root/src/image-generation.cpp" \
     "$root/src/guest-metadata.cpp" "$root/src/startup-directories.cpp" \
     "$root/src/protected-installation.cpp" "$root/src/filesystem-object.cpp" \
-    "$root/src/readable-object.cpp" "$root/src/utility.cpp" -lcrypto -lmount -o "$work/test"
-mkdir "$work/fixture"
-"$work/test" "$work/fixture"
+    "$root/src/readable-object.cpp" "$root/src/utility.cpp"
+for test in startup_readiness startup_filesystem; do
+    "$compiler" "$@" "$root/tests/host/${test}_test.cpp" ./*.o -lcrypto -lmount -o "./$test"
+done
+./startup_readiness
+mkdir fixture
+./startup_filesystem "$PWD/fixture"

@@ -133,20 +133,21 @@ int DirectoryOpenDescription::PreparedOperation::commit() noexcept {
 	return 0;
 }
 
-RegularOpenDescription::RegularOpenDescription(FilesystemAuthority authority, DataAccess access):
-	_authority(std::move(authority)), _access(access) {}
+RegularOpenDescription::RegularOpenDescription(DataAccess access): _access(access) {}
 
-int RegularOpenDescription::prepare(FilesystemAuthority authority, DataAccess access,
-	std::shared_ptr<RegularOpenDescription>& output) {
+int RegularOpenDescription::prepare(DataAccess access, std::shared_ptr<RegularOpenDescription>& output) {
 	if (access != DataAccess::Read && access != DataAccess::Write && access != DataAccess::ReadWrite) return -EINVAL;
 	try {
-		std::shared_ptr<RegularOpenDescription> candidate(new RegularOpenDescription(std::move(authority), access));
+		std::shared_ptr<RegularOpenDescription> candidate(new RegularOpenDescription(access));
 		output = std::move(candidate);
 		return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
-void RegularOpenDescription::bind(const RecordedReference& object) noexcept { _object = object; }
+void RegularOpenDescription::bind(FilesystemAuthority authority, const RecordedReference& object) noexcept {
+	_authority = std::move(authority);
+	_object = object;
+}
 
 int RegularOpenDescription::read(size_t size, std::vector<uint8_t>& output) {
 	PreparedOperation operation(*this);

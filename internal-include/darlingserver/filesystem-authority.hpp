@@ -163,6 +163,7 @@ class RecordedReference {
 	friend class FilesystemAuthority;
 public:
 	RecordedReference() = default;
+	bool sameObject(const RecordedReference& other) const noexcept;
 	void reset() noexcept { _reference.reset(); }
 	explicit operator bool() const noexcept { return bool(_reference); }
 };
@@ -173,7 +174,9 @@ public:
 // Component-name operations are serialized; out-of-band native mutations are
 // unsupported and detected mismatches withdraw reads as well as mutations.
 class FilesystemAuthority {
+	friend class PathContext;
 	std::shared_ptr<AuthorityState> _state;
+	int validateMountPoint(const RecordedReference& covered, const FilesystemAuthority& writable);
 	static int constructDevelopmentBound(int root, int stage, int store, const ComponentVolume& volume,
 		bool fresh, const std::vector<ExplicitSeed>& seeds, const Records::DevelopmentGenerationDigest& binding,
 		std::function<int(std::vector<Records::Key>&, std::vector<std::shared_ptr<const Object>>&)> capturePins,
@@ -280,6 +283,7 @@ public:
 	// or added to the same device before the first reference. Once present
 	// the policy cannot change; an omitted policy never clears it.
 	int bindReadonlyGuestDevice(int32_t device, std::optional<ReadonlyGuestStatPolicy> policy = std::nullopt);
+	bool owns(const RecordedReference& object) const noexcept;
 	int root(RecordedReference& output);
 	int lookup(const RecordedReference& directory, const std::string& name,
 		const OperationCredentials& credentials, RecordedReference& output);

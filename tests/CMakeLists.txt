@@ -684,10 +684,11 @@ foreach(topic filesystem_authority filesystem_path_bound)
 	dserver_host_test(${topic} TEMP_DIR SOURCES ${host}/${topic}_test.cpp
 		${fs_authority} ${fs_object} ${fs_records} ${fs_utility})
 endforeach()
-# General retained pathname operations; still no production filesystem routing.
-dserver_host_test(filesystem_path_context TEMP_DIR SOURCES ${host}/filesystem_path_context_test.cpp
-	${fs_resolver} ${fs_context}
-	${fs_authority} ${fs_object} ${fs_records} ${fs_utility})
+foreach(topic filesystem_path_context filesystem_mount)
+	dserver_host_test(${topic} TEMP_DIR SOURCES ${host}/${topic}_test.cpp
+		${fs_resolver} ${fs_context}
+		${fs_authority} ${fs_object} ${fs_records} ${fs_utility})
+endforeach()
 # The resolver control includes its actual source once for language-only boundaries.
 dserver_host_test(filesystem_path_resolver TEMP_DIR SOURCES ${host}/filesystem_path_resolver_test.cpp
 	${fs_context} ${fs_authority} ${fs_object}
@@ -701,11 +702,11 @@ dserver_host_test(filesystem_path_mutations TEMP_DIR SOURCES ${host}/filesystem_
 	${fs_resolver} ${fs_context}
 	${fs_authority} ${fs_object} ${fs_records} ${fs_utility})
 foreach(topic filesystem_account filesystem_authority filesystem_path_bound filesystem_path_context
-	filesystem_path_resolver filesystem_identity_profile filesystem_path_mutations)
+	filesystem_path_resolver filesystem_identity_profile filesystem_path_mutations filesystem_mount)
 	target_sources(dserver_${topic}_test PRIVATE ${fs_readable})
 endforeach()
 foreach(topic filesystem_records filesystem_account filesystem_authority filesystem_path_bound
-	filesystem_path_context filesystem_path_resolver filesystem_identity_profile filesystem_path_mutations)
+	filesystem_path_context filesystem_path_resolver filesystem_identity_profile filesystem_path_mutations filesystem_mount)
 	target_compile_options(dserver_${topic}_test PRIVATE -Wall -Wextra -Werror)
 	if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
 		target_include_directories(dserver_${topic}_test PRIVATE ${OPENSSL_INCLUDE_DIR})

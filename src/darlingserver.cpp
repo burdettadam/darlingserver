@@ -63,6 +63,7 @@
 #include <darlingserver/run-mode.hpp>
 #include <darlingserver/container-enrollment.hpp>
 #include <darlingserver/startup-composefs-coordinator.hpp>
+#include <darlingserver/startup-readiness.hpp>
 #include <darlingserver/protected-legacy.hpp>
 #include <darlingserver/legacy-lower-projection.hpp>
 
@@ -579,7 +580,7 @@ static bool readReadyByte(int fd) {
 	do {
 		ret = read(fd, &byte, 1);
 	} while (ret < 0 && errno == EINTR);
-	return ret == 1;
+	return ret == 1 && byte == '.';
 };
 
 // The core size limit launchd starts with, which every process of the container inherits. As on macOS,
@@ -1628,6 +1629,12 @@ int main(int argc, char** argv) {
 		std::cerr << "Failed to create the socket pair for launchd's process: " << strerror(errno) << std::endl;
 		exit(1);
 	}
+	if (protectedStartup) {
+		if (int error = DarlingServer::enableStartupCredentials(childWaitFDs[1])) {
+			fprintf(stderr, "Cannot enable protected launchd readiness credentials: %s\n", strerror(-error));
+			exit(EX_OSERR);
+		}
+	}
 
 	// we have to use `clone` rather than `fork` to create the process in its own PID namespace
 	// and still be able to spawn new processes and threads of our own
@@ -1729,7 +1736,7 @@ int main(int argc, char** argv) {
 	close(prefixFd);
 
 	// without launchd there is nothing to serve: every launcher call would wait for it in vain
-	if (!readReadyByte(childWaitFDs[1])) {
+	if (!protectedStartup && !readReadyByte(childWaitFDs[1])) {
 		fprintf(stderr, "launchd's process failed to set up its namespace\n");
 		exit(1);
 	}
@@ -1746,8 +1753,12 @@ int main(int argc, char** argv) {
 	// selection record can redirect this branch into legacy startup.
 	int generationError = 0;
 	if (protectedStartup) {
+		// Pin the direct child before receiving its post-drop credentials so a
+		// refused handshake takes the same kill-and-reap path as failed setup.
 		generationError = DarlingServer::StartupComposefsChild::adopt(
 			launchdGlobalPID, childWaitFDs[1], protectedStartupChild);
+		if (!generationError) generationError = DarlingServer::receiveStartupReadiness(
+			childWaitFDs[1], {launchdGlobalPID, userUID, userGID});
 		try {
 			// The temporary ID changes above can reset dumpability. Re-establish
 			// it before opening any protected input, with the child already owned.

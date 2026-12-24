@@ -4,6 +4,7 @@
 #include <darlingserver/recorded-dirent.h>
 #include <sys/syscall.h>
 #include "filesystem_path_support.hpp"
+#include "filesystem_mount_support.hpp"
 #include "retained-image-memory-fixture.hpp"
 #include <condition_variable>
 #include <chrono>
@@ -239,6 +240,59 @@ template<class Left, class Right> void together(Left left, Right right) {
 	std::thread a([&] { run(left); }), b([&] { run(right); });
 	{ std::unique_lock lock(mutex); changed.wait(lock, [&] { return ready == 2; }); start = true; changed.notify_all(); }
 	a.join(); b.join();
+}
+
+void mountedDescriptions(const std::string& base) {
+	Fixture lower(base, "mounted-lower"), data(base, "mounted-data");
+	lower.dir("data"); lower.file("same", "immutable");
+	FilesystemAuthority root, writable;
+	okay(lower.admit(root, {}, volume(true)), "admit descriptor lower");
+	okay(root.bindReadonlyGuestDevice(41004), "descriptor lower device");
+	okay(admitWritable(data, writable, 0xb2), "admit descriptor data volume");
+	{
+		PathContext initial = context(root), mounted, cwd;
+		RecordedReference covered, directory;
+		okay(root.lookup(initial.root(), "data", credentials(), covered), "descriptor mount point");
+		okay(initial.withWritableMount(covered, writable, mounted), "mount descriptor data volume");
+		okay(writable.root(directory), "descriptor data directory");
+		okay(mounted.withCurrentDirectory(directory, credentials(), cwd), "select mounted cwd");
+		Task task; Process process(&task.value); auto thread = process.addThread();
+		okay(process.attachDevelopmentFilesystem(cwd, 0022), "attach with mounted cwd");
+		DevelopmentHandle file, anchor, alias, reopened;
+		okay(process.developmentFilesystemOpenDirectory(thread, ".", false, anchor), "mounted directory handle");
+		okay(process.developmentFilesystemCreate(thread, "same", 0644, DataAccess::ReadWrite, false, file),
+			"create through mounted cwd");
+		okay(process.developmentFilesystemDuplicate(thread, file, alias), "duplicate mounted handle");
+		check(confirmed(process.developmentFilesystemWriteSequential(thread, alias, bytes("test")), 4, 0) &&
+			description(process, thread, file).offset == 4, "mounted creation binds the shared writable description");
+		okay(process.developmentFilesystemChdir(thread, "/"), "return to immutable cwd");
+		okay(process.developmentFilesystemRename(thread, "same", &anchor, "/data/renamed", nullptr), "rename by mounted dirfd");
+		okay(process.developmentFilesystemWrite(thread, file, 0, bytes("b")), "positional mounted write");
+		okay(process.developmentFilesystemTruncate(thread, alias, 3), "truncate mounted alias");
+		okay(process.developmentFilesystemChmod(thread, alias, 0600), "chmod mounted alias");
+		RecordedStatus before{};
+		okay(process.developmentFilesystemStatus(thread, file, before), "mounted owner before chown");
+		check(before.metadata.uid == 101 && before.metadata.gid == 42, "mounted file inherits the writable parent group");
+		check(process.developmentFilesystemChown(thread, alias, 0, 0) == -EPERM, "mounted handle preserves owner checks");
+		okay(process.developmentFilesystemChown(thread, alias, std::nullopt, 201), "chgrp mounted alias");
+		okay(process.developmentFilesystemSyncFile(thread, file), "sync mounted file");
+		okay(process.developmentFilesystemOpen(thread, "renamed", DataAccess::Read, false, reopened, &anchor),
+			"open renamed file through mounted dirfd");
+		std::vector<uint8_t> output;
+		okay(process.developmentFilesystemReadSequential(thread, reopened, 8, output), "sequential mounted read");
+		check(output == bytes("bes") && readHandle(process, thread, alias) == "bes" &&
+			nativeRead(lower.root.fd(), "same") == "immutable", "open handles stay on the mounted volume after rename and chdir");
+		darling_recorded_path_stat byPath{}, byHandle{};
+		okay(process.developmentFilesystemStat(thread, alias, byHandle), "mounted descriptor stat");
+		okay(process.developmentFilesystemPathStat(thread, "/data/renamed", PathFinalSymlink::Follow, byPath), "mounted pathname stat");
+		check(byHandle.fields.device == INT32_MAX - 0xb2 && byHandle.fields.device == byPath.fields.device &&
+			byHandle.fields.inode == byPath.fields.inode && byHandle.fields.uid == 101 && byHandle.fields.gid == 201 &&
+			byHandle.fields.permissions == 0600 && byPath.fields.uid == 101 && byPath.fields.gid == 201 &&
+			byPath.fields.permissions == 0600, "mounted descriptor and path agree on device, file number and owner");
+		for (const auto& handle : {reopened, alias, file, anchor}) closeHandle(process, thread, handle);
+		okay(process.detachDevelopmentFilesystem(), "detach mounted context");
+	}
+	okay(writable.close(), "close mounted data"); okay(root.close(), "close mounted lower");
 }
 
 void descriptionSemantics(const std::string& base, ComponentVolume config) {
@@ -1765,6 +1819,7 @@ int main(int argc, char** argv) {
 		check(unavailable.error == -EBADF && unavailable.requested == 1 && unavailable.transferred == 0 &&
 			!unavailable.nativeAttempted && !unavailable.offsetSelected && unavailable.authorityState == ComponentState::Closed,
 			"unavailable authority reports a complete no-operation counted outcome");
+		mountedDescriptions(argv[1]);
 		for (auto profile : {NativeHandleProfile::Export, NativeHandleProfile::IdentityOnly}) {
 			auto config = volume(); config.handleProfile = profile;
 			descriptionSemantics(argv[1], config); seekBounds(argv[1], config); shortTransfers(argv[1], config);

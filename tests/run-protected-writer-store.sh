@@ -49,6 +49,7 @@ echo "PASS: actual native guest cannot read or modify independently persisted wr
 "${CXX:-c++}" -std=c++17 -g -O1 -Wall -Wextra -Werror -I"$root/internal-include" -I"$root/include" -pthread \
     "$here/host/protected_writer_channel_test.cpp" "$root/src/filesystem-writer-channel.cpp" \
     "$root/src/startup-record-writer.cpp" "$root/src/startup-writable-roots.cpp" \
+    "$root/src/filesystem-path-context.cpp" "$root/src/filesystem-path-resolver.cpp" \
     "$root/src/filesystem-writer-authority.cpp" "$root/src/filesystem-authority.cpp" "$root/src/readable-object.cpp" \
     "$root/src/filesystem-protected-writer.cpp" "$root/src/filesystem-records.cpp" \
     "$root/src/filesystem-object.cpp" "$root/src/protected-installation.cpp" "$root/src/utility.cpp" \
@@ -57,6 +58,8 @@ sudo -n install -m 0555 -o 0 -g 0 "$work/channel-test" "$native/channel-test"
 sudo -n install -d -m 0700 -o "$writer" -g "$writer" "$native/channel-store"
 sudo -n install -d -m 0700 -o "$writer" -g "$writer" "$native/authority-store" "$native/bootstrap-store" "$native/bootstrap-refusal"
 sudo -n install -d -m 0700 -o "$(id -u)" -g "$(id -g)" "$native/authority-root" "$native/authority-stage"
+sudo -n install -d -m 0700 -o "$(id -u)" -g "$(id -g)" "$native/image" "$native/image-stage" "$native/image-store"
+mkdir -m 0700 "$native/image/private"
 install -m 0644 /dev/null "$native/authority-root/file"
 ln "$native/authority-root/file" "$native/authority-root/alias"
 sudo -n install -d -m 0700 -o 0 -g 0 "$native/private-data"

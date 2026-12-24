@@ -822,12 +822,12 @@ int DarlingServer::Process::_clearFilesystemThreadDirectory(const ProcessOperati
 int DarlingServer::Process::_prepareFilesystemOpen(const ProcessOperation& operation, const std::string& path,
 	DataAccess access, const RecordedReference* directory, RecordedReference& opened,
 	std::shared_ptr<RegularOpenDescription>& description, PathFinalSymlink finalSymlink) {
-	int status = RegularOpenDescription::prepare(operation.session->authority, access, description);
+	int status = RegularOpenDescription::prepare(access, description);
 	try {
 		if (!status) status = PathResolver(operation.context).open(path, operation.credentials, access, finalSymlink,
 			opened, directory);
 	} catch (const std::bad_alloc&) { status = -ENOMEM; }
-	if (!status) description->bind(opened);
+	if (!status) description->bind(operation.context.authorityFor(opened), opened);
 	return status;
 }
 
@@ -857,7 +857,8 @@ int DarlingServer::Process::developmentFilesystemOpenDirectory(const std::shared
 	try {
 		status = PathResolver(operation.context).resolve(path, operation.credentials, {}, selected,
 			relativeDirectory ? &operation.object : nullptr);
-		if (!status) status = operation.session->authority.searchRetainedDirectory(selected.object, operation.credentials, CredentialBasis::Effective);
+		if (!status) status = operation.context.authorityFor(selected.object).searchRetainedDirectory(
+			selected.object, operation.credentials, CredentialBasis::Effective);
 	} catch (const std::bad_alloc&) { status = -ENOMEM; }
 	return _completeDevelopmentHandle(operation, slot, serial, std::move(selected.object), {}, closeOnExec, status, output);
 }
@@ -872,12 +873,12 @@ int DarlingServer::Process::developmentFilesystemCreate(const std::shared_ptr<Th
 	if (int error = _reserveDevelopmentHandle(operation, slot, serial); error) return error;
 	RecordedReference opened;
 	std::shared_ptr<RegularOpenDescription> description;
-	int status = RegularOpenDescription::prepare(operation.session->authority, access, description);
+	int status = RegularOpenDescription::prepare(access, description);
 	try {
 		if (!status) status = PathResolver(operation.context).create(path, operation.credentials, Records::Kind::Regular, mode, "",
 			access, opened, relativeDirectory ? &operation.object : nullptr);
 	} catch (const std::bad_alloc&) { status = -ENOMEM; }
-	if (!status) description->bind(opened);
+	if (!status) description->bind(operation.context.authorityFor(opened), opened);
 	return _completeDevelopmentHandle(operation, slot, serial, std::move(opened), std::move(description), closeOnExec, status, output);
 }
 
@@ -885,7 +886,7 @@ int DarlingServer::Process::developmentFilesystemRead(const std::shared_ptr<Thre
 	uint64_t offset, size_t size, std::vector<uint8_t>& output) {
 	ProcessOperation operation;
 	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
-	try { return operation.session->authority.read(operation.object, offset, size, output); }
+	try { return operation.context.authorityFor(operation.object).read(operation.object, offset, size, output); }
 	catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
@@ -893,14 +894,14 @@ int DarlingServer::Process::developmentFilesystemWrite(const std::shared_ptr<Thr
 	uint64_t offset, const std::vector<uint8_t>& bytes) {
 	ProcessOperation operation;
 	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
-	try { return operation.session->authority.write(operation.object, operation.credentials, offset, bytes); }
+	try { return operation.context.authorityFor(operation.object).write(operation.object, operation.credentials, offset, bytes); }
 	catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
 int DarlingServer::Process::developmentFilesystemSyncFile(const std::shared_ptr<Thread>& thread, const DevelopmentHandle& handle) {
 	ProcessOperation operation;
 	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
-	return operation.session->authority.syncFile(operation.object);
+	return operation.context.authorityFor(operation.object).syncFile(operation.object);
 }
 
 int DarlingServer::Process::_developmentStatus(const std::shared_ptr<Thread>& thread,
@@ -909,7 +910,7 @@ int DarlingServer::Process::_developmentStatus(const std::shared_ptr<Thread>& th
 	if (path) handle = relativeAnchor(*path, handle);
 	if (int error = _selectDevelopmentFilesystem(thread, handle, operation); error) return error;
 	try {
-		if (!path) return operation.session->authority.status(operation.object, output);
+		if (!path) return operation.context.authorityFor(operation.object).status(operation.object, output);
 		return PathResolver(operation.context).status(*path, operation.credentials, finalSymlink,
 			output, handle ? &operation.object : nullptr);
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -1013,7 +1014,7 @@ int DarlingServer::Process::developmentFilesystemChmod(const std::shared_ptr<Thr
 	const DevelopmentHandle& handle, uint16_t mode) {
 	ProcessOperation operation;
 	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
-	try { return operation.session->authority.chmod(operation.object, operation.credentials, mode); }
+	try { return operation.context.authorityFor(operation.object).chmod(operation.object, operation.credentials, mode); }
 	catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
@@ -1021,7 +1022,7 @@ int DarlingServer::Process::developmentFilesystemChown(const std::shared_ptr<Thr
 	const DevelopmentHandle& handle, std::optional<uint32_t> uid, std::optional<uint32_t> gid) {
 	ProcessOperation operation;
 	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
-	try { return operation.session->authority.chown(operation.object, operation.credentials, uid, gid); }
+	try { return operation.context.authorityFor(operation.object).chown(operation.object, operation.credentials, uid, gid); }
 	catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
@@ -1031,7 +1032,7 @@ int DarlingServer::Process::developmentFilesystemTruncate(const std::shared_ptr<
 	if (int error = _selectDevelopmentFilesystem(thread, &handle, operation); error) return error;
 	// The authority validates the retained writable grant. Truncate changes
 	// the file size, never this or a sibling description's cursor or flags.
-	try { return operation.session->authority.truncate(operation.object, operation.credentials, size); }
+	try { return operation.context.authorityFor(operation.object).truncate(operation.object, operation.credentials, size); }
 	catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 

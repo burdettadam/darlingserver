@@ -68,11 +68,11 @@ class RegularOpenDescription {
 	// Kept separate so older APPEND-only status and mutation APIs retain their
 	// exact representation. The typed descriptor API shares this same mutex.
 	bool _nonblocking = false;
-	RegularOpenDescription(FilesystemAuthority authority, DataAccess access);
-	static int prepare(FilesystemAuthority authority, DataAccess access, std::shared_ptr<RegularOpenDescription>& output);
-	// Called once before publication, with storage already prepared before a
-	// possible create. No allocation or native operation occurs while binding.
-	void bind(const RecordedReference& object) noexcept;
+	explicit RegularOpenDescription(DataAccess access);
+	static int prepare(DataAccess access, std::shared_ptr<RegularOpenDescription>& output);
+	// Reserve storage before create. Bind the resolved volume and object together
+	// before publication, without allocation or repeating the pathname lookup.
+	void bind(FilesystemAuthority authority, const RecordedReference& object) noexcept;
 	// Hold the shared description while preparing a possible cursor/flag
 	// change. Process can recheck its admission after native I/O, then commit
 	// without allocation or native work under its publication locks. Dropping
