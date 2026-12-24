@@ -663,6 +663,7 @@ int DarlingServer::Process::captureReplacementControl(std::shared_ptr<Thread> ma
     using TaskOwner = std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)>;
     using TaskContext = NativeContextOwners<dtape_task_t, Process>::Entry;
     using ThreadContext = NativeContextOwners<dtape_thread_t, Thread>::Entry;
+    auto selection = _activeSelectedExec;
     auto memoryCapture = _replacementImageMemoryCapture;
     auto memoryFilesystem = _developmentFilesystem;
     auto memoryLifetime = _pidfd;
@@ -1729,6 +1730,9 @@ struct ReplacementCaptureProbe {
     ReplacementCaptureProbe() {
         requireNative(!Thread::pendingKernelCleanup, "empty modeled cleanup slot");
         process->_activeExecAttempt = process->_execImageSequence = 3;
+        process->selectedStartupFilesystem = true;
+        process->_activeSelectedExec = std::make_shared<Process::PreparedExec>();
+        process->_activeSelectedExec->attempt = 3;
         process->_lastExecAttempt = 5;
         process->_developmentFilesystem = std::make_shared<Filesystem::ProcessState>();
         process->_replacementImageMemoryCapture = std::make_shared<ReplacementImageMemoryCapture>();
@@ -1819,8 +1823,14 @@ struct ReplacementCaptureProbe {
     }
 };
 
-enum class CaptureSelection { Current, DeadAndStale, ThreadDeadAndStale, StaleAttempt, StaleLifetime };
+enum class CaptureSelection { Current, DeadAndStale, ThreadDeadAndStale, StaleAttempt, StaleLifetime, SwappedSelection, SwapDuringCapture };
 static void alterCaptureSelection(ReplacementCaptureProbe& probe, CaptureSelection selection) {
+    if (selection == CaptureSelection::SwapDuringCapture) return;
+    if (selection == CaptureSelection::SwappedSelection) {
+        probe.process->_activeSelectedExec = std::make_shared<Process::PreparedExec>();
+        probe.process->_activeSelectedExec->attempt = probe.process->_activeExecAttempt;
+        return;
+    }
     if (selection == CaptureSelection::DeadAndStale) probe.process->_dead = true;
     if (selection == CaptureSelection::ThreadDeadAndStale) probe.main->_dead = true;
     if (selection != CaptureSelection::Current && selection != CaptureSelection::StaleLifetime)
@@ -1837,6 +1847,7 @@ static void replacementCaptureRefusals() {
         {"sealed dead plus stale", CaptureSelection::DeadAndStale, true, -ESRCH},
         {"sealed thread dead plus stale", CaptureSelection::ThreadDeadAndStale, true, -ESRCH},
         {"sealed stale attempt", CaptureSelection::StaleAttempt, true, -ESTALE},
+        {"sealed swapped selection", CaptureSelection::SwappedSelection, false, -ESTALE},
         {"sealed stale lifetime", CaptureSelection::StaleLifetime, false, -ESTALE},
     };
     for (const auto& item : cases) {
@@ -1877,8 +1888,10 @@ static void replacementCaptureAccepted() {
         {"accepted thread death", CaptureSelection::Current, Reason::ThreadDied, false, {}, false, false, -ESRCH, 0, true},
         {"accepted missing origin", CaptureSelection::Current, Reason::OriginUnavailable, false, {}, false, false, -ESRCH, 0, true},
         {"accepted dead plus stale", CaptureSelection::DeadAndStale, Reason::StackRetired, false, {}, false, false, -ESRCH, 0, false},
+        {"accepted swapped selection", CaptureSelection::SwappedSelection, Reason::None, false, {}, false, false, -ESTALE, 0, false},
         {"accepted stale identity", CaptureSelection::StaleAttempt, Reason::StackRetired, false, {}, false, false, -ESTALE, 0, false},
         {"cancellation sampled under locks", CaptureSelection::Current, Reason::StackRetired, true, {}, false, false, -ESRCH, 0, true},
+        {"selection changed during capture", CaptureSelection::SwapDuringCapture, Reason::None, false, {}, false, false, -ESTALE, 1, false},
         {"native unsupported", CaptureSelection::Current, Reason::None, false, {-EOPNOTSUPP}, false, false, -EOPNOTSUPP, 1, false},
         {"native error before later stale", CaptureSelection::Current, Reason::None, false, {-EACCES}, true, false, -EACCES, 1, false},
         {"successful native model then stale", CaptureSelection::Current, Reason::None, false, {}, true, false, -ESTALE, 1, false},
@@ -1896,6 +1909,12 @@ static void replacementCaptureAccepted() {
             if (item.injectUnderLocks) probe.control->requestCancellation(item.reason);
         };
         ReplacementImageMemoryCapture::duringCapture = [&](const NativeWorkContext& context) {
+            if (item.selection == CaptureSelection::SwapDuringCapture) {
+                auto process = probe.weakProcess.lock();
+                auto replacement = std::make_shared<Process::PreparedExec>();
+                replacement->attempt = process->_activeExecAttempt;
+                process->_activeSelectedExec = replacement;
+            }
             if (item.staleAfterCapture) ++probe.weakProcess.lock()->_activeExecAttempt;
             return item.useCheckpoint ? context.checkpoint() : item.outcome;
         };
@@ -2002,7 +2021,7 @@ static void selectedReplacementPreflightRefusals() {
     ImageFiles files;
     // Stub only the selected authority status, never a successful replacement
     // or credential commit. Run the real beginExecReplacement refusal paths.
-    for (unsigned row = 0; row != 6; ++row) {
+    for (unsigned row = 0; row != 10; ++row) {
         Fixture fixture;
         auto prepared = selectedAccountingPreparation(fixture, files.first.fd());
         Process::ExecAttemptID attempt = 0;
@@ -2020,13 +2039,22 @@ static void selectedReplacementPreflightRefusals() {
         if (row == 2) architecture = Process::Architecture::ARM64;
         if (row != 3) process._replacementImageMemoryCapture = std::make_shared<ReplacementImageMemoryCapture>();
         if (row != 4) process._pidfd = std::make_shared<FD>(dup(files.first.fd()));
-        // Simulate capture authority disappearing during the unlocked
-        // allocation window: the second lock acquisition must refuse too.
-        std::function<void()> revoke = [&] { process._replacementImageMemoryCapture.reset(); };
-        if (row == 5) allocationObserver = &revoke;
+        // Change one binding during unlocked allocation. A replacement
+        // owner may look usable but cannot inherit the old selection.
+        auto otherCapture = std::make_shared<ReplacementImageMemoryCapture>();
+        auto otherLifetime = std::make_shared<FD>(dup(files.first.fd()));
+        auto otherSession = std::make_shared<Filesystem::ProcessState>();
+        std::function<void()> revoke = [&] {
+            if (row == 5) process._replacementImageMemoryCapture.reset();
+            if (row == 6) process._replacementImageMemoryCapture = otherCapture;
+            if (row == 7) process._pidfd = otherLifetime;
+            if (row == 8) process.selectedStartupFilesystem = false;
+            if (row == 9) prepared->session = process._developmentFilesystem = otherSession;
+        };
+        if (row >= 5) allocationObserver = &revoke;
         int result = activate(process, process.eternalID(), attempt, true, architecture, files.first.fd());
         allocationObserver = nullptr;
-        CHECK(result == (row == 4 ? -ESRCH : -EOPNOTSUPP) &&
+        CHECK(result == (row >= 6 ? -ESTALE : row == 4 ? -ESRCH : -EOPNOTSUPP) &&
             process._dtapeTask == task && process._execImageSequence == sequence &&
             process._activeExecAttempt == 0 && process._pendingSelectedExec == prepared &&
             !process._activeSelectedExec && pending(process) == 1 &&

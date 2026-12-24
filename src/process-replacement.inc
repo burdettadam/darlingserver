@@ -40,6 +40,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	std::unique_ptr<TaskContext> predecessorTaskContext, candidateTaskContext;
 	std::unique_ptr<ThreadContext> predecessorThreadContext, candidateThreadContext;
 	BlockingWorkOptions captureOptions;
+	std::shared_ptr<PreparedExec> selection;
 	bool restrictedReplacement = false;
 	Filesystem::ReadableObject presentedImage;
 	decltype(_pendingExecAttempts) retiredAttempts;
@@ -65,21 +66,36 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	if (!fromMainThread) return -EPERM;
 	if (_activeExecAttempt != 0) return -EBUSY;
 	if (_activeSelectedExec) return -ESTALE;
+	const bool selectedStartup = _hasSelectedStartupFilesystemLocked();
+	selection = _pendingSelectedExec;
+	if (selectedStartup) {
+		memoryCapture = _replacementImageMemoryCapture;
+		memoryFilesystem = _developmentFilesystem;
+		memoryLifetime = _pidfd;
+	}
 	auto pending = _pendingExecAttempts.find(attempt);
 	if (pending == _pendingExecAttempts.end()) return -ESTALE;
 	sourceImage = pending->second;
-	if (_hasSelectedStartupFilesystemLocked() &&
-		(!_pendingSelectedExec || _pendingSelectedExec->attempt != attempt ||
-		_pendingSelectedExec->image != sourceImage || !_pendingSelectedExec->credentialPlan ||
-		_pendingSelectedExec->session != _developmentFilesystem)) return -ESTALE;
-	if (_hasSelectedStartupFilesystemLocked()) {
-		if (int error = _selectedExecStartupStatusLocked(*_pendingSelectedExec)) return error;
-		// Reject unsupported replacement capture before publishing an attempt,
-		// moving the credential plan, or cancelling the previous image.
+	// Pin the same pending selection and capture owners across unlocked
+	// allocation and image matching. Never switch to legacy on detachment.
+	auto checkPendingLocked = [&]() -> int {
+		const auto current = _pendingExecAttempts.find(attempt);
+		if (current == _pendingExecAttempts.end() || current->second != sourceImage ||
+			_hasSelectedStartupFilesystemLocked() != selectedStartup ||
+			_pendingSelectedExec != selection) return -ESTALE;
+		if (!selectedStartup) return selection ? -ESTALE : 0;
+		if (!memoryFilesystem || !selection || selection->attempt != attempt ||
+			selection->image != sourceImage || !selection->credentialPlan ||
+			selection->session != memoryFilesystem || _developmentFilesystem != memoryFilesystem)
+			return -ESTALE;
+		if (int error = _selectedExecStartupStatusLocked(*selection)) return error;
 		if (int error = replacementCaptureAdmission(true,
 				architecture == Architecture::x86_64, bool(_replacementImageMemoryCapture),
 				_pidfd && _pidfd->fd() >= 0)) return error;
-	}
+		if (_replacementImageMemoryCapture != memoryCapture || _pidfd != memoryLifetime) return -ESTALE;
+		return 0;
+	};
+	if (int error = checkPendingLocked()) return error;
 	auto mainEntry = _threads.find(_nspid);
 	if (mainEntry == _threads.end() || !(mainThread = mainEntry->second.lock())) return -ESRCH;
 	lock.unlock();
@@ -111,19 +127,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	if (_dead || !_dtapeTask || mainThread->_dead || !mainThread->_dtapeThread) return -ESRCH;
 	if (_activeExecAttempt != 0) return -EBUSY;
 	if (_activeSelectedExec) return -ESTALE;
-	if (_pendingExecAttempts.find(attempt) == _pendingExecAttempts.end()) return -ESTALE;
-	if (_hasSelectedStartupFilesystemLocked() &&
-		(!_pendingSelectedExec || _pendingSelectedExec->attempt != attempt ||
-		_pendingSelectedExec->image != sourceImage || !_pendingSelectedExec->credentialPlan ||
-		_pendingSelectedExec->session != _developmentFilesystem)) return -ESTALE;
-	if (_hasSelectedStartupFilesystemLocked()) {
-		if (int error = _selectedExecStartupStatusLocked(*_pendingSelectedExec)) return error;
-		// Reject unsupported replacement capture before publishing an attempt,
-		// moving the credential plan, or cancelling the previous image.
-		if (int error = replacementCaptureAdmission(true,
-				architecture == Architecture::x86_64, bool(_replacementImageMemoryCapture),
-				_pidfd && _pidfd->fd() >= 0)) return error;
-	}
+	if (int error = checkPendingLocked()) return error;
 	mainEntry = _threads.find(_nspid);
 	if (mainEntry == _threads.end() || mainEntry->second.lock() != mainThread) return -ESRCH;
 
@@ -156,10 +160,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	retiredImageLifetime->requestCancellation(BlockingCancellationReason::ImageRetired);
 	if (_activeSelectedExec)
 		_activeSelectedExec->bindBlockingDomain->requestCancellation(BlockingCancellationReason::PhaseRetired);
-	if (_hasSelectedStartupFilesystemLocked()) {
-		memoryCapture = _replacementImageMemoryCapture;
-		memoryFilesystem = _developmentFilesystem;
-		memoryLifetime = _pidfd;
+	if (selectedStartup) {
 		captureOptions.provenance.processIdentity = eternalID();
 		captureOptions.provenance.threadIdentity = mainThread->eternalID();
 		captureOptions.provenance.imageSequence = _execImageSequence;
@@ -193,6 +194,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 		struct CaptureOwners {
 			std::shared_ptr<Process> process;
 			std::shared_ptr<Thread> mainThread;
+			std::shared_ptr<PreparedExec> selection;
 			std::shared_ptr<ReplacementImageMemoryCapture> capture;
 			std::shared_ptr<Filesystem::ProcessState> filesystem;
 			std::shared_ptr<FD> lifetime;
@@ -226,6 +228,8 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 			if (process->_dead || !process->_dtapeTask ||
 				!process->_filesystemThreadMatchesLocked(thread, identity.threadIdentity)) return -ESRCH;
 			if (process->eternalID() != identity.processIdentity ||
+				!work.owners->selection || process->_activeSelectedExec != work.owners->selection ||
+				!process->_hasSelectedStartupFilesystemLocked() ||
 				process->_activeExecAttempt != identity.attempt ||
 				process->_execImageSequence != identity.imageSequence ||
 				process->_lastExecAttempt != identity.execSequence ||
@@ -253,6 +257,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 			work->cleanup = Thread::prepareKernelCleanup([process = shared_from_this(), owners = work->owners] {
 				owners->task.reset();
 			});
+			work->owners->selection = std::move(selection);
 			work->owners->mainThread = std::move(mainThread);
 			work->owners->capture = std::move(memoryCapture);
 			work->owners->filesystem = std::move(memoryFilesystem);
@@ -281,6 +286,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 			auto completed = std::move(submission).completion();
 			// Only this completed token permits recovering owners onto the
 			// resumed stack. No ownership remains there during the actual wait.
+			selection = std::move(result->owners->selection);
 			mainThread = std::move(result->owners->mainThread);
 			memoryCapture = std::move(result->owners->capture);
 			memoryFilesystem = std::move(result->owners->filesystem);
@@ -296,6 +302,22 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 		catch (const std::system_error& error) { return error.code().value() > 0 ? -error.code().value() : -EIO; }
 		if (!replacementMemory || !replacementMemory->matches(processIdentity, attempt)) return -ESTALE;
 	}
+
+	// Replacement task construction and predecessor IPC retirement can
+	// both wait. Recheck the same owners before each publication.
+	auto checkActiveLocked = [&]() -> int {
+		if (_execImageSequence != attempt || _activeExecAttempt != attempt ||
+			_hasSelectedStartupFilesystemLocked() != selectedStartup || _activeSelectedExec != selection)
+			return -ESTALE;
+		if (!selectedStartup) return 0;
+		if (!selection || selection->attempt != attempt || !selection->credentialPlan ||
+			(selection->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id) != restrictedReplacement ||
+			selection->image != _activeExecImage || selection->session != memoryFilesystem ||
+			_developmentFilesystem != memoryFilesystem || _replacementImageMemoryCapture != memoryCapture ||
+			_pidfd != memoryLifetime || !replacementMemory ||
+			!replacementMemory->matches(processIdentity, attempt)) return -ESTALE;
+		return _selectedExecStartupStatusLocked(*selection);
+	};
 
 	// The native image has already changed. On preparation failure the loader
 	// must exit; the prior committed credentials remain observable, but the
@@ -355,6 +377,8 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	// A native caller may still own the old S2C semaphore generation. Keep
 	// that generation intact instead of replacing resources under its pin.
 	if (mainThread->_s2cPins != 0) return -EBUSY;
+
+	if (int error = checkActiveLocked()) return error;
 
 	// All required objects exist. Swap their owning references as one locked
 	// publication; the local owners now hold only the retired objects.
@@ -427,19 +451,9 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 
 	lock.lock();
 	if (_dead || _activeExecAttempt != attempt || _execImageSequence != attempt) return -ESRCH;
-	if (memoryFilesystem) {
-		if (_developmentFilesystem != memoryFilesystem || _replacementImageMemoryCapture != memoryCapture ||
-			_pidfd != memoryLifetime || !replacementMemory ||
-			!replacementMemory->matches(processIdentity, _execImageSequence)) return -ESTALE;
-		_imageMemory = std::move(replacementMemory);
-	}
-	if (restrictedReplacement) {
-		if (!_activeSelectedExec || _activeSelectedExec->attempt != attempt ||
-			!_activeSelectedExec->credentialPlan ||
-			_activeSelectedExec->credentialPlan->policy != dtape_exec_credential_policy_trusted_set_id)
-			return -ESTALE;
-		_activeSelectedExec->predecessorIPCRetired = true;
-	}
+	if (int error = checkActiveLocked()) return error;
+	if (selectedStartup) _imageMemory = std::move(replacementMemory);
+	if (restrictedReplacement) selection->predecessorIPCRetired = true;
 	_execReplacementReady = true;
 	lock.unlock();
 	IOSurfaceRegistry::sharedInstance().forgetProcess(id());
