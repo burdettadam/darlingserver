@@ -112,10 +112,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 		if (imageFD < 0) return -EINVAL;
 		int code = Filesystem::ReadableObject::pin(imageFD, presentedImage);
 		if (code < 0) return code;
-		bool matches = false;
-		code = sourceImage->matches(presentedImage.descriptor(), matches);
-		if (code < 0) return code;
-		if (!matches) return -ESTALE;
+		if ((code = sourceImage->verifyPinned(presentedImage))) return code;
 	} else if (imageFD >= 0) {
 		return -EINVAL;
 	}

@@ -36,6 +36,9 @@ public:
 	// object key nor a claim of equal or immutable file contents.
 	int matches(int borrowedFd, bool& output) const;
 
+	// Already pinned on both sides. Report -ESTALE for a different object.
+	int verifyPinned(const ReadableObject& presented) const;
+
 	// One native positioned read; short reads and EOF are successful. It does
 	// not change the shared open-file offset. bytesRead changes only on success.
 	// Unrepresentable native count/offset returns -EOVERFLOW; a null buffer

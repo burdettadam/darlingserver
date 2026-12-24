@@ -288,13 +288,10 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 			if (work->error || (work->error = publicationStatus())) return;
 			work->imageInput = FD();
 			work->environmentInput = FD();
-			bool same = false;
-			work->error = work->selected->image->matches(work->image.descriptor(), same);
-			if (!work->error && !same) work->error = -ESTALE;
+			work->error = work->selected->image->verifyPinned(work->image);
 			if (work->error || (work->error = publicationStatus())) return;
 			if (work->expected) {
-				work->error = work->expected->environment->matches(work->environment.descriptor(), same);
-				if (!work->error && !same) work->error = -ESTALE;
+				work->error = work->expected->environment->verifyPinned(work->environment);
 			} else {
 				work->error = validateExecEnvironment(work->environment);
 				if (!work->error) work->candidate->environment =

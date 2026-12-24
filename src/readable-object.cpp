@@ -33,6 +33,20 @@ int ReadableObject::nativeMetadata(NativeMetadata& output) const {
 	return _object.metadata(output);
 }
 
+static bool sameObject(const NativeMetadata& heldMetadata, const NativeMetadata& otherMetadata) {
+	return heldMetadata.mountId == otherMetadata.mountId &&
+		heldMetadata.deviceMajor == otherMetadata.deviceMajor &&
+		heldMetadata.deviceMinor == otherMetadata.deviceMinor &&
+		heldMetadata.inode == otherMetadata.inode;
+}
+
+int ReadableObject::verifyPinned(const ReadableObject& presented) const {
+	NativeMetadata held{}, other{};
+	if (int error = nativeMetadata(held)) return error;
+	if (int error = presented.nativeMetadata(other)) return error;
+	return sameObject(held, other) ? 0 : -ESTALE;
+}
+
 int ReadableObject::matches(int borrowedFd, bool& output) const {
 	NativeMetadata heldMetadata{}, otherMetadata{};
 	int error = nativeMetadata(heldMetadata);
@@ -42,10 +56,7 @@ int ReadableObject::matches(int borrowedFd, bool& output) const {
 	if (error < 0) return error;
 	error = other.metadata(otherMetadata);
 	if (error < 0) return error;
-	output = heldMetadata.mountId == otherMetadata.mountId &&
-		heldMetadata.deviceMajor == otherMetadata.deviceMajor &&
-		heldMetadata.deviceMinor == otherMetadata.deviceMinor &&
-		heldMetadata.inode == otherMetadata.inode;
+	output = sameObject(heldMetadata, otherMetadata);
 	return 0;
 }
 

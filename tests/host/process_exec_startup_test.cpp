@@ -297,6 +297,11 @@ static void accepted() {
 			"native observation error precedes later status invalidation");
 	}
 	{
+		Case fixture; fixture.image = inputFile();
+		check(fixture.run() == -ESTALE && observations == 1 && !finalGates && fixture.outputsUnchanged() && fixture.inputsReleased(),
+			"separately pinned replacement image is refused before publication");
+	}
+	{
 		Case fixture; fixture.environment = inputFile();
 		check(fixture.run() == -ESTALE && observations == 1 && !finalGates && fixture.outputsUnchanged() && fixture.inputsReleased(),
 			"actual environment identity mismatch refuses after retained descriptor inspection");

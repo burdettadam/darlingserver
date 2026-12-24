@@ -40,9 +40,7 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 	if (!policy) return -EOPNOTSUPP;
 	int error = Filesystem::ReadableObject::pin(imageFD, presented);
 	if (error) return error;
-	bool matches = false;
-	if ((error = prepared->image->matches(presented.descriptor(), matches))) return error;
-	if (!matches) return -ESTALE;
+	if ((error = prepared->image->verifyPinned(presented))) return error;
 	if (prepared->execSequence == std::numeric_limits<ExecAttemptID>::max()) return -EOVERFLOW;
 	const auto next = prepared->execSequence + 1;
 	// Prepare the singleton attempt outside all native and credential locks.
