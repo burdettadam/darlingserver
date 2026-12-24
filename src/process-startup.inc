@@ -284,7 +284,9 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 				work->standardFlags, work->standardObservation);
 			if (work->error || (work->error = publicationStatus())) return;
 			if (work->expectedPlan && phase != dserver_exec_startup_bind &&
-				(work->error = work->expectedPlan->verifyAliases(work->standardInputs))) return;
+				(work->error = work->expectedPlan->verifyAliases(work->standardInputs,
+					phase == dserver_exec_startup_admit ? ExecStandardPlan::AliasPhase::AdmitReplay :
+						ExecStandardPlan::AliasPhase::Confirm))) return;
 			work->error = Filesystem::ReadableObject::pin(work->imageInput.fd(), work->image);
 			if (work->error || (work->error = publicationStatus())) return;
 			work->error = Filesystem::ReadableObject::pin(work->environmentInput.fd(), work->environment);

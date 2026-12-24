@@ -186,7 +186,8 @@ public:
 	// Run on the blocking lane before accepting a replay or Confirm. Equal
 	// stat fields cannot distinguish a second open of the same device from
 	// an alias of the descriptor retained by Admit.
-	int verifyAliases(const std::array<FD, 3>& received) const noexcept {
+	enum class AliasPhase { AdmitReplay, Confirm };
+	int verifyAliases(const std::array<FD, 3>& received, AliasPhase phase = AliasPhase::Confirm) const noexcept {
 #ifdef F_DUPFD_QUERY
 		constexpr int query = F_DUPFD_QUERY;
 #else
@@ -195,12 +196,24 @@ public:
 #endif
 		for (size_t i = 0; i < received.size(); ++i) {
 			const int source = _sources[i].fd(), candidate = received[i].fd();
+			// Replay must reproduce the original empty slot. Only Confirm
+			// can attest to the newly installed null alias.
+			const bool repaired = _repairMask & (UINT32_C(1) << i);
+			if (repaired && phase == AliasPhase::AdmitReplay) {
+				if (candidate >= 0) return -ESTALE;
+				continue;
+			}
 			if (source < 0 && candidate < 0) continue;
 			if (source < 0 || candidate < 0) return -ESTALE;
 			int result;
 			do { result = fcntl(source, query, candidate); } while (result < 0 && errno == EINTR);
 			if (result < 0) return errno == EINVAL ? -EOPNOTSUPP : -errno;
 			if (result != 1) return -ESTALE;
+			// F_SETFL affects all aliases without changing their identity.
+			do { result = fcntl(source, F_GETFL); } while (result < 0 && errno == EINTR);
+			if (result < 0) return -errno;
+			const auto& expected = repaired ? _repairs[i] : _standards->slots()[i].native;
+			if (result != expected.statusFlags) return -ESTALE;
 		}
 		return 0;
 	}

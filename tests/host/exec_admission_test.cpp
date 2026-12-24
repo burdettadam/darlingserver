@@ -403,7 +403,12 @@ static void repairDispositionControls(Process& process, const Process::PreparedE
 		"repair replies keep every owned alias private and close-on-exec");
 	check(repair->verifyAliases(reply) == 0, "kernel confirms exact open descriptions across duplication");
 	{
+		using Phase = ExecStandardPlan::AliasPhase;
+		check(repair->verifyAliases(reply, Phase::AdmitReplay) == -ESTALE,
+			"Admit replay refuses a prematurely installed repair");
 		FD original = std::move(reply[2]);
+		check(repair->verifyAliases(reply, Phase::AdmitReplay) == 0,
+			"Admit replay retains the original closed slot");
 		check(repair->verifyAliases(reply) == -ESTALE, "missing repaired descriptor refuses confirmation");
 		reply[2] = FD(open("/dev/null", O_RDWR | O_CLOEXEC));
 		check(reply[2].fd() >= 0 && repair->verifyAliases(reply) == -ESTALE,
@@ -416,6 +421,9 @@ static void repairDispositionControls(Process& process, const Process::PreparedE
 		fstat(reply[2].fd(), &metadata) == 0 && nullDevice->matches(metadata.st_dev, metadata.st_ino,
 			metadata.st_mode, metadata.st_rdev, fcntl(reply[2].fd(), F_GETFL)),
 		"the repaired alias reads EOF and discards writes on the captured null node");
+	check(fcntl(reply[1].fd(), F_SETFL, writerFlags ^ O_NONBLOCK) == 0 &&
+		repair->verifyAliases(reply) == -ESTALE && fcntl(reply[1].fd(), F_SETFL, writerFlags) == 0 &&
+		repair->verifyAliases(reply) == 0, "shared open description flag drift refuses confirmation");
 	check(fcntl(reply[1].fd(), F_SETFL, writerFlags | O_NONBLOCK) == 0 &&
 		(fcntl(writer.fd(), F_GETFL) & O_NONBLOCK) && fcntl(reader.fd(), F_GETFL) == readerFlags &&
 		fcntl(reply[1].fd(), F_SETFL, writerFlags) == 0,
