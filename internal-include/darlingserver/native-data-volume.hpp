@@ -99,7 +99,7 @@ inline int verify(int source, int actual) {
 }
 // Only the administrator chooses the leaf names, via the root-private
 // registration directory. There is no recursive merge or guest policy file.
-enum class AccountTree { Homes, Services };
+enum class AccountTree { Homes, Services, PublicAccounts };
 
 inline bool validLeaf(const std::string& name) {
 	return !name.empty() && name.size() <= 255 && name.front() != '.' &&
@@ -140,8 +140,10 @@ inline int serviceSlot(int source, int target, uid_t uid) {
 template<class Lookup>
 int attachAccounts(int prefix, uid_t uid, gid_t gid, AccountTree kind, Lookup lookup) {
 	const bool homes = kind == AccountTree::Homes;
+	const bool accounts = kind == AccountTree::PublicAccounts;
+	const char* suffix = homes ? ".homes" : accounts ? ".accounts" : ".pam";
 	FD directory;
-	if (int error = selectRegistered(prefix, uid, gid, homes ? ".homes" : ".pam", directory)) return error;
+	if (int error = selectRegistered(prefix, uid, gid, suffix, directory)) return error;
 	if (directory.fd() < 0) return 0;
 	auto closeDir = [](DIR* d) { closedir(d); };
 	std::unique_ptr<DIR, decltype(closeDir)> entries(fdopendir(directory.fd()), closeDir);
@@ -155,6 +157,7 @@ int attachAccounts(int prefix, uid_t uid, gid_t gid, AccountTree kind, Lookup lo
 		std::string name(entry->d_name);
 		if (name == "." || name == "..") continue;
 		if (!validLeaf(name)) return -EINVAL;
+		if (accounts && name != "passwd" && name != "group") return -EPERM;
 		if (++count > 256) return -E2BIG;
 		FD source, target, actual;
 		if (int error = openBeneath(dirfd(entries.get()), name.c_str(), O_PATH, false, source)) return error;
@@ -165,12 +168,12 @@ int attachAccounts(int prefix, uid_t uid, gid_t gid, AccountTree kind, Lookup lo
 				return -EPERM;
 		} else if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid || st.st_gid ||
 			(st.st_mode & 07777) != 0644 || !st.st_size) return -EPERM;
-		const auto path = (homes ? "Users/" : "private/etc/pam.d/") + name;
+		const auto path = (homes ? "Users/" : accounts ? "private/etc/" : "private/etc/pam.d/") + name;
 		if (int error = lookup(path.c_str(), homes ? O_RDONLY | O_DIRECTORY : O_PATH, false, target))
 			return error;
 		struct stat slot{};
 		if (fstat(target.fd(), &slot)) return -errno;
-		if (slot.st_uid != uid) return -EPERM;
+		if (slot.st_uid != uid || (accounts && !slot.st_size)) return -EPERM;
 		if (homes) {
 			if (int error = emptyDirectory(target.fd())) return error;
 		} else if (int error = serviceSlot(source.fd(), target.fd(), uid)) return error;

@@ -56,7 +56,7 @@ int main(int argc, char** argv) {
 	auto lookup = [&](const char* path, int flags, bool mounted, FD& output) {
 		return Volume::openBeneath(prefix.fd(), path, flags, mounted, output);
 	};
-	for (auto tree : {Volume::AccountTree::Homes, Volume::AccountTree::Services})
+	for (auto tree : {Volume::AccountTree::Homes, Volume::AccountTree::Services, Volume::AccountTree::PublicAccounts})
 		check(Volume::attachAccounts(prefix.fd(), st.st_uid, st.st_gid, tree, lookup), "account volume attachment");
 	std::puts("PASS: native mapped data volume attached by retained descriptors");
 }

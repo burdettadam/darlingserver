@@ -1642,7 +1642,7 @@ int main(int argc, char** argv) {
 			regain_privileges();
 			return status;
 		};
-		for (auto kind : {Volume::AccountTree::Homes, Volume::AccountTree::Services}) {
+		for (auto kind : {Volume::AccountTree::Homes, Volume::AccountTree::Services, Volume::AccountTree::PublicAccounts}) {
 			if (!error) error = Volume::attachAccounts(prefixFd, userUID, userGID, kind, lookup);
 		}
 		if (error) {
