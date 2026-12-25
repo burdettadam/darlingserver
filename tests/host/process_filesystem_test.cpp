@@ -887,6 +887,11 @@ void execStandardDescriptorObservations(const std::string& base, ComponentVolume
 	// Use the existing development completion seam to retire table entries;
 	// this does not execute a guest or create a selected startup origin.
 	process._lastExecAttempt = 17; process._activeExecAttempt = 17; process._execReplacementReady = true;
+	process._execPublication = std::make_shared<const ExecPublication>();
+	check(process.completeExecReplacement(process.eternalID(), 17) == -EPERM &&
+		process._activeExecAttempt == 17 && !process.execNotifications,
+		"unsigned replacement cannot retire the development table or notify listeners");
+	process._execPublication.reset();
 	okay(process.completeExecReplacement(process.eternalID(), 17), "retire observed development transport entries");
 	check(process.detachDevelopmentFilesystem() == -EBUSY && !pipeLifetime.expired(),
 		"attempt observations retain the exact table session after its entries retire");

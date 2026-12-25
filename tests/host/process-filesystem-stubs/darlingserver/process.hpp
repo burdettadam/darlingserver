@@ -12,6 +12,7 @@
 #include <darlingserver/readable-object.hpp>
 #include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/exec-admission.hpp>
+#include <darlingserver/exec-publication.hpp>
 #include <darlingserver/exec-routing.hpp>
 #include <darlingserver/exec-standard-descriptors.hpp>
 #include <darlingserver/thread.hpp>
@@ -61,6 +62,9 @@ public:
 	bool _csMayRegister = false;
 	unsigned execNotifications = 0;
 	std::shared_ptr<Filesystem::ReadableObject> _activeExecImage;
+	std::shared_ptr<const ExecPublication> _execPublication;
+	// This fixture has no signing provider. Refuse all protected images.
+	bool _publicationAcceptedLocked() const { return !_execPublication; }
 	std::unordered_map<ExecAttemptID, std::shared_ptr<const Filesystem::ReadableObject>> _pendingExecAttempts;
 	std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
 	std::vector<uint32_t> _groups;

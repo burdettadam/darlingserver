@@ -1,5 +1,6 @@
 // Compile the same completion and cancellation bodies as the filesystem suite.
 // Synthetic owners exercise ordering only. No native or guest ID changes.
+#include "../../internal-include/darlingserver/exec-publication.hpp"
 #include <cassert>
 #include <cerrno>
 #include <cstdint>
@@ -69,6 +70,8 @@ struct Process {
 	uint64_t _lastExecAttempt=3, _activeExecAttempt=3, _execImageSequence=3;
 	std::shared_ptr<Memory> _imageMemory = std::make_shared<Memory>();
 	std::shared_ptr<const Filesystem::ReadableObject> _activeExecImage;
+	std::shared_ptr<const ExecPublication> _execPublication;
+	bool _publicationAcceptedLocked() const { return !_execPublication; }
 	std::shared_ptr<PreparedExec> _activeSelectedExec, _pendingSelectedExec;
 	std::unordered_map<uint64_t,std::shared_ptr<const Filesystem::ReadableObject>> _pendingExecAttempts;
 	int error=0, applied=0, retired=0, notifications=0;
@@ -103,6 +106,9 @@ int main() {
 		if (selected) p._activeSelectedExec.reset(new PreparedExec{3,domain});
 		REQUIRE(p.completeExecReplacement(8,3)==-ESRCH);
 		REQUIRE(p.completeExecReplacement(7,2)==-ESTALE);
+		p._execPublication = std::make_shared<const ExecPublication>();
+		REQUIRE(p.completeExecReplacement(7,3)==-EPERM && !p.task.waits && !p.retired && !p.notifications);
+		p._execPublication.reset();
 		if (selected) {
 			auto plan = std::make_shared<ExecStandardPlan>(ExecStandardPlan{&p._rwlock, -ESTALE});
 			p._activeSelectedExec->standardPlan = plan;
