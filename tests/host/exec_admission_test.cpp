@@ -169,8 +169,8 @@ public:
 		std::shared_ptr<const SupervisorStandardObservation> supervisor, std::shared_ptr<FD> lifetime,
 		std::shared_ptr<const NativeNull> nullDevice, std::array<FD, 3> sources,
 		std::shared_ptr<const ExecStandardPlan>& output) {
-		return ExecStandardPlan::prepare(mode, std::move(standards), std::move(supervisor),
-			std::move(lifetime), std::move(nullDevice), std::move(sources), output);
+		return ExecStandardPlan::prepare(mode, standards, std::move(supervisor),
+			std::move(lifetime), std::move(nullDevice), std::move(sources), output, standards.get());
 	}
 	static void nullSlot(Filesystem::ExecStandardDescriptors& snapshot, size_t index,
 		const Filesystem::ExecStandardDescriptors::NativeObservation& observed,
@@ -542,17 +542,48 @@ static void repairDispositionControls(Process& process, const Process::PreparedE
 		"repair replies keep every owned alias private and close-on-exec");
 	check(repair->verifyAliases(reply) == 0, "kernel confirms exact open descriptions across duplication");
 	{
+		auto inherited = sources();
+		const std::array<int, 3> flags{readerFlags, writerFlags, 0};
+		check(repair->verifyHandoff(inherited, flags, reply) == 0 &&
+			repair->verifyHandoff(inherited, flags, inherited) == -ESTALE &&
+			repair->verifyHandoff(reply, flags, reply) == -ESTALE,
+			"supervisor binds inherited and issued open descriptions in distinct phases");
+		check(fcntl(writer.fd(), F_SETFL, writerFlags ^ O_NONBLOCK) == 0 &&
+			repair->verifyHandoff(inherited, flags, reply) == 0 &&
+			fcntl(writer.fd(), F_SETFL, writerFlags) == 0,
+			"inherited writer mutations cannot change the installed status flags");
+		char transferred = 0;
+		check(write(writer.fd(), "A", 1) == 1 && read(reply[0].fd(), &transferred, 1) == 1 &&
+			transferred == 'A' && write(reply[1].fd(), "B", 1) == 1 &&
+			read(reader.fd(), &transferred, 1) == 1 && transferred == 'B',
+			"isolated endpoints still carry the inherited pipe stream in both directions");
 		using Phase = ExecStandardPlan::AliasPhase;
 		check(repair->verifyAliases(reply, Phase::AdmitReplay) == -ESTALE,
 			"Admit replay refuses a prematurely installed repair");
 		FD original = std::move(reply[2]);
-		check(repair->verifyAliases(reply, Phase::AdmitReplay) == 0,
+		check(repair->verifyAliases(sources(), Phase::AdmitReplay) == 0,
 			"Admit replay retains the original closed slot");
 		check(repair->verifyAliases(reply) == -ESTALE, "missing repaired descriptor refuses confirmation");
 		reply[2] = FD(open("/dev/null", O_RDWR | O_CLOEXEC));
 		check(reply[2].fd() >= 0 && repair->verifyAliases(reply) == -ESTALE,
 			"separate open of the same null device cannot confirm an admitted alias");
 		reply[2] = std::move(original);
+	}
+	{
+		auto linked = sources();
+		linked[2] = FD(fcntl(writer.fd(), F_DUPFD_CLOEXEC, 3));
+		auto shared = admitted;
+		shared.slots[2] = shared.slots[1];
+		auto snapshot = Process::pipeSnapshot(selected.session, process.eternalID(),
+			process._execImageSequence, selected.attempt, shared, pipe);
+		std::shared_ptr<const ExecStandardPlan> issued;
+		std::array<FD, 3> slots;
+		check(Process::preparePlan(Mode::RepairClosed, snapshot, selected.admittedSupervisorStandards,
+			process._pidfd, nullDevice, std::move(linked), issued) == 0 &&
+			issued->duplicate(slots) == 0 &&
+			dserver_native_standard_verify_alias(slots[1].fd(), slots[2].fd()) == 0 &&
+			dserver_native_standard_verify_alias(slots[1].fd(), writer.fd()) == -ESTALE,
+			"stdout and stderr share a private description when redirected together");
 	}
 	char byte = 'n';
 	struct stat metadata{};
@@ -564,14 +595,17 @@ static void repairDispositionControls(Process& process, const Process::PreparedE
 		repair->verifyAliases(reply) == -ESTALE && fcntl(reply[1].fd(), F_SETFL, writerFlags) == 0 &&
 		repair->verifyAliases(reply) == 0, "shared open description flag drift refuses confirmation");
 	check(fcntl(reply[1].fd(), F_SETFL, writerFlags | O_NONBLOCK) == 0 &&
-		(fcntl(writer.fd(), F_GETFL) & O_NONBLOCK) && fcntl(reader.fd(), F_GETFL) == readerFlags &&
+		fcntl(writer.fd(), F_GETFL) == writerFlags && fcntl(reader.fd(), F_GETFL) == readerFlags &&
 		fcntl(reply[1].fd(), F_SETFL, writerFlags) == 0,
-		"repair retains the existing writer OFD without changing the reader or reopening the pipe");
+		"restricted writer flags cannot affect inherited aliases");
 	Filesystem::ExecStandardDescriptors::Observation observed;
 	check(Filesystem::ExecStandardDescriptors::observe(reply, {}, observed) == 0,
 		"the repaired reply is independently inspected through real fstat and flag queries");
+	auto confirmed = admitted;
+	confirmed.slots[0] = observed.slots[0];
+	confirmed.slots[1] = observed.slots[1];
 	auto confirmation = Process::pipeSnapshot(selected.session, process.eternalID(),
-		process._execImageSequence, selected.attempt, admitted, pipe);
+		process._execImageSequence, selected.attempt, confirmed, pipe);
 	Process::nullSlot(*confirmation, 2, observed.slots[2], nullDevice);
 	check(repair->matchesConfirmedSlots(*confirmation),
 		"matching repaired metadata and exact null owner satisfy the pure slot comparison");

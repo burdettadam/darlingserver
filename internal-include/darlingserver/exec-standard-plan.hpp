@@ -18,13 +18,9 @@
 namespace DarlingServer {
 class Process;
 
-// A disposition plan owns the exact open objects received at Admit. An internal
-// repair plan additionally fills closed slots from the trusted startup's pinned
-// null resource; it never reopens a pathname or replaces an existing open slot.
-// This supplies owned resources, not native descriptor-table quiescence, an
-// observer reset, or authority to enter restricted startup. Only the accepted
-// Process transaction publishes a plan after its independent observation and
-// existing table classification. Ordinary startup selects preservation only.
+// Ordinary startup preserves open descriptions. Restricted startup retains
+// the original aliases for replay and issues independent descriptions for
+// approved stream endpoints. Only the issued set may satisfy Confirm.
 class ExecStandardPlan final {
 	friend class Process;
 public:
@@ -38,16 +34,17 @@ private:
 	const std::shared_ptr<const NativeNull> _nullDevice;
 	const uint32_t _repairMask;
 	const std::array<Filesystem::ExecStandardDescriptors::NativeObservation, 3> _repairs;
+	const std::array<FD, 3> _originals;
 	const std::array<FD, 3> _sources;
 
 	ExecStandardPlan(std::shared_ptr<const Filesystem::ExecStandardDescriptors> standards,
 		std::shared_ptr<const SupervisorStandardObservation> supervisor, std::shared_ptr<FD> lifetime,
 		Mode mode, std::shared_ptr<const NativeNull> nullDevice, uint32_t repairMask,
 		std::array<Filesystem::ExecStandardDescriptors::NativeObservation, 3> repairs,
-		std::array<FD, 3> sources): _standards(std::move(standards)),
+		std::array<FD, 3> originals, std::array<FD, 3> sources): _standards(std::move(standards)),
 		_supervisor(std::move(supervisor)), _lifetime(std::move(lifetime)), _mode(mode),
 		_nullDevice(std::move(nullDevice)), _repairMask(repairMask), _repairs(std::move(repairs)),
-		_sources(std::move(sources)) {}
+		_originals(std::move(originals)), _sources(std::move(sources)) {}
 
 	// Run on the existing blocking lane. The call takes the candidate sources;
 	// failure retires them locally and preserves output. The admitted snapshot
@@ -57,7 +54,8 @@ private:
 		std::shared_ptr<const Filesystem::ExecStandardDescriptors> standards,
 		std::shared_ptr<const SupervisorStandardObservation> supervisor, std::shared_ptr<FD> lifetime,
 		std::shared_ptr<const NativeNull> nullDevice, std::array<FD, 3> sources,
-		std::shared_ptr<const ExecStandardPlan>& output) noexcept {
+		std::shared_ptr<const ExecStandardPlan>& output,
+		const Filesystem::ExecStandardDescriptors* bound = nullptr) noexcept {
 		if (output) return -EBUSY;
 		if (mode != Mode::PreserveExisting && mode != Mode::RepairClosed) return -EINVAL;
 		if (mode == Mode::PreserveExisting && nullDevice) return -EINVAL;
@@ -65,8 +63,56 @@ private:
 			return -EPROTO;
 		uint32_t repairMask = 0;
 		std::array<Filesystem::ExecStandardDescriptors::NativeObservation, 3> repairs{};
-		for (size_t index = 0; index < sources.size(); ++index) {
-			if (sources[index].fd() != -1 || mode == Mode::PreserveExisting) continue;
+		std::array<FD, 3> originals;
+		if (mode == Mode::RepairClosed) originals = std::move(sources);
+		for (size_t index = 0; mode == Mode::RepairClosed && index < sources.size(); ++index) {
+			if (originals[index].fd() >= 0) {
+				// Admit classification happens after this blocking work. Only
+				// use the immutable Bind owner to create new stream endpoints.
+				if (!bound || !bound->captured()) return -ESTALE;
+				const auto& slot = bound->slots()[index];
+				int fd = originals[index].fd();
+				struct stat info{};
+				if (fstat(fd, &info)) return -errno;
+				int flags = fcntl(fd, F_GETFL);
+				if (flags < 0) return -errno;
+				if (!slot.native.open || slot.native.device != info.st_dev || slot.native.inode != info.st_ino ||
+					slot.native.statusFlags != flags) return -ESTALE;
+				// Keep aliases inside the new table (e.g. stderr redirected
+				// to stdout) while separating them from the inherited set.
+				for (size_t prior = 0; prior < index; ++prior) {
+					if (originals[prior].fd() < 0) continue;
+					int alias = dserver_native_standard_verify_alias(originals[prior].fd(), fd);
+					if (alias == -ESTALE) continue;
+					if (alias) return alias;
+					if (bound->slots()[prior].kind != slot.kind ||
+						!Filesystem::ExecStandardDescriptors::sameNative(bound->slots()[prior].native, slot.native))
+						return -ESTALE;
+					int copy = fcntl(sources[prior].fd(), F_DUPFD_CLOEXEC, 3);
+					if (copy < 0) return -errno;
+					sources[index] = FD(copy);
+					repairs[index] = repairs[prior];
+					break;
+				}
+				if (sources[index].fd() >= 0) continue;
+				using Kind = Filesystem::ExecStandardDescriptors::Kind;
+				if (slot.kind == Kind::NativePipe && slot.nativePipe && S_ISFIFO(info.st_mode) &&
+					slot.nativePipe->matches(info.st_dev, info.st_ino)) {
+					if (int error = slot.nativePipe->privateEndpoint(flags, sources[index])) return error;
+				} else if (slot.kind == Kind::NativeNull &&
+					Filesystem::ExecStandardDescriptors::sameOwner(slot.nativeNull, nullDevice) &&
+					nullDevice->matches(info.st_dev, info.st_ino, info.st_mode, info.st_rdev, flags)) {
+					if (int error = nullDevice->duplicate(sources[index])) return error;
+					if (fcntl(sources[index].fd(), F_SETFL, flags & O_NONBLOCK) < 0) return -errno;
+				} else return -EOPNOTSUPP; // Never split a seekable shared offset.
+				int issued = fcntl(sources[index].fd(), F_GETFL);
+				if (issued < 0) return -errno;
+				// On Linux opening pipefs via proc sets the kernel O_LARGEFILE
+				// bit, which pipe2 omits. All other bits must match exactly.
+				if (issued != flags && !(S_ISFIFO(info.st_mode) && issued == (flags | 0100000))) return -ESTALE;
+				repairs[index].statusFlags = issued;
+				continue;
+			}
 			if (int error = nullDevice->duplicate(sources[index])) return error;
 			struct stat metadata{};
 			int result;
@@ -91,7 +137,7 @@ private:
 		try {
 			auto candidate = std::shared_ptr<const ExecStandardPlan>(new ExecStandardPlan(
 				std::move(standards), std::move(supervisor), std::move(lifetime), mode,
-				std::move(nullDevice), repairMask, std::move(repairs), std::move(sources)));
+				std::move(nullDevice), repairMask, std::move(repairs), std::move(originals), std::move(sources)));
 			output = std::move(candidate);
 			return 0;
 		} catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -108,6 +154,14 @@ public:
 		if (!startupNull || !Filesystem::ExecStandardDescriptors::sameOwner(_nullDevice, startupNull))
 			return -ESTALE;
 		return 0;
+	}
+	int verifyHandoff(const std::array<FD, 3>& original, const std::array<int, 3>& flags,
+		const std::array<FD, 3>& installed) const noexcept {
+		if (_mode != Mode::RepairClosed) return -EPERM;
+		for (size_t i = 0; i < original.size(); ++i)
+			if (original[i].fd() >= 0 && flags[i] != _standards->slots()[i].native.statusFlags) return -ESTALE;
+		if (int error = verifyAliases(original, AliasPhase::AdmitReplay)) return error;
+		return verifyAliases(installed);
 	}
 	uint32_t repairMask() const noexcept { return _repairMask; }
 	const std::shared_ptr<const Filesystem::ExecStandardDescriptors>& standards() const noexcept { return _standards; }
@@ -161,6 +215,7 @@ public:
 					if (!slot.nativePipe) return -ESTALE;
 					break;
 				case Filesystem::ExecStandardDescriptors::Kind::ReadonlyLease:
+					if (_mode == Mode::RepairClosed) return -EOPNOTSUPP;
 					if (!slot.lease) return -ESTALE;
 					break;
 				case Filesystem::ExecStandardDescriptors::Kind::NativeNull:
@@ -178,14 +233,9 @@ public:
 	enum class AliasPhase { AdmitReplay, Confirm };
 	int verifyAliases(const std::array<FD, 3>& received, AliasPhase phase = AliasPhase::Confirm) const noexcept {
 		for (size_t i = 0; i < received.size(); ++i) {
-			const int source = _sources[i].fd(), candidate = received[i].fd();
-			// Replay must reproduce the original empty slot. Only Confirm
-			// can attest to the newly installed null alias.
-			const bool repaired = _repairMask & (UINT32_C(1) << i);
-			if (repaired && phase == AliasPhase::AdmitReplay) {
-				if (candidate >= 0) return -ESTALE;
-				continue;
-			}
+			const int source = phase == AliasPhase::AdmitReplay && _mode == Mode::RepairClosed ?
+				_originals[i].fd() : _sources[i].fd();
+			const int candidate = received[i].fd();
 			if (source < 0 && candidate < 0) continue;
 			if (source < 0 || candidate < 0) return -ESTALE;
 			if (int error = dserver_native_standard_verify_alias(source, candidate)) return error;
@@ -203,7 +253,7 @@ public:
 			int result;
 			do { result = fcntl(source, F_GETFL); } while (result < 0 && errno == EINTR);
 			if (result < 0) return -errno;
-			const auto& expected = (_repairMask & (UINT32_C(1) << i)) ? _repairs[i] : _standards->slots()[i].native;
+			const auto& expected = _mode == Mode::RepairClosed ? _repairs[i] : _standards->slots()[i].native;
 			if (result != expected.statusFlags) return -ESTALE;
 		}
 		return 0;
@@ -218,7 +268,9 @@ public:
 		for (size_t index = 0; index < _sources.size(); ++index) {
 			const auto& slot = confirmed.slots()[index];
 			if (!(_repairMask & (UINT32_C(1) << index))) {
-				if (!Filesystem::ExecStandardDescriptors::sameSlot(_standards->slots()[index], slot)) return false;
+				auto expected = _standards->slots()[index];
+				expected.native.statusFlags = _repairs[index].statusFlags;
+				if (!Filesystem::ExecStandardDescriptors::sameSlot(expected, slot)) return false;
 				continue;
 			}
 			if (!Filesystem::ExecStandardDescriptors::sameNative(_repairs[index], slot.native) ||

@@ -51,6 +51,33 @@ public:
 		writer = std::move(pendingWriter);
 		return result;
 	}
+	// Reopen the pinned pipe inode, never a caller-supplied path. Opening
+	// nonblocking avoids a wait for the opposite endpoint during startup.
+	int privateEndpoint(int flags, FD& output) const noexcept {
+		if (output.fd() >= 0) return -EBUSY;
+		const int access = flags & O_ACCMODE;
+		if ((access != O_RDONLY && access != O_WRONLY) ||
+			(flags & ~(O_ACCMODE | O_NONBLOCK | 0100000))) return -EOPNOTSUPP;
+		char path[64];
+		int length = std::snprintf(path, sizeof(path), "/proc/self/fd/%d", _identity.fd());
+		if (length < 0 || static_cast<size_t>(length) >= sizeof(path)) return -EOVERFLOW;
+		int fd;
+		do { fd = open(path, access | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+		if (fd < 0) return -errno;
+		FD endpoint(fd);
+		if (fd < 3) {
+			fd = fcntl(endpoint.fd(), F_DUPFD_CLOEXEC, 3);
+			if (fd < 0) return -errno;
+			endpoint = FD(fd);
+		}
+		struct stat info{};
+		if (fstat(fd, &info)) return -errno;
+		if (!S_ISFIFO(info.st_mode) || !matches(info.st_dev, info.st_ino)) return -ESTALE;
+		if (fcntl(fd, F_SETFL, flags & O_NONBLOCK) < 0) return -errno;
+		output = std::move(endpoint);
+		return 0;
+	}
+
 	bool matches(dev_t device, ino_t inode) const noexcept {
 		return device == _device && inode == _inode;
 	}

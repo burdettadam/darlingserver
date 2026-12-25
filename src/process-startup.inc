@@ -339,7 +339,7 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 				else if ((work->error = ExecStandardPlan::prepare(work->restricted ?
 					ExecStandardPlan::Mode::RepairClosed : ExecStandardPlan::Mode::PreserveExisting,
 					work->standards, work->supervisorStandards, work->lifetime, work->startupNull,
-					std::move(work->standardInputs), work->plan))) return;
+					std::move(work->standardInputs), work->plan, work->expected->standardDescriptors.get()))) return;
 				// These exact received objects retain OFD state. The plan's
 				// table classification is validated before any output is sent.
 				work->error = work->plan->duplicate(work->replyPlanDescriptors);

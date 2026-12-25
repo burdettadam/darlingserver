@@ -73,15 +73,16 @@ public:
 		std::array<FD,3> current;
 		std::array<int,3> flags{};
 		if (int error = sample(current, flags)) return error;
+		if (plan) return plan->verifyHandoff(_slots, _flags, current);
 		for (unsigned i = 0; i < current.size(); ++i) {
 			if (_slots[i].fd() < 0) {
-				if (current[i].fd() >= 0 && (!plan || !(plan->repairMask() & (1u << i)))) return -ESTALE;
+				if (current[i].fd() >= 0) return -ESTALE;
 				continue;
 			}
 			if (current[i].fd() < 0 || _flags[i] != flags[i]) return -ESTALE;
 			if (int error = dserver_native_standard_verify_alias(_slots[i].fd(), current[i].fd())) return error;
 		}
-		return plan ? plan->verifyAliases(current) : 0;
+		return 0;
 	}
 };
 }

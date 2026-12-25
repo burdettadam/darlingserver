@@ -10,8 +10,7 @@ using namespace DarlingServer;
 
 struct Plan {
 	int source;
-	unsigned repairMask() const { return 4; }
-	int verifyAliases(const std::array<FD,3>& observed) const {
+	int verifyHandoff(const std::array<FD,3>&, const std::array<int,3>&, const std::array<FD,3>& observed) const {
 		return dserver_native_standard_verify_alias(source, observed[2].fd());
 	}
 };
