@@ -251,6 +251,21 @@ static EternalID nextIdentity = 100;
 struct Process;
 // Ordinary lifecycle controls have no selected memory transport. Keep that
 // boundary explicit when compiling the production replacement body here.
+struct ExecSupervisor {
+    static inline int failure = 0;
+    static int capture(const std::shared_ptr<FD>&, uint64_t, uint64_t,
+            std::shared_ptr<const ExecSupervisor>& output) {
+        if (processLockDepth || threadLockDepth) std::abort();
+        if (failure) return failure;
+        output = std::make_shared<ExecSupervisor>();
+        return 0;
+    }
+    bool matches(const std::shared_ptr<FD>&, uint64_t, uint64_t) const { return true; }
+    template<class T> int verify(const T&) const {
+        if (processLockDepth || threadLockDepth) std::abort();
+        return failure;
+    }
+};
 struct ExecStandardPlan {
     int verifySourceFlags() const noexcept { return -EOPNOTSUPP; }
 };
@@ -403,6 +418,9 @@ struct ExecImageAuthority {
     }
 };
 struct ExecAdmission {
+    static std::optional<ExecAdmission> prepare(uint64_t, uint64_t, const dtape_exec_credential_plan_t&) {
+        return ExecAdmission{};
+    }
     template<class Metadata>
     static int ordinaryExecutableStatus(Filesystem::ExecutablePrivilegePolicy, const Metadata& image,
                                         const dtape_exec_credential_plan_t&) {
@@ -433,7 +451,7 @@ struct Process: std::enable_shared_from_this<Process> {
     dtape_semaphore_t* _dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
     std::array<uint8_t, 16> _executableUuid{};
     static constexpr unsigned dserver_cs_status_valid = 1, CS_VALID = 1;
-    struct { unsigned darling_flags = 0, status = 0, flags = 0; } _csState;
+    struct { unsigned darling_flags = 0, status = 0, flags = 0, generation = 1; } _csState;
     std::shared_ptr<const int> _csImage;
     bool _csMayRegister = false, _forkParentGone = false, _dead = false;
     enum class ForkCheckinState { NotForkChild, Pending, Complete };
@@ -465,6 +483,10 @@ struct Process: std::enable_shared_from_this<Process> {
     // selected replacement/completion authority remains closed in this fixture.
     struct PreparedExec {
         std::shared_ptr<const ExecStandardPlan> standardPlan;
+        std::shared_ptr<const ExecSupervisor> supervisor;
+        std::optional<ExecAdmission> publishedAdmission;
+        std::weak_ptr<const int> registeredImage;
+        unsigned signingGeneration = 0;
         ExecAttemptID attempt = 0;
         std::shared_ptr<ExecSource> image;
         struct ExecutableControl {
@@ -492,7 +514,7 @@ struct Process: std::enable_shared_from_this<Process> {
     };
     std::shared_ptr<PreparedExec> _preparedExec;
     std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec, _publishedExec;
-    std::shared_ptr<FD> _pidfd;
+    std::shared_ptr<FD> _pidfd, _execPidfd;
     // Closed-condition seam only; this fixture creates no selected authority.
     bool selectedStartupFilesystem = false;
     bool selectedAdmissionControl = false;
@@ -504,14 +526,10 @@ struct Process: std::enable_shared_from_this<Process> {
         if (!_pendingExecAttempts.empty() || _activeExecAttempt) return -EBUSY;
         return 0;
     }
-    int _selectedExecStandardPlanStatusLocked(const PreparedExec& candidate, bool confirm) const {
-        if (!confirm || &candidate != _publishedExec.get() || !_dtapeTask->locked) std::abort();
-        return -EOPNOTSUPP;
-    }
     int _selectedExecStartupStatusLocked(const PreparedExec&) const {
         return selectedReplacementPreflightControl ? 0 : -EOPNOTSUPP;
     }
-    int _selectedExecCompletionStatusLocked(ExecAttemptID) const { return -EOPNOTSUPP; }
+    int _execCompletionStatusLocked(ExecAttemptID) const { return -EOPNOTSUPP; }
     void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries&) noexcept {}
 #if EXEC_IMAGE_PROTOCOL
     std::unordered_map<ExecAttemptID, std::shared_ptr<ExecSource>> _pendingExecAttempts;
@@ -1250,6 +1268,10 @@ static void validationThenCompletion() {
             !process._activeExecAttempt && !previous->ipcRetirements && !process._execPublication,
             "existing tracer prevents protected task publication without retiring the old IPC space");
         process._tracerProcess.reset();
+        ExecSupervisor::failure = -EPERM;
+        CHECK(activate(process, identity, id, true, Process::Architecture::Native, image.fd()) == -EPERM &&
+            !process._activeExecAttempt && !previous->ipcRetirements, "supervisor refusal preserves predecessor");
+        ExecSupervisor::failure = 0;
         auto oldDomain = process._blockingImageDomain;
         CHECK(oldDomain->tryEnroll() == BlockingWorkAdmission::Accepted &&
             activate(process, identity, id, true, Process::Architecture::Native, image.fd()) == -EBUSY &&
@@ -1288,11 +1310,19 @@ static void validationThenCompletion() {
         CHECK(complete(process, identity, id) == -EPERM && !process.execNotifications,
             "invalid signature flags cannot satisfy publication");
         process._csState.flags = Process::CS_VALID;
+        CHECK(complete(process, identity, id) == -EPERM, "a valid flag cannot replace registration ownership");
+        process._publishedExec->registeredImage = process._csImage;
+        CHECK(complete(process, identity, id) == -EPERM, "stale signing generation cannot publish");
+        process._publishedExec->signingGeneration = process._csState.generation;
         process._dtapeTask->blocked = true;
         CHECK(complete(process, identity, id) == -EAGAIN && !process._dtapeTask->waits &&
             process._execPublication && !process.execNotifications && !process._dtapeTask->ordinaryExecCommits,
             "a protected attempt returns busy without waiting or committing ordinary IDs");
         process._dtapeTask->blocked = false;
+        ExecSupervisor::failure = -ESTALE;
+        CHECK(complete(process, identity, id) == -ESTALE && !process.execNotifications &&
+            !process._dtapeTask->ordinaryExecCommits, "changed kernel observation prevents credential publication");
+        ExecSupervisor::failure = 0;
         process._groups.push_back(123);
         CHECK(complete(process, identity, id) == -EPERM, "a changed group baseline invalidates publication");
         process._groups.pop_back();

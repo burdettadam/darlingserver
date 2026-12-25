@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The parent observes its own unprivileged child through one real pidfd.
+#include <darlingserver/exec-supervisor.hpp>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <cstdlib>
+using namespace DarlingServer;
+#define REQUIRE(expr) do { if (!(expr)) std::abort(); } while (0)
+
+struct Plan {
+	int source;
+	unsigned repairMask() const { return 4; }
+	int verifyAliases(const std::array<FD,3>& observed) const {
+		return dserver_native_standard_verify_alias(source, observed[2].fd());
+	}
+};
+
+static void child(int socket, int source) {
+	if (dup2(source, 0) != 0 || dup2(source, 1) != 1) _exit(1);
+	close(2);
+	char command = 'R';
+	while (write(socket, &command, 1) == 1 && read(socket, &command, 1) == 1) {
+		switch (command) {
+			case 'A': if (dup2(source, 2) != 2) _exit(2); break;
+			case 'C': if (close(2)) _exit(3); break;
+			case 'F': if (fcntl(source, F_SETFL, O_NONBLOCK)) _exit(4); break;
+			case 'S': {
+				FD other(open("/dev/null", O_RDWR | O_CLOEXEC));
+				if (other.fd() < 0 || dup2(other.fd(), 1) != 1) _exit(5);
+				break;
+			}
+			case 'Q': _exit(0);
+			default: _exit(6);
+		}
+	}
+	_exit(7);
+}
+
+int main() {
+	alarm(15);
+	int sockets[2];
+	REQUIRE(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) == 0);
+	FD source(open("/dev/null", O_RDWR | O_CLOEXEC));
+	REQUIRE(source.fd() > 2 && sockets[0] > 2 && sockets[1] > 2);
+	auto pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) { close(sockets[0]); child(sockets[1], source.fd()); }
+	close(sockets[1]);
+	FD channel(sockets[0]);
+	auto exchange = [&](char command) {
+		if (command != 'R') REQUIRE(write(channel.fd(), &command, 1) == 1);
+		char ack;
+		REQUIRE(read(channel.fd(), &ack, 1) == 1 && command == ack);
+	};
+	exchange('R');
+	auto subject = std::make_shared<FD>(syscall(SYS_pidfd_open, pid, 0));
+	REQUIRE(subject->fd() >= 0);
+	std::shared_ptr<const ExecSupervisor> observation;
+	REQUIRE(ExecSupervisor::capture({}, 7, 2, observation) == -ESRCH);
+	REQUIRE(ExecSupervisor::capture(subject, 7, 0, observation) == -EINVAL);
+	REQUIRE(ExecSupervisor::capture(subject, 7, 2, observation) == 0);
+	REQUIRE(ExecSupervisor::capture(subject, 7, 2, observation) == -EBUSY);
+	REQUIRE(observation->matches(subject, 7, 2) && !observation->matches(subject, 7, 3) &&
+		!observation->matches(subject, 8, 2) &&
+		!observation->matches(std::make_shared<FD>(dup(subject->fd())), 7, 2));
+	std::shared_ptr<const Plan> none;
+	REQUIRE(observation->verify(none) == 0);
+	exchange('A');
+	REQUIRE(observation->verify(none) == -ESTALE);
+	std::shared_ptr<const Plan> repair = std::make_shared<Plan>(Plan{source.fd()});
+	REQUIRE(observation->verify(repair) == 0);
+	FD another(open("/dev/null", O_RDWR | O_CLOEXEC));
+	repair = std::make_shared<Plan>(Plan{another.fd()});
+	REQUIRE(observation->verify(repair) == -ESTALE);
+	exchange('C');
+	REQUIRE(observation->verify(none) == 0);
+	exchange('F');
+	REQUIRE(observation->verify(none) == -ESTALE);
+	REQUIRE(fcntl(source.fd(), F_SETFL, 0) == 0 && observation->verify(none) == 0);
+	exchange('S');
+	REQUIRE(observation->verify(none) == -ESTALE);
+	REQUIRE(write(channel.fd(), "Q", 1) == 1);
+	int status;
+	REQUIRE(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+	REQUIRE(observation->verify(none) == -ESRCH);
+	REQUIRE(!observation->matches(subject, 7, 2));
+}

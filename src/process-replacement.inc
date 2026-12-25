@@ -45,6 +45,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	Filesystem::ReadableObject presentedImage;
 	std::shared_ptr<const ExecPublication> publication;
 	std::shared_ptr<PreparedExec> published;
+	std::shared_ptr<const ExecSupervisor> observation;
 	decltype(_pendingExecAttempts) retiredAttempts;
 	TaskOwner retainedTask(nullptr, dtape_task_release);
 	TaskOwner replacementTask(nullptr, dtape_task_release);
@@ -129,6 +130,13 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 		return -EINVAL;
 	}
 
+	// The legacy launcher owns launchd, not necessarily this descendant.
+	// Inspect only the kernel handle pinned by this Process at registration.
+	if (publication || (selection && selection->credentialPlan &&
+		selection->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id)) {
+		if (int error = ExecSupervisor::capture(_execPidfd, processIdentity, attempt, observation)) return error;
+	}
+
 	// Acquire the two locks together; other thread operations can consult
 	// Process state while holding their Thread lock.
 	std::unique_lock threadLock(mainThread->_rwlock, std::defer_lock);
@@ -145,6 +153,8 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	if (_publishedExec) return -ESTALE;
 	restrictedReplacement = published || (selection && selection->credentialPlan &&
 		selection->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id);
+	if (restrictedReplacement != bool(observation) ||
+		(observation && !observation->matches(_execPidfd, processIdentity, attempt))) return -ESTALE;
 	if (restrictedReplacement && !_tracerProcess.expired()) return -EPERM;
 	if (published) {
 		try { published->credentials.supplementaryGroups = _groups; }
@@ -152,6 +162,8 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 		ExecCredentialBackend backend(_dtapeTask);
 		if (int error = backend.prepare(*publication, dtape_exec_credential_policy_trusted_set_id,
 				published->credentialPlan.emplace())) return error;
+		published->publishedAdmission = ExecAdmission::prepare(processIdentity, attempt, *published->credentialPlan);
+		if (!published->publishedAdmission) return -EINVAL;
 	}
 	// Make the final fallible check an atomic seal. No descendant callback
 	// can enroll after this point, even through a retained old domain.
@@ -176,6 +188,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	_execPublication = publication;
 	_activeSelectedExec = std::move(_pendingSelectedExec);
 	_publishedExec = published;
+	if (restrictedReplacement) (published ? published : selection)->supervisor = std::move(observation);
 	_execReplacementReady = false;
 	_pendingExecAttempts.swap(retiredAttempts);
 	retiredMemory = std::move(_imageMemory);

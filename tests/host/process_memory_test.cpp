@@ -10,16 +10,19 @@
 #include <unistd.h>
 #include <array>
 #include <cerrno>
+#include "../../internal-include/darlingserver/blocking-work.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 
 namespace DarlingServer {
 struct Process {
-	bool dead = false;
+	mutable std::shared_mutex _rwlock;
+	std::shared_ptr<BlockingCancellationDomain> _blockingImageLifetime = std::make_shared<BlockingCancellationDomain>();
+	bool _dead = false;
 	pid_t id() const { return getpid(); }
 	pid_t nsid() const { return getpid(); }
-	bool isDead() const { return dead; }
+
 	bool _readOrWriteMemory(bool, uintptr_t, void*, size_t, int*) const;
 	bool readMemory(uintptr_t, void*, size_t, int* = nullptr) const;
 	bool writeMemory(uintptr_t, const void*, size_t, int* = nullptr) const;
@@ -93,7 +96,12 @@ int main() {
 		"short read is rejected without an error-output pointer");
 	CHECK(!process.writeMemory(reinterpret_cast<uintptr_t>(boundary), buffer.data(), 16),
 		"short write is rejected without an error-output pointer");
-	process.dead = true;
+	CHECK(process._blockingImageLifetime->trySealIdle(), "all completed and failed transfers released their enrollments");
+	CHECK(!process.readMemory(reinterpret_cast<uintptr_t>(mapping), buffer.data(), 1, &error) && error == EBUSY,
+		"a sealed image refuses new reads");
+	CHECK(!process.writeMemory(reinterpret_cast<uintptr_t>(mapping), buffer.data(), 1, &error) && error == EBUSY,
+		"a sealed image refuses new writes");
+	process._dead = true;
 	CHECK(!process.readMemory(reinterpret_cast<uintptr_t>(mapping), buffer.data(), 1, &error) && error == ESRCH,
 		"dead-process read remains ESRCH");
 	CHECK(!process.writeMemory(reinterpret_cast<uintptr_t>(mapping), buffer.data(), 1, &error) && error == ESRCH,

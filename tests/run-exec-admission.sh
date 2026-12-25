@@ -9,6 +9,8 @@ sh "$here/host/extract-static.sh" "$root/src/process.cpp" \
     DarlingServer::Process::setTracerProcess \
     DarlingServer::Process::_selectedExecStartupStatusLocked \
     DarlingServer::Process::_selectedExecStandardObservationStatusLocked \
+    DarlingServer::Process::_publicationAcceptedLocked \
+    DarlingServer::Process::_execCompletionStatusLocked \
     DarlingServer::Process::_selectedExecStandardPlanStatusLocked > "$work/process.inc"
 printf '%s\n' 'namespace DarlingServer::Filesystem {' >> "$work/process.inc"
 sh "$here/host/extract-static.sh" "$root/src/process-filesystem.cpp" \

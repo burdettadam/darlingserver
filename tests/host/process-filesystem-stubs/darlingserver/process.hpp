@@ -13,6 +13,7 @@
 #include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/exec-admission.hpp>
 #include <darlingserver/exec-publication.hpp>
+#include <darlingserver/exec-supervisor.hpp>
 #include <darlingserver/exec-transaction.hpp>
 #include <darlingserver/exec-routing.hpp>
 #include <darlingserver/exec-standard-descriptors.hpp>
@@ -343,7 +344,5 @@ public:
 };
 
 // The ordinary component adapter has no selected image/signing admission.
-inline int Process::_selectedExecStartupStatusLocked(const PreparedExec&) const { return -EOPNOTSUPP; }
-inline int Process::_selectedExecStandardPlanStatusLocked(const PreparedExec&, bool) const { return -EOPNOTSUPP; }
-inline int Process::_selectedExecCompletionStatusLocked(ExecAttemptID) const { return -EOPNOTSUPP; }
+inline int Process::_execCompletionStatusLocked(ExecAttemptID) const { return -EOPNOTSUPP; }
 }

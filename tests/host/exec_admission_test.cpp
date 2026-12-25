@@ -3,6 +3,8 @@
 // fixtures and the real supervisor channel. Local /proc ownership models a
 // completed capture only; no selected native exec or IPC reset is qualified.
 #include <darlingserver/exec-publication.hpp>
+#include <darlingserver/exec-supervisor.hpp>
+#include <darlingserver/readable-object.hpp>
 #include <darlingserver/exec-admission.hpp>
 #include <darlingserver/exec-standard-descriptors.hpp>
 #include <darlingserver/exec-standard-plan.hpp>
@@ -60,6 +62,13 @@ public:
 	struct PreparedExec {
 		struct { std::vector<uint32_t> supplementaryGroups; } credentials;
 		std::optional<dtape_exec_credential_plan_t> credentialPlan;
+		std::shared_ptr<const Filesystem::ReadableObject> image;
+		std::shared_ptr<const Filesystem::ExecutableImage> executable;
+		std::weak_ptr<const int> registeredImage;
+		uint64_t signingGeneration = 0;
+		std::shared_ptr<const ExecSupervisor> supervisor;
+		std::optional<ExecAdmission> publishedAdmission;
+		bool predecessorIPCRetired = false;
 		std::shared_ptr<ExecStartup> startup;
 		std::shared_ptr<Filesystem::ProcessState> session;
 		std::shared_ptr<const SupervisorStandardObservation> admittedSupervisorStandards;
@@ -76,7 +85,18 @@ public:
 	std::mutex _rwlock;
 	std::weak_ptr<Process> _tracerProcess;
 	std::shared_ptr<const ExecPublication> _execPublication;
-	std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec;
+	std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec, _publishedExec;
+	std::shared_ptr<const Filesystem::ReadableObject> _activeExecImage;
+	std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
+	std::shared_ptr<FD> _execPidfd;
+	uint64_t _activeExecAttempt = 3;
+	static constexpr unsigned CS_VALID = 1, dserver_cs_status_valid = 1, dserver_code_signing_policy_enforce = 1;
+	struct { unsigned status = 1, flags = 1, generation = 1, code_signing_policy = 1; } _csState;
+	std::shared_ptr<const int> _csImage;
+	bool _csMayRegister = false;
+	bool _hasSelectedStartupFilesystemLocked() const { return bool(_developmentFilesystem); }
+	bool _publicationAcceptedLocked() const;
+	int _execCompletionStatusLocked(ExecAttemptID) const;
 	bool setTracerProcess(std::shared_ptr<Process>);
 	uint64_t identity = 17, _execImageSequence = 3;
 	pid_t nativeProcess = getpid();
@@ -1002,6 +1022,38 @@ static void admissionControls() {
 		restricted->standardDescriptors() == ExecAdmission::StandardDescriptors::AuthoritativeSlots &&
 		restricted->status(17, 3, restrictedPlan, dserver_exec_startup_restricted) == -EOPNOTSUPP,
 		"a trusted-policy plan names missing requirements without activating them");
+	{
+		Process native;
+		auto candidate = std::make_shared<Process::PreparedExec>();
+		auto declaration = std::make_shared<ExecPublication>();
+		declaration->uid = restrictedPlan.executable_uid;
+		declaration->gid = restrictedPlan.executable_gid;
+		declaration->mode = restrictedPlan.executable_mode;
+		native._publishedExec = candidate;
+		native._execPublication = declaration;
+		native._execPidfd = std::make_shared<FD>(syscall(SYS_pidfd_open, getpid(), 0));
+		native._activeExecImage = candidate->image = std::make_shared<Filesystem::ReadableObject>();
+		native._csImage = std::make_shared<const int>(1);
+		candidate->registeredImage = native._csImage;
+		candidate->signingGeneration = native._csState.generation;
+		candidate->imageSequence = candidate->attempt;
+		candidate->credentialPlan = restrictedPlan;
+		candidate->publishedAdmission = restricted;
+		candidate->predecessorIPCRetired = true;
+		check(native._execCompletionStatusLocked(3) == -EPERM, "missing native supervisor prevents publication");
+		check(!ExecSupervisor::capture(native._execPidfd, 17, 3, candidate->supervisor) &&
+			native._publicationAcceptedLocked(), "registration is bound to the pinned executing process");
+		check(native._execCompletionStatusLocked(3) == -EOPNOTSUPP,
+			"kernel observations alone cannot authorize restricted credential activation");
+		++declaration->uid;
+		check(native._execCompletionStatusLocked(3) == -ESTALE, "published metadata cannot drift after credential planning");
+		--declaration->uid;
+		++candidate->credentialPlan->before.saved_uid;
+		check(native._execCompletionStatusLocked(3) == -ESTALE, "restricted admission binds the original saved IDs");
+		candidate->credentialPlan = restrictedPlan;
+		native._csImage = std::make_shared<const int>(1);
+		check(native._execCompletionStatusLocked(3) == -EPERM, "a replacement signature owner invalidates completion");
+	}
 	for (auto field : ids) {
 		auto malformed = restrictedPlan;
 		malformed.before.*field = UINT32_MAX;

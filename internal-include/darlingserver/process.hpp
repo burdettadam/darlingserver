@@ -49,6 +49,7 @@
 #include <darlingserver/recorded-regular-stat.h>
 #include <darlingserver/fork-reservation.hpp>
 #include <darlingserver/exec-admission.hpp>
+#include <darlingserver/exec-supervisor.hpp>
 #include <darlingserver/exec-transaction.hpp>
 #include <darlingserver/exec-routing.hpp>
 #include <darlingserver/exec-standard-descriptors.hpp>
@@ -151,6 +152,8 @@ namespace DarlingServer {
 		pid_t _nspid;
 		EternalID _eid = EternalIDInvalid;
 		std::shared_ptr<FD> _pidfd;
+		// Immutable after registration. A lifetime pipe cannot inspect slots.
+		std::shared_ptr<FD> _execPidfd;
 		FD _procDirectory;
 		mutable std::shared_mutex _rwlock;
 		std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
@@ -356,6 +359,8 @@ namespace DarlingServer {
 			// this attempt retires. Confirm joins the same immutable plan and a
 			// separate post-install observation; neither is restricted authority.
 			std::shared_ptr<const ExecStandardPlan> standardPlan;
+			std::shared_ptr<const ExecSupervisor> supervisor;
+			std::optional<ExecAdmission> publishedAdmission;
 			std::shared_ptr<const ExecStandardConfirmation> standardConfirmation;
 			// Restricted replacement must retire the exact predecessor's IPC
 			// space before credential publication; this receipt does not prove
@@ -378,7 +383,7 @@ namespace DarlingServer {
 				_forkCheckinState == ForkCheckinState::Complete;
 		}
 		int _selectedExecAdmissionStatusLocked() const;
-		int _selectedExecCompletionStatusLocked(ExecAttemptID attempt) const;
+		int _execCompletionStatusLocked(ExecAttemptID attempt) const;
 		int _selectedExecStartupStatusLocked(const PreparedExec& selected) const;
 		int _selectedExecStandardObservationStatusLocked(const PreparedExec& selected) const;
 		int _selectedExecStandardPlanStatusLocked(const PreparedExec& selected, bool requireConfirmation) const;

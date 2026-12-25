@@ -80,12 +80,21 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 	_forkCheckinState(forkChild ? ForkCheckinState::Pending : ForkCheckinState::NotForkChild),
 	_architecture(architecture)
 {
-	FD pidfd(pipe.fd() >= 0 ? pipe.extract() : syscall(SYS_pidfd_open, _pid, 0));
+	const bool usesPipe = pipe.fd() >= 0;
+	FD pidfd(usesPipe ? pipe.extract() : syscall(SYS_pidfd_open, _pid, 0));
 	if (pidfd.fd() < 0) {
 		throw std::system_error(errno, std::generic_category(), "Failed to open pidfd for process");
 	}
 
 	_pidfd = std::make_shared<FD>(std::move(pidfd));
+	if (usesPipe) {
+		// Keep the existing exit notification contract. Pin the registered
+		// process here, never by reopening its numeric PID during exec.
+		FD subject(syscall(SYS_pidfd_open, _pid, 0));
+		if (subject.fd() >= 0) _execPidfd = std::make_shared<FD>(std::move(subject));
+	} else {
+		_execPidfd = _pidfd;
+	}
 	_procDirectory = FD(open(("/proc/" + std::to_string(id)).c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
 };
 
@@ -486,23 +495,20 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 	const auto func = isWrite ? process_vm_writev : process_vm_readv;
 	static DarlingServer::Log processMemoryAccessLog("procmem");
 
-	if (isDead()) {
-		processMemoryAccessLog.error()
-			<< "Failed to "
-			<< (isWrite ? "write " : "read ")
-			<< length
-			<< " byte(s) at 0x"
-			<< std::hex << remoteAddress << std::dec
-			<< " in process "
-			<< id()
-			<< " ("
-			<< nsid()
-			<< "): process dead"
-			<< processMemoryAccessLog.endLog;
-		if (errorCode) {
-			*errorCode = ESRCH;
+	// Synchronous memory transfers must participate in the same seal as
+	// asynchronous image work. Never hold Process across process_vm_*.
+	std::shared_ptr<BlockingCancellationDomain> lifetime;
+	{
+		std::shared_lock lock(_rwlock);
+		if (_dead || !_blockingImageLifetime) {
+			if (errorCode) *errorCode = ESRCH;
+			return false;
 		}
-		return false;
+		lifetime = _blockingImageLifetime;
+		if (lifetime->tryEnroll() != BlockingWorkAdmission::Accepted) {
+			if (errorCode) *errorCode = EBUSY;
+			return false;
+		}
 	}
 
 	local.iov_base = localBuffer;
@@ -512,10 +518,12 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 	remote.iov_len = length;
 
 	ssize_t transferred = func(id(), &local, 1, &remote, 1, 0);
+	const int transferError = errno;
+	lifetime->finishEnrolled();
 	if (transferred < 0 || static_cast<size_t>(transferred) != length) {
 		// Linux may stop at an inaccessible page after copying a prefix. These
 		// boolean helpers promise a complete transfer, not a byte count.
-		int code = transferred < 0 ? errno : EFAULT;
+		int code = transferred < 0 ? transferError : EFAULT;
 		processMemoryAccessLog.error()
 			<< "Failed to "
 			<< (isWrite ? "write " : "read ")
@@ -1464,7 +1472,9 @@ bool DarlingServer::Process::codeSigningImageForAuditVersion(uint32_t version,
 
 bool DarlingServer::Process::_publicationAcceptedLocked() const {
 	if (!_execPublication) return !_publishedExec;
-	if (!_publishedExec || _publishedExec->attempt != _activeExecAttempt ||
+	if (!_publishedExec || !_publishedExec->supervisor ||
+		!_publishedExec->supervisor->matches(_execPidfd, eternalID(), _activeExecAttempt) ||
+		_publishedExec->attempt != _activeExecAttempt ||
 		_publishedExec->imageSequence != _execImageSequence || _publishedExec->image != _activeExecImage ||
 		!_publishedExec->predecessorIPCRetired || !_publishedExec->credentialPlan ||
 		_publishedExec->credentialPlan->policy != dtape_exec_credential_policy_trusted_set_id ||
@@ -1473,6 +1483,8 @@ bool DarlingServer::Process::_publicationAcceptedLocked() const {
 	// Credential activation still requires independent restricted admission.
 	return _tracerProcess.expired() && _activeExecImage && _activeExecAttempt && _execImageSequence == _activeExecAttempt &&
 		!_activeSelectedExec && !_csMayRegister && _csImage &&
+		_publishedExec->signingGeneration == _csState.generation &&
+		!_publishedExec->registeredImage.owner_before(_csImage) && !_csImage.owner_before(_publishedExec->registeredImage) &&
 		_csState.status == dserver_cs_status_valid && (_csState.flags & CS_VALID);
 }
 
@@ -1523,9 +1535,9 @@ bool DarlingServer::Process::registerCodeSigningImage(std::shared_ptr<const Code
 	_csState.generation = generation;
 	_csState.darling_flags = (image->state.darling_flags & DSERVER_CS_TRUST_STORE) | kept;
 	_csImage = (image->state.status == dserver_cs_status_valid) ? image : nullptr;
-	if (selected) {
-		selected->registeredImage = image;
-		selected->signingGeneration = generation;
+	if (auto prepared = selected ? selected : _publishedExec) {
+		prepared->registeredImage = image;
+		prepared->signingGeneration = generation;
 	}
 
 	return true;

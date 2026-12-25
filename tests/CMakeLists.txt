@@ -60,6 +60,8 @@ dserver_host_test(recorded_stat_projection SOURCES ${host}/recorded_stat_project
 target_include_directories(dserver_recorded_stat_projection_test PRIVATE ${root}/internal-include ${root}/include ${root}/duct-tape/include)
 set_tests_properties(darlingserver_recorded_stat_projection PROPERTIES TIMEOUT 10)
 
+dserver_host_test(exec_supervisor SOURCES ${host}/exec_supervisor_test.cpp ${root}/src/utility.cpp)
+target_include_directories(dserver_exec_supervisor_test PRIVATE ${root}/internal-include ${root}/include)
 dserver_host_test(exec_replacement_admission SOURCES ${host}/exec_replacement_admission_test.cpp)
 target_include_directories(dserver_exec_replacement_admission_test PRIVATE ${root}/internal-include)
 

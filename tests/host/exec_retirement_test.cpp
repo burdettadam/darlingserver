@@ -62,11 +62,15 @@ struct ExecStandardPlan {
 		return error;
 	}
 };
+struct Supervisor {
+	int verify(const std::shared_ptr<const ExecStandardPlan>& plan) const { return plan ? plan->verifySourceFlags() : 0; }
+};
 struct PreparedExec {
 	uint64_t attempt;
 	std::shared_ptr<Domain> blockingDomain;
 	std::shared_ptr<const ExecStandardPlan> standardPlan{};
 	std::optional<int> credentialPlan{3};
+	std::shared_ptr<const Supervisor> supervisor{};
 };
 constexpr int NOTE_EXEC = 1;
 struct Process {
@@ -80,15 +84,13 @@ struct Process {
 	std::shared_ptr<Memory> _imageMemory = std::make_shared<Memory>();
 	std::shared_ptr<const Filesystem::ReadableObject> _activeExecImage;
 	std::shared_ptr<const ExecPublication> _execPublication;
-	int _selectedExecStandardPlanStatusLocked(const PreparedExec&, bool) const { std::abort(); }
-	int _selectedExecStartupStatusLocked(const PreparedExec&) const { std::abort(); }
 	bool _publicationAcceptedLocked() const { return !_execPublication; }
 	std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec, _publishedExec;
 	std::unordered_map<uint64_t,std::shared_ptr<const Filesystem::ReadableObject>> _pendingExecAttempts;
 	int error=0, retired=0, notifications=0;
 	uint64_t eternalID() const { return 7; }
 	bool _hasSelectedStartupFilesystemLocked() { return selected; }
-	int _selectedExecCompletionStatusLocked(uint64_t id) {
+	int _execCompletionStatusLocked(uint64_t id) {
 		REQUIRE(id == 3 && _rwlock.held);
 		return task.locked ? error : 0;
 	}
@@ -174,11 +176,16 @@ static void sessionlessSources() {
 	auto native = std::make_shared<PreparedExec>(PreparedExec{3, std::make_shared<Domain>()});
 	auto plan = std::make_shared<ExecStandardPlan>(ExecStandardPlan{&lock, -ESTALE});
 	native->standardPlan = plan;
+	auto supervisor = std::make_shared<Supervisor>();
+	native->supervisor = supervisor;
 	ExecTransaction<Filesystem::ProcessState, PreparedExec, ExecStandardPlan> tx;
 	REQUIRE(tx.admit(false, {}, native, publication) == 0 && tx.needsVerification());
 	REQUIRE(tx.verifySources() == -ESTALE && tx.needsVerification());
 	plan->error = 0;
 	REQUIRE(tx.verifySources() == 0 && !tx.needsVerification());
+	native->supervisor = std::make_shared<Supervisor>();
+	REQUIRE(tx.admit(false, {}, native, publication) == -ESTALE);
+	native->supervisor = supervisor;
 	REQUIRE(tx.admit(false, {}, native, publication) == 0);
 	std::lock_guard guard(lock);
 	bool publish = false;

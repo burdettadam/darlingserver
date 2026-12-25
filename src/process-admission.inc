@@ -89,31 +89,45 @@ int DarlingServer::Process::_selectedExecStandardPlanStatusLocked(const Prepared
 	return 0;
 };
 
-int DarlingServer::Process::_selectedExecCompletionStatusLocked(ExecAttemptID attempt) const {
-	const auto& selected = _activeSelectedExec;
-	if (!_hasSelectedStartupFilesystemLocked() || !selected || selected->attempt != attempt ||
-		_activeExecAttempt != attempt || _execImageSequence != attempt ||
-		selected->session != _developmentFilesystem || selected->image != _activeExecImage ||
-		!selected->executable || selected->executable->source() != _activeExecImage ||
-		!selected->credentialPlan) return -ESTALE;
-	if (!selected->startupAdmitted || !selected->admittedStandardDescriptors) return -EPROTO;
-	// Never claim restricted completion before the exact old task IPC
-	// space is retired. This is necessary, not sufficient: the remaining
-	// native observer and standard-slot admission guards are unchanged.
-	if (int error = ExecObservers::retirementStatus(selected->credentialPlan->policy,
-		selected->predecessorIPCRetired)) return error;
-	if (int error = _selectedExecStartupStatusLocked(*selected)) return error;
-	if (!selected->admittedStandardDescriptors->matches(selected->session, eternalID(),
-		selected->session->attachment, _execImageSequence, attempt)) return -ESTALE;
-	if (int error = _selectedExecStandardPlanStatusLocked(*selected, true)) return error;
-	if (int error = ExecAdmission::ordinaryExecutableStatus(selected->executable->policy(),
-		selected->executable->metadata(), *selected->credentialPlan)) return error;
-	// A valid flag from another registration is not this source's completion.
-	// The exact source was matched at registration under this generation.
+int DarlingServer::Process::_execCompletionStatusLocked(ExecAttemptID attempt) const {
+	const bool managed = _hasSelectedStartupFilesystemLocked();
+	const auto& prepared = managed ? _activeSelectedExec : _publishedExec;
+	if (!prepared || prepared->attempt != attempt || _activeExecAttempt != attempt ||
+		_execImageSequence != attempt || !prepared->credentialPlan || !prepared->image ||
+		prepared->image != _activeExecImage || prepared->image.owner_before(_activeExecImage) ||
+		_activeExecImage.owner_before(prepared->image)) return -ESTALE;
+	if (!_publicationAcceptedLocked()) return -EPERM;
+	const auto& plan = *prepared->credentialPlan;
+	if (int error = ExecObservers::retirementStatus(plan.policy, prepared->predecessorIPCRetired)) return error;
+	if (_groups != prepared->credentials.supplementaryGroups) return -ESTALE;
+	if (plan.policy == dtape_exec_credential_policy_trusted_set_id) {
+		if (!_tracerProcess.expired()) return -EPERM;
+		if (!prepared->supervisor || !prepared->supervisor->matches(_execPidfd, eternalID(), attempt))
+			return -ESTALE;
+	} else if (prepared->supervisor) return -ESTALE;
+
+	if (!managed) {
+		// A legacy publication has no selected filesystem session. Never
+		// manufacture one or treat a kernel slot sample as native exclusion.
+		if (!_execPublication || !prepared->publishedAdmission ||
+			plan.executable_uid != _execPublication->uid || plan.executable_gid != _execPublication->gid ||
+			plan.executable_mode != _execPublication->mode) return -ESTALE;
+		return prepared->publishedAdmission->status(eternalID(), attempt, plan, dserver_exec_startup_restricted);
+	}
+
+	if (!prepared->session || prepared->session != _developmentFilesystem || !prepared->executable ||
+		prepared->executable->source() != _activeExecImage || prepared->publishedAdmission) return -ESTALE;
+	if (!prepared->startupAdmitted || !prepared->admittedStandardDescriptors) return -EPROTO;
+	if (int error = _selectedExecStartupStatusLocked(*prepared)) return error;
+	if (!prepared->admittedStandardDescriptors->matches(prepared->session, eternalID(),
+		prepared->session->attachment, _execImageSequence, attempt)) return -ESTALE;
+	if (int error = _selectedExecStandardPlanStatusLocked(*prepared, true)) return error;
+	if (int error = ExecImageAuthority::executableCandidateStatus(prepared->executable->policy(),
+		prepared->executable->metadata(), plan)) return error;
 	if (_csState.code_signing_policy != dserver_code_signing_policy_enforce ||
 		_csState.status != dserver_cs_status_valid || !(_csState.flags & CS_VALID) || !_csImage ||
-		selected->signingGeneration != _csState.generation ||
-		selected->registeredImage.owner_before(_csImage) || _csImage.owner_before(selected->registeredImage))
+		prepared->signingGeneration != _csState.generation ||
+		prepared->registeredImage.owner_before(_csImage) || _csImage.owner_before(prepared->registeredImage))
 		return -EPERM;
 	return 0;
 };

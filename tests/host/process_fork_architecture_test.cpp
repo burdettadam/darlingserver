@@ -141,7 +141,7 @@ namespace DarlingServer {
 
 		ID _pid;
 		NSID _nspid;
-		std::shared_ptr<FD> _pidfd;
+		std::shared_ptr<FD> _pidfd, _execPidfd;
 		FD _procDirectory;
 		mutable std::shared_mutex _rwlock;
 		std::string _cachedVchrootPath;
@@ -344,6 +344,8 @@ static void descriptorOwnership() {
 	if (submitted < 0) throw std::runtime_error("duplicate successful lifetime input");
 	{
 		Process child(getpid(), 2, Arch::x86_64, transfer(supplied));
+		CHECK(child._execPidfd && child._execPidfd != child._pidfd && child._execPidfd->fd() >= 0,
+			"a supplied lifetime pipe retains a separate kernel process handle");
 		CHECK(supplied.fd() == -1 && child._pidfd->fd() == submitted && fcntl(submitted, F_GETFD) >= 0,
 			"successful construction transfers the same native lifetime descriptor without duplicating it");
 	}

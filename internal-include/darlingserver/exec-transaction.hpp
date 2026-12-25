@@ -14,6 +14,7 @@ class ExecTransaction final {
 	std::shared_ptr<Session> _session;
 	std::shared_ptr<Selection> _selection;
 	std::shared_ptr<const Plan> _plan;
+	decltype(Selection::supervisor) _supervisor;
 	std::shared_ptr<const ExecPublication> _publication;
 	bool _verified = false;
 
@@ -37,23 +38,28 @@ public:
 			_session = session;
 			_selection = selection;
 			_publication = publication;
-			if (selection) _plan = selection->standardPlan;
+			if (selection) {
+				_plan = selection->standardPlan;
+				_supervisor = selection->supervisor;
+			}
 			return 0;
 		}
 		if (_route != route || !sameOwner(_session, session) || !sameOwner(_selection, selection) ||
 			!ExecPublication::sameOwner(_publication, publication) ||
-			(selection && !sameOwner(_plan, selection->standardPlan))) return -ESTALE;
+			(selection && (!sameOwner(_plan, selection->standardPlan) ||
+				!sameOwner(_supervisor, selection->supervisor)))) return -ESTALE;
 		return 0;
 	}
 
 	int verifySources() {
-		if (_route == Route::Unbound || _route == Route::Retired || (!_session && !_plan)) return -ESTALE;
-		const int error = _plan ? _plan->verifySourceFlags() : 0;
+		if (_route == Route::Unbound || _route == Route::Retired || (!_session && !_plan && !_supervisor)) return -ESTALE;
+		int error = _supervisor ? _supervisor->verify(_plan) : 0;
+		if (!_supervisor && _plan) error = _plan->verifySourceFlags();
 		_verified = !error;
 		return error;
 	}
 
-	bool needsVerification() const noexcept { return (_session || _plan) && !_verified; }
+	bool needsVerification() const noexcept { return (_session || _plan || _supervisor) && !_verified; }
 	bool canWait() const noexcept { return _route == Route::Ordinary; }
 
 	template<class Task, class Validate, class Retire>
@@ -65,7 +71,7 @@ public:
 		if (!credentials) return -EAGAIN;
 		if (_route != Route::Ordinary) {
 			if (int error = validate()) return error;
-			if (_publication && !_plan) return -EOPNOTSUPP;
+			if (_publication && (!_plan || !_supervisor)) return -EOPNOTSUPP;
 			if (int error = credentials.applySelected(*_selection, publish)) return error;
 		} else {
 			if (int error = credentials.recordOrdinaryExec()) return error;

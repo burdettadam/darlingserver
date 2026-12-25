@@ -43,7 +43,7 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 				(!_imageMemory || !_imageMemory->matches(processIdentity, _execImageSequence) ||
 				_execImageSequence != attempt)) return -ESTALE;
 			if (selected) {
-				if (int error = _selectedExecCompletionStatusLocked(attempt)) return error;
+				if (int error = _execCompletionStatusLocked(attempt)) return error;
 			}
 			if (transaction.needsVerification()) {
 				const bool retireFilesystem = bool(_developmentFilesystem);
@@ -58,10 +58,7 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 			dtape_task_retain(_dtapeTask);
 			task.reset(_dtapeTask);
 			const int error = transaction.commit(task.get(), publish, [&] {
-				if (selected) return _selectedExecCompletionStatusLocked(attempt);
-				if (!_publicationAcceptedLocked() || !_publishedExec) return -EPERM;
-				if (int status = _selectedExecStandardPlanStatusLocked(*_publishedExec, true)) return status;
-				return _selectedExecStartupStatusLocked(*_publishedExec);
+				return _execCompletionStatusLocked(attempt);
 			}, [&] {
 				if (retiredFilesystem) _completeDevelopmentFilesystemExecLocked(*retiredFilesystem);
 				_activeExecAttempt = 0;

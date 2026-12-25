@@ -71,7 +71,7 @@ if grep -q 'int DarlingServer::Process::_noteSelectedExecCheckout(' "$process_so
     sh "$root/tests/host/extract-static.sh" "$process_source" \
         DarlingServer::Process::_noteSelectedExecCheckout >> "$work/process.inc"
 fi
-if grep -q 'int DarlingServer::Process::_selectedExecCompletionStatusLocked(' "$process_source"; then
+if grep -Eq 'int DarlingServer::Process::_(selectedExec|exec)CompletionStatusLocked\(' "$process_source"; then
     authority_executable=1
 fi
 if grep -q 'int DarlingServer::Process::cancelExecCheckout(' "$process_source"; then

@@ -1,5 +1,6 @@
 // Exercise the real Process memory methods using Linux's own process_vm calls.
 #include <cerrno>
+#include "../../internal-include/darlingserver/blocking-work.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -19,7 +20,9 @@ struct Log {
 };
 
 struct Process {
-	bool isDead() const { return false; }
+	mutable std::shared_mutex _rwlock;
+	std::shared_ptr<BlockingCancellationDomain> _blockingImageLifetime = std::make_shared<BlockingCancellationDomain>();
+	bool _dead = false;
 	pid_t id() const { return getpid(); }
 	pid_t nsid() const { return id(); }
 	bool _readOrWriteMemory(bool write, uintptr_t address, void* buffer, size_t length, int* error) const;
