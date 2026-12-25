@@ -2,6 +2,7 @@
 // Native resources/constructors, event delivery, resume and prepared dispatch
 // are explicit stand-ins; other drivers cover native discovery and scheduling.
 #include "../../internal-include/darlingserver/native-context-owners.hpp"
+#include <darlingserver/exec-publication.hpp>
 #include <condition_variable>
 #include <array>
 #include <cerrno>
@@ -129,6 +130,7 @@ public:
 	std::unordered_map<uint64_t, int> _selectedForkChannels;
 	void _retireSelectedForkChannels(uint64_t) noexcept {}
 	std::shared_ptr<Filesystem::ReadableObject> _activeExecImage;
+	std::shared_ptr<const ExecPublication> _execPublication;
 	std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
 	std::shared_ptr<const RetainedImageMemory> _imageMemory;
 	std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
@@ -345,13 +347,15 @@ int main() {
 	alarm(40);
 	check([] {
 		auto process = registerProcess(); auto first = registerThread(process, 11); auto second = registerThread(process, 12);
+		process->_execPublication = std::make_shared<const ExecPublication>();
+		std::weak_ptr<const ExecPublication> pendingImage = process->_execPublication;
 		process->_kqchannels.emplace(1, std::make_shared<Channel>(process.get())); eventCount = 0;
 		auto* task = process->_dtapeTask; auto* nativeFirst = first->_dtapeThread; auto* nativeSecond = second->_dtapeThread;
 		++task->references; ++nativeFirst->references;
 		std::weak_ptr<Process> processOwner = process; std::weak_ptr<Thread> firstOwner = first, secondOwner = second;
 		denyAllocation = refuseGeneral = failLog = true;
 		process->notifyDead(); process->notifyDead(); first->notifyDead();
-		bool detached = process->_threads.empty() && processes.size() == 0 && threads.size() == 0 && posts == 5;
+		bool detached = pendingImage.expired() && process->_threads.empty() && processes.size() == 0 && threads.size() == 0 && posts == 5;
 		process.reset(); first.reset(); second.reset(); Thread::drain();
 		bool retained = !processOwner.expired() && !firstOwner.expired() && secondOwner.expired() && nativeFirst->references == 1;
 		releaseExtra(nativeFirst); releaseExtra(task); Thread::drain();
