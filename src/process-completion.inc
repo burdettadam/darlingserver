@@ -35,7 +35,7 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 			if (!_execReplacementReady) return -EBUSY;
 			if (!_publicationAcceptedLocked()) return -EPERM;
 			const bool selected = _hasSelectedStartupFilesystemLocked();
-			if (int error = transaction.admission(selected, _developmentFilesystem, _activeSelectedExec))
+			if (int error = transaction.admit(selected, _developmentFilesystem, _activeSelectedExec, _execPublication))
 				return error;
 			if (selected &&
 				(!_imageMemory || !_imageMemory->matches(processIdentity, _execImageSequence) ||
@@ -44,7 +44,6 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 				if (int error = _selectedExecCompletionStatusLocked(attempt)) return error;
 			}
 			if (_developmentFilesystem && !retiredFilesystem) {
-				if (int error = transaction.pin(_developmentFilesystem, _activeSelectedExec)) return error;
 				lock.unlock();
 				try { retiredFilesystem = std::make_unique<Filesystem::ProcessState::RetiredEntries>(); }
 				catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -53,7 +52,8 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 			}
 			dtape_task_retain(_dtapeTask);
 			task.reset(_dtapeTask);
-			const int error = transaction.commit(task.get(), selected, publish, [&] {
+			const int error = transaction.commit(task.get(), publish, [&] {
+				if (!selected) return _publicationAcceptedLocked() ? 0 : -EPERM;
 				return _selectedExecCompletionStatusLocked(attempt);
 			}, [&] {
 				if (retiredFilesystem) _completeDevelopmentFilesystemExecLocked(*retiredFilesystem);
@@ -66,7 +66,7 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 					retiredSelected->blockingDomain->requestCancellation(BlockingCancellationReason::AttemptRetired);
 			});
 			// Only ordinary callers may wait with retirement owners on this stack.
-			if (error == -EAGAIN && !selected) {
+			if (error == -EAGAIN && transaction.canWait()) {
 				lock.unlock();
 				dtape_task_wait_for_credentials(task.get());
 				continue;
@@ -75,6 +75,14 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 		}
 		if (publish) dtape_task_publish_credentials(task.get());
 		_notifyListeningKqchannels(NOTE_EXEC, 0, attempt);
+#ifdef DSERVER_EXEC_ROUTE_DIAGNOSTICS
+		// Outside both locks. Diagnostic only, never an acceptance receipt.
+		if (transaction.completedPublication()) {
+			static constexpr char marker[] = "exec: protected image registered, ordinary credentials retained\n";
+			const auto written = write(STDERR_FILENO, marker, sizeof(marker) - 1);
+			(void)written;
+		}
+#endif
 		return 0;
 	}
 };

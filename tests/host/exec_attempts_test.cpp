@@ -43,6 +43,7 @@
 #include "process-filesystem-stubs/darlingserver/observed-lock.hpp"
 #if EXEC_READABLE_OBJECT
 #include <darlingserver/readable-object.hpp>
+#include <darlingserver/exec-registration.hpp>
 #endif
 
 #if EXEC_SELECTED_CHECKOUT_RENAMED
@@ -430,7 +431,9 @@ struct Process: std::enable_shared_from_this<Process> {
     std::unordered_map<uint64_t, int> _selectedForkChannels;
     dtape_semaphore_t* _dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
     std::array<uint8_t, 16> _executableUuid{};
-    struct { unsigned darling_flags = 0; } _csState;
+    static constexpr unsigned dserver_cs_status_valid = 1, CS_VALID = 1;
+    struct { unsigned darling_flags = 0, status = 0, flags = 0; } _csState;
+    std::shared_ptr<const int> _csImage;
     bool _csMayRegister = false, _forkParentGone = false, _dead = false;
     enum class ForkCheckinState { NotForkChild, Pending, Complete };
     ForkCheckinState _forkCheckinState = ForkCheckinState::NotForkChild;
@@ -452,8 +455,7 @@ struct Process: std::enable_shared_from_this<Process> {
     bool _execReplacementReady = false;
     std::shared_ptr<const ExecPublication> _execPublication;
     std::weak_ptr<Process> _tracerProcess;
-    bool signedPublication = false;
-    bool _publicationAcceptedLocked() const { return !_execPublication || signedPublication; }
+    bool _publicationAcceptedLocked() const;
     std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
     std::shared_ptr<const RetainedImageMemory> _imageMemory;
     std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
@@ -1209,6 +1211,25 @@ static void exactReplacementSelection() {
 static void validationThenCompletion() {
 #if EXEC_IMAGE_PROTOCOL
     {
+        Fixture f;
+        auto& process = *f.process;
+        auto& startup = Server::sharedInstance().startup;
+        startup.publication = std::make_shared<const ExecPublication>();
+        FD image(open("/proc/self/exe", O_RDONLY | O_CLOEXEC));
+        Process::ExecAttemptID id = 0;
+        CHECK(image.fd() >= 0 && !begin(process, id, image.fd()), "protected replacement checkout");
+        duringNativeCreate = [&](const char* kind) {
+            if (!std::strcmp(kind, "task"))
+                process._execPublication = std::make_shared<const ExecPublication>(*startup.publication);
+        };
+        expectIsolation = true;
+        int status = activate(process, process.eternalID(), id, true, Process::Architecture::Native, image.fd());
+        duringNativeCreate = {};
+        startup.publication.reset();
+        CHECK(status == -ESTALE && !process._execReplacementReady && !process.execNotifications,
+            "a different publication with identical fields cannot finish replacement");
+    }
+    {
         Fixture protectedFixture;
         auto& process = *protectedFixture.process;
         auto& startup = Server::sharedInstance().startup;
@@ -1234,7 +1255,29 @@ static void validationThenCompletion() {
         CHECK(complete(process, identity, id) == -EPERM && process._activeExecAttempt == id &&
             !process.execNotifications && process._dtapeTask->ordinaryExecCommits == 0,
             "unsigned publication cannot commit credentials or emit NOTE_EXEC");
-        process.signedPublication = true;
+        ExecRegistration observed{7, id, id, 1, false, true, process._activeExecImage, process._execPublication};
+        auto replaced = observed;
+        CHECK(observed.current(replaced), "the exact registration is current");
+        replaced.publication = std::shared_ptr<const ExecPublication>(observed.source, observed.publication.get());
+        CHECK(!observed.current(replaced), "registration refuses an aliased publication from another owner");
+        replaced = observed;
+        replaced.source = decltype(observed.source)(observed.publication, observed.source.get());
+        CHECK(!observed.current(replaced), "registration refuses an aliased image from another owner");
+        process._csImage = std::make_shared<const int>(1);
+        process._csState.status = Process::dserver_cs_status_valid;
+        process._csState.flags = Process::CS_VALID;
+        CHECK(complete(process, identity, id) == -EPERM && !process.execNotifications,
+            "pending registration excludes publication even with valid flags");
+        process._csMayRegister = false;
+        process._csState.flags = 0;
+        CHECK(complete(process, identity, id) == -EPERM && !process.execNotifications,
+            "invalid signature flags cannot satisfy publication");
+        process._csState.flags = Process::CS_VALID;
+        process._dtapeTask->blocked = true;
+        CHECK(complete(process, identity, id) == -EAGAIN && !process._dtapeTask->waits &&
+            process._execPublication && !process.execNotifications && !process._dtapeTask->ordinaryExecCommits,
+            "a protected attempt returns busy without waiting or committing ordinary IDs");
+        process._dtapeTask->blocked = false;
         CHECK(!complete(process, identity, id) && !process._execPublication &&
             process.execNotifications == 1 && process._dtapeTask->ordinaryExecCommits == 1,
             "verified retry consumes the declaration once and commits only ordinary credentials");

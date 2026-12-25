@@ -118,6 +118,13 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 		// both locks. The pending attempt is revalidated before publication.
 		if (!selectedStartup && (code = Server::sharedInstance().startupFilesystem().execPublication(
 				presentedImage.descriptor(), publication))) return code;
+#ifdef DSERVER_EXEC_ROUTE_DIAGNOSTICS
+		if (publication) {
+			static constexpr char marker[] = "exec: matched protected set-ID declaration\n";
+			const auto written = write(STDERR_FILENO, marker, sizeof(marker) - 1);
+			(void)written;
+		}
+#endif
 	} else if (imageFD >= 0) {
 		return -EINVAL;
 	}
@@ -151,8 +158,8 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	_blockingImageLifetime = std::move(replacementImageLifetime);
 	retiredDomain = std::move(_blockingImageDomain);
 	_blockingImageDomain = std::move(replacementDomain);
-	_activeExecImage = std::move(sourceImage);
-	_execPublication = std::move(publication);
+	_activeExecImage = sourceImage;
+	_execPublication = publication;
 	_activeSelectedExec = std::move(_pendingSelectedExec);
 	// Isolate both kinds of candidate before the loader runs. This removes
 	// inherited observers without authorizing a credential transition.
@@ -317,7 +324,8 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 			_hasSelectedStartupFilesystemLocked() != selectedStartup || _activeSelectedExec != selection)
 			return -ESTALE;
 		if (!selectedStartup) {
-			if (bool(_execPublication) != restrictedReplacement) return -ESTALE;
+			if (_activeExecImage != sourceImage ||
+				!ExecPublication::sameOwner(_execPublication, publication)) return -ESTALE;
 			return restrictedReplacement && !_tracerProcess.expired() ? -EPERM : 0;
 		}
 		if (!selection || selection->attempt != attempt || !selection->credentialPlan ||

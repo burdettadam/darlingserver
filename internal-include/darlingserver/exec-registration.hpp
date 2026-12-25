@@ -23,7 +23,9 @@ struct ExecRegistration {
 	bool current(const ExecRegistration& now) const noexcept {
 		return generation == now.generation && policy == now.policy &&
 			attempt == now.attempt && sequence == now.sequence &&
-			ready == now.ready && selected == now.selected && source == now.source && publication == now.publication &&
+			ready == now.ready && selected == now.selected && source == now.source &&
+			!source.owner_before(now.source) && !now.source.owner_before(source) &&
+			ExecPublication::sameOwner(publication, now.publication) &&
 			(!attempt || (ready && sequence == attempt));
 	}
 

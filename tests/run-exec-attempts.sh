@@ -31,6 +31,10 @@ for method in notifyCheckin "$checkout_method" noteExecFailed notifyDead credent
     sh "$root/tests/host/extract-static.sh" "$process_source" \
         "DarlingServer::Process::$method" >> "$work/process.inc"
 done
+if grep -q '^bool DarlingServer::Process::_publicationAcceptedLocked(' "$process_source"; then
+    sh "$root/tests/host/extract-static.sh" "$process_source" \
+        DarlingServer::Process::_publicationAcceptedLocked >> "$work/process.inc"
+fi
 if grep -q '^int DarlingServer::Process::_nativeWorkStatus(' "$process_source"; then
     sh "$root/tests/host/extract-static.sh" "$process_source" \
         DarlingServer::Process::_nativeWorkStatus >> "$work/process.inc"

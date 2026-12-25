@@ -116,21 +116,22 @@ static void transactionControls() {
 	int retired = 0;
 	auto commit = [&] {
 		std::lock_guard guard(lock);
-		return tx.commit(&task, true, publish, [&] { REQUIRE(task.locked); return 0; },
+		return tx.commit(&task, publish, [&] { REQUIRE(task.locked); return 0; },
 			[&] { REQUIRE(task.locked); ++retired; });
 	};
 	REQUIRE(commit() == -ESTALE && !publish && !task.ordinary);
-	REQUIRE(tx.admission(true, {}, selected) == -ESTALE);
-	REQUIRE(tx.pin(session, selected) == 0 && tx.pin(session, selected) == -ESTALE);
+	REQUIRE(tx.admit(true, {}, selected, {}) == -ESTALE);
+	REQUIRE(tx.admit(true, session, selected, std::make_shared<ExecPublication>()) == -ESTALE);
+	REQUIRE(tx.admit(true, session, selected, {}) == 0 && !tx.canWait());
 	REQUIRE(tx.verifySources() == -ESTALE && commit() == -ESTALE);
 	plan->error = 0;
 	REQUIRE(tx.verifySources() == 0);
-	REQUIRE(tx.admission(true, std::make_shared<Filesystem::ProcessState>(), selected) == -ESTALE);
-	REQUIRE(tx.admission(true, session, std::make_shared<PreparedExec>(*selected)) == -ESTALE);
+	REQUIRE(tx.admit(true, std::make_shared<Filesystem::ProcessState>(), selected, {}) == -ESTALE);
+	REQUIRE(tx.admit(true, session, std::make_shared<PreparedExec>(*selected), {}) == -ESTALE);
 	selected->standardPlan.reset();
-	REQUIRE(tx.admission(true, session, selected) == -ESTALE);
+	REQUIRE(tx.admit(true, session, selected, {}) == -ESTALE);
 	selected->standardPlan = plan;
-	REQUIRE(tx.admission(true, session, selected) == 0);
+	REQUIRE(tx.admit(true, session, selected, {}) == 0);
 	selected->credentialPlan.reset();
 	REQUIRE(commit() == -ESTALE && !task.locked && !task.ordinary && !retired);
 	selected->credentialPlan = 3;
@@ -138,7 +139,29 @@ static void transactionControls() {
 	REQUIRE(commit() == -ESTALE && !publish && retired == 1 && task.applied == 1);
 }
 
+static void publicationControls() {
+	ExecTransaction<Filesystem::ProcessState, PreparedExec, ExecStandardPlan> tx;
+	auto publication = std::make_shared<const ExecPublication>();
+	auto session = std::make_shared<Filesystem::ProcessState>();
+	REQUIRE(tx.admit(false, session, {}, publication) == 0 && !tx.canWait());
+	REQUIRE(tx.verifySources() == 0);
+	REQUIRE(tx.admit(false, session, {}, {}) == -ESTALE);
+	std::shared_ptr<const ExecPublication> alias(session, publication.get());
+	REQUIRE(tx.admit(false, session, {}, alias) == -ESTALE);
+	REQUIRE(tx.admit(false, session, {}, publication) == 0);
+	Lock lock;
+	Task task{&lock};
+	std::lock_guard guard(lock);
+	bool publish = true;
+	REQUIRE(tx.commit(&task, publish, [&] { REQUIRE(task.locked); return -EPERM; },
+		[] { std::abort(); }) == -EPERM);
+	REQUIRE(!publish && !task.locked && !task.ordinary && !task.applied && !tx.completedPublication());
+	REQUIRE(tx.commit(&task, publish, [] { return 0; }, [] {}) == 0);
+	REQUIRE(!publish && !task.locked && task.ordinary == 1 && !task.applied && tx.completedPublication());
+}
+
 int main() {
+	publicationControls();
 	transactionControls();
 	for (bool selected : {false,true}) {
 		Process p;

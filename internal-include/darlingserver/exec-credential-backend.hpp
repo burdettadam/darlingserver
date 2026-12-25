@@ -25,16 +25,18 @@ public:
 			metadata.mode, policy, &plan) ? 0 : -EINVAL;
 	}
 
+	int recordOrdinaryExec() const {
+		if (!_task) return -EAGAIN;
+		dtape_task_credentials_on_exec_locked(_task);
+		return 0;
+	}
+
 	template<class Selection>
-	int apply(const Selection* selected, bool& publish) const {
+	int applySelected(const Selection& selected, bool& publish) const {
 		publish = false;
 		if (!_task) return -EAGAIN;
-		if (!selected) {
-			dtape_task_credentials_on_exec_locked(_task);
-			return 0;
-		}
-		if (!selected->credentialPlan) return -ESTALE;
-		return dtape_task_apply_exec_credentials_locked(_task, &*selected->credentialPlan,
+		if (!selected.credentialPlan) return -ESTALE;
+		return dtape_task_apply_exec_credentials_locked(_task, &*selected.credentialPlan,
 			&publish) ? 0 : -ESTALE;
 	}
 };
