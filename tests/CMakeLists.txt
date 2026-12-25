@@ -6,7 +6,7 @@ set(host ${CMAKE_CURRENT_SOURCE_DIR}/host)
 set(root ${CMAKE_CURRENT_SOURCE_DIR}/..)
 set(gen ${CMAKE_CURRENT_BINARY_DIR}/generated)
 set(process_parts
-	${root}/src/process-checkin.inc ${root}/src/process-replacement.inc
+	${root}/src/process-checkin.inc ${root}/src/process-replacement.inc ${root}/src/process-admission.inc
 	${root}/src/process-completion.inc ${root}/src/process-checkout.inc
 	${root}/src/process-startup.inc ${root}/src/process-credentials.inc)
 
@@ -68,6 +68,11 @@ target_include_directories(dserver_credential_transition_test PRIVATE ${root}/du
 target_compile_options(dserver_credential_transition_test PRIVATE -std=gnu11)
 
 # Process credential state with the real implementation and a pthread task lock.
+dserver_host_test(exec_backend SOURCES ${host}/exec_backend_test.cpp ${root}/duct-tape/src/task-credentials.c)
+target_include_directories(dserver_exec_backend_test BEFORE PRIVATE
+	${host}/credentials-stubs ${root}/duct-tape/include ${root}/include ${root}/internal-include)
+target_compile_options(dserver_exec_backend_test PRIVATE $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
+
 dserver_host_test(task_credentials SOURCES ${host}/task_credentials_test.c ${root}/duct-tape/src/task-credentials.c)
 target_include_directories(dserver_task_credentials_test BEFORE PRIVATE ${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
 target_compile_options(dserver_task_credentials_test PRIVATE -std=gnu11)
@@ -1176,6 +1181,7 @@ set_tests_properties(darlingserver_guest_metadata PROPERTIES TIMEOUT 40 FAIL_REG
 add_custom_target(dserver_lifecycle_bodies DEPENDS ${gen}/process_filesystem_lifecycle.inc)
 add_dependencies(dserver_process_filesystem_test dserver_lifecycle_bodies)
 dserver_host_test(exec_retirement SOURCES ${host}/exec_retirement_test.cpp)
+target_include_directories(dserver_exec_retirement_test PRIVATE ${root}/internal-include)
 add_dependencies(dserver_exec_retirement_test dserver_lifecycle_bodies)
 target_compile_definitions(dserver_exec_retirement_test PRIVATE PROCESS_FILESYSTEM_LIFECYCLE="${gen}/process_filesystem_lifecycle.inc")
 set_tests_properties(darlingserver_exec_retirement PROPERTIES TIMEOUT 10)

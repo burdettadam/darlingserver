@@ -66,7 +66,8 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 			return -ESTALE;
 		// This admission does not wait with resource owners on a discardable
 		// stack. A busy credential snapshot leaves the preparation unconsumed.
-		if (!dtape_task_try_lock_credentials(_dtapeTask)) return -EAGAIN;
+		ExecCredentialBackend backend(_dtapeTask);
+		if (!backend) return -EAGAIN;
 		dtape_credentials_t ids{};
 		bool publish = false;
 		const auto status = dtape_task_credentials_locked(_dtapeTask, dserver_credential_get, 0, 0, &ids, &publish);
@@ -77,11 +78,10 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 			_groups != admitted.supplementaryGroups) error = -ESTALE;
 		else {
 			dtape_exec_credential_plan_t plan{};
-			if (!dtape_task_plan_exec_credentials_locked(_dtapeTask, metadata.uid, metadata.gid,
-				metadata.mode, *policy, &plan)) error = -EINVAL;
+			error = backend.prepare(metadata, *policy, plan);
 			// Never publish a restricted attempt before native retirement and
 			// standard-slot authority are available.
-			else if (!(error = ExecAdmission::ordinaryExecutableStatus(
+			if (!error && !(error = ExecAdmission::ordinaryExecutableStatus(
 				prepared->executable->policy(), metadata, plan))) {
 				prepared->credentialPlan = plan;
 				prepared->attempt = next;
@@ -94,7 +94,6 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 				attempt = next;
 			}
 		}
-		dtape_task_unlock_credentials(_dtapeTask);
 	}
 	return error;
 };

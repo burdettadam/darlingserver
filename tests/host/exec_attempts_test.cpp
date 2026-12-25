@@ -6,6 +6,7 @@
 #include "../../internal-include/darlingserver/exec-replacement-admission.hpp"
 #include <darlingserver/exec-routing.hpp>
 #include <darlingserver/exec-publication.hpp>
+#include <darlingserver/exec-transaction.hpp>
 #include <condition_variable>
 #include <chrono>
 #include <algorithm>
@@ -149,6 +150,10 @@ static bool expectIsolation = false;
 }
 // Observe calls into the ordinary credential effect. This adapter deliberately
 // does not reimplement saved-ID or taint rules; task-credentials has its own tests.
+static bool dtape_task_apply_exec_credentials_locked(dtape_task_t*,
+        const dtape_exec_credential_plan_t*, bool*) {
+    std::abort(); // The fixture refuses selected admission before application.
+}
 static void dtape_task_credentials_on_exec_locked(dtape_task_t* task) {
     if (!task->locked) std::abort();
     ++task->ordinaryExecCommits;
@@ -500,7 +505,6 @@ struct Process: std::enable_shared_from_this<Process> {
         return selectedReplacementPreflightControl ? 0 : -EOPNOTSUPP;
     }
     int _selectedExecCompletionStatusLocked(ExecAttemptID) const { return -EOPNOTSUPP; }
-    int _applySelectedExecCredentialsLocked(ExecAttemptID, bool&) { return -EOPNOTSUPP; }
     void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries&) noexcept {}
 #if EXEC_IMAGE_PROTOCOL
     std::unordered_map<ExecAttemptID, std::shared_ptr<ExecSource>> _pendingExecAttempts;

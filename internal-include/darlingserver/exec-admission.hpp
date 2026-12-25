@@ -21,22 +21,44 @@ public:
 private:
 	uint64_t _processIdentity, _attempt;
 	dtape_exec_credential_plan_t _credentials;
-	Observers _observers;
-	StandardDescriptors _standardDescriptors;
-	uint32_t _disposition;
+	struct Requirements {
+		Observers observers;
+		StandardDescriptors descriptors;
+		uint32_t disposition;
+
+		int activationStatus() const noexcept {
+			// A replacement alone proves neither observer reset nor slot authority.
+			if (observers != Observers::PreserveExisting ||
+				descriptors != StandardDescriptors::PreserveExisting) return -EOPNOTSUPP;
+			return 0;
+		}
+	};
+	Requirements _requirements;
+
+	static std::optional<Requirements> requirements(dtape_exec_credential_policy_t policy) noexcept {
+		switch (policy) {
+			case dtape_exec_credential_policy_ordinary:
+				return Requirements{Observers::PreserveExisting,
+					StandardDescriptors::PreserveExisting, dserver_exec_startup_ordinary_restore};
+			case dtape_exec_credential_policy_trusted_set_id:
+				return Requirements{Observers::ResetBeforeCredentials,
+					StandardDescriptors::AuthoritativeSlots, dserver_exec_startup_restricted};
+			default: return std::nullopt;
+		}
+	}
 
 	ExecAdmission(uint64_t processIdentity, uint64_t attempt,
-		const dtape_exec_credential_plan_t& credentials, Observers observers,
-		StandardDescriptors standardDescriptors, uint32_t disposition):
-		_processIdentity(processIdentity), _attempt(attempt), _credentials(credentials),
-		_observers(observers), _standardDescriptors(standardDescriptors), _disposition(disposition) {}
+		const dtape_exec_credential_plan_t& credentials, Requirements required):
+		_processIdentity(processIdentity), _attempt(attempt), _credentials(credentials), _requirements(required) {}
 
 public:
-	// Both startup and completion still allow only ordinary activation.
+	// Checkout, startup and completion use the same activation rule.
 	static int ordinaryExecutableStatus(Filesystem::ExecutablePrivilegePolicy policy,
 		const Filesystem::Records::Metadata& metadata,
 		const dtape_exec_credential_plan_t& plan) noexcept {
-		if (policy != Filesystem::ExecutablePrivilegePolicy::OrdinaryOnly) return -EOPNOTSUPP;
+		const auto required = requirements(plan.policy);
+		if (!required) return -EOPNOTSUPP;
+		if (int error = required->activationStatus()) return error;
 		return ExecImageAuthority::executableCandidateStatus(policy, metadata, plan);
 	}
 
@@ -44,17 +66,9 @@ public:
 		const dtape_exec_credential_plan_t& credentials) noexcept {
 		if (!processIdentity || !attempt || !ExecCredentials::validPlanInputs(credentials) ||
 			!dtape_exec_policy_matches_mode(credentials.policy, credentials.executable_mode)) return std::nullopt;
-		switch (credentials.policy) {
-			case dtape_exec_credential_policy_ordinary:
-				// Ordinary completion preserves its existing saved-ID/taint
-				// behavior. This plan does not infer a clean credential reset.
-				return ExecAdmission(processIdentity, attempt, credentials, Observers::PreserveExisting,
-					StandardDescriptors::PreserveExisting, dserver_exec_startup_ordinary_restore);
-			case dtape_exec_credential_policy_trusted_set_id:
-				return ExecAdmission(processIdentity, attempt, credentials, Observers::ResetBeforeCredentials,
-					StandardDescriptors::AuthoritativeSlots, dserver_exec_startup_restricted);
-			default: return std::nullopt;
-		}
+		const auto required = requirements(credentials.policy);
+		if (!required) return std::nullopt;
+		return ExecAdmission(processIdentity, attempt, credentials, *required);
 	}
 
 	// Match the prepared image before selecting lifecycle requirements. The
@@ -66,21 +80,16 @@ public:
 		return prepare(processIdentity, attempt, credentials);
 	}
 
-	Observers observers() const noexcept { return _observers; }
-	StandardDescriptors standardDescriptors() const noexcept { return _standardDescriptors; }
-	uint32_t disposition() const noexcept { return _disposition; }
+	Observers observers() const noexcept { return _requirements.observers; }
+	StandardDescriptors standardDescriptors() const noexcept { return _requirements.descriptors; }
+	uint32_t disposition() const noexcept { return _requirements.disposition; }
 
 	int status(uint64_t processIdentity, uint64_t attempt,
 		const dtape_exec_credential_plan_t& credentials, uint32_t disposition) const noexcept {
 		if (_processIdentity != processIdentity || _attempt != attempt || !ExecCredentials::sameCredentials(_credentials, credentials))
 			return -ESTALE;
-		if (_disposition != disposition) return -EPROTO;
-		// Replacing the task does not establish retirement of previous task
-		// rights, exception observers, or the Process's tracer. No current
-		// issuer supplies that transition or authoritative native std slots.
-		if (_observers != Observers::PreserveExisting ||
-			_standardDescriptors != StandardDescriptors::PreserveExisting) return -EOPNOTSUPP;
-		return 0;
+		if (_requirements.disposition != disposition) return -EPROTO;
+		return _requirements.activationStatus();
 	}
 };
 

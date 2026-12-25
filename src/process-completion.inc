@@ -18,19 +18,9 @@
  */
 
 // Lifecycle completion, credential publication and cancellation under the Process lock.
-int DarlingServer::Process::_applySelectedExecCredentialsLocked(ExecAttemptID attempt, bool& publish) {
-	if (int error = _selectedExecCompletionStatusLocked(attempt)) return error;
-	return dtape_task_apply_exec_credentials_locked(_dtapeTask, &*_activeSelectedExec->credentialPlan,
-		&publish) ? 0 : -ESTALE;
-};
-
 int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt) {
 	std::unique_ptr<Filesystem::ProcessState::RetiredEntries> retiredFilesystem;
-	// Retirement allocation drops the Process lock. Retain its exact owners
-	// until completion returns, including across any ordinary credential wait.
-	std::shared_ptr<Filesystem::ProcessState> preparedSession;
-	std::shared_ptr<PreparedExec> preparedSelection;
-	std::shared_ptr<const ExecStandardPlan> preparedPlan;
+	ExecTransaction<Filesystem::ProcessState, PreparedExec, ExecStandardPlan> transaction;
 	for (;;) {
 		std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)> task(nullptr, dtape_task_release);
 		std::shared_ptr<const Filesystem::ReadableObject> retiredImage;
@@ -45,10 +35,8 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 			if (!_execReplacementReady) return -EBUSY;
 			if (!_publicationAcceptedLocked()) return -EPERM;
 			const bool selected = _hasSelectedStartupFilesystemLocked();
-			if (selected != bool(_activeSelectedExec)) return -ESTALE;
-			if (retiredFilesystem && (preparedSession != _developmentFilesystem ||
-				preparedSelection != _activeSelectedExec ||
-				(selected && preparedPlan != _activeSelectedExec->standardPlan))) return -ESTALE;
+			if (int error = transaction.admission(selected, _developmentFilesystem, _activeSelectedExec))
+				return error;
 			if (selected &&
 				(!_imageMemory || !_imageMemory->matches(processIdentity, _execImageSequence) ||
 				_execImageSequence != attempt)) return -ESTALE;
@@ -56,35 +44,18 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 				if (int error = _selectedExecCompletionStatusLocked(attempt)) return error;
 			}
 			if (_developmentFilesystem && !retiredFilesystem) {
-				preparedSession = _developmentFilesystem;
-				preparedSelection = _activeSelectedExec;
-				if (selected) preparedPlan = preparedSelection->standardPlan;
+				if (int error = transaction.pin(_developmentFilesystem, _activeSelectedExec)) return error;
 				lock.unlock();
 				try { retiredFilesystem = std::make_unique<Filesystem::ProcessState::RetiredEntries>(); }
 				catch (const std::bad_alloc&) { return -ENOMEM; }
-				if (preparedPlan) {
-					if (int error = preparedPlan->verifySourceFlags()) return error;
-				}
+				if (int error = transaction.verifySources()) return error;
 				continue; // Revalidate the exact attempt after preparation.
 			}
 			dtape_task_retain(_dtapeTask);
 			task.reset(_dtapeTask);
-			if (!dtape_task_try_lock_credentials(task.get())) {
-				// Selected callers cannot suspend with retirement owners on
-				// the discardable stack. Leave the exact attempt active.
-				if (selected) return -EAGAIN;
-				lock.unlock();
-				dtape_task_wait_for_credentials(task.get());
-				continue;
-			}
-			// Both paths hold the same task lock through retirement. Only
-			// selected completion can consume the validated credential plan.
-			int error = 0;
-			if (selected)
-				error = _applySelectedExecCredentialsLocked(attempt, publish);
-			else
-				dtape_task_credentials_on_exec_locked(task.get());
-			if (!error) {
+			const int error = transaction.commit(task.get(), selected, publish, [&] {
+				return _selectedExecCompletionStatusLocked(attempt);
+			}, [&] {
 				if (retiredFilesystem) _completeDevelopmentFilesystemExecLocked(*retiredFilesystem);
 				_activeExecAttempt = 0;
 				retiredImage = std::move(_activeExecImage);
@@ -93,8 +64,13 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 				_execReplacementReady = false;
 				if (retiredSelected)
 					retiredSelected->blockingDomain->requestCancellation(BlockingCancellationReason::AttemptRetired);
+			});
+			// Only ordinary callers may wait with retirement owners on this stack.
+			if (error == -EAGAIN && !selected) {
+				lock.unlock();
+				dtape_task_wait_for_credentials(task.get());
+				continue;
 			}
-			dtape_task_unlock_credentials(task.get());
 			if (error) return error;
 		}
 		if (publish) dtape_task_publish_credentials(task.get());

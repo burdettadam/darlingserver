@@ -49,6 +49,7 @@
 #include <darlingserver/recorded-regular-stat.h>
 #include <darlingserver/fork-reservation.hpp>
 #include <darlingserver/exec-admission.hpp>
+#include <darlingserver/exec-transaction.hpp>
 #include <darlingserver/exec-routing.hpp>
 #include <darlingserver/exec-standard-descriptors.hpp>
 
@@ -381,7 +382,6 @@ namespace DarlingServer {
 		int _selectedExecStartupStatusLocked(const PreparedExec& selected) const;
 		int _selectedExecStandardObservationStatusLocked(const PreparedExec& selected) const;
 		int _selectedExecStandardPlanStatusLocked(const PreparedExec& selected, bool requireConfirmation) const;
-		int _applySelectedExecCredentialsLocked(ExecAttemptID attempt, bool& publish);
 		int _execStartupStatusLocked(const std::shared_ptr<Thread>& thread, uint64_t processIdentity,
 			ExecAttemptID attempt, uint32_t phase, const std::shared_ptr<PreparedExec>& selected) const;
 		int _execStartupCredentialsLocked(const PreparedExec& selected);

@@ -110,7 +110,8 @@ int DarlingServer::Process::_execStartupStatusLocked(const std::shared_ptr<Threa
 };
 
 int DarlingServer::Process::_execStartupCredentialsLocked(const PreparedExec& selected) {
-	if (!dtape_task_try_lock_credentials(_dtapeTask)) return -EAGAIN;
+	ExecCredentialBackend backend(_dtapeTask);
+	if (!backend) return -EAGAIN;
 	dtape_credentials_t current{};
 	bool publish = false;
 	const auto status = dtape_task_credentials_locked(_dtapeTask, dserver_credential_get, 0, 0,
@@ -119,7 +120,6 @@ int DarlingServer::Process::_execStartupCredentialsLocked(const PreparedExec& se
 		dtape_exec_baseline_matches(&*selected.credentialPlan, &current,
 			dtape_task_is_tainted_locked(_dtapeTask)) &&
 		_groups == selected.credentials.supplementaryGroups;
-	dtape_task_unlock_credentials(_dtapeTask);
 	return matches ? 0 : -ESTALE;
 };
 

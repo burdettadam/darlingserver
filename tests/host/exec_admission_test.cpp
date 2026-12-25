@@ -829,7 +829,7 @@ static void standardDispositionControls() {
 		"retiring the last attempt owner releases endpoints while provenance snapshots remain");
 }
 
-int main() {
+static void admissionControls() {
 	const auto plan = ordinaryPlan();
 	using Policy = Filesystem::ExecutablePrivilegePolicy;
 	using Metadata = Filesystem::Records::Metadata;
@@ -1056,7 +1056,20 @@ int main() {
 	selected.startup->disposition = dserver_exec_startup_restricted;
 	check(process._selectedExecStartupStatusLocked(selected) == -EOPNOTSUPP,
 		"a matching standard snapshot does not satisfy restricted observer requirements");
+}
+
+static void observerControls() {
+	const auto ordinary = dtape_exec_credential_policy_ordinary;
+	const auto restricted = dtape_exec_credential_policy_trusted_set_id;
+	check(ExecObservers::retirementStatus(ordinary, false) == 0, "ordinary exec preserves observers");
+	check(ExecObservers::retirementStatus(restricted, false) == -EPROTO, "pending IPC retirement");
+	check(ExecObservers::retirementStatus(restricted, true) == 0, "predecessor IPC retirement observed");
+	check(ExecObservers::tracerStatus(ExecObservers::Requirement::ResetBeforeCredentials, true) == -EPERM,
+		"IPC retirement cannot replace tracer exclusion");
 	captureReplayControls();
+}
+
+static void descriptorControls() {
 	supervisorPairControls();
 	supervisorExit(true, 1);
 	supervisorExit(true, 2);
@@ -1064,6 +1077,17 @@ int main() {
 	supervisorExit(false);
 	supervisorPhaseControls();
 	standardDispositionControls();
+}
+
+int main(int argc, char** argv) {
+	if (argc == 1) {
+		admissionControls();
+		observerControls();
+		descriptorControls();
+	} else if (argc == 2 && !std::strcmp(argv[1], "admission")) admissionControls();
+	else if (argc == 2 && !std::strcmp(argv[1], "observers")) observerControls();
+	else if (argc == 2 && !std::strcmp(argv[1], "descriptors")) descriptorControls();
+	else return 2;
 	std::printf("PASS exec_admission %u controls (no native execution or restricted qualification)\n", checks);
 	return 0;
 }

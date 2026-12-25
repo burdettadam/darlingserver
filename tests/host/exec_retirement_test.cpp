@@ -1,6 +1,8 @@
 // Compile the same completion and cancellation bodies as the filesystem suite.
 // Synthetic owners exercise ordering only. No native or guest ID changes.
 #include "../../internal-include/darlingserver/exec-publication.hpp"
+#include "../../internal-include/darlingserver/exec-transaction.hpp"
+#include <optional>
 #include <cassert>
 #include <cerrno>
 #include <cstdint>
@@ -21,7 +23,7 @@ struct Lock {
 struct Task {
 	Lock* owner;
 	bool busy = false, locked = false;
-	int refs = 0, waits = 0, ordinary = 0, publications = 0;
+	int applied = 0, error = 0, refs = 0, waits = 0, ordinary = 0, publications = 0;
 };
 using dtape_task_t = Task;
 void dtape_task_retain(Task* t) { REQUIRE(t->owner->held); ++t->refs; }
@@ -36,6 +38,12 @@ void dtape_task_wait_for_credentials(Task* t) {
 	t->busy=false; ++t->waits;
 }
 void dtape_task_credentials_on_exec_locked(Task* t) { REQUIRE(t->locked); ++t->ordinary; }
+bool dtape_task_apply_exec_credentials_locked(Task* task, const int* plan, bool* publish) {
+	REQUIRE(*plan == 3 && task->locked && task->owner->held);
+	++task->applied;
+	*publish = !task->error;
+	return !task->error;
+}
 void dtape_task_publish_credentials(Task* t) { REQUIRE(!t->locked && !t->owner->held); ++t->publications; }
 namespace Filesystem {
 struct ProcessState { struct RetiredEntries {}; };
@@ -58,6 +66,7 @@ struct PreparedExec {
 	uint64_t attempt;
 	std::shared_ptr<Domain> blockingDomain;
 	std::shared_ptr<const ExecStandardPlan> standardPlan{};
+	std::optional<int> credentialPlan{3};
 };
 constexpr int NOTE_EXEC = 1;
 struct Process {
@@ -74,13 +83,12 @@ struct Process {
 	bool _publicationAcceptedLocked() const { return !_execPublication; }
 	std::shared_ptr<PreparedExec> _activeSelectedExec, _pendingSelectedExec;
 	std::unordered_map<uint64_t,std::shared_ptr<const Filesystem::ReadableObject>> _pendingExecAttempts;
-	int error=0, applied=0, retired=0, notifications=0;
+	int error=0, retired=0, notifications=0;
 	uint64_t eternalID() const { return 7; }
 	bool _hasSelectedStartupFilesystemLocked() { return selected; }
-	int _selectedExecCompletionStatusLocked(uint64_t) { return 0; }
-	int _applySelectedExecCredentialsLocked(uint64_t id, bool& publish) {
-		REQUIRE(id==3 && task.locked && _rwlock.held);
-		++applied; publish=true; return error;
+	int _selectedExecCompletionStatusLocked(uint64_t id) {
+		REQUIRE(id == 3 && _rwlock.held);
+		return task.locked ? error : 0;
 	}
 	void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries&) {
 		REQUIRE(task.locked && _rwlock.held); ++retired;
@@ -96,7 +104,42 @@ struct Process {
 }
 using namespace DarlingServer;
 #include PROCESS_FILESYSTEM_LIFECYCLE
+static void transactionControls() {
+	Lock lock;
+	Task task{&lock};
+	auto session = std::make_shared<Filesystem::ProcessState>();
+	auto selected = std::make_shared<PreparedExec>(PreparedExec{3, std::make_shared<Domain>()});
+	auto plan = std::make_shared<ExecStandardPlan>(ExecStandardPlan{&lock, -ESTALE});
+	selected->standardPlan = plan;
+	ExecTransaction<Filesystem::ProcessState, PreparedExec, ExecStandardPlan> tx;
+	bool publish = true;
+	int retired = 0;
+	auto commit = [&] {
+		std::lock_guard guard(lock);
+		return tx.commit(&task, true, publish, [&] { REQUIRE(task.locked); return 0; },
+			[&] { REQUIRE(task.locked); ++retired; });
+	};
+	REQUIRE(commit() == -ESTALE && !publish && !task.ordinary);
+	REQUIRE(tx.admission(true, {}, selected) == -ESTALE);
+	REQUIRE(tx.pin(session, selected) == 0 && tx.pin(session, selected) == -ESTALE);
+	REQUIRE(tx.verifySources() == -ESTALE && commit() == -ESTALE);
+	plan->error = 0;
+	REQUIRE(tx.verifySources() == 0);
+	REQUIRE(tx.admission(true, std::make_shared<Filesystem::ProcessState>(), selected) == -ESTALE);
+	REQUIRE(tx.admission(true, session, std::make_shared<PreparedExec>(*selected)) == -ESTALE);
+	selected->standardPlan.reset();
+	REQUIRE(tx.admission(true, session, selected) == -ESTALE);
+	selected->standardPlan = plan;
+	REQUIRE(tx.admission(true, session, selected) == 0);
+	selected->credentialPlan.reset();
+	REQUIRE(commit() == -ESTALE && !task.locked && !task.ordinary && !retired);
+	selected->credentialPlan = 3;
+	REQUIRE(commit() == 0 && publish && retired == 1 && !task.locked);
+	REQUIRE(commit() == -ESTALE && !publish && retired == 1 && task.applied == 1);
+}
+
 int main() {
+	transactionControls();
 	for (bool selected : {false,true}) {
 		Process p;
 		p.selected=selected;
@@ -112,7 +155,7 @@ int main() {
 		if (selected) {
 			auto plan = std::make_shared<ExecStandardPlan>(ExecStandardPlan{&p._rwlock, -ESTALE});
 			p._activeSelectedExec->standardPlan = plan;
-			REQUIRE(p.completeExecReplacement(7,3)==-ESTALE && !p.task.refs && !p.applied);
+			REQUIRE(p.completeExecReplacement(7,3)==-ESTALE && !p.task.refs && !p.task.applied);
 			REQUIRE(p._execReplacementReady && !p.retired && !p.notifications && !domain->cancellations);
 			plan->error = 0;
 			REQUIRE(p.completeExecReplacement(7,3)==-EAGAIN && !p.task.waits);
@@ -120,7 +163,12 @@ int main() {
 			REQUIRE(p.completeExecReplacement(7,3)==-ESTALE && !p.task.locked);
 			REQUIRE(p._activeExecImage && p._activeSelectedExec && p._execReplacementReady);
 			REQUIRE(!p.task.publications && !p.retired && !p.notifications && !domain->cancellations);
+			REQUIRE(!p.task.applied);
 			p.error=0;
+			p.task.error=-ESTALE;
+			REQUIRE(p.completeExecReplacement(7,3)==-ESTALE && !p.task.locked && p.task.applied==1);
+			REQUIRE(!p.task.publications && !p.retired && !p.notifications && !domain->cancellations);
+			p.task.error=0;
 		}
 		REQUIRE(p.completeExecReplacement(7,3)==0 && p.retired==1 && p.notifications==1);
 		REQUIRE(!p._execReplacementReady && !p._activeExecImage && !p._activeSelectedExec);
