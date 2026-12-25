@@ -67,18 +67,28 @@ dserver_host_test(credential_transition SOURCES ${host}/credential_transition_te
 target_include_directories(dserver_credential_transition_test PRIVATE ${root}/duct-tape/src ${root}/duct-tape/include ${root}/include)
 target_compile_options(dserver_credential_transition_test PRIVATE -std=gnu11)
 
+# Only this opt-in candidate shares identical separately built test objects.
+# Do not share the fixtures whose defines or stub include order differ.
+option(DSERVER_CREDENTIAL_FORK_TEST_OBJECT_REUSE "Share identical credential and call/fork host-test objects" OFF)
+set(credential_common ${root}/duct-tape/src/task-credentials.c)
+if (DSERVER_CREDENTIAL_FORK_TEST_OBJECT_REUSE)
+	add_library(dserver_credential_common_object OBJECT ${credential_common})
+	target_compile_options(dserver_credential_common_object PRIVATE -pthread -std=gnu11)
+	target_include_directories(dserver_credential_common_object BEFORE PRIVATE ${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
+	set(credential_common $<TARGET_OBJECTS:dserver_credential_common_object>)
+endif()
 # Process credential state with the real implementation and a pthread task lock.
-dserver_host_test(exec_backend SOURCES ${host}/exec_backend_test.cpp ${root}/duct-tape/src/task-credentials.c)
+dserver_host_test(exec_backend SOURCES ${host}/exec_backend_test.cpp ${credential_common})
 target_include_directories(dserver_exec_backend_test BEFORE PRIVATE
 	${host}/credentials-stubs ${root}/duct-tape/include ${root}/include ${root}/internal-include)
 target_compile_options(dserver_exec_backend_test PRIVATE $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
 
-dserver_host_test(task_credentials SOURCES ${host}/task_credentials_test.c ${root}/duct-tape/src/task-credentials.c)
+dserver_host_test(task_credentials SOURCES ${host}/task_credentials_test.c ${credential_common})
 target_include_directories(dserver_task_credentials_test BEFORE PRIVATE ${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
 target_compile_options(dserver_task_credentials_test PRIVATE -std=gnu11)
 
 add_test(NAME darlingserver_credential_operations COMMAND dserver_task_credentials_test operations)
-dserver_host_test(credential_pairs SOURCES ${host}/credential_pairs_test.c ${root}/duct-tape/src/task-credentials.c)
+dserver_host_test(credential_pairs SOURCES ${host}/credential_pairs_test.c ${credential_common})
 target_include_directories(dserver_credential_pairs_test BEFORE PRIVATE ${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
 target_compile_options(dserver_credential_pairs_test PRIVATE -std=gnu11)
 set_tests_properties(darlingserver_credential_pairs PROPERTIES TIMEOUT 25)
@@ -105,8 +115,15 @@ target_compile_options(dserver_proc_credential_readers_test PRIVATE -std=gnu11)
 set_tests_properties(darlingserver_proc_credential_readers PROPERTIES TIMEOUT 15)
 
 # Fork reservation foundation: real pipe/SCM_RIGHTS lifetime and coherent capture.
-dserver_host_test(fork_reservation SOURCES ${host}/fork_reservation_test.cpp ${root}/src/fork-reservation.cpp
-	${root}/src/utility.cpp ${root}/src/message.cpp ${host}/log_stub.cpp)
+set(fork_common ${root}/src/fork-reservation.cpp ${root}/src/utility.cpp)
+if (DSERVER_CREDENTIAL_FORK_TEST_OBJECT_REUSE)
+	add_library(dserver_fork_common_objects OBJECT ${fork_common})
+	target_compile_options(dserver_fork_common_objects PRIVATE -pthread $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
+	target_include_directories(dserver_fork_common_objects BEFORE PRIVATE ${host}/fork-stubs ${host}/credentials-stubs ${root}/duct-tape/include)
+	set(fork_common $<TARGET_OBJECTS:dserver_fork_common_objects>)
+endif()
+dserver_host_test(fork_reservation SOURCES ${host}/fork_reservation_test.cpp ${fork_common}
+	${root}/src/message.cpp ${host}/log_stub.cpp)
 target_include_directories(dserver_fork_reservation_test BEFORE PRIVATE ${host}/fork-stubs ${host}/credentials-stubs ${root}/duct-tape/include)
 if(DARLING_TEST_FORK_BIRTH)
 	dserver_host_test(native_fork_birth SOURCES ${host}/native_fork_birth_test.cpp ${root}/src/native-fork-birth.cpp)
@@ -115,7 +132,7 @@ if(DARLING_TEST_FORK_BIRTH)
 	set_tests_properties(darlingserver_native_fork_birth PROPERTIES TIMEOUT 45)
 endif()
 dserver_host_test(ordinary_fork SOURCES ${host}/ordinary_fork_test.cpp)
-dserver_host_test(fork_completion SOURCES ${host}/fork_completion_test.cpp ${root}/src/fork-reservation.cpp ${root}/src/utility.cpp)
+dserver_host_test(fork_completion SOURCES ${host}/fork_completion_test.cpp ${fork_common})
 target_include_directories(dserver_fork_completion_test BEFORE PRIVATE ${host}/fork-stubs ${host}/credentials-stubs ${root}/duct-tape/include)
 dserver_host_test(inert_pipe SOURCES ${host}/inert_pipe_test.cpp ${root}/src/utility.cpp)
 set_tests_properties(darlingserver_inert_pipe PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
@@ -129,7 +146,7 @@ set_tests_properties(darlingserver_fork_reservation darlingserver_fork_completio
 # Standalone opt-in; integration enables this token-coherence contract as a required gate.
 option(DSERVER_TEST_CREDENTIAL_TOKEN_ACTIVATION "Test required credential-token coherence contract" OFF)
 if (DSERVER_TEST_CREDENTIAL_TOKEN_ACTIVATION)
-	dserver_host_test(task_credential_tokens SOURCES ${host}/task_credential_tokens_test.c ${root}/duct-tape/src/task-credentials.c)
+	dserver_host_test(task_credential_tokens SOURCES ${host}/task_credential_tokens_test.c ${credential_common})
 	target_include_directories(dserver_task_credential_tokens_test BEFORE PRIVATE ${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
 	target_compile_options(dserver_task_credential_tokens_test PRIVATE -std=gnu11)
 endif()
@@ -495,8 +512,23 @@ add_custom_target(dserver_test_rpc DEPENDS ${gen}/rpc/include/darlingserver/rpc.
 	${gen}/rpc/internal-include/darlingserver/rpc.internal.h ${gen}/rpc/src/rpc.c)
 add_dependencies(dserver_process_credentials_test dserver_test_rpc)
 
+set(call_utility ${root}/src/utility.cpp)
+if (DSERVER_CREDENTIAL_FORK_TEST_OBJECT_REUSE)
+	add_library(dserver_call_utility_object OBJECT ${call_utility})
+	target_compile_options(dserver_call_utility_object PRIVATE -pthread $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
+	target_include_directories(dserver_call_utility_object PRIVATE ${host})
+	target_compile_definitions(dserver_call_utility_object PRIVATE CALL_FROM_MESSAGE_INC="${gen}/call.inc")
+	add_dependencies(dserver_call_utility_object dserver_test_call_inc)
+	set(call_utility $<TARGET_OBJECTS:dserver_call_utility_object>)
+endif()
 foreach(topic call_peer_uid call_pid_order call_push_reply_pipe call_thread_owner call_fork_checkin call_sigprocess_legacy call_refused_pending call_body_validation)
-	dserver_host_test(${topic} SOURCES ${host}/${topic}_test.cpp ${root}/src/utility.cpp)
+	# Those two callers have additional compile definitions; keep their
+	# utility translation units independent with their original flags.
+	set(topic_utility ${call_utility})
+	if(topic STREQUAL "call_thread_owner" OR topic STREQUAL "call_fork_checkin")
+		set(topic_utility ${root}/src/utility.cpp)
+	endif()
+	dserver_host_test(${topic} SOURCES ${host}/${topic}_test.cpp ${topic_utility})
 	target_include_directories(dserver_${topic}_test PRIVATE ${host})
 	target_compile_definitions(dserver_${topic}_test PRIVATE CALL_FROM_MESSAGE_INC="${gen}/call.inc")
 	add_dependencies(dserver_${topic}_test dserver_test_call_inc)
