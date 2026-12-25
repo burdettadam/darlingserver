@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The parent observes its own unprivileged child through one real pidfd.
 #include <darlingserver/exec-supervisor.hpp>
+#include <darlingserver/native-null.hpp>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <cstdlib>
@@ -36,7 +37,28 @@ static void child(int socket, int source) {
 	_exit(7);
 }
 
+namespace DarlingServer {
+class NativeNullFixture {
+public:
+	static void isolatedRepairs() {
+		std::shared_ptr<const NativeNull> resource;
+		REQUIRE(NativeNull::capture(resource) == 0);
+		FD first, second, later;
+		REQUIRE(resource->duplicate(first) == 0 && resource->duplicate(second) == 0);
+		REQUIRE(resource->duplicate(second) == -EBUSY);
+		int flags = fcntl(second.fd(), F_GETFL);
+		REQUIRE(flags >= 0 && !(flags & O_NONBLOCK));
+		REQUIRE(fcntl(first.fd(), F_SETFL, flags | O_NONBLOCK) == 0);
+		REQUIRE((fcntl(first.fd(), F_GETFL) & O_NONBLOCK) != 0);
+		REQUIRE(fcntl(second.fd(), F_GETFL) == flags);
+		REQUIRE(resource->duplicate(later) == 0 && fcntl(later.fd(), F_GETFL) == flags);
+		REQUIRE(later.fd() >= 3 && fcntl(later.fd(), F_GETFD) == FD_CLOEXEC);
+	}
+};
+}
+
 int main() {
+	NativeNullFixture::isolatedRepairs();
 	alarm(15);
 	int sockets[2];
 	REQUIRE(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) == 0);
@@ -64,24 +86,29 @@ int main() {
 		!observation->matches(subject, 8, 2) &&
 		!observation->matches(std::make_shared<FD>(dup(subject->fd())), 7, 2));
 	std::shared_ptr<const Plan> none;
-	REQUIRE(observation->verify(none) == 0);
+	ExecActivation activation;
+	auto image = std::make_shared<BlockingCancellationDomain>();
+	auto attempt = std::make_shared<BlockingCancellationDomain>();
+	REQUIRE(observation->verify(activation, none) == -ESTALE);
+	REQUIRE(activation.begin(observation, image, attempt) == 0);
+	REQUIRE(observation->verify(activation, none) == 0);
 	exchange('A');
-	REQUIRE(observation->verify(none) == -ESTALE);
+	REQUIRE(observation->verify(activation, none) == -ESTALE);
 	std::shared_ptr<const Plan> repair = std::make_shared<Plan>(Plan{source.fd()});
-	REQUIRE(observation->verify(repair) == 0);
+	REQUIRE(observation->verify(activation, repair) == 0);
 	FD another(open("/dev/null", O_RDWR | O_CLOEXEC));
 	repair = std::make_shared<Plan>(Plan{another.fd()});
-	REQUIRE(observation->verify(repair) == -ESTALE);
+	REQUIRE(observation->verify(activation, repair) == -ESTALE);
 	exchange('C');
-	REQUIRE(observation->verify(none) == 0);
+	REQUIRE(observation->verify(activation, none) == 0);
 	exchange('F');
-	REQUIRE(observation->verify(none) == -ESTALE);
-	REQUIRE(fcntl(source.fd(), F_SETFL, 0) == 0 && observation->verify(none) == 0);
+	REQUIRE(observation->verify(activation, none) == -ESTALE);
+	REQUIRE(fcntl(source.fd(), F_SETFL, 0) == 0 && observation->verify(activation, none) == 0);
 	exchange('S');
-	REQUIRE(observation->verify(none) == -ESTALE);
+	REQUIRE(observation->verify(activation, none) == -ESTALE);
 	REQUIRE(write(channel.fd(), "Q", 1) == 1);
 	int status;
 	REQUIRE(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
-	REQUIRE(observation->verify(none) == -ESRCH);
+	REQUIRE(observation->verify(activation, none) == -ESRCH);
 	REQUIRE(!observation->matches(subject, 7, 2));
 }

@@ -4,6 +4,7 @@
 
 #include <darlingserver/utility.hpp>
 #include <cerrno>
+#include <cstdio>
 #include <fcntl.h>
 #include <memory>
 #include <new>
@@ -18,7 +19,7 @@ class NativeNullFixture;
 
 // A fixed native startup resource, not a managed pathname or a guest device
 // importer. Only the trusted startup producer can capture it. The retained
-// descriptor supplies later duplicates without reopening a native pathname.
+// descriptor pins the node for independent per-slot open descriptions.
 class NativeNull final {
 	friend class StartupComposefsChild;
 	friend class NativeNullFixture;
@@ -48,10 +49,9 @@ class NativeNull final {
 		return 0;
 	}
 
-	static int capture(std::shared_ptr<const NativeNull>& output) {
-		if (output) return -EBUSY;
+	static int openPrivate(const char* path, int extra, FD& output, struct stat& metadata) noexcept {
 		int descriptor;
-		do { descriptor = open("/dev/null", O_RDWR | O_CLOEXEC | O_NOFOLLOW); } while (descriptor < 0 && errno == EINTR);
+		do { descriptor = open(path, O_RDWR | O_CLOEXEC | O_NOCTTY | extra); } while (descriptor < 0 && errno == EINTR);
 		if (descriptor < 0) return -errno;
 		FD source(descriptor);
 		if (descriptor < 3) {
@@ -59,8 +59,16 @@ class NativeNull final {
 			if (descriptor < 0) return -errno;
 			source = FD(descriptor);
 		}
-		struct stat metadata{};
 		if (int error = inspect(source.fd(), metadata)) return error;
+		output = std::move(source);
+		return 0;
+	}
+
+	static int capture(std::shared_ptr<const NativeNull>& output) {
+		if (output) return -EBUSY;
+		FD source;
+		struct stat metadata{};
+		if (int error = openPrivate("/dev/null", O_NOFOLLOW, source, metadata)) return error;
 		try {
 			auto captured = std::shared_ptr<const NativeNull>(new NativeNull(std::move(source), metadata));
 			output = std::move(captured);
@@ -76,10 +84,18 @@ public:
 	// slot, and refusal preserves both the owner and an existing output.
 	int duplicate(FD& output) const noexcept {
 		if (output.fd() != -1) return -EBUSY;
-		int descriptor;
-		do { descriptor = fcntl(_descriptor.fd(), F_DUPFD_CLOEXEC, 3); } while (descriptor < 0 && errno == EINTR);
-		if (descriptor < 0) return -errno;
-		output = FD(descriptor);
+		// dup would let one recipient change F_SETFL for every other
+		// repair, including future attempts. Reopen the server's pinned
+		// reference and verify the device before issuing the new description.
+		char path[64];
+		int length = std::snprintf(path, sizeof(path), "/proc/self/fd/%d", _descriptor.fd());
+		if (length < 0 || static_cast<size_t>(length) >= sizeof(path)) return -EINVAL;
+		FD source;
+		struct stat metadata{};
+		if (int error = openPrivate(path, 0, source, metadata)) return error;
+		if (metadata.st_dev != _device || metadata.st_ino != _inode || metadata.st_rdev != _specialDevice)
+			return -ESTALE;
+		output = std::move(source);
 		return 0;
 	}
 

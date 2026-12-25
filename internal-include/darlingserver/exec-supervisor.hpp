@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/utility.hpp>
+#include <darlingserver/exec-activation.hpp>
 #include <darlingserver/process-lifetime.hpp>
 #include <darlingserver/native-standard-descriptors.h>
 #include <array>
@@ -42,6 +43,8 @@ class ExecSupervisor final {
 #endif
 	}
 public:
+	ExecActivation::Gate gate;
+
 	static int capture(const std::shared_ptr<FD>& process, uint64_t identity, uint64_t attempt,
 		std::shared_ptr<const ExecSupervisor>& output) {
 		if (output) return -EBUSY;
@@ -65,7 +68,8 @@ public:
 	// cannot identify an open description. A repaired slot must additionally
 	// match the alias retained by the independently authorized plan.
 	template<class Plan>
-	int verify(const std::shared_ptr<const Plan>& plan) const noexcept {
+	int verify(const ExecActivation& activation, const std::shared_ptr<const Plan>& plan) const noexcept {
+		if (!activation.owns(gate)) return -ESTALE;
 		std::array<FD,3> current;
 		std::array<int,3> flags{};
 		if (int error = sample(current, flags)) return error;

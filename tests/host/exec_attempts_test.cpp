@@ -252,6 +252,7 @@ struct Process;
 // Ordinary lifecycle controls have no selected memory transport. Keep that
 // boundary explicit when compiling the production replacement body here.
 struct ExecSupervisor {
+    ExecActivation::Gate gate;
     static inline int failure = 0;
     static int capture(const std::shared_ptr<FD>&, uint64_t, uint64_t,
             std::shared_ptr<const ExecSupervisor>& output) {
@@ -261,7 +262,8 @@ struct ExecSupervisor {
         return 0;
     }
     bool matches(const std::shared_ptr<FD>&, uint64_t, uint64_t) const { return true; }
-    template<class T> int verify(const T&) const {
+    template<class T> int verify(const ExecActivation& activation, const T&) const {
+        if (!activation.owns(gate)) std::abort();
         if (processLockDepth || threadLockDepth) std::abort();
         return failure;
     }

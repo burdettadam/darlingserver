@@ -68,7 +68,8 @@ struct ExecStandardPlan {
 	}
 };
 struct Supervisor {
-	int verify(const std::shared_ptr<const ExecStandardPlan>& plan) const { return plan ? plan->verifySourceFlags() : 0; }
+	ExecActivation::Gate gate;
+	int verify(const ExecActivation& activation, const std::shared_ptr<const ExecStandardPlan>& plan) const { REQUIRE(activation.owns(gate)); return plan ? plan->verifySourceFlags() : 0; }
 };
 struct PreparedExec {
 	uint64_t attempt;
@@ -197,6 +198,9 @@ static void sessionlessSources() {
 	native->blockingDomain->finishEnrolled();
 	REQUIRE(tx.admit(false, {}, native, publication, image) == 0 && tx.needsVerification());
 	REQUIRE(tx.admit(false, {}, native, publication, std::make_shared<Domain>()) == -ESTALE);
+	ExecActivation rival;
+	auto otherImage = std::make_shared<Domain>(), otherAttempt = std::make_shared<Domain>();
+	REQUIRE(rival.begin(supervisor, otherImage, otherAttempt) == -EBUSY);
 	REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Busy && !image->trySealIdle());
 	REQUIRE(native->blockingDomain->tryEnroll() == BlockingWorkAdmission::Busy);
 	REQUIRE(tx.verifySources() == -ESTALE && tx.needsVerification());
@@ -220,6 +224,7 @@ static void sessionlessSources() {
 	}) == 0);
 	REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Busy);
 	tx.finishPublication();
+	REQUIRE(rival.begin(supervisor, otherImage, otherAttempt) == -ESTALE);
 	REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Accepted);
 	child->finishEnrolled();
 	REQUIRE(image->trySealIdle());
