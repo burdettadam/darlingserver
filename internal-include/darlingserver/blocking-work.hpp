@@ -11,6 +11,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -93,6 +94,7 @@ struct BlockingWorkProvenance {
 
 enum class BlockingWorkAdmission : uint8_t {
 	Accepted,
+	Busy,
 	Sealed,
 	Exhausted,
 };
@@ -115,7 +117,8 @@ struct BlockingWorkActivity {
 // canceling its sibling phases when only that phase has retired.
 class BlockingCancellationDomain {
 	static constexpr uint64_t _sealedBit = uint64_t{1} << 63;
-	static constexpr uint64_t _countMask = _sealedBit - 1;
+	static constexpr uint64_t _pausedBit = uint64_t{1} << 62;
+	static constexpr uint64_t _countMask = _pausedBit - 1;
 	std::atomic<uint32_t> _reasons{0};
 	mutable std::atomic<uint64_t> _activity{0};
 	const std::shared_ptr<const BlockingCancellationDomain> _parent;
@@ -144,6 +147,7 @@ public:
 		auto value = _activity.load(std::memory_order_acquire);
 		BlockingWorkAdmission result;
 		for (;;) {
+			if (value & _pausedBit) { result = BlockingWorkAdmission::Busy; break; }
 			if (value & _sealedBit) { result = BlockingWorkAdmission::Sealed; break; }
 			if (value == _countMask) { result = BlockingWorkAdmission::Exhausted; break; }
 			if (_activity.compare_exchange_weak(value, value + 1,
@@ -157,7 +161,7 @@ public:
 		// and capture destruction never decrement an accepted callback count.
 		auto value = _activity.load(std::memory_order_acquire);
 		for (;;) {
-			if (!value || (value & _sealedBit)) std::terminate();
+			if (!value || (value & (_sealedBit | _pausedBit))) std::terminate();
 			if (_activity.compare_exchange_weak(value, value - 1,
 				std::memory_order_acq_rel, std::memory_order_acquire)) break;
 		}
@@ -167,6 +171,35 @@ public:
 		auto value = _activity.load(std::memory_order_acquire);
 		return {value & _countMask, (value & _sealedBit) != 0};
 	}
+	// Temporary, exclusive admission barrier. A holder can never reopen
+	// a permanent seal. Ancestor reservations make descendant races visible.
+	class Pause final {
+		std::shared_ptr<const BlockingCancellationDomain> _owner;
+	public:
+		Pause() = default;
+		Pause(const Pause&) = delete;
+		Pause& operator=(const Pause&) = delete;
+		~Pause() { release(); }
+		bool acquire(const std::shared_ptr<const BlockingCancellationDomain>& domain) noexcept {
+			if (_owner || !domain) return false;
+			uint64_t idle = 0;
+			if (!domain->_activity.compare_exchange_strong(idle, _pausedBit,
+				std::memory_order_acq_rel, std::memory_order_acquire)) return false;
+			_owner = domain;
+			return true;
+		}
+		bool holds(const std::shared_ptr<const BlockingCancellationDomain>& domain) const noexcept {
+			return _owner && _owner == domain && !_owner.owner_before(domain) && !domain.owner_before(_owner);
+		}
+		void release() noexcept {
+			if (!_owner) return;
+			uint64_t paused = _pausedBit;
+			if (!_owner->_activity.compare_exchange_strong(paused, 0,
+				std::memory_order_acq_rel, std::memory_order_acquire)) std::terminate();
+			_owner.reset();
+		}
+	};
+
 	bool trySealIdle() const noexcept {
 		// The sole transition to a permanent local seal shares the admission
 		// atomic. Observing zero alone never prevents another enrollment.
@@ -315,6 +348,8 @@ public:
 		if (!_work) throw std::logic_error("Blocking submission owner has been consumed");
 		switch (_admission) {
 			case BlockingWorkAdmission::Accepted: return BlockingCompletion(std::move(_work));
+			case BlockingWorkAdmission::Busy:
+				throw std::system_error(std::make_error_code(std::errc::device_or_resource_busy));
 			case BlockingWorkAdmission::Sealed:
 				throw std::logic_error("Blocking work domain is permanently sealed");
 			case BlockingWorkAdmission::Exhausted:

@@ -37,7 +37,7 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 			const bool selected = _hasSelectedStartupFilesystemLocked();
 			if (selected != bool(_activeSelectedExec) || bool(_execPublication) != bool(_publishedExec)) return -ESTALE;
 			if (int error = transaction.admit(selected, _developmentFilesystem,
-					selected ? _activeSelectedExec : _publishedExec, _execPublication))
+					selected ? _activeSelectedExec : _publishedExec, _execPublication, _blockingImageLifetime))
 				return error;
 			if (selected &&
 				(!_imageMemory || !_imageMemory->matches(processIdentity, _execImageSequence) ||
@@ -61,13 +61,9 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 				return _execCompletionStatusLocked(attempt);
 			}, [&] {
 				if (retiredFilesystem) _completeDevelopmentFilesystemExecLocked(*retiredFilesystem);
-				_activeExecAttempt = 0;
-				retiredImage = std::move(_activeExecImage);
-				_execPublication.reset();
-				retiredSelected = std::move(selected ? _activeSelectedExec : _publishedExec);
+				// A second completion must not replay this committed transition.
+				// Keep the active attempt and tracer guards through token publication.
 				_execReplacementReady = false;
-				if (retiredSelected)
-					retiredSelected->blockingDomain->requestCancellation(BlockingCancellationReason::AttemptRetired);
 			});
 			// Only ordinary callers may wait with retirement owners on this stack.
 			if (error == -EAGAIN && transaction.canWait()) {
@@ -76,8 +72,21 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 				continue;
 			}
 			if (error) return error;
+			if (publish) {
+				lock.unlock();
+				dtape_task_publish_credentials(task.get());
+				lock.lock();
+				if (_dead || _dtapeTask != task.get()) return -ESRCH;
+				if (_activeExecAttempt != attempt || _execReplacementReady) return -ESTALE;
+			}
+			_activeExecAttempt = 0;
+			retiredImage = std::move(_activeExecImage);
+			_execPublication.reset();
+			retiredSelected = std::move(selected ? _activeSelectedExec : _publishedExec);
+			if (retiredSelected)
+				retiredSelected->blockingDomain->requestCancellation(BlockingCancellationReason::AttemptRetired);
+			transaction.finishPublication();
 		}
-		if (publish) dtape_task_publish_credentials(task.get());
 		_notifyListeningKqchannels(NOTE_EXEC, 0, attempt);
 		return 0;
 	}

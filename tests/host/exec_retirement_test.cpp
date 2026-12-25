@@ -8,13 +8,13 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <cstdlib>
 #define REQUIRE(expr) do { if (!(expr)) std::abort(); } while (0)
 namespace DarlingServer {
 enum class NativeWorkStop { None, TimedOut };
 struct NativeWorkOutcome { int error; NativeWorkStop stop; };
-enum class BlockingCancellationReason { AttemptRetired };
 struct Lock {
 	bool held = false;
 	void lock() { REQUIRE(!held); held = true; }
@@ -44,13 +44,18 @@ bool dtape_task_apply_exec_credentials_locked(Task* task, const int* plan, bool*
 	*publish = !task->error;
 	return !task->error;
 }
-void dtape_task_publish_credentials(Task* t) { REQUIRE(!t->locked && !t->owner->held); ++t->publications; }
+static std::function<void()> duringPublication;
+void dtape_task_publish_credentials(Task* t) {
+	REQUIRE(!t->locked && !t->owner->held);
+	if (duringPublication) duringPublication();
+	++t->publications;
+}
 namespace Filesystem {
 struct ProcessState { struct RetiredEntries {}; };
 struct ReadableObject { Lock* owner; ~ReadableObject() { REQUIRE(!owner->held); } };
 }
 struct Memory { bool matches(uint64_t id, uint64_t seq) { return id==7 && seq==3; } };
-struct Domain {
+struct Domain : BlockingCancellationDomain {
 	int cancellations = 0;
 	void requestCancellation(BlockingCancellationReason) { ++cancellations; }
 };
@@ -76,6 +81,7 @@ constexpr int NOTE_EXEC = 1;
 struct Process {
 	using ExecAttemptID = uint64_t;
 	Lock _rwlock;
+	std::shared_ptr<BlockingCancellationDomain> _blockingImageLifetime = std::make_shared<BlockingCancellationDomain>();
 	Task task{&_rwlock};
 	Task* _dtapeTask = &task;
 	bool _dead=false, _execReplacementReady=true, selected=false;
@@ -171,6 +177,8 @@ static void publicationControls() {
 
 static void sessionlessSources() {
 	Lock lock;
+	auto image = std::make_shared<BlockingCancellationDomain>();
+	auto child = std::make_shared<BlockingCancellationDomain>(image);
 	Task task{&lock};
 	auto publication = std::make_shared<const ExecPublication>();
 	auto native = std::make_shared<PreparedExec>(PreparedExec{3, std::make_shared<Domain>()});
@@ -179,24 +187,115 @@ static void sessionlessSources() {
 	auto supervisor = std::make_shared<Supervisor>();
 	native->supervisor = supervisor;
 	ExecTransaction<Filesystem::ProcessState, PreparedExec, ExecStandardPlan> tx;
-	REQUIRE(tx.admit(false, {}, native, publication) == 0 && tx.needsVerification());
+	REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Accepted);
+	REQUIRE(tx.admit(false, {}, native, publication, image) == -EBUSY);
+	child->finishEnrolled();
+	REQUIRE(native->blockingDomain->tryEnroll() == BlockingWorkAdmission::Accepted);
+	REQUIRE(tx.admit(false, {}, native, publication, image) == -EBUSY);
+	REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Accepted);
+	child->finishEnrolled();
+	native->blockingDomain->finishEnrolled();
+	REQUIRE(tx.admit(false, {}, native, publication, image) == 0 && tx.needsVerification());
+	REQUIRE(tx.admit(false, {}, native, publication, std::make_shared<Domain>()) == -ESTALE);
+	REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Busy && !image->trySealIdle());
+	REQUIRE(native->blockingDomain->tryEnroll() == BlockingWorkAdmission::Busy);
 	REQUIRE(tx.verifySources() == -ESTALE && tx.needsVerification());
 	plan->error = 0;
 	REQUIRE(tx.verifySources() == 0 && !tx.needsVerification());
 	native->supervisor = std::make_shared<Supervisor>();
-	REQUIRE(tx.admit(false, {}, native, publication) == -ESTALE);
+	REQUIRE(tx.admit(false, {}, native, publication, image) == -ESTALE);
 	native->supervisor = supervisor;
-	REQUIRE(tx.admit(false, {}, native, publication) == 0);
+	REQUIRE(tx.admit(false, {}, native, publication, image) == 0);
 	std::lock_guard guard(lock);
 	bool publish = false;
 	int retired = 0;
 	REQUIRE(tx.commit(&task, publish, [] { return -EPERM; }, [] { std::abort(); }) == -EPERM);
 	REQUIRE(!publish && !task.applied && !task.ordinary);
-	REQUIRE(tx.commit(&task, publish, [] { return 0; }, [&] { ++retired; }) == 0);
+	REQUIRE(tx.commit(&task, publish, [&] {
+		REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Busy);
+		return 0;
+	}, [&] {
+		REQUIRE(native->blockingDomain->tryEnroll() == BlockingWorkAdmission::Busy);
+		++retired;
+	}) == 0);
+	REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Busy);
+	tx.finishPublication();
+	REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Accepted);
+	child->finishEnrolled();
+	REQUIRE(image->trySealIdle());
+	tx.finishPublication();
+	REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Sealed);
 	REQUIRE(publish && task.applied == 1 && !task.ordinary && retired == 1);
 }
 
+static void concurrentEnrollment() {
+	auto image = std::make_shared<BlockingCancellationDomain>();
+	auto branch = std::make_shared<BlockingCancellationDomain>(image);
+	auto child = std::make_shared<BlockingCancellationDomain>(branch);
+	std::atomic<bool> stop{false}, active{false}, exclusive{false};
+	std::atomic<unsigned> accepted{0}, busy{0};
+	std::thread observer([&] {
+		while (!stop.load()) {
+			auto result = child->tryEnroll();
+			if (result == BlockingWorkAdmission::Busy) {
+				++busy;
+				continue;
+			}
+			REQUIRE(result == BlockingWorkAdmission::Accepted);
+			active = true;
+			REQUIRE(!exclusive.load());
+			++accepted;
+			active = false;
+			child->finishEnrolled();
+		}
+	});
+	while (!accepted.load()) std::this_thread::yield();
+	for (unsigned i = 0; i < 500; ++i) {
+		BlockingCancellationDomain::Pause pause;
+		while (!pause.acquire(image)) std::this_thread::yield();
+		exclusive = true;
+		REQUIRE(!active.load() && !image->trySealIdle());
+		if (!i) while (!busy.load()) std::this_thread::yield();
+		exclusive = false;
+	}
+	stop = true;
+	observer.join();
+	REQUIRE(image->trySealIdle() && !branch->activity().outstanding && !child->activity().outstanding);
+	BlockingCancellationDomain::Pause late;
+	REQUIRE(!late.acquire(image) && child->tryEnroll() == BlockingWorkAdmission::Sealed);
+}
+
+static void publicationExclusion() {
+	Process p;
+	p.selected = true;
+	auto domain = std::make_shared<Domain>();
+	auto prepared = std::make_shared<PreparedExec>(PreparedExec{3, domain});
+	prepared->supervisor = std::make_shared<Supervisor>();
+	prepared->standardPlan = std::make_shared<ExecStandardPlan>(ExecStandardPlan{&p._rwlock});
+	p._activeSelectedExec = prepared;
+	p.task.busy = true;
+	REQUIRE(p.completeExecReplacement(7, 3) == -EAGAIN);
+	REQUIRE(domain->tryEnroll() == BlockingWorkAdmission::Accepted);
+	domain->finishEnrolled();
+	p.task.busy = false;
+	unsigned calls = 0;
+	duringPublication = [&] {
+		++calls;
+		REQUIRE(p._activeExecAttempt == 3 && !p._execReplacementReady && p._activeSelectedExec == prepared);
+		REQUIRE(p.completeExecReplacement(7, 3) == -EBUSY && p.cancelExecCheckout(7, 3) == -EBUSY);
+		REQUIRE(p._blockingImageLifetime->tryEnroll() == BlockingWorkAdmission::Busy);
+		REQUIRE(domain->tryEnroll() == BlockingWorkAdmission::Busy);
+		REQUIRE(!domain->cancellations && !p.notifications);
+	};
+	REQUIRE(p.completeExecReplacement(7, 3) == 0);
+	duringPublication = {};
+	REQUIRE(calls == 1 && p.notifications == 1 && domain->cancellations == 1);
+	REQUIRE(p._blockingImageLifetime->tryEnroll() == BlockingWorkAdmission::Accepted);
+	p._blockingImageLifetime->finishEnrolled();
+}
 int main() {
+	concurrentEnrollment();
+	publicationExclusion();
 	sessionlessSources();
 	publicationControls();
 	transactionControls();

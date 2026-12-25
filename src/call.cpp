@@ -1065,12 +1065,9 @@ void DarlingServer::Call::SpawnExecCheckout::processCall() {
 		Process::SpawnExecOptions options;
 		if (_body.requirement_size) {
 			std::vector<uint8_t> bytes(_body.requirement_size);
-			iovec destination{bytes.data(), bytes.size()};
-			iovec source{reinterpret_cast<void*>(static_cast<uintptr_t>(_body.requirement)), bytes.size()};
-			ssize_t copied = process_vm_readv(process->id(), &destination, 1, &source, 1, 0);
-			if (copied < 0 || static_cast<size_t>(copied) != bytes.size()) {
-				return copied < 0 ? -errno : -EFAULT;
-			}
+			int error = 0;
+			if (!process->readMemory(static_cast<uintptr_t>(_body.requirement), bytes.data(), bytes.size(), &error))
+				return -error;
 			options.launchRequirement = std::move(bytes);
 		}
 		if (_body.dataless_policy != -1) {
@@ -1132,12 +1129,9 @@ void DarlingServer::Call::SelectedSpawnExecCheckout::processCall() {
 		Process::SpawnExecOptions options;
 		if (_body.requirement_size) {
 			std::vector<uint8_t> bytes(_body.requirement_size);
-			iovec destination{bytes.data(), bytes.size()};
-			iovec source{reinterpret_cast<void*>(static_cast<uintptr_t>(_body.requirement)), bytes.size()};
-			ssize_t copied = process_vm_readv(process->id(), &destination, 1, &source, 1, 0);
-			if (copied < 0 || static_cast<size_t>(copied) != bytes.size()) {
-				return copied < 0 ? -errno : -EFAULT;
-			}
+			int error = 0;
+			if (!process->readMemory(static_cast<uintptr_t>(_body.requirement), bytes.data(), bytes.size(), &error))
+				return -error;
 			options.launchRequirement = std::move(bytes);
 		}
 		if (_body.dataless_policy != -1) {
@@ -1246,16 +1240,9 @@ void DarlingServer::Call::SpawnPortsPrepare::processCall() {
 			return -ESRCH;
 		}
 
-		// Unlike Process::readMemory, require a complete snapshot before interpreting any names.
-		iovec local{names.data(), size};
-		iovec remote{reinterpret_cast<void*>(static_cast<uintptr_t>(_body.names)), size};
-		ssize_t bytes = process_vm_readv(process->id(), &local, 1, &remote, 1, 0);
-		if (bytes < 0) {
-			return -errno;
-		}
-		if (static_cast<size_t>(bytes) != size) {
-			return -EFAULT;
-		}
+		int transferError = 0;
+		if (!process->readMemory(static_cast<uintptr_t>(_body.names), names.data(), size, &transferError))
+			return -transferError;
 		const bool bigEndian = process->architecture() == Process::Architecture::PPC;
 		for (uint32_t i = 0; i < count; ++i) {
 			names[i] = bigEndian ? be32toh(names[i]) : le32toh(names[i]);
@@ -1270,6 +1257,7 @@ void DarlingServer::Call::SpawnPortsPrepare::processCall() {
 		SpawnPorts prepared(actions, dtape_spawn_port_actions_destroy);
 
 		uint64_t candidate;
+		ssize_t bytes;
 		do {
 			do {
 				bytes = getrandom(&candidate, sizeof(candidate), 0);
