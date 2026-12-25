@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/readable-object.hpp>
+#include <darlingserver/exec-publication.hpp>
+#include <darlingserver/file-digest.hpp>
 #include <fcntl.h>
 #include <memory>
 #include <cerrno>
@@ -16,16 +18,18 @@ struct ExecRegistration {
 	uint32_t policy;
 	bool selected, ready;
 	std::shared_ptr<const Filesystem::ReadableObject> source;
+	std::shared_ptr<const ExecPublication> publication{};
 
 	bool current(const ExecRegistration& now) const noexcept {
 		return generation == now.generation && policy == now.policy &&
 			attempt == now.attempt && sequence == now.sequence &&
-			ready == now.ready && selected == now.selected && source == now.source &&
+			ready == now.ready && selected == now.selected && source == now.source && publication == now.publication &&
 			(!attempt || (ready && sequence == attempt));
 	}
 
 	bool accepts(int fd, uint64_t offset, bool enforce, bool launch) const {
 		if (fd < 0) return false;
+		if (publication && (!attempt || !source || selected || !enforce || offset)) return false;
 		if (!attempt) return !source;
 		if (!ready || sequence != attempt) return false;
 		if (selected && (!source || !enforce || offset || launch)) return false;
@@ -42,7 +46,8 @@ struct ExecRegistration {
 			return seals >= 0 && (seals & required) == required &&
 				!source->nativeMetadata(held) && !Filesystem::Object::pin(fd, snapshot) &&
 				!snapshot.metadata(copy) && held.size == copy.size && offset < copy.size &&
-				copy.size <= (2ull << 30) && sameBytes(source->descriptor(), fd, copy.size);
+				copy.size <= (2ull << 30) && sameBytes(source->descriptor(), fd, copy.size) &&
+				matchesPublication(fd, copy.size);
 #else
 			return false;
 #endif
@@ -51,6 +56,13 @@ struct ExecRegistration {
 		return !source->matches(fd, same) && same;
 	}
 private:
+	bool matchesPublication(int fd, uint64_t size) const {
+		if (!publication) return true;
+		if (size != publication->size) return false;
+		std::array<uint8_t, 32> actual{};
+		return !Filesystem::fileDigest(fd, size, actual) && actual == publication->digest;
+	}
+
 	static bool sameBytes(int original, int snapshot, uint64_t size) {
 		constexpr size_t chunk = 16384;
 		std::unique_ptr<char[]> data(new (std::nothrow) char[2 * chunk]);

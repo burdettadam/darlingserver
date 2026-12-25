@@ -5,6 +5,7 @@
 #include "../../internal-include/darlingserver/native-context-owners.hpp"
 #include "../../internal-include/darlingserver/exec-replacement-admission.hpp"
 #include <darlingserver/exec-routing.hpp>
+#include <darlingserver/exec-publication.hpp>
 #include <condition_variable>
 #include <chrono>
 #include <algorithm>
@@ -442,6 +443,9 @@ struct Process: std::enable_shared_from_this<Process> {
     std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain =
         std::make_shared<BlockingCancellationDomain>(_blockingImageLifetime);
     bool _execReplacementReady = false;
+    std::shared_ptr<const ExecPublication> _execPublication;
+    bool signedPublication = false;
+    bool _publicationAcceptedLocked() const { return !_execPublication || signedPublication; }
     std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
     std::shared_ptr<const RetainedImageMemory> _imageMemory;
     std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
@@ -579,6 +583,11 @@ struct Monitor {
 struct StartupFilesystem {
     using Source = ExecRouting::Source;
     Source selected = Source::Legacy;
+    std::shared_ptr<const ExecPublication> publication;
+    int execPublication(int, std::shared_ptr<const ExecPublication>& out) const {
+        out = publication;
+        return 0;
+    }
     Source source() const { return selected; }
 };
 struct Server {
@@ -1191,6 +1200,29 @@ static void exactReplacementSelection() {
 }
 
 static void validationThenCompletion() {
+#if EXEC_IMAGE_PROTOCOL
+    {
+        Fixture protectedFixture;
+        auto& process = *protectedFixture.process;
+        auto& startup = Server::sharedInstance().startup;
+        startup.publication = std::make_shared<const ExecPublication>();
+        FD image(open("/proc/self/exe", O_RDONLY | O_CLOEXEC));
+        Process::ExecAttemptID id = 0;
+        const auto identity = process.eternalID();
+        CHECK(image.fd() >= 0 && !begin(process, id, image.fd()) &&
+            !activate(process, identity, id, true, Process::Architecture::Native, image.fd()) &&
+            process._execPublication == startup.publication,
+            "replacement pins the protected declaration to the exact attempt");
+        startup.publication.reset();
+        CHECK(complete(process, identity, id) == -EPERM && process._activeExecAttempt == id &&
+            !process.execNotifications && process._dtapeTask->ordinaryExecCommits == 0,
+            "unsigned publication cannot commit credentials or emit NOTE_EXEC");
+        process.signedPublication = true;
+        CHECK(!complete(process, identity, id) && !process._execPublication &&
+            process.execNotifications == 1 && process._dtapeTask->ordinaryExecCommits == 1,
+            "verified retry consumes the declaration once and commits only ordinary credentials");
+    }
+#endif
     Fixture fixture;
     fixture.process->_dtapeTask->ids.effective_uid = 0;
     fixture.process->_dtapeTask->ids.saved_uid = 42;

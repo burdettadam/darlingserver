@@ -18,6 +18,7 @@
  */
 
 #include <darlingserver/process.hpp>
+#include <darlingserver/server.hpp>
 #include <darlingserver/process-lifetime.hpp>
 #include <darlingserver/exec-replacement-admission.hpp>
 #include <darlingserver/credential-projection.hpp>
@@ -1439,6 +1440,10 @@ void DarlingServer::Process::_resetCodeSigningState() {
 dserver_cs_state_t DarlingServer::Process::codeSigningState() const {
 	std::shared_lock lock(_rwlock);
 	auto state = _csState;
+	// Request mldr's sealed snapshot only for this pending registration.
+	// The configured policy for subsequent images is unchanged.
+	if (_execPublication && _execReplacementReady)
+		state.code_signing_policy = dserver_code_signing_policy_enforce;
 	state.audit_pidversion = !_dead && _dtapeTask ? dtape_task_pidversion(_dtapeTask) : 0;
 	return state;
 };
@@ -1457,10 +1462,20 @@ bool DarlingServer::Process::codeSigningImageForAuditVersion(uint32_t version,
 	return true;
 }
 
+bool DarlingServer::Process::_publicationAcceptedLocked() const {
+	if (!_execPublication) return true;
+	// Registration verified the sealed image for this exact replacement.
+	// Credential activation still requires independent restricted admission.
+	return _activeExecImage && _activeExecAttempt && _execImageSequence == _activeExecAttempt &&
+		!_activeSelectedExec && !_csMayRegister && _csImage &&
+		_csState.status == dserver_cs_status_valid && (_csState.flags & CS_VALID);
+}
+
 DarlingServer::ExecRegistration DarlingServer::Process::_registrationLocked() const {
 	return {_csState.generation, _activeExecAttempt, _execImageSequence,
-		static_cast<uint32_t>(_csState.code_signing_policy), _hasSelectedStartupFilesystemLocked(),
-		_execReplacementReady, _activeExecImage};
+		_execPublication ? static_cast<uint32_t>(dserver_code_signing_policy_enforce) :
+			static_cast<uint32_t>(_csState.code_signing_policy), _hasSelectedStartupFilesystemLocked(),
+		_execReplacementReady, _activeExecImage, _execPublication};
 }
 
 DarlingServer::Process::SigningRequest DarlingServer::Process::signingRequest() const {
@@ -1474,6 +1489,8 @@ bool DarlingServer::Process::registerCodeSigningImage(std::shared_ptr<const Code
 	const bool launch = !request.requirement.empty();
 	const bool enforce = observed.policy == dserver_code_signing_policy_enforce;
 	if (!image || !observed.accepts(sourceFD, imageOffset, enforce, launch)) return false;
+	if (observed.publication && (image->state.status != dserver_cs_status_valid ||
+		!(image->state.flags & CS_VALID))) return false;
 
 	std::unique_lock lock(_rwlock);
 	if (_dead || !observed.current(_registrationLocked()) ||
@@ -1857,6 +1874,7 @@ void DarlingServer::Process::notifyDead() {
 		_pendingExecAttempts.swap(retiredAttempts);
 		_activeExecAttempt = 0;
 		retiredImage = std::move(_activeExecImage);
+		_execPublication.reset();
 		retiredFilesystem = std::move(_developmentFilesystem);
 		retiredMemory = std::move(_imageMemory);
 		retiredMemoryCapture = std::move(_replacementImageMemoryCapture);

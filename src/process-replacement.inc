@@ -43,6 +43,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	std::shared_ptr<PreparedExec> selection;
 	bool restrictedReplacement = false;
 	Filesystem::ReadableObject presentedImage;
+	std::shared_ptr<const ExecPublication> publication;
 	decltype(_pendingExecAttempts) retiredAttempts;
 	TaskOwner retainedTask(nullptr, dtape_task_release);
 	TaskOwner replacementTask(nullptr, dtape_task_release);
@@ -113,6 +114,10 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 		int code = Filesystem::ReadableObject::pin(imageFD, presentedImage);
 		if (code < 0) return code;
 		if ((code = sourceImage->verifyPinned(presentedImage))) return code;
+		// Query the generation using the matching open descriptor, outside
+		// both locks. The pending attempt is revalidated before publication.
+		if (!selectedStartup && (code = Server::sharedInstance().startupFilesystem().execPublication(
+				presentedImage.descriptor(), publication))) return code;
 	} else if (imageFD >= 0) {
 		return -EINVAL;
 	}
@@ -143,6 +148,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	retiredDomain = std::move(_blockingImageDomain);
 	_blockingImageDomain = std::move(replacementDomain);
 	_activeExecImage = std::move(sourceImage);
+	_execPublication = std::move(publication);
 	_activeSelectedExec = std::move(_pendingSelectedExec);
 	// The selected immutable credential plan determines the constructor;
 	// no check-in flag or native executable mode can request this branch.
@@ -196,6 +202,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 			std::shared_ptr<Filesystem::ProcessState> filesystem;
 			std::shared_ptr<FD> lifetime;
 			Filesystem::ReadableObject presentedImage;
+	std::shared_ptr<const ExecPublication> publication;
 			TaskOwner task{nullptr, dtape_task_release};
 			std::unique_ptr<TaskContext> candidateTaskContext;
 			std::unique_ptr<ThreadContext> candidateThreadContext;

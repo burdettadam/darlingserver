@@ -253,6 +253,8 @@ namespace DarlingServer {
 		// established here; ordinary saved-ID completion remains deferred.
 		ExecAttemptID _activeExecAttempt = 0;
 		std::shared_ptr<const Filesystem::ReadableObject> _activeExecImage;
+		std::shared_ptr<const ExecPublication> _execPublication;
+		bool _publicationAcceptedLocked() const;
 		bool _execReplacementReady = false;
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		struct ProcessWatch {

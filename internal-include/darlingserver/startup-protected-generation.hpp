@@ -15,11 +15,14 @@ namespace DarlingServer::Filesystem { class LegacyProjectionRoot; }
 
 namespace DarlingServer {
 class Server;
+struct ExecPublication;
 
 // Captured installation input, separate from the mounted legacy lower and
 // from filesystem authority. A populated handoff is bound to the intended
 // final ordinary native IDs and the capturing process's confinement.
 class StartupProtectedGeneration {
+	struct PublishedImages;
+	std::shared_ptr<const PublishedImages> _publishedImages;
 	Filesystem::ProtectedGeneration _generation;
 	std::shared_ptr<const Filesystem::OverlayOwnerIndex> _origins;
 	std::shared_ptr<const Filesystem::Object> _projectedLower;
@@ -90,6 +93,7 @@ public:
 	int bindOverlay(const Filesystem::Object& lower, const Filesystem::Object& merged,
 		const Filesystem::MountDomain& reference, const Filesystem::LegacyProjectionRoot* publicProjection = nullptr);
 	int lowerOwner(const Filesystem::Object& held, Filesystem::GuestOwner& output) const;
+	int execPublication(int descriptor, std::shared_ptr<const ExecPublication>& output) const;
 	int overlayOwner(const Filesystem::Object& held, std::optional<Filesystem::GuestOwner>& output) const;
 
 	explicit operator bool() const noexcept { return static_cast<bool>(_generation); }

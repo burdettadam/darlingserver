@@ -43,6 +43,7 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 			if (processIdentity != eternalID()) return -ESRCH;
 			if (_activeExecAttempt != attempt) return -ESTALE;
 			if (!_execReplacementReady) return -EBUSY;
+			if (!_publicationAcceptedLocked()) return -EPERM;
 			const bool selected = _hasSelectedStartupFilesystemLocked();
 			if (selected != bool(_activeSelectedExec)) return -ESTALE;
 			if (retiredFilesystem && (preparedSession != _developmentFilesystem ||
@@ -87,6 +88,7 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 				if (retiredFilesystem) _completeDevelopmentFilesystemExecLocked(*retiredFilesystem);
 				_activeExecAttempt = 0;
 				retiredImage = std::move(_activeExecImage);
+				_execPublication.reset();
 				retiredSelected = std::move(_activeSelectedExec);
 				_execReplacementReady = false;
 				if (retiredSelected)

@@ -80,6 +80,10 @@ public:
 	// In selected-image mode this is Empty: no legacy catalog was opened and
 	// none of its native identities are attributed to the private image.
 	const Filesystem::InstallationDeclarations& legacyDeclarations() const noexcept { return _legacyDeclarations; }
+	int execPublication(int descriptor, std::shared_ptr<const ExecPublication>& output) const {
+		if (_source != Source::Legacy) return -ENXIO;
+		return _protectedGeneration.execPublication(descriptor, output);
+	}
 	int legacyOwnerOf(const Filesystem::Object& held, std::optional<Filesystem::GuestOwner>& output) const;
 	int protectedGeneration(const Filesystem::ProtectedGeneration*& output) const;
 	// Current retained-state validation. It never repairs native confinement.

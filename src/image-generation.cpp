@@ -5,6 +5,7 @@
 #include <darlingserver/startup-protected-generation.hpp>
 #include <darlingserver/native-generation-transition.hpp>
 #include <darlingserver/legacy-lower-projection.hpp>
+#include <darlingserver/exec-publication.hpp>
 
 #include <algorithm>
 #include <array>
@@ -269,22 +270,12 @@ int readBytes(const Held& held, size_t limit, std::string& output) {
 	output = std::move(bytes); return 0;
 }
 int hashBytes(const Held& held, Hash& output) {
-	std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-	if (!context) return -ENOMEM;
-	if (EVP_DigestInit_ex(context.get(), EVP_sha256(), nullptr) != 1) return -EIO;
-	char buffer[16384]; uint64_t offset = 0;
-	while (offset < static_cast<uint64_t>(held.observed.st_size)) {
-		size_t requested = std::min<uint64_t>(sizeof(buffer), held.observed.st_size - offset);
-		ssize_t count = pread(held.object->descriptor(), buffer, requested, offset);
-		if (count < 0) { if (errno == EINTR) continue; return -errno; }
-		if (!count) return -ESTALE;
-		if (EVP_DigestUpdate(context.get(), buffer, count) != 1) return -EIO;
-		offset += count;
-	}
-	struct stat after{}; if (fstat(held.object->descriptor(), &after) < 0) return -errno;
+	if (held.observed.st_size < 0) return -EINVAL;
+	Hash hash{};
+	if (int error = fileDigest(held.object->descriptor(), held.observed.st_size, hash)) return error;
+	struct stat after{};
+	if (fstat(held.object->descriptor(), &after) < 0) return -errno;
 	if (!HeldOwnership::unchanged(held.observed, after)) return -ESTALE;
-	Hash hash{}; unsigned length = 0;
-	if (EVP_DigestFinal_ex(context.get(), hash.data(), &length) != 1 || length != hash.size()) return -EIO;
 	output = hash; return 0;
 }
 int linkText(int fd, std::string& output) {
@@ -1801,6 +1792,36 @@ int overlayIdentity(const Filesystem::Object& object, const Filesystem::Declarat
 }
 }
 
+// Kept separate from the owner index. An overlay copy-up can preserve
+// the kernel origin handle while changing the executable contents.
+struct StartupProtectedGeneration::PublishedImages {
+	std::map<Filesystem::Records::Key, std::shared_ptr<const ExecPublication>> entries;
+};
+
+int StartupProtectedGeneration::execPublication(int descriptor,
+	std::shared_ptr<const ExecPublication>& output) const {
+	output.reset();
+	if (!_publishedImages || _publishedImages->entries.empty()) return 0;
+	const Filesystem::ProtectedGeneration* generation = nullptr;
+	if (int error = get(generation)) return error;
+	if (!generation || !_origins || !_projectedLower) return -ESTALE;
+	if (int error = Filesystem::LegacyProjectionDetail::readOnlyMount(*_projectedLower)) return error;
+	Filesystem::Object held;
+	if (int error = Filesystem::Object::pin(descriptor, held)) return error;
+	Filesystem::NativeMetadata observed{};
+	if (int error = held.metadata(observed)) return error;
+	if (!_origins->containsMount(observed.mountId)) return 0;
+	Filesystem::Records::Key key;
+	uint64_t mount = 0;
+	if (int error = overlayIdentity(held, generation->manifestDigest(), key, mount)) return error;
+	if (mount != observed.mountId) return -ESTALE;
+	auto match = _publishedImages->entries.find(key);
+	if (match == _publishedImages->entries.end()) return 0;
+	if (!S_ISREG(observed.mode) || observed.size != match->second->size) return -ESTALE;
+	output = match->second;
+	return 0;
+}
+
 int StartupProtectedGeneration::bindOverlay(const Filesystem::Object& lower, const Filesystem::Object& merged,
 	const Filesystem::MountDomain& reference, const Filesystem::LegacyProjectionRoot* publicProjection) {
 	if (_origins || _projectedLower) return -EBUSY;
@@ -1815,6 +1836,7 @@ int StartupProtectedGeneration::bindOverlay(const Filesystem::Object& lower, con
 	if (!live.mountRootKnown || !live.mountRoot || live.mountId == source.mountId) return -EXDEV;
 	try {
 		auto index = std::make_shared<Filesystem::OverlayOwnerIndex>(live.mountId);
+		auto published = std::make_shared<PublishedImages>();
 		const auto& input = *_generation._contents;
 		std::shared_ptr<const Filesystem::Object> projected;
 		std::vector<Filesystem::LegacyProjectionEntry> entries;
@@ -1843,6 +1865,13 @@ int StartupProtectedGeneration::bindOverlay(const Filesystem::Object& lower, con
 			uint64_t mount = 0;
 			if ((error = overlayIdentity(object, input.manifestHash, key, mount))) return error;
 			if (mount != source.mountId) return -EXDEV;
+			if (projected && S_ISREG(current.st_mode) && (entry.mode & 06000) && (entry.mode & 0111)) {
+				if (!pin.hashed || pin.observed.st_size <= 0) return -ESTALE;
+				ExecPublication expected{input.manifestHash, pin.hash, static_cast<uint64_t>(pin.observed.st_size),
+					entry.uid, entry.gid, entry.mode};
+				auto inserted = published->entries.emplace(key, std::make_shared<const ExecPublication>(expected));
+				if (!inserted.second && !inserted.first->second->sameDeclaration(expected)) return -ESTALE;
+			}
 			return index->add(key, pin.object);
 		};
 		if (projected) {
@@ -1859,6 +1888,7 @@ int StartupProtectedGeneration::bindOverlay(const Filesystem::Object& lower, con
 		}
 		_projectedLower = std::move(projected);
 		_origins = std::move(index);
+		_publishedImages = std::move(published);
 		return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }

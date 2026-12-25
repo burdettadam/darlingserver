@@ -18,7 +18,7 @@
 #endif
 #include <map>
 #include <new>
-#include <openssl/evp.h>
+#include <darlingserver/file-digest.hpp>
 #include <set>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
@@ -95,22 +95,8 @@ inline int names(int descriptor, size_t limit, std::set<std::string>& output) {
 }
 
 inline int payload(int descriptor, uint64_t size, const DeclarationGeneration& expected) {
-    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-    if (!context) return -ENOMEM;
-    if (EVP_DigestInit_ex(context.get(), EVP_sha256(), nullptr) != 1) return -EIO;
-    char buffer[16384];
-    uint64_t offset = 0;
-    while (offset < size) {
-        const size_t requested = std::min<uint64_t>(sizeof(buffer), size - offset);
-        const auto count = pread(descriptor, buffer, requested, offset);
-        if (count < 0) { if (errno == EINTR) continue; return -errno; }
-        if (!count) return -ESTALE;
-        if (EVP_DigestUpdate(context.get(), buffer, count) != 1) return -EIO;
-        offset += count;
-    }
     DeclarationGeneration actual{};
-    unsigned length = 0;
-    if (EVP_DigestFinal_ex(context.get(), actual.data(), &length) != 1 || length != actual.size()) return -EIO;
+    if (int error = fileDigest(descriptor, size, actual)) return error;
     return actual == expected ? 0 : -ESTALE;
 }
 
