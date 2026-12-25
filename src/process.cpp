@@ -1397,12 +1397,12 @@ std::shared_ptr<DarlingServer::Process> DarlingServer::Process::tracerProcess() 
 
 bool DarlingServer::Process::setTracerProcess(std::shared_ptr<Process> tracerProcess) {
 	std::unique_lock lock(_rwlock);
-	// Serialize attachment with selected exec publication and retirement.
+	// Serialize attachment with protected exec publication and retirement.
 	// An in-flight selected image must explicitly permit ordinary tracing.
 	auto allowsTracer = [](const std::shared_ptr<PreparedExec>& selected) {
 		return !selected || ExecObservers::permitsAttach(selected->credentialPlan);
 	};
-	if (!_tracerProcess.expired() || !allowsTracer(_pendingSelectedExec) ||
+	if (!_tracerProcess.expired() || _execPublication || !allowsTracer(_pendingSelectedExec) ||
 		!allowsTracer(_activeSelectedExec)) {
 		return false;
 	}
@@ -1466,7 +1466,7 @@ bool DarlingServer::Process::_publicationAcceptedLocked() const {
 	if (!_execPublication) return true;
 	// Registration verified the sealed image for this exact replacement.
 	// Credential activation still requires independent restricted admission.
-	return _activeExecImage && _activeExecAttempt && _execImageSequence == _activeExecAttempt &&
+	return _tracerProcess.expired() && _activeExecImage && _activeExecAttempt && _execImageSequence == _activeExecAttempt &&
 		!_activeSelectedExec && !_csMayRegister && _csImage &&
 		_csState.status == dserver_cs_status_valid && (_csState.flags & CS_VALID);
 }

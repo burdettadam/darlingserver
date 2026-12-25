@@ -140,10 +140,12 @@ static dtape_task_t* dtape_task_create(dtape_task_t* parent, int, void* context,
     if (parent) { tasks.back()->ids = parent->ids; tasks.back()->tainted = parent->tainted; }
     return tasks.back().get();
 }
-// Restricted startup is still refused by the actual admission boundary.
-// A regression reaching this constructor in the ordinary-only fixture fails.
-[[maybe_unused]] static dtape_task_t* dtape_task_create_restricted_exec(dtape_task_t*, int, void*, int) {
-    std::abort();
+// Only the protected publication control may request isolated construction.
+static bool expectIsolation = false;
+[[maybe_unused]] static dtape_task_t* dtape_task_create_restricted_exec(dtape_task_t* parent, int pid, void* context, int arch) {
+    if (!expectIsolation) std::abort();
+    expectIsolation = false;
+    return dtape_task_create(parent, pid, context, arch);
 }
 // Observe calls into the ordinary credential effect. This adapter deliberately
 // does not reimplement saved-ID or taint rules; task-credentials has its own tests.
@@ -444,6 +446,7 @@ struct Process: std::enable_shared_from_this<Process> {
         std::make_shared<BlockingCancellationDomain>(_blockingImageLifetime);
     bool _execReplacementReady = false;
     std::shared_ptr<const ExecPublication> _execPublication;
+    std::weak_ptr<Process> _tracerProcess;
     bool signedPublication = false;
     bool _publicationAcceptedLocked() const { return !_execPublication || signedPublication; }
     std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
@@ -1209,10 +1212,20 @@ static void validationThenCompletion() {
         FD image(open("/proc/self/exe", O_RDONLY | O_CLOEXEC));
         Process::ExecAttemptID id = 0;
         const auto identity = process.eternalID();
+        auto* previous = process._dtapeTask;
+        dtape_task_retain(previous);
+        process._tracerProcess = protectedFixture.process;
         CHECK(image.fd() >= 0 && !begin(process, id, image.fd()) &&
-            !activate(process, identity, id, true, Process::Architecture::Native, image.fd()) &&
+            activate(process, identity, id, true, Process::Architecture::Native, image.fd()) == -EPERM &&
+            !process._activeExecAttempt && !previous->ipcRetirements && !process._execPublication,
+            "existing tracer prevents protected task publication without retiring the old IPC space");
+        process._tracerProcess.reset();
+        expectIsolation = true;
+        CHECK(!activate(process, identity, id, true, Process::Architecture::Native, image.fd()) &&
+            !expectIsolation && previous->ipcRetirements == 1 &&
             process._execPublication == startup.publication,
             "replacement pins the protected declaration to the exact attempt");
+        dtape_task_release(previous);
         startup.publication.reset();
         CHECK(complete(process, identity, id) == -EPERM && process._activeExecAttempt == id &&
             !process.execNotifications && process._dtapeTask->ordinaryExecCommits == 0,

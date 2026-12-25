@@ -133,6 +133,10 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	mainEntry = _threads.find(_nspid);
 	if (mainEntry == _threads.end() || mainEntry->second.lock() != mainThread) return -ESRCH;
 
+	// A tracer could have attached while the projection was being looked up.
+	// The same lock excludes attachment from publication through completion.
+	if (publication && !_tracerProcess.expired()) return -EPERM;
+
 	// The first replacement also registers the original contexts. Later
 	// replacements find their predecessors already registered as candidates.
 	// These pins survive disposal of a newer current native context.
@@ -150,10 +154,10 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	_activeExecImage = std::move(sourceImage);
 	_execPublication = std::move(publication);
 	_activeSelectedExec = std::move(_pendingSelectedExec);
-	// The selected immutable credential plan determines the constructor;
-	// no check-in flag or native executable mode can request this branch.
-	restrictedReplacement = _activeSelectedExec && _activeSelectedExec->credentialPlan &&
-		_activeSelectedExec->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id;
+	// Isolate both kinds of candidate before the loader runs. This removes
+	// inherited observers without authorizing a credential transition.
+	restrictedReplacement = _execPublication || (_activeSelectedExec && _activeSelectedExec->credentialPlan &&
+		_activeSelectedExec->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id);
 	_execReplacementReady = false;
 	_pendingExecAttempts.swap(retiredAttempts);
 	retiredMemory = std::move(_imageMemory);
@@ -202,7 +206,6 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 			std::shared_ptr<Filesystem::ProcessState> filesystem;
 			std::shared_ptr<FD> lifetime;
 			Filesystem::ReadableObject presentedImage;
-	std::shared_ptr<const ExecPublication> publication;
 			TaskOwner task{nullptr, dtape_task_release};
 			std::unique_ptr<TaskContext> candidateTaskContext;
 			std::unique_ptr<ThreadContext> candidateThreadContext;
@@ -313,7 +316,10 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 		if (_execImageSequence != attempt || _activeExecAttempt != attempt ||
 			_hasSelectedStartupFilesystemLocked() != selectedStartup || _activeSelectedExec != selection)
 			return -ESTALE;
-		if (!selectedStartup) return 0;
+		if (!selectedStartup) {
+			if (bool(_execPublication) != restrictedReplacement) return -ESTALE;
+			return restrictedReplacement && !_tracerProcess.expired() ? -EPERM : 0;
+		}
 		if (!selection || selection->attempt != attempt || !selection->credentialPlan ||
 			(selection->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id) != restrictedReplacement ||
 			selection->image != _activeExecImage || selection->session != memoryFilesystem ||
@@ -457,7 +463,8 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	if (_dead || _activeExecAttempt != attempt || _execImageSequence != attempt) return -ESRCH;
 	if (int error = checkActiveLocked()) return error;
 	if (selectedStartup) _imageMemory = std::move(replacementMemory);
-	if (restrictedReplacement) selection->predecessorIPCRetired = true;
+	if (restrictedReplacement && selection) selection->predecessorIPCRetired = true;
+	// Neither route can register or complete before predecessor IPC retirement.
 	_execReplacementReady = true;
 	lock.unlock();
 	IOSurfaceRegistry::sharedInstance().forgetProcess(id());
