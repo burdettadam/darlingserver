@@ -1,6 +1,7 @@
 #ifndef _DARLINGSERVER_STARTUP_FILESYSTEM_HPP_
 #define _DARLINGSERVER_STARTUP_FILESYSTEM_HPP_
 
+#include <optional>
 #include <darlingserver/startup-composefs-generation.hpp>
 #include <darlingserver/exec-routing.hpp>
 #include <darlingserver/startup-protected-generation.hpp>
@@ -79,7 +80,7 @@ public:
 	// In selected-image mode this is Empty: no legacy catalog was opened and
 	// none of its native identities are attributed to the private image.
 	const Filesystem::InstallationDeclarations& legacyDeclarations() const noexcept { return _legacyDeclarations; }
-	int legacyOwnerOf(const Filesystem::Object& held, Filesystem::GuestOwner& output) const;
+	int legacyOwnerOf(const Filesystem::Object& held, std::optional<Filesystem::GuestOwner>& output) const;
 	int protectedGeneration(const Filesystem::ProtectedGeneration*& output) const;
 	// Current retained-state validation. It never repairs native confinement.
 	int status() const;

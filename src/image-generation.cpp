@@ -926,7 +926,7 @@ int readGenerationAt(int borrowed, const PublishedGenerationId& expected,
 		if (candidate->protectedInput) {
 			auto bind = [&](const Held& held, const Declaration& declaration) {
 				return candidate->owners.add(held.object, held.mount, held.observed,
-					{declaration.uid, declaration.gid});
+					{declaration.uid, declaration.gid, declaration.mode});
 			};
 			if ((error = bind(candidate->pins.at("tree"), manifest.root))) return error;
 			for (const auto& entry : manifest.entries)
@@ -1875,26 +1875,43 @@ int StartupProtectedGeneration::lowerOwner(const Filesystem::Object& held, Files
 	if (int error = Filesystem::LegacyProjectionDetail::readOnlyMount(held)) return error;
 	const auto& declaration = generation->_contents->manifest.root;
 	if (int error = generation->confinementStatus()) return error;
-	output = {declaration.uid, declaration.gid};
+	output = {declaration.uid, declaration.gid, declaration.mode};
 	return 0;
 }
 
-int StartupProtectedGeneration::overlayOwner(const Filesystem::Object& held, Filesystem::GuestOwner& output) const {
+int StartupProtectedGeneration::overlayOwner(const Filesystem::Object& held, std::optional<Filesystem::GuestOwner>& output) const {
 	const Filesystem::ProtectedGeneration* generation = nullptr;
 	if (int error = get(generation)) return error;
 	if (!generation) return -ENODATA;
 	if (_projectedLower) {
 		if (int error = Filesystem::LegacyProjectionDetail::readOnlyMount(*_projectedLower)) return error;
 	}
-	if (!_origins) return generation->ownerOf(held, output);
+	auto publish = [&](const Filesystem::Object& object) {
+		Filesystem::GuestOwner owner{};
+		if (int error = generation->ownerOf(object, owner)) return error;
+		output = owner;
+		return 0;
+	};
+	if (!_origins) return publish(held);
 	Filesystem::NativeMetadata observed{};
 	if (int error = held.metadata(observed)) return error;
-	if (!_origins->containsMount(observed.mountId)) return -EXDEV;
+	// A different mount or an unindexed upper has no declaration. Keep
+	// native stat reporting in those cases. Lookup and identity errors
+	// for a retained origin must still fail the entire operation.
+	if (!_origins->containsMount(observed.mountId)) {
+		output.reset();
+		return 0;
+	}
 	Filesystem::Records::Key key;
 	uint64_t mount = 0;
 	if (int error = overlayIdentity(held, generation->manifestDigest(), key, mount)) return error;
 	const Filesystem::Object* lower = nullptr;
-	if (int error = _origins->find(key, mount, observed, lower)) return error;
-	return generation->ownerOf(*lower, output);
+	int error = _origins->find(key, mount, observed, lower);
+	if (error == -ENODATA) {
+		output.reset();
+		return 0;
+	}
+	if (error) return error;
+	return publish(*lower);
 }
 }

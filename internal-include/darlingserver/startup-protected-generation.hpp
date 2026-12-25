@@ -1,6 +1,7 @@
 #ifndef _DARLINGSERVER_STARTUP_PROTECTED_GENERATION_HPP_
 #define _DARLINGSERVER_STARTUP_PROTECTED_GENERATION_HPP_
 
+#include <optional>
 #include <darlingserver/image-generation.hpp>
 #include <darlingserver/overlay-owner-index.hpp>
 #include <cerrno>
@@ -89,7 +90,7 @@ public:
 	int bindOverlay(const Filesystem::Object& lower, const Filesystem::Object& merged,
 		const Filesystem::MountDomain& reference, const Filesystem::LegacyProjectionRoot* publicProjection = nullptr);
 	int lowerOwner(const Filesystem::Object& held, Filesystem::GuestOwner& output) const;
-	int overlayOwner(const Filesystem::Object& held, Filesystem::GuestOwner& output) const;
+	int overlayOwner(const Filesystem::Object& held, std::optional<Filesystem::GuestOwner>& output) const;
 
 	explicit operator bool() const noexcept { return static_cast<bool>(_generation); }
 

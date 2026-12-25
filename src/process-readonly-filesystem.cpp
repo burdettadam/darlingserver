@@ -682,7 +682,7 @@ int Process::readonlyFilesystemMldrPath(std::shared_ptr<Thread> thread, std::str
 }
 
 int Process::legacyHeldOwner(const std::shared_ptr<Thread>& thread, const StartupFilesystem& startup,
-	int descriptor, uint32_t& bound, uint32_t& uid, uint32_t& gid) {
+	int descriptor, uint32_t& bound, uint32_t& uid, uint32_t& gid, uint32_t& permissions) {
 	ExecAttemptID sequence, attempt;
 	{
 		std::shared_lock lock(_rwlock);
@@ -694,7 +694,7 @@ int Process::legacyHeldOwner(const std::shared_ptr<Thread>& thread, const Startu
 	if (peer != FilesystemPeer::Native) return -EOPNOTSUPP;
 	const ProtectedGeneration* generation = nullptr;
 	if (int error = startup.protectedGeneration(generation)) return error;
-	GuestOwner selected{};
+	std::optional<GuestOwner> selected;
 	if (generation) {
 		Object held;
 		if (int error = Object::pin(descriptor, held)) return error;
@@ -707,9 +707,11 @@ int Process::legacyHeldOwner(const std::shared_ptr<Thread>& thread, const Startu
 	if (!_filesystemThreadMatchesLocked(thread, thread->eternalID())) return -ESRCH;
 	if (_execImageSequence != sequence || _lastExecAttempt != attempt ||
 		_developmentFilesystem || _lastFilesystemAttachment) return -ESTALE;
-	bound = generation ? 1 : 0;
-	uid = selected.uid;
-	gid = selected.gid;
+	bound = selected ? 1 : 0;
+	const auto metadata = selected.value_or(GuestOwner{});
+	uid = metadata.uid;
+	gid = metadata.gid;
+	permissions = metadata.permissions;
 	return 0;
 }
 

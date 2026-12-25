@@ -10,7 +10,7 @@
 
 namespace DarlingServer::Filesystem {
 
-struct GuestOwner { uint32_t uid, gid; };
+struct GuestOwner { uint32_t uid, gid; uint32_t permissions = 0; };
 
 // Reporting only. A live pin prevents inode reuse. Never serialize this key
 // or use this table to authorize operations or construct an exec plan.
@@ -30,7 +30,7 @@ public:
 			a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
 	}
 	int add(const std::shared_ptr<const Object>& pin, uint64_t mount, const struct stat& observed, GuestOwner owner) {
-		if (!pin || owner.uid == UINT32_MAX || owner.gid == UINT32_MAX) return -EINVAL;
+		if (!pin || owner.uid == UINT32_MAX || owner.gid == UINT32_MAX || owner.permissions > 07777) return -EINVAL;
 		NativeMetadata native{};
 		if (int error = pin->metadata(native)) return error;
 		struct stat current{};
@@ -39,6 +39,7 @@ public:
 		auto result = _entries.emplace(Key{mount, observed.st_dev, observed.st_ino}, Entry{pin, observed, owner});
 		const auto& entry = result.first->second;
 		if (entry.owner.uid != owner.uid || entry.owner.gid != owner.gid ||
+			entry.owner.permissions != owner.permissions ||
 			!unchanged(entry.observed, observed)) return -ESTALE;
 		return 0;
 	}

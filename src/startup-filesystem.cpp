@@ -99,7 +99,7 @@ StartupFilesystem& StartupFilesystem::operator=(StartupFilesystem&& other) noexc
 	return *this;
 }
 
-int StartupFilesystem::legacyOwnerOf(const Filesystem::Object& held, Filesystem::GuestOwner& output) const {
+int StartupFilesystem::legacyOwnerOf(const Filesystem::Object& held, std::optional<Filesystem::GuestOwner>& output) const {
 	if (_source != Source::Legacy) return -ENXIO;
 	const Filesystem::ProtectedGeneration* generation = nullptr;
 	if (int error = protectedGeneration(generation)) return error;
@@ -109,7 +109,12 @@ int StartupFilesystem::legacyOwnerOf(const Filesystem::Object& held, Filesystem:
 	const Filesystem::Object* lower = nullptr;
 	int error = _directories.lowerForPrefixRoot(held, lower);
 	if (error && error != -ENODATA) return error;
-	if (lower) return _protectedGeneration.lowerOwner(*lower, output);
+	if (lower) {
+		Filesystem::GuestOwner owner{};
+		if (int error = _protectedGeneration.lowerOwner(*lower, owner)) return error;
+		output = owner;
+		return 0;
+	}
 	return _protectedGeneration.overlayOwner(held, output);
 }
 

@@ -153,11 +153,13 @@ static void heldOwnershipControls(const std::string& directory) {
     check(table.add(original, native.mountId + 1, observed, {23, 24}) == -ESTALE &&
         table.add(original, native.mountId, observed, {UINT32_MAX, 24}) == -EINVAL,
         "mount mismatch and reserved identity refuse binding");
-    check(table.add(original, native.mountId, observed, {23, 24}) == 0 &&
+    check(table.add(original, native.mountId, observed, {23, 24, 010000}) == -EINVAL &&
+        table.add(original, native.mountId, observed, {23, 24, 04755}) == 0 &&
+        table.add(original, native.mountId, observed, {23, 24, 0755}) == -ESTALE &&
         table.add(original, native.mountId, observed, {23, 25}) == -ESTALE,
         "conflicting owner cannot replace a held binding");
     original.reset();
-    check(!table.lookup(linked, out) && out.uid == 23 && out.gid == 24,
+    check(!table.lookup(linked, out) && out.uid == 23 && out.gid == 24 && out.permissions == 04755,
         "separately opened hard link reports the authored owner pair");
     require(!unlink(path.c_str()), "remove original alias");
     FD replacement(open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600));

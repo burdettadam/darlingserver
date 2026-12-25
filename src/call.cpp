@@ -1763,17 +1763,17 @@ void DarlingServer::Call::ReadonlyFilesystemStatAt::processCall() {
 
 void DarlingServer::Call::LegacyHeldOwner::processCall() {
 	int code = -ESRCH;
-	uint32_t bound = 0, uid = 0, gid = 0;
+	uint32_t bound = 0, uid = 0, gid = 0, permissions = 0;
 	try {
 		if (auto thread = _thread.lock()) {
 			if (auto process = thread->process())
 				code = process->legacyHeldOwner(thread, Server::sharedInstance().startupFilesystem(),
-					_body.descriptor, bound, uid, gid);
+					_body.descriptor, bound, uid, gid, permissions);
 		}
 	} catch (const std::bad_alloc&) { code = -ENOMEM; }
 	catch (const std::system_error& error) { code = error.code().value() > 0 ? -error.code().value() : -EIO; }
 	catch (...) { code = -EIO; }
-	_sendReply(code > 0 ? -EIO : code, bound, uid, gid);
+	_sendReply(code > 0 ? -EIO : code, bound, uid, gid, permissions);
 }
 
 void DarlingServer::Call::ReadonlyFilesystemDescriptorStat::processCall() {
