@@ -2,6 +2,7 @@
 // Real admission policy and shared Process phase gate, with bounded owner-state
 // fixtures and the real supervisor channel. Local /proc ownership models a
 // completed capture only; no selected native exec or IPC reset is qualified.
+#include <darlingserver/exec-publication.hpp>
 #include <darlingserver/exec-admission.hpp>
 #include <darlingserver/exec-standard-descriptors.hpp>
 #include <darlingserver/exec-standard-plan.hpp>
@@ -74,6 +75,7 @@ public:
 	std::shared_ptr<FD> _pidfd;
 	std::mutex _rwlock;
 	std::weak_ptr<Process> _tracerProcess;
+	std::shared_ptr<const ExecPublication> _execPublication;
 	std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec;
 	bool setTracerProcess(std::shared_ptr<Process>);
 	uint64_t identity = 17, _execImageSequence = 3;
@@ -1005,6 +1007,11 @@ int main() {
 	selected.credentials.supplementaryGroups.clear();
 	{
 		auto tracer = std::make_shared<Process>();
+		Process native;
+		native._execPublication = std::make_shared<const ExecPublication>();
+		check(!native.setTracerProcess(tracer), "protected native replacement blocks attach");
+		native._execPublication.reset();
+		check(native.setTracerProcess(tracer), "ordinary tracing resumes after publication retirement");
 		auto image = std::make_shared<Process::PreparedExec>(selected);
 		process._pendingSelectedExec = image;
 		image->credentialPlan.reset();
