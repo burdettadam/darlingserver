@@ -102,6 +102,13 @@ public:
 	ExecStandardPlan& operator=(const ExecStandardPlan&) = delete;
 
 	Mode mode() const noexcept { return _mode; }
+	int authorityStatus(bool restricted, const std::shared_ptr<const NativeNull>& startupNull) const noexcept {
+		if (!restricted) return _mode == Mode::PreserveExisting ? 0 : -EPERM;
+		if (_mode != Mode::RepairClosed || openMask() != 7) return -EPERM;
+		if (!startupNull || !Filesystem::ExecStandardDescriptors::sameOwner(_nullDevice, startupNull))
+			return -ESTALE;
+		return 0;
+	}
 	uint32_t repairMask() const noexcept { return _repairMask; }
 	const std::shared_ptr<const Filesystem::ExecStandardDescriptors>& standards() const noexcept { return _standards; }
 	bool matches(const std::shared_ptr<const Filesystem::ExecStandardDescriptors>& standards,

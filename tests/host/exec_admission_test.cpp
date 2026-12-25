@@ -558,6 +558,9 @@ static void repairDispositionControls(Process& process, const Process::PreparedE
 	std::shared_ptr<const NativeNull> anotherNull;
 	check(NativeNullFixture::capture(anotherNull) == 0,
 		"the owner-substitution control captures a second real null resource");
+	check(!repair->authorityStatus(true, nullDevice) && repair->authorityStatus(true, anotherNull) == -ESTALE &&
+		repair->authorityStatus(true, {}) == -ESTALE && repair->authorityStatus(false, nullDevice) == -EPERM,
+		"restricted repair requires the original startup null authority through completion");
 	Process::nullSlot(*confirmation, 2, observed.slots[2], anotherNull);
 	check(!repair->matchesConfirmedSlots(*confirmation),
 		"the same native null node cannot substitute a different issued owner");
@@ -639,6 +642,17 @@ static void repairDispositionControls(Process& process, const Process::PreparedE
 }
 
 static void standardDispositionControls() {
+	for (uint32_t mask = 0; mask < 8; ++mask) {
+		check(dserver_exec_standard_plan_valid(dserver_exec_startup_restricted,
+			dserver_exec_standard_plan_repair, mask, 7) &&
+			!dserver_exec_standard_plan_valid(dserver_exec_startup_restricted,
+				dserver_exec_standard_plan_preserve, mask, mask) &&
+			!dserver_exec_standard_plan_valid(dserver_exec_startup_ordinary_restore,
+				dserver_exec_standard_plan_repair, mask, 7) &&
+			dserver_exec_standard_plan_valid(dserver_exec_startup_ordinary_restore,
+				dserver_exec_standard_plan_preserve, mask, mask),
+			"each original slot mask has a distinct preservation and repair contract");
+	}
 	Process process;
 	Process::PreparedExec selected;
 	selected.session = Process::session(12);

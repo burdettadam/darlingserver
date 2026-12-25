@@ -26,17 +26,29 @@ enum dserver_exec_startup_phase {
 };
 enum dserver_exec_startup_disposition {
 	dserver_exec_startup_ordinary_restore = 1,
-	/* Reserved for a complete privilege contract; no current issuer uses it. */
+	/* Requires independent observer and descriptor admission. */
 	dserver_exec_startup_restricted = 2,
 };
 
-/* Optional ordinary post-exec installation. Every open slot receives an owned
- * reference to the same accepted object; closed slots stay closed. This is
+/* Both plans preserve every open slot. Repair also installs the pinned null
+ * resource in each closed slot. Installation and confirmation remain
  * distinct from restricted admission or evidence of native exec completion. */
 enum dserver_exec_standard_plan {
 	dserver_exec_standard_plan_none = 0,
 	dserver_exec_standard_plan_preserve = 1,
+	dserver_exec_standard_plan_repair = 2,
 };
+
+/* Validate the entire disposition before accepting any returned rights. */
+static inline int dserver_exec_standard_plan_valid(uint32_t disposition, uint32_t kind,
+	uint32_t original, uint32_t installed) {
+	if (original > 7 || installed > 7) return 0;
+	if (disposition == dserver_exec_startup_restricted)
+		return kind == dserver_exec_standard_plan_repair && installed == 7;
+	if (disposition != dserver_exec_startup_ordinary_restore) return 0;
+	return (kind == dserver_exec_standard_plan_none && !installed) ||
+		(kind == dserver_exec_standard_plan_preserve && installed == original);
+}
 
 /* Fixed input/output/error positions describe the sender's current slots.
  * Optional descriptor rights retain objects; neither the slot report nor its

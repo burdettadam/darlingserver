@@ -73,7 +73,7 @@ int DarlingServer::Process::_selectedExecStandardPlanStatusLocked(const Prepared
 		eternalID(), selected.session->attachment, _execImageSequence, selected.attempt) ||
 		!plan->matches(selected.admittedStandardDescriptors, selected.admittedSupervisorStandards,
 			selected.admittedSupervisorLifetime)) return -ESTALE;
-	if (restricted && plan->mode() != ExecStandardPlan::Mode::RepairClosed) return -EPERM;
+	if (int error = plan->authorityStatus(restricted, selected.session->startupNull)) return error;
 	if (int error = plan->status()) return error;
 	if (!confirmation) return requireConfirmation ? -EPROTO : 0;
 	if (!confirmation->plan || !confirmation->standards || !confirmation->supervisor ||

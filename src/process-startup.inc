@@ -158,7 +158,8 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		std::array<uint32_t, 3> standardFlags{};
 		Filesystem::ExecStandardDescriptors::Observation standardObservation{};
 		Filesystem::ReadableObject image, environment;
-		bool dispositionEnabled = false;
+		bool dispositionEnabled = false, restricted = false;
+		std::shared_ptr<const NativeNull> startupNull;
 		int error = 0;
 	};
 	auto work = std::make_shared<StartupWork>();
@@ -185,6 +186,17 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		work->expectedPlan = work->selected->standardPlan;
 		work->expectedConfirmation = work->selected->standardConfirmation;
 		work->dispositionEnabled = _replacementImageMemoryCapture->standardDispositionEnabled();
+		if (phase != dserver_exec_startup_bind) {
+			if (!work->expected || !work->expected->admission) return -EPROTO;
+			work->restricted = work->expected->admission->standardDescriptors() ==
+				ExecAdmission::StandardDescriptors::AuthoritativeSlots;
+			if (work->restricted) {
+				if (!work->dispositionEnabled || !_replacementImageMemoryCapture->standardObservationEnabled())
+					return -EOPNOTSUPP;
+				if (!work->selected->session || !work->selected->session->startupNull) return -EPROTO;
+				work->startupNull = work->selected->session->startupNull;
+			}
+		}
 		work->expectedStandards = phase == dserver_exec_startup_bind ?
 			(work->expected ? work->expected->standardDescriptors : nullptr) :
 			(phase == dserver_exec_startup_confirm ?
@@ -324,8 +336,9 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 			}
 			if (phase == dserver_exec_startup_admit && work->dispositionEnabled) {
 				if (work->expectedPlan) work->plan = work->expectedPlan;
-				else if ((work->error = ExecStandardPlan::prepare(ExecStandardPlan::Mode::PreserveExisting,
-					work->standards, work->supervisorStandards, work->lifetime, nullptr,
+				else if ((work->error = ExecStandardPlan::prepare(work->restricted ?
+					ExecStandardPlan::Mode::RepairClosed : ExecStandardPlan::Mode::PreserveExisting,
+					work->standards, work->supervisorStandards, work->lifetime, work->startupNull,
 					std::move(work->standardInputs), work->plan))) return;
 				// These exact received objects retain OFD state. The plan's
 				// table classification is validated before any output is sent.
@@ -356,6 +369,9 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 			static_cast<uint32_t>(BlockingCancellationReason::OriginUnavailable);
 		if (completed.cancellationReasons() & unavailable) return -ESRCH;
 		if (result->selected->startup != result->expected) return -ESTALE;
+		if (result->restricted && (!result->selected->session ||
+			!Filesystem::ExecStandardDescriptors::sameOwner(result->startupNull,
+				result->selected->session->startupNull))) return -ESTALE;
 		if (result->selected->standardPlan != result->expectedPlan ||
 			result->selected->standardConfirmation != result->expectedConfirmation) return -ESTALE;
 		if (phase == dserver_exec_startup_admit &&
@@ -377,7 +393,9 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 				result->expectedStandards : result->standards, result->supervisorStandards, result->lifetime))
 				return -ESTALE;
 			if (int error = result->plan->status()) return error;
-			outputPlanKind = dserver_exec_standard_plan_preserve;
+			if (int error = result->plan->authorityStatus(result->restricted, result->startupNull)) return error;
+			outputPlanKind = result->restricted ? dserver_exec_standard_plan_repair :
+				dserver_exec_standard_plan_preserve;
 			outputPlanMask = result->plan->openMask();
 		} else if (phase == dserver_exec_startup_confirm) {
 			if (!result->expectedPlan ||

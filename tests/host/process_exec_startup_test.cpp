@@ -151,6 +151,10 @@ struct Case {
 		selected->image = std::make_shared<ReadableObject>(std::move(pinnedImage));
 		startup->environment = std::make_shared<ReadableObject>(std::move(pinnedEnvironment));
 		startup->runtimeRoot = "/fixture";
+		selected->credentialPlan = dtape_exec_credential_plan_t{{501, 502, 503, 504, 505, 506},
+			501, 502, 0755, dtape_exec_credential_policy_ordinary, true};
+		startup->admission = ExecAdmission::prepare(process->eternalID(), selected->attempt, *selected->credentialPlan);
+		require(bool(startup->admission), "ordinary descriptor requirements");
 		startup->standardDescriptors = standards; selected->startup = startup;
 		selected->admittedStandardDescriptors = standards;
 		if (phase == dserver_exec_startup_confirm) {
@@ -305,6 +309,15 @@ static void accepted() {
 		Case fixture; fixture.environment = inputFile();
 		check(fixture.run() == -ESTALE && observations == 1 && !finalGates && fixture.outputsUnchanged() && fixture.inputsReleased(),
 			"actual environment identity mismatch refuses after retained descriptor inspection");
+	}
+	{
+		Case fixture(dserver_exec_startup_admit, true);
+		auto& plan = *fixture.selected->credentialPlan;
+		plan.policy = dtape_exec_credential_policy_trusted_set_id;
+		plan.executable_mode = 04755;
+		fixture.startup->admission = ExecAdmission::prepare(fixture.process->eternalID(), fixture.selected->attempt, plan);
+		check(fixture.startup->admission && fixture.run() == -EPROTO && !callbacks &&
+			!finalGates && fixture.outputsUnchanged(), "restricted startup cannot synthesize a missing null owner");
 	}
 	{
 		Case fixture(dserver_exec_startup_admit, true); fixture.admitObservation(false);
