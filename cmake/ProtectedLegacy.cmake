@@ -9,8 +9,8 @@ if(NOT DARLING_LEGACY_GENERATION_ROOT STREQUAL "" OR
     if(NOT DARLING_COMPOSEFS_INSTALLATION_ROOT STREQUAL "")
         message(FATAL_ERROR "Cannot select both protected legacy and Composefs installations")
     endif()
-    if(NOT DARLING_MANAGED_PATH_STAT)
-        message(FATAL_ERROR "Protected legacy startup requires DARLING_MANAGED_PATH_STAT=ON")
+    if(NOT DARLING_MANAGED_PATH_STAT AND NOT DARLING_HELD_PATH_METADATA)
+        message(FATAL_ERROR "Protected legacy startup requires held path metadata")
     endif()
     if(NOT DARLING_LEGACY_GENERATION_ROOT MATCHES "^/[-A-Za-z0-9_./+]+$" OR
        DARLING_LEGACY_GENERATION_ROOT MATCHES "(^|/)[.][.]?(/|$)|//|/$")

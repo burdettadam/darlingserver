@@ -78,7 +78,7 @@ class GeneratorControls(unittest.TestCase):
 
     def test_legacy_owner_appends_one_descriptor_and_fixed_width_reply(self):
         self.assertEqual(scope['calls'][204], ('legacy_held_owner', [('descriptor', '@fd')],
-            [('bound', 'uint32_t'), ('uid', 'uint32_t'), ('gid', 'uint32_t')],
+            [('bound', 'uint32_t'), ('uid', 'uint32_t'), ('gid', 'uint32_t'), ('permissions', 'uint32_t')],
             scope['BOUNDED_CALL'] | scope['CALLER_FD_SEND_ERRORS']))
         self.assertIn('dserver_callnum_legacy_held_owner = 205U,', header)
 
