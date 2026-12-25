@@ -44,6 +44,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	bool restrictedReplacement = false;
 	Filesystem::ReadableObject presentedImage;
 	std::shared_ptr<const ExecPublication> publication;
+	std::shared_ptr<PreparedExec> published;
 	decltype(_pendingExecAttempts) retiredAttempts;
 	TaskOwner retainedTask(nullptr, dtape_task_release);
 	TaskOwner replacementTask(nullptr, dtape_task_release);
@@ -118,13 +119,12 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 		// both locks. The pending attempt is revalidated before publication.
 		if (!selectedStartup && (code = Server::sharedInstance().startupFilesystem().execPublication(
 				presentedImage.descriptor(), publication))) return code;
-#ifdef DSERVER_EXEC_ROUTE_DIAGNOSTICS
 		if (publication) {
-			static constexpr char marker[] = "exec: matched protected set-ID declaration\n";
-			const auto written = write(STDERR_FILENO, marker, sizeof(marker) - 1);
-			(void)written;
+			try { published = std::make_shared<PreparedExec>(); }
+			catch (const std::bad_alloc&) { return -ENOMEM; }
+			published->image = sourceImage;
+			published->attempt = published->imageSequence = attempt;
 		}
-#endif
 	} else if (imageFD >= 0) {
 		return -EINVAL;
 	}
@@ -142,7 +142,21 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 
 	// A tracer could have attached while the projection was being looked up.
 	// The same lock excludes attachment from publication through completion.
-	if (publication && !_tracerProcess.expired()) return -EPERM;
+	if (_publishedExec) return -ESTALE;
+	restrictedReplacement = published || (selection && selection->credentialPlan &&
+		selection->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id);
+	if (restrictedReplacement && !_tracerProcess.expired()) return -EPERM;
+	if (published) {
+		try { published->credentials.supplementaryGroups = _groups; }
+		catch (const std::bad_alloc&) { return -ENOMEM; }
+		ExecCredentialBackend backend(_dtapeTask);
+		if (int error = backend.prepare(*publication, dtape_exec_credential_policy_trusted_set_id,
+				published->credentialPlan.emplace())) return error;
+	}
+	// Make the final fallible check an atomic seal. No descendant callback
+	// can enroll after this point, even through a retained old domain.
+	if (restrictedReplacement && (!_blockingImageLifetime || !_blockingImageLifetime->trySealIdle()))
+		return -EBUSY;
 
 	// The first replacement also registers the original contexts. Later
 	// replacements find their predecessors already registered as candidates.
@@ -161,10 +175,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	_activeExecImage = sourceImage;
 	_execPublication = publication;
 	_activeSelectedExec = std::move(_pendingSelectedExec);
-	// Isolate both kinds of candidate before the loader runs. This removes
-	// inherited observers without authorizing a credential transition.
-	restrictedReplacement = _execPublication || (_activeSelectedExec && _activeSelectedExec->credentialPlan &&
-		_activeSelectedExec->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id);
+	_publishedExec = published;
 	_execReplacementReady = false;
 	_pendingExecAttempts.swap(retiredAttempts);
 	retiredMemory = std::move(_imageMemory);
@@ -324,7 +335,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 			_hasSelectedStartupFilesystemLocked() != selectedStartup || _activeSelectedExec != selection)
 			return -ESTALE;
 		if (!selectedStartup) {
-			if (_activeExecImage != sourceImage ||
+			if (_publishedExec != published || _activeExecImage != sourceImage ||
 				!ExecPublication::sameOwner(_execPublication, publication)) return -ESTALE;
 			return restrictedReplacement && !_tracerProcess.expired() ? -EPERM : 0;
 		}
@@ -471,7 +482,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	if (_dead || _activeExecAttempt != attempt || _execImageSequence != attempt) return -ESRCH;
 	if (int error = checkActiveLocked()) return error;
 	if (selectedStartup) _imageMemory = std::move(replacementMemory);
-	if (restrictedReplacement && selection) selection->predecessorIPCRetired = true;
+	if (restrictedReplacement) (published ? published : selection)->predecessorIPCRetired = true;
 	// Neither route can register or complete before predecessor IPC retirement.
 	_execReplacementReady = true;
 	lock.unlock();

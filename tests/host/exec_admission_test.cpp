@@ -644,6 +644,11 @@ static void standardDispositionControls() {
 	selected.session = Process::session(12);
 	check(process._selectedExecStandardPlanStatusLocked(selected, true) == 0,
 		"unconfigured completion does not gain a standard disposition requirement");
+	selected.credentialPlan = ordinaryPlan();
+	selected.credentialPlan->policy = dtape_exec_credential_policy_trusted_set_id;
+	check(process._selectedExecStandardPlanStatusLocked(selected, true) == -EOPNOTSUPP,
+		"restricted completion requires a supervisor and descriptor disposition");
+	selected.credentialPlan.reset();
 	const SupervisorStandardObservation::Binding admitBinding{
 		3, getpid(), process.eternalID(), process._execImageSequence, selected.attempt,
 		dserver_exec_startup_admit, 0};
@@ -754,6 +759,11 @@ static void standardDispositionControls() {
 	selected.standardConfirmation = confirmation;
 	check(process._selectedExecStandardPlanStatusLocked(selected, true) == 0,
 		"completion accepts an exact plan and matching confirmed phase owner");
+	selected.credentialPlan = ordinaryPlan();
+	selected.credentialPlan->policy = dtape_exec_credential_policy_trusted_set_id;
+	check(process._selectedExecStandardPlanStatusLocked(selected, true) == -EPERM,
+		"confirmed ordinary preservation cannot satisfy restricted slot authority");
+	selected.credentialPlan.reset();
 	check(fcntl(reply[1].fd(), F_SETFL, originalFlags ^ O_NONBLOCK) == 0 &&
 		selected.standardPlan->verifySourceFlags() == -ESTALE,
 		"post-Confirm mutation through a reply alias invalidates the completion sample");

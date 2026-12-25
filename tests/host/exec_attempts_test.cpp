@@ -187,7 +187,8 @@ static dtape_credential_status_t dtape_task_credentials_locked(dtape_task_t* tas
 // executable authority and credential policy have their own component tests.
 static bool dtape_task_plan_exec_credentials_locked(dtape_task_t* task,
         uint32_t, uint32_t, uint32_t, unsigned policy, dtape_exec_credential_plan_t* output) {
-    if (!task->locked || policy != dtape_exec_credential_policy_ordinary) std::abort();
+    if (!task->locked) std::abort();
+    output->policy = policy;
     output->selected = ++task->planned;
     return true;
 }
@@ -490,7 +491,7 @@ struct Process: std::enable_shared_from_this<Process> {
         bool startup = false;
     };
     std::shared_ptr<PreparedExec> _preparedExec;
-    std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec;
+    std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec, _publishedExec;
     std::shared_ptr<FD> _pidfd;
     // Closed-condition seam only; this fixture creates no selected authority.
     bool selectedStartupFilesystem = false;
@@ -502,6 +503,10 @@ struct Process: std::enable_shared_from_this<Process> {
         if (_dead || !_dtapeTask) return -ESRCH;
         if (!_pendingExecAttempts.empty() || _activeExecAttempt) return -EBUSY;
         return 0;
+    }
+    int _selectedExecStandardPlanStatusLocked(const PreparedExec& candidate, bool confirm) const {
+        if (!confirm || &candidate != _publishedExec.get() || !_dtapeTask->locked) std::abort();
+        return -EOPNOTSUPP;
     }
     int _selectedExecStartupStatusLocked(const PreparedExec&) const {
         return selectedReplacementPreflightControl ? 0 : -EOPNOTSUPP;
@@ -1245,11 +1250,21 @@ static void validationThenCompletion() {
             !process._activeExecAttempt && !previous->ipcRetirements && !process._execPublication,
             "existing tracer prevents protected task publication without retiring the old IPC space");
         process._tracerProcess.reset();
+        auto oldDomain = process._blockingImageDomain;
+        CHECK(oldDomain->tryEnroll() == BlockingWorkAdmission::Accepted &&
+            activate(process, identity, id, true, Process::Architecture::Native, image.fd()) == -EBUSY &&
+            !process._publishedExec && !process._activeExecAttempt && !previous->ipcRetirements,
+            "an enrolled predecessor callback leaves the protected attempt pending");
+        oldDomain->finishEnrolled();
         expectIsolation = true;
         CHECK(!activate(process, identity, id, true, Process::Architecture::Native, image.fd()) &&
             !expectIsolation && previous->ipcRetirements == 1 &&
             process._execPublication == startup.publication,
             "replacement pins the protected declaration to the exact attempt");
+        CHECK(oldDomain->tryEnroll() == BlockingWorkAdmission::Sealed &&
+            process._publishedExec && process._publishedExec->predecessorIPCRetired &&
+            process._publishedExec->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id,
+            "retained predecessor domains stay sealed and the task plan survives replacement");
         dtape_task_release(previous);
         startup.publication.reset();
         CHECK(complete(process, identity, id) == -EPERM && process._activeExecAttempt == id &&
@@ -1278,9 +1293,12 @@ static void validationThenCompletion() {
             process._execPublication && !process.execNotifications && !process._dtapeTask->ordinaryExecCommits,
             "a protected attempt returns busy without waiting or committing ordinary IDs");
         process._dtapeTask->blocked = false;
-        CHECK(!complete(process, identity, id) && !process._execPublication &&
-            process.execNotifications == 1 && process._dtapeTask->ordinaryExecCommits == 1,
-            "verified retry consumes the declaration once and commits only ordinary credentials");
+        process._groups.push_back(123);
+        CHECK(complete(process, identity, id) == -EPERM, "a changed group baseline invalidates publication");
+        process._groups.pop_back();
+        CHECK(complete(process, identity, id) == -EOPNOTSUPP && process._execPublication &&
+            !process.execNotifications && !process._dtapeTask->ordinaryExecCommits,
+            "signed retry without descriptor authority cannot fall back to ordinary execution");
     }
 #endif
     Fixture fixture;

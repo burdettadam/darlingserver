@@ -58,6 +58,11 @@ int DarlingServer::Process::_selectedExecStandardObservationStatusLocked(const P
 
 int DarlingServer::Process::_selectedExecStandardPlanStatusLocked(const PreparedExec& selected,
 	bool requireConfirmation) const {
+	const bool restricted = selected.credentialPlan &&
+		selected.credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id;
+	if (restricted && (!_replacementImageMemoryCapture ||
+		!_replacementImageMemoryCapture->standardObservationEnabled() ||
+		!_replacementImageMemoryCapture->standardDispositionEnabled())) return -EOPNOTSUPP;
 	if (int error = _selectedExecStandardObservationStatusLocked(selected)) return error;
 	const auto& plan = selected.standardPlan;
 	const auto& confirmation = selected.standardConfirmation;
@@ -68,6 +73,7 @@ int DarlingServer::Process::_selectedExecStandardPlanStatusLocked(const Prepared
 		eternalID(), selected.session->attachment, _execImageSequence, selected.attempt) ||
 		!plan->matches(selected.admittedStandardDescriptors, selected.admittedSupervisorStandards,
 			selected.admittedSupervisorLifetime)) return -ESTALE;
+	if (restricted && plan->mode() != ExecStandardPlan::Mode::RepairClosed) return -EPERM;
 	if (int error = plan->status()) return error;
 	if (!confirmation) return requireConfirmation ? -EPROTO : 0;
 	if (!confirmation->plan || !confirmation->standards || !confirmation->supervisor ||

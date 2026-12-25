@@ -1463,7 +1463,12 @@ bool DarlingServer::Process::codeSigningImageForAuditVersion(uint32_t version,
 }
 
 bool DarlingServer::Process::_publicationAcceptedLocked() const {
-	if (!_execPublication) return true;
+	if (!_execPublication) return !_publishedExec;
+	if (!_publishedExec || _publishedExec->attempt != _activeExecAttempt ||
+		_publishedExec->imageSequence != _execImageSequence || _publishedExec->image != _activeExecImage ||
+		!_publishedExec->predecessorIPCRetired || !_publishedExec->credentialPlan ||
+		_publishedExec->credentialPlan->policy != dtape_exec_credential_policy_trusted_set_id ||
+		_publishedExec->credentials.supplementaryGroups != _groups) return false;
 	// Registration verified the sealed image for this exact replacement.
 	// Credential activation still requires independent restricted admission.
 	return _tracerProcess.expired() && _activeExecImage && _activeExecAttempt && _execImageSequence == _activeExecAttempt &&
@@ -1850,7 +1855,7 @@ void DarlingServer::Process::notifyDead() {
 	std::shared_ptr<const RetainedImageMemory> retiredMemory;
 	std::shared_ptr<ReplacementImageMemoryCapture> retiredMemoryCapture;
 	std::shared_ptr<PreparedExec> retiredPreparation;
-	std::shared_ptr<PreparedExec> retiredPendingSelected, retiredActiveSelected;
+	std::shared_ptr<PreparedExec> retiredPendingSelected, retiredActiveSelected, retiredPublished;
 	std::shared_ptr<BlockingCancellationDomain> retiredImageLifetime, retiredBlockingDomain;
 	struct ReleaseOnExit {
 		std::unique_ptr<PreparedKernelWork> work;
@@ -1881,6 +1886,7 @@ void DarlingServer::Process::notifyDead() {
 		retiredPreparation = std::move(_preparedExec);
 		retiredPendingSelected = std::move(_pendingSelectedExec);
 		retiredActiveSelected = std::move(_activeSelectedExec);
+		retiredPublished = std::move(_publishedExec);
 		_execReplacementReady = false;
 		retiredImageLifetime = std::move(_blockingImageLifetime);
 		retiredBlockingDomain = std::move(_blockingImageDomain);

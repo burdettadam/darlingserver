@@ -8,11 +8,6 @@ if (NOT CMAKE_BUILD_TYPE AND NOT DSERVER_ASAN AND NOT DSERVER_UBSAN)
 	add_compile_options(-O2)
 endif()
 
-option(DSERVER_EXEC_ROUTE_DIAGNOSTICS "Report protected image lookup and completion without paths or IDs" OFF)
-if (DSERVER_EXEC_ROUTE_DIAGNOSTICS)
-	set_property(SOURCE src/process.cpp APPEND PROPERTY COMPILE_DEFINITIONS DSERVER_EXEC_ROUTE_DIAGNOSTICS=1)
-endif()
-
 option(DSERVER_TOOLS "Build darlingserver tools (for debugging)" OFF)
 option(DSERVER_ASAN "Build darlingserver with ASAN" OFF)
 option(DSERVER_UBSAN "Build darlingserver with UBSAN" OFF)

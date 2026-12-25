@@ -369,7 +369,7 @@ namespace DarlingServer {
 		// These phase owners retain the same preparation and the same source
 		// already present in the existing pending/active image slots. There is
 		// no second descriptor registry or replacement pathname lookup.
-		std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec;
+		std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec, _publishedExec;
 		int _noteSelectedExecCheckout(Thread* thread, ExecAttemptID& attempt, int imageFD);
 		// Fork check-in completes before exec. The child keeps Complete until
 		// the replacement takes over, including during the predecessor's bind.

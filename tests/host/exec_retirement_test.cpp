@@ -80,8 +80,10 @@ struct Process {
 	std::shared_ptr<Memory> _imageMemory = std::make_shared<Memory>();
 	std::shared_ptr<const Filesystem::ReadableObject> _activeExecImage;
 	std::shared_ptr<const ExecPublication> _execPublication;
+	int _selectedExecStandardPlanStatusLocked(const PreparedExec&, bool) const { std::abort(); }
+	int _selectedExecStartupStatusLocked(const PreparedExec&) const { std::abort(); }
 	bool _publicationAcceptedLocked() const { return !_execPublication; }
-	std::shared_ptr<PreparedExec> _activeSelectedExec, _pendingSelectedExec;
+	std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec, _publishedExec;
 	std::unordered_map<uint64_t,std::shared_ptr<const Filesystem::ReadableObject>> _pendingExecAttempts;
 	int error=0, retired=0, notifications=0;
 	uint64_t eternalID() const { return 7; }
@@ -128,6 +130,9 @@ static void transactionControls() {
 	REQUIRE(tx.verifySources() == 0);
 	REQUIRE(tx.admit(true, std::make_shared<Filesystem::ProcessState>(), selected, {}) == -ESTALE);
 	REQUIRE(tx.admit(true, session, std::make_shared<PreparedExec>(*selected), {}) == -ESTALE);
+	REQUIRE(tx.admit(true, session, std::shared_ptr<PreparedExec>(session, selected.get()), {}) == -ESTALE);
+	selected->standardPlan = std::shared_ptr<const ExecStandardPlan>(session, plan.get());
+	REQUIRE(tx.admit(true, session, selected, {}) == -ESTALE);
 	selected->standardPlan.reset();
 	REQUIRE(tx.admit(true, session, selected, {}) == -ESTALE);
 	selected->standardPlan = plan;
@@ -143,24 +148,49 @@ static void publicationControls() {
 	ExecTransaction<Filesystem::ProcessState, PreparedExec, ExecStandardPlan> tx;
 	auto publication = std::make_shared<const ExecPublication>();
 	auto session = std::make_shared<Filesystem::ProcessState>();
-	REQUIRE(tx.admit(false, session, {}, publication) == 0 && !tx.canWait());
+	auto native = std::make_shared<PreparedExec>(PreparedExec{3, std::make_shared<Domain>()});
+	REQUIRE(tx.admit(false, session, {}, publication) == -ESTALE);
+	REQUIRE(tx.admit(false, session, native, publication) == 0 && !tx.canWait());
 	REQUIRE(tx.verifySources() == 0);
 	REQUIRE(tx.admit(false, session, {}, {}) == -ESTALE);
 	std::shared_ptr<const ExecPublication> alias(session, publication.get());
-	REQUIRE(tx.admit(false, session, {}, alias) == -ESTALE);
-	REQUIRE(tx.admit(false, session, {}, publication) == 0);
+	REQUIRE(tx.admit(false, session, native, alias) == -ESTALE);
+	REQUIRE(tx.admit(false, session, native, publication) == 0);
 	Lock lock;
 	Task task{&lock};
 	std::lock_guard guard(lock);
 	bool publish = true;
 	REQUIRE(tx.commit(&task, publish, [&] { REQUIRE(task.locked); return -EPERM; },
 		[] { std::abort(); }) == -EPERM);
-	REQUIRE(!publish && !task.locked && !task.ordinary && !task.applied && !tx.completedPublication());
-	REQUIRE(tx.commit(&task, publish, [] { return 0; }, [] {}) == 0);
-	REQUIRE(!publish && !task.locked && task.ordinary == 1 && !task.applied && tx.completedPublication());
+	REQUIRE(!publish && !task.locked && !task.ordinary && !task.applied);
+	REQUIRE(tx.commit(&task, publish, [] { return 0; }, [] { std::abort(); }) == -EOPNOTSUPP);
+	REQUIRE(!publish && !task.locked && !task.ordinary && !task.applied);
+}
+
+static void sessionlessSources() {
+	Lock lock;
+	Task task{&lock};
+	auto publication = std::make_shared<const ExecPublication>();
+	auto native = std::make_shared<PreparedExec>(PreparedExec{3, std::make_shared<Domain>()});
+	auto plan = std::make_shared<ExecStandardPlan>(ExecStandardPlan{&lock, -ESTALE});
+	native->standardPlan = plan;
+	ExecTransaction<Filesystem::ProcessState, PreparedExec, ExecStandardPlan> tx;
+	REQUIRE(tx.admit(false, {}, native, publication) == 0 && tx.needsVerification());
+	REQUIRE(tx.verifySources() == -ESTALE && tx.needsVerification());
+	plan->error = 0;
+	REQUIRE(tx.verifySources() == 0 && !tx.needsVerification());
+	REQUIRE(tx.admit(false, {}, native, publication) == 0);
+	std::lock_guard guard(lock);
+	bool publish = false;
+	int retired = 0;
+	REQUIRE(tx.commit(&task, publish, [] { return -EPERM; }, [] { std::abort(); }) == -EPERM);
+	REQUIRE(!publish && !task.applied && !task.ordinary);
+	REQUIRE(tx.commit(&task, publish, [] { return 0; }, [&] { ++retired; }) == 0);
+	REQUIRE(publish && task.applied == 1 && !task.ordinary && retired == 1);
 }
 
 int main() {
+	sessionlessSources();
 	publicationControls();
 	transactionControls();
 	for (bool selected : {false,true}) {
