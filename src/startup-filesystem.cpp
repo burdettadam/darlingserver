@@ -3,6 +3,8 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <darlingserver/process-lifetime.hpp>
+#include <darlingserver/exec-native-observers.hpp>
+#include <darlingserver/supervisor-channel.hpp>
 #include <system_error>
 #include <utility>
 
@@ -150,6 +152,34 @@ int StartupFilesystem::selectForProcess(Filesystem::PathContext& output) const {
 int StartupFilesystem::initialProcessStatus(pid_t nativeProcess) const {
 	if (_source != Source::Composefs || !_identity) return -ENOENT;
 	if (nativeProcess <= 0 || nativeProcess != _initialProcess) return -EPERM;
+	return processLifetimeStatus(_initialProcessFD.fd());
+}
+
+int StartupComposefsChild::legacyChannelStatus(pid_t process, InitialImageMemoryCapture& initial,
+	ReplacementImageMemoryCapture& replacement) {
+	if (initial._nativeProcess != process || replacement._nativeProcess != process) return -ESTALE;
+	// Check-in runs on a server worker. Never wait behind an exchange or
+	// change channel options while observing the enrolled pair.
+	std::unique_lock first(initial._mutex, std::try_to_lock);
+	if (!first.owns_lock()) return -EAGAIN;
+	std::unique_lock second(replacement._mutex, std::try_to_lock);
+	if (!second.owns_lock()) return -EAGAIN;
+	return SupervisorTransport::channelPairStatus(initial._channel.fd(), replacement._channel.fd(),
+		initial._supervisor);
+}
+
+int StartupFilesystem::legacyCheckinStatus(pid_t nativeProcess, int registrationPin) const {
+	if (_source != Source::Legacy) return -ENXIO;
+	// The enrollment belongs only to the launcher's direct child. Ordinary
+	// descendants follow native check-in and acquire none of these resources.
+	if (nativeProcess != _initialProcess) return 0;
+	auto resources = std::atomic_load(&_initialResources);
+	if (!resources) return 0;
+	if (!resources->initial || !resources->replacement || !resources->nullDevice) return -ESTALE;
+	if (int error = ExecNativeObservers::matchProcessPins(_initialProcessFD.fd(), registrationPin,
+		nativeProcess)) return error;
+	if (int error = StartupComposefsChild::legacyChannelStatus(nativeProcess,
+		*resources->initial, *resources->replacement)) return error;
 	return processLifetimeStatus(_initialProcessFD.fd());
 }
 

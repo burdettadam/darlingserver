@@ -31,6 +31,9 @@ public:
 	static int initial(const StartupFilesystem& owner, pid_t process) {
 		return owner.initialProcessStatus(process);
 	}
+	static int legacy(const StartupFilesystem& owner, pid_t process) {
+		return owner.legacyCheckinStatus(process, -1);
+	}
 };
 }
 
@@ -119,6 +122,7 @@ int main(int argc, char** argv) {
 			check(Server::select(owner, selected) == -ENOENT && !selected.root() &&
 				Server::initial(owner, getpid()) == -ENOENT,
 				"legacy declarations supply neither a selected Process context nor initial identity");
+			check(!Server::legacy(owner, getpid()), "ordinary legacy check-in needs no supervisor pin");
 			const ProtectedGeneration* protectedInput = reinterpret_cast<const ProtectedGeneration*>(1);
 			check(owner.protectedGeneration(protectedInput) == 0 && !protectedInput,
 				"an absent protected capsule stays absent through the owner");

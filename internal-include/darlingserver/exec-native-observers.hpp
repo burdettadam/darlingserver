@@ -13,6 +13,7 @@
 #include <new>
 #include <optional>
 #include <string_view>
+#include <sys/stat.h>
 #include <sys/vfs.h>
 #include <linux/magic.h>
 #include <unistd.h>
@@ -80,6 +81,21 @@ inline int lifetimePid(int pidfd, int& pid, int expectedParent = 0) noexcept {
 	if (int exited = processLifetimeStatus(pidfd)) return exited;
 	pid = candidate;
 	return 0;
+}
+
+// The launch pin and registration pin can be independent pidfd_open calls.
+// Compare their kernel identities while the original subject is still live.
+inline int matchProcessPins(int original, int registered, pid_t expected) noexcept {
+	if (expected <= 0) return -EINVAL;
+	for (int fd : {original, registered}) {
+		int pid;
+		if (int error = lifetimePid(fd, pid)) return error;
+		if (pid != expected) return -ESTALE;
+	}
+	struct stat pinned{}, offered{};
+	if (fstat(original, &pinned) || fstat(registered, &offered)) return -errno;
+	if (pinned.st_dev != offered.st_dev || pinned.st_ino != offered.st_ino) return -ESTALE;
+	return processLifetimeStatus(original);
 }
 
 // A procfs mounted by an ancestor namespace can name a different task at

@@ -10,8 +10,10 @@ defaults to OFF. It requires the pinned generation root, identifier and
 manifest. After lower verification and the permanent native ID drop, the
 launcher enrolls the waiting child through the same protected endpoint.
 The server retains the channel pair and checks the manifest and resources
-again before release. Legacy check-in still uses the native route. Enrollment
-alone supplies neither a managed filesystem nor an image or credential grant.
+again before release. On native Legacy check-in, the direct child's
+registration pidfd must match the retained startup pin and both reply
+channels must still be live. Descendants do not inherit the enrollment.
+This check supplies neither a managed filesystem nor an image or credential grant.
 
 After dropping native privileges, the server connects to the pinned native
 /run/darling/exec-supervisor.sock inode. Its parent directories must be

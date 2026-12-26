@@ -761,8 +761,15 @@ const DarlingServer::StartupFilesystem& DarlingServer::Server::startupFilesystem
 }
 
 int DarlingServer::Server::attachStartupFilesystem(std::shared_ptr<Thread> thread) {
-	if (_startupFilesystem.source() == StartupFilesystem::Source::Legacy) return 0;
 	if (!thread) return -ESRCH;
+	if (_startupFilesystem.source() == StartupFilesystem::Source::Legacy) {
+		auto process = thread->process();
+		if (!process) return -ESRCH;
+		// The notification descriptor may be a pipe. Only the process pin
+		// retained at registration can identify the enrolled child.
+		const auto& pin = process->_execPidfd;
+		return _startupFilesystem.legacyCheckinStatus(process->id(), pin ? pin->fd() : -1);
+	}
 	// The active Thread owns its Process. Transfer the Thread owner onward;
 	// the capture path retains both objects before it can suspend this stack.
 	auto* process = thread->process().get();

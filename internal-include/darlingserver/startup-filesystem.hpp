@@ -60,6 +60,7 @@ private:
 	// child's pidfd. This is separate from retained image confinement: a child
 	// exit does not invalidate another retained image reference globally.
 	int initialProcessStatus(pid_t nativeProcess) const;
+	int legacyCheckinStatus(pid_t nativeProcess, int registrationPin) const;
 	friend class Process;
 	friend class Server;
 

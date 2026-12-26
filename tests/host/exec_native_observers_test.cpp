@@ -82,6 +82,11 @@ static void launcherChecks(int subject, pid_t child) {
 	using namespace ExecNativeObservers;
 	FD self(syscall(SYS_pidfd_open, getpid(), 0));
 	check(self.fd() >= 0);
+	FD registration(syscall(SYS_pidfd_open, child, 0));
+	check(!matchProcessPins(subject, registration.fd(), child));
+	check(matchProcessPins(subject, self.fd(), child) == -ESTALE);
+	check(matchProcessPins(self.fd(), registration.fd(), child) == -ESTALE);
+	check(matchProcessPins(subject, -1, child) == -ESRCH);
 	check(!inspectLaunch(self.fd(), getpid(), subject, child));
 	check(inspectLaunch(subject, getpid(), subject, child) == -ESTALE);
 	check(inspectLaunch(self.fd(), getpid(), self.fd(), child) == -ESTALE);

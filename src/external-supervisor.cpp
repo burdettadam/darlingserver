@@ -5,7 +5,6 @@
 #include <darlingserver/native-standard-metadata.hpp>
 #include <darlingserver/supervisor-endpoint.hpp>
 #include <darlingserver/supervisor-transport.hpp>
-#include <sys/stat.h>
 
 namespace DarlingServer {
 int ExternalSupervisor::validateLaunch() const {
@@ -65,12 +64,8 @@ int ExternalSupervisor::enroll(FD connection, const NativeWorkContext& context) 
 	if (int error = receiveSupervisorPacket(socket, _launcher, &request, sizeof(request), 1, received, extra))
 		return error;
 	if (std::memcmp(&_expected, &request, sizeof(request))) return -ESTALE;
-	int pid;
-	if (int error = ExecNativeObservers::lifetimePid(received.fd(), pid)) return error;
-	struct stat pinned{}, offered{};
-	if (fstat(_child.fd(), &pinned) || fstat(received.fd(), &offered)) return -errno;
-	if (pid != _expected.nativeProcess || pinned.st_dev != offered.st_dev ||
-		pinned.st_ino != offered.st_ino) return -ESTALE;
+	if (int error = ExecNativeObservers::matchProcessPins(_child.fd(), received.fd(),
+		_expected.nativeProcess)) return error;
 
 	FD local[2], remote[2];
 	int channels[2];

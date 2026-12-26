@@ -40,7 +40,7 @@ inline int supervisorStatus(int lifetime) noexcept {
 	return error == -ESRCH ? -EPIPE : error;
 }
 
-inline int prepareChannelPair(int initial, int replacement,
+inline int channelPairStatus(int initial, int replacement,
 	const struct ucred& supervisor, int parent = -1) {
 	if (initial < 0 || replacement < 0 || parent < -1 || initial == replacement) return -EINVAL;
 	// All SO_PEERCRED observations must name the same live process. Hold
@@ -70,7 +70,12 @@ inline int prepareChannelPair(int initial, int replacement,
 	int ready;
 	do { ready = poll(channels, 2, 0); } while (ready < 0 && errno == EINTR);
 	if (ready < 0) return -errno;
-	if (ready) return -EPIPE;
+	return ready ? -EPIPE : 0;
+}
+
+inline int prepareChannelPair(int initial, int replacement,
+	const struct ucred& supervisor, int parent = -1) {
+	if (int error = channelPairStatus(initial, replacement, supervisor, parent)) return error;
 	if (int error = prepareChannel(initial, supervisor)) return error;
 	return prepareChannel(replacement, supervisor);
 }

@@ -74,6 +74,8 @@ class StartupComposefsChild {
 	std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
 	std::optional<Filesystem::DeclarationGeneration> _legacyEnrollment;
 	int legacyHandoffStatus(const Filesystem::ProtectedGeneration* image) const noexcept;
+	static int legacyChannelStatus(pid_t process, InitialImageMemoryCapture& initial,
+		ReplacementImageMemoryCapture& replacement);
 	int enrollSupervisor(const Filesystem::DeclarationGeneration& manifest);
 	friend class StartupComposefsCoordinator;
 	friend class StartupFilesystem;
