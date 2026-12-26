@@ -1850,14 +1850,20 @@ int main(int argc, char** argv) {
 			std::move(composefsRequest), protectedStartupChild, preparedComposefsGeneration);
 		// The production stream repair source belongs to the waiting child.
 		// Open it only after the coordinator has permanently dropped native IDs.
-		if ((composefsSelected || DarlingServer::ProtectedLegacy::enrollSupervisor) && !generationError)
+		if ((composefsSelected || DarlingServer::ProtectedLegacy::enrollSupervisor) && !generationError) {
+			generationStage = "null device preparation";
 			generationError = protectedStartupChild.prepareNullDevice();
+		}
 #if DARLING_COMPOSEFS_EXEC_SUPERVISOR
-		if (composefsSelected && !generationError)
+		if (composefsSelected && !generationError) {
+			generationStage = "supervisor enrollment";
 			generationError = protectedStartupChild.prepareExecutionSupervisor(preparedComposefsGeneration);
+		}
 #endif
-		if (DarlingServer::ProtectedLegacy::enrollSupervisor && !generationError)
+		if (DarlingServer::ProtectedLegacy::enrollSupervisor && !generationError) {
+			generationStage = "supervisor enrollment";
 			generationError = protectedStartupChild.prepareExecutionSupervisor(preparedGeneration);
+		}
 	} else {
 		perma_drop_privileges(originalUID, originalGID);
 		prctl(PR_SET_DUMPABLE, 1UL, 0UL, 0UL, 0UL);
