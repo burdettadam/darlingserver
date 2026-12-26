@@ -75,12 +75,20 @@ must advance the image sequence without changing the process identity.
   launcher thread identities through Confirm. Both messages share a single
   deadline of at most 15 seconds. A separate open of the same device fails
   even when every metadata field and redirection matches.
+- `StandardMode::RepairClosed` uses the same paired exchange. The service
+  must supply a nonblocking, single-use `IssuedStandards` lookup keyed by
+  the original Admit binding. At Confirm, all three installed descriptions
+  must match the retained issue record, have the recorded status flags,
+  have no slot CLOEXEC bits and be independent of every inherited description.
+  Only the issuing authority can supply this record. Neither request
+  carries descriptors. The owner must release pending rights on terminal
+  return, even if cancellation or peer exit prevented the lookup. The
+  production issuer is still absent.
 
 A premature read may return EAGAIN. Once Admit is consumed, a stale packet,
 cancellation or timeout closes both channels and releases every retained
-endpoint. A standalone Confirm is rejected. The preservation mode applies
-only to unchanged descriptions. Restricted repair needs independent proof
-that each replacement aliases the exact issued endpoint.
+endpoint. A standalone Confirm is rejected. The comparison ends at Confirm.
+It does not establish continuous stability through credential activation.
 
 The supervisor uses pidfd_getfd for slots 0 through 2 and F_DUPFD_QUERY to
 compare open descriptions across samples. Linux gives a duplicate its own

@@ -120,6 +120,22 @@ struct StandardSample {
 		if (slots != next.slots) return -ESTALE;
 		return descriptions.compare(next.descriptions);
 	}
+
+	int verifyRepair(const NativeStandardSnapshot& issued, const StandardSample& installed) const noexcept {
+		for (size_t i = 0; i < issued.slots.size(); ++i) {
+			const int fd = issued.slots[i].fd();
+			if (fd < 3 || issued.descriptorFlags[i] || descriptions.descriptorFlags[i]) return -EPROTO;
+			// Every issued description must be private relative to the
+			// inherited set, including aliases across different slots.
+			for (const auto& original : descriptions.slots) {
+				if (original.fd() < 0) continue;
+				int error = dserver_native_standard_verify_alias(original.fd(), fd);
+				if (!error) return -ESTALE;
+				if (error != -ESTALE) return error;
+			}
+		}
+		return issued.compare(installed.descriptions);
+	}
 };
 
 int receiveRequest(int channel, const ucred& launcher, const Protocol::Binding& binding) {
@@ -144,10 +160,12 @@ int ExternalSupervisor::retire(int error) {
 }
 
 int ExternalSupervisor::respondStandards(const Protocol::Binding admit, StandardMode mode,
-	const NativeWorkContext& context) {
+	const NativeWorkContext& context, IssuedStandards* authority) {
 	if (_replacement.fd() < 0) return -ENOTCONN;
-	if (mode != StandardMode::ObserveOnly && mode != StandardMode::PreserveExisting)
+	const bool repair = mode == StandardMode::RepairClosed;
+	if (!repair && mode != StandardMode::ObserveOnly && mode != StandardMode::PreserveExisting)
 		return retire(-EOPNOTSUPP);
+	if (repair != bool(authority)) return retire(-EINVAL);
 	if (!Protocol::validBinding(admit)) return retire(-EINVAL);
 	if (admit.phase != dserver_exec_startup_admit) return retire(-EPROTO);
 	if (admit.nativeProcess != _expected.nativeProcess || admit.imageSequence <= _last.imageSequence ||
@@ -165,6 +183,7 @@ int ExternalSupervisor::respondStandards(const Protocol::Binding admit, Standard
 	if (int error = receiveRequest(channel, _launcher, admit))
 		return wouldRetry(error) ? error : retire(error);
 
+	NativeStandardSnapshot issued;
 	auto respond = [&](const Protocol::Binding& binding, StandardSample& sample,
 		const StandardSample* previous) -> int {
 		if (int error = serviceStatus(budget.checkpoint())) return error;
@@ -173,11 +192,13 @@ int ExternalSupervisor::respondStandards(const Protocol::Binding admit, Standard
 		if (int error = last.inspect(_child.fd(), _expected.nativeProcess)) return error;
 		if (int error = sample.compare(last)) return error;
 		if (previous) {
-			if (int error = previous->compare(sample)) return error;
+			if (int error = repair ? previous->verifyRepair(issued, sample) : previous->compare(sample)) return error;
+		} else if (repair) {
+			for (auto flags : sample.descriptions.descriptorFlags) if (flags) return -EOPNOTSUPP;
 		}
 		Protocol::Response response{};
 		if (int error = Protocol::encodeResponse(binding, sample.slots, response)) return error;
-		const bool pairedAdmit = mode == StandardMode::PreserveExisting && !previous;
+		const bool pairedAdmit = mode != StandardMode::ObserveOnly && !previous;
 		if (int error = pairedAdmit ? evidence.recheck() : evidence.finish()) return error;
 		if (int error = serviceStatus(budget.checkpoint())) return error;
 		return sendSupervisorPacket(channel, &response, sizeof(response));
@@ -185,7 +206,7 @@ int ExternalSupervisor::respondStandards(const Protocol::Binding admit, Standard
 
 	StandardSample admitted;
 	if (int error = respond(admit, admitted, nullptr)) return retire(error);
-	if (mode == StandardMode::PreserveExisting) {
+	if (mode != StandardMode::ObserveOnly) {
 		auto confirm = admit;
 		confirm.phase = dserver_exec_startup_confirm;
 		for (;;) {
@@ -196,6 +217,10 @@ int ExternalSupervisor::respondStandards(const Protocol::Binding admit, Standard
 			break;
 		}
 		if (int error = evidence.recheck()) return retire(error);
+		if (repair) {
+			if (int error = serviceStatus(budget.checkpoint())) return retire(error);
+			if (int error = authority->take(admit, issued)) return retire(error);
+		}
 		StandardSample installed;
 		if (int error = respond(confirm, installed, &admitted)) return retire(error);
 	}

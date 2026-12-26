@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/native-work.hpp>
+#include <darlingserver/native-standard-snapshot.hpp>
 #include <darlingserver/supervisor-packet.hpp>
 #include <darlingserver/supervisor-standard-protocol.hpp>
 
@@ -30,9 +31,18 @@ public:
 	// The launch record selects this mode before the first request. An
 	// observation never retains endpoints beyond its reply. Preservation
 	// pairs Admit and Confirm on one bounded service worker.
-	enum class StandardMode { ObserveOnly, PreserveExisting };
+	enum class StandardMode { ObserveOnly, PreserveExisting, RepairClosed };
+	// Service-owned, nonblocking lookup of the exact issued descriptions.
+	// Never populate this from the child, its Confirm packet or a new sample.
+	// The owner must discard pending rights on terminal return, including
+	// cancellation before take(). Only retry while the session remains open.
+	struct IssuedStandards {
+		virtual ~IssuedStandards() = default;
+		virtual int take(const SupervisorStandardProtocol::Binding& admit,
+			NativeStandardSnapshot& issued) noexcept = 0;
+	};
 	int respondStandards(SupervisorStandardProtocol::Binding admit, StandardMode mode,
-		const NativeWorkContext& context = {});
+		const NativeWorkContext& context = {}, IssuedStandards* authority = nullptr);
 	int initial() const { return _initial.fd(); }
 	int replacement() const { return _replacement.fd(); }
 };

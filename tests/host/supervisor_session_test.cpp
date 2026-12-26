@@ -14,10 +14,18 @@ using Protocol = SupervisorStandardProtocol;
 using Mode = ExternalSupervisor::StandardMode;
 enum class Case {
 	Normal, WrongAttempt, WrongPhase, ExtraRight, Replay, ConfirmFirst, Exited, UnknownMode,
-	Reopen, StatusFlags, Cloexec, Close, Open, WrongConfirm, NewWorker, Cancel, Timeout, Observe
+	Reopen, StatusFlags, Cloexec, Close, Open, WrongConfirm, NewWorker, Cancel, Timeout, Observe,
+	Repair, Substitute, MissingIssue, MissingAuthority, RepairFlags, RepairCloexec, Inherited, RepairCancel
 };
 
+static bool repairing(Case scenario) {
+	return scenario == Case::Repair || scenario == Case::Substitute || scenario == Case::MissingIssue ||
+		scenario == Case::RepairFlags || scenario == Case::RepairCloexec || scenario == Case::Inherited ||
+		scenario == Case::RepairCancel;
+}
+
 static bool paired(Case scenario) {
+	if (repairing(scenario)) return true;
 	switch (scenario) {
 		case Case::Normal: case Case::Reopen: case Case::StatusFlags: case Case::Cloexec:
 		case Case::Close: case Case::Open: case Case::WrongConfirm: case Case::NewWorker: case Case::Cancel: case Case::Timeout:
@@ -51,7 +59,20 @@ static Protocol::Binding binding(pid_t child, uint32_t phase, uint64_t attempt =
 
 // Run only in the test child, after the launcher receives Admit. A fresh
 // open can preserve all metadata and even the alias relation between 0/1.
-static void changeSlots(Case scenario) {
+static void changeSlots(Case scenario, int issued) {
+	if (repairing(scenario)) {
+		FD alternate(open("/dev/null", O_RDWR | O_CLOEXEC));
+		check(alternate.fd() >= 2);
+		int last = scenario == Case::Substitute ? alternate.fd() : issued;
+		// An open can itself occupy the closed slot, so retain a high alias.
+		FD copy(fcntl(last, F_DUPFD_CLOEXEC, 3));
+		check(copy.fd() >= 3);
+		alternate = FD();
+		check(dup2(issued, 0) == 0 && dup2(issued, 1) == 1 && dup2(copy.fd(), 2) == 2);
+		if (scenario == Case::RepairFlags) check(!fcntl(2, F_SETFL, O_NONBLOCK));
+		if (scenario == Case::RepairCloexec) check(!fcntl(2, F_SETFD, FD_CLOEXEC));
+		return;
+	}
 	switch (scenario) {
 		case Case::Normal:
 			check(dup2(1, 0) == 0);
@@ -72,10 +93,11 @@ static void changeSlots(Case scenario) {
 	}
 }
 
-static void launcher(int fixture, const ucred& supervisor, Case scenario) {
+static void launcher(int fixture, const ucred& supervisor, Case scenario, int issued) {
 	int gate[2];
 	check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, gate));
-	FD source(open("/dev/null", O_RDWR | O_CLOEXEC));
+	FD source(scenario == Case::Inherited ? fcntl(issued, F_DUPFD_CLOEXEC, 3) :
+		open("/dev/null", O_RDWR | O_CLOEXEC));
 	check(source.fd() > 2);
 	const bool probeRelease = scenario == Case::Observe || scenario == Case::Cancel || scenario == Case::Timeout;
 	FD reader, writer;
@@ -90,7 +112,7 @@ static void launcher(int fixture, const ucred& supervisor, Case scenario) {
 	if (!child) {
 		close(gate[1]);
 		close(fixture);
-		check(dup2(source.fd(), 0) == 0 && dup3(source.fd(), 1, O_CLOEXEC) == 1);
+		check(dup2(source.fd(), 0) == 0 && dup3(source.fd(), 1, repairing(scenario) ? 0 : O_CLOEXEC) == 1);
 		if (probeRelease) {
 			check(dup2(writer.fd(), 2) == 2);
 			writer = FD();
@@ -101,7 +123,7 @@ static void launcher(int fixture, const ucred& supervisor, Case scenario) {
 		char byte;
 		auto count = read(gate[0], &byte, 1);
 		if (count == 1) {
-			changeSlots(scenario);
+			changeSlots(scenario, issued);
 			check(write(gate[0], ".", 1) == 1);
 			count = read(gate[0], &byte, 1);
 		}
@@ -146,10 +168,13 @@ static void launcher(int fixture, const ucred& supervisor, Case scenario) {
 				slots[i].mode == st.st_mode && slots[i].specialDevice == st.st_rdev &&
 				slots[i].statusFlags == static_cast<unsigned>(fcntl(source.fd(), F_GETFL)));
 		}
-		check(slots[0].descriptorFlags == 0 && slots[1].descriptorFlags == DSERVER_EXEC_STANDARD_CLOEXEC);
+		check(slots[0].descriptorFlags == 0 &&
+			slots[1].descriptorFlags == (repairing(scenario) ? 0u : DSERVER_EXEC_STANDARD_CLOEXEC));
 		if (probeRelease) {
 			check(!fstat(writer.fd(), &st));
 			check(slots[2].present && slots[2].inode == st.st_ino && slots[2].device == st.st_dev);
+		} else if (repairing(scenario) && kind == dserver_exec_startup_confirm) {
+			check(slots[2].present && !slots[2].descriptorFlags && slots[2].inode == st.st_ino);
 		} else check(!slots[2].present);
 	};
 	if (paired(scenario) || scenario == Case::Replay || scenario == Case::Observe)
@@ -171,10 +196,12 @@ static void launcher(int fixture, const ucred& supervisor, Case scenario) {
 			check(read(wait.fd(), &byte, 1) == 0);
 		});
 	}
-	if (scenario == Case::Normal) {
+	if (scenario == Case::Repair) {
+		phase(dserver_exec_startup_confirm, 7);
+	} else if (scenario == Case::Normal) {
 		phase(dserver_exec_startup_confirm, 7);
 		phase(dserver_exec_startup_admit, 9);
-	} else if (scenario == Case::Cancel) {
+	} else if (scenario == Case::Cancel || scenario == Case::RepairCancel) {
 		// Signal retirement only after receipt of the first reply.
 		check(write(fixture, ".", 1) == 1);
 	} else if (scenario != Case::Observe && scenario != Case::Timeout) {
@@ -189,7 +216,7 @@ static void launcher(int fixture, const ucred& supervisor, Case scenario) {
 			changed ? 8 : 7), request));
 		check(!sendSupervisorPacket(second.fd(), &request, sizeof(request), &descriptor, scenario == Case::ExtraRight));
 	}
-	if (scenario != Case::Normal && scenario != Case::Observe) {
+	if (scenario != Case::Normal && scenario != Case::Observe && scenario != Case::Repair) {
 		char byte;
 		int count = recv(second.fd(), &byte, 1, 0);
 		check(!count || (count < 0 && errno == ECONNRESET));
@@ -211,16 +238,33 @@ static void launcher(int fixture, const ucred& supervisor, Case scenario) {
 	}
 }
 
+struct IssueRecord final : ExternalSupervisor::IssuedStandards {
+	Protocol::Binding expected{};
+	NativeStandardSnapshot snapshot;
+	bool consumed = false;
+	int take(const Protocol::Binding& admit, NativeStandardSnapshot& output) noexcept override {
+		check(!consumed && Protocol::sameBinding(admit, expected));
+		consumed = true;
+		output = std::move(snapshot);
+		return 0;
+	}
+};
+
 static void run(Case scenario) {
 	int link[2];
 	pair(link);
+	FD issued;
+	if (repairing(scenario)) {
+		issued = FD(open("/dev/null", O_RDWR | O_CLOEXEC));
+		check(issued.fd() > 2);
+	}
 	ucred supervisor{getpid(), getuid(), getgid()};
 	auto server = fork();
 	check(server >= 0);
 	if (!server) {
 		alarm(6);
 		close(link[0]);
-		launcher(link[1], supervisor, scenario);
+		launcher(link[1], supervisor, scenario, issued.fd());
 		_exit(0);
 	}
 	close(link[1]);
@@ -231,6 +275,14 @@ static void run(Case scenario) {
 	check(!receiveSupervisorPacket(fixture.fd(), sender, &child, sizeof(child), 1, control, extra));
 	ExternalSupervisor service(sender, {4, child, {0x49}}, pin(server), pin(child));
 	const auto admit = binding(child, dserver_exec_startup_admit);
+	IssueRecord record;
+	record.expected = admit;
+	if (repairing(scenario)) {
+		for (unsigned i = 0; i < 3; ++i) {
+			if (i == 2 && scenario == Case::MissingIssue) continue;
+			check(!record.snapshot.record(i, FD(fcntl(issued.fd(), F_DUPFD_CLOEXEC, 3))));
+		}
+	}
 	check(service.respondStandards(admit, Mode::PreserveExisting) == -ENOTCONN);
 	ready(control.fd());
 	check(!service.enroll(std::move(control)));
@@ -245,7 +297,7 @@ static void run(Case scenario) {
 	auto mode = paired(scenario) ? Mode::PreserveExisting : Mode::ObserveOnly;
 	if (scenario == Case::UnknownMode) mode = static_cast<Mode>(99);
 	NativeWorkContext context;
-	if (scenario == Case::Cancel) {
+	if (scenario == Case::Cancel || scenario == Case::RepairCancel) {
 		context = NativeWorkContext([fd = fixture.fd()] {
 			pollfd p{fd, POLLIN, 0};
 			return poll(&p, 1, 0) == 1 && (p.revents & POLLIN);
@@ -255,18 +307,27 @@ static void run(Case scenario) {
 	// leaves the guest and launcher alive but never sends Confirm.
 	if (scenario == Case::Timeout)
 		context = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::milliseconds(350));
-	int result = service.respondStandards(expected, mode, context);
+	if (repairing(scenario) || scenario == Case::MissingAuthority) mode = Mode::RepairClosed;
+	int result = service.respondStandards(expected, mode, context, repairing(scenario) ? &record : nullptr);
+	check(record.consumed == (repairing(scenario) && scenario != Case::RepairCancel));
+	if (scenario == Case::RepairCancel) {
+		check(record.snapshot.slots[2].fd() >= 3 && service.replacement() < 0);
+		record.snapshot = {};
+	}
 	if (scenario == Case::Normal) {
 		check(!result);
 		ready(service.replacement());
 		check(!service.respondStandards(binding(child, dserver_exec_startup_admit, 9), Mode::ObserveOnly));
-	} else if (scenario == Case::Observe) {
+	} else if (scenario == Case::Observe || scenario == Case::Repair) {
 		check(!result && service.initial() >= 0 && service.replacement() >= 0);
 	} else {
 		switch (scenario) {
+			case Case::MissingAuthority: check(result == -EINVAL); break;
+			case Case::Inherited: case Case::Substitute: case Case::RepairFlags: case Case::RepairCloexec:
+				check(result == -ESTALE); break;
 			case Case::Exited: check(result == -ESRCH); break;
 			case Case::UnknownMode: check(result == -EOPNOTSUPP); break;
-			case Case::Cancel: check(result == -ECANCELED); break;
+			case Case::Cancel: case Case::RepairCancel: check(result == -ECANCELED); break;
 			case Case::Timeout: check(result == -ETIMEDOUT); break;
 			case Case::Replay: case Case::Reopen: case Case::StatusFlags: case Case::Cloexec:
 			case Case::Close: case Case::Open: case Case::NewWorker: check(result == -ESTALE); break;
@@ -283,5 +344,7 @@ int main() {
 	for (auto scenario : {Case::Normal, Case::WrongAttempt, Case::WrongPhase, Case::ExtraRight,
 		Case::Replay, Case::ConfirmFirst, Case::Exited, Case::UnknownMode, Case::Reopen,
 		Case::StatusFlags, Case::Cloexec, Case::Close, Case::Open, Case::WrongConfirm,
-		Case::NewWorker, Case::Cancel, Case::Timeout, Case::Observe}) run(scenario);
+		Case::NewWorker, Case::Cancel, Case::Timeout, Case::Observe, Case::Repair,
+		Case::Substitute, Case::MissingIssue, Case::MissingAuthority, Case::RepairFlags,
+		Case::RepairCloexec, Case::Inherited, Case::RepairCancel}) run(scenario);
 }
