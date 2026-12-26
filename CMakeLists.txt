@@ -195,6 +195,11 @@ add_executable(darlingserver
 
 set(DARLING_COMPOSEFS_INSTALLATION_ROOT "" CACHE PATH
 	"Fixed protected Composefs installation; empty keeps legacy startup (guest authority remains disabled)")
+option(DARLING_COMPOSEFS_EXEC_SUPERVISOR
+	"Require the native execution supervisor for the selected Composefs installation" OFF)
+if (DARLING_COMPOSEFS_EXEC_SUPERVISOR AND DARLING_COMPOSEFS_INSTALLATION_ROOT STREQUAL "")
+	message(FATAL_ERROR "Execution supervision requires a protected Composefs installation")
+endif()
 if (NOT DARLING_COMPOSEFS_INSTALLATION_ROOT STREQUAL "")
 	if (NOT IS_ABSOLUTE "${DARLING_COMPOSEFS_INSTALLATION_ROOT}" OR
 		DARLING_COMPOSEFS_INSTALLATION_ROOT MATCHES "[\\\\\";$\n\r]" OR
@@ -207,6 +212,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ProtectedLegacy.cmake")
 target_compile_definitions(darlingserver PRIVATE
 	$<$<BOOL:${DARLING_TEST_FORK_BIRTH}>:DARLING_TEST_FORK_BIRTH=1>
 	DARLING_GUEST_METADATA_PATH="${CMAKE_INSTALL_PREFIX}/share/darling/guest-metadata"
+	DARLING_COMPOSEFS_EXEC_SUPERVISOR=$<BOOL:${DARLING_COMPOSEFS_EXEC_SUPERVISOR}>
 	DARLING_COMPOSEFS_INSTALLATION_ROOT="${DARLING_COMPOSEFS_INSTALLATION_ROOT}"
 )
 

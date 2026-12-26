@@ -90,6 +90,9 @@ public:
 	// exact initial Process consumes its own reference during attachment;
 	// this does not install slots or authorize restricted startup.
 	int prepareNullDevice();
+	// Connect only to the fixed protected native endpoint after dropping
+	// native IDs. Missing or invalid supervision retires the waiting child.
+	int prepareExecutionSupervisor(const StartupComposefsGeneration& generation);
 	// Configure one post-loader capture by the already trusted native startup
 	// supervisor. The channel is consumed on every path. This neither accepts
 	// a memory descriptor nor captures the child's pre-exec address space.

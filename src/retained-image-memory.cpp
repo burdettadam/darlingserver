@@ -1,4 +1,5 @@
 #include <darlingserver/retained-image-memory.hpp>
+#include <darlingserver/exec-native-observers.hpp>
 #include <darlingserver/exec-startup.h>
 #include <darlingserver/process-lifetime.hpp>
 #include <cerrno>
@@ -210,16 +211,18 @@ int RetainedImageMemory::exchangeCapture(FD channel, const struct ucred& supervi
 }
 
 namespace {
-// Both exchanges yield one local owner. Memory replies carry it as a right.
-// Standard metadata carries no rights and retains the kernel's peer pidfd.
+// Enrollment exchanges the waiting child pidfd for two transport endpoints.
+// Memory returns one right. Metadata retains only the kernel peer pidfd.
 NativeWorkOutcome exchangeSupervisorPacket(const NativeWorkContext& context,
 	int channel, const struct ucred& supervisor,
 	const void* request, size_t requestSize, void* response, size_t responseSize,
-	unsigned expectedDescriptors, int lifetimeDescriptor, FD& output, bool& exchangeStarted) {
+	unsigned expectedDescriptors, int lifetimeDescriptor, FD& output, bool& exchangeStarted,
+	FD* replacement = nullptr) {
 	exchangeStarted = false;
 	if (!request || !response || !requestSize || !responseSize ||
 		requestSize > SupervisorStandardObservation::requestSize ||
-		responseSize > SupervisorStandardObservation::responseSize || expectedDescriptors > 1) return {-EINVAL};
+		responseSize > SupervisorStandardObservation::responseSize || expectedDescriptors > 2 ||
+		(expectedDescriptors == 2) != bool(replacement) || (replacement && lifetimeDescriptor < 0)) return {-EINVAL};
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	if (int error = InitialImageMemoryCapture::prepareChannel(channel, supervisor)) return {error};
 	FD peer;
@@ -234,13 +237,27 @@ NativeWorkOutcome exchangeSupervisorPacket(const NativeWorkContext& context,
 		// Once a send is attempted, any failure is conservatively uncertain.
 		// Never retry the higher-level operation on this channel after refusal.
 		exchangeStarted = true;
-		const ssize_t sent = send(channel, request, requestSize, MSG_NOSIGNAL | MSG_DONTWAIT);
+		struct iovec payload{const_cast<void*>(request), requestSize};
+		struct msghdr packet{};
+		packet.msg_iov = &payload;
+		packet.msg_iovlen = 1;
+		alignas(cmsghdr) char rights[CMSG_SPACE(sizeof(int))]{};
+		if (replacement) {
+			packet.msg_control = rights;
+			packet.msg_controllen = sizeof(rights);
+			auto* header = CMSG_FIRSTHDR(&packet);
+			header->cmsg_level = SOL_SOCKET;
+			header->cmsg_type = SCM_RIGHTS;
+			header->cmsg_len = CMSG_LEN(sizeof(int));
+			std::memcpy(CMSG_DATA(header), &lifetimeDescriptor, sizeof(int));
+		}
+		const ssize_t sent = sendmsg(channel, &packet, MSG_NOSIGNAL | MSG_DONTWAIT);
 		if (sent < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; return {-errno}; }
 		if (sent != static_cast<ssize_t>(requestSize)) return {-EPROTO};
 		break;
 	}
 	struct iovec payload{response, responseSize};
-	alignas(cmsghdr) char ancillary[CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(struct ucred))]{};
+	alignas(cmsghdr) char ancillary[CMSG_SPACE(2 * sizeof(int)) + CMSG_SPACE(sizeof(struct ucred))]{};
 	struct msghdr message{};
 	ssize_t count;
 	for (;;) {
@@ -256,7 +273,7 @@ NativeWorkOutcome exchangeSupervisorPacket(const NativeWorkContext& context,
 	}
 	// recvmsg has installed any received rights in this process. Own and close
 	// all of them before a stop checkpoint can return from the packet exchange.
-	FD memory;
+	FD first, second;
 	unsigned descriptors = 0, credentials = 0, rightsRecords = 0;
 	bool shape = true;
 	struct ucred sender{};
@@ -270,7 +287,8 @@ NativeWorkOutcome exchangeSupervisorPacket(const NativeWorkContext& context,
 				int descriptor = -1;
 				std::memcpy(&descriptor, CMSG_DATA(header) + index * sizeof(int), sizeof(descriptor));
 				FD owner(descriptor);
-				if (++descriptors == 1) memory = std::move(owner);
+				if (++descriptors == 1) first = std::move(owner);
+				else if (descriptors == 2) second = std::move(owner);
 			}
 		} else if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_CREDENTIALS &&
 			header->cmsg_len == CMSG_LEN(sizeof(sender))) {
@@ -279,10 +297,17 @@ NativeWorkOutcome exchangeSupervisorPacket(const NativeWorkContext& context,
 		} else shape = false;
 	}
 	if (count != static_cast<ssize_t>(responseSize) || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
-		!shape || descriptors != expectedDescriptors || (!expectedDescriptors && rightsRecords) || credentials != 1 ||
+		!shape || descriptors != expectedDescriptors || rightsRecords != unsigned(expectedDescriptors != 0) || credentials != 1 ||
 		sender.pid != supervisor.pid || sender.uid != supervisor.uid || sender.gid != supervisor.gid) return {-EPROTO};
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
-	output = expectedDescriptors ? std::move(memory) : std::move(peer);
+	if (replacement) {
+		if (int error = InitialImageMemoryCapture::prepareChannelPair(
+			first.fd(), second.fd(), supervisor, channel)) return {error};
+		if (int error = processLifetimeStatus(lifetimeDescriptor)) return {error};
+		if (int error = processLifetimeStatus(peer.fd())) return {error == -ESRCH ? -EPIPE : error};
+		*replacement = std::move(second);
+	}
+	output = expectedDescriptors ? std::move(first) : std::move(peer);
 	return {};
 }
 
@@ -406,6 +431,26 @@ NativeWorkOutcome RetainedImageMemory::exchangeStandardsOnChannel(const NativeWo
 	supervisorLifetime = std::move(peer);
 	output = candidate;
 	return {};
+}
+
+int InitialImageMemoryCapture::enroll(int control, const struct ucred& supervisor, const Enrollment& request,
+	int childLifetime, FD& initial, FD& replacement) {
+	if (&initial == &replacement || initial.fd() >= 0 || replacement.fd() >= 0) return -EBUSY;
+	if (request.format != 4 || request.nativeProcess <= 0 || request.nativeProcess == supervisor.pid ||
+		request.manifest == decltype(request.manifest){} || childLifetime < 0) return -EINVAL;
+	if (int error = ExecNativeObservers::inspect(childLifetime, request.nativeProcess)) return error;
+	Enrollment echoed{};
+	FD first, second;
+	bool started = false;
+	auto outcome = exchangeSupervisorPacket(NativeWorkContext{}.withDeadline(Clock::now() + captureTimeout),
+		control, supervisor, &request, sizeof(request), &echoed, sizeof(echoed), 2,
+		childLifetime, first, started, &second);
+	if (!outcome.succeeded()) return uncancelledTransportStatus(outcome);
+	if (std::memcmp(&echoed, &request, sizeof(request))) return -EPROTO;
+	if (int error = ExecNativeObservers::inspect(childLifetime, request.nativeProcess)) return error;
+	initial = std::move(first);
+	replacement = std::move(second);
+	return 0;
 }
 
 int InitialImageMemoryCapture::prepare(pid_t process, FD channel, const struct ucred& supervisor,

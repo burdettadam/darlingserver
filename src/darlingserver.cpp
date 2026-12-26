@@ -1852,6 +1852,10 @@ int main(int argc, char** argv) {
 		// Open it only after the coordinator has permanently dropped native IDs.
 		if (composefsSelected && !generationError)
 			generationError = protectedStartupChild.prepareNullDevice();
+#if DARLING_COMPOSEFS_EXEC_SUPERVISOR
+		if (composefsSelected && !generationError)
+			generationError = protectedStartupChild.prepareExecutionSupervisor(preparedComposefsGeneration);
+#endif
 	} else {
 		perma_drop_privileges(originalUID, originalGID);
 		prctl(PR_SET_DUMPABLE, 1UL, 0UL, 0UL, 0UL);

@@ -36,6 +36,7 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
+#include <sys/un.h>
 #include <sys/xattr.h>
 #include <sysexits.h>
 #include <time.h>
@@ -846,6 +847,50 @@ int StartupComposefsChild::prepareNullDevice() {
 	if (int error = startupResourceStatus(_pidfd)) return refuse(error);
 	if (int error = NativeNull::capture(_nullDevice)) return refuse(error);
 	return 0;
+}
+
+int StartupComposefsChild::prepareExecutionSupervisor(const StartupComposefsGeneration& generation) {
+	if (_pidfd < 0) return -ENOENT;
+	auto refuse = [&](int error) { retire(); return error; };
+	if (_imageMemoryCapture || _replacementImageMemoryCapture) return refuse(-EBUSY);
+	if (!_nullDevice) return refuse(-ENODATA);
+	if (int error = startupResourceStatus(_pidfd)) return refuse(error);
+	const Filesystem::ComposefsGeneration* image = nullptr;
+	if (int error = generation.get(image)) return refuse(error);
+	if (!image) return refuse(-ENODATA);
+
+	// Resolve from the native root after the drop. Pin each component and
+	// connect through the socket inode, never an environment or guest path.
+	FD parent(open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
+	if (parent.fd() < 0) return refuse(-errno);
+	for (const char* part : {"run", "darling", "exec-supervisor.sock"}) {
+		struct stat directory{};
+		if (fstat(parent.fd(), &directory)) return refuse(-errno);
+		if (!S_ISDIR(directory.st_mode) || directory.st_uid || (directory.st_mode & 0022)) return refuse(-EPERM);
+		int next = beneath(parent.fd(), part, O_PATH, false);
+		if (next < 0) return refuse(next);
+		parent = FD(next);
+	}
+	struct stat socketNode{};
+	if (fstat(parent.fd(), &socketNode)) return refuse(-errno);
+	if (!S_ISSOCK(socketNode.st_mode) || socketNode.st_uid || (socketNode.st_mode & 0002)) return refuse(-EPERM);
+	FD control(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+	if (control.fd() < 0) return refuse(-errno);
+	struct sockaddr_un address{};
+	address.sun_family = AF_UNIX;
+	int length = std::snprintf(address.sun_path, sizeof(address.sun_path), "/proc/self/fd/%d", parent.fd());
+	if (length <= 0 || static_cast<size_t>(length) >= sizeof(address.sun_path)) return refuse(-EOVERFLOW);
+	if (connect(control.fd(), reinterpret_cast<const sockaddr*>(&address), sizeof(address))) return refuse(-errno);
+	struct ucred peer{};
+	socklen_t size = sizeof(peer);
+	if (getsockopt(control.fd(), SOL_SOCKET, SO_PEERCRED, &peer, &size)) return refuse(-errno);
+	if (size != sizeof(peer) || peer.pid <= 0 || peer.uid || peer.gid ||
+		peer.pid == _process || peer.pid == getpid()) return refuse(-EPERM);
+	FD initial, replacement;
+	if (int error = InitialImageMemoryCapture::enroll(control.fd(), peer,
+		{4, _process, image->manifestDigest()}, _pidfd, initial, replacement)) return refuse(error);
+	if (int error = prepareImageMemory(std::move(initial), peer)) return error;
+	return prepareReplacementImageMemory(std::move(replacement), peer, true, true);
 }
 
 int StartupComposefsChild::prepareImageMemory(FD channel, const struct ucred& supervisor) {
