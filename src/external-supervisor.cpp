@@ -399,9 +399,11 @@ int ExternalSupervisor::receiveInitialRequest(SupervisorCaptureBinding& output,
 	if (int error = checkImages(_serverImage.fd(), {_launcher.pid})) return retire(error);
 	if (int error = checkImages(_initialLoader.fd(), {_expected.nativeProcess})) return retire(error);
 	if (int error = evidence.recheck()) return retire(error);
-	for (int channel : {_initial.fd(), _replacement.fd()})
-		if (int error = SupervisorTransport::channelShutdownStatus(channel)) return retire(error);
 	if (int error = serviceStatus(budget.checkpoint())) return retire(error);
+	// The stop callback may outlive either peer. Sample both channels
+	// together immediately before publishing the initial binding.
+	if (int error = SupervisorTransport::channelShutdownStatus(_initial.fd(), _replacement.fd()))
+		return retire(error);
 	_initialIdentity = request.processIdentity;
 	output = request;
 	return 0;

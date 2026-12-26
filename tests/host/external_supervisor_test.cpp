@@ -53,7 +53,7 @@ enum class Case { Valid, MissingImage, WrongImage, ChangedImage, WrongManifest, 
 	Cancelled, CancelBeforeRetry, TimedOut, NotListening };
 
 enum class Initial { None, Valid, ChangedIdentity, MissingLoader, WrongLoader, WrongChild, ExtraRight,
-	Cancel, CancelAfterReceive, ReplacementClosed, Await };
+	Cancel, CancelAfterReceive, ReplacementClosed, CloseAfterReceive, Await };
 static void exchange(pid_t child, Case mode, int gate = -1, Initial initial = Initial::None) {
 	const ucred launcher{getpid(), getuid(), getgid()};
 	auto parent = pin(launcher.pid);
@@ -130,7 +130,14 @@ static void exchange(pid_t child, Case mode, int gate = -1, Initial initial = In
 				// Distinguish cancellation on injected EAGAIN from cancellation
 				// after the kernel has actually handed us the initial packet.
 				receivedPacket = false;
+				bool disconnected = false;
 				auto cancel = [&] {
+					// Inject a read-side shutdown at the final stop checkpoint
+					// without blocking or signalling cancellation.
+					if (initial == Initial::CloseAfterReceive && receivedPacket && !disconnected) {
+						check(!shutdown(session.replacement(), SHUT_RD));
+						disconnected = true;
+					}
 					return (initial == Initial::Cancel && !retryReceive) ||
 						(initial == Initial::CancelAfterReceive && receivedPacket);
 				};
@@ -142,7 +149,7 @@ static void exchange(pid_t child, Case mode, int gate = -1, Initial initial = In
 					receiveContext = receiveContext.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(2));
 				}
 				const bool await = initial == Initial::Await || initial == Initial::CancelAfterReceive ||
-					initial == Initial::ReplacementClosed;
+					initial == Initial::ReplacementClosed || initial == Initial::CloseAfterReceive;
 				int error = await
 					? session.awaitInitialRequest(binding, receiveContext)
 					: session.receiveInitialRequest(binding, receiveContext);
@@ -159,8 +166,9 @@ static void exchange(pid_t child, Case mode, int gate = -1, Initial initial = In
 					const bool cancelled = initial == Initial::Cancel || initial == Initial::CancelAfterReceive;
 					if (cancelled) check(receivedPacket == (initial == Initial::CancelAfterReceive));
 					if (initial == Initial::ReplacementClosed) check(!receivedPacket);
+					if (initial == Initial::CloseAfterReceive) check(receivedPacket && disconnected);
 					check(error == (cancelled ? -ECANCELED :
-						initial == Initial::ReplacementClosed ? -EPIPE :
+						(initial == Initial::ReplacementClosed || initial == Initial::CloseAfterReceive) ? -EPIPE :
 						initial == Initial::MissingLoader ? -EBADF :
 						initial == Initial::WrongLoader ? -ESTALE : -EPROTO));
 					check(binding.nativeProcess == -1 && binding.processIdentity == UINT64_MAX);
@@ -445,7 +453,7 @@ int main(int argc, char** argv) {
 			Case::CancelBeforeRetry, Case::TimedOut, Case::NotListening}) exchange(child, mode);
 		for (auto initial : {Initial::Valid, Initial::ChangedIdentity, Initial::MissingLoader,
 			Initial::WrongLoader, Initial::WrongChild, Initial::ExtraRight, Initial::Cancel,
-			Initial::CancelAfterReceive, Initial::ReplacementClosed, Initial::Await})
+			Initial::CancelAfterReceive, Initial::ReplacementClosed, Initial::CloseAfterReceive, Initial::Await})
 			exchange(child, Case::Valid, -1, initial);
 		exchange(child, Case::ChangedImage, gate[1]);
 	}
