@@ -23,7 +23,7 @@
 #include <linux/capability.h>
 #include <linux/close_range.h>
 #include <linux/magic.h>
-#include <linux/openat2.h>
+#include <darlingserver/native-beneath.hpp>
 #include <new>
 #include <openssl/evp.h>
 #include <poll.h>
@@ -92,18 +92,7 @@ std::string digestText(const Filesystem::DeclarationGeneration& digest) {
 	return text;
 }
 
-int beneath(int parent, const char* name, int flags, bool sameMount = true) {
-#if !defined(SYS_openat2)
-	(void)parent; (void)name; (void)flags; (void)sameMount; return -ENOSYS;
-#else
-	struct open_how how{};
-	how.flags = flags | O_NOFOLLOW | O_CLOEXEC;
-	how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
-	if (sameMount) how.resolve |= RESOLVE_NO_XDEV;
-	int fd = syscall(SYS_openat2, parent, name, &how, sizeof(how));
-	return fd < 0 ? -errno : fd;
-#endif
-}
+using NativePath::beneath;
 
 bool sameObject(const struct stat& left, const struct stat& right) {
 	return left.st_dev == right.st_dev && left.st_ino == right.st_ino;
@@ -882,16 +871,11 @@ int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGenerat
 
 	// Resolve from the native root after the drop. Pin each component and
 	// connect through the socket inode, never an environment or guest path.
-	FD parent(open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
-	if (parent.fd() < 0) return refuse(-errno);
-	for (const char* part : {"run", "darling", SupervisorEndpoint::socketName}) {
-		struct stat directory{};
-		if (fstat(parent.fd(), &directory)) return refuse(-errno);
-		if (!S_ISDIR(directory.st_mode) || directory.st_uid || (directory.st_mode & 0022)) return refuse(-EPERM);
-		int next = beneath(parent.fd(), part, O_PATH, false);
-		if (next < 0) return refuse(next);
-		parent = FD(next);
-	}
+	FD parent;
+	if (int error = SupervisorEndpoint::runtimeDirectory(parent)) return refuse(error);
+	int node = beneath(parent.fd(), SupervisorEndpoint::socketName, O_PATH, false);
+	if (node < 0) return refuse(node);
+	parent = FD(node);
 	struct stat socketNode{};
 	if (fstat(parent.fd(), &socketNode)) return refuse(-errno);
 	if (!S_ISSOCK(socketNode.st_mode) || socketNode.st_uid || (socketNode.st_mode & 0002)) return refuse(-EPERM);

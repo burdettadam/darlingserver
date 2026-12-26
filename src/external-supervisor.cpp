@@ -62,6 +62,21 @@ bool wouldRetry(int error) {
 }
 }
 
+int SupervisorEndpoint::listenNative(gid_t group, FD& output) {
+	if (geteuid() || getegid()) return -EPERM;
+	FD directory;
+	if (int error = runtimeDirectory(directory)) return error;
+	return listenAt(directory.fd(), group, output);
+}
+
+int SupervisorEndpoint::waitPending(int listener, int callerPin, NativeWorkContext::Clock::time_point deadline,
+	const NativeWorkContext& context) {
+	if (callerPin < 0) return -EBADF;
+	if (int error = listenerStatus(listener)) return error;
+	return serviceStatus(SupervisorTransport::waitCapture(context.withDeadline(deadline),
+		listener, callerPin, -1, POLLIN));
+}
+
 // Readiness can lapse before a nonblocking accept or receive. Retry only
 // unconsumed input, retaining the original deadline and both process pins.
 template<class Read>

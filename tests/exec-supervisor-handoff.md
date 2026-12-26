@@ -59,14 +59,19 @@ pin before reading the request and before each reply attempt. These checks
 can reject mismatches but cannot prove continuous identity or authorize a
 launch. They end at enrollment because the waiting child then runs launchd.
 
-The service can call `SupervisorEndpoint::listenAt` with a pinned native
-`/run/darling` directory and the independently configured launcher group.
-The service must verify the directory ancestry and run as native root.
-The helper binds a fresh nonblocking socket, rejects inherited access ACLs
+The service calls `SupervisorEndpoint::listenNative` as native root with
+the independently configured launcher group. It checks the ancestry of
+`/run/darling` through the same pinned path walk as the launcher, then
+delegates to `listenAt`. The helper binds a fresh nonblocking socket, rejects inherited access ACLs
 and enables SO_PASSCRED before listening. Directory lifecycle stays with
 the owner. A failed setup after bind or a stopped service can leave a node.
 Only remove a known retired node while holding exclusive directory ownership.
 Never unlink a collision to retry a bind.
+
+For a dedicated listener, `waitPending` waits for readiness under the
+caller's absolute deadline, cancellation context and retained caller pidfd.
+It leaves the connection queued. Readiness does not identify a peer or
+supply a launch record.
 
 Use `acceptEnrollment` on a dedicated listener, or `enroll` with
 an already accepted connection. Both paths share one deadline capped at

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/utility.hpp>
+#include <darlingserver/native-beneath.hpp>
+#include <darlingserver/native-work.hpp>
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
@@ -46,6 +48,34 @@ inline int listenerStatus(int listener) {
 }
 
 inline constexpr char socketName[] = "exec-supervisor.sock";
+
+// Both peers resolve the same fixed native path. /run may be a mount.
+inline int runtimeDirectory(FD& output) {
+	if (output.fd() >= 0) return -EBUSY;
+	FD current(open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
+	if (current.fd() < 0) return -errno;
+	auto validate = [&]() -> int {
+		struct stat directory{};
+		if (fstat(current.fd(), &directory)) return -errno;
+		if (!S_ISDIR(directory.st_mode) || directory.st_uid || (directory.st_mode & 0022)) return -EPERM;
+		return 0;
+	};
+	if (int error = validate()) return error;
+	for (const char* part : {"run", "darling"}) {
+		int next = NativePath::beneath(current.fd(), part, O_PATH, false);
+		if (next < 0) return next;
+		current = FD(next);
+		if (int error = validate()) return error;
+	}
+	output = std::move(current);
+	return 0;
+}
+
+// Readiness alone conveys no identity. The service must still supply an
+// independent launch record to acceptEnrollment.
+int listenNative(gid_t group, FD& output);
+int waitPending(int listener, int callerPin, NativeWorkContext::Clock::time_point deadline,
+	const NativeWorkContext& context = {});
 
 // The service supplies its pinned native runtime directory and the group
 // allowed to connect. Never replace an existing node or change process umask.

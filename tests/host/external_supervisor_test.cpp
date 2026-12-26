@@ -175,6 +175,7 @@ static int listenerExchange(pid_t child) {
 	FD directory(open(path, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
 	check(directory.fd() >= 0);
 	FD refused;
+	if (geteuid() || getegid()) check(SupervisorEndpoint::listenNative(getgid(), refused) == -EPERM);
 	check(SupervisorEndpoint::listenAt(-1, getgid(), refused) == -EBADF);
 	check(SupervisorEndpoint::listenAt(directory.fd(), static_cast<gid_t>(-1), refused) == -EINVAL);
 	check(!fchmod(directory.fd(), 0770));
@@ -202,7 +203,20 @@ static int listenerExchange(pid_t child) {
 		const auto expired = NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now());
 		check(timed.acceptEnrollment(listener.fd(), expired) == -ETIMEDOUT);
 		check(timed.initial() < 0 && timed.replacement() < 0 && timed.status() == -ENOTCONN);
+		const auto until = NativeWorkContext::Clock::now() + std::chrono::seconds(5);
+		check(SupervisorEndpoint::waitPending(listener.fd(), -1, until) == -EBADF);
+		check(SupervisorEndpoint::waitPending(listener.fd(), parent.fd(), until, expired) == -ETIMEDOUT);
+		check(SupervisorEndpoint::waitPending(listener.fd(), parent.fd(), until,
+			NativeWorkContext([] { return true; })) == -ECANCELED);
 		check(write(ready[1], ".", 1) == 1);
+		check(!SupervisorEndpoint::waitPending(listener.fd(), parent.fd(), until));
+		// Caller death wins even when a connection is already queued.
+		auto departed = fork();
+		check(departed >= 0);
+		if (!departed) _exit(0);
+		auto gone = pin(departed);
+		reap(departed);
+		check(SupervisorEndpoint::waitPending(listener.fd(), gone.fd(), until) == -ESRCH);
 		ExternalSupervisor session(launcher, request, std::move(parent), std::move(subject), serverImage());
 		interruptAccept = retryReceive = true;
 		check(!session.acceptEnrollment(listener.fd()));
