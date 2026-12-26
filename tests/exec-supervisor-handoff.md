@@ -57,6 +57,13 @@ an already accepted connection. Both paths share one deadline capped at
 15 seconds. Cancellation, timeout and refusal consume the record. Serialize
 all calls for a session.
 
+After launch, use `runtimeStatus()` to monitor the replacement channel and
+the pinned server and child. A running launchd can start workers. This
+snapshot checks visible tracers across both task sets and can return
+ESTALE during thread changes. It provides no transaction evidence.
+Enrollment, `status()` and standard descriptor exchanges still require a
+single-threaded child and can return EBUSY while launchd is running.
+
 ## Capture lifetime
 
 The nonforcing policy check reads one complete, bounded record from procfs.

@@ -212,10 +212,13 @@ int main() {
 	check(write(gate[1], ".", 1) == 1 && read(ready[0], &byte, 1) == 1);
 	close(ready[0]);
 	check(inspectSession(self.fd(), getpid(), subject.fd(), child) == -EBUSY);
+	check(!inspectRuntime(self.fd(), getpid(), subject.fd(), child));
+	check(inspectRuntime(self.fd(), getpid(), subject.fd(), getpid()) == -EINVAL);
 	check(growth.finish() == -EBUSY);
 	close(gate[1]);
 	int status;
 	check(waitpid(child, &status, 0) == child && status == 0);
+	check(inspectRuntime(self.fd(), getpid(), subject.fd(), child) == -ESRCH);
 	check(exit.finish() == -ESRCH);
 	check(lifetimePid(subject.fd(), actual) == -ESRCH && actual == -1);
 	check(inspect(subject.fd(), child, getpid()) == -ESRCH);

@@ -24,6 +24,12 @@ int ExternalSupervisor::status() const {
 	return ExecNativeObservers::inspectSession(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess);
 }
 
+int ExternalSupervisor::runtimeStatus() const {
+	if (_replacement.fd() < 0) return -ENOTCONN;
+	if (int error = SupervisorTransport::channelShutdownStatus(_replacement.fd())) return error;
+	return ExecNativeObservers::inspectRuntime(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess);
+}
+
 namespace {
 int serviceStatus(NativeWorkOutcome result) {
 	if (result.stop == NativeWorkStop::Cancelled) return -ECANCELED;

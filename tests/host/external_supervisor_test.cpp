@@ -71,6 +71,7 @@ static void exchange(pid_t child, Case mode) {
 		if (mode == Case::WrongLauncher) peer.uid++;
 		if (mode == Case::WrongChild) subject = pin(launcher.pid);
 		ExternalSupervisor session(peer, expected, std::move(parent), std::move(subject));
+		check(session.runtimeStatus() == -ENOTCONN);
 		NativeWorkContext context;
 		if (mode == Case::TimedOut) context = context.withDeadline(NativeWorkContext::Clock::now());
 		if (mode == Case::Cancelled) context = NativeWorkContext([] { return true; });
@@ -87,7 +88,7 @@ static void exchange(pid_t child, Case mode) {
 		check(session.enroll(FD()) == -EALREADY);
 		if (mode == Case::CancelBeforeRetry) check(receiveAttempts == 1 && !retryReceive);
 		if (mode == Case::Valid) {
-			check(!result && !session.status());
+			check(!result && !session.status() && !session.runtimeStatus());
 			char a, b;
 			check(read(session.initial(), &a, 1) == 1 && a == 'a');
 			check(read(session.replacement(), &b, 1) == 1 && b == 'b');
@@ -96,7 +97,7 @@ static void exchange(pid_t child, Case mode) {
 				(mode == Case::Cancelled || mode == Case::CancelBeforeRetry) ? -ECANCELED :
 				mode == Case::TimedOut ? -ETIMEDOUT :
 				(mode == Case::MissingCredentials || mode == Case::NotListening) ? -EPROTO : -ESTALE));
-			check(session.status() == -ENOTCONN);
+			check(session.status() == -ENOTCONN && session.runtimeStatus() == -ENOTCONN);
 			check(session.initial() < 0 && session.replacement() < 0);
 		}
 		_exit(0);

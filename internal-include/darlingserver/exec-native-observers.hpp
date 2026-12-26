@@ -220,10 +220,11 @@ inline int inspectTask(int pidfd, int expectedProcess, int expectedParent, Threa
 // relation. Keep the launcher alive through the child's status read. These
 // are rejection checks, never proof of exclusive access between observations.
 inline int inspectPair(int launcherFd, pid_t launcher, int childFd, pid_t child,
-	ThreadPolicy launcherPolicy, LauncherThreads* retained = nullptr) noexcept {
+	ThreadPolicy launcherPolicy, LauncherThreads* retained = nullptr,
+	ThreadPolicy childPolicy = ThreadPolicy::Single) noexcept {
 	if (launcher <= 0 || child <= 0 || launcher == child) return -EINVAL;
 	if (int error = inspectTask(launcherFd, launcher, 0, launcherPolicy, retained)) return error;
-	if (int error = inspectTask(childFd, child, launcher, ThreadPolicy::Single)) return error;
+	if (int error = inspectTask(childFd, child, launcher, childPolicy)) return error;
 	return processLifetimeStatus(launcherFd);
 }
 }
@@ -284,6 +285,13 @@ inline int inspect(int pidfd, int expectedProcess = 0, int expectedParent = 0,
 
 inline int inspectLaunch(int launcherFd, pid_t launcher, int childFd, pid_t child) noexcept {
 	return Detail::inspectPair(launcherFd, launcher, childFd, child, ThreadPolicy::Single);
+}
+
+// A running launchd can have workers of its own. Inspect every visible
+// thread on both sides for monitoring only. No transaction evidence is kept.
+inline int inspectRuntime(int launcherFd, pid_t launcher, int childFd, pid_t child) noexcept {
+	return Detail::inspectPair(launcherFd, launcher, childFd, child, ThreadPolicy::Server,
+		nullptr, ThreadPolicy::Server);
 }
 
 // Once the server starts workers, require a consistent, untraced task set
