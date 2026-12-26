@@ -51,6 +51,11 @@ private:
 		std::shared_ptr<ReplacementImageMemoryCapture> replacement;
 	};
 	mutable std::shared_ptr<const InitialResources> _initialResources;
+	// Exactly one of initial attachment and early native exit can take
+	// the handoff. Neither can replace a previously consumed inventory.
+	std::shared_ptr<const InitialResources> takeInitialResources() const noexcept {
+		return std::atomic_exchange(&_initialResources, std::shared_ptr<const InitialResources>{});
+	}
 
 	// A retained copy of this exact selected image, never a caller-chosen root.
 	// Recheck confinement through the shared authority before publishing it.

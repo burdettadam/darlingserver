@@ -179,13 +179,14 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 		if (selected) return 0;
 		if (_forkCheckinState != ForkCheckinState::NotForkChild) return -EOPNOTSUPP;
 		if (_lastFilesystemAttachment == std::numeric_limits<uint64_t>::max()) return -EOVERFLOW;
+		// Claim the handoff only once publication can no longer fail. Our
+		// snapshot keeps the inventory alive until both locks are released.
+		if (int error = startup.initialProcessStatus(id())) return error;
+		if (startup.takeInitialResources() != resources) return -ESTALE;
 		candidate->attachment = ++_lastFilesystemAttachment;
 		_developmentFilesystem = std::move(candidate);
 		_imageMemory = std::move(imageMemory);
 		_replacementImageMemoryCapture = std::move(replacementCapture);
-		// All published owners now refer to the same inventory. Keep our
-		// snapshot alive until both locks have been dropped.
-		std::atomic_store(&startup._initialResources, decltype(resources){});
 	}
 	return 0;
 }

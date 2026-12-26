@@ -42,6 +42,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
+#include <sysexits.h>
 #include <signal.h>
 
 #include <darlingserver/logging.hpp>
@@ -735,6 +736,16 @@ DarlingServer::Server::Server(std::string prefix, Filesystem::StartupDirectories
 	if (epoll_ctl(_epollFD, EPOLL_CTL_ADD, _timerFD, &settings) < 0) {
 		throw std::system_error(errno, std::generic_category(), "Failed to add timer descriptor to epoll context");
 	}
+
+	// The initial task can exit before registration or while its first
+	// check-in is suspended. Watch the original startup pidfd independently
+	// of the Process monitor, which may use a lifetime pipe.
+	if (_startupFilesystem.source() == StartupFilesystem::Source::Composefs) {
+		settings.data.ptr = &_startupFilesystem._initialProcessFD;
+		settings.events = EPOLLIN | EPOLLONESHOT;
+		if (epoll_ctl(_epollFD, EPOLL_CTL_ADD, _startupFilesystem._initialProcessFD.fd(), &settings) < 0)
+			throw std::system_error(errno, std::generic_category(), "Cannot monitor initial process");
+	}
 };
 
 DarlingServer::Server::~Server() {
@@ -991,6 +1002,12 @@ void DarlingServer::Server::start() {
 				_wakeupArmed = false;
 				// we allow the loop to go back to the top and try to send some messages
 				// (if _canWrite is true, the eventfd will be reset; otherwise, there's no point in resetting it)
+			} else if (event->data.ptr == &_startupFilesystem._initialProcessFD) {
+				// Once attached, ordinary process teardown owns this event.
+				// Otherwise the launcher can stop waiting for shellspawn.
+				if (event->events & (EPOLLIN | EPOLLHUP)) {
+					if (auto pending = _startupFilesystem.takeInitialResources()) _exit(EX_OSERR);
+				}
 			} else if (event->data.ptr == &_timerFD) {
 				std::unique_lock lock(_timerLock);
 				uint64_t expirations = 0;
