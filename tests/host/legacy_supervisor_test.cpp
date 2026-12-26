@@ -92,6 +92,24 @@ int main() {
 	};
 	check(verify(record.server) == -ESTALE);
 	check(!verify(record.child));
+	// The service can use a separately verified installation without
+	// selecting Legacy. No packet or process observation supplies the digest.
+	decltype(SupervisorEnrollment::manifest) manifest{};
+	auto independent = [&](pid_t subject, FD loader) {
+		return ExternalSupervisor::prepareLaunch(manifest, caller, callerPin.fd(), cli.fd(),
+			{record.server, getuid(), getgid()}, pin(record.server), record.child, pin(subject),
+			image(), session, std::move(loader));
+	};
+	check(independent(record.child, image()) == -EINVAL && !session);
+	manifest[0] = 1;
+	check(independent(record.server, image()) == -ESTALE && !session);
+	check(independent(record.child, FD(open("/proc/self/exe", O_PATH))) == -EINVAL && !session);
+	vacant();
+	check(!independent(record.child, image()) && session && !session->status());
+	check(independent(record.child, image()) == -EBUSY);
+	check(prepare(record.child) == -EBUSY);
+	session.reset();
+	vacant();
 	if (ProtectedLegacy::enrollSupervisor) {
 		check(prepare(record.server) == -ESTALE && !session);
 		FD invalid(open("/proc/self/exe", O_PATH));

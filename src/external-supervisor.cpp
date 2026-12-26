@@ -12,6 +12,33 @@
 #include <darlingserver/supervisor-transport.hpp>
 
 namespace DarlingServer {
+int ExternalSupervisor::prepareLaunch(const decltype(SupervisorEnrollment::manifest)& verifiedManifest,
+	pid_t caller, int callerPin, int callerImage, ucred launcher, FD launcherPin,
+	pid_t child, FD childPin, FD serverImage, std::optional<ExternalSupervisor>& session,
+	FD initialLoader) {
+	if (session) return -EBUSY;
+	if (int error = SupervisorDescendants::verifyLaunch(caller, callerPin, callerImage,
+		launcher.pid, launcherPin, child, childPin, serverImage)) return error;
+
+	SupervisorEnrollment expected;
+	expected.nativeProcess = child;
+	expected.manifest = verifiedManifest;
+	if (!validEnrollment(expected)) return -EINVAL;
+	FD lifetime(fcntl(callerPin, F_DUPFD_CLOEXEC, 3));
+	if (lifetime.fd() < 0) return -errno;
+	FD image(fcntl(callerImage, F_DUPFD_CLOEXEC, 3));
+	if (image.fd() < 0) return -errno;
+	session.emplace(launcher, expected, std::move(launcherPin), std::move(childPin), std::move(serverImage),
+		ExternalSupervisor::LaunchCaller{caller, std::move(lifetime), std::move(image)}, std::move(initialLoader));
+	// Pinning the loader can fail even after the launch record was verified.
+	// Never publish a failed session or leave the caller stuck at EBUSY.
+	if (int error = session->status()) {
+		session.reset();
+		return error;
+	}
+	return 0;
+}
+
 int ExternalSupervisor::pinLoader(FD source, FD& target) {
 	if (source.fd() < 0) return 0; // Enrollment without initial capture.
 	int flags = fcntl(source.fd(), F_GETFD);

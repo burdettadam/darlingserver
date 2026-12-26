@@ -49,6 +49,14 @@ private:
 	template<class Validate, class Send>
 	int sendReply(int fd, const NativeWorkContext& budget, Validate validate, Send send) const;
 public:
+	// Service side only. Use the manifest independently verified for this
+	// launch, never one supplied by an enrollment packet or a guest. The
+	// caller owns installation selection and must keep its launch pins alive.
+	// An empty initialLoader permits enrollment only, never initial capture.
+	static int prepareLaunch(const decltype(SupervisorEnrollment::manifest)& verifiedManifest,
+		pid_t caller, int callerPin, int callerImage, ucred launcher, FD launcherPin,
+		pid_t child, FD childPin, FD serverImage, std::optional<ExternalSupervisor>& session,
+		FD initialLoader);
 	ExternalSupervisor(ucred launcher, SupervisorEnrollment expected, FD parent, FD child, FD serverImage,
 		std::optional<LaunchCaller> caller = std::nullopt, FD initialLoader = {}):
 		_caller(std::move(caller)), _launcher(launcher), _expected(expected), _parent(std::move(parent)), _child(std::move(child)),
