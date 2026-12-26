@@ -7,8 +7,6 @@
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <linux/capability.h>
-#include <atomic>
-#include <thread>
 #include <cstdlib>
 using namespace DarlingServer;
 #define REQUIRE(expr) do { if (!(expr)) std::abort(); } while (0)
@@ -71,26 +69,8 @@ public:
 };
 }
 
-static void observerChecks() {
-	using ExecNativeObservers::checkStatus;
-	REQUIRE(checkStatus("Pid:\t17\nTracerPid:\t0\nThreads:\t1\n", 17) == 0);
-	REQUIRE(checkStatus("Pid:\t17\nTracerPid:\t8\nThreads:\t1\n", 17) == -EPERM);
-	REQUIRE(checkStatus("Pid:\t17\nTracerPid:\t0\nThreads:\t2\n", 17) == -EBUSY);
-	REQUIRE(checkStatus("Pid:\t18\nTracerPid:\t0\nThreads:\t1\n", 17) == -ESTALE);
-	REQUIRE(checkStatus("Pid:\t17\nThreads:\t1\n", 17) == -EPROTO);
-	REQUIRE(checkStatus("Pid:\t17\nTracerPid:\t0\nTracerPid:\t9\nThreads:\t1\n", 17) == -EPROTO);
-	REQUIRE(checkStatus("Pid:\t17\nTracerPid:\t0x\nThreads:\t1\n", 17) == -EPROTO);
-	FD self(syscall(SYS_pidfd_open, getpid(), 0));
-	std::atomic<bool> stop{false};
-	std::thread peer([&] { while (!stop.load()) std::this_thread::yield(); });
-	REQUIRE(ExecNativeObservers::inspect(self.fd()) == -EBUSY);
-	stop.store(true);
-	peer.join();
-}
-
 int main(int argc, char** argv) {
 	const bool traced = argc == 2 && std::string_view(argv[1]) == "--traced";
-	observerChecks();
 	NativeNullFixture::isolatedRepairs();
 	alarm(15);
 	int sockets[2];

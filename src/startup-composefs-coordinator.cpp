@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <darlingserver/supervisor-enrollment.hpp>
+#include <darlingserver/supervisor-endpoint.hpp>
 #include <darlingserver/startup-composefs-coordinator.hpp>
 #include <darlingserver/startup-composefs-selection.hpp>
 #include <darlingserver/protected-installation.hpp>
@@ -36,7 +38,6 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
-#include <sys/un.h>
 #include <sys/xattr.h>
 #include <sysexits.h>
 #include <time.h>
@@ -874,20 +875,15 @@ int StartupComposefsChild::prepareExecutionSupervisor(const StartupComposefsGene
 	struct stat socketNode{};
 	if (fstat(parent.fd(), &socketNode)) return refuse(-errno);
 	if (!S_ISSOCK(socketNode.st_mode) || socketNode.st_uid || (socketNode.st_mode & 0002)) return refuse(-EPERM);
-	FD control(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
-	if (control.fd() < 0) return refuse(-errno);
-	struct sockaddr_un address{};
-	address.sun_family = AF_UNIX;
-	int length = std::snprintf(address.sun_path, sizeof(address.sun_path), "/proc/self/fd/%d", parent.fd());
-	if (length <= 0 || static_cast<size_t>(length) >= sizeof(address.sun_path)) return refuse(-EOVERFLOW);
-	if (connect(control.fd(), reinterpret_cast<const sockaddr*>(&address), sizeof(address))) return refuse(-errno);
+	FD control;
+	if (int error = SupervisorEndpoint::connectPinned(parent.fd(), control)) return refuse(error);
 	struct ucred peer{};
 	socklen_t size = sizeof(peer);
 	if (getsockopt(control.fd(), SOL_SOCKET, SO_PEERCRED, &peer, &size)) return refuse(-errno);
 	if (size != sizeof(peer) || peer.pid <= 0 || peer.uid || peer.gid ||
 		peer.pid == _process || peer.pid == getpid()) return refuse(-EPERM);
 	FD initial, replacement;
-	if (int error = InitialImageMemoryCapture::enroll(control.fd(), peer,
+	if (int error = SupervisorTransport::enroll(control.fd(), peer,
 		{4, _process, image->manifestDigest()}, _pidfd, initial, replacement)) return refuse(error);
 	if (int error = prepareImageMemory(std::move(initial), peer)) return error;
 	return prepareReplacementImageMemory(std::move(replacement), peer, true, true);
@@ -913,7 +909,7 @@ int StartupComposefsChild::prepareReplacementImageMemory(FD channel, const struc
 	if (!_imageMemoryCapture || supervisor.pid != _imageMemoryCapture->_supervisor.pid ||
 		supervisor.uid != _imageMemoryCapture->_supervisor.uid ||
 		supervisor.gid != _imageMemoryCapture->_supervisor.gid) return refuse(-EINVAL);
-	if (int error = InitialImageMemoryCapture::prepareChannelPair(
+	if (int error = SupervisorTransport::prepareChannelPair(
 		_imageMemoryCapture->_channel.fd(), channel.fd(), supervisor)) return refuse(error);
 	if (int error = processLifetimeStatus(_pidfd)) return refuse(error);
 	if (int error = ReplacementImageMemoryCapture::prepare(_process, std::move(channel), supervisor,
@@ -1035,7 +1031,7 @@ int StartupComposefsChild::allowReady() {
 	// release. A dead peer or replaced channel must retire the child.
 	if (_replacementImageMemoryCapture) {
 		if (!_imageMemoryCapture) { retire(); return -ESTALE; }
-		if (int error = InitialImageMemoryCapture::prepareChannelPair(
+		if (int error = SupervisorTransport::prepareChannelPair(
 			_imageMemoryCapture->_channel.fd(), _replacementImageMemoryCapture->_channel.fd(),
 			_imageMemoryCapture->_supervisor)) { retire(); return error; }
 	}

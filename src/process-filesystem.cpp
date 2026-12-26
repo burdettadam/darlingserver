@@ -1,3 +1,4 @@
+#include <darlingserver/supervisor-channel.hpp>
 #include <darlingserver/process.hpp>
 #include <darlingserver/recorded-stat-projection.hpp>
 #include <darlingserver/thread.hpp>
@@ -48,7 +49,7 @@ int DarlingServer::Process::_prepareSelectedForkChannels(uint64_t issuer, int in
 		if (!lock) return -EAGAIN;
 		if (supervisor->_channel.fd() < 0 || supervisor->_channelError ||
 			supervisor->_nativeProcess != id() || supervisor->_processIdentity != eternalID()) return -ESTALE;
-		if (int error = InitialImageMemoryCapture::prepareChannelPair(
+		if (int error = SupervisorTransport::prepareChannelPair(
 			initial, replacement, identity, supervisor->_channel.fd())) return error;
 	}
 	FD firstCopy(fcntl(initial, F_DUPFD_CLOEXEC, 0));
@@ -317,7 +318,7 @@ int DarlingServer::Process::_prepareForkChannels(const PendingRegistration& pend
 		if (supervisor->_nativeProcess != parent->id() || supervisor->_processIdentity != parent->eternalID() ||
 			supervisor->_channelError ||
 			supervisor->_channel.fd() < 0) return -ESTALE;
-		if (int error = InitialImageMemoryCapture::prepareChannelPair(
+		if (int error = SupervisorTransport::prepareChannelPair(
 			initial.fd(), replacement.fd(), supervisor->_supervisor, supervisor->_channel.fd())) return error;
 	}
 	try {

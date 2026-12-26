@@ -195,10 +195,7 @@ add_executable(darlingserver
 
 set(DARLING_COMPOSEFS_INSTALLATION_ROOT "" CACHE PATH
 	"Fixed protected Composefs installation; empty keeps legacy startup (guest authority remains disabled)")
-# Linked by the independent launch service, never by the guest loader.
-add_library(dserver_external_supervisor STATIC EXCLUDE_FROM_ALL src/external-supervisor.cpp src/utility.cpp)
-target_include_directories(dserver_external_supervisor PUBLIC internal-include include)
-target_compile_features(dserver_external_supervisor PUBLIC cxx_std_17)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ExternalSupervisor.cmake")
 
 option(DARLING_COMPOSEFS_EXEC_SUPERVISOR
 	"Require the native execution supervisor for the selected Composefs installation" OFF)

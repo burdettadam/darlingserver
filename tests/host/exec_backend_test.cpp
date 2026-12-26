@@ -29,15 +29,15 @@ int main() {
 		check(bool(backend));
 		ExecCredentialBackend busy(&task);
 		check(busy.recordOrdinaryExec() == -EAGAIN);
-		check(!busy && busy.applySelected(selection, publish) == -EAGAIN && !publish);
-		check(backend.applySelected(selection, publish) == -ESTALE && !publish);
+		check(!busy && busy.applyPlan(selection.credentialPlan, publish) == -EAGAIN && !publish);
+		check(backend.applyPlan(selection.credentialPlan, publish) == -ESTALE && !publish);
 		auto& plan = selection.credentialPlan.emplace();
 		check(backend.prepare(Metadata{11,21,0755}, dtape_exec_credential_policy_ordinary, plan) == 0);
 		++task.credentials.saved_gid;
-		check(backend.applySelected(selection, publish) == -ESTALE && !publish);
+		check(backend.applyPlan(selection.credentialPlan, publish) == -ESTALE && !publish);
 		check(task.credentials.saved_uid == 13 && task.credentials.saved_gid == 24);
 		--task.credentials.saved_gid;
-		check(backend.applySelected(selection, publish) == 0 && publish);
+		check(backend.applyPlan(selection.credentialPlan, publish) == 0 && publish);
 		check(task.credentials.saved_uid == 12 && task.credentials.saved_gid == 22);
 		check(task.credentials.real_uid == 11 && task.credentials.real_gid == 21);
 	}

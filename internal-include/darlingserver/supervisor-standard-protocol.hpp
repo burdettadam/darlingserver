@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include <darlingserver/exec-startup.h>
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <endian.h>
+#include <fcntl.h>
+#include <limits>
+#include <sys/types.h>
+
+namespace DarlingServer {
+// The fixed Linux transport carries little-endian metadata. A valid packet
+// alone carries no process, image, or descriptor authority.
+struct SupervisorStandardProtocol {
+	struct Binding {
+		uint32_t format = 3;
+		int32_t nativeProcess = -1;
+		uint64_t processIdentity = UINT64_MAX;
+		uint64_t imageSequence = 0;
+		uint64_t attempt = 0;
+		uint32_t phase = 2;
+		uint32_t reserved = 0;
+	};
+	struct Slot {
+		uint32_t present = 0;
+		uint32_t descriptorFlags = 0;
+		uint32_t statusFlags = 0;
+		uint32_t mode = 0;
+		uint64_t device = 0;
+		uint64_t inode = 0;
+		uint64_t specialDevice = 0;
+	};
+	using Slots = std::array<Slot, 3>;
+	static_assert(sizeof(Binding) == 40 && offsetof(Binding, reserved) == 36,
+		"fixed native supervisor observation binding");
+	static_assert(sizeof(Slot) == 40 && offsetof(Slot, device) == 16,
+		"fixed native supervisor standard-slot row");
+	static constexpr size_t requestSize = 40;
+	static constexpr size_t responseSize = 160;
+
+	static bool sameBinding(const Binding& left, const Binding& right) noexcept {
+		return left.format == right.format && left.nativeProcess == right.nativeProcess &&
+			left.processIdentity == right.processIdentity && left.imageSequence == right.imageSequence &&
+			left.attempt == right.attempt && left.phase == right.phase && left.reserved == right.reserved;
+	}
+	static bool validBinding(const Binding& selected) noexcept {
+		return selected.format == 3 && selected.nativeProcess > 0 && selected.processIdentity &&
+			selected.processIdentity != UINT64_MAX && selected.imageSequence && selected.imageSequence == selected.attempt &&
+			(selected.phase == dserver_exec_startup_admit || selected.phase == dserver_exec_startup_confirm) &&
+			!selected.reserved;
+	}
+
+	static bool validSlot(const Slot& slot) noexcept {
+		if (slot.present > 1) return false;
+		if (!slot.present) return !slot.descriptorFlags && !slot.statusFlags && !slot.mode &&
+			!slot.device && !slot.inode && !slot.specialDevice;
+		// Preserve every bounded native object/status observation, including O_PATH
+		// and unknown object kinds. Only the alias CLOEXEC bit is encoded separately.
+		return !(slot.descriptorFlags & ~DSERVER_EXEC_STANDARD_CLOEXEC) &&
+			slot.statusFlags <= static_cast<uint32_t>(std::numeric_limits<int>::max()) &&
+			!(slot.statusFlags & O_CLOEXEC) &&
+			slot.mode <= std::numeric_limits<mode_t>::max() &&
+			slot.device <= std::numeric_limits<dev_t>::max() &&
+			slot.inode <= std::numeric_limits<ino_t>::max() &&
+			slot.specialDevice <= std::numeric_limits<dev_t>::max();
+	}
+
+	struct Request {
+		uint32_t format, nativeProcess;
+		uint64_t processIdentity, imageSequence, attempt;
+		uint32_t phase, reserved;
+	};
+	struct Response {
+		Request echo;
+		Slots slots;
+	};
+	static_assert(sizeof(Request) == requestSize && sizeof(Response) == responseSize);
+	static_assert(offsetof(Response, slots) == requestSize);
+
+	static int encode(const Binding& selected, Request& out) noexcept {
+		if (!validBinding(selected)) return -EINVAL;
+		out = {htole32(selected.format), htole32(static_cast<uint32_t>(selected.nativeProcess)),
+			htole64(selected.processIdentity), htole64(selected.imageSequence), htole64(selected.attempt),
+			htole32(selected.phase), htole32(selected.reserved)};
+		return 0;
+	}
+
+	static int decode(const Request& request, const Response& response, Slots& out) noexcept {
+		if (std::memcmp(&request, &response.echo, sizeof(request))) return -EPROTO;
+		Slots candidate{};
+		for (size_t i = 0; i < candidate.size(); ++i) {
+			const auto& row = response.slots[i];
+			candidate[i] = {le32toh(row.present), le32toh(row.descriptorFlags), le32toh(row.statusFlags),
+				le32toh(row.mode), le64toh(row.device), le64toh(row.inode), le64toh(row.specialDevice)};
+			if (!validSlot(candidate[i])) return -EPROTO;
+		}
+		out = candidate;
+		return 0;
+	}
+};
+}

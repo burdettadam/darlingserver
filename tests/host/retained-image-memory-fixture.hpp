@@ -1,6 +1,7 @@
 #ifndef _DARLINGSERVER_RETAINED_IMAGE_MEMORY_FIXTURE_HPP_
 #define _DARLINGSERVER_RETAINED_IMAGE_MEMORY_FIXTURE_HPP_
 
+#include <darlingserver/supervisor-channel.hpp>
 #include <darlingserver/process.hpp>
 #include <darlingserver/thread.hpp>
 #include <darlingserver/retained-image-memory.hpp>
@@ -118,7 +119,7 @@ public:
 	}
 
 	static int prepareSupervisorChannel(int channel, const struct ucred& supervisor) {
-		return InitialImageMemoryCapture::prepareChannel(channel, supervisor);
+		return SupervisorTransport::prepareChannel(channel, supervisor);
 	}
 
 	// One source-bound supervisor, one initial-image request and one response.

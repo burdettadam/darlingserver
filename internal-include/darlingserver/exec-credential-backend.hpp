@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <cerrno>
+#include <optional>
 
 namespace DarlingServer {
 // The caller retains the task and holds Process's lock. Never wait while
@@ -31,12 +32,12 @@ public:
 		return 0;
 	}
 
-	template<class Selection>
-	int applySelected(const Selection& selected, bool& publish) const {
+	template<class Plan>
+	int applyPlan(const std::optional<Plan>& plan, bool& publish) const {
 		publish = false;
 		if (!_task) return -EAGAIN;
-		if (!selected.credentialPlan) return -ESTALE;
-		return dtape_task_apply_exec_credentials_locked(_task, &*selected.credentialPlan,
+		if (!plan) return -ESTALE;
+		return dtape_task_apply_exec_credentials_locked(_task, &*plan,
 			&publish) ? 0 : -ESTALE;
 	}
 };

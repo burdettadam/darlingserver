@@ -2,6 +2,7 @@
 // Real admission policy and shared Process phase gate, with bounded owner-state
 // fixtures and the real supervisor channel. Local /proc ownership models a
 // completed capture only; no selected native exec or IPC reset is qualified.
+#include <darlingserver/supervisor-channel.hpp>
 #include <darlingserver/exec-publication.hpp>
 #include <darlingserver/exec-supervisor.hpp>
 #include <darlingserver/readable-object.hpp>
@@ -248,11 +249,11 @@ static void supervisorPairControls() {
 	check(alias.fd() >= 0, "duplicate initial channel");
 	const struct ucred self{getpid(), getuid(), getgid()};
 	auto prepare = [&](int second, int prior) {
-		return InitialImageMemoryCapture::prepareChannelPair(initial.fd(), second, self, prior);
+		return SupervisorTransport::prepareChannelPair(initial.fd(), second, self, prior);
 	};
 	check(prepare(alias.fd(), -1) == -EINVAL && prepare(replacement.fd(), alias.fd()) == -EINVAL,
 		"startup and fork reject socket aliases even with different descriptor numbers");
-	check(InitialImageMemoryCapture::prepareChannelPair(initial.fd(), replacement.fd(),
+	check(SupervisorTransport::prepareChannelPair(initial.fd(), replacement.fd(),
 		{getpid() + 1, getuid(), getgid()}) == -EPERM, "reject wrong supervisor before channel publication");
 	check(prepare(replacement.fd(), -1) == 0 && prepare(replacement.fd(), parent.fd()) == 0,
 		"distinct startup and fork channels share one live supervisor");
@@ -347,7 +348,7 @@ static void supervisorExit(bool beforeReply, uint32_t captureFormat = 0) {
 		check(waitpid(supervisor, &status, 0) == supervisor && WIFEXITED(status) && !WEXITSTATUS(status),
 			"capture supervisor received the request before exiting");
 		check(interrupted, "capture stops on peer death despite a retained socket alias");
-		check(InitialImageMemoryCapture::prepareChannelPair(channel.fd(), extraPeer.fd(),
+		check(SupervisorTransport::prepareChannelPair(channel.fd(), extraPeer.fd(),
 			{supervisor, getuid(), getgid()}) < 0, "refuse stale supervisor during channel pairing");
 		return;
 	}

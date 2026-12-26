@@ -3,6 +3,7 @@
 #define DARLINGSERVER_SUPERVISOR_STANDARD_OBSERVATION_HPP
 
 #include <darlingserver/process-lifetime.hpp>
+#include <darlingserver/supervisor-standard-protocol.hpp>
 #include <darlingserver/utility.hpp>
 #include <array>
 #include <cstddef>
@@ -24,37 +25,12 @@ class ReplacementImageMemoryCapture;
 class SupervisorStandardObservation final {
 	friend class ReplacementImageMemoryCapture;
 public:
-	struct Binding {
-		uint32_t format = 3;
-		int32_t nativeProcess = -1;
-		uint64_t processIdentity = UINT64_MAX;
-		uint64_t imageSequence = 0;
-		uint64_t attempt = 0;
-		uint32_t phase = 2;
-		uint32_t reserved = 0;
-	};
-	struct Slot {
-		uint32_t present = 0;
-		uint32_t descriptorFlags = 0;
-		uint32_t statusFlags = 0;
-		uint32_t mode = 0;
-		uint64_t device = 0;
-		uint64_t inode = 0;
-		uint64_t specialDevice = 0;
-	};
-	using Slots = std::array<Slot, 3>;
-	static_assert(sizeof(Binding) == 40 && offsetof(Binding, reserved) == 36,
-		"fixed native supervisor observation binding");
-	static_assert(sizeof(Slot) == 40 && offsetof(Slot, device) == 16,
-		"fixed native supervisor standard-slot row");
-	static constexpr size_t requestSize = 40;
-	static constexpr size_t responseSize = 160;
-
-	static bool sameBinding(const Binding& left, const Binding& right) noexcept {
-		return left.format == right.format && left.nativeProcess == right.nativeProcess &&
-			left.processIdentity == right.processIdentity && left.imageSequence == right.imageSequence &&
-			left.attempt == right.attempt && left.phase == right.phase && left.reserved == right.reserved;
-	}
+	using Binding = SupervisorStandardProtocol::Binding;
+	using Slot = SupervisorStandardProtocol::Slot;
+	using Slots = SupervisorStandardProtocol::Slots;
+	static constexpr size_t requestSize = SupervisorStandardProtocol::requestSize;
+	static constexpr size_t responseSize = SupervisorStandardProtocol::responseSize;
+	static constexpr auto sameBinding = SupervisorStandardProtocol::sameBinding;
 	const Binding& binding() const noexcept { return _binding; }
 	const Slots& slots() const noexcept { return _slots; }
 	bool matches(const std::shared_ptr<ReplacementImageMemoryCapture>& capture,

@@ -2,6 +2,7 @@
 #define _DARLINGSERVER_RETAINED_IMAGE_MEMORY_HPP_
 
 #include <darlingserver/utility.hpp>
+#include <darlingserver/capture-policy.hpp>
 #include <darlingserver/native-work.hpp>
 #include <darlingserver/supervisor-standard-observation.hpp>
 #include <cstddef>
@@ -24,15 +25,7 @@ class ReplacementImageMemoryCapture;
 // nor an incoming RPC descriptor creates or replaces this owner.
 class RetainedImageMemory {
 public:
-	// Shared native startup/fixture envelope. The trusted supervisor echoes
-	// the entire selected binding; it cannot choose a different Process image.
-	struct CaptureBinding {
-		uint32_t format = 1;
-		int32_t nativeProcess = -1;
-		uint64_t processIdentity = UINT64_MAX;
-		uint64_t imageSequence = 0;
-	};
-	static_assert(sizeof(CaptureBinding) == 24, "fixed supervisor capture binding");
+	using CaptureBinding = SupervisorCaptureBinding;
 private:
 	friend class Process;
 	friend class RetainedImageMemoryFixture;
@@ -100,22 +93,6 @@ class InitialImageMemoryCapture {
 		const RetainedImageMemory::CaptureBinding& selected, int lifetimeDescriptor,
 		std::shared_ptr<const RetainedImageMemory>& output);
 public:
-	// Native startup only. The caller authenticates the installed supervisor
-	// and pins the waiting direct child. No guest-provided channel enters here.
-	struct Enrollment {
-		uint32_t format = 4;
-		int32_t nativeProcess = -1;
-		std::array<uint8_t, 32> manifest{};
-	};
-	static_assert(sizeof(Enrollment) == 40 && offsetof(Enrollment, manifest) == 8);
-	static int enroll(int control, const struct ucred& supervisor, const Enrollment& request,
-		int childLifetime, FD& initial, FD& replacement);
-	// Call before clone/helper exec when a channel was inherited across native
-	// exec. The original child closes its copy. No capture occurs at this step.
-	static int prepareChannel(int channel, const struct ucred& supervisor);
-	// Caller owns both endpoints and, for fork, holds the parent channel lock.
-	static int prepareChannelPair(int initial, int replacement, const struct ucred& supervisor,
-		int parent = -1);
 	InitialImageMemoryCapture(const InitialImageMemoryCapture&) = delete;
 	InitialImageMemoryCapture& operator=(const InitialImageMemoryCapture&) = delete;
 };

@@ -1,12 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/utility.hpp>
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <cerrno>
 #include <cstring>
 #include <sys/socket.h>
 #include <utility>
 
 namespace DarlingServer {
+struct SupervisorEnrollment {
+	uint32_t format = 4;
+	int32_t nativeProcess = -1;
+	std::array<uint8_t, 32> manifest{};
+};
+static_assert(sizeof(SupervisorEnrollment) == 40 && offsetof(SupervisorEnrollment, manifest) == 8);
+
+// Fixed native message for a single launch. Match it to independent
+// launch state before issuing channels.
+inline bool validEnrollment(const SupervisorEnrollment& request) noexcept {
+	return request.format == 4 && request.nativeProcess > 0 &&
+		request.manifest != decltype(request.manifest){};
+}
+
 // Called only with kernel-produced ancillary data and MSG_CMSG_CLOEXEC.
 inline int decodeSupervisorPacket(msghdr& message, ssize_t count, size_t responseSize,
 	unsigned expectedDescriptors, const ucred& expected, FD& first, FD& second) {
@@ -38,6 +55,45 @@ inline int decodeSupervisorPacket(msghdr& message, ssize_t count, size_t respons
 		!shape || descriptors != expectedDescriptors || rightsRecords != unsigned(expectedDescriptors != 0) || credentials != 1 ||
 		sender.pid != expected.pid || sender.uid != expected.uid || sender.gid != expected.gid) return -EPROTO;
 	return 0;
+}
+
+// Single nonblocking attempt. Polling, cancellation and retry policy belong
+// to the caller. The kernel supplies credentials and close-on-exec rights.
+inline int receiveSupervisorPacket(int socket, const ucred& sender, void* body, size_t size,
+	unsigned rights, FD& first, FD& second) {
+	iovec payload{body, size};
+	alignas(cmsghdr) char data[CMSG_SPACE(2 * sizeof(int)) + CMSG_SPACE(sizeof(ucred))]{};
+	msghdr packet{};
+	packet.msg_iov = &payload;
+	packet.msg_iovlen = 1;
+	packet.msg_control = data;
+	packet.msg_controllen = sizeof(data);
+	ssize_t count = recvmsg(socket, &packet, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+	if (count < 0) return -errno;
+	return decodeSupervisorPacket(packet, count, size, rights, sender, first, second);
+}
+
+inline int sendSupervisorPacket(int socket, const void* body, size_t size,
+	const int* descriptors = nullptr, unsigned count = 0) {
+	if (count > 2 || (count && !descriptors)) return -EINVAL;
+	iovec payload{const_cast<void*>(body), size};
+	msghdr packet{};
+	packet.msg_iov = &payload;
+	packet.msg_iovlen = 1;
+	alignas(cmsghdr) char rights[CMSG_SPACE(2 * sizeof(int))]{};
+	if (count) {
+		const size_t bytes = count * sizeof(int);
+		packet.msg_control = rights;
+		packet.msg_controllen = CMSG_SPACE(bytes);
+		auto* header = CMSG_FIRSTHDR(&packet);
+		header->cmsg_level = SOL_SOCKET;
+		header->cmsg_type = SCM_RIGHTS;
+		header->cmsg_len = CMSG_LEN(bytes);
+		std::memcpy(CMSG_DATA(header), descriptors, bytes);
+	}
+	ssize_t sent = sendmsg(socket, &packet, MSG_NOSIGNAL | MSG_DONTWAIT);
+	if (sent < 0) return -errno;
+	return static_cast<size_t>(sent) == size ? 0 : -EPROTO;
 }
 
 inline int validateCaptureChannel(int channel, const struct ucred& supervisor) {

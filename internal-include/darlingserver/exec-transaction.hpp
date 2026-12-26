@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/exec-activation.hpp>
-#include <darlingserver/exec-credential-backend.hpp>
+#include <darlingserver/exec-credential-commit.hpp>
 #include <darlingserver/exec-publication.hpp>
 #include <memory>
 
@@ -10,7 +10,7 @@ namespace DarlingServer {
 // unlocked allocation. Only an ordinary transaction can wait for a task lock.
 template<class Session, class Selection, class Plan>
 class ExecTransaction final {
-	enum class Route { Unbound, Ordinary, Published, Selected, Retired };
+	enum class Route { Unbound, Ordinary, Published, Selected };
 	Route _route = Route::Unbound;
 	std::shared_ptr<Session> _session;
 	std::shared_ptr<Selection> _selection;
@@ -18,9 +18,7 @@ class ExecTransaction final {
 	decltype(Selection::supervisor) _supervisor;
 	std::shared_ptr<const ExecPublication> _publication;
 	bool _verified = false;
-	// Process retains the exact task across the unlocked notification.
-	const void* _pendingTask = nullptr;
-	bool _publishing = false;
+	ExecCredentialCommit _credentials;
 	std::shared_ptr<const BlockingCancellationDomain> _imageLifetime;
 	ExecActivation _activation;
 
@@ -42,6 +40,7 @@ public:
 		const std::shared_ptr<Selection>& selection,
 		const std::shared_ptr<const ExecPublication>& publication,
 		const std::shared_ptr<BlockingCancellationDomain>& imageLifetime = {}) {
+		if (!_credentials.ready()) return -ESTALE;
 		if ((selected || publication) != bool(selection) || (selected && (!session || publication)))
 			return -ESTALE;
 		const auto route = selected ? Route::Selected : publication ? Route::Published : Route::Ordinary;
@@ -72,7 +71,7 @@ public:
 	}
 
 	int verifySources() {
-		if (_route == Route::Unbound || _route == Route::Retired || (!_session && !_plan && !_supervisor)) return -ESTALE;
+		if (_route == Route::Unbound || !_credentials.ready() || (!_session && !_plan && !_supervisor)) return -ESTALE;
 		int error = _supervisor ? _supervisor->verify(_activation, _plan) : 0;
 		if (!_supervisor && _plan) error = _plan->verifySourceFlags();
 		_verified = !error;
@@ -80,44 +79,28 @@ public:
 	}
 
 	bool needsVerification() const noexcept { return (_session || _plan || _supervisor) && !_verified; }
-	bool needsPublication() const noexcept { return _pendingTask && !_publishing; }
+	bool needsPublication() const noexcept { return _credentials.needsPublication(); }
 	template<class Task>
-	int publishCredentials(Task* task) {
-		if (_route != Route::Retired || !needsPublication() || task != _pendingTask) return -ESTALE;
-		_publishing = true;
-		dtape_task_publish_credentials(task);
-		_pendingTask = nullptr;
-		_publishing = false;
-		return 0;
-	}
+	int publishCredentials(Task* task) { return _credentials.publishCredentials(task); }
 	void finishPublication() noexcept {
-		if (_route != Route::Retired || _pendingTask) return;
-		_activation.release();
+		if (_credentials.finished()) _activation.release();
 	}
-	bool canWait() const noexcept { return _route == Route::Ordinary; }
+	bool canWait() const noexcept { return _route == Route::Ordinary && _credentials.ready(); }
 
 	template<class Task, class Validate, class Retire>
 	int commit(Task* task, Validate validate, Retire retire) {
-		bool publish = false;
-		if (_route == Route::Unbound || _route == Route::Retired || needsVerification())
-			return -ESTALE;
-		ExecCredentialBackend credentials(task);
-		if (!credentials) return -EAGAIN;
-		if (_route != Route::Ordinary) {
+		if (_route == Route::Unbound || !_credentials.ready() || needsVerification()) return -ESTALE;
+		if (_route == Route::Ordinary) return _credentials.ordinary(task, retire);
+		return _credentials.selected(task, _selection->credentialPlan, [&] {
 			if (int error = validate()) return error;
 			if ((_publication || _supervisor) && (!_plan || !_supervisor)) return -EOPNOTSUPP;
 			// Validation may have crossed a callback boundary. Bind the task
 			// mutation to the same plan, supervisor and paused attempt.
-			if (!hasVerifiedOwners()) return -ESTALE;
-			if (int error = credentials.applySelected(*_selection, publish)) return error;
-		} else {
-			if (int error = credentials.recordOrdinaryExec()) return error;
-		}
-		if (_supervisor) _activation.committed();
-		if (publish) _pendingTask = task;
-		_route = Route::Retired;
-		retire();
-		return 0;
+			return hasVerifiedOwners() ? 0 : -ESTALE;
+		}, [&] {
+			if (_supervisor) _activation.committed();
+			retire();
+		});
 	}
 };
 }

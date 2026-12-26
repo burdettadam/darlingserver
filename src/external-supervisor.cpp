@@ -6,8 +6,8 @@
 
 namespace DarlingServer {
 int ExternalSupervisor::status() const {
-	if (_expected.format != 4 || _expected.manifest == decltype(_expected.manifest){} ||
-		_launcher.pid <= 0 || _expected.nativeProcess <= 0 || _launcher.pid == _expected.nativeProcess ||
+	if (!validEnrollment(_expected) ||
+		_launcher.pid <= 0 || _launcher.pid == _expected.nativeProcess ||
 		_launcher.pid == getpid() || _expected.nativeProcess == getpid()) return -EINVAL;
 	int pid;
 	if (int error = ExecNativeObservers::lifetimePid(_parent.fd(), pid)) return error;
@@ -23,21 +23,12 @@ int ExternalSupervisor::enroll(FD connection) {
 	int socket = connection.fd();
 	if (int error = validateCaptureChannel(socket, _launcher)) return error;
 
-	Enrollment request{};
-	iovec body{&request, sizeof(request)};
-	alignas(cmsghdr) char data[CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(ucred))]{};
-	msghdr message{};
-	message.msg_iov = &body;
-	message.msg_iovlen = 1;
-	message.msg_control = data;
-	message.msg_controllen = sizeof(data);
-	ssize_t count;
-	do { count = recvmsg(socket, &message, MSG_DONTWAIT | MSG_CMSG_CLOEXEC); }
-	while (count < 0 && errno == EINTR);
-	if (count < 0) return -errno;
+	SupervisorEnrollment request{};
 	FD received, extra;
-	if (int error = decodeSupervisorPacket(message, count, sizeof(request), 1, _launcher,
-		received, extra)) return error;
+	int error;
+	do { error = receiveSupervisorPacket(socket, _launcher, &request, sizeof(request), 1, received, extra); }
+	while (error == -EINTR);
+	if (error) return error;
 	if (std::memcmp(&_expected, &request, sizeof(request))) return -ESTALE;
 	int pid;
 	if (int error = ExecNativeObservers::lifetimePid(received.fd(), pid)) return error;
@@ -57,17 +48,8 @@ int ExternalSupervisor::enroll(FD connection) {
 		int enable = 1;
 		if (setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable))) return -errno;
 	}
-	message.msg_flags = 0;
-	message.msg_controllen = CMSG_SPACE(sizeof(channels));
-	auto* header = CMSG_FIRSTHDR(&message);
-	header->cmsg_level = SOL_SOCKET;
-	header->cmsg_type = SCM_RIGHTS;
-	header->cmsg_len = CMSG_LEN(sizeof(channels));
-	std::memcpy(CMSG_DATA(header), channels, sizeof(channels));
 	if (int error = status()) return error;
-	count = sendmsg(socket, &message, MSG_DONTWAIT | MSG_NOSIGNAL);
-	if (count < 0) return -errno;
-	if (count != sizeof(request)) return -EPROTO;
+	if (int error = sendSupervisorPacket(socket, &request, sizeof(request), channels, 2)) return error;
 	_initial = std::move(local[0]);
 	_replacement = std::move(local[1]);
 	return 0;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <darlingserver/native-pidfd.hpp>
 #include <darlingserver/process-lifetime.hpp>
 #include <darlingserver/utility.hpp>
 #include <charconv>
@@ -62,16 +63,35 @@ inline int readRecord(const char* path, char* buffer, size_t capacity, std::stri
 	return -EOVERFLOW;
 }
 
-// Use the PID reported for the retained pidfd in this same procfs mount.
-// Poll on both sides so exit and numeric PID reuse cannot validate a successor.
-inline int lifetimePid(int pidfd, int& pid) noexcept {
-	if (int error = processLifetimeStatus(pidfd)) return error;
+// Compatibility for legacy kernels. fdinfo reports PIDs relative to the
+// procfs mount, while PIDFD_GET_INFO uses the caller's PID namespace.
+inline int procLifetimePid(int pidfd, int& pid) noexcept {
 	char path[64], buffer[8192];
 	std::string_view record;
 	std::snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", pidfd);
 	if (int error = readRecord(path, buffer, sizeof(buffer), record)) return error;
 	if (field(record, "Pid:", pid) || pid <= 0) return -ESTALE;
-	return processLifetimeStatus(pidfd);
+	return 0;
+}
+
+// Publish only a live PID. A policy refusal or malformed ioctl result must
+// never be downgraded to an unsupported-kernel fallback.
+inline int lifetimePid(int pidfd, int& pid) noexcept {
+	if (int error = processLifetimeStatus(pidfd)) return error;
+	int candidate;
+	int error = NativePidfd::query(pidfd, candidate);
+	if (error == -ENOTTY) error = procLifetimePid(pidfd, candidate);
+	if (error) return error;
+	if (int exited = processLifetimeStatus(pidfd)) return exited;
+	pid = candidate;
+	return 0;
+}
+
+// A procfs mounted by an ancestor namespace can name a different task at
+// the same numeric PID. A single NSpid entry verifies the lookup domain.
+inline int procNamespace(std::string_view status, int self) noexcept {
+	int caller;
+	return field(status, "NSpid:", caller) || caller != self ? -ESTALE : 0;
 }
 
 inline int inspect(int pidfd, int expectedProcess = 0, int expectedParent = 0) noexcept {
@@ -80,6 +100,8 @@ inline int inspect(int pidfd, int expectedProcess = 0, int expectedParent = 0) n
 	char path[64], buffer[8192];
 	std::string_view record;
 	if (expectedProcess && pid != expectedProcess) return -ESTALE;
+	if (int error = readRecord("/proc/self/status", buffer, sizeof(buffer), record)) return error;
+	if (int error = procNamespace(record, getpid())) return error;
 	std::snprintf(path, sizeof(path), "/proc/%d/status", pid);
 	if (int error = readRecord(path, buffer, sizeof(buffer), record)) return error;
 	int parent;

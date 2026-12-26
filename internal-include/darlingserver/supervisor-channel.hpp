@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include <darlingserver/process-lifetime.hpp>
+#include <darlingserver/supervisor-packet.hpp>
+#include <fcntl.h>
+
+namespace DarlingServer::SupervisorTransport {
+inline int prepareChannel(int channel, const struct ucred& supervisor) {
+	if (int error = validateCaptureChannel(channel, supervisor)) return error;
+	const int enabled = 1, flags = fcntl(channel, F_GETFD);
+	if (flags < 0) return -errno;
+	if (setsockopt(channel, SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)) < 0 ||
+		fcntl(channel, F_SETFD, flags | FD_CLOEXEC) < 0) return -errno;
+	return 0;
+}
+
+// SO_PEERCRED and SCM_CREDENTIALS remain mandatory. Pin the actual peer of
+// this connected supervisor socket instead of reopening its numeric PID.
+inline int pinCaptureSupervisor(int channel, FD& output) {
+#ifdef SO_PEERPIDFD
+	int descriptor = -1;
+	socklen_t size = sizeof(descriptor);
+	if (getsockopt(channel, SOL_SOCKET, SO_PEERPIDFD, &descriptor, &size) < 0)
+		return errno == ENOPROTOOPT ? -EOPNOTSUPP : -errno;
+	FD peer(descriptor);
+	if (size != sizeof(descriptor) || descriptor < 0) return -EPROTO;
+	const int flags = fcntl(descriptor, F_GETFD);
+	if (flags < 0) return -errno;
+	if (!(flags & FD_CLOEXEC)) return -EPROTO;
+	output = std::move(peer);
+	return 0;
+#else
+	(void)channel; (void)output;
+	return -EOPNOTSUPP;
+#endif
+}
+
+inline int prepareChannelPair(int initial, int replacement,
+	const struct ucred& supervisor, int parent = -1) {
+	if (initial < 0 || replacement < 0 || parent < -1 || initial == replacement) return -EINVAL;
+	// All SO_PEERCRED observations must name the same live process. Hold
+	// the kernel peers until every identity has been checked so a reused
+	// numeric PID cannot join an earlier supervisor's channel to a new one.
+	const int endpoints[] = {initial, replacement, parent};
+	const unsigned count = parent < 0 ? 2 : 3;
+	FD peers[3];
+	// SO_COOKIE identifies a socket across dup and SCM_RIGHTS.
+	uint64_t sockets[3]{};
+	for (unsigned i = 0; i < count; ++i) {
+		if (int error = validateCaptureChannel(endpoints[i], supervisor)) return error;
+		if (int error = pinCaptureSupervisor(endpoints[i], peers[i])) return error;
+		socklen_t length = sizeof(sockets[i]);
+		if (getsockopt(endpoints[i], SOL_SOCKET, SO_COOKIE, &sockets[i], &length)) return -errno;
+		if (length != sizeof(sockets[i])) return -EPROTO;
+		for (unsigned j = 0; j < i; ++j)
+			if (sockets[i] == sockets[j])
+				return -EINVAL;
+	}
+	for (unsigned i = 0; i < count; ++i)
+		if (int error = processLifetimeStatus(peers[i].fd())) return error == -ESRCH ? -EPIPE : error;
+	if (int error = prepareChannel(initial, supervisor)) return error;
+	return prepareChannel(replacement, supervisor);
+}
+}

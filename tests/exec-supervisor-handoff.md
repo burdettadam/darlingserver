@@ -28,8 +28,8 @@ PID does not meet this requirement.
    credentials, endpoint identity and child lifetime before publishing either.
    The enrollment connection closes after this exchange.
 
-The host startup readiness test exercises the exchange with an unprivileged
-peer. It does not install a service or qualify native observer exclusion.
+The [standalone enrollment tests](exec/README.md) exercise the exchange
+with an unprivileged peer. They do not install a service or qualify native observer exclusion.
 A clean tracer and thread check cannot rule out previously granted access.
 Integrated acceptance still requires the production supervisor, the required
 nonforcing memory policy, protected guest startup, and real sudo and PAM checks.
@@ -40,8 +40,9 @@ The dserver_external_supervisor static library implements the enrollment
 side for an independent launch service. Construct one ExternalSupervisor per
 launch with the previously recorded launcher credentials, expected child PID
 and manifest, and owned pidfds for both processes. The service must own its
-listener, enable SO_PASSCRED before accepting connections, and call enroll
-once with a readable accepted socket. Each attempt consumes the record, even
+nonblocking listener and enable SO_PASSCRED before listening. When the listener
+is readable, call SupervisorEndpoint::acceptReady. Call enroll once the accepted
+connection is readable. Each attempt consumes the record, even
 on refusal. The service owns the two returned channels through that session.
 
 The external_supervisor host test forks a separate supervisor and uses an

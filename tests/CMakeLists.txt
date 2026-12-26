@@ -10,20 +10,8 @@ set(process_parts
 	${root}/src/process-completion.inc ${root}/src/process-checkout.inc
 	${root}/src/process-startup.inc ${root}/src/process-credentials.inc)
 
-# dserver_host_test(<topic> [TEMP_DIR] SOURCES <file>...)
-# builds dserver_<topic>_test and registers it as darlingserver_<topic>;
-# TEMP_DIR passes a new private directory as the program's argument
-function(dserver_host_test topic)
-	cmake_parse_arguments(TEST "TEMP_DIR" "" "SOURCES" ${ARGN})
-	add_executable(dserver_${topic}_test ${TEST_SOURCES})
-	target_compile_options(dserver_${topic}_test PRIVATE -pthread $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
-	target_link_options(dserver_${topic}_test PRIVATE -pthread)
-	if (TEST_TEMP_DIR)
-		add_test(NAME darlingserver_${topic} COMMAND ${host}/with-temp-dir.sh $<TARGET_FILE:dserver_${topic}_test>)
-	else()
-		add_test(NAME darlingserver_${topic} COMMAND dserver_${topic}_test)
-	endif()
-endfunction()
+include("${host}/../HostTest.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/exec/targets.cmake")
 
 # tests that compile the real source files unchanged
 
@@ -60,30 +48,9 @@ dserver_host_test(recorded_stat_projection SOURCES ${host}/recorded_stat_project
 target_include_directories(dserver_recorded_stat_projection_test PRIVATE ${root}/internal-include ${root}/include ${root}/duct-tape/include)
 set_tests_properties(darlingserver_recorded_stat_projection PROPERTIES TIMEOUT 10)
 
-dserver_host_test(exec_supervisor SOURCES ${host}/exec_supervisor_test.cpp ${root}/src/utility.cpp)
-target_include_directories(dserver_exec_supervisor_test PRIVATE ${root}/internal-include ${root}/include)
-dserver_host_test(exec_replacement_admission SOURCES ${host}/exec_replacement_admission_test.cpp)
-target_include_directories(dserver_exec_replacement_admission_test PRIVATE ${root}/internal-include)
-
 dserver_host_test(credential_transition SOURCES ${host}/credential_transition_test.c)
 target_include_directories(dserver_credential_transition_test PRIVATE ${root}/duct-tape/src ${root}/duct-tape/include ${root}/include)
 target_compile_options(dserver_credential_transition_test PRIVATE -std=gnu11)
-
-# Only this opt-in candidate shares identical separately built test objects.
-# Do not share the fixtures whose defines or stub include order differ.
-option(DSERVER_CREDENTIAL_FORK_TEST_OBJECT_REUSE "Share identical credential and call/fork host-test objects" OFF)
-set(credential_common ${root}/duct-tape/src/task-credentials.c)
-if (DSERVER_CREDENTIAL_FORK_TEST_OBJECT_REUSE)
-	add_library(dserver_credential_common_object OBJECT ${credential_common})
-	target_compile_options(dserver_credential_common_object PRIVATE -pthread -std=gnu11)
-	target_include_directories(dserver_credential_common_object BEFORE PRIVATE ${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
-	set(credential_common $<TARGET_OBJECTS:dserver_credential_common_object>)
-endif()
-# Process credential state with the real implementation and a pthread task lock.
-dserver_host_test(exec_backend SOURCES ${host}/exec_backend_test.cpp ${credential_common})
-target_include_directories(dserver_exec_backend_test BEFORE PRIVATE
-	${host}/credentials-stubs ${root}/duct-tape/include ${root}/include ${root}/internal-include)
-target_compile_options(dserver_exec_backend_test PRIVATE $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
 
 dserver_host_test(task_credentials SOURCES ${host}/task_credentials_test.c ${credential_common})
 target_include_directories(dserver_task_credentials_test BEFORE PRIVATE ${host}/credentials-stubs ${root}/duct-tape/include ${root}/include)
@@ -193,6 +160,8 @@ dserver_host_test(prefix_setup TEMP_DIR SOURCES ${host}/prefix_setup_test.cpp ${
 
 # the run mode decision (root, user namespace, no privileges) and the libexec override rule
 dserver_host_test(run_mode SOURCES ${host}/run_mode_test.cpp ${root}/src/run-mode.cpp)
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/exec/targets.cmake")
 
 # tests that compile real functions cut out of a source file
 
