@@ -3,7 +3,11 @@
 #include <darlingserver/native-pidfd.hpp>
 #include <darlingserver/process-lifetime.hpp>
 #include <darlingserver/utility.hpp>
+#include <algorithm>
 #include <charconv>
+#include <dirent.h>
+#include <memory>
+#include <new>
 #include <cstdio>
 #include <fcntl.h>
 #include <string_view>
@@ -14,7 +18,8 @@
 namespace DarlingServer::ExecNativeObservers {
 // Only negative evidence. A tracer outside the procfs PID namespace can be
 // invisible and a clean status cannot revoke a previously acquired handle.
-inline int field(std::string_view input, std::string_view key, int& value) noexcept {
+inline int field(std::string_view input, std::string_view key, int& value, int base = 10) noexcept {
+	if (base < 2 || base > 36) return -EINVAL;
 	bool seen = false;
 	while (!input.empty()) {
 		auto end = input.find('\n');
@@ -28,23 +33,31 @@ inline int field(std::string_view input, std::string_view key, int& value) noexc
 		auto first = row.find_first_not_of(" \t");
 		if (first == row.npos) return -EPROTO;
 		row.remove_prefix(first);
-		auto parsed = std::from_chars(row.data(), row.data() + row.size(), value);
+		if (row.front() == '-') return -EPROTO;
+		auto parsed = std::from_chars(row.data(), row.data() + row.size(), value, base);
 		if (parsed.ec != std::errc{} || parsed.ptr != row.data() + row.size() || value < 0) return -EPROTO;
 	}
 	return seen ? 0 : -EPROTO;
 }
 
-inline int checkStatus(std::string_view status, int pid) noexcept {
+enum class ThreadPolicy { Single, Server };
+
+inline int checkStatus(std::string_view status, int pid, ThreadPolicy policy = ThreadPolicy::Single,
+	int* observedThreads = nullptr) noexcept {
 	int subject, tracer, threads;
 	if (field(status, "Pid:", subject) || field(status, "TracerPid:", tracer) ||
 		field(status, "Threads:", threads)) return -EPROTO;
 	if (subject != pid || pid <= 0) return -ESTALE;
 	if (tracer) return -EPERM;
-	return threads == 1 ? 0 : -EBUSY;
+	if (threads < 1) return -ESTALE;
+	if (policy == ThreadPolicy::Single && threads != 1) return -EBUSY;
+	if (observedThreads) *observedThreads = threads;
+	return 0;
 }
 
-inline int readRecord(const char* path, char* buffer, size_t capacity, std::string_view& record) noexcept {
-	FD input(open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+inline int readRecord(const char* path, char* buffer, size_t capacity, std::string_view& record,
+	int directory = AT_FDCWD) noexcept {
+	FD input(openat(directory, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
 	if (input.fd() < 0) return -errno;
 	struct statfs info{};
 	if (fstatfs(input.fd(), &info)) return -errno;
@@ -76,10 +89,10 @@ inline int procLifetimePid(int pidfd, int& pid) noexcept {
 
 // Publish only a live PID. A policy refusal or malformed ioctl result must
 // never be downgraded to an unsupported-kernel fallback.
-inline int lifetimePid(int pidfd, int& pid) noexcept {
+inline int lifetimePid(int pidfd, int& pid, int expectedParent = 0) noexcept {
 	if (int error = processLifetimeStatus(pidfd)) return error;
 	int candidate;
-	int error = NativePidfd::query(pidfd, candidate);
+	int error = NativePidfd::query(pidfd, candidate, expectedParent);
 	if (error == -ENOTTY) error = procLifetimePid(pidfd, candidate);
 	if (error) return error;
 	if (int exited = processLifetimeStatus(pidfd)) return exited;
@@ -94,9 +107,61 @@ inline int procNamespace(std::string_view status, int self) noexcept {
 	return field(status, "NSpid:", caller) || caller != self ? -ESTALE : 0;
 }
 
-inline int inspect(int pidfd, int expectedProcess = 0, int expectedParent = 0) noexcept {
+namespace Detail {
+inline int threadStatus(std::string_view record, int process, int thread, int count) noexcept {
+	int tgid, threads;
+	if (field(record, "Tgid:", tgid)) return -EPROTO;
+	if (tgid != process) return -ESTALE;
+	if (int error = checkStatus(record, thread, ThreadPolicy::Server, &threads)) return error;
+	return threads == count ? 0 : -ESTALE;
+}
+
+// TracerPid is per thread. Use the leader's thread count as an upper bound,
+// refuse churn or repeated TIDs, and anchor all reads to one task directory.
+inline int inspectThreads(int pid, int count, char (&buffer)[8192]) noexcept {
+	if (count < 2) return -EINVAL;
+	char path[64];
+	std::snprintf(path, sizeof(path), "/proc/%d/task", pid);
+	FD tasks(open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+	if (tasks.fd() < 0) return -errno;
+	struct statfs fs{};
+	if (fstatfs(tasks.fd(), &fs)) return -errno;
+	if (fs.f_type != PROC_SUPER_MAGIC) return -EPROTO;
+	std::unique_ptr<DIR, int(*)(DIR*)> entries(fdopendir(tasks.fd()), closedir);
+	if (!entries) return -errno;
+	tasks.extract(); // owned by entries
+	std::unique_ptr<int[]> seen(new (std::nothrow) int[count]);
+	if (!seen) return -ENOMEM;
+	int used = 0;
+	bool leader = false;
+	for (;;) {
+		errno = 0;
+		auto* entry = readdir(entries.get());
+		if (!entry) {
+			if (errno) return -errno;
+			break;
+		}
+		const std::string_view name(entry->d_name);
+		if (name == "." || name == "..") continue;
+		if (used == count) return -ESTALE;
+		int tid;
+		auto parsed = std::from_chars(name.data(), name.data() + name.size(), tid);
+		if (parsed.ec != std::errc{} || parsed.ptr != name.data() + name.size() || tid <= 0) return -EPROTO;
+		std::snprintf(path, sizeof(path), "%d/status", tid);
+		std::string_view record;
+		if (int error = readRecord(path, buffer, sizeof(buffer), record, dirfd(entries.get()))) return error;
+		if (int error = threadStatus(record, pid, tid, count)) return error;
+		seen[used++] = tid;
+		if (tid == pid) leader = true;
+	}
+	if (!leader || used != count) return -ESTALE;
+	std::sort(seen.get(), seen.get() + used);
+	return std::adjacent_find(seen.get(), seen.get() + used) == seen.get() + used ? 0 : -ESTALE;
+}
+
+inline int inspectTask(int pidfd, int expectedProcess, int expectedParent, ThreadPolicy policy) noexcept {
 	int pid;
-	if (int error = lifetimePid(pidfd, pid)) return error;
+	if (int error = lifetimePid(pidfd, pid, expectedParent)) return error;
 	char path[64], buffer[8192];
 	std::string_view record;
 	if (expectedProcess && pid != expectedProcess) return -ESTALE;
@@ -106,7 +171,37 @@ inline int inspect(int pidfd, int expectedProcess = 0, int expectedParent = 0) n
 	if (int error = readRecord(path, buffer, sizeof(buffer), record)) return error;
 	int parent;
 	if (expectedParent && (field(record, "PPid:", parent) || parent != expectedParent)) return -ESTALE;
-	if (int error = checkStatus(record, pid)) return error;
+	int threads;
+	if (int error = checkStatus(record, pid, policy, &threads)) return error;
+	if (threads > 1) {
+		if (int error = inspectThreads(pid, threads, buffer)) return error;
+	}
 	return processLifetimeStatus(pidfd);
+}
+
+// Check both independent process pins and require the expected parent-child
+// relation. Keep the launcher alive through the child's status read. These
+// are rejection checks, never proof of exclusive access between observations.
+inline int inspectPair(int launcherFd, pid_t launcher, int childFd, pid_t child,
+	ThreadPolicy launcherPolicy) noexcept {
+	if (launcher <= 0 || child <= 0 || launcher == child) return -EINVAL;
+	if (int error = inspectTask(launcherFd, launcher, 0, launcherPolicy)) return error;
+	if (int error = inspectTask(childFd, child, launcher, ThreadPolicy::Single)) return error;
+	return processLifetimeStatus(launcherFd);
+}
+}
+
+inline int inspect(int pidfd, int expectedProcess = 0, int expectedParent = 0) noexcept {
+	return Detail::inspectTask(pidfd, expectedProcess, expectedParent, ThreadPolicy::Single);
+}
+
+inline int inspectLaunch(int launcherFd, pid_t launcher, int childFd, pid_t child) noexcept {
+	return Detail::inspectPair(launcherFd, launcher, childFd, child, ThreadPolicy::Single);
+}
+
+// Once the server starts workers, require a consistent, untraced task set
+// on this pass. The child retains its single-thread enrollment restriction.
+inline int inspectSession(int launcherFd, pid_t launcher, int childFd, pid_t child) noexcept {
+	return Detail::inspectPair(launcherFd, launcher, childFd, child, ThreadPolicy::Server);
 }
 }

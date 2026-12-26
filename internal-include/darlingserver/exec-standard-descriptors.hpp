@@ -4,6 +4,7 @@
 
 #include <darlingserver/filesystem-authority.hpp>
 #include <darlingserver/utility.hpp>
+#include <darlingserver/native-standard-metadata.hpp>
 #include <darlingserver/supervisor-standard-observation.hpp>
 #include <array>
 #include <cstdint>
@@ -30,15 +31,7 @@ class ExecStandardDescriptors {
 public:
 	static constexpr size_t count = 3;
 	enum class Kind { Closed, NativePipe, ReadonlyLease, UnsupportedNative, NativeNull };
-	struct NativeObservation {
-		bool open = false;
-		uint32_t descriptorFlags = 0;
-		int statusFlags = 0;
-		dev_t device = 0;
-		ino_t inode = 0;
-		mode_t mode = 0;
-		dev_t specialDevice = 0;
-	};
+	using NativeObservation = NativeStandardMetadata;
 	struct Observation { std::array<NativeObservation, count> slots{}; };
 	struct Slot {
 		NativeObservation native;

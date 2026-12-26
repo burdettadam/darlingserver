@@ -23,7 +23,7 @@ static FD pin(pid_t pid) {
 	check(result.fd() >= 0);
 	return result;
 }
-enum class Case { Valid, WrongManifest, WrongLauncher, WrongChild, WrongLifetime, MissingCredentials };
+enum class Case { Valid, WrongManifest, WrongLauncher, WrongChild, WrongLifetime, MissingCredentials, Cancelled, TimedOut, ListenerTimeout };
 
 static void exchange(pid_t child, Case mode) {
 	const ucred launcher{getpid(), getuid(), getgid()};
@@ -49,9 +49,11 @@ static void exchange(pid_t child, Case mode) {
 		if (mode == Case::WrongLauncher) peer.uid++;
 		if (mode == Case::WrongChild) subject = pin(launcher.pid);
 		ExternalSupervisor session(peer, expected, std::move(parent), std::move(subject));
-		pollfd input{client.fd(), POLLIN, 0};
-		check(poll(&input, 1, 2000) == 1);
-		int result = session.enroll(std::move(client));
+		NativeWorkContext context;
+		if (mode == Case::TimedOut || mode == Case::ListenerTimeout) context = context.withDeadline(NativeWorkContext::Clock::now());
+		if (mode == Case::Cancelled) context = NativeWorkContext([] { return true; });
+		int result = mode == Case::ListenerTimeout ? session.acceptEnrollment(client.fd(), context) :
+			session.enroll(std::move(client), context);
 		check(session.enroll(FD()) == -EALREADY);
 		if (mode == Case::Valid) {
 			check(!result && !session.status());
@@ -60,7 +62,9 @@ static void exchange(pid_t child, Case mode) {
 			check(read(session.replacement(), &b, 1) == 1 && b == 'b');
 		} else {
 			check(result == (mode == Case::WrongLauncher ? -EPERM :
+				mode == Case::Cancelled ? -ECANCELED : (mode == Case::TimedOut || mode == Case::ListenerTimeout) ? -ETIMEDOUT :
 				mode == Case::MissingCredentials ? -EPROTO : -ESTALE));
+			check(session.status() == -ENOTCONN);
 			check(session.initial() < 0 && session.replacement() < 0);
 		}
 		_exit(0);
@@ -68,32 +72,27 @@ static void exchange(pid_t child, Case mode) {
 	close(pair[0]);
 	FD control(pair[1]);
 	auto expected = offer;
-	iovec body{&offer, sizeof(offer)};
-	alignas(cmsghdr) char data[CMSG_SPACE(2 * sizeof(int)) + CMSG_SPACE(sizeof(ucred))]{};
-	msghdr packet{};
-	packet.msg_iov = &body;
-	packet.msg_iovlen = 1;
-	packet.msg_control = data;
-	packet.msg_controllen = CMSG_SPACE(sizeof(int));
-	auto* header = CMSG_FIRSTHDR(&packet);
-	header->cmsg_level = SOL_SOCKET;
-	header->cmsg_type = SCM_RIGHTS;
-	header->cmsg_len = CMSG_LEN(sizeof(int));
 	int descriptor = mode == Case::WrongLifetime ? parent.fd() : subject.fd();
-	std::memcpy(CMSG_DATA(header), &descriptor, sizeof(descriptor));
-	check(sendmsg(control.fd(), &packet, MSG_NOSIGNAL) == sizeof(offer));
-	packet.msg_controllen = sizeof(data);
+	// Early identity and cancellation refusals can close the socket before a send.
+	if (mode == Case::Valid || mode == Case::WrongManifest || mode == Case::WrongLifetime ||
+		mode == Case::MissingCredentials)
+		check(!sendSupervisorPacket(control.fd(), &offer, sizeof(offer), &descriptor, 1));
 	offer = {};
-	auto count = recvmsg(control.fd(), &packet, MSG_CMSG_CLOEXEC);
+	pollfd input{control.fd(), POLLIN, 0};
+	check(poll(&input, 1, 2000) == 1);
 	if (mode == Case::Valid) {
 		FD first, second;
 		const ucred supervisor{service, getuid(), getgid()};
-		check(!decodeSupervisorPacket(packet, count, sizeof(offer), 2, supervisor, first, second));
+		check(!receiveSupervisorPacket(control.fd(), supervisor, &offer, sizeof(offer), 2, first, second));
 		check(!std::memcmp(&offer, &expected, sizeof(offer)));
 		check(!SupervisorTransport::prepareChannelPair(first.fd(), second.fd(), supervisor));
 		check(send(first.fd(), "a", 1, MSG_NOSIGNAL) == 1);
 		check(send(second.fd(), "b", 1, MSG_NOSIGNAL) == 1);
-	} else check(count == 0 || (count < 0 && errno == ECONNRESET));
+	} else {
+		char byte;
+		const auto count = recv(control.fd(), &byte, 1, 0);
+		check(count == 0 || (count < 0 && errno == ECONNRESET));
+	}
 	reap(service);
 }
 
@@ -139,14 +138,9 @@ static int listenerExchange(pid_t child) {
 		FD connection;
 		check(SupervisorEndpoint::acceptReady(listener.fd(), connection) == -EAGAIN);
 		check(write(ready[1], ".", 1) == 1);
-		pollfd input{listener.fd(), POLLIN, 0};
-		check(poll(&input, 1, 2000) == 1);
-		check(!SupervisorEndpoint::acceptReady(listener.fd(), connection));
-		check(fcntl(connection.fd(), F_GETFD) == FD_CLOEXEC);
-		input = {connection.fd(), POLLIN, 0};
-		check(poll(&input, 1, 2000) == 1);
 		ExternalSupervisor session(launcher, request, std::move(parent), std::move(subject));
-		check(!session.enroll(std::move(connection)));
+		check(!session.acceptEnrollment(listener.fd()));
+		check(session.acceptEnrollment(listener.fd()) == -EALREADY);
 		char byte;
 		check(read(session.initial(), &byte, 1) == 1 && byte == 'a');
 		check(read(session.replacement(), &byte, 1) == 1 && byte == 'b');
@@ -187,7 +181,7 @@ int main(int argc, char** argv) {
 	else {
 		endpointRefusals();
 		for (auto mode : {Case::Valid, Case::WrongManifest, Case::WrongLauncher,
-			Case::WrongChild, Case::WrongLifetime, Case::MissingCredentials}) exchange(child, mode);
+			Case::WrongChild, Case::WrongLifetime, Case::MissingCredentials, Case::Cancelled, Case::TimedOut, Case::ListenerTimeout}) exchange(child, mode);
 	}
 	close(gate[1]);
 	reap(child);

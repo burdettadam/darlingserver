@@ -36,18 +36,36 @@ nonforcing memory policy, protected guest startup, and real sudo and PAM checks.
 
 ## Service integration
 
-The dserver_external_supervisor static library implements the enrollment
-side for an independent launch service. Construct one ExternalSupervisor per
-launch with the previously recorded launcher credentials, expected child PID
-and manifest, and owned pidfds for both processes. The service must own its
-nonblocking listener and enable SO_PASSCRED before listening. When the listener
-is readable, call SupervisorEndpoint::acceptReady. Call enroll once the accepted
-connection is readable. Each attempt consumes the record, even
-on refusal. The service owns the two returned channels through that session.
+The `dserver_external_supervisor` library implements enrollment and replies
+for the three standard descriptors. Construct one `ExternalSupervisor` per
+independent launch record, with previously recorded launcher credentials,
+child PID, manifest, and retained pidfds for both processes.
 
-The external_supervisor host test forks a separate supervisor and uses an
-inherited socket pair. It checks the actual packet sender and channel peers.
-The library provides no listener installation, capture responder, or proof
-that no earlier observer holds access. Its status check is a rejection
-condition only. Keep the restricted activation gate closed without continuous
-protection through credential publication.
+The service owns its nonblocking listener and enables SO_PASSCRED before
+listening. Use `acceptEnrollment` on a dedicated listener, or `enroll` with
+an already accepted connection. Both paths share one deadline capped at
+15 seconds. Cancellation, timeout and refusal consume the record. Serialize
+all calls for a session.
+
+## Descriptor requests
+
+After the service has independently established the replacement image and
+phase, call `respondStandards` with that binding on a readable replacement
+channel. The supervisor checks the sending process, exact request and phase
+order. A confirmation must refer to the last admitted image. A new admission
+must advance the sequence without changing the process identity. A premature
+read can return EAGAIN. A malformed or stale request closes both channels.
+
+The supervisor uses pidfd_getfd for slots 0 through 2 and F_DUPFD_QUERY to
+compare open descriptions across samples. Linux gives a duplicate its own
+close-on-exec bit, so the original slot flag comes from the pinned child's
+procfs fdinfo. Replies contain metadata only. The launcher and child must
+be single-threaded at enrollment. Once the launcher starts workers, service
+checks include the visible tracer of each launcher thread. The child must
+remain single-threaded for these observations.
+
+The service owner still has to install the listener, establish image
+authority independently, and supply the memory capture responder. These
+checks cannot prove absence of previously acquired observer handles or
+continuous descriptor stability. Production restricted activation stays
+disabled pending that evidence and guest acceptance.

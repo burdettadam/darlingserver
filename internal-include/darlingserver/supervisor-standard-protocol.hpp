@@ -88,6 +88,19 @@ struct SupervisorStandardProtocol {
 		return 0;
 	}
 
+	static int encodeResponse(const Binding& expected, const Slots& slots, Response& out) noexcept {
+		Response candidate{};
+		if (int error = encode(expected, candidate.echo)) return error;
+		for (size_t i = 0; i < slots.size(); ++i) {
+			const auto& row = slots[i];
+			if (!validSlot(row)) return -EPROTO;
+			candidate.slots[i] = {htole32(row.present), htole32(row.descriptorFlags), htole32(row.statusFlags),
+				htole32(row.mode), htole64(row.device), htole64(row.inode), htole64(row.specialDevice)};
+		}
+		out = candidate;
+		return 0;
+	}
+
 	static int decode(const Request& request, const Response& response, Slots& out) noexcept {
 		if (std::memcmp(&request, &response.echo, sizeof(request))) return -EPROTO;
 		Slots candidate{};

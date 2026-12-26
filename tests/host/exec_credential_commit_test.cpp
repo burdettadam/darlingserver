@@ -50,6 +50,11 @@ int main() {
 		check(transition.selected(&task, plan, allowed, never) == -EAGAIN);
 	}
 	check(transition.selected(&task, plan, denied, never) == -EPERM);
+	auto changed = plan;
+	check(transition.selected(&task, changed, [&] { ++changed->executable_uid; return 0; }, never) == -ESTALE);
+	changed = plan;
+	check(transition.selected(&task, changed, [&] { changed.reset(); return 0; }, never) == -ESTALE);
+	check(transition.selected(&task, changed, [&] { changed = plan; return 0; }, never) == -ESTALE);
 	auto stale = plan;
 	stale->before_tainted = !stale->before_tainted;
 	check(transition.selected(&task, stale, allowed, never) == -ESTALE);

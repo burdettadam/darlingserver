@@ -28,16 +28,18 @@ constexpr auto getInfo = _IOWR(0xff, 11, Info);
 constexpr uint64_t pidMask = 1;
 #endif
 
-inline int processId(const Info& info, int& pid) noexcept {
+inline int processId(const Info& info, int& pid, int expectedParent = 0) noexcept {
 	if (!(info.mask & pidMask)) return -EPROTO;
 	if (!info.pid || info.pid > INT_MAX || info.pid != info.tgid) return -ESTALE;
+	// PIDFD_INFO_PID includes PPID in the caller's PID namespace.
+	if (expectedParent && info.ppid != static_cast<uint32_t>(expectedParent)) return -ESTALE;
 	pid = static_cast<int>(info.pid);
 	return 0;
 }
 
 // Never issue an ioctl on an arbitrary incoming SCM_RIGHTS descriptor.
 // Only pre-pidfs kernels and unsupported pidfs commands use fdinfo.
-inline int query(int fd, int& pid) noexcept {
+inline int query(int fd, int& pid, int expectedParent = 0) noexcept {
 	struct statfs fs{};
 	if (fstatfs(fd, &fs)) return -errno;
 	if (fs.f_type == ANON_INODE_FS_MAGIC) return -ENOTTY;
@@ -52,6 +54,6 @@ inline int query(int fd, int& pid) noexcept {
 	int result;
 	do { result = ioctl(fd, getInfo, &info); } while (result < 0 && errno == EINTR);
 	if (result < 0) return -errno;
-	return processId(info, pid);
+	return processId(info, pid, expectedParent);
 }
 }

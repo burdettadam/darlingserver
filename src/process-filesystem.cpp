@@ -141,23 +141,8 @@ int ExecStandardDescriptors::observe(const std::array<DarlingServer::FD, count>&
 	const std::array<uint32_t, count>& flags, Observation& output) noexcept {
 	Observation candidate;
 	for (size_t index = 0; index < count; ++index) {
-		const int descriptor = descriptors[index].fd();
-		if (!dserver_exec_standard_descriptor_valid(descriptor, flags[index])) return -EINVAL;
-		auto& slot = candidate.slots[index];
-		slot.descriptorFlags = flags[index];
-		if (descriptor == -1) continue;
-		struct stat metadata{};
-		int result;
-		do { result = fstat(descriptor, &metadata); } while (result < 0 && errno == EINTR);
-		if (result < 0) return -errno;
-		do { result = fcntl(descriptor, F_GETFL); } while (result < 0 && errno == EINTR);
-		if (result < 0) return -errno;
-		slot.open = true;
-		slot.statusFlags = result;
-		slot.device = metadata.st_dev;
-		slot.inode = metadata.st_ino;
-		slot.mode = metadata.st_mode;
-		slot.specialDevice = metadata.st_rdev;
+		if (int error = NativeObservation::read(descriptors[index].fd(), flags[index], candidate.slots[index]))
+			return error;
 	}
 	output = candidate;
 	return 0;

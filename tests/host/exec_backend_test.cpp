@@ -64,7 +64,41 @@ int main() {
 			prepared->credentialPlan.emplace()) == 0);
 	}
 	ExecTransaction<int, Prepared, Plan> tx;
+	const auto admitted = prepared->credentialPlan;
+	prepared->credentialPlan.reset();
+	check(tx.admit(true, session, prepared, {}, image) == -ESTALE);
+	prepared->credentialPlan = admitted;
 	check(tx.admit(true, session, prepared, {}, image) == 0 && tx.verifySources() == 0);
+	// Replacing the optional value leaves the PreparedExec and all descriptor
+	// owners intact. Even another valid plan for this task is a different image.
+	auto never = [] { std::abort(); };
+	auto rejectReplacement = [&](auto change) {
+		auto replacement = admitted;
+		change(*replacement);
+		prepared->credentialPlan = replacement;
+		check(tx.admit(true, session, prepared, {}, image) == -ESTALE);
+		check(tx.commit(&task, [] { std::abort(); return 0; }, never) == -ESTALE);
+		prepared->credentialPlan = admitted;
+		check(tx.admit(true, session, prepared, {}, image) == 0);
+		check(tx.commit(&task, [&] {
+			prepared->credentialPlan = replacement;
+			return 0;
+		}, never) == -ESTALE);
+		check(dtape_exec_baseline_matches(&*admitted, &task.credentials, task.credentials_tainted));
+		check(!notifications && !tx.needsPublication());
+		prepared->credentialPlan = admitted;
+	};
+	rejectReplacement([](auto& p) { ++p.executable_uid; });
+	rejectReplacement([](auto& p) { ++p.executable_gid; });
+	rejectReplacement([](auto& p) { p.executable_mode ^= 0010; });
+	rejectReplacement([](auto& p) { p.policy = dtape_exec_credential_policy_ordinary; });
+	rejectReplacement([](auto& p) { ++p.before.real_uid; });
+	rejectReplacement([](auto& p) { ++p.before.effective_uid; });
+	rejectReplacement([](auto& p) { ++p.before.saved_uid; });
+	rejectReplacement([](auto& p) { ++p.before.real_gid; });
+	rejectReplacement([](auto& p) { ++p.before.effective_gid; });
+	rejectReplacement([](auto& p) { ++p.before.saved_gid; });
+	rejectReplacement([](auto& p) { p.before_tainted = !p.before_tainted; });
 	check(tx.commit(&task, [] { return -EPERM; }, [] { std::abort(); }) == -EPERM);
 	check(task.credentials.effective_uid == 12 && !tx.needsPublication() && !notifications);
 	auto refuseChangedOwner = [&](auto& owner, auto replacement) {

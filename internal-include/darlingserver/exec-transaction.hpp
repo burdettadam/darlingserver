@@ -16,6 +16,7 @@ class ExecTransaction final {
 	std::shared_ptr<Selection> _selection;
 	std::shared_ptr<const Plan> _plan;
 	decltype(Selection::supervisor) _supervisor;
+	decltype(Selection::credentialPlan) _credentialPlan;
 	std::shared_ptr<const ExecPublication> _publication;
 	bool _verified = false;
 	ExecCredentialCommit _credentials;
@@ -27,7 +28,8 @@ class ExecTransaction final {
 		return a == b && !a.owner_before(b) && !b.owner_before(a);
 	}
 	bool hasVerifiedOwners() const noexcept {
-		return _selection && sameOwner(_plan, _selection->standardPlan) &&
+		return _selection && ExecCredentials::samePlan(_credentialPlan, _selection->credentialPlan) &&
+			sameOwner(_plan, _selection->standardPlan) &&
 			sameOwner(_supervisor, _selection->supervisor) &&
 			(!_supervisor || _activation.holds(_supervisor->gate, _imageLifetime, _selection->blockingDomain));
 	}
@@ -41,7 +43,8 @@ public:
 		const std::shared_ptr<const ExecPublication>& publication,
 		const std::shared_ptr<BlockingCancellationDomain>& imageLifetime = {}) {
 		if (!_credentials.ready()) return -ESTALE;
-		if ((selected || publication) != bool(selection) || (selected && (!session || publication)))
+		if ((selected || publication) != bool(selection) || (selected && (!session || publication)) ||
+			(selection && !selection->credentialPlan))
 			return -ESTALE;
 		const auto route = selected ? Route::Selected : publication ? Route::Published : Route::Ordinary;
 		if (_route == Route::Unbound) {
@@ -57,6 +60,8 @@ public:
 			_selection = selection;
 			_publication = publication;
 			if (selection) {
+				// Bound under the Process lock, before any unlocked source work.
+				_credentialPlan = selection->credentialPlan;
 				_plan = selection->standardPlan;
 				_supervisor = selection->supervisor;
 			}
@@ -91,7 +96,8 @@ public:
 	int commit(Task* task, Validate validate, Retire retire) {
 		if (_route == Route::Unbound || !_credentials.ready() || needsVerification()) return -ESTALE;
 		if (_route == Route::Ordinary) return _credentials.ordinary(task, retire);
-		return _credentials.selected(task, _selection->credentialPlan, [&] {
+		if (!hasVerifiedOwners()) return -ESTALE;
+		return _credentials.selected(task, _credentialPlan, [&] {
 			if (int error = validate()) return error;
 			if ((_publication || _supervisor) && (!_plan || !_supervisor)) return -EOPNOTSUPP;
 			// Validation may have crossed a callback boundary. Bind the task

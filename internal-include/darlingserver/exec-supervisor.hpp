@@ -2,12 +2,10 @@
 #pragma once
 #include <darlingserver/utility.hpp>
 #include <darlingserver/exec-activation.hpp>
-#include <darlingserver/exec-native-observers.hpp>
-#include <darlingserver/native-standard-snapshot.hpp>
+#include <darlingserver/native-standard-inspection.hpp>
 #include <array>
 #include <cstdint>
 #include <memory>
-#include <sys/syscall.h>
 
 namespace DarlingServer {
 // Server-owned observation of the actual replacement process. Only the
@@ -21,24 +19,6 @@ class ExecSupervisor final {
 	ExecSupervisor(std::shared_ptr<FD> process, uint64_t identity, uint64_t attempt):
 		_process(std::move(process)), _identity(identity), _attempt(attempt) {}
 
-	int sample(NativeStandardSnapshot& snapshot) const noexcept {
-#if defined(SYS_pidfd_getfd)
-		if (int error = ExecNativeObservers::inspect(_process->fd())) return error;
-		for (unsigned i = 0; i < snapshot.slots.size(); ++i) {
-			int fd;
-			do { fd = syscall(SYS_pidfd_getfd, _process->fd(), i, 0); } while (fd < 0 && errno == EINTR);
-			if (fd < 0) {
-				if (errno == EBADF) continue; // closed at this observation
-				return -errno;
-			}
-			if (int error = snapshot.record(i, FD(fd))) return error;
-		}
-		return ExecNativeObservers::inspect(_process->fd());
-#else
-		(void)snapshot;
-		return -EOPNOTSUPP;
-#endif
-	}
 public:
 	ExecActivation::Gate gate;
 
@@ -49,7 +29,7 @@ public:
 		if (!process || process->fd() < 0) return -ESRCH;
 		try {
 			auto result = std::shared_ptr<ExecSupervisor>(new ExecSupervisor(process, identity, attempt));
-			if (int error = result->sample(result->_original)) return error;
+			if (int error = NativeStandardInspection::sample(process->fd(), result->_original)) return error;
 			output = std::move(result);
 			return 0;
 		} catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -66,7 +46,7 @@ public:
 	// when the supervisor lacks permission to inspect the protected child.
 	int beforeIssue(const std::array<FD,3>& received) const noexcept {
 		NativeStandardSnapshot current;
-		if (int error = sample(current)) return error;
+		if (int error = NativeStandardInspection::sample(_process->fd(), current)) return error;
 		if (int error = _original.compare(current)) return error;
 		return _original.compare(received);
 	}
@@ -78,7 +58,7 @@ public:
 	int verify(const ExecActivation& activation, const std::shared_ptr<const Plan>& plan) const noexcept {
 		if (!activation.owns(gate)) return -ESTALE;
 		NativeStandardSnapshot current;
-		if (int error = sample(current)) return error;
+		if (int error = NativeStandardInspection::sample(_process->fd(), current)) return error;
 		if (plan) return plan->verifyHandoff(_original.slots, _original.flags, current.slots);
 		return _original.compare(current);
 	}

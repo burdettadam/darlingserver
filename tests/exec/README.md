@@ -18,10 +18,10 @@ builds its own dependencies and runs only the corresponding CTest label.
 | `check-admission` | ExecAdmission, image classification and replacement prerequisites | In-memory metadata and exact credential plans |
 | `check-capture` | Capture binding, nonforcing policy and transport cancellation | Supplied command lines and an inert descriptor over a socket pair |
 | `check-enrollment` | Launcher and ExternalSupervisor enrollment | Separate process, pidfds, kernel credentials and real descriptor transfers |
-| `check-observers` | NativePidfd and ExecNativeObservers | Live child, legacy fdinfo reader, task records and thread checks |
+| `check-observers` | NativePidfd and ExecNativeObservers | Pinned parent and child, per-thread tracer checks and legacy fdinfo reader |
 | `check-descriptors` | Standard descriptor messages and NativeStandardSnapshot | Local file descriptions, duplicates, reopen and flag changes |
-| `check-credentials` | ExecCredentialCommit and ExecTransaction | Real DTAPE task credential code, pthread task fixture and controlled admission |
-| `check-supervisor` | ExecSupervisor sampling and stale descriptor rejection | Kernel permission to inspect the test's own child |
+| `check-credentials` | ExecCredentialCommit and ExecTransaction | Real DTAPE task code, controlled admission and plan changes before and during commit |
+| `check-supervisor` | ExternalSupervisor replies and ExecSupervisor samples | Three local processes, kernel access to the test child, no installed listener |
 | `check-native` | Filesystem listener and an already traced child | Optional host capabilities, with unavailable cases reported as skipped |
 
 Run the whole component suite with the following commands.
@@ -38,6 +38,15 @@ operations, build and run the standalone executable.
 ```sh
 cmake --build build/exec --target dserver_supervisor_standard_protocol_test
 build/exec/dserver_supervisor_standard_protocol_test
+```
+
+The supervisor test creates a launcher and a waiting child under the test
+supervisor. It checks admission and confirmation messages, a later image,
+closed slots, per-slot CLOEXEC, unexpected descriptor transfers, wrong phase,
+stale attempts, replay and child exit. Run it without starting Darling.
+
+```sh
+cmake --build build/exec --target check-supervisor
 ```
 
 Linux identifies sockets through SO_COOKIE and open file descriptions through

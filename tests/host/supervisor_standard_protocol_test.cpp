@@ -32,6 +32,15 @@ int main() {
 		result[0].statusFlags == O_RDWR && result[0].mode == 0600 &&
 		result[0].device == 123 && result[0].inode == 0x100000002ULL &&
 		result[0].specialDevice == 3 && !result[1].present && !result[2].present);
+	Protocol::Response encoded{};
+	check(!Protocol::encodeResponse(binding, result, encoded));
+	check(!std::memcmp(&encoded, &reply, sizeof(reply)));
+	auto invalid = result;
+	invalid[2].descriptorFlags = DSERVER_EXEC_STANDARD_CLOEXEC;
+	check(Protocol::encodeResponse(binding, invalid, encoded) == -EPROTO);
+	check(!std::memcmp(&encoded, &reply, sizeof(reply)));
+	check(Protocol::encodeResponse(wrong, result, encoded) == -EINVAL);
+	check(!std::memcmp(&encoded, &reply, sizeof(reply)));
 	auto refuse = [&](Protocol::Response changed) {
 		result[0].inode = 991;
 		check(Protocol::decode(request, changed, result) == -EPROTO && result[0].inode == 991);

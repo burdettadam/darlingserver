@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/exec-credential-backend.hpp>
+#include <darlingserver/exec-credential-plan.hpp>
 
 namespace DarlingServer {
 // One guest task transition. The caller keeps the task alive until notification
@@ -46,8 +47,12 @@ public:
 	template<class Task, class Plan, class Validate, class Retire>
 	int selected(Task* task, const std::optional<Plan>& plan, Validate validate, Retire retire) {
 		return perform(task, [&](const auto& credentials, bool& publish) {
+			// The admission callback must not be able to substitute a different
+			// valid executable after checking the original plan.
+			const auto snapshot = plan;
 			if (int error = validate()) return error;
-			return credentials.applyPlan(plan, publish);
+			if (!ExecCredentials::samePlan(snapshot, plan)) return -ESTALE;
+			return credentials.applyPlan(snapshot, publish);
 		}, retire);
 	}
 

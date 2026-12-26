@@ -99,7 +99,12 @@ struct dtape_credentials_t {
     uint32_t real_gid = 1001, effective_gid = 1001, saved_gid = 1001;
 };
 static constexpr unsigned dtape_exec_credential_policy_ordinary = 1, dtape_exec_credential_policy_trusted_set_id = 2;
-struct dtape_exec_credential_plan_t { unsigned selected = 0, policy = dtape_exec_credential_policy_ordinary; };
+struct dtape_exec_credential_plan_t {
+    unsigned selected = 0, policy = dtape_exec_credential_policy_ordinary;
+    bool operator==(const dtape_exec_credential_plan_t& other) const noexcept {
+        return selected == other.selected && policy == other.policy;
+    }
+};
 enum dtape_credential_status_t {
     dtape_credential_success, dtape_credential_invalid,
     dtape_credential_denied, dtape_credential_unsupported

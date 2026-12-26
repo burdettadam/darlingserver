@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <darlingserver/native-work.hpp>
 #include <darlingserver/supervisor-packet.hpp>
+#include <darlingserver/supervisor-standard-protocol.hpp>
 
 namespace DarlingServer {
 // Construct only from the supervisor's independent, single-use launch record.
@@ -11,15 +13,24 @@ class ExternalSupervisor final {
 	const SupervisorEnrollment _expected;
 	FD _parent, _child, _initial, _replacement;
 	bool _spent = false;
+	SupervisorStandardProtocol::Binding _last{};
+	int retire(int error);
+	int launchStatus() const;
+	int awaitInput(int fd, const NativeWorkContext& budget) const;
 public:
 	ExternalSupervisor(ucred launcher, SupervisorEnrollment expected, FD parent, FD child):
 		_launcher(launcher), _expected(expected), _parent(std::move(parent)), _child(std::move(child)) {}
 	ExternalSupervisor(const ExternalSupervisor&) = delete;
 	ExternalSupervisor& operator=(const ExternalSupervisor&) = delete;
 	int status() const;
-	// Serialized by the service. Call on a readable accepted connection.
-	// Enable SO_PASSCRED on the listener before accepting any connections.
-	int enroll(FD connection);
+	// Serialized by the service. A dedicated listener and an already accepted
+	// connection share one enrollment implementation and bounded wait.
+	int acceptEnrollment(int listener, const NativeWorkContext& context = {});
+	int enroll(FD connection, const NativeWorkContext& context = {});
+	// Called by the serialized service on a readable replacement channel.
+	// The expected image/phase must come from its independent launch record.
+	// No request can select a process, descriptor number, or operation.
+	int respondStandards(const SupervisorStandardProtocol::Binding& expected);
 	int initial() const { return _initial.fd(); }
 	int replacement() const { return _replacement.fd(); }
 };
