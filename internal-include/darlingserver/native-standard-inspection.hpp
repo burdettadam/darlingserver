@@ -32,9 +32,7 @@ inline int sample(int pidfd, NativeStandardSnapshot& output, int expectedProcess
 	for (unsigned i = 0; i < snapshot.slots.size(); ++i) {
 		int fd;
 		do {
-#if __has_include(<sys/pidfd.h>)
-			fd = pidfd_getfd(pidfd, i, 0);
-#elif defined(SYS_pidfd_getfd)
+#if defined(SYS_pidfd_getfd)
 			fd = syscall(SYS_pidfd_getfd, pidfd, i, 0);
 #else
 			return -EOPNOTSUPP;
