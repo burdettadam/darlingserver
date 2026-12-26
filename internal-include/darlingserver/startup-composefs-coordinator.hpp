@@ -6,10 +6,12 @@
 #include <darlingserver/retained-image-memory.hpp>
 #include <array>
 #include <memory>
+#include <optional>
 #include <sys/types.h>
 
 namespace DarlingServer {
 class NativeNull;
+class StartupProtectedGeneration;
 
 // A single-use, process-bound installation request. A protected authored
 // selector binds the generation/manifest/image/volume and permitted launcher;
@@ -70,6 +72,9 @@ class StartupComposefsChild {
 	std::shared_ptr<const NativeNull> _nullDevice;
 	std::shared_ptr<InitialImageMemoryCapture> _imageMemoryCapture;
 	std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
+	std::optional<Filesystem::DeclarationGeneration> _legacyEnrollment;
+	int legacyHandoffStatus(const Filesystem::ProtectedGeneration* image) const noexcept;
+	int enrollSupervisor(const Filesystem::DeclarationGeneration& manifest);
 	friend class StartupComposefsCoordinator;
 	friend class StartupFilesystem;
 public:
@@ -93,6 +98,7 @@ public:
 	// Connect only to the fixed protected native endpoint after dropping
 	// native IDs. Missing or invalid supervision retires the waiting child.
 	int prepareExecutionSupervisor(const StartupComposefsGeneration& generation);
+	int prepareExecutionSupervisor(const StartupProtectedGeneration& generation);
 	// Configure one post-loader capture by the already trusted native startup
 	// supervisor. The channel is consumed on every path. This neither accepts
 	// a memory descriptor nor captures the child's pre-exec address space.

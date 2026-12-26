@@ -12,6 +12,15 @@ using namespace DarlingServer;
 // creates it; retained copies identify that same owner without a raw address.
 class DarlingServer::StartupFilesystemIdentity {};
 
+int StartupComposefsChild::legacyHandoffStatus(const Filesystem::ProtectedGeneration* image) const noexcept {
+	if (!image || _pipeStreams) return -EINVAL;
+	if (_legacyEnrollment && image->manifestDigest() != *_legacyEnrollment) return -ESTALE;
+	// Only the pinned enrollment path may supply this complete set.
+	const bool enrolled = _legacyEnrollment.has_value();
+	return bool(_nullDevice) == enrolled && bool(_imageMemoryCapture) == enrolled &&
+		bool(_replacementImageMemoryCapture) == enrolled ? 0 : -EINVAL;
+}
+
 StartupFilesystem::StartupFilesystem(Filesystem::StartupDirectories directories,
 	StartupProtectedGeneration&& protectedGeneration,
 	StartupComposefsGeneration&& composefsGeneration,
@@ -28,12 +37,12 @@ StartupFilesystem::StartupFilesystem(Filesystem::StartupDirectories directories,
 	// Both protected inputs originate with a waiting child. A standalone
 	// generation reader has no child and can never release a guest.
 	if (composefsGeneration || startupChild) {
-		if (!composefsGeneration && (!captured || startupChild->_pipeStreams ||
-			startupChild->_nullDevice || startupChild->_imageMemoryCapture ||
-			startupChild->_replacementImageMemoryCapture))
-			throw std::system_error(EINVAL, std::generic_category(), "Invalid legacy startup handoff");
 		if (!startupChild || startupChild->_process <= 0 || startupChild->_pidfd < 0)
 			throw std::system_error(EINVAL, std::generic_category(), "Selected startup lacks its waiting child");
+		if (!composefsGeneration || startupChild->_legacyEnrollment) {
+			if (int status = startupChild->legacyHandoffStatus(captured))
+				throw std::system_error(-status, std::generic_category(), "Invalid legacy startup handoff");
+		}
 		// Duplicate the guard's exact existing handle before it releases the
 		// child. Reopening by numeric PID would lose the original lifetime.
 		int descriptor = fcntl(startupChild->_pidfd, F_DUPFD_CLOEXEC, 3);
@@ -44,10 +53,12 @@ StartupFilesystem::StartupFilesystem(Filesystem::StartupDirectories directories,
 		error = processLifetimeStatus(_initialProcessFD.fd());
 		if (error) throw std::system_error(-error, std::generic_category(), "Protected startup child already exited");
 	}
-	if (composefsGeneration) {
+	if (composefsGeneration || (startupChild && startupChild->_legacyEnrollment)) {
 		_initialResources = std::make_shared<const InitialResources>(InitialResources{
 			startupChild->_pipeStreams, startupChild->_nullDevice,
 			startupChild->_imageMemoryCapture, startupChild->_replacementImageMemoryCapture});
+	}
+	if (composefsGeneration) {
 		// Reuse the consuming typed join. It validates the selected generation
 		// and confinement, retains the one root capability and supplies the
 		// same immutable object/permission core used by path operations.
@@ -147,20 +158,24 @@ int StartupFilesystem::initialProcessStatus(pid_t nativeProcess) const {
 int StartupFilesystem::releaseChild(StartupComposefsChild& child) const {
 	if (!child || _initialProcess <= 0 || child._process != _initialProcess) return -ESTALE;
 	int error = processLifetimeStatus(_initialProcessFD.fd());
+	auto resources = std::atomic_load(&_initialResources);
+	if (!error && (resources || _source == Source::Composefs)) {
+		// A changed child inventory after Server construction cannot be
+		// released against the earlier snapshot. Check before the ready byte.
+		if (!resources || resources->pipes != child._pipeStreams ||
+			resources->nullDevice != child._nullDevice || resources->initial != child._imageMemoryCapture ||
+			resources->replacement != child._replacementImageMemoryCapture) error = -ESTALE;
+	}
 	if (!error && _source == Source::Legacy) {
 		// Recheck the original pinned graph after server construction. Never
 		// transfer a guest executable right from a projected file's owner.
 		const Filesystem::ProtectedGeneration* generation = nullptr;
 		error = protectedGeneration(generation);
-		if (!error) error = generation ? generation->observeRetained() : -ENODATA;
+		if (!error && bool(resources) != bool(child._legacyEnrollment)) error = -ESTALE;
+		if (!error) error = child.legacyHandoffStatus(generation);
+		if (!error) error = generation->observeRetained();
 	} else if (!error) {
-		// A changed child inventory after Server construction cannot be
-		// released against the earlier snapshot. Check before the ready byte.
-		auto resources = std::atomic_load(&_initialResources);
-		if (!resources || resources->pipes != child._pipeStreams ||
-			resources->nullDevice != child._nullDevice || resources->initial != child._imageMemoryCapture ||
-			resources->replacement != child._replacementImageMemoryCapture) error = -ESTALE;
-		if (!error) error = status();
+		error = status();
 	}
 	if (error) {
 		child.retire();

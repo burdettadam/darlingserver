@@ -2,6 +2,11 @@
 set(DARLING_LEGACY_GENERATION_ROOT "" CACHE STRING "Absolute protected generation directory containing tree/")
 set(DARLING_LEGACY_GENERATION_ID "" CACHE STRING "Installed generation identifier (32 lowercase hex digits)")
 set(DARLING_LEGACY_MANIFEST_SHA256 "" CACHE STRING "Pinned generation.json digest (64 lowercase hex digits)")
+option(DARLING_LEGACY_SUPERVISOR_ENROLLMENT
+    "Require native supervisor enrollment before releasing the protected legacy child" OFF)
+if(DARLING_LEGACY_SUPERVISOR_ENROLLMENT AND DARLING_LEGACY_GENERATION_ROOT STREQUAL "")
+    message(FATAL_ERROR "Legacy supervisor enrollment requires a protected legacy installation")
+endif()
 
 set(legacy_manifest_bytes "")
 if(NOT DARLING_LEGACY_GENERATION_ROOT STREQUAL "" OR

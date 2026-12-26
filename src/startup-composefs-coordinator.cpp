@@ -2,6 +2,7 @@
 #include <darlingserver/supervisor-enrollment.hpp>
 #include <darlingserver/supervisor-endpoint.hpp>
 #include <darlingserver/startup-composefs-coordinator.hpp>
+#include <darlingserver/startup-protected-generation.hpp>
 #include <darlingserver/startup-composefs-selection.hpp>
 #include <darlingserver/protected-installation.hpp>
 #include <darlingserver/utility.hpp>
@@ -831,6 +832,7 @@ int StartupComposefsChild::adopt(pid_t process, int readiness, StartupComposefsC
 }
 
 void StartupComposefsChild::retire() noexcept {
+	_legacyEnrollment.reset();
 	_pipeStreams = {};
 	_nullDevice = {};
 	_imageMemoryCapture = {};
@@ -852,13 +854,31 @@ int StartupComposefsChild::prepareNullDevice() {
 
 int StartupComposefsChild::prepareExecutionSupervisor(const StartupComposefsGeneration& generation) {
 	if (_pidfd < 0) return -ENOENT;
+	const Filesystem::ComposefsGeneration* image = nullptr;
+	int error = generation.get(image);
+	if (error || !image) { retire(); return error ? error : -ENODATA; }
+	return enrollSupervisor(image->manifestDigest());
+}
+
+int StartupComposefsChild::prepareExecutionSupervisor(const StartupProtectedGeneration& generation) {
+	if (_pidfd < 0) return -ENOENT;
+	const Filesystem::ProtectedGeneration* image = nullptr;
+	int error = generation.get(image);
+	if (!error && !image) error = -ENODATA;
+	if (!error && _pipeStreams) error = -EINVAL;
+	if (!error) error = image->observeRetained();
+	if (error) { retire(); return error; }
+	const auto manifest = image->manifestDigest();
+	if (int result = enrollSupervisor(manifest)) return result;
+	_legacyEnrollment = manifest;
+	return 0;
+}
+
+int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGeneration& manifest) {
 	auto refuse = [&](int error) { retire(); return error; };
 	if (_imageMemoryCapture || _replacementImageMemoryCapture) return refuse(-EBUSY);
 	if (!_nullDevice) return refuse(-ENODATA);
 	if (int error = startupResourceStatus(_pidfd)) return refuse(error);
-	const Filesystem::ComposefsGeneration* image = nullptr;
-	if (int error = generation.get(image)) return refuse(error);
-	if (!image) return refuse(-ENODATA);
 
 	// Resolve from the native root after the drop. Pin each component and
 	// connect through the socket inode, never an environment or guest path.
@@ -884,7 +904,7 @@ int StartupComposefsChild::prepareExecutionSupervisor(const StartupComposefsGene
 		peer.pid == _process || peer.pid == getpid()) return refuse(-EPERM);
 	FD initial, replacement;
 	if (int error = SupervisorTransport::enroll(control.fd(), peer,
-		{4, _process, image->manifestDigest()}, _pidfd, initial, replacement)) return refuse(error);
+		{4, _process, manifest}, _pidfd, initial, replacement)) return refuse(error);
 	if (int error = prepareImageMemory(std::move(initial), peer)) return error;
 	return prepareReplacementImageMemory(std::move(replacement), peer, true, true);
 }
@@ -1039,6 +1059,7 @@ int StartupComposefsChild::allowReady() {
 	ssize_t sent;
 	do { sent = send(_readiness, ".", 1, MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
 	if (sent != 1) { int error = sent < 0 ? -errno : -EIO; retire(); return error; }
+	_legacyEnrollment.reset();
 	_pipeStreams = {};
 	_nullDevice = {};
 	_imageMemoryCapture = {};

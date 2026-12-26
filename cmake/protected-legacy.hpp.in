@@ -4,6 +4,10 @@
 namespace DarlingServer::ProtectedLegacy {
 inline constexpr char root[] = "@DARLING_LEGACY_GENERATION_ROOT@";
 inline constexpr bool selected = root[0] != '\0';
+#cmakedefine01 DARLING_LEGACY_SUPERVISOR_ENROLLMENT
+inline constexpr bool enrollSupervisor = DARLING_LEGACY_SUPERVISOR_ENROLLMENT;
+#undef DARLING_LEGACY_SUPERVISOR_ENROLLMENT
+static_assert(!enrollSupervisor || selected);
 inline Filesystem::ProtectedGenerationSelection selection() {
 	return {"@DARLING_LEGACY_GENERATION_ID@", {@legacy_manifest_bytes@}};
 }

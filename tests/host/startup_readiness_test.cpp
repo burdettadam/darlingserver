@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/startup-composefs-coordinator.hpp>
+#include <darlingserver/startup-protected-generation.hpp>
 #include <darlingserver/startup-readiness.hpp>
 #include <cstring>
 #include <cstdio>
@@ -61,7 +62,7 @@ static void rejectRights(bool credentials) {
 	check(read(witness.fd(), &marker, 1) == 0, "no delivered descriptor survives rejection");
 }
 
-enum class ChildCase { Release, ExitEarly, ExtraThread, MissingSupervisorAuthority };
+enum class ChildCase { Release, ExitEarly, ExtraThread, MissingSupervisorAuthority, MissingLegacyAuthority };
 
 static void guardedChild(ChildCase scenario) {
 	int pair[2];
@@ -88,10 +89,12 @@ static void guardedChild(ChildCase scenario) {
 	check(getsockopt(server.fd(), SOL_SOCKET, SO_PASSCRED, &enabled, &length) == 0 && !enabled,
 		"restore socket before subsequent handoff");
 	int status;
-	if (scenario == ChildCase::MissingSupervisorAuthority) {
-		StartupComposefsGeneration unselected;
+	if (scenario == ChildCase::MissingSupervisorAuthority || scenario == ChildCase::MissingLegacyAuthority) {
 		check(guard.prepareNullDevice() == 0, "pin startup null device before enrollment");
-		check(guard.prepareExecutionSupervisor(unselected) == -ENODATA && !guard,
+		int error = scenario == ChildCase::MissingLegacyAuthority ?
+			guard.prepareExecutionSupervisor(StartupProtectedGeneration{}) :
+			guard.prepareExecutionSupervisor(StartupComposefsGeneration{});
+		check(error == -ENODATA && !guard,
 			"refuse supervisor enrollment without a selected image");
 		check(guard.allowReady() == -ENOENT, "refused enrollment cannot release the startup child");
 		check(waitpid(child, &status, WNOHANG) < 0 && errno == ECHILD,
@@ -129,5 +132,6 @@ int main() {
 	guardedChild(ChildCase::ExitEarly);
 	guardedChild(ChildCase::ExtraThread);
 	guardedChild(ChildCase::MissingSupervisorAuthority);
+	guardedChild(ChildCase::MissingLegacyAuthority);
 	std::puts("PASS: protected startup credentials, descriptor cleanup and direct-child lifetime");
 }

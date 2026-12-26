@@ -5,6 +5,14 @@ DARLING_COMPOSEFS_INSTALLATION_ROOT. It defaults to OFF. When enabled, failure
 to enroll retires the waiting child. The current installation formats continue
 to disallow guest credential activation.
 
+For protected Legacy startup, DARLING_LEGACY_SUPERVISOR_ENROLLMENT also
+defaults to OFF. It requires the pinned generation root, identifier and
+manifest. After lower verification and the permanent native ID drop, the
+launcher enrolls the waiting child through the same protected endpoint.
+The server retains the channel pair and checks the manifest and resources
+again before release. Legacy check-in still uses the native route. Enrollment
+alone supplies neither a managed filesystem nor an image or credential grant.
+
 After dropping native privileges, the server connects to the pinned native
 /run/darling/exec-supervisor.sock inode. Its parent directories must be
 root-owned and writable only by root. The root-owned socket must allow the
