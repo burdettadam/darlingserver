@@ -49,6 +49,11 @@ all calls for a session.
 
 ## Capture lifetime
 
+The nonforcing policy check reads one complete, bounded record from procfs.
+It requires a single literal `proc_mem.force_override=never` before `--`.
+Ambiguous quoting, escapes, single quotes, non-ASCII bytes, conflicting
+spellings and truncated records fail closed.
+
 The launcher retains the connected peer pidfd alongside each authenticated
 memory descriptor. Both initial and replacement capture use one transaction
 implementation. Cancellation before the first send leaves the channel usable.
@@ -59,17 +64,29 @@ not request descriptor metadata.
 
 ## Descriptor requests
 
-After the service has independently established the replacement image and
-phase, call `respondStandards` with that binding on a readable replacement
-channel. The supervisor checks the sending process, exact request and phase
-order. A confirmation must refer to the last admitted image. A new admission
-must advance the sequence without changing the process identity. A premature
-read can return EAGAIN. A malformed or stale request closes both channels.
+On a readable replacement channel, the service calls
+`respondStandards(admit, mode, context)` on a dedicated worker. The trusted
+launch record supplies the Admit binding and selects the mode. A new Admit
+must advance the image sequence without changing the process identity.
+
+- `StandardMode::ObserveOnly` returns one metadata response and releases
+  all aliases. Use it when the profile has no confirmation step.
+- `StandardMode::PreserveExisting` keeps the original descriptions and
+  launcher thread identities through Confirm. Both messages share a single
+  deadline of at most 15 seconds. A separate open of the same device fails
+  even when every metadata field and redirection matches.
+
+A premature read may return EAGAIN. Once Admit is consumed, a stale packet,
+cancellation or timeout closes both channels and releases every retained
+endpoint. A standalone Confirm is rejected. The preservation mode applies
+only to unchanged descriptions. Restricted repair needs independent proof
+that each replacement aliases the exact issued endpoint.
 
 The supervisor uses pidfd_getfd for slots 0 through 2 and F_DUPFD_QUERY to
 compare open descriptions across samples. Linux gives a duplicate its own
 close-on-exec bit, so the original slot flag comes from the pinned child's
-procfs fdinfo. Replies contain metadata only. The launcher and child must
+procfs fdinfo. The in-process supervisor uses the same sampler before
+issue and during credential verification. Replies contain metadata only. The launcher and child must
 be single-threaded at enrollment. Once the launcher starts workers, service
 checks include the visible tracer of each launcher thread. Each exchange
 retains both process pins and the observed launcher task directories until

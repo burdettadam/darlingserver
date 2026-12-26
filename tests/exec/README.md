@@ -16,6 +16,7 @@ builds its own dependencies and runs only the corresponding CTest label.
 | Target | Production code under test | Host boundary |
 | --- | --- | --- |
 | `check-admission` | ExecAdmission, image classification and replacement prerequisites | In-memory metadata and exact credential plans |
+| `check-phases` | Process admission, observer and standard descriptor checks | Compiled production methods, controlled owners and real local descriptors |
 | `check-capture` | Initial and replacement receipts, nonforcing policy and cancellation | Supplied command lines, inert descriptors, socket pairs and independent child and supervisor pidfds |
 | `check-enrollment` | Launcher and ExternalSupervisor enrollment | Separate process, pidfds, kernel credentials and real descriptor transfers |
 | `check-observers` | NativePidfd and ExecNativeObservers | Pinned parent and child, worker replacement, per-thread tracer checks and legacy fdinfo reader |
@@ -49,10 +50,21 @@ cancellation on either side of the first send.
 cmake --build build/exec --target check-capture
 ```
 
-The supervisor test creates a launcher and a waiting child under the test
-supervisor. It checks admission and confirmation messages, a later image,
-closed slots, per-slot CLOEXEC, unexpected descriptor transfers, wrong phase,
-stale attempts, replay and child exit. Run it without starting Darling.
+Build the phase fixture once to work on an individual check. The executable
+accepts `admission`, `observers` or `descriptors`. Run `check-phases` to
+exercise all three. Both CMake builds and the standalone shell runner use
+the same production method extractor.
+
+```sh
+cmake --build build/exec --target dserver_exec_admission_test
+build/exec/dserver_exec_admission_test descriptors
+```
+
+The supervisor test creates a launcher and a waiting child. It checks
+reopening the same inode, duplicating a shared description, changes to
+status and close-on-exec flags, a new launcher worker, malformed packets,
+replay and child exit. Pipe EOF verifies that observation, cancellation
+and timeout release the supervisor's copies. Run it without starting Darling.
 
 ```sh
 cmake --build build/exec --target check-supervisor

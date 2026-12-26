@@ -1,4 +1,5 @@
 #include <darlingserver/capture-policy.hpp>
+#include <darlingserver/native-proc-record.hpp>
 #include <darlingserver/supervisor-transport.hpp>
 #include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/exec-startup.h>
@@ -11,7 +12,7 @@
 #include <linux/magic.h>
 #include <new>
 #include <poll.h>
-#include <sstream>
+#include <memory>
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <unistd.h>
@@ -83,19 +84,14 @@ int retiredTransportStatus(const NativeWorkOutcome& outcome) noexcept {
 // The initial profile requires the documented nonforcing kernel policy.
 // A successful memory probe is not a substitute for this fixed policy.
 int nonforcingMemoryPolicy() {
-	FD commandLine(open("/proc/cmdline", O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-	if (commandLine.fd() < 0) return -errno;
-	std::string text;
-	char buffer[4096];
-	for (;;) {
-		const ssize_t count = read(commandLine.fd(), buffer, sizeof(buffer));
-		if (count < 0) { if (errno == EINTR) continue; return -errno; }
-		if (!count) break;
-		if (text.size() + static_cast<size_t>(count) > 65536) return -E2BIG;
-		text.append(buffer, static_cast<size_t>(count));
-	}
-	std::istringstream words(text);
-	return nonforcingCaptureStatus(words);
+	// The extra byte lets the bounded procfs reader distinguish an exact
+	// maximum-sized record from a truncated prefix.
+	constexpr size_t capacity = captureCommandLineLimit + 1;
+	std::unique_ptr<char[]> buffer(new char[capacity]);
+	std::string_view line;
+	if (int error = NativeProc::readRecord("/proc/cmdline", buffer.get(), capacity, line))
+		return error == -EOVERFLOW ? -E2BIG : error;
+	return nonforcingCaptureStatus(line);
 }
 }
 

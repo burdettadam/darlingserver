@@ -13,8 +13,9 @@ using namespace DarlingServer;
 
 struct Plan {
 	int source;
-	int verifyHandoff(const std::array<FD,3>&, const std::array<int,3>&, const std::array<FD,3>& observed) const {
-		return dserver_native_standard_verify_alias(source, observed[2].fd());
+	int verifyHandoff(const NativeStandardSnapshot& original, const NativeStandardSnapshot& observed) const {
+		if (original.slots[2].fd() >= 0 || observed.flags[2] != original.flags[1]) return -ESTALE;
+		return dserver_native_standard_verify_alias(source, observed.slots[2].fd());
 	}
 };
 
@@ -24,6 +25,7 @@ static void child(int socket, int source) {
 	char command = 'R';
 	while (write(socket, &command, 1) == 1 && read(socket, &command, 1) == 1) {
 		switch (command) {
+			case 'D': if (fcntl(1, F_SETFD, FD_CLOEXEC)) _exit(11); break;
 			case 'B': if (dup2(source, 1) != 1) _exit(9); break;
 			case 'T':
 				if (ptrace(PTRACE_TRACEME, 0, nullptr, nullptr)) {
@@ -109,6 +111,9 @@ int main(int argc, char** argv) {
 	REQUIRE(observation->verify(activation, none) == -ESTALE);
 	std::shared_ptr<const Plan> repair = std::make_shared<Plan>(Plan{source.fd()});
 	REQUIRE(observation->verify(activation, repair) == 0);
+	exchange('F');
+	REQUIRE(observation->verify(activation, repair) == -ESTALE);
+	REQUIRE(!fcntl(source.fd(), F_SETFL, 0) && !observation->verify(activation, repair));
 	FD another(open("/dev/null", O_RDWR | O_CLOEXEC));
 	repair = std::make_shared<Plan>(Plan{another.fd()});
 	REQUIRE(observation->verify(activation, repair) == -ESTALE);
@@ -129,6 +134,13 @@ int main(int argc, char** argv) {
 	const bool authorized = caps[0].effective & (1u << CAP_SYS_PTRACE);
 	std::array<FD,3> incoming{FD(dup(source.fd())), FD(dup(source.fd())), FD()};
 	REQUIRE(observation->beforeIssue(incoming) == 0);
+	// F_GETFD on a pidfd_getfd duplicate is always close-on-exec, even
+	// when the original guest slot has changed underneath the plan.
+	exchange('D');
+	REQUIRE(observation->beforeIssue(incoming) == -ESTALE);
+	REQUIRE(observation->verify(activation, none) == -ESTALE);
+	exchange('B');
+	REQUIRE(!observation->beforeIssue(incoming) && !observation->verify(activation, none));
 	incoming[1] = FD(dup(another.fd()));
 	REQUIRE(observation->beforeIssue(incoming) == -ESTALE);
 	incoming[1] = FD(dup(source.fd()));

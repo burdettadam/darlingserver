@@ -24,6 +24,23 @@ foreach(topic exec_backend exec_credential_commit)
 	target_compile_options(dserver_${topic}_test PRIVATE $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
 endforeach()
 
+# Keep the Process phase fixture incremental. The same production bodies
+# are compiled by the standalone shell runner and both CMake builds.
+set(exec_admission_gate ${CMAKE_CURRENT_BINARY_DIR}/process_exec_admission.inc)
+add_custom_command(
+	OUTPUT ${exec_admission_gate}
+	COMMAND sh ${host}/exec-admission-inc.sh ${root} ${exec_admission_gate}
+	DEPENDS ${host}/exec-admission-inc.sh ${host}/extract-static.sh
+		${root}/src/process.cpp ${root}/src/process-admission.inc ${root}/src/process-filesystem.cpp
+	VERBATIM)
+dserver_host_test(exec_admission SOURCES ${host}/exec_admission_test.cpp
+	${root}/src/retained-image-memory.cpp ${root}/src/utility.cpp ${exec_admission_gate})
+target_include_directories(dserver_exec_admission_test PRIVATE
+	${root}/internal-include ${root}/include ${root}/duct-tape/include)
+target_compile_definitions(dserver_exec_admission_test PRIVATE EXEC_ADMISSION_PROCESS_GATE="${exec_admission_gate}")
+target_compile_options(dserver_exec_admission_test PRIVATE -Wall -Wextra -Werror -Wno-attributes -Wno-unused-private-field)
+set_tests_properties(darlingserver_exec_admission PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+
 # A group builds only its own executables. CTest labels also work in the
 # full host build. The standalone project adds convenient check targets.
 function(exec_component group)
@@ -39,6 +56,7 @@ function(exec_component group)
 	endif()
 endfunction()
 exec_component(admission exec_policy exec_replacement_admission)
+exec_component(phases exec_admission)
 exec_component(enrollment supervisor_enrollment external_supervisor)
 exec_component(observers exec_native_observers)
 exec_component(descriptors supervisor_standard_protocol native_standard_snapshot)

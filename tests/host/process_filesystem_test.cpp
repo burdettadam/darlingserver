@@ -10,7 +10,7 @@
 #include "filesystem_path_support.hpp"
 #include "retained-image-memory-fixture.hpp"
 #include <condition_variable>
-#include <cstdarg>
+#include <cstring>
 #include <csignal>
 #include <dirent.h>
 #include <thread>
@@ -38,25 +38,23 @@ public:
 thread_local unsigned processLockDepth, threadLockDepth, credentialLockDepth;
 std::atomic<unsigned> lockedAllocations{0}, lockedNativeCalls{0}, lockedReleases{0}, lockedWaits{0};
 static thread_local bool failNextAllocation, allocationFailureObserved;
-// Model only the kernel command line during unpublished fork preparation.
-// No memory request is made. The native policy check runs separately first.
+// Keep real procfs opening, provenance checks and EOF. Substitute only the
+// command line bytes during unpublished fork preparation, after the native test.
 static thread_local bool modelForkCommandLine;
-extern "C" int __real_open(const char*, int, ...);
-extern "C" int __wrap_open(const char* path, int flags, ...) {
-	if (modelForkCommandLine && !strcmp(path, "/proc/cmdline") && flags == (O_RDONLY | O_CLOEXEC | O_NOFOLLOW)) {
-		int pair[2];
-		if (pipe2(pair, O_CLOEXEC)) return -1;
-		FD writer(pair[1]);
-		constexpr char policy[] = "proc_mem.force_override=never\n";
-		if (write(writer.fd(), policy, sizeof(policy) - 1) != sizeof(policy) - 1) std::abort();
-		return pair[0];
+extern "C" ssize_t __real_read(int, void*, size_t);
+extern "C" ssize_t __wrap_read(int fd, void* buffer, size_t size) {
+	const ssize_t count = __real_read(fd, buffer, size);
+	if (modelForkCommandLine && count > 0) {
+		struct stat candidate{}, expected{};
+		if (!fstat(fd, &candidate) && !stat("/proc/cmdline", &expected) &&
+			candidate.st_dev == expected.st_dev && candidate.st_ino == expected.st_ino) {
+			constexpr char policy[] = "proc_mem.force_override=never\n";
+			if (size < sizeof(policy) - 1) std::abort();
+			std::memcpy(buffer, policy, sizeof(policy) - 1);
+			return sizeof(policy) - 1;
+		}
 	}
-	if (!(flags & O_CREAT) && (flags & O_TMPFILE) != O_TMPFILE) return __real_open(path, flags);
-	va_list args;
-	va_start(args, flags);
-	mode_t mode = va_arg(args, mode_t);
-	va_end(args);
-	return __real_open(path, flags, mode);
+	return count;
 }
 __attribute__((noinline)) void* operator new(std::size_t size) {
 	if (credentialLockDepth) ++lockedAllocations;

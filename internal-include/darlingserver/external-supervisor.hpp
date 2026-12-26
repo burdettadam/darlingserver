@@ -27,10 +27,12 @@ public:
 	// connection share one enrollment implementation and bounded wait.
 	int acceptEnrollment(int listener, const NativeWorkContext& context = {});
 	int enroll(FD connection, const NativeWorkContext& context = {});
-	// Called by the serialized service on a readable replacement channel.
-	// The expected image/phase must come from its independent launch record.
-	// No request can select a process, descriptor number, or operation.
-	int respondStandards(const SupervisorStandardProtocol::Binding& expected);
+	// The launch record selects this mode before the first request. An
+	// observation never retains endpoints beyond its reply. Preservation
+	// pairs Admit and Confirm on one bounded service worker.
+	enum class StandardMode { ObserveOnly, PreserveExisting };
+	int respondStandards(SupervisorStandardProtocol::Binding admit, StandardMode mode,
+		const NativeWorkContext& context = {});
 	int initial() const { return _initial.fd(); }
 	int replacement() const { return _replacement.fd(); }
 };

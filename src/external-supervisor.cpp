@@ -93,45 +93,45 @@ int ExternalSupervisor::enroll(FD connection, const NativeWorkContext& context) 
 namespace {
 using Protocol = SupervisorStandardProtocol;
 
-// pidfd_getfd gives the duplicate its own CLOEXEC bit. Read the original
-// slot's bit from the kernel and cross-check its open-description flags.
-int remoteFlags(pid_t child, unsigned slot, int status, uint32_t& alias) noexcept {
-	char path[64], data[8192];
-	std::snprintf(path, sizeof(path), "/proc/%d/fdinfo/%u", child, slot);
-	std::string_view record;
-	if (int error = ExecNativeObservers::readRecord(path, data, sizeof(data), record)) return error;
-	int flags;
-	if (int error = ExecNativeObservers::field(record, "flags:", flags, 8)) return error;
-	if ((flags & ~O_CLOEXEC) != status) return -ESTALE;
-	alias = (flags & O_CLOEXEC) ? DSERVER_EXEC_STANDARD_CLOEXEC : 0;
-	return 0;
+// A sample owns local aliases only while the service call is active.
+// Metadata can identify a changed slot, but cannot distinguish a second
+// open of the same device. Ask the kernel to compare the descriptions too.
+struct StandardSample {
+	NativeStandardSnapshot descriptions;
+	Protocol::Slots slots{};
+
+	int inspect(int lifetime, pid_t child) {
+		if (int error = NativeStandardInspection::sample(lifetime, descriptions, child)) return error;
+		for (unsigned i = 0; i < slots.size(); ++i) {
+			const int fd = descriptions.slots[i].fd();
+			if (fd < 0) continue;
+			const auto alias = descriptions.descriptorFlags[i];
+			NativeStandardMetadata metadata;
+			if (int error = NativeStandardMetadata::read(fd, alias, metadata)) return error;
+			if (descriptions.flags[i] != metadata.statusFlags) return -ESTALE;
+			slots[i] = {1, alias, static_cast<uint32_t>(metadata.statusFlags), metadata.mode,
+				metadata.device, metadata.inode, metadata.specialDevice};
+		}
+		return 0;
+	}
+
+	int compare(const StandardSample& next) const noexcept {
+		if (slots != next.slots) return -ESTALE;
+		return descriptions.compare(next.descriptions);
+	}
+};
+
+int receiveRequest(int channel, const ucred& launcher, const Protocol::Binding& binding) {
+	Protocol::Request expected{}, packet{};
+	if (int error = Protocol::encode(binding, expected)) return error;
+	FD first, second;
+	if (int error = receiveSupervisorPacket(channel, launcher, &packet, sizeof(packet),
+		0, first, second)) return error;
+	return std::memcmp(&packet, &expected, sizeof(packet)) ? -EPROTO : 0;
 }
 
-// Keep the first sample alive through comparison. Matching observations
-// constrain a receipt but cannot prove exclusive access between samples.
-int observe(int lifetime, pid_t child, Protocol::Slots& slots) {
-	NativeStandardSnapshot first, last;
-	if (int error = NativeStandardInspection::sample(lifetime, first)) return error;
-	for (unsigned index = 0; index < slots.size(); ++index) {
-		const int fd = first.slots[index].fd();
-		if (fd < 0) continue;
-		uint32_t alias = 0;
-		if (int error = remoteFlags(child, index, first.flags[index], alias)) return error;
-		NativeStandardMetadata metadata;
-		if (int error = NativeStandardMetadata::read(fd, alias, metadata)) return error;
-		if (first.flags[index] != metadata.statusFlags) return -ESTALE;
-		slots[index] = {1, alias, static_cast<uint32_t>(metadata.statusFlags), metadata.mode,
-			metadata.device, metadata.inode, metadata.specialDevice};
-	}
-	if (int error = NativeStandardInspection::sample(lifetime, last)) return error;
-	if (int error = first.compare(last)) return error;
-	for (unsigned index = 0; index < slots.size(); ++index) {
-		if (!slots[index].present) continue;
-		uint32_t alias = 0;
-		if (int error = remoteFlags(child, index, last.flags[index], alias)) return error;
-		if (alias != slots[index].descriptorFlags) return -ESTALE;
-	}
-	return 0;
+bool wouldRetry(int error) {
+	return error == -EINTR || error == -EAGAIN || error == -EWOULDBLOCK;
 }
 }
 
@@ -142,36 +142,63 @@ int ExternalSupervisor::retire(int error) {
 	return error;
 }
 
-int ExternalSupervisor::respondStandards(const Protocol::Binding& expected) {
+int ExternalSupervisor::respondStandards(const Protocol::Binding admit, StandardMode mode,
+	const NativeWorkContext& context) {
 	if (_replacement.fd() < 0) return -ENOTCONN;
+	if (mode != StandardMode::ObserveOnly && mode != StandardMode::PreserveExisting)
+		return retire(-EOPNOTSUPP);
+	if (!Protocol::validBinding(admit)) return retire(-EINVAL);
+	if (admit.phase != dserver_exec_startup_admit) return retire(-EPROTO);
+	if (admit.nativeProcess != _expected.nativeProcess || admit.imageSequence <= _last.imageSequence ||
+		(_last.imageSequence && admit.processIdentity != _last.processIdentity)) return retire(-ESTALE);
+
+	const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
+	if (int error = serviceStatus(budget.checkpoint())) return retire(error);
 	ExecNativeObservers::PairObservation evidence;
 	if (int error = evidence.begin(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess))
 		return retire(error);
-	Protocol::Request encoded{};
-	if (int error = Protocol::encode(expected, encoded)) return retire(error);
-	if (expected.nativeProcess != _expected.nativeProcess ||
-		(_last.imageSequence && expected.processIdentity != _last.processIdentity)) return retire(-ESTALE);
-	if (expected.phase == dserver_exec_startup_admit) {
-		if (expected.imageSequence <= _last.imageSequence) return retire(-ESTALE);
-	} else if (_last.phase != dserver_exec_startup_admit ||
-		_last.imageSequence != expected.imageSequence) return retire(-EPROTO);
 
-	Protocol::Request packet{};
-	FD first, second;
-	int error = receiveSupervisorPacket(_replacement.fd(), _launcher, &packet, sizeof(packet),
-		0, first, second);
-	// A premature readiness notification consumes no request. Every failure
-	// after dequeue poisons this session, including uncertain delivery.
-	if (error == -EINTR || error == -EAGAIN || error == -EWOULDBLOCK) return error;
-	if (error) return retire(error);
-	if (std::memcmp(&packet, &encoded, sizeof(packet))) return retire(-EPROTO);
-	Protocol::Slots slots{};
-	if (int failure = observe(_child.fd(), _expected.nativeProcess, slots)) return retire(failure);
-	Protocol::Response response{};
-	if (int failure = Protocol::encodeResponse(expected, slots, response)) return retire(failure);
-	if (int failure = evidence.finish()) return retire(failure);
-	if (int failure = sendSupervisorPacket(_replacement.fd(), &response, sizeof(response))) return retire(failure);
-	_last = expected;
+	// Only a premature readiness notification leaves the session retryable.
+	// After consuming Admit, even a timeout waiting for Confirm retires it.
+	const int channel = _replacement.fd();
+	if (int error = receiveRequest(channel, _launcher, admit))
+		return wouldRetry(error) ? error : retire(error);
+
+	auto respond = [&](const Protocol::Binding& binding, StandardSample& sample,
+		const StandardSample* previous) -> int {
+		if (int error = serviceStatus(budget.checkpoint())) return error;
+		if (int error = sample.inspect(_child.fd(), _expected.nativeProcess)) return error;
+		StandardSample last;
+		if (int error = last.inspect(_child.fd(), _expected.nativeProcess)) return error;
+		if (int error = sample.compare(last)) return error;
+		if (previous) {
+			if (int error = previous->compare(sample)) return error;
+		}
+		Protocol::Response response{};
+		if (int error = Protocol::encodeResponse(binding, sample.slots, response)) return error;
+		const bool pairedAdmit = mode == StandardMode::PreserveExisting && !previous;
+		if (int error = pairedAdmit ? evidence.recheck() : evidence.finish()) return error;
+		if (int error = serviceStatus(budget.checkpoint())) return error;
+		return sendSupervisorPacket(channel, &response, sizeof(response));
+	};
+
+	StandardSample admitted;
+	if (int error = respond(admit, admitted, nullptr)) return retire(error);
+	if (mode == StandardMode::PreserveExisting) {
+		auto confirm = admit;
+		confirm.phase = dserver_exec_startup_confirm;
+		for (;;) {
+			if (int error = awaitInput(channel, budget)) return retire(error);
+			const int error = receiveRequest(channel, _launcher, confirm);
+			if (wouldRetry(error)) continue;
+			if (error) return retire(error);
+			break;
+		}
+		if (int error = evidence.recheck()) return retire(error);
+		StandardSample installed;
+		if (int error = respond(confirm, installed, &admitted)) return retire(error);
+	}
+	_last = admit;
 	return 0;
 }
 }

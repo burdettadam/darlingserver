@@ -32,6 +32,14 @@ int main() {
 		result[0].statusFlags == O_RDWR && result[0].mode == 0600 &&
 		result[0].device == 123 && result[0].inode == 0x100000002ULL &&
 		result[0].specialDevice == 3 && !result[1].present && !result[2].present);
+	// Each field participates in the service's cross-phase metadata check.
+	auto matching = result;
+	check(matching == result);
+	for (size_t i = 0; i < sizeof(Protocol::Slot); ++i) {
+		auto changed = result;
+		reinterpret_cast<unsigned char*>(&changed[0])[i] ^= 1;
+		check(changed != result);
+	}
 	Protocol::Response encoded{};
 	check(!Protocol::encodeResponse(binding, result, encoded));
 	check(!std::memcmp(&encoded, &reply, sizeof(reply)));

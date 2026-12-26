@@ -161,8 +161,6 @@ dserver_host_test(prefix_setup TEMP_DIR SOURCES ${host}/prefix_setup_test.cpp ${
 # the run mode decision (root, user namespace, no privileges) and the libexec override rule
 dserver_host_test(run_mode SOURCES ${host}/run_mode_test.cpp ${root}/src/run-mode.cpp)
 
-include("${CMAKE_CURRENT_SOURCE_DIR}/exec/targets.cmake")
-
 # tests that compile real functions cut out of a source file
 
 add_custom_command(
@@ -841,7 +839,7 @@ target_compile_definitions(dserver_process_filesystem_test PRIVATE
 	PROCESS_FILESYSTEM_LIFECYCLE="${gen}/process_filesystem_lifecycle.inc")
 target_link_options(dserver_process_filesystem_test PRIVATE -pthread
 	-Wl,--wrap=dtape_task_try_lock_credentials,--wrap=dtape_task_unlock_credentials,--wrap=dtape_task_wait_for_credentials
-	-Wl,--wrap=name_to_handle_at,--wrap=close,--wrap=open)
+	-Wl,--wrap=name_to_handle_at,--wrap=close,--wrap=read)
 if (NOT "${dserver_sanitizers}" STREQUAL "")
 	target_compile_options(dserver_process_filesystem_test PRIVATE -fsanitize=${dserver_sanitizers} -fno-omit-frame-pointer)
 	target_link_options(dserver_process_filesystem_test PRIVATE -fsanitize=${dserver_sanitizers})
@@ -1127,11 +1125,6 @@ set_tests_properties(
 	darlingserver_open_file_description
 	darlingserver_executable_preparation
 	PROPERTIES RESOURCE_LOCK darlingserver_guest_device_namespace)
-
-add_test(NAME darlingserver_exec_admission
-	COMMAND "${CMAKE_COMMAND}" -E env "CXX=${CMAKE_CXX_COMPILER}"
-		sh "${CMAKE_CURRENT_SOURCE_DIR}/run-exec-admission.sh" "${root}")
-set_tests_properties(darlingserver_exec_admission PROPERTIES TIMEOUT 20 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
 # Managed exec attempt accounting; native pipes with controlled monitor dispatch.
 add_test(NAME darlingserver_exec_attempts

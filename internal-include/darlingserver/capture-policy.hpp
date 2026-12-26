@@ -3,8 +3,8 @@
 #include <cerrno>
 #include <cstdint>
 #include <sys/types.h>
-#include <istream>
-#include <string>
+#include <algorithm>
+#include <string_view>
 
 namespace DarlingServer {
 // Shared native capture binding. The initial image establishes the guest
@@ -26,18 +26,39 @@ struct SupervisorCaptureBinding {
 };
 static_assert(sizeof(SupervisorCaptureBinding) == 24, "fixed supervisor capture binding");
 
-// Pure eligibility check. Only the native capture owner reads /proc/cmdline.
-// A policy match never grants access to a process or its memory.
-inline int nonforcingCaptureStatus(std::istream& words) {
-	std::string word;
-	bool found = false, init = false;
-	while (words >> word) {
-		if (word == "--") init = true; // Remaining arguments belong to init.
-		if (word.rfind("proc_mem.force_override=", 0) != 0) continue;
-		if (init || word != "proc_mem.force_override=never" || found) return -EOPNOTSUPP;
+// Consume one complete procfs record. Only a literal, unquoted kernel
+// argument can satisfy the prerequisite. This grants no memory access.
+inline constexpr size_t captureCommandLineLimit = 65536;
+inline int nonforcingCaptureStatus(std::string_view line) noexcept {
+	constexpr std::string_view key = "proc_mem.force_override";
+	if (line.size() > captureCommandLineLimit) return -E2BIG;
+	if (line.empty() || line.back() != '\n') return -EOPNOTSUPP;
+	bool found = false, init = false, quoted = false;
+	size_t start = 0;
+	for (size_t i = 0; i < line.size(); ++i) {
+		const unsigned char c = line[i];
+		if (i + 1 != line.size() && c != '\t' && (c < ' ' || c > '~' || c == '\\' || c == '\''))
+			return -EOPNOTSUPP;
+		// Allow a quoted value on unrelated arguments. Refuse ambiguous
+		// quoting instead of interpreting fragments as separate options.
+		if (c == '"') {
+			if (!quoted && (i == start || line[i - 1] != '=')) return -EOPNOTSUPP;
+			if (quoted && line[i + 1] != ' ' && line[i + 1] != '\t' && line[i + 1] != '\n')
+				return -EOPNOTSUPP;
+			quoted = !quoted;
+		}
+		if (quoted || (c != ' ' && c != '\t' && c != '\n')) continue;
+		const auto word = line.substr(start, i - start);
+		start = i + 1;
+		if (word == "--") init = true;
+		// Linux parameter names compare dashes as underscores. Reject
+		// aliases and duplicates even if the canonical argument is present.
+		const auto name = word.substr(0, word.find('='));
+		if (!std::equal(name.begin(), name.end(), key.begin(), key.end(),
+			[](char a, char b) { return (a == '-' ? '_' : a) == b; })) continue;
+		if (init || found || word != "proc_mem.force_override=never") return -EOPNOTSUPP;
 		found = true;
 	}
-	if (words.bad()) return -EIO;
-	return found ? 0 : -EOPNOTSUPP;
+	return found && !quoted ? 0 : -EOPNOTSUPP;
 }
 }

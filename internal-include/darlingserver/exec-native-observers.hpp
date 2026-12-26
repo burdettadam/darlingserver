@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/native-pidfd.hpp>
+#include <darlingserver/native-proc-record.hpp>
 #include <darlingserver/process-lifetime.hpp>
 #include <darlingserver/utility.hpp>
 #include <algorithm>
@@ -57,34 +58,13 @@ inline int checkStatus(std::string_view status, int pid, ThreadPolicy policy = T
 	return 0;
 }
 
-inline int readRecord(const char* path, char* buffer, size_t capacity, std::string_view& record,
-	int directory = AT_FDCWD) noexcept {
-	FD input(openat(directory, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-	if (input.fd() < 0) return -errno;
-	struct statfs info{};
-	if (fstatfs(input.fd(), &info)) return -errno;
-	if (info.f_type != PROC_SUPER_MAGIC) return -EPROTO;
-	size_t used = 0;
-	while (used < capacity) {
-		ssize_t n = read(input.fd(), buffer + used, capacity - used);
-		if (n < 0 && errno == EINTR) continue;
-		if (n < 0) return -errno;
-		if (!n) {
-			record = {buffer, used};
-			return 0;
-		}
-		used += n;
-	}
-	return -EOVERFLOW;
-}
-
 // Compatibility for legacy kernels. fdinfo reports PIDs relative to the
 // procfs mount, while PIDFD_GET_INFO uses the caller's PID namespace.
 inline int procLifetimePid(int pidfd, int& pid) noexcept {
 	char path[64], buffer[8192];
 	std::string_view record;
 	std::snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", pidfd);
-	if (int error = readRecord(path, buffer, sizeof(buffer), record)) return error;
+	if (int error = NativeProc::readRecord(path, buffer, sizeof(buffer), record)) return error;
 	if (field(record, "Pid:", pid) || pid <= 0) return -ESTALE;
 	return 0;
 }
@@ -131,7 +111,7 @@ struct LauncherThreads {
 	int recheck(int pid, char (&buffer)[8192]) const noexcept {
 		for (int i = 0; i < count; ++i) {
 			std::string_view record;
-			int error = readRecord("status", buffer, sizeof(buffer), record, members[i].directory.fd());
+			int error = NativeProc::readRecord("status", buffer, sizeof(buffer), record, members[i].directory.fd());
 			if (error == -ENOENT || error == -ESRCH) return -ESTALE;
 			if (error) return error;
 			if (int status = threadStatus(record, pid, members[i].tid, count)) return status;
@@ -181,7 +161,7 @@ inline int inspectThreads(int pid, int count, char (&buffer)[8192], LauncherThre
 			std::snprintf(path, sizeof(path), "%d/status", tid);
 		}
 		std::string_view record;
-		if (int error = readRecord(retained ? "status" : path, buffer, sizeof(buffer), record, directory)) return error;
+		if (int error = NativeProc::readRecord(retained ? "status" : path, buffer, sizeof(buffer), record, directory)) return error;
 		if (int error = threadStatus(record, pid, tid, count)) return error;
 		seen[used++].tid = tid;
 		if (tid == pid) leader = true;
@@ -194,16 +174,16 @@ inline int inspectThreads(int pid, int count, char (&buffer)[8192], LauncherThre
 }
 
 inline int inspectTask(int pidfd, int expectedProcess, int expectedParent, ThreadPolicy policy,
-	LauncherThreads* retained = nullptr) noexcept {
+	LauncherThreads* retained = nullptr, int* observedProcess = nullptr) noexcept {
 	int pid;
 	if (int error = lifetimePid(pidfd, pid, expectedParent)) return error;
 	char path[64], buffer[8192];
 	std::string_view record;
 	if (expectedProcess && pid != expectedProcess) return -ESTALE;
-	if (int error = readRecord("/proc/self/status", buffer, sizeof(buffer), record)) return error;
+	if (int error = NativeProc::readRecord("/proc/self/status", buffer, sizeof(buffer), record)) return error;
 	if (int error = procNamespace(record, getpid())) return error;
 	std::snprintf(path, sizeof(path), "/proc/%d/status", pid);
-	if (int error = readRecord(path, buffer, sizeof(buffer), record)) return error;
+	if (int error = NativeProc::readRecord(path, buffer, sizeof(buffer), record)) return error;
 	int parent;
 	if (expectedParent && (field(record, "PPid:", parent) || parent != expectedParent)) return -ESTALE;
 	int threads;
@@ -214,8 +194,10 @@ inline int inspectTask(int pidfd, int expectedProcess, int expectedParent, Threa
 			: inspectThreads(pid, threads, buffer, retained);
 		if (error) return error;
 	}
+	if (int error = processLifetimeStatus(pidfd)) return error;
 	if (retained) retained->count = threads;
-	return processLifetimeStatus(pidfd);
+	if (observedProcess) *observedProcess = pid;
+	return 0;
 }
 
 // Check both independent process pins and require the expected parent-child
@@ -263,16 +245,25 @@ public:
 		return 0;
 	}
 
-	int finish() noexcept {
+	// Keep the original membership through a multi-phase exchange. A
+	// failed check consumes the evidence even if the caller retries.
+	int recheck() noexcept {
 		if (!pending) return -ESTALE;
 		int result = pending->inspect();
+		if (result) pending.reset();
+		return result;
+	}
+
+	int finish() noexcept {
+		int result = recheck();
 		pending.reset();
 		return result;
 	}
 };
 
-inline int inspect(int pidfd, int expectedProcess = 0, int expectedParent = 0) noexcept {
-	return Detail::inspectTask(pidfd, expectedProcess, expectedParent, ThreadPolicy::Single);
+inline int inspect(int pidfd, int expectedProcess = 0, int expectedParent = 0,
+	int* observedProcess = nullptr) noexcept {
+	return Detail::inspectTask(pidfd, expectedProcess, expectedParent, ThreadPolicy::Single, nullptr, observedProcess);
 }
 
 inline int inspectLaunch(int launcherFd, pid_t launcher, int childFd, pid_t child) noexcept {

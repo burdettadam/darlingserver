@@ -59,7 +59,7 @@ public:
 		if (!activation.owns(gate)) return -ESTALE;
 		NativeStandardSnapshot current;
 		if (int error = NativeStandardInspection::sample(_process->fd(), current)) return error;
-		if (plan) return plan->verifyHandoff(_original.slots, _original.flags, current.slots);
+		if (plan) return plan->verifyHandoff(_original, current);
 		return _original.compare(current);
 	}
 };

@@ -7,10 +7,24 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <thread>
 
 using namespace DarlingServer;
 using Protocol = SupervisorStandardProtocol;
-enum class Case { Normal, WrongAttempt, WrongPhase, ExtraRight, Replay, ConfirmFirst, Exited };
+using Mode = ExternalSupervisor::StandardMode;
+enum class Case {
+	Normal, WrongAttempt, WrongPhase, ExtraRight, Replay, ConfirmFirst, Exited, UnknownMode,
+	Reopen, StatusFlags, Cloexec, Close, Open, WrongConfirm, NewWorker, Cancel, Timeout, Observe
+};
+
+static bool paired(Case scenario) {
+	switch (scenario) {
+		case Case::Normal: case Case::Reopen: case Case::StatusFlags: case Case::Cloexec:
+		case Case::Close: case Case::Open: case Case::WrongConfirm: case Case::NewWorker: case Case::Cancel: case Case::Timeout:
+			return true;
+		default: return false;
+	}
+}
 
 static void check(bool ok) { if (!ok) std::abort(); }
 static FD pin(pid_t pid) {
@@ -35,21 +49,63 @@ static Protocol::Binding binding(pid_t child, uint32_t phase, uint64_t attempt =
 	return {3, child, 91, attempt, attempt, phase, 0};
 }
 
+// Run only in the test child, after the launcher receives Admit. A fresh
+// open can preserve all metadata and even the alias relation between 0/1.
+static void changeSlots(Case scenario) {
+	switch (scenario) {
+		case Case::Normal:
+			check(dup2(1, 0) == 0);
+			break;
+		case Case::Reopen: {
+			FD reopened(open("/dev/null", O_RDWR | O_CLOEXEC));
+			check(reopened.fd() >= 2);
+			check(dup2(reopened.fd(), 0) == 0 && dup3(reopened.fd(), 1, O_CLOEXEC) == 1);
+			break;
+		}
+		case Case::StatusFlags: check(!fcntl(0, F_SETFL, O_NONBLOCK)); break;
+		case Case::Cloexec: check(!fcntl(1, F_SETFD, 0)); break;
+		case Case::Close: check(!close(0)); break;
+		case Case::Open: check(dup2(0, 2) == 2); break;
+		case Case::NewWorker: break;
+		case Case::Observe: case Case::Cancel: case Case::Timeout: check(!close(2)); break;
+		default: std::abort();
+	}
+}
+
 static void launcher(int fixture, const ucred& supervisor, Case scenario) {
 	int gate[2];
 	check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, gate));
 	FD source(open("/dev/null", O_RDWR | O_CLOEXEC));
 	check(source.fd() > 2);
+	const bool probeRelease = scenario == Case::Observe || scenario == Case::Cancel || scenario == Case::Timeout;
+	FD reader, writer;
+	if (probeRelease) {
+		int ends[2];
+		check(!pipe2(ends, O_CLOEXEC | O_NONBLOCK));
+		reader = FD(ends[0]);
+		writer = FD(ends[1]);
+	}
 	auto child = fork();
 	check(child >= 0);
 	if (!child) {
 		close(gate[1]);
 		close(fixture);
-		if (dup2(source.fd(), 0) != 0 || dup3(source.fd(), 1, O_CLOEXEC) != 1 || close(2)) _exit(2);
+		check(dup2(source.fd(), 0) == 0 && dup3(source.fd(), 1, O_CLOEXEC) == 1);
+		if (probeRelease) {
+			check(dup2(writer.fd(), 2) == 2);
+			writer = FD();
+			reader = FD();
+		} else check(!close(2));
 		close(source.fd());
 		check(write(gate[0], ".", 1) == 1);
 		char byte;
-		check(read(gate[0], &byte, 1) == 0);
+		auto count = read(gate[0], &byte, 1);
+		if (count == 1) {
+			changeSlots(scenario);
+			check(write(gate[0], ".", 1) == 1);
+			count = read(gate[0], &byte, 1);
+		}
+		check(count == 0);
 		_exit(0);
 	}
 	close(gate[0]);
@@ -70,6 +126,7 @@ static void launcher(int fixture, const ucred& supervisor, Case scenario) {
 	check(!receiveSupervisorPacket(control.fd(), supervisor, &echo, sizeof(echo), 2, first, second));
 	check(!std::memcmp(&offer, &echo, sizeof(echo)));
 	check(!SupervisorTransport::prepareChannelPair(first.fd(), second.fd(), supervisor));
+	check(read(fixture, &ack, 1) == 1); // service tested the empty channel
 	auto phase = [&](uint32_t kind, uint64_t sequence) {
 		Protocol::Request request{};
 		Protocol::Response response{};
@@ -90,25 +147,63 @@ static void launcher(int fixture, const ucred& supervisor, Case scenario) {
 				slots[i].statusFlags == static_cast<unsigned>(fcntl(source.fd(), F_GETFL)));
 		}
 		check(slots[0].descriptorFlags == 0 && slots[1].descriptorFlags == DSERVER_EXEC_STANDARD_CLOEXEC);
-		check(!slots[2].present);
+		if (probeRelease) {
+			check(!fstat(writer.fd(), &st));
+			check(slots[2].present && slots[2].inode == st.st_ino && slots[2].device == st.st_dev);
+		} else check(!slots[2].present);
 	};
-	if (scenario == Case::Normal || scenario == Case::Replay) phase(dserver_exec_startup_admit, 7);
+	if (paired(scenario) || scenario == Case::Replay || scenario == Case::Observe)
+		phase(dserver_exec_startup_admit, 7);
+	if (probeRelease || (paired(scenario) && scenario != Case::WrongConfirm)) {
+		writer = FD();
+		check(write(gate[1], ".", 1) == 1 && read(gate[1], &ack, 1) == 1);
+	}
+	// Each phase alone would accept an untraced launcher with this new
+	// worker. Keep it alive across Confirm to test one retained observation.
+	std::thread worker;
+	FD finish;
+	if (scenario == Case::NewWorker) {
+		int hold[2];
+		check(!pipe2(hold, O_CLOEXEC));
+		finish = FD(hold[1]);
+		worker = std::thread([wait = FD(hold[0])] {
+			char byte;
+			check(read(wait.fd(), &byte, 1) == 0);
+		});
+	}
 	if (scenario == Case::Normal) {
 		phase(dserver_exec_startup_confirm, 7);
 		phase(dserver_exec_startup_admit, 9);
-	} else {
+	} else if (scenario == Case::Cancel) {
+		// Signal retirement only after receipt of the first reply.
+		check(write(fixture, ".", 1) == 1);
+	} else if (scenario != Case::Observe && scenario != Case::Timeout) {
 		if (scenario == Case::Exited) {
 			close(gate[1]);
 			reap(child);
 		}
 		Protocol::Request request{};
-		const bool confirm = scenario == Case::WrongPhase || scenario == Case::ConfirmFirst;
+		const bool confirm = paired(scenario) || scenario == Case::WrongPhase || scenario == Case::ConfirmFirst;
+		const bool changed = scenario == Case::WrongAttempt || scenario == Case::WrongConfirm;
 		check(!Protocol::encode(binding(child, confirm ? dserver_exec_startup_confirm : dserver_exec_startup_admit,
-			scenario == Case::WrongAttempt ? 8 : 7), request));
+			changed ? 8 : 7), request));
 		check(!sendSupervisorPacket(second.fd(), &request, sizeof(request), &descriptor, scenario == Case::ExtraRight));
+	}
+	if (scenario != Case::Normal && scenario != Case::Observe) {
 		char byte;
 		int count = recv(second.fd(), &byte, 1, 0);
 		check(!count || (count < 0 && errno == ECONNRESET));
+	}
+	if (probeRelease) {
+		// The service remains alive while this process runs. A leaked
+		// writer would keep the pipe open, even after the child closes 2.
+		pollfd p{reader.fd(), POLLIN, 0};
+		check(poll(&p, 1, 2000) == 1 && (p.revents & POLLHUP));
+		check(read(reader.fd(), &ack, 1) == 0);
+	}
+	if (worker.joinable()) {
+		finish = FD();
+		worker.join();
 	}
 	if (scenario != Case::Exited) {
 		close(gate[1]);
@@ -136,23 +231,49 @@ static void run(Case scenario) {
 	check(!receiveSupervisorPacket(fixture.fd(), sender, &child, sizeof(child), 1, control, extra));
 	ExternalSupervisor service(sender, {4, child, {0x49}}, pin(server), pin(child));
 	const auto admit = binding(child, dserver_exec_startup_admit);
-	check(service.respondStandards(admit) == -ENOTCONN);
+	check(service.respondStandards(admit, Mode::PreserveExisting) == -ENOTCONN);
 	ready(control.fd());
 	check(!service.enroll(std::move(control)));
-	auto respond = [&](Protocol::Binding expected) {
+	check(service.respondStandards(admit, Mode::PreserveExisting) == -EAGAIN);
+	check(write(fixture.fd(), ".", 1) == 1);
+	ready(service.replacement());
+	if (scenario == Case::Replay) {
+		check(!service.respondStandards(admit, Mode::ObserveOnly));
 		ready(service.replacement());
-		return service.respondStandards(expected);
-	};
-	if (scenario == Case::Normal || scenario == Case::Replay) check(!respond(admit));
+	}
+	const auto expected = scenario == Case::ConfirmFirst ? binding(child, dserver_exec_startup_confirm) : admit;
+	auto mode = paired(scenario) ? Mode::PreserveExisting : Mode::ObserveOnly;
+	if (scenario == Case::UnknownMode) mode = static_cast<Mode>(99);
+	NativeWorkContext context;
+	if (scenario == Case::Cancel) {
+		context = NativeWorkContext([fd = fixture.fd()] {
+			pollfd p{fd, POLLIN, 0};
+			return poll(&p, 1, 0) == 1 && (p.revents & POLLIN);
+		});
+	}
+	// Start the deadline only after the first readable request. Timeout
+	// leaves the guest and launcher alive but never sends Confirm.
+	if (scenario == Case::Timeout)
+		context = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::milliseconds(350));
+	int result = service.respondStandards(expected, mode, context);
 	if (scenario == Case::Normal) {
-		check(!respond(binding(child, dserver_exec_startup_confirm)));
-		check(!respond(binding(child, dserver_exec_startup_admit, 9)));
+		check(!result);
+		ready(service.replacement());
+		check(!service.respondStandards(binding(child, dserver_exec_startup_admit, 9), Mode::ObserveOnly));
+	} else if (scenario == Case::Observe) {
+		check(!result && service.initial() >= 0 && service.replacement() >= 0);
 	} else {
-		auto expected = scenario == Case::ConfirmFirst ? binding(child, dserver_exec_startup_confirm) : admit;
-		const int error = scenario == Case::Exited ? -ESRCH : scenario == Case::Replay ? -ESTALE : -EPROTO;
-		check(respond(expected) == error);
+		switch (scenario) {
+			case Case::Exited: check(result == -ESRCH); break;
+			case Case::UnknownMode: check(result == -EOPNOTSUPP); break;
+			case Case::Cancel: check(result == -ECANCELED); break;
+			case Case::Timeout: check(result == -ETIMEDOUT); break;
+			case Case::Replay: case Case::Reopen: case Case::StatusFlags: case Case::Cloexec:
+			case Case::Close: case Case::Open: case Case::NewWorker: check(result == -ESTALE); break;
+			default: check(result == -EPROTO); break;
+		}
 		check(service.initial() < 0 && service.replacement() < 0 && service.status() == -ENOTCONN);
-		check(service.respondStandards(admit) == -ENOTCONN);
+		check(service.respondStandards(admit, Mode::ObserveOnly) == -ENOTCONN);
 	}
 	reap(server);
 }
@@ -160,5 +281,7 @@ static void run(Case scenario) {
 int main() {
 	alarm(15);
 	for (auto scenario : {Case::Normal, Case::WrongAttempt, Case::WrongPhase, Case::ExtraRight,
-		Case::Replay, Case::ConfirmFirst, Case::Exited}) run(scenario);
+		Case::Replay, Case::ConfirmFirst, Case::Exited, Case::UnknownMode, Case::Reopen,
+		Case::StatusFlags, Case::Cloexec, Case::Close, Case::Open, Case::WrongConfirm,
+		Case::NewWorker, Case::Cancel, Case::Timeout, Case::Observe}) run(scenario);
 }

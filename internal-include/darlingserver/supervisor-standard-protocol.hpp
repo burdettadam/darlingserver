@@ -32,6 +32,13 @@ struct SupervisorStandardProtocol {
 		uint64_t device = 0;
 		uint64_t inode = 0;
 		uint64_t specialDevice = 0;
+
+		// Metadata equality alone cannot establish open-description identity.
+		bool operator==(const Slot& other) const noexcept {
+			return present == other.present && descriptorFlags == other.descriptorFlags &&
+				statusFlags == other.statusFlags && mode == other.mode && device == other.device &&
+				inode == other.inode && specialDevice == other.specialDevice;
+		}
 	};
 	using Slots = std::array<Slot, 3>;
 	static_assert(sizeof(Binding) == 40 && offsetof(Binding, reserved) == 36,

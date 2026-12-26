@@ -4,7 +4,7 @@
 
 #include <darlingserver/exec-standard-descriptors.hpp>
 #include <darlingserver/native-null.hpp>
-#include <darlingserver/native-standard-descriptors.h>
+#include <darlingserver/native-standard-snapshot.hpp>
 #include <darlingserver/native-pipe.hpp>
 #include <darlingserver/supervisor-standard-observation.hpp>
 #include <array>
@@ -34,14 +34,14 @@ private:
 	const std::shared_ptr<const NativeNull> _nullDevice;
 	const uint32_t _repairMask;
 	const std::array<Filesystem::ExecStandardDescriptors::NativeObservation, 3> _repairs;
-	const std::array<FD, 3> _originals;
+	const NativeStandardSnapshot _originals;
 	const std::array<FD, 3> _sources;
 
 	ExecStandardPlan(std::shared_ptr<const Filesystem::ExecStandardDescriptors> standards,
 		std::shared_ptr<const SupervisorStandardObservation> supervisor, std::shared_ptr<FD> lifetime,
 		Mode mode, std::shared_ptr<const NativeNull> nullDevice, uint32_t repairMask,
 		std::array<Filesystem::ExecStandardDescriptors::NativeObservation, 3> repairs,
-		std::array<FD, 3> originals, std::array<FD, 3> sources): _standards(std::move(standards)),
+		NativeStandardSnapshot originals, std::array<FD, 3> sources): _standards(std::move(standards)),
 		_supervisor(std::move(supervisor)), _lifetime(std::move(lifetime)), _mode(mode),
 		_nullDevice(std::move(nullDevice)), _repairMask(repairMask), _repairs(std::move(repairs)),
 		_originals(std::move(originals)), _sources(std::move(sources)) {}
@@ -63,26 +63,24 @@ private:
 			return -EPROTO;
 		uint32_t repairMask = 0;
 		std::array<Filesystem::ExecStandardDescriptors::NativeObservation, 3> repairs{};
-		std::array<FD, 3> originals;
-		if (mode == Mode::RepairClosed) originals = std::move(sources);
+		NativeStandardSnapshot originals;
 		for (size_t index = 0; mode == Mode::RepairClosed && index < sources.size(); ++index) {
-			if (originals[index].fd() >= 0) {
+			if (sources[index].fd() >= 0) {
 				// Admit classification happens after this blocking work. Only
 				// use the immutable Bind owner to create new stream endpoints.
 				if (!bound || !bound->captured()) return -ESTALE;
 				const auto& slot = bound->slots()[index];
-				int fd = originals[index].fd();
+				if (int error = originals.record(index, std::move(sources[index]))) return error;
+				const int fd = originals.slots[index].fd(), flags = originals.flags[index];
 				struct stat info{};
 				if (fstat(fd, &info)) return -errno;
-				int flags = fcntl(fd, F_GETFL);
-				if (flags < 0) return -errno;
 				if (!slot.native.open || slot.native.device != info.st_dev || slot.native.inode != info.st_ino ||
 					slot.native.statusFlags != flags) return -ESTALE;
 				// Keep aliases inside the new table (e.g. stderr redirected
 				// to stdout) while separating them from the inherited set.
 				for (size_t prior = 0; prior < index; ++prior) {
-					if (originals[prior].fd() < 0) continue;
-					int alias = dserver_native_standard_verify_alias(originals[prior].fd(), fd);
+					if (originals.slots[prior].fd() < 0) continue;
+					int alias = dserver_native_standard_verify_alias(originals.slots[prior].fd(), fd);
 					if (alias == -ESTALE) continue;
 					if (alias) return alias;
 					if (bound->slots()[prior].kind != slot.kind ||
@@ -105,8 +103,8 @@ private:
 					if (int error = nullDevice->duplicate(sources[index])) return error;
 					if (fcntl(sources[index].fd(), F_SETFL, flags & O_NONBLOCK) < 0) return -errno;
 				} else return -EOPNOTSUPP; // Never split a seekable shared offset.
-				int issued = fcntl(sources[index].fd(), F_GETFL);
-				if (issued < 0) return -errno;
+				const int issued = NativeStandardSnapshot::readFlags(sources[index].fd());
+				if (issued < 0) return issued;
 				// On Linux opening pipefs via proc sets the kernel O_LARGEFILE
 				// bit, which pipe2 omits. All other bits must match exactly.
 				if (issued != flags && !(S_ISFIFO(info.st_mode) && issued == (flags | 0100000))) return -ESTALE;
@@ -118,8 +116,8 @@ private:
 			int result;
 			do { result = fstat(sources[index].fd(), &metadata); } while (result < 0 && errno == EINTR);
 			if (result < 0) return -errno;
-			do { result = fcntl(sources[index].fd(), F_GETFL); } while (result < 0 && errno == EINTR);
-			if (result < 0) return -errno;
+			result = NativeStandardSnapshot::readFlags(sources[index].fd());
+			if (result < 0) return result;
 			if (!nullDevice->matches(metadata.st_dev, metadata.st_ino, metadata.st_mode,
 				metadata.st_rdev, result)) return -ESTALE;
 			auto& repaired = repairs[index];
@@ -155,13 +153,19 @@ public:
 			return -ESTALE;
 		return 0;
 	}
-	int verifyHandoff(const std::array<FD, 3>& original, const std::array<int, 3>& flags,
-		const std::array<FD, 3>& installed) const noexcept {
+	int verifyHandoff(const NativeStandardSnapshot& original, const NativeStandardSnapshot& installed) const noexcept {
 		if (_mode != Mode::RepairClosed) return -EPERM;
-		for (size_t i = 0; i < original.size(); ++i)
-			if (original[i].fd() >= 0 && flags[i] != _standards->slots()[i].native.statusFlags) return -ESTALE;
-		if (int error = verifyAliases(original, AliasPhase::AdmitReplay)) return error;
-		return verifyAliases(installed);
+		// Check both observations before querying live aliases. A later
+		// restoration of mutable flags cannot erase a conflicting sample.
+		if (original.flags != _originals.flags) return -ESTALE;
+		for (size_t i = 0; i < _sources.size(); ++i) {
+			const auto& admitted = _standards->slots()[i].native;
+			if (original.flags[i] != admitted.statusFlags || original.descriptorFlags[i] != admitted.descriptorFlags ||
+				installed.flags[i] != _repairs[i].statusFlags || installed.descriptorFlags[i]) return -ESTALE;
+		}
+		// After issue, only the private endpoints govern live status.
+		if (int error = NativeStandardSnapshot::compareAliases(_originals.slots, original.slots)) return error;
+		return installed.compare(_sources);
 	}
 	uint32_t repairMask() const noexcept { return _repairMask; }
 	const std::shared_ptr<const Filesystem::ExecStandardDescriptors>& standards() const noexcept { return _standards; }
@@ -232,14 +236,10 @@ public:
 	// an alias of the descriptor retained by Admit.
 	enum class AliasPhase { AdmitReplay, Confirm };
 	int verifyAliases(const std::array<FD, 3>& received, AliasPhase phase = AliasPhase::Confirm) const noexcept {
-		for (size_t i = 0; i < received.size(); ++i) {
-			const int source = phase == AliasPhase::AdmitReplay && _mode == Mode::RepairClosed ?
-				_originals[i].fd() : _sources[i].fd();
-			const int candidate = received[i].fd();
-			if (source < 0 && candidate < 0) continue;
-			if (source < 0 || candidate < 0) return -ESTALE;
-			if (int error = dserver_native_standard_verify_alias(source, candidate)) return error;
-		}
+		if (phase != AliasPhase::AdmitReplay && phase != AliasPhase::Confirm) return -EINVAL;
+		if (phase == AliasPhase::AdmitReplay && _mode == Mode::RepairClosed) {
+			if (int error = _originals.compare(received)) return error;
+		} else if (int error = NativeStandardSnapshot::compareAliases(_sources, received)) return error;
 		return verifySourceFlags();
 	}
 
@@ -249,12 +249,14 @@ public:
 	int verifySourceFlags() const noexcept {
 		for (size_t i = 0; i < _sources.size(); ++i) {
 			const int source = _sources[i].fd();
+			// On first issue the Process has not yet classified _standards.
+			// The immutable Admit receipt already binds the ordinary flags.
+			const auto& admitted = _supervisor->slots()[i];
+			if (_mode == Mode::PreserveExisting && bool(admitted.present) != (source >= 0)) return -ESTALE;
 			if (source < 0) continue;
-			int result;
-			do { result = fcntl(source, F_GETFL); } while (result < 0 && errno == EINTR);
-			if (result < 0) return -errno;
-			const auto& expected = _mode == Mode::RepairClosed ? _repairs[i] : _standards->slots()[i].native;
-			if (result != expected.statusFlags) return -ESTALE;
+			const int expected = _mode == Mode::RepairClosed ?
+				_repairs[i].statusFlags : static_cast<int>(admitted.statusFlags);
+			if (int error = NativeStandardSnapshot::verifyFlags(source, expected)) return error;
 		}
 		return 0;
 	}
@@ -295,6 +297,12 @@ public:
 			if (descriptor < 0) return -errno;
 			candidate[index] = FD(descriptor);
 		}
+		// Keep all output private until the inherited set and the new
+		// endpoints have both passed their last pre-issue flag checks.
+		if (_mode == Mode::RepairClosed) {
+			if (int error = _originals.verifyFlags()) return error;
+		}
+		if (int error = verifySourceFlags()) return error;
 		output = std::move(candidate);
 		return 0;
 	}

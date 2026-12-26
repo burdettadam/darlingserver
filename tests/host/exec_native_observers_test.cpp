@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Unprivileged identity and observer checks. No supervisor or guest startup.
 #include <darlingserver/exec-native-observers.hpp>
+#include <darlingserver/native-proc-record.hpp>
 #include <cstdlib>
 #include <atomic>
 #include <thread>
@@ -95,6 +96,7 @@ static void launcherChecks(int subject, pid_t child) {
 	check(descriptorCount() == before);
 	check(!pair.begin(self.fd(), getpid(), subject, child, ThreadPolicy::Single));
 	check(pair.begin(self.fd(), getpid(), subject, child) == -EBUSY);
+	check(!pair.recheck());
 	check(!pair.finish());
 	check(pair.finish() == -ESTALE);
 	{
@@ -134,7 +136,7 @@ static void launcherChecks(int subject, pid_t child) {
 	stop.store(false);
 	std::thread replacement(wait);
 	check(!inspectSession(self.fd(), getpid(), subject, child));
-	check(pair.finish() == -ESTALE); // same number of threads, different worker
+	check(pair.recheck() == -ESTALE); // same number of threads, different worker
 	check(pair.finish() == -ESTALE);
 	check(descriptorCount() == before);
 	check(!pair.begin(self.fd(), getpid(), subject, child));
@@ -143,8 +145,22 @@ static void launcherChecks(int subject, pid_t child) {
 	check(descriptorCount() == before);
 }
 
+static void nativeRecords() {
+	char data[8192];
+	std::string_view record = "unchanged";
+	check(NativeProc::readRecord("/dev/null", data, sizeof(data), record) == -EPROTO);
+	check(record == "unchanged");
+	check(NativeProc::readRecord("/proc/self/status", data, 1, record) == -EOVERFLOW);
+	check(record == "unchanged");
+	FD directory(open("/proc/self", O_PATH | O_DIRECTORY | O_CLOEXEC));
+	check(directory.fd() >= 0 && !NativeProc::readRecord("status", data, sizeof(data), record, directory.fd()));
+	int process = -1;
+	check(!ExecNativeObservers::field(record, "Pid:", process) && process == getpid());
+}
+
 int main() {
 	alarm(10);
+	nativeRecords();
 	records();
 	observerChecks();
 	int gate[2], ready[2];
@@ -174,8 +190,10 @@ int main() {
 	check(!procLifetimePid(subject.fd(), actual) && actual == child);
 	actual = -1;
 	check(!lifetimePid(subject.fd(), actual) && actual == child);
-	check(!inspect(subject.fd(), child, getpid()));
-	check(inspect(subject.fd(), getpid(), getpid()) == -ESTALE);
+	actual = -1;
+	check(!inspect(subject.fd(), child, getpid(), &actual) && actual == child);
+	actual = -1;
+	check(inspect(subject.fd(), getpid(), getpid(), &actual) == -ESTALE && actual == -1);
 	check(inspect(subject.fd(), child, child) == -ESTALE);
 	actual = -1;
 	check(lifetimePid(gate[0], actual) == -ESTALE && actual == -1);

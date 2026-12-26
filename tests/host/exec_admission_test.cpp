@@ -508,22 +508,64 @@ static void repairDispositionControls(Process& process, const Process::PreparedE
 		"repair replies keep every owned alias private and close-on-exec");
 	check(repair->verifyAliases(reply) == 0, "kernel confirms exact open descriptions across duplication");
 	{
-		auto inherited = sources();
-		const std::array<int, 3> flags{readerFlags, writerFlags, 0};
-		check(repair->verifyHandoff(inherited, flags, reply) == 0 &&
-			repair->verifyHandoff(inherited, flags, inherited) == -ESTALE &&
-			repair->verifyHandoff(reply, flags, reply) == -ESTALE,
+		using Phase = ExecStandardPlan::AliasPhase;
+		auto sample = [](const std::array<FD, 3>& slots) {
+			NativeStandardSnapshot result;
+			for (size_t i = 0; i < slots.size(); ++i) {
+				if (slots[i].fd() < 0) continue;
+				if (result.record(i, FD(fcntl(slots[i].fd(), F_DUPFD_CLOEXEC, 3)))) std::abort();
+			}
+			return result;
+		};
+		auto inherited = sample(sources()), installed = sample(reply);
+		check(!repair->verifyHandoff(inherited, installed) &&
+			repair->verifyHandoff(inherited, inherited) == -ESTALE &&
+			repair->verifyHandoff(installed, installed) == -ESTALE,
 			"supervisor binds inherited and issued open descriptions in distinct phases");
-		check(fcntl(writer.fd(), F_SETFL, writerFlags ^ O_NONBLOCK) == 0 &&
-			repair->verifyHandoff(inherited, flags, reply) == 0 &&
-			fcntl(writer.fd(), F_SETFL, writerFlags) == 0,
+		installed.descriptorFlags[2] = DSERVER_EXEC_STANDARD_CLOEXEC;
+		check(repair->verifyHandoff(inherited, installed) == -ESTALE,
+			"the final sample rejects close-on-exec on a repaired slot");
+		installed.descriptorFlags[2] = 0;
+		inherited.descriptorFlags[1] = DSERVER_EXEC_STANDARD_CLOEXEC;
+		check(repair->verifyHandoff(inherited, installed) == -ESTALE,
+			"the original slot flags must agree with the admitted description");
+		inherited.descriptorFlags[1] = 0;
+		FD foreignReader, foreignWriter;
+		auto foreignPipe = NativePipe::create(foreignReader, foreignWriter);
+		auto substituted = sample(inherited.slots);
+		substituted.slots[1] = std::move(foreignWriter);
+		check(foreignPipe && fcntl(substituted.slots[1].fd(), F_GETFL) == inherited.flags[1] &&
+			repair->verifyHandoff(substituted, installed) == -ESTALE,
+			"matching writer flags cannot substitute an unrelated inherited open description");
+		check(repair->verifyAliases(reply, static_cast<Phase>(99)) == -EINVAL,
+			"unknown verification phase cannot select an issued alias set");
+		const int issuedFlags = installed.flags[1];
+		check(!fcntl(writer.fd(), F_SETFL, writerFlags ^ O_NONBLOCK) &&
+			fcntl(reply[1].fd(), F_GETFL) == issuedFlags && !repair->verifyHandoff(inherited, installed),
 			"inherited writer mutations cannot change the installed status flags");
+		std::array<FD, 3> refused;
+		check(repair->verifyAliases(inherited.slots, Phase::AdmitReplay) == -ESTALE &&
+			repair->duplicate(refused) == -ESTALE && !refused[0] && !refused[1] && !refused[2],
+			"Admit replay and issue reject inherited flag drift and publish no rights");
+		auto changedOriginal = sample(inherited.slots);
+		check(!fcntl(writer.fd(), F_SETFL, writerFlags) &&
+			repair->verifyHandoff(changedOriginal, installed) == -ESTALE,
+			"restored live flags cannot overwrite a conflicting original sample");
+		check(!fcntl(reply[1].fd(), F_SETFL, issuedFlags ^ O_NONBLOCK) &&
+			repair->verifyAliases(inherited.slots, Phase::AdmitReplay) == -ESTALE &&
+			repair->duplicate(refused) == -ESTALE && !refused[0] && !refused[1] && !refused[2] &&
+			repair->verifyHandoff(inherited, installed) == -ESTALE,
+			"both phase checks reject changed private writer flags with unchanged inherited flags");
+		auto changedInstalled = sample(reply);
+		check(!fcntl(reply[1].fd(), F_SETFL, issuedFlags) &&
+			repair->verifyHandoff(inherited, changedInstalled) == -ESTALE &&
+			!repair->verifyHandoff(inherited, sample(reply)),
+			"Confirm rejects a stale installed sample even after the live flags recover");
 		char transferred = 0;
 		check(write(writer.fd(), "A", 1) == 1 && read(reply[0].fd(), &transferred, 1) == 1 &&
 			transferred == 'A' && write(reply[1].fd(), "B", 1) == 1 &&
 			read(reader.fd(), &transferred, 1) == 1 && transferred == 'B',
 			"isolated endpoints still carry the inherited pipe stream in both directions");
-		using Phase = ExecStandardPlan::AliasPhase;
 		check(repair->verifyAliases(reply, Phase::AdmitReplay) == -ESTALE,
 			"Admit replay refuses a prematurely installed repair");
 		FD original = std::move(reply[2]);
@@ -531,7 +573,8 @@ static void repairDispositionControls(Process& process, const Process::PreparedE
 			"Admit replay retains the original closed slot");
 		check(repair->verifyAliases(reply) == -ESTALE, "missing repaired descriptor refuses confirmation");
 		reply[2] = FD(open("/dev/null", O_RDWR | O_CLOEXEC));
-		check(reply[2].fd() >= 0 && repair->verifyAliases(reply) == -ESTALE,
+		check(reply[2].fd() >= 0 && repair->verifyAliases(reply) == -ESTALE &&
+			repair->verifyHandoff(inherited, sample(reply)) == -ESTALE,
 			"separate open of the same null device cannot confirm an admitted alias");
 		reply[2] = std::move(original);
 	}
@@ -756,6 +799,10 @@ static void standardDispositionControls() {
 	check(originalFlags >= 0 && fcntl(reply[1].fd(), F_SETFL, originalFlags | O_NONBLOCK) == 0 &&
 		(fcntl(writer.fd(), F_GETFL) & O_NONBLOCK),
 		"a reply reference retains the original open-file-description status state");
+	std::array<FD, 3> drifted;
+	check(selected.standardPlan->duplicate(drifted) == -ESTALE &&
+		!drifted[0] && !drifted[1] && !drifted[2],
+		"ordinary reissue refuses changed shared flags without releasing partial aliases");
 	check(fcntl(reply[1].fd(), F_SETFL, originalFlags) == 0,
 		"the native shared-state control restores its original flags before Confirm");
 	const int firstReply = reply[0].fd(), secondReply = reply[1].fd();

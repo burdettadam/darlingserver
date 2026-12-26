@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/capture-policy.hpp>
 #include <cstdlib>
-#include <sstream>
-static int status(const char* text) {
-	std::istringstream input(text);
-	return DarlingServer::nonforcingCaptureStatus(input);
-}
+#include <string>
+
+using DarlingServer::nonforcingCaptureStatus;
+
 int main() {
 	using DarlingServer::SupervisorCaptureBinding;
 	for (const uint64_t identity : {uint64_t(0), uint64_t(71), UINT64_MAX}) {
@@ -20,10 +19,40 @@ int main() {
 			}
 		}
 	}
-	if (status("quiet proc_mem.force_override=never console=tty0\n")) std::abort();
-	for (const auto* invalid : {"", "proc_mem.force_override=always", "proc_mem.force_override=neverX",
-		"quiet -- proc_mem.force_override=never", "xproc_mem.force_override=never",
-		"proc_mem.force_override=never proc_mem.force_override=never",
-		"proc_mem.force_override=never proc_mem.force_override=ptrace"})
-		if (status(invalid) != -EOPNOTSUPP) std::abort();
+	using namespace std::literals;
+	constexpr auto canonical = "proc_mem.force_override=never"sv;
+	for (auto valid : {"proc_mem.force_override=never\n",
+		"quiet proc_mem.force_override=never console=tty0\n",
+		"root=\"LABEL=OS Boot\"\tproc_mem.force_override=never -- init arg\n"})
+		if (nonforcingCaptureStatus(valid)) std::abort();
+	for (auto invalid : {""sv, "quiet\n"sv, canonical,
+		"proc_mem.force_override=always\n"sv, "proc_mem.force_override=neverX\n"sv,
+		"quiet -- proc_mem.force_override=never\n"sv, "xproc_mem.force_override=never\n"sv,
+		"proc_mem.force_override=never proc_mem.force_override=never\n"sv,
+		"proc_mem.force_override=never -- proc_mem.force_override=ptrace\n"sv,
+		"proc_mem.force_override=never proc_mem.force_override\n"sv,
+		"proc_mem.force_override=never proc-mem.force_override=always\n"sv,
+		"proc_mem.force-override=ptrace proc_mem.force_override=never\n"sv,
+		"proc-mem.force-override=never\n"sv,
+		"proc_mem.force_override=never \"proc_mem.force_override=always\"\n"sv,
+		"root=\"decoy proc_mem.force_override=never tail\"\n"sv,
+		"root=\"unclosed proc_mem.force_override=never\n"sv,
+		"proc_mem.force_override=never \"unterminated\n"sv,
+		"proc_mem.force_override=never\nsecond line\n"sv,
+		"quiet\\ proc_mem.force_override=never\n"sv,
+		"quiet 'decoy proc_mem.force_override=never end'\n"sv,
+		"quiet \"--\" proc_mem.force_override=never\n"sv,
+		"proc_mem.force_override=never root=\"label\"suffix\n"sv,
+		"quiet\xff proc_mem.force_override=never\n"sv,
+		"quiet\0 proc_mem.force_override=never\n"sv,
+		"quiet\r proc_mem.force_override=never\n"sv,
+		"quiet\x7f proc_mem.force_override=never\n"sv})
+		if (nonforcingCaptureStatus(invalid) != -EOPNOTSUPP) std::abort();
+
+	std::string record(DarlingServer::captureCommandLineLimit - canonical.size() - 1, ' ');
+	record += canonical;
+	record += '\n';
+	if (nonforcingCaptureStatus(record)) std::abort();
+	record.insert(0, 1, ' ');
+	if (nonforcingCaptureStatus(record) != -E2BIG) std::abort();
 }
