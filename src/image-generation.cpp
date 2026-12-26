@@ -19,12 +19,8 @@
 #include <grp.h>
 #include <map>
 #include <linux/capability.h>
-#include <linux/magic.h>
-#include <darlingserver/native-statmount.hpp>
+#include <darlingserver/composefs-uapi.hpp>
 #if defined(__has_include)
-#if __has_include(<linux/fsverity.h>)
-#include <linux/fsverity.h>
-#endif
 #if __has_include(<linux/openat2.h>)
 #include <linux/openat2.h>
 #endif
@@ -1189,7 +1185,7 @@ int immutableMount(int descriptor, ImmutableImageProfile profile) {
 // The trusted mount owner must keep the attached view and its configuration
 // alive for those reads, as required by upstream Composefs collection.
 int composefsMountProfile(int descriptor) {
-#if !defined(SYS_statx) || !defined(SYS_statmount) || !defined(STATX_MNT_ID_UNIQUE) || !defined(STATMOUNT_MNT_BASIC) || !defined(STATMOUNT_SB_BASIC) || !defined(STATMOUNT_MNT_OPTS) || !defined(MNT_ID_REQ_SIZE_VER0) || !defined(MOUNT_ATTR_IDMAP) || !defined(OVERLAYFS_SUPER_MAGIC)
+#if !DSERVER_HAVE_COMPOSEFS_STATMOUNT
 	(void)descriptor;
 	return -ENOTSUP;
 #else
@@ -1239,7 +1235,7 @@ int composefsMountProfile(int descriptor) {
 }
 
 int verityImageDigest(const Held& image, Hash& output) {
-#if !defined(FS_IOC_MEASURE_VERITY) || !defined(FS_IOC_READ_VERITY_METADATA) || !defined(FS_VERITY_METADATA_TYPE_DESCRIPTOR) || !defined(FS_VERITY_HASH_ALG_SHA256)
+#if !DSERVER_HAVE_COMPOSEFS_VERITY
 	(void)image; (void)output;
 	return -ENOTSUP;
 #else

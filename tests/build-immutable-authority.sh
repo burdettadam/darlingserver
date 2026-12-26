@@ -13,16 +13,8 @@ if [ "$profile" = composefs ]; then
     # pinned VM. Refuse missing build-time UAPI instead of silently compiling
     # the selected native profile into an unconditional unsupported result.
     "${CXX:-c++}" -I"$root/internal-include" -x c++ -fsyntax-only - <<'CPP'
-#include <darlingserver/native-statmount.hpp>
-#include <linux/stat.h>
-#include <linux/fsverity.h>
-#include <linux/magic.h>
-#if !defined(SYS_statx) || !defined(SYS_statmount) || !defined(STATX_MNT_ID_UNIQUE) || !defined(STATMOUNT_MNT_BASIC) || !defined(STATMOUNT_SB_BASIC) || !defined(STATMOUNT_MNT_OPTS) || !defined(MNT_ID_REQ_SIZE_VER0) || !defined(MOUNT_ATTR_IDMAP) || !defined(OVERLAYFS_SUPER_MAGIC)
-#error "Composefs native consumer requires the selected statmount UAPI"
-#endif
-#if !defined(FS_IOC_MEASURE_VERITY) || !defined(FS_IOC_READ_VERITY_METADATA) || !defined(FS_VERITY_METADATA_TYPE_DESCRIPTOR) || !defined(FS_VERITY_HASH_ALG_SHA256)
-#error "Composefs native consumer requires the selected fs-verity UAPI"
-#endif
+#define DARLING_COMPOSEFS_EXEC_SUPERVISOR 1
+#include <darlingserver/composefs-uapi.hpp>
 CPP
 fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/darling-immutable-authority-build.XXXXXX")
