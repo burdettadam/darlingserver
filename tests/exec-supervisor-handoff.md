@@ -86,8 +86,11 @@ from `legacy-supervisor.hpp`. The service supplies independently recorded
 caller, launcher and child identities and the expected executables. The
 helper compares the waiting descendants with those records and takes the
 manifest from the configured installation. Disabled enrollment returns
-`EOPNOTSUPP`. The caller pin and CLI image remain with the service, which
-must monitor the caller through launch. No guest privilege is enabled.
+`EOPNOTSUPP`. The session duplicates the caller pidfd and CLI image with
+close-on-exec. Enrollment waits monitor caller exit and each reply attempt
+rechecks the caller image and parentage. These observations end when
+enrollment returns. The CLI may exit while the container continues to run.
+No guest privilege is enabled.
 
 Use `acceptEnrollment` on a dedicated listener, or `enroll` with
 an already accepted connection. Both paths share one deadline capped at

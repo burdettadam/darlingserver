@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/native-work.hpp>
+#include <optional>
 #include <darlingserver/native-standard-snapshot.hpp>
 #include <darlingserver/supervisor-packet.hpp>
 #include <darlingserver/supervisor-standard-protocol.hpp>
@@ -19,6 +20,13 @@ struct SupervisorDescendants {
 // Never derive these fields from a request. The launcher and child lifetimes
 // remain pinned for the entire session. Enrollment confers no guest authority.
 class ExternalSupervisor final {
+public:
+	struct LaunchCaller { pid_t pid; FD lifetime, image; };
+private:
+	std::optional<LaunchCaller> _caller;
+	int callerFd() const { return _caller ? _caller->lifetime.fd() : -1; }
+	int checkCaller() const;
+	int enrollOnce(FD connection, const NativeWorkContext& context);
 	const ucred _launcher;
 	const SupervisorEnrollment _expected;
 	FD _parent, _child, _serverImage, _initial, _replacement;
@@ -32,8 +40,9 @@ class ExternalSupervisor final {
 	template<class Validate, class Send>
 	int sendReply(int fd, const NativeWorkContext& budget, Validate validate, Send send) const;
 public:
-	ExternalSupervisor(ucred launcher, SupervisorEnrollment expected, FD parent, FD child, FD serverImage):
-		_launcher(launcher), _expected(expected), _parent(std::move(parent)), _child(std::move(child)),
+	ExternalSupervisor(ucred launcher, SupervisorEnrollment expected, FD parent, FD child, FD serverImage,
+		std::optional<LaunchCaller> caller = std::nullopt):
+		_caller(std::move(caller)), _launcher(launcher), _expected(expected), _parent(std::move(parent)), _child(std::move(child)),
 		_serverImage(std::move(serverImage)) {}
 	ExternalSupervisor(const ExternalSupervisor&) = delete;
 	ExternalSupervisor& operator=(const ExternalSupervisor&) = delete;

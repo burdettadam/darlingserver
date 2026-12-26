@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/legacy-supervisor.hpp>
 #include <cstdlib>
+#include <darlingserver/supervisor-transport.hpp>
 #include <sys/syscall.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 
 using namespace DarlingServer;
@@ -17,7 +19,7 @@ static void reap(pid_t pid) {
 
 // Record both forks at creation, independently of the supervisor's lookup.
 struct Record { pid_t server, child; };
-static void launch(int ready, int stop) {
+static void launch(int ready, int stop, int release) {
 	auto server = fork();
 	check(server >= 0);
 	if (!server) {
@@ -33,19 +35,24 @@ static void launch(int ready, int stop) {
 		reap(child);
 		_exit(0);
 	}
-	reap(server);
+	char byte;
+	check(read(release, &byte, 1) == 0);
 	_exit(0);
 }
 
 int main() {
 	alarm(12);
-	int ready[2], stop[2];
+	// Keep the waiting pair alive independently after its CLI exits.
+	check(!prctl(PR_SET_CHILD_SUBREAPER, 1));
+	int ready[2], stop[2], release[2];
+	check(!pipe2(release, O_CLOEXEC));
 	check(!pipe2(ready, O_CLOEXEC) && !pipe2(stop, O_CLOEXEC));
 	auto caller = fork();
 	check(caller >= 0);
 	if (!caller) {
 		close(stop[1]);
-		launch(ready[1], stop[0]);
+		close(release[1]);
+		launch(ready[1], stop[0], release[0]);
 	}
 	close(ready[1]);
 	close(stop[0]);
@@ -67,6 +74,28 @@ int main() {
 	} else {
 		check(prepare(record.child) == -EOPNOTSUPP && !session);
 	}
-	close(stop[1]);
+	auto exited = pin(caller);
+	callerPin = {};
+	cli = {};
+	if (session) check(!session->status());
+	close(release[0]);
+	close(release[1]);
 	reap(caller);
+	// A pending request must not win over the CLI exiting in the same poll.
+	int request[2];
+	check(!pipe2(request, O_CLOEXEC) && write(request[1], ".", 1) == 1);
+	auto budget = NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(1));
+	check(SupervisorTransport::waitCapture(budget, request[0], -1, -1, POLLIN, exited.fd()).error == -ESRCH);
+	check(SupervisorTransport::waitCapture(budget, request[0], -1, -1, POLLIN).succeeded());
+	close(request[0]);
+	close(request[1]);
+	if (session) {
+		check(!ExecNativeObservers::inspectLaunch(pin(record.server).fd(), record.server,
+			pin(record.child).fd(), record.child));
+		check(session->status() == -ESRCH);
+		check(session->enroll(FD()) == -ESRCH);
+		check(session->status() == -ENOTCONN && session->enroll(FD()) == -EALREADY);
+	}
+	close(stop[1]);
+	reap(record.server);
 }

@@ -15,7 +15,7 @@ int ExternalSupervisor::validateLaunch() const {
 	if (!validEnrollment(_expected) ||
 		_launcher.pid <= 0 || _launcher.pid == _expected.nativeProcess ||
 		_launcher.pid == getpid() || _expected.nativeProcess == getpid()) return -EINVAL;
-	return 0;
+	return checkCaller();
 }
 
 // Until the launcher releases its waiting child, both must still be
@@ -86,6 +86,14 @@ int SupervisorDescendants::observe(int callerPin, pid_t caller, int callerImage,
 	return 0;
 }
 
+int ExternalSupervisor::checkCaller() const {
+	if (!_caller) return 0;
+	if (int error = ExecNativeObservers::inspectLaunch(callerFd(), _caller->pid, _parent.fd(), _launcher.pid))
+		return error;
+	if (int error = checkImages(_caller->image.fd(), {_caller->pid})) return error;
+	return processLifetimeStatus(callerFd());
+}
+
 int ExternalSupervisor::checkServerImages() const {
 	return checkImages(_serverImage.fd(), {_launcher.pid, _expected.nativeProcess});
 }
@@ -139,7 +147,7 @@ template<class Read>
 int ExternalSupervisor::awaitInput(int fd, const NativeWorkContext& budget, Read read) const {
 	if (fd < 0) return -EBADF;
 	for (;;) {
-		if (int error = serviceStatus(SupervisorTransport::waitCapture(budget, fd, _child.fd(), _parent.fd(), POLLIN)))
+		if (int error = serviceStatus(SupervisorTransport::waitCapture(budget, fd, _child.fd(), _parent.fd(), POLLIN, callerFd())))
 			return error;
 		int error = read();
 		if (!wouldRetry(error)) return error;
@@ -151,7 +159,7 @@ int ExternalSupervisor::awaitInput(int fd, const NativeWorkContext& budget, Read
 template<class Validate, class Send>
 int ExternalSupervisor::sendReply(int fd, const NativeWorkContext& budget, Validate validate, Send send) const {
 	for (;;) {
-		if (int error = serviceStatus(SupervisorTransport::waitCapture(budget, fd, _child.fd(), _parent.fd(), POLLOUT)))
+		if (int error = serviceStatus(SupervisorTransport::waitCapture(budget, fd, _child.fd(), _parent.fd(), POLLOUT, callerFd())))
 			return error;
 		if (int error = validate()) return error;
 		if (int error = serviceStatus(budget.checkpoint())) return error;
@@ -175,6 +183,12 @@ int ExternalSupervisor::acceptEnrollment(int listener, const NativeWorkContext& 
 int ExternalSupervisor::enroll(FD connection, const NativeWorkContext& context) {
 	if (_spent) return -EALREADY;
 	_spent = true;
+	int result = enrollOnce(std::move(connection), context);
+	_caller.reset();
+	return result;
+}
+
+int ExternalSupervisor::enrollOnce(FD connection, const NativeWorkContext& context) {
 	const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
 	if (int error = validateLaunch()) return error;
 	ExecNativeObservers::PairObservation evidence;
@@ -205,6 +219,7 @@ int ExternalSupervisor::enroll(FD connection, const NativeWorkContext& context) 
 	}
 	if (int error = sendReply(socket, budget, [&] {
 		if (int error = checkServerImages()) return error;
+		if (int error = checkCaller()) return error;
 		return evidence.recheck();
 	}, [&] {
 		return sendSupervisorPacket(socket, &request, sizeof(request), channels, 2);
@@ -273,6 +288,7 @@ int receiveRequest(int channel, const ucred& launcher, const Protocol::Binding& 
 }
 
 int ExternalSupervisor::retire(int error) {
+	_caller.reset();
 	_spent = true;
 	_initial = {};
 	_replacement = {};

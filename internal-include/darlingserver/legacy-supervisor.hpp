@@ -10,8 +10,8 @@ namespace DarlingServer::ProtectedLegacy {
 // launch record, never identities taken from a request or procfs sample.
 // This validates the record against the waiting processes and the same
 // installation selection as startup. It makes no authorization decision.
-// The caller pin and image are borrowed for this check only. Their owner
-// remains responsible for the caller throughout launch.
+// Keep independent references to the caller until enrollment finishes.
+// The CLI can exit normally while the established session remains live.
 inline int prepareSupervisor(pid_t caller, int callerPin, int callerImage,
 	ucred launcher, FD launcherPin, pid_t child, FD childPin, FD serverImage,
 	std::optional<ExternalSupervisor>& session) {
@@ -39,7 +39,12 @@ inline int prepareSupervisor(pid_t caller, int callerPin, int callerImage,
 	expected.nativeProcess = child;
 	expected.manifest = selection().manifestDigest;
 	if (!validEnrollment(expected)) return -EINVAL;
-	session.emplace(launcher, expected, std::move(launcherPin), std::move(childPin), std::move(serverImage));
+	FD lifetime(fcntl(callerPin, F_DUPFD_CLOEXEC, 3));
+	if (lifetime.fd() < 0) return -errno;
+	FD image(fcntl(callerImage, F_DUPFD_CLOEXEC, 3));
+	if (image.fd() < 0) return -errno;
+	session.emplace(launcher, expected, std::move(launcherPin), std::move(childPin), std::move(serverImage),
+		ExternalSupervisor::LaunchCaller{caller, std::move(lifetime), std::move(image)});
 	return 0;
 }
 }
