@@ -297,12 +297,26 @@ static int listenerExchange(pid_t child) {
 		auto gone = pin(departed);
 		reap(departed);
 		check(SupervisorEndpoint::waitPending(listener.fd(), gone.fd(), until) == -ESRCH);
+		// Cancel after an interrupted accept, while the same launcher is
+		// still queued. Only a fresh session may accept its connection.
+		{
+			ExternalSupervisor cancelled(launcher, request, pin(launcher.pid), pin(child), serverImage());
+			interruptAccept = true;
+			const auto before = receiveAttempts;
+			NativeWorkContext stop([] { return !interruptAccept; });
+			check(cancelled.acceptEnrollment(listener.fd(), stop) == -ECANCELED);
+			check(!interruptAccept && receiveAttempts == before);
+			check(cancelled.initial() < 0 && cancelled.replacement() < 0);
+			check(cancelled.status() == -ENOTCONN);
+			check(cancelled.acceptEnrollment(listener.fd()) == -EALREADY);
+		}
 		ExternalSupervisor session(launcher, request, std::move(parent), std::move(subject), serverImage());
 		close(STDIN_FILENO);
 		close(STDOUT_FILENO);
 		interruptAccept = retryReceive = true;
 		check(!session.acceptEnrollment(listener.fd()));
 		check(!interruptAccept && !retryReceive);
+		check(SupervisorEndpoint::acceptReady(listener.fd(), connection) == -EAGAIN);
 		check(session.initial() >= 3 && session.replacement() >= 3);
 		for (int fd : {0, 1}) check(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
 		check(session.acceptEnrollment(listener.fd()) == -EALREADY);
