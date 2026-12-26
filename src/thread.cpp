@@ -2875,11 +2875,12 @@ void DarlingServer::Thread::_scheduleRelease() {
 };
 
 void DarlingServer::Thread::_releasePrimaryResources() {
-	dtape_thread_t* native;
-	{
-		std::unique_lock lock(_rwlock);
-		native = _dtapeThread;
-	}
+	std::unique_lock lock(_rwlock);
+	auto* native = _dtapeThread;
+	auto* actions = _takeSpawnPortsLocked();
+	lock.unlock();
+
+	if (actions) dtape_spawn_port_actions_destroy(actions);
 	// Rollback also uses this path. Wake any admitted callers before retiring
 	// their semaphore generation; its last pin performs native destruction.
 	_s2cWakeForDeath();

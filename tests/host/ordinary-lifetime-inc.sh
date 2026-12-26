@@ -25,6 +25,7 @@ awk '
 	/^DarlingServer::Thread::~Thread\(/ ||
 	/^void DarlingServer::Thread::notifyDead\(/ ||
 	/^void DarlingServer::Thread::_dispose\(/ ||
+	/^dtape_spawn_port_actions_t\* DarlingServer::Thread::_takeSpawnPortsLocked\(/ ||
 	/^void DarlingServer::Thread::_scheduleRelease\(/ ||
 	/^void DarlingServer::Thread::_releasePrimaryResources\(/ { on = 1 }
 	on { print }

@@ -152,6 +152,8 @@ public:
 	void _dispose(dtape_thread_t*);
 	void _scheduleRelease();
 	void _releasePrimaryResources();
+	int* _takeSpawnPortsLocked() { return nullptr; }
+	static void dtape_spawn_port_actions_destroy(int*) { std::abort(); }
 	bool _s2cPin(bool); void _s2cUnpin(); void _s2cRetire(); void _s2cWakeForDeath();
 	size_t _s2cPins = 0; bool _s2cRetired = false;
 	void _setEternalID(EternalID id) { _eid = id; }

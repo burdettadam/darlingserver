@@ -97,6 +97,12 @@ struct Log {
 	}
 };
 static Log threadLog, processLog;
+struct dtape_spawn_port_actions_t { int releases = 0; };
+static void dtape_spawn_port_actions_destroy(dtape_spawn_port_actions_t* actions) {
+	if (!inKernel) std::abort();
+	++actions->releases;
+}
+
 namespace DarlingServer {
 struct FD {};
 struct Channel;
@@ -226,6 +232,9 @@ public:
 	EternalID eternalID() const { return _eid; }
 	ID id() const { return _tid; } NSID nsid() const { return _nstid; }
 	void notifyDead(); void _dispose(dtape_thread_t*); void _scheduleRelease(); void _releasePrimaryResources();
+	struct PendingSpawnPorts { dtape_spawn_port_actions_t* actions; };
+	std::optional<PendingSpawnPorts> _spawnPorts;
+	dtape_spawn_port_actions_t* _takeSpawnPortsLocked();
 	bool _s2cPin(bool); void _s2cUnpin(); void _s2cRetire(); void _s2cWakeForDeath();
 	std::function<std::optional<Message>()> s2cOperation;
 	std::optional<Message> _s2cPerform(Message&&, dserver_s2c_msgnum_t, size_t, int&, size_t = 0, bool = false);
@@ -423,6 +432,23 @@ int main() {
 			return correct && native->references == 0 && owner.expired() && destructionUnlocked;
 		}, commit ? "Thread death after publication and before commit permits commit after exact native disposal" :
 			"Thread rollback after published death preserves the extra retain and does not release twice");
+	}
+	for (bool transferred : {false, true}) {
+		check([transferred] {
+			dtape_spawn_port_actions_t actions;
+			auto process = registerProcess(); auto thread = registerThread(process, 11);
+			thread->_spawnPorts = Thread::PendingSpawnPorts{&actions};
+			if (transferred) {
+				std::unique_lock lock(thread->_rwlock);
+				if (thread->_takeSpawnPortsLocked() != &actions) return false;
+			}
+			denyAllocation = refuseGeneral = failLog = true;
+			thread->notifyDead(); thread->notifyDead(); Thread::drain();
+			bool correct = !thread->_spawnPorts && actions.releases == (transferred ? 0 : 1);
+			process->notifyDead(); Thread::drain();
+			return correct;
+		}, transferred ? "Thread death leaves transferred spawn actions with the recipient" :
+			"Thread death releases unclaimed spawn actions once in kernel cleanup");
 	}
 	check([] {
 		auto process = registerProcess(); auto thread = registerThread(process, 11);
