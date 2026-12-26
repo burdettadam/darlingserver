@@ -884,7 +884,7 @@ int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGenerat
 	// connect through the socket inode, never an environment or guest path.
 	FD parent(open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
 	if (parent.fd() < 0) return refuse(-errno);
-	for (const char* part : {"run", "darling", "exec-supervisor.sock"}) {
+	for (const char* part : {"run", "darling", SupervisorEndpoint::socketName}) {
 		struct stat directory{};
 		if (fstat(parent.fd(), &directory)) return refuse(-errno);
 		if (!S_ISDIR(directory.st_mode) || directory.st_uid || (directory.st_mode & 0022)) return refuse(-EPERM);

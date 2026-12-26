@@ -51,8 +51,16 @@ for the three standard descriptors. Construct one `ExternalSupervisor` per
 independent launch record, with previously recorded launcher credentials,
 child PID, manifest, and retained pidfds for both processes.
 
-The service owns its nonblocking listener and enables SO_PASSCRED before
-listening. Use `acceptEnrollment` on a dedicated listener, or `enroll` with
+The service can call `SupervisorEndpoint::listenAt` with a pinned native
+`/run/darling` directory and the independently configured launcher group.
+The service must verify the directory ancestry and run as native root.
+The helper binds a fresh nonblocking socket, rejects inherited access ACLs
+and enables SO_PASSCRED before listening. Directory lifecycle stays with
+the owner. A failed setup after bind or a stopped service can leave a node.
+Only remove a known retired node while holding exclusive directory ownership.
+Never unlink a collision to retry a bind.
+
+Use `acceptEnrollment` on a dedicated listener, or `enroll` with
 an already accepted connection. Both paths share one deadline capped at
 15 seconds. Cancellation, timeout and refusal consume the record. Serialize
 all calls for a session.

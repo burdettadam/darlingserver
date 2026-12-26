@@ -6,6 +6,9 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
+#include <unistd.h>
 #include <utility>
 #include <initializer_list>
 
@@ -39,6 +42,51 @@ inline int listenerStatus(int listener) {
 		const int expected = option == SO_DOMAIN ? AF_UNIX : option == SO_TYPE ? SOCK_SEQPACKET : 1;
 		if (length != sizeof(value) || value != expected) return -EPROTO;
 	}
+	return 0;
+}
+
+inline constexpr char socketName[] = "exec-supervisor.sock";
+
+// The service supplies its pinned native runtime directory and the group
+// allowed to connect. Never replace an existing node or change process umask.
+inline int listenAt(int directory, gid_t group, FD& output) {
+	if (output.fd() >= 0) return -EBUSY;
+	if (group == static_cast<gid_t>(-1)) return -EINVAL;
+	struct stat info{};
+	if (fstat(directory, &info)) return -errno;
+	if (!S_ISDIR(info.st_mode)) return -ENOTDIR;
+	if (info.st_uid != geteuid() || (info.st_mode & 0022)) return -EPERM;
+
+	sockaddr_un address{};
+	address.sun_family = AF_UNIX;
+	int length = std::snprintf(address.sun_path, sizeof(address.sun_path),
+		"/proc/self/fd/%d/%s", directory, socketName);
+	if (length <= 0 || static_cast<size_t>(length) >= sizeof(address.sun_path)) return -EOVERFLOW;
+	FD listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+	if (listener.fd() < 0) return -errno;
+	int enable = 1;
+	if (setsockopt(listener.fd(), SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable))) return -errno;
+	// Linux uses the socket mode when creating the filesystem node. Keep
+	// access private until the owner and group have been established.
+	if (fchmod(listener.fd(), 0600)) return -errno;
+	if (bind(listener.fd(), reinterpret_cast<const sockaddr*>(&address), sizeof(address))) return -errno;
+	FD node(openat(directory, socketName, O_PATH | O_NOFOLLOW | O_CLOEXEC));
+	if (node.fd() < 0) return -errno;
+	if (fstat(node.fd(), &info)) return -errno;
+	if (!S_ISSOCK(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 0077)) return -EPERM;
+	char pinned[64];
+	length = std::snprintf(pinned, sizeof(pinned), "/proc/self/fd/%d", node.fd());
+	if (length <= 0 || static_cast<size_t>(length) >= sizeof(pinned)) return -EOVERFLOW;
+	// An inherited ACL can grant additional access when chmod expands the mask.
+	if (getxattr(pinned, "system.posix_acl_access", nullptr, 0) >= 0) return -EPERM;
+	if (errno != ENODATA && errno != EOPNOTSUPP) return -errno;
+	if (fchownat(node.fd(), "", static_cast<uid_t>(-1), group, AT_EMPTY_PATH)) return -errno;
+	if (chmod(pinned, 0660)) return -errno;
+	if (fstat(node.fd(), &info)) return -errno;
+	if (info.st_uid != geteuid() || info.st_gid != group || (info.st_mode & 07777) != 0660) return -EPERM;
+	if (listen(listener.fd(), 1)) return -errno;
+	if (int error = listenerStatus(listener.fd())) return error;
+	output = std::move(listener);
 	return 0;
 }
 

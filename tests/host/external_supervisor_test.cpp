@@ -113,8 +113,10 @@ static void exchange(pid_t child, Case mode) {
 	offer = {};
 	pollfd input{control.fd(), POLLIN, 0};
 	check(poll(&input, 1, 2000) == 1);
+	// Keep the peers alive until the service finishes both status checks.
+	// Sending the bytes does not mean the service has sampled the channels.
+	FD first, second;
 	if (mode == Case::Valid) {
-		FD first, second;
 		const ucred supervisor{service, getuid(), getgid()};
 		check(!receiveSupervisorPacket(control.fd(), supervisor, &offer, sizeof(offer), 2, first, second));
 		check(!std::memcmp(&offer, &expected, sizeof(offer)));
@@ -149,9 +151,14 @@ static int listenerExchange(pid_t child) {
 	probe = FD();
 	char path[] = "/tmp/dserver-enroll-XXXXXX";
 	check(mkdtemp(path));
-	sockaddr_un address{};
-	address.sun_family = AF_UNIX;
-	check(std::snprintf(address.sun_path, sizeof(address.sun_path), "%s/service", path) > 0);
+	FD directory(open(path, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+	check(directory.fd() >= 0);
+	FD refused;
+	check(SupervisorEndpoint::listenAt(-1, getgid(), refused) == -EBADF);
+	check(SupervisorEndpoint::listenAt(directory.fd(), static_cast<gid_t>(-1), refused) == -EINVAL);
+	check(!fchmod(directory.fd(), 0770));
+	check(SupervisorEndpoint::listenAt(directory.fd(), getgid(), refused) == -EPERM);
+	check(refused.fd() < 0 && !fchmod(directory.fd(), 0700));
 	const ucred launcher{getpid(), getuid(), getgid()};
 	SupervisorEnrollment request{4, child, {0x23}};
 	auto parent = pin(launcher.pid);
@@ -163,11 +170,11 @@ static int listenerExchange(pid_t child) {
 	if (!service) {
 		alarm(5);
 		close(ready[0]);
-		FD listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
-		int enable = 1;
-		check(!setsockopt(listener.fd(), SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable)));
-		check(!bind(listener.fd(), reinterpret_cast<sockaddr*>(&address), sizeof(address)));
-		check(!listen(listener.fd(), 1));
+		FD listener;
+		check(!SupervisorEndpoint::listenAt(directory.fd(), getgid(), listener));
+		check(SupervisorEndpoint::listenAt(directory.fd(), getgid(), listener) == -EBUSY);
+		check(SupervisorEndpoint::listenAt(directory.fd(), getgid(), refused) == -EADDRINUSE);
+		check(refused.fd() < 0 && fcntl(listener.fd(), F_GETFD) == FD_CLOEXEC);
 		FD connection;
 		check(SupervisorEndpoint::acceptReady(listener.fd(), connection) == -EAGAIN);
 		ExternalSupervisor timed(launcher, request, pin(launcher.pid), pin(child));
@@ -189,10 +196,13 @@ static int listenerExchange(pid_t child) {
 	char byte;
 	check(read(ready[0], &byte, 1) == 1);
 	close(ready[0]);
-	FD node(open(address.sun_path, O_PATH | O_NOFOLLOW | O_CLOEXEC));
+	FD node(openat(directory.fd(), SupervisorEndpoint::socketName, O_PATH | O_NOFOLLOW | O_CLOEXEC));
+	struct stat info{};
+	check(!fstat(node.fd(), &info) && S_ISSOCK(info.st_mode) && (info.st_mode & 07777) == 0660 &&
+		info.st_uid == getuid() && info.st_gid == getgid());
 	FD control, first, second;
 	check(!SupervisorEndpoint::connectPinned(node.fd(), control));
-	check(!unlink(address.sun_path) && !rmdir(path));
+	check(!unlinkat(directory.fd(), SupervisorEndpoint::socketName, 0) && !rmdir(path));
 	check(!SupervisorTransport::enroll(control.fd(), {service, getuid(), getgid()}, request, subject.fd(), first, second));
 	check(send(first.fd(), "a", 1, MSG_NOSIGNAL) == 1);
 	check(send(second.fd(), "b", 1, MSG_NOSIGNAL) == 1);
