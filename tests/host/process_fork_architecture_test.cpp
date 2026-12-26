@@ -196,6 +196,8 @@ namespace DarlingServer {
 		void _initialize(bool, NSID);
 		void _dispose(dtape_task_t*);
 		void _releasePrimaryResources();
+		int* _discardSpawnExecOptionsLocked() { return nullptr; }
+		static void dtape_spawn_port_actions_destroy(int*) { std::abort(); }
 #endif
 	};
 

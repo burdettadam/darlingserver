@@ -1171,6 +1171,24 @@ static void monitorSetupAndExit() {
     Process::ExecAttemptID prior = 0;
     begin(*fixture.process, prior);
 #ifdef EXEC_SPAWN_OPTIONS_INC
+    for (bool bound : {false, true}) {
+        int destroyed = 0;
+        Fixture dying;
+        Process::ExecAttemptID attempt = 0;
+        CHECK(!begin(*dying.process, attempt), "prepare exiting spawn");
+        Process::SpawnExecOptions options;
+        options.portActions = &destroyed;
+        auto generation = dying.process->noteSpawnExecCheckout(true, std::move(options));
+        CHECK(generation && (!bound || dying.process->bindSpawnExecAttempt(*generation, attempt)),
+            "exit before or after binding spawn");
+        dying.process->notifyDead();
+        CHECK(destroyed == 1 && !dying.process->_execSpawnOptions && !dying.process->_execSpawnAttempt &&
+            !dying.process->_execsInFlight && !pending(*dying.process), "exit retires pending spawn actions");
+        dying.process->notifyDead();
+        dying.process->noteSpawnExecFailed(generation.value(), true);
+        dying.process->cancelSpawnExec(generation.value());
+        CHECK(destroyed == 1, "late callbacks cannot release spawn actions twice");
+    }
     auto& server = Server::sharedInstance();
     for (int failure : {ENOMEM, EPERM, ESTALE, 0}) {
         Process::ExecAttemptID attempt = 0;

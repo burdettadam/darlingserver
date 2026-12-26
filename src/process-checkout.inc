@@ -99,7 +99,11 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 };
 
 dtape_spawn_port_actions_t* DarlingServer::Process::_discardSpawnExecOptionsLocked() {
-	auto* actions = _execSpawnOptions ? _execSpawnOptions->portActions : nullptr;
+	if (!_execSpawnOptions) return nullptr;
+	// A checkout carrying spawn options owns the generation exclusively.
+	_execsInFlight = 0;
+	++_execGeneration;
+	auto* actions = _execSpawnOptions->portActions;
 	_execSpawnOptions.reset();
 	_execSpawnAttempt = 0;
 	return actions;
@@ -163,7 +167,6 @@ void DarlingServer::Process::noteSpawnExecFailed(uint64_t generation, bool manag
 	if (_execSpawnOptions) {
 		const auto attempt = _execSpawnAttempt;
 		auto* actions = _discardSpawnExecOptionsLocked();
-		++_execGeneration;
 		lock.unlock();
 		if (attempt) noteExecFailed(attempt);
 		if (actions) {
@@ -177,8 +180,6 @@ void DarlingServer::Process::cancelSpawnExec(uint64_t generation) {
 	if (generation == _execGeneration && _execSpawnOptions) {
 		const auto attempt = _execSpawnAttempt;
 		auto* actions = _discardSpawnExecOptionsLocked();
-		_execsInFlight = 0;
-		++_execGeneration;
 		lock.unlock();
 		if (attempt) noteExecFailed(attempt);
 		dtape_spawn_port_actions_destroy(actions);

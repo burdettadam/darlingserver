@@ -166,6 +166,8 @@ public:
 	void _closeMapsDescriptor() {} void _closeSmapsDescriptor() {}
 	void _notifyListeningKqchannels(unsigned, int) { record(ExitNotified); if (failExit) throw 23; }
 	void notifyDead(); void _dispose(dtape_task_t*); void _releasePrimaryResources();
+	int* _discardSpawnExecOptionsLocked() { return nullptr; }
+	static void dtape_spawn_port_actions_destroy(int*) { std::abort(); }
 };
 struct Channel {
 	Process* owner;

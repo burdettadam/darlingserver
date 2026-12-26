@@ -1972,13 +1972,13 @@ void DarlingServer::Process::_dispose(dtape_task_t* task) {
 };
 
 void DarlingServer::Process::_releasePrimaryResources() {
-	dtape_semaphore_t* semaphore;
-	dtape_task_t* native;
-	{
-		std::unique_lock lock(_rwlock);
-		semaphore = std::exchange(_dtapeForkWaitSemaphore, nullptr);
-		native = _dtapeTask;
-	}
+	std::unique_lock lock(_rwlock);
+	auto* semaphore = std::exchange(_dtapeForkWaitSemaphore, nullptr);
+	auto* native = _dtapeTask;
+	auto* actions = _discardSpawnExecOptionsLocked();
+	lock.unlock();
+
+	if (actions) dtape_spawn_port_actions_destroy(actions);
 	if (native) dtape_task_dying(native);
 	if (semaphore) dtape_semaphore_destroy(semaphore);
 	if (native) dtape_task_release(native);
