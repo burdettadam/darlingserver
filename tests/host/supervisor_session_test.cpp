@@ -4,6 +4,7 @@
 #include <darlingserver/external-supervisor.hpp>
 #include <darlingserver/supervisor-transport.hpp>
 #include <cstdlib>
+#include <string>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -55,6 +56,19 @@ static void pair(int (&fds)[2]) {
 }
 static Protocol::Binding binding(pid_t child, uint32_t phase, uint64_t attempt = 7) {
 	return {3, child, 91, attempt, attempt, phase, 0};
+}
+
+// Keep only a synchronization socket above the standard slots. A failed
+// exec must leave the close-on-exec alias intact for the same child's retry.
+static void replaceChild(int gate) {
+	check(dup2(gate, 3) == 3 && !fcntl(3, F_SETFD, 0));
+	const std::string oversized(32 * sysconf(_SC_PAGESIZE), 'x');
+	execl("/proc/self/exe", "session", oversized.c_str(), nullptr);
+	check(errno == E2BIG);
+	check(fcntl(0, F_GETFD) == 0 && fcntl(1, F_GETFD) == FD_CLOEXEC);
+	check(fcntl(2, F_GETFD) == -1 && errno == EBADF);
+	execl("/proc/self/exe", "session", "--replacement", nullptr);
+	std::abort();
 }
 
 // Run only in the test child, after the launcher receives Admit. A fresh
@@ -126,6 +140,7 @@ static void launcher(int fixture, const ucred& supervisor, Case scenario, int is
 			changeSlots(scenario, issued);
 			check(write(gate[0], ".", 1) == 1);
 			count = read(gate[0], &byte, 1);
+			if (scenario == Case::Normal && count == 1) replaceChild(gate[0]);
 		}
 		check(count == 0);
 		_exit(0);
@@ -149,7 +164,7 @@ static void launcher(int fixture, const ucred& supervisor, Case scenario, int is
 	check(!std::memcmp(&offer, &echo, sizeof(echo)));
 	check(!SupervisorTransport::prepareChannelPair(first.fd(), second.fd(), supervisor));
 	check(read(fixture, &ack, 1) == 1); // service tested the empty channel
-	auto phase = [&](uint32_t kind, uint64_t sequence) {
+	auto phase = [&](uint32_t kind, uint64_t sequence, bool replaced = false) {
 		Protocol::Request request{};
 		Protocol::Response response{};
 		check(!Protocol::encode(binding(child, kind, sequence), request));
@@ -164,12 +179,16 @@ static void launcher(int fixture, const ucred& supervisor, Case scenario, int is
 		struct stat st{};
 		check(!fstat(source.fd(), &st));
 		for (unsigned i : {0u, 1u}) {
+			if (replaced && i == 1) {
+				check(!slots[i].present);
+				continue;
+			}
 			check(slots[i].present && slots[i].inode == st.st_ino && slots[i].device == st.st_dev &&
 				slots[i].mode == st.st_mode && slots[i].specialDevice == st.st_rdev &&
 				slots[i].statusFlags == static_cast<unsigned>(fcntl(source.fd(), F_GETFL)));
 		}
-		check(slots[0].descriptorFlags == 0 &&
-			slots[1].descriptorFlags == (repairing(scenario) ? 0u : DSERVER_EXEC_STANDARD_CLOEXEC));
+		check(slots[0].descriptorFlags == 0);
+		if (!replaced) check(slots[1].descriptorFlags == (repairing(scenario) ? 0u : DSERVER_EXEC_STANDARD_CLOEXEC));
 		if (probeRelease) {
 			check(!fstat(writer.fd(), &st));
 			check(slots[2].present && slots[2].inode == st.st_ino && slots[2].device == st.st_dev);
@@ -201,6 +220,11 @@ static void launcher(int fixture, const ucred& supervisor, Case scenario, int is
 	} else if (scenario == Case::Normal) {
 		phase(dserver_exec_startup_confirm, 7);
 		phase(dserver_exec_startup_admit, 9);
+		check(write(gate[1], ".", 1) == 1);
+		pid_t replaced = -1;
+		check(read(gate[1], &replaced, sizeof(replaced)) == sizeof(replaced) && replaced == child);
+		phase(dserver_exec_startup_admit, 10, true);
+		phase(dserver_exec_startup_confirm, 10, true);
 	} else if (scenario == Case::Cancel || scenario == Case::RepairCancel) {
 		// Signal retirement only after receipt of the first reply.
 		check(write(fixture, ".", 1) == 1);
@@ -318,6 +342,8 @@ static void run(Case scenario) {
 		check(!result);
 		ready(service.replacement());
 		check(!service.respondStandards(binding(child, dserver_exec_startup_admit, 9), Mode::ObserveOnly));
+		ready(service.replacement());
+		check(!service.respondStandards(binding(child, dserver_exec_startup_admit, 10), Mode::PreserveExisting));
 	} else if (scenario == Case::Observe || scenario == Case::Repair) {
 		check(!result && service.initial() >= 0 && service.replacement() >= 0);
 	} else {
@@ -339,8 +365,18 @@ static void run(Case scenario) {
 	reap(server);
 }
 
-int main() {
+int main(int argc, char** argv) {
 	alarm(15);
+	if (argc == 2 && !std::strcmp(argv[1], "--replacement")) {
+		check(fcntl(0, F_GETFD) == 0);
+		for (int fd : {1, 2}) check(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+		const pid_t pid = getpid();
+		check(write(3, &pid, sizeof(pid)) == sizeof(pid));
+		char byte;
+		check(read(3, &byte, 1) == 0);
+		return 0;
+	}
+	check(argc == 1);
 	for (auto scenario : {Case::Normal, Case::WrongAttempt, Case::WrongPhase, Case::ExtraRight,
 		Case::Replay, Case::ConfirmFirst, Case::Exited, Case::UnknownMode, Case::Reopen,
 		Case::StatusFlags, Case::Cloexec, Case::Close, Case::Open, Case::WrongConfirm,
