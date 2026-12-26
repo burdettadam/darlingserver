@@ -41,6 +41,7 @@ int ExternalSupervisor::acceptEnrollment(int listener, const NativeWorkContext& 
 	if (_spent) return -EALREADY;
 	const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
 	if (int error = status()) return retire(error);
+	if (int error = SupervisorEndpoint::listenerStatus(listener)) return retire(error);
 	if (int error = awaitInput(listener, budget)) return retire(error);
 	FD connection;
 	if (int error = SupervisorEndpoint::acceptReady(listener, connection)) return retire(error);

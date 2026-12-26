@@ -28,8 +28,7 @@ inline int connectPinned(int node, FD& output) {
 
 // The service owns the listener and its event loop. Require credentials to
 // have been enabled before the first request could have been queued.
-inline int acceptReady(int listener, FD& output) {
-	if (output.fd() >= 0) return -EBUSY;
+inline int listenerStatus(int listener) {
 	const int flags = fcntl(listener, F_GETFL);
 	if (flags < 0) return -errno;
 	if (!(flags & O_NONBLOCK)) return -EINVAL;
@@ -40,6 +39,12 @@ inline int acceptReady(int listener, FD& output) {
 		const int expected = option == SO_DOMAIN ? AF_UNIX : option == SO_TYPE ? SOCK_SEQPACKET : 1;
 		if (length != sizeof(value) || value != expected) return -EPROTO;
 	}
+	return 0;
+}
+
+inline int acceptReady(int listener, FD& output) {
+	if (output.fd() >= 0) return -EBUSY;
+	if (int error = listenerStatus(listener)) return error;
 	int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
 	if (fd < 0) return -errno;
 	output = FD(fd);

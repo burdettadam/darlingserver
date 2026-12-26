@@ -23,7 +23,7 @@ static FD pin(pid_t pid) {
 	check(result.fd() >= 0);
 	return result;
 }
-enum class Case { Valid, WrongManifest, WrongLauncher, WrongChild, WrongLifetime, MissingCredentials, Cancelled, TimedOut, ListenerTimeout };
+enum class Case { Valid, WrongManifest, WrongLauncher, WrongChild, WrongLifetime, MissingCredentials, Cancelled, TimedOut, NotListening };
 
 static void exchange(pid_t child, Case mode) {
 	const ucred launcher{getpid(), getuid(), getgid()};
@@ -50,9 +50,10 @@ static void exchange(pid_t child, Case mode) {
 		if (mode == Case::WrongChild) subject = pin(launcher.pid);
 		ExternalSupervisor session(peer, expected, std::move(parent), std::move(subject));
 		NativeWorkContext context;
-		if (mode == Case::TimedOut || mode == Case::ListenerTimeout) context = context.withDeadline(NativeWorkContext::Clock::now());
+		if (mode == Case::TimedOut) context = context.withDeadline(NativeWorkContext::Clock::now());
 		if (mode == Case::Cancelled) context = NativeWorkContext([] { return true; });
-		int result = mode == Case::ListenerTimeout ? session.acceptEnrollment(client.fd(), context) :
+		if (mode == Case::NotListening) check(fcntl(client.fd(), F_SETFL, O_NONBLOCK) == 0);
+		int result = mode == Case::NotListening ? session.acceptEnrollment(client.fd(), context) :
 			session.enroll(std::move(client), context);
 		check(session.enroll(FD()) == -EALREADY);
 		if (mode == Case::Valid) {
@@ -62,8 +63,8 @@ static void exchange(pid_t child, Case mode) {
 			check(read(session.replacement(), &b, 1) == 1 && b == 'b');
 		} else {
 			check(result == (mode == Case::WrongLauncher ? -EPERM :
-				mode == Case::Cancelled ? -ECANCELED : (mode == Case::TimedOut || mode == Case::ListenerTimeout) ? -ETIMEDOUT :
-				mode == Case::MissingCredentials ? -EPROTO : -ESTALE));
+				mode == Case::Cancelled ? -ECANCELED : mode == Case::TimedOut ? -ETIMEDOUT :
+				(mode == Case::MissingCredentials || mode == Case::NotListening) ? -EPROTO : -ESTALE));
 			check(session.status() == -ENOTCONN);
 			check(session.initial() < 0 && session.replacement() < 0);
 		}
@@ -137,6 +138,10 @@ static int listenerExchange(pid_t child) {
 		check(!listen(listener.fd(), 1));
 		FD connection;
 		check(SupervisorEndpoint::acceptReady(listener.fd(), connection) == -EAGAIN);
+		ExternalSupervisor timed(launcher, request, pin(launcher.pid), pin(child));
+		const auto expired = NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now());
+		check(timed.acceptEnrollment(listener.fd(), expired) == -ETIMEDOUT);
+		check(timed.initial() < 0 && timed.replacement() < 0 && timed.status() == -ENOTCONN);
 		check(write(ready[1], ".", 1) == 1);
 		ExternalSupervisor session(launcher, request, std::move(parent), std::move(subject));
 		check(!session.acceptEnrollment(listener.fd()));
@@ -181,7 +186,7 @@ int main(int argc, char** argv) {
 	else {
 		endpointRefusals();
 		for (auto mode : {Case::Valid, Case::WrongManifest, Case::WrongLauncher,
-			Case::WrongChild, Case::WrongLifetime, Case::MissingCredentials, Case::Cancelled, Case::TimedOut, Case::ListenerTimeout}) exchange(child, mode);
+			Case::WrongChild, Case::WrongLifetime, Case::MissingCredentials, Case::Cancelled, Case::TimedOut, Case::NotListening}) exchange(child, mode);
 	}
 	close(gate[1]);
 	reap(child);
