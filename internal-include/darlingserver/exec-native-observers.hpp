@@ -271,9 +271,9 @@ public:
 	}
 
 	int finish() noexcept {
-		int result = recheck();
+		if (int error = recheck()) return error; // failure already consumed the evidence
 		pending.reset();
-		return result;
+		return 0;
 	}
 };
 
