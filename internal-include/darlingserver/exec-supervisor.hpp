@@ -2,7 +2,7 @@
 #pragma once
 #include <darlingserver/utility.hpp>
 #include <darlingserver/exec-activation.hpp>
-#include <darlingserver/process-lifetime.hpp>
+#include <darlingserver/exec-native-observers.hpp>
 #include <darlingserver/native-standard-descriptors.h>
 #include <array>
 #include <cstdint>
@@ -24,7 +24,7 @@ class ExecSupervisor final {
 
 	int sample(std::array<FD,3>& slots, std::array<int,3>& flags) const noexcept {
 #if defined(SYS_pidfd_getfd)
-		if (int error = processLifetimeStatus(_process->fd())) return error;
+		if (int error = ExecNativeObservers::inspect(_process->fd())) return error;
 		for (unsigned i = 0; i < slots.size(); ++i) {
 			int fd;
 			do { fd = syscall(SYS_pidfd_getfd, _process->fd(), i, 0); } while (fd < 0 && errno == EINTR);
@@ -36,11 +36,22 @@ class ExecSupervisor final {
 			do { flags[i] = fcntl(fd, F_GETFL); } while (flags[i] < 0 && errno == EINTR);
 			if (flags[i] < 0) return -errno;
 		}
-		return processLifetimeStatus(_process->fd());
+		return ExecNativeObservers::inspect(_process->fd());
 #else
 		(void)slots; (void)flags;
 		return -EOPNOTSUPP;
 #endif
+	}
+	int compareOriginal(const std::array<FD,3>& current, const std::array<int,3>& flags) const noexcept {
+		for (unsigned i = 0; i < current.size(); ++i) {
+			if (_slots[i].fd() < 0) {
+				if (current[i].fd() >= 0) return -ESTALE;
+				continue;
+			}
+			if (current[i].fd() < 0 || _flags[i] != flags[i]) return -ESTALE;
+			if (int error = dserver_native_standard_verify_alias(_slots[i].fd(), current[i].fd())) return error;
+		}
+		return 0;
 	}
 public:
 	ExecActivation::Gate gate;
@@ -64,6 +75,17 @@ public:
 			processLifetimeStatus(_process->fd()) == 0;
 	}
 
+	// Recheck access after the loader's protection step and before any
+	// private rights are issued. Never fall back to the RPC slot labels
+	// when the supervisor lacks permission to inspect the protected child.
+	int beforeIssue(const std::array<FD,3>& received) const noexcept {
+		std::array<FD,3> current;
+		std::array<int,3> flags{};
+		if (int error = sample(current, flags)) return error;
+		if (int error = compareOriginal(current, flags)) return error;
+		return compareOriginal(received, flags);
+	}
+
 	// Reopen only through the same pidfd. Equal device and inode numbers
 	// cannot identify an open description. A repaired slot must additionally
 	// match the alias retained by the independently authorized plan.
@@ -74,15 +96,7 @@ public:
 		std::array<int,3> flags{};
 		if (int error = sample(current, flags)) return error;
 		if (plan) return plan->verifyHandoff(_slots, _flags, current);
-		for (unsigned i = 0; i < current.size(); ++i) {
-			if (_slots[i].fd() < 0) {
-				if (current[i].fd() >= 0) return -ESTALE;
-				continue;
-			}
-			if (current[i].fd() < 0 || _flags[i] != flags[i]) return -ESTALE;
-			if (int error = dserver_native_standard_verify_alias(_slots[i].fd(), current[i].fd())) return error;
-		}
-		return 0;
+		return compareOriginal(current, flags);
 	}
 };
 }

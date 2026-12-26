@@ -500,5 +500,6 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	_execReplacementReady = true;
 	lock.unlock();
 	IOSurfaceRegistry::sharedInstance().forgetProcess(id());
-	return 0;
+	// No private descriptors have been issued yet.
+	return selectedStartup && restrictedReplacement ? DSERVER_EXEC_CHECKIN_PROTECT : 0;
 };

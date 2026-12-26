@@ -160,6 +160,7 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		Filesystem::ReadableObject image, environment;
 		bool dispositionEnabled = false, restricted = false;
 		std::shared_ptr<const NativeNull> startupNull;
+		std::shared_ptr<const ExecSupervisor> inspector;
 		int error = 0;
 	};
 	auto work = std::make_shared<StartupWork>();
@@ -195,6 +196,8 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 					return -EOPNOTSUPP;
 				if (!work->selected->session || !work->selected->session->startupNull) return -EPROTO;
 				work->startupNull = work->selected->session->startupNull;
+				work->inspector = work->selected->supervisor;
+				if (!work->inspector) return -ESTALE;
 			}
 		}
 		work->expectedStandards = phase == dserver_exec_startup_bind ?
@@ -261,6 +264,8 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		int error = work.process->_execStartupStatusLocked(work.thread,
 			processIdentity, attempt, phase, work.selected);
 		if (error) return error;
+		if (work.restricted && !Filesystem::ExecStandardDescriptors::sameOwner(
+			work.inspector, work.selected->supervisor)) return -ESTALE;
 		if (work.selected->startup != work.expected ||
 			work.selected->standardPlan != work.expectedPlan ||
 			work.selected->standardConfirmation != work.expectedConfirmation) return -ESTALE;
@@ -288,6 +293,8 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 				return startupStatus(*work, processIdentity, attempt, phase, &cancellation);
 			};
 			if ((work->error = publicationStatus())) return;
+			if (work->restricted && phase == dserver_exec_startup_admit &&
+				(work->error = work->inspector->beforeIssue(work->standardInputs))) return;
 			work->error = Filesystem::ExecStandardDescriptors::observe(work->standardInputs,
 				work->standardFlags, work->standardObservation);
 			if (work->error || (work->error = publicationStatus())) return;
@@ -370,6 +377,7 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		if (completed.cancellationReasons() & unavailable) return -ESRCH;
 		if (result->selected->startup != result->expected) return -ESTALE;
 		if (result->restricted && (!result->selected->session ||
+			!Filesystem::ExecStandardDescriptors::sameOwner(result->inspector, result->selected->supervisor) ||
 			!Filesystem::ExecStandardDescriptors::sameOwner(result->startupNull,
 				result->selected->session->startupNull))) return -ESTALE;
 		if (result->selected->standardPlan != result->expectedPlan ||

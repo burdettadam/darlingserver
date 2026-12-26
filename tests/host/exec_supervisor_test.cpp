@@ -4,6 +4,11 @@
 #include <darlingserver/native-null.hpp>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <sys/prctl.h>
+#include <sys/ptrace.h>
+#include <linux/capability.h>
+#include <atomic>
+#include <thread>
 #include <cstdlib>
 using namespace DarlingServer;
 #define REQUIRE(expr) do { if (!(expr)) std::abort(); } while (0)
@@ -21,6 +26,16 @@ static void child(int socket, int source) {
 	char command = 'R';
 	while (write(socket, &command, 1) == 1 && read(socket, &command, 1) == 1) {
 		switch (command) {
+			case 'B': if (dup2(source, 1) != 1) _exit(9); break;
+			case 'T':
+				if (ptrace(PTRACE_TRACEME, 0, nullptr, nullptr)) {
+					if (errno != EPERM && errno != ENOSYS) _exit(10);
+					command = 'U';
+				}
+				break;
+			case 'P':
+				if (prctl(PR_SET_DUMPABLE, 0UL, 0UL, 0UL, 0UL)) _exit(8);
+				break;
 			case 'A': if (dup2(source, 2) != 2) _exit(2); break;
 			case 'C': if (close(2)) _exit(3); break;
 			case 'F': if (fcntl(source, F_SETFL, O_NONBLOCK)) _exit(4); break;
@@ -56,7 +71,26 @@ public:
 };
 }
 
-int main() {
+static void observerChecks() {
+	using ExecNativeObservers::checkStatus;
+	REQUIRE(checkStatus("Pid:\t17\nTracerPid:\t0\nThreads:\t1\n", 17) == 0);
+	REQUIRE(checkStatus("Pid:\t17\nTracerPid:\t8\nThreads:\t1\n", 17) == -EPERM);
+	REQUIRE(checkStatus("Pid:\t17\nTracerPid:\t0\nThreads:\t2\n", 17) == -EBUSY);
+	REQUIRE(checkStatus("Pid:\t18\nTracerPid:\t0\nThreads:\t1\n", 17) == -ESTALE);
+	REQUIRE(checkStatus("Pid:\t17\nThreads:\t1\n", 17) == -EPROTO);
+	REQUIRE(checkStatus("Pid:\t17\nTracerPid:\t0\nTracerPid:\t9\nThreads:\t1\n", 17) == -EPROTO);
+	REQUIRE(checkStatus("Pid:\t17\nTracerPid:\t0x\nThreads:\t1\n", 17) == -EPROTO);
+	FD self(syscall(SYS_pidfd_open, getpid(), 0));
+	std::atomic<bool> stop{false};
+	std::thread peer([&] { while (!stop.load()) std::this_thread::yield(); });
+	REQUIRE(ExecNativeObservers::inspect(self.fd()) == -EBUSY);
+	stop.store(true);
+	peer.join();
+}
+
+int main(int argc, char** argv) {
+	const bool traced = argc == 2 && std::string_view(argv[1]) == "--traced";
+	observerChecks();
 	NativeNullFixture::isolatedRepairs();
 	alarm(15);
 	int sockets[2];
@@ -105,9 +139,43 @@ int main() {
 	REQUIRE(fcntl(source.fd(), F_SETFL, 0) == 0 && observation->verify(activation, none) == 0);
 	exchange('S');
 	REQUIRE(observation->verify(activation, none) == -ESTALE);
+	exchange('B');
+	REQUIRE(observation->verify(activation, none) == 0);
+	// A protected child must stay inspectable by an already authorized
+	// supervisor. An unprivileged peer cannot fall back to a stale sample.
+	struct __user_cap_header_struct header{_LINUX_CAPABILITY_VERSION_3, 0};
+	struct __user_cap_data_struct caps[2]{};
+	REQUIRE(syscall(SYS_capget, &header, caps) == 0);
+	const bool authorized = caps[0].effective & (1u << CAP_SYS_PTRACE);
+	std::array<FD,3> incoming{FD(dup(source.fd())), FD(dup(source.fd())), FD()};
+	REQUIRE(observation->beforeIssue(incoming) == 0);
+	incoming[1] = FD(dup(another.fd()));
+	REQUIRE(observation->beforeIssue(incoming) == -ESTALE);
+	incoming[1] = FD(dup(source.fd()));
+	exchange('P');
+	REQUIRE(observation->beforeIssue(incoming) == (authorized ? 0 : -EPERM));
+	REQUIRE(observation->verify(activation, none) == (authorized ? 0 : -EPERM));
+	exchange('S');
+	REQUIRE(observation->verify(activation, none) == (authorized ? -ESTALE : -EPERM));
+	// Only this test child requests tracing by its own parent. A real
+	// TracerPid must veto both the active attempt and fresh capture.
+	bool unavailable = false;
+	if (traced) {
+		REQUIRE(write(channel.fd(), "T", 1) == 1);
+		char ack;
+		REQUIRE(read(channel.fd(), &ack, 1) == 1 && (ack == 'T' || ack == 'U'));
+		unavailable = ack == 'U';
+		if (!unavailable) {
+			REQUIRE(ExecNativeObservers::inspect(subject->fd()) == -EPERM);
+			REQUIRE(observation->verify(activation, none) == -EPERM);
+			std::shared_ptr<const ExecSupervisor> refused;
+			REQUIRE(ExecSupervisor::capture(subject, 7, 3, refused) == -EPERM && !refused);
+		}
+	}
 	REQUIRE(write(channel.fd(), "Q", 1) == 1);
 	int status;
 	REQUIRE(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
 	REQUIRE(observation->verify(activation, none) == -ESRCH);
 	REQUIRE(!observation->matches(subject, 7, 2));
+	return unavailable ? 77 : 0;
 }

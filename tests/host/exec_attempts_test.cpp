@@ -4,6 +4,7 @@
 // adapters observe lifecycle effects; they do not qualify guest credentials.
 #include "../../internal-include/darlingserver/native-context-owners.hpp"
 #include "../../internal-include/darlingserver/exec-replacement-admission.hpp"
+#include "../../include/darlingserver/exec-transition.h"
 #include <darlingserver/exec-routing.hpp>
 #include <darlingserver/exec-publication.hpp>
 #include <darlingserver/exec-transaction.hpp>
