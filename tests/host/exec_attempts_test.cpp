@@ -1223,13 +1223,14 @@ static void monitorSetupAndExit() {
         CHECK(destroyed == 1, "late callbacks cannot release spawn actions twice");
     }
     auto& server = Server::sharedInstance();
-    for (int failure : {ENOMEM, EPERM, ESTALE, 0}) {
+    for (auto [failure, exactCancel] : {std::pair{ENOMEM, false}, {EPERM, false}, {ESTALE, false},
+            {0, false}, {0, true}}) {
         Process::ExecAttemptID attempt = 0;
         CHECK(!begin(*fixture.process, attempt), "prepare independent spawn checkout");
         if (failure == ESTALE) cancel(*fixture.process, attempt);
         int fds[2], destroyed = 0;
         if (pipe2(fds, O_CLOEXEC)) std::abort();
-        FD writer(fds[1]);
+        std::optional<FD> writer(std::in_place, fds[1]);
         SpawnPorts actions(&destroyed, dtape_spawn_port_actions_destroy);
         Process::SpawnExecOptions options;
         options.portActions = actions.get();
@@ -1243,8 +1244,23 @@ static void monitorSetupAndExit() {
         if (!failure) {
             CHECK(server.monitors.size() == 1 && !destroyed && fixture.process->_execSpawnAttempt == attempt,
                 "retry binds a fresh spawn attempt");
-            fixture.process->cancelSpawnExec(generation);
-            server.removeMonitor(server.monitors.front());
+            if (!exactCancel) {
+                fixture.process->cancelSpawnExec(generation);
+                server.removeMonitor(server.monitors.front());
+            } else {
+                auto monitor = server.monitors.front();
+                CHECK(fixture.process->cancelExecCheckout(fixture.process->eternalID(), attempt) == 0 &&
+                    destroyed == 1, "exact cancellation releases bound actions before writer close");
+                auto retry = fixture.process->noteSpawnExecCheckout(true, Process::SpawnExecOptions{});
+                CHECK(retry && *retry != generation, "immediate retry before delayed spawn hangup");
+                CHECK(write(fds[1], "x", 1) == 1, "report delayed spawn failure");
+                writer.reset();
+                monitor->callback(monitor, Monitor::Event::HangUp);
+                fixture.process->cancelSpawnExec(generation);
+                CHECK(fixture.process->_execSpawnOptions && destroyed == 1,
+                    "stale listener and explicit spawn cancellation preserve retry");
+                if (retry) fixture.process->cancelSpawnExec(*retry);
+            }
         }
         CHECK(server.monitors.empty() && destroyed == 1 && !fixture.process->_execSpawnOptions &&
             !fixture.process->_execsInFlight && pending(*fixture.process) == 1,

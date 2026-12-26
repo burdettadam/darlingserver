@@ -89,6 +89,10 @@ struct Process {
 	Task* _dtapeTask = &task;
 	bool _dead=false, _execReplacementReady=true, selected=false;
 	std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem = std::make_shared<Filesystem::ProcessState>();
+	using dtape_spawn_port_actions_t = int;
+	uint64_t _execSpawnAttempt = 0;
+	int* _discardSpawnExecOptionsLocked() { return nullptr; }
+	static void dtape_spawn_port_actions_destroy(int*) {}
 	uint64_t _lastExecAttempt=3, _activeExecAttempt=3, _execImageSequence=3;
 	std::shared_ptr<Memory> _imageMemory = std::make_shared<Memory>();
 	std::shared_ptr<const Filesystem::ReadableObject> _activeExecImage;

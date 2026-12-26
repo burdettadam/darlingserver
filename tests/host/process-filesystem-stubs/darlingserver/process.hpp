@@ -51,6 +51,10 @@ public:
 	std::shared_ptr<BlockingCancellationDomain> _blockingImageLifetime = std::make_shared<BlockingCancellationDomain>();
 	std::shared_ptr<BlockingCancellationDomain> _blockingImageDomain = std::make_shared<BlockingCancellationDomain>(_blockingImageLifetime);
 	static int _nativeWorkStatus(const NativeWorkOutcome& outcome, int publicationStatus) noexcept;
+	using dtape_spawn_port_actions_t = int;
+	uint64_t _execSpawnAttempt = 0;
+	int* _discardSpawnExecOptionsLocked() { return nullptr; }
+	static void dtape_spawn_port_actions_destroy(int*) {}
 	uint64_t identity = 7, _lastExecAttempt = 0, _execImageSequence = 0, _activeExecAttempt = 0;
 	pid_t nativeID = 1901;
 	uint64_t namespaceID = 1;

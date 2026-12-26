@@ -66,7 +66,7 @@ if [ "${PROCESS_FILESYSTEM_PATH_QUERIES_ONLY:-0}" = 0 ] && \
         "$root/src/filesystem-path-resolver.cpp" "$root/src/filesystem-path-context.cpp" \
         "$root/src/filesystem-authority.cpp" "$root/src/filesystem-records.cpp" \
         "$root/src/filesystem-object.cpp" "$root/src/readable-object.cpp" "$root/src/utility.cpp" \
-        -lcrypto -Wl,--wrap=close -o "$work/prepare-exec-test"
+        -lcrypto -lmount -Wl,--wrap=close -o "$work/prepare-exec-test"
     if [ "${PROCESS_FILESYSTEM_PREPARE_EXEC_ONLY:-0}" = 1 ]; then
         "$work/prepare-exec-test" "$work/fixture"
         exit
@@ -105,7 +105,7 @@ fi
     "$root/src/image-generation.cpp" "$root/src/guest-metadata.cpp" "$root/src/startup-directories.cpp" \
     "$root/src/protected-installation.cpp" "$root/src/filesystem-object.cpp" "$root/src/readable-object.cpp" \
     -Wl,--wrap=dtape_task_try_lock_credentials,--wrap=dtape_task_unlock_credentials,--wrap=dtape_task_wait_for_credentials \
-    -Wl,--wrap=name_to_handle_at,--wrap=close,--wrap=open -lcrypto -o "$work/test"
+    -Wl,--wrap=name_to_handle_at,--wrap=close,--wrap=read -lcrypto -lmount -o "$work/test"
 if [ "${PROCESS_FILESYSTEM_IMAGE_SEQUENCE_ONLY:-0}" = 1 ] || [ "${PROCESS_FILESYSTEM_EXEC_STANDARDS_ONLY:-0}" = 1 ]; then
     # This case has no published-image input. Keep the existing full runner
     # unchanged and avoid unrelated publisher work for the focused selection.

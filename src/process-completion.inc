@@ -114,6 +114,7 @@ void DarlingServer::Process::noteExecFailed(ExecAttemptID attempt) {
 };
 
 int DarlingServer::Process::cancelExecCheckout(uint64_t processIdentity, ExecAttemptID attempt) {
+	dtape_spawn_port_actions_t* actions = nullptr;
 	decltype(_pendingExecAttempts)::node_type retired;
 	std::shared_ptr<PreparedExec> retiredSelected;
 	{
@@ -128,7 +129,11 @@ int DarlingServer::Process::cancelExecCheckout(uint64_t processIdentity, ExecAtt
 		// no claim that native exec returned or that an older image can resume.
 		retirePendingExecLocked(_pendingExecAttempts, _pendingSelectedExec, attempt,
 			retired, retiredSelected, BlockingCancellationReason::AttemptRetired);
+		// A retry can arrive before the old listener sees hangup. Invalidate
+		// only the spawn generation bound to this exact attempt.
+		if (_execSpawnAttempt == attempt) actions = _discardSpawnExecOptionsLocked();
 	}
+	if (actions) dtape_spawn_port_actions_destroy(actions);
 	// Object destruction can close descriptors. Keep it outside the native
 	// Process lock and finish it before the caller sends its acknowledgement.
 	return 0;
