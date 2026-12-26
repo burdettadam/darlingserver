@@ -42,14 +42,15 @@ private:
 	std::shared_ptr<const StartupFilesystemIdentity> _identity;
 	pid_t _initialProcess = -1;
 	FD _initialProcessFD;
-	// Pending initial inventory only. First Process publication consumes this
-	// reference, so Process retirement also retires the channel pins.
-	mutable std::shared_ptr<const std::array<std::shared_ptr<NativePipe>, 3>> _initialPipes;
-	// A private, checked startup resource, separate from the bounded pipe
-	// table. Only the accepted initial Process attachment retains this grant.
-	mutable std::shared_ptr<const NativeNull> _initialNullDevice;
-	mutable std::shared_ptr<InitialImageMemoryCapture> _initialImageMemory;
-	mutable std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemory;
+	// One immutable handoff. A first check-in cannot pair a consumed
+	// initial capture with another check-in's streams or replacement channel.
+	struct InitialResources {
+		std::shared_ptr<const std::array<std::shared_ptr<NativePipe>, 3>> pipes;
+		std::shared_ptr<const NativeNull> nullDevice;
+		std::shared_ptr<InitialImageMemoryCapture> initial;
+		std::shared_ptr<ReplacementImageMemoryCapture> replacement;
+	};
+	mutable std::shared_ptr<const InitialResources> _initialResources;
 
 	// A retained copy of this exact selected image, never a caller-chosen root.
 	// Recheck confinement through the shared authority before publishing it.

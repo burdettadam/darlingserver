@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <sys/wait.h>
+#include <thread>
 
 using namespace DarlingServer;
 
@@ -59,7 +60,7 @@ static void rejectRights(bool credentials) {
 	check(read(witness.fd(), &marker, 1) == 0, "no delivered descriptor survives rejection");
 }
 
-static void guardedChild(bool exitEarly) {
+static void guardedChild(bool exitEarly, bool extraThread = false) {
 	int pair[2];
 	makePair(pair, true);
 	FD server(pair[0]), peer(pair[1]);
@@ -67,6 +68,8 @@ static void guardedChild(bool exitEarly) {
 	check(child >= 0, "fork readiness child");
 	if (!child) {
 		close(server.fd());
+		std::thread worker;
+		if (extraThread) worker = std::thread([] { for (;;) pause(); });
 		if (write(peer.fd(), ".", 1) != 1) _exit(1);
 		char release = 0;
 		_exit(read(peer.fd(), &release, 1) == 1 && release == '.' ? 0 : 1);
@@ -82,7 +85,10 @@ static void guardedChild(bool exitEarly) {
 	check(getsockopt(server.fd(), SOL_SOCKET, SO_PASSCRED, &enabled, &length) == 0 && !enabled,
 		"restore socket before subsequent handoff");
 	int status;
-	if (exitEarly) {
+	if (extraThread) {
+		check(guard.allowReady() == -EBUSY && !guard, "refuse multithreaded child before release");
+		check(waitpid(child, &status, WNOHANG) < 0 && errno == ECHILD, "reap rejected multithreaded child");
+	} else if (exitEarly) {
 		check(kill(child, SIGKILL) == 0, "end child before release");
 		siginfo_t observed{};
 		check(waitid(P_PID, child, &observed, WEXITED | WNOWAIT) == 0 && observed.si_pid == child,
@@ -110,5 +116,6 @@ int main() {
 	rejectRights(true);
 	guardedChild(false);
 	guardedChild(true);
+	guardedChild(false, true);
 	std::puts("PASS: protected startup credentials, descriptor cleanup and direct-child lifetime");
 }

@@ -18,6 +18,9 @@ class ExecTransaction final {
 	decltype(Selection::supervisor) _supervisor;
 	std::shared_ptr<const ExecPublication> _publication;
 	bool _verified = false;
+	// Process retains the exact task across the unlocked notification.
+	const void* _pendingTask = nullptr;
+	bool _publishing = false;
 	ExecActivation _activation;
 
 	template<class T>
@@ -71,15 +74,25 @@ public:
 	}
 
 	bool needsVerification() const noexcept { return (_session || _plan || _supervisor) && !_verified; }
+	bool needsPublication() const noexcept { return _pendingTask && !_publishing; }
+	template<class Task>
+	int publishCredentials(Task* task) {
+		if (_route != Route::Retired || !needsPublication() || task != _pendingTask) return -ESTALE;
+		_publishing = true;
+		dtape_task_publish_credentials(task);
+		_pendingTask = nullptr;
+		_publishing = false;
+		return 0;
+	}
 	void finishPublication() noexcept {
-		if (_route != Route::Retired) return;
+		if (_route != Route::Retired || _pendingTask) return;
 		_activation.release();
 	}
 	bool canWait() const noexcept { return _route == Route::Ordinary; }
 
 	template<class Task, class Validate, class Retire>
-	int commit(Task* task, bool& publish, Validate validate, Retire retire) {
-		publish = false;
+	int commit(Task* task, Validate validate, Retire retire) {
+		bool publish = false;
 		if (_route == Route::Unbound || _route == Route::Retired || needsVerification())
 			return -ESTALE;
 		ExecCredentialBackend credentials(task);
@@ -93,6 +106,7 @@ public:
 			if (int error = credentials.recordOrdinaryExec()) return error;
 		}
 		if (_supervisor) _activation.committed();
+		if (publish) _pendingTask = task;
 		_route = Route::Retired;
 		retire();
 		return 0;

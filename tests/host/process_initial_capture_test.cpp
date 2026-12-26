@@ -116,7 +116,7 @@ struct Case {
 		duringStatus = [this] {
 			retained = !weakProcess.expired() && !weakThread.expired() && !weakCandidate.expired() &&
 				!weakCapture.expired() && !weakLifetime.expired() && !weakPipe.expired() &&
-				!weakDomain.expired() && !weakParent.expired() && weakPipes.expired();
+				!weakDomain.expired() && !weakParent.expired() && !weakPipes.expired();
 		};
 	}
 	~Case() { beforeSubmission = {}; duringStatus = {}; duringCapture = {}; acquiredLock = {}; }
@@ -135,9 +135,13 @@ static int exercise(Case& fixture) {
 	using InitialImageMemoryCapture = CaptureModel;
 	auto thread = fixture.thread;
 	auto candidate = std::move(fixture.candidate);
-	auto capture = std::move(fixture.capture);
+	struct Inventory {
+		std::shared_ptr<InitialImageMemoryCapture> initial;
+		decltype(fixture.pipes) pipes;
+	};
+	auto resources = std::make_shared<const Inventory>(Inventory{
+		std::move(fixture.capture), std::move(fixture.pipes)});
 	auto lifetime = std::move(fixture.lifetime);
-	auto pipes = std::move(fixture.pipes);
 	const uint64_t threadIdentity = thread->eternalID(), execSequence = fixture.process->_lastExecAttempt,
 		imageSequence = fixture.process->_execImageSequence;
 	BlockingWorkOptions captureOptions;

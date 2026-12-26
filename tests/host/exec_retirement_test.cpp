@@ -123,14 +123,13 @@ static void transactionControls() {
 	auto plan = std::make_shared<ExecStandardPlan>(ExecStandardPlan{&lock, -ESTALE});
 	selected->standardPlan = plan;
 	ExecTransaction<Filesystem::ProcessState, PreparedExec, ExecStandardPlan> tx;
-	bool publish = true;
 	int retired = 0;
 	auto commit = [&] {
 		std::lock_guard guard(lock);
-		return tx.commit(&task, publish, [&] { REQUIRE(task.locked); return 0; },
+		return tx.commit(&task, [&] { REQUIRE(task.locked); return 0; },
 			[&] { REQUIRE(task.locked); ++retired; });
 	};
-	REQUIRE(commit() == -ESTALE && !publish && !task.ordinary);
+	REQUIRE(commit() == -ESTALE && !tx.needsPublication() && !task.ordinary);
 	REQUIRE(tx.admit(true, {}, selected, {}) == -ESTALE);
 	REQUIRE(tx.admit(true, session, selected, std::make_shared<ExecPublication>()) == -ESTALE);
 	REQUIRE(tx.admit(true, session, selected, {}) == 0 && !tx.canWait());
@@ -149,8 +148,12 @@ static void transactionControls() {
 	selected->credentialPlan.reset();
 	REQUIRE(commit() == -ESTALE && !task.locked && !task.ordinary && !retired);
 	selected->credentialPlan = 3;
-	REQUIRE(commit() == 0 && publish && retired == 1 && !task.locked);
-	REQUIRE(commit() == -ESTALE && !publish && retired == 1 && task.applied == 1);
+	REQUIRE(commit() == 0 && tx.needsPublication() && retired == 1 && !task.locked);
+	REQUIRE(commit() == -ESTALE && tx.needsPublication() && retired == 1 && task.applied == 1);
+	Task other{&lock};
+	REQUIRE(tx.publishCredentials(&other) == -ESTALE && tx.needsPublication());
+	REQUIRE(tx.publishCredentials(&task) == 0 && !tx.needsPublication());
+	REQUIRE(tx.publishCredentials(&task) == -ESTALE && task.publications == 1 && !other.publications);
 }
 
 static void publicationControls() {
@@ -168,12 +171,11 @@ static void publicationControls() {
 	Lock lock;
 	Task task{&lock};
 	std::lock_guard guard(lock);
-	bool publish = true;
-	REQUIRE(tx.commit(&task, publish, [&] { REQUIRE(task.locked); return -EPERM; },
+	REQUIRE(tx.commit(&task, [&] { REQUIRE(task.locked); return -EPERM; },
 		[] { std::abort(); }) == -EPERM);
-	REQUIRE(!publish && !task.locked && !task.ordinary && !task.applied);
-	REQUIRE(tx.commit(&task, publish, [] { return 0; }, [] { std::abort(); }) == -EOPNOTSUPP);
-	REQUIRE(!publish && !task.locked && !task.ordinary && !task.applied);
+	REQUIRE(!tx.needsPublication() && !task.locked && !task.ordinary && !task.applied);
+	REQUIRE(tx.commit(&task, [] { return 0; }, [] { std::abort(); }) == -EOPNOTSUPP);
+	REQUIRE(!tx.needsPublication() && !task.locked && !task.ordinary && !task.applied);
 }
 
 static void sessionlessSources() {
@@ -210,12 +212,11 @@ static void sessionlessSources() {
 	REQUIRE(tx.admit(false, {}, native, publication, image) == -ESTALE);
 	native->supervisor = supervisor;
 	REQUIRE(tx.admit(false, {}, native, publication, image) == 0);
-	std::lock_guard guard(lock);
-	bool publish = false;
+	std::unique_lock guard(lock);
 	int retired = 0;
-	REQUIRE(tx.commit(&task, publish, [] { return -EPERM; }, [] { std::abort(); }) == -EPERM);
-	REQUIRE(!publish && !task.applied && !task.ordinary);
-	REQUIRE(tx.commit(&task, publish, [&] {
+	REQUIRE(tx.commit(&task, [] { return -EPERM; }, [] { std::abort(); }) == -EPERM);
+	REQUIRE(!tx.needsPublication() && !task.applied && !task.ordinary);
+	REQUIRE(tx.commit(&task, [&] {
 		REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Busy);
 		return 0;
 	}, [&] {
@@ -224,13 +225,24 @@ static void sessionlessSources() {
 	}) == 0);
 	REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Busy);
 	tx.finishPublication();
+	REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Busy);
+	guard.unlock();
+	duringPublication = [&] {
+		REQUIRE(tx.publishCredentials(&task) == -ESTALE);
+		tx.finishPublication();
+		REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Busy);
+	};
+	REQUIRE(tx.publishCredentials(&task) == 0);
+	duringPublication = {};
+	guard.lock();
+	tx.finishPublication();
 	REQUIRE(rival.begin(supervisor, otherImage, otherAttempt) == -ESTALE);
 	REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Accepted);
 	child->finishEnrolled();
 	REQUIRE(image->trySealIdle());
 	tx.finishPublication();
 	REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Sealed);
-	REQUIRE(publish && task.applied == 1 && !task.ordinary && retired == 1);
+	REQUIRE(task.publications == 1 && task.applied == 1 && !task.ordinary && retired == 1);
 }
 
 static void concurrentEnrollment() {

@@ -45,10 +45,9 @@ StartupFilesystem::StartupFilesystem(Filesystem::StartupDirectories directories,
 		if (error) throw std::system_error(-error, std::generic_category(), "Protected startup child already exited");
 	}
 	if (composefsGeneration) {
-		_initialPipes = startupChild->_pipeStreams;
-		_initialNullDevice = startupChild->_nullDevice;
-		_initialImageMemory = startupChild->_imageMemoryCapture;
-		_replacementImageMemory = startupChild->_replacementImageMemoryCapture;
+		_initialResources = std::make_shared<const InitialResources>(InitialResources{
+			startupChild->_pipeStreams, startupChild->_nullDevice,
+			startupChild->_imageMemoryCapture, startupChild->_replacementImageMemoryCapture});
 		// Reuse the consuming typed join. It validates the selected generation
 		// and confinement, retains the one root capability and supplies the
 		// same immutable object/permission core used by path operations.
@@ -75,10 +74,7 @@ StartupFilesystem::StartupFilesystem(StartupFilesystem&& other) noexcept:
 	_identity(std::move(other._identity)),
 	_initialProcess(std::exchange(other._initialProcess, -1)),
 	_initialProcessFD(std::move(other._initialProcessFD)),
-	_initialPipes(std::move(other._initialPipes)),
-	_initialNullDevice(std::move(other._initialNullDevice)),
-	_initialImageMemory(std::move(other._initialImageMemory)),
-	_replacementImageMemory(std::move(other._replacementImageMemory)) {}
+	_initialResources(std::move(other._initialResources)) {}
 
 StartupFilesystem& StartupFilesystem::operator=(StartupFilesystem&& other) noexcept {
 	if (this != &other) {
@@ -91,10 +87,7 @@ StartupFilesystem& StartupFilesystem::operator=(StartupFilesystem&& other) noexc
 		_identity = std::move(other._identity);
 		_initialProcess = std::exchange(other._initialProcess, -1);
 		_initialProcessFD = std::move(other._initialProcessFD);
-		_initialPipes = std::move(other._initialPipes);
-		_initialNullDevice = std::move(other._initialNullDevice);
-		_initialImageMemory = std::move(other._initialImageMemory);
-		_replacementImageMemory = std::move(other._replacementImageMemory);
+		_initialResources = std::move(other._initialResources);
 	}
 	return *this;
 }
@@ -161,7 +154,13 @@ int StartupFilesystem::releaseChild(StartupComposefsChild& child) const {
 		error = protectedGeneration(generation);
 		if (!error) error = generation ? generation->observeRetained() : -ENODATA;
 	} else if (!error) {
-		error = status();
+		// A changed child inventory after Server construction cannot be
+		// released against the earlier snapshot. Check before the ready byte.
+		auto resources = std::atomic_load(&_initialResources);
+		if (!resources || resources->pipes != child._pipeStreams ||
+			resources->nullDevice != child._nullDevice || resources->initial != child._imageMemoryCapture ||
+			resources->replacement != child._replacementImageMemoryCapture) error = -ESTALE;
+		if (!error) error = status();
 	}
 	if (error) {
 		child.retire();

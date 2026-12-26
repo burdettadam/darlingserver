@@ -1848,6 +1848,10 @@ int main(int argc, char** argv) {
 			generationError = -EPERM;
 		if (composefsSelected && !generationError) generationError = DarlingServer::StartupComposefsCoordinator::prepare(
 			std::move(composefsRequest), protectedStartupChild, preparedComposefsGeneration);
+		// The production stream repair source belongs to the waiting child.
+		// Open it only after the coordinator has permanently dropped native IDs.
+		if (composefsSelected && !generationError)
+			generationError = protectedStartupChild.prepareNullDevice();
 	} else {
 		perma_drop_privileges(originalUID, originalGID);
 		prctl(PR_SET_DUMPABLE, 1UL, 0UL, 0UL, 0UL);

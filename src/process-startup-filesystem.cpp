@@ -14,6 +14,7 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 	if (startup._source != StartupFilesystem::Source::Composefs || !startup._identity) return -ENOENT;
 
 	std::shared_ptr<ProcessState> selected;
+	std::shared_ptr<const StartupFilesystem::InitialResources> resources;
 	std::shared_ptr<FD> lifetime;
 	uint64_t threadIdentity = EternalIDInvalid, execSequence = 0, imageSequence = 0, attachmentSequence = 0;
 	BlockingWorkOptions captureOptions;
@@ -37,6 +38,8 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 			// the discovered native main-thread ID as well prevents treating a
 			// supplied namespace TID alone as initial-thread provenance.
 			if (thread->id() != id() || thread->nsid() != nsid()) return -EPERM;
+			resources = std::atomic_load(&startup._initialResources);
+			if (!resources) return -ESTALE;
 		}
 		execSequence = _lastExecAttempt;
 		imageSequence = _execImageSequence;
@@ -70,7 +73,7 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 		// Publish the authored channels with this first attachment, not in a
 		// later observer insertion. Standard slots are installation destinations;
 		// provenance and direction remain properties of retained channel objects.
-		auto pipes = std::atomic_load(&startup._initialPipes);
+		const auto& pipes = resources->pipes;
 		if (pipes) for (size_t index = 0; index < pipes->size(); ++index) {
 			if (!(*pipes)[index]) return -EINVAL;
 			auto& entry = candidate->handles[index];
@@ -81,13 +84,13 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 			entry.nativePipe = (*pipes)[index];
 			entry.nativePipeAccess = index == 0 ? NativePipe::readAccess : NativePipe::writeAccess;
 		}
-		if (auto capture = std::atomic_load(&startup._initialImageMemory)) {
+		if (resources->initial) {
 			if (!lifetime || lifetime->fd() < 0) return -ESRCH;
 			struct CaptureWork {
 				std::shared_ptr<Process> process;
 				std::shared_ptr<Thread> thread;
 				std::shared_ptr<ProcessState> filesystem;
-				std::shared_ptr<InitialImageMemoryCapture> capture;
+				decltype(resources) inventory;
 				std::shared_ptr<FD> lifetime;
 				RetainedImageMemory::CaptureBinding binding;
 				uint64_t threadIdentity = EternalIDInvalid, execSequence = 0;
@@ -117,21 +120,18 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 				work->process = shared_from_this();
 				work->thread = std::move(thread);
 				work->filesystem = std::move(candidate);
-				work->capture = std::move(capture);
+				work->inventory = std::move(resources);
 				work->lifetime = std::move(lifetime);
 				work->binding = {1, id(), eternalID(), imageSequence};
 				work->threadIdentity = threadIdentity;
 				work->execSequence = execSequence;
-				// The candidate already owns each pipe identity. Leave no extra
-				// candidate/channel owners on a stack that suspension may discard.
-				pipes.reset();
 				auto* result = work.get();
 				auto submission = Thread::submitBlocking(std::move(captureOptions),
 					[work = std::move(work), publicationStatus](const BlockingCancellation& cancellation) {
 					auto status = [&] { return publicationStatus(*work, &cancellation); };
 					if ((work->error = status())) return;
 					NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
-					const auto outcome = work->capture->capture(context, work->binding,
+					const auto outcome = work->inventory->initial->capture(context, work->binding,
 						work->lifetime->fd(), work->image);
 					work->error = Process::_nativeWorkStatus(outcome, status());
 				});
@@ -142,6 +142,7 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 				// A current selection preserves its exception before any result is read.
 				auto completed = std::move(submission).completion();
 				if (result->error) return result->error;
+				resources = std::move(result->inventory);
 				thread = std::move(result->thread);
 				candidate = std::move(result->filesystem);
 				imageMemory = std::move(result->image);
@@ -150,7 +151,7 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 			if (!imageMemory) return -EIO;
 			if (int error = startup.initialProcessStatus(id())) return error;
 		}
-		replacementCapture = std::atomic_load(&startup._replacementImageMemory);
+		replacementCapture = resources->replacement;
 		if (replacementCapture) {
 			if (int error = replacementCapture->bindInitial(imageMemory)) return error;
 		}
@@ -158,7 +159,7 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 		// memory capture. It never occupies a pipe slot or authorizes a guest
 		// pathname. The exact first-attachment check below publishes it with
 		// this Process's existing filesystem owner, including across exec.
-		candidate->startupNull = std::atomic_load(&startup._initialNullDevice);
+		candidate->startupNull = resources->nullDevice;
 	}
 
 	{
@@ -182,13 +183,9 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 		_developmentFilesystem = std::move(candidate);
 		_imageMemory = std::move(imageMemory);
 		_replacementImageMemoryCapture = std::move(replacementCapture);
+		// All published owners now refer to the same inventory. Keep our
+		// snapshot alive until both locks have been dropped.
+		std::atomic_store(&startup._initialResources, decltype(resources){});
 	}
-	// After publication, the Process filesystem owns the startup resources.
-	// The atomic snapshot above allows concurrent first check-ins to prepare
-	// safely; their attachment recheck preserves the already-published table.
-	std::atomic_store(&startup._initialPipes, decltype(startup._initialPipes){});
-	std::atomic_store(&startup._initialNullDevice, decltype(startup._initialNullDevice){});
-	std::atomic_store(&startup._initialImageMemory, decltype(startup._initialImageMemory){});
-	std::atomic_store(&startup._replacementImageMemory, decltype(startup._replacementImageMemory){});
 	return 0;
 }

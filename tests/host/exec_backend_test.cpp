@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Exercise the production task credential implementation with a pthread lock.
 #include <darlingserver/duct-tape/task.h>
-#include <darlingserver/exec-credential-backend.hpp>
+#include <darlingserver/exec-transaction.hpp>
 #include <optional>
 #include <cstdlib>
 using namespace DarlingServer;
 const security_token_t KERNEL_SECURITY_TOKEN = {{0, 1}};
 const audit_token_t KERNEL_AUDIT_TOKEN = {{0}};
-extern "C" void dtape_sq_task_tokens_changed(dtape_task_t*) { std::abort(); }
+static dtape_task_t* expected;
+static unsigned notifications;
+extern "C" void dtape_sq_task_tokens_changed(dtape_task_t* task) {
+	if (task != expected || pthread_mutex_trylock(&task->xnu_task.lock) != 0) std::abort();
+	++notifications;
+	pthread_mutex_unlock(&task->xnu_task.lock);
+}
 static void check(bool ok) { if (!ok) std::abort(); }
 
 int main() {
@@ -35,5 +41,41 @@ int main() {
 		check(task.credentials.saved_uid == 12 && task.credentials.saved_gid == 22);
 		check(task.credentials.real_uid == 11 && task.credentials.real_gid == 21);
 	}
+	// Exercise real guest task mutation and token notification. Descriptor
+	// provenance and admission here are controlled test decisions.
+	struct Plan { int verifySourceFlags() const { return 0; } };
+	struct Supervisor {
+		ExecActivation::Gate gate;
+		int verify(const ExecActivation& activation, const std::shared_ptr<const Plan>& plan) const {
+			return activation.owns(gate) && plan ? 0 : -ESTALE;
+		}
+	};
+	struct Prepared : Selection {
+		std::shared_ptr<BlockingCancellationDomain> blockingDomain = std::make_shared<BlockingCancellationDomain>();
+		std::shared_ptr<const Plan> standardPlan = std::make_shared<Plan>();
+		std::shared_ptr<const Supervisor> supervisor = std::make_shared<Supervisor>();
+	};
+	auto prepared = std::make_shared<Prepared>();
+	auto image = std::make_shared<BlockingCancellationDomain>();
+	auto session = std::make_shared<int>(1);
+	{
+		ExecCredentialBackend backend(&task);
+		check(backend.prepare(Metadata{31,41,06755}, dtape_exec_credential_policy_trusted_set_id,
+			prepared->credentialPlan.emplace()) == 0);
+	}
+	ExecTransaction<int, Prepared, Plan> tx;
+	check(tx.admit(true, session, prepared, {}, image) == 0 && tx.verifySources() == 0);
+	check(tx.commit(&task, [] { return -EPERM; }, [] { std::abort(); }) == -EPERM);
+	check(task.credentials.effective_uid == 12 && !tx.needsPublication() && !notifications);
+	check(tx.commit(&task, [] { return 0; }, [] {}) == 0 && tx.needsPublication());
+	check(task.credentials.real_uid == 11 && task.credentials.real_gid == 21 &&
+		task.credentials.effective_uid == 31 && task.credentials.saved_uid == 31 &&
+		task.credentials.effective_gid == 41 && task.credentials.saved_gid == 41 && task.credentials_tainted);
+	check(task.xnu_task.sec_token.val[0] == 31 && task.xnu_task.sec_token.val[1] == 41 &&
+		task.xnu_task.audit_token.val[3] == 11 && task.xnu_task.audit_token.val[4] == 21);
+	expected = &task;
+	check(tx.publishCredentials(&task) == 0 && notifications == 1);
+	check(tx.publishCredentials(&task) == -ESTALE && notifications == 1);
+	tx.finishPublication();
 	check(pthread_mutex_destroy(&task.xnu_task.lock) == 0);
 }

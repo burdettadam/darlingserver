@@ -25,7 +25,6 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 		std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)> task(nullptr, dtape_task_release);
 		std::shared_ptr<const Filesystem::ReadableObject> retiredImage;
 		std::shared_ptr<PreparedExec> retiredSelected;
-		bool publish = false;
 		{
 			std::unique_lock lock(_rwlock);
 			if (_dead || !_dtapeTask) return -ESRCH;
@@ -57,7 +56,7 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 			}
 			dtape_task_retain(_dtapeTask);
 			task.reset(_dtapeTask);
-			const int error = transaction.commit(task.get(), publish, [&] {
+			const int error = transaction.commit(task.get(), [&] {
 				return _execCompletionStatusLocked(attempt);
 			}, [&] {
 				if (retiredFilesystem) _completeDevelopmentFilesystemExecLocked(*retiredFilesystem);
@@ -72,9 +71,9 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 				continue;
 			}
 			if (error) return error;
-			if (publish) {
+			if (transaction.needsPublication()) {
 				lock.unlock();
-				dtape_task_publish_credentials(task.get());
+				if (int result = transaction.publishCredentials(task.get())) return result;
 				lock.lock();
 				if (_dead || _dtapeTask != task.get()) return -ESRCH;
 				if (_activeExecAttempt != attempt || _execReplacementReady) return -ESTALE;
