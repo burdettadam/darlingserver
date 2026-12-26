@@ -73,6 +73,13 @@ caller's absolute deadline, cancellation context and retained caller pidfd.
 It leaves the connection queued. Readiness does not identify a peer or
 supply a launch record.
 
+For comparison with an independent launch record, `SupervisorDescendants::observe`
+takes a caller pidfd and PID plus pinned CLI and server executables. It
+samples the single-threaded CLI, server and waiting child before enrollment.
+It retains both descendant pidfds on success. Missing procfs children data,
+multiple children or identity mismatches fail the observation. These samples
+cannot establish continuous ancestry or supply an authorized launch record.
+
 Use `acceptEnrollment` on a dedicated listener, or `enroll` with
 an already accepted connection. Both paths share one deadline capped at
 15 seconds. Cancellation, timeout and refusal consume the record. Serialize

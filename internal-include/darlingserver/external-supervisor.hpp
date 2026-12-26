@@ -6,6 +6,15 @@
 #include <darlingserver/supervisor-standard-protocol.hpp>
 
 namespace DarlingServer {
+// A point-in-time observation for comparing with independent launch records.
+// Never derive authorization, credentials or a manifest from this snapshot.
+struct SupervisorDescendants {
+	pid_t server = -1, child = -1;
+	FD serverPin, childPin;
+	static int observe(int callerPin, pid_t caller, int callerImage, int serverImage,
+		SupervisorDescendants& output);
+};
+
 // Construct only from the supervisor's independent, single-use launch record.
 // Never derive these fields from a request. The launcher and child lifetimes
 // remain pinned for the entire session. Enrollment confers no guest authority.

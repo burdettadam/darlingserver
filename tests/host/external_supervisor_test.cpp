@@ -245,9 +245,68 @@ static int listenerExchange(pid_t child) {
 	return 0;
 }
 
+static void observeDescendants() {
+	auto caller = pin(getpid()), image = serverImage();
+	SupervisorDescendants result;
+	auto observe = [&](int cli, int server) {
+		return SupervisorDescendants::observe(caller.fd(), getpid(), cli, server, result);
+	};
+	check(observe(image.fd(), image.fd()) == -ECHILD);
+	int ready[2], stop[2];
+	check(!pipe2(ready, O_CLOEXEC) && !pipe2(stop, O_CLOEXEC));
+	auto server = fork();
+	check(server >= 0);
+	if (!server) {
+		close(stop[1]);
+		auto child = fork();
+		check(child >= 0);
+		if (!child) {
+			char byte;
+			check(read(stop[0], &byte, 1) == 0);
+			_exit(0);
+		}
+		check(write(ready[1], &child, sizeof(child)) == sizeof(child));
+		reap(child);
+		_exit(0);
+	}
+	close(ready[1]);
+	close(stop[0]);
+	pid_t child;
+	check(read(ready[0], &child, sizeof(child)) == sizeof(child));
+	close(ready[0]);
+	FD wrong(open("/bin/sh", O_PATH | O_CLOEXEC));
+	check(observe(wrong.fd(), image.fd()) == -ESTALE);
+	check(observe(image.fd(), wrong.fd()) == -ESTALE);
+	auto sibling = fork();
+	check(sibling >= 0);
+	if (!sibling) _exit(0);
+	check(observe(image.fd(), image.fd()) == -EPROTO);
+	reap(sibling);
+	check(result.serverPin.fd() < 0 && result.childPin.fd() < 0);
+	check(!observe(image.fd(), image.fd()));
+	check(result.server == server && result.child == child);
+	check(!ExecNativeObservers::matchProcessPins(result.childPin.fd(), pin(child).fd(), child));
+	check(observe(image.fd(), image.fd()) == -EBUSY);
+	close(stop[1]);
+	reap(server);
+	check(processLifetimeStatus(result.serverPin.fd()) == -ESRCH);
+	check(processLifetimeStatus(result.childPin.fd()) == -ESRCH);
+}
+
 int main(int argc, char** argv) {
 	check(argc == 1 || (argc == 2 && !std::strcmp(argv[1], "--listener")));
 	alarm(15);
+	if (argc == 1) {
+		// The test runner itself may be PID 1 or have unrelated children.
+		auto fixture = fork();
+		check(fixture >= 0);
+		if (!fixture) {
+			alarm(10);
+			observeDescendants();
+			_exit(0);
+		}
+		reap(fixture);
+	}
 	int gate[2];
 	check(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, gate));
 	auto child = fork();
