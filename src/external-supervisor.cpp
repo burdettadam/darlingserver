@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/external-supervisor.hpp>
+#include <cstdio>
+#include <sys/stat.h>
 #include <darlingserver/exec-native-observers.hpp>
 #include <darlingserver/native-standard-inspection.hpp>
 #include <darlingserver/native-standard-metadata.hpp>
@@ -11,6 +13,24 @@ int ExternalSupervisor::validateLaunch() const {
 	if (!validEnrollment(_expected) ||
 		_launcher.pid <= 0 || _launcher.pid == _expected.nativeProcess ||
 		_launcher.pid == getpid() || _expected.nativeProcess == getpid()) return -EINVAL;
+	return 0;
+}
+
+// Until the launcher releases its waiting child, both must still be
+// running the executable pinned independently by the service. These are
+// rejection checks only. A pidfd continues to refer to a task across exec.
+int ExternalSupervisor::checkServerImages() const {
+	struct stat expected{};
+	if (fstat(_serverImage.fd(), &expected)) return -errno;
+	if (!S_ISREG(expected.st_mode)) return -EINVAL;
+	for (pid_t pid : {_launcher.pid, _expected.nativeProcess}) {
+		char path[64];
+		int size = std::snprintf(path, sizeof(path), "/proc/%d/exe", pid);
+		if (size <= 0 || static_cast<size_t>(size) >= sizeof(path)) return -EOVERFLOW;
+		struct stat current{};
+		if (stat(path, &current)) return -errno;
+		if (current.st_dev != expected.st_dev || current.st_ino != expected.st_ino) return -ESTALE;
+	}
 	return 0;
 }
 
@@ -89,6 +109,7 @@ int ExternalSupervisor::enroll(FD connection, const NativeWorkContext& context) 
 	ExecNativeObservers::PairObservation evidence;
 	if (int error = evidence.begin(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess,
 		ExecNativeObservers::ThreadPolicy::Single)) return error;
+	if (int error = checkServerImages()) return error;
 	int socket = connection.fd();
 	if (int error = validateCaptureChannel(socket, _launcher)) return error;
 	SupervisorEnrollment request{};
@@ -111,7 +132,10 @@ int ExternalSupervisor::enroll(FD connection, const NativeWorkContext& context) 
 		int enable = 1;
 		if (setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable))) return -errno;
 	}
-	if (int error = sendReply(socket, budget, [&] { return evidence.recheck(); }, [&] {
+	if (int error = sendReply(socket, budget, [&] {
+		if (int error = checkServerImages()) return error;
+		return evidence.recheck();
+	}, [&] {
 		return sendSupervisorPacket(socket, &request, sizeof(request), channels, 2);
 	})) return error;
 	_initial = std::move(local[0]);

@@ -12,18 +12,20 @@ namespace DarlingServer {
 class ExternalSupervisor final {
 	const ucred _launcher;
 	const SupervisorEnrollment _expected;
-	FD _parent, _child, _initial, _replacement;
+	FD _parent, _child, _serverImage, _initial, _replacement;
 	bool _spent = false;
 	SupervisorStandardProtocol::Binding _last{};
 	int retire(int error);
 	int validateLaunch() const;
+	int checkServerImages() const;
 	template<class Read>
 	int awaitInput(int fd, const NativeWorkContext& budget, Read read) const;
 	template<class Validate, class Send>
 	int sendReply(int fd, const NativeWorkContext& budget, Validate validate, Send send) const;
 public:
-	ExternalSupervisor(ucred launcher, SupervisorEnrollment expected, FD parent, FD child):
-		_launcher(launcher), _expected(expected), _parent(std::move(parent)), _child(std::move(child)) {}
+	ExternalSupervisor(ucred launcher, SupervisorEnrollment expected, FD parent, FD child, FD serverImage):
+		_launcher(launcher), _expected(expected), _parent(std::move(parent)), _child(std::move(child)),
+		_serverImage(std::move(serverImage)) {}
 	ExternalSupervisor(const ExternalSupervisor&) = delete;
 	ExternalSupervisor& operator=(const ExternalSupervisor&) = delete;
 	int status() const;

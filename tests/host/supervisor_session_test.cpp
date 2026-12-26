@@ -319,7 +319,8 @@ static void run(Case scenario) {
 	pid_t child = -1;
 	const ucred sender{server, getuid(), getgid()};
 	check(!receiveSupervisorPacket(fixture.fd(), sender, &child, sizeof(child), 1, control, extra));
-	ExternalSupervisor service(sender, {4, child, {0x49}}, pin(server), pin(child));
+	ExternalSupervisor service(sender, {4, child, {0x49}}, pin(server), pin(child),
+		FD(open("/proc/self/exe", O_PATH | O_CLOEXEC)));
 	const auto admit = binding(child, dserver_exec_startup_admit);
 	IssueRecord record;
 	record.expected = admit;

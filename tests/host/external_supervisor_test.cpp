@@ -44,10 +44,13 @@ static FD pin(pid_t pid) {
 	check(result.fd() >= 0);
 	return result;
 }
-enum class Case { Valid, WrongManifest, WrongLauncher, WrongChild, WrongLifetime, MissingCredentials,
+static FD serverImage() {
+	return FD(open("/proc/self/exe", O_PATH | O_CLOEXEC));
+}
+enum class Case { Valid, MissingImage, WrongImage, ChangedImage, WrongManifest, WrongLauncher, WrongChild, WrongLifetime, MissingCredentials,
 	Cancelled, CancelBeforeRetry, TimedOut, NotListening };
 
-static void exchange(pid_t child, Case mode) {
+static void exchange(pid_t child, Case mode, int gate = -1) {
 	const ucred launcher{getpid(), getuid(), getgid()};
 	auto parent = pin(launcher.pid);
 	auto subject = pin(child);
@@ -70,11 +73,27 @@ static void exchange(pid_t child, Case mode) {
 		if (mode == Case::WrongManifest) expected.manifest[0]++;
 		if (mode == Case::WrongLauncher) peer.uid++;
 		if (mode == Case::WrongChild) subject = pin(launcher.pid);
-		ExternalSupervisor session(peer, expected, std::move(parent), std::move(subject));
+		FD image = mode == Case::MissingImage ? FD() :
+			mode == Case::WrongImage ? FD(open("/bin/sh", O_PATH | O_CLOEXEC)) : serverImage();
+		ExternalSupervisor session(peer, expected, std::move(parent), std::move(subject), std::move(image));
 		check(session.runtimeStatus() == -ENOTCONN);
 		NativeWorkContext context;
 		if (mode == Case::TimedOut) context = context.withDeadline(NativeWorkContext::Clock::now());
 		if (mode == Case::Cancelled) context = NativeWorkContext([] { return true; });
+		bool replaced = false;
+		if (mode == Case::ChangedImage) {
+			// Change only the child's executable after the request has been
+			// received. Its PID, parent, and the transferred pidfd stay valid.
+			receiveAttempts = 0;
+			context = NativeWorkContext([&] {
+				if (!receiveAttempts || replaced) return false;
+				char ready;
+				check(write(gate, "x", 1) == 1);
+				check(read(gate, &ready, 1) == 1 && ready == 'r');
+				replaced = true;
+				return false;
+			});
+		}
 		if (mode == Case::CancelBeforeRetry) {
 			// A queued request remains readable after the injected EAGAIN.
 			// Cancellation must win before another receive takes the process pin.
@@ -86,6 +105,7 @@ static void exchange(pid_t child, Case mode) {
 		int result = mode == Case::NotListening ? session.acceptEnrollment(client.fd(), context) :
 			session.enroll(std::move(client), context);
 		check(session.enroll(FD()) == -EALREADY);
+		check(replaced == (mode == Case::ChangedImage));
 		if (mode == Case::CancelBeforeRetry) check(receiveAttempts == 1 && !retryReceive);
 		if (mode == Case::Valid) {
 			check(!result && !session.status() && !session.runtimeStatus());
@@ -96,6 +116,7 @@ static void exchange(pid_t child, Case mode) {
 			check(result == (mode == Case::WrongLauncher ? -EPERM :
 				(mode == Case::Cancelled || mode == Case::CancelBeforeRetry) ? -ECANCELED :
 				mode == Case::TimedOut ? -ETIMEDOUT :
+				mode == Case::MissingImage ? -EBADF :
 				(mode == Case::MissingCredentials || mode == Case::NotListening) ? -EPROTO : -ESTALE));
 			check(session.status() == -ENOTCONN && session.runtimeStatus() == -ENOTCONN);
 			check(session.initial() < 0 && session.replacement() < 0);
@@ -107,7 +128,7 @@ static void exchange(pid_t child, Case mode) {
 	auto expected = offer;
 	int descriptor = mode == Case::WrongLifetime ? parent.fd() : subject.fd();
 	// Early identity and cancellation refusals can close the socket before a send.
-	if (mode == Case::Valid || mode == Case::WrongManifest || mode == Case::WrongLifetime ||
+	if (mode == Case::Valid || mode == Case::ChangedImage || mode == Case::WrongManifest || mode == Case::WrongLifetime ||
 		mode == Case::MissingCredentials || mode == Case::CancelBeforeRetry)
 		check(!sendSupervisorPacket(control.fd(), &offer, sizeof(offer), &descriptor, 1));
 	offer = {};
@@ -177,12 +198,12 @@ static int listenerExchange(pid_t child) {
 		check(refused.fd() < 0 && fcntl(listener.fd(), F_GETFD) == FD_CLOEXEC);
 		FD connection;
 		check(SupervisorEndpoint::acceptReady(listener.fd(), connection) == -EAGAIN);
-		ExternalSupervisor timed(launcher, request, pin(launcher.pid), pin(child));
+		ExternalSupervisor timed(launcher, request, pin(launcher.pid), pin(child), serverImage());
 		const auto expired = NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now());
 		check(timed.acceptEnrollment(listener.fd(), expired) == -ETIMEDOUT);
 		check(timed.initial() < 0 && timed.replacement() < 0 && timed.status() == -ENOTCONN);
 		check(write(ready[1], ".", 1) == 1);
-		ExternalSupervisor session(launcher, request, std::move(parent), std::move(subject));
+		ExternalSupervisor session(launcher, request, std::move(parent), std::move(subject), serverImage());
 		interruptAccept = retryReceive = true;
 		check(!session.acceptEnrollment(listener.fd()));
 		check(!interruptAccept && !retryReceive);
@@ -214,13 +235,19 @@ int main(int argc, char** argv) {
 	check(argc == 1 || (argc == 2 && !std::strcmp(argv[1], "--listener")));
 	alarm(15);
 	int gate[2];
-	check(!pipe2(gate, O_CLOEXEC));
+	check(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, gate));
 	auto child = fork();
 	check(child >= 0);
 	if (!child) {
 		close(gate[1]);
 		char byte;
-		_exit(read(gate[0], &byte, 1) == 0 ? 0 : 1);
+		const auto count = read(gate[0], &byte, 1);
+		if (!count) _exit(0);
+		check(count == 1 && byte == 'x');
+		check(dup2(gate[0], STDIN_FILENO) == STDIN_FILENO);
+		check(dup2(gate[0], STDOUT_FILENO) == STDOUT_FILENO);
+		execl("/bin/sh", "sh", "-c", "printf r; read -r unused || exit 0", nullptr);
+		_exit(1);
 	}
 	close(gate[0]);
 	auto lifetime = pin(child);
@@ -229,9 +256,10 @@ int main(int argc, char** argv) {
 	if (argc == 2) result = listenerExchange(child);
 	else {
 		endpointRefusals();
-		for (auto mode : {Case::Valid, Case::WrongManifest, Case::WrongLauncher,
+		for (auto mode : {Case::Valid, Case::MissingImage, Case::WrongImage, Case::WrongManifest, Case::WrongLauncher,
 			Case::WrongChild, Case::WrongLifetime, Case::MissingCredentials, Case::Cancelled,
 			Case::CancelBeforeRetry, Case::TimedOut, Case::NotListening}) exchange(child, mode);
+		exchange(child, Case::ChangedImage, gate[1]);
 	}
 	close(gate[1]);
 	reap(child);

@@ -49,7 +49,15 @@ nonforcing memory policy, protected guest startup, and real sudo and PAM checks.
 The `dserver_external_supervisor` library implements enrollment and replies
 for the three standard descriptors. Construct one `ExternalSupervisor` per
 independent launch record, with previously recorded launcher credentials,
-child PID, manifest, and retained pidfds for both processes.
+child PID, manifest, retained pidfds for both processes and an owned file
+descriptor for the installed darlingserver executable. The service pins
+the executable from its trusted installation before launch. Never obtain
+the expected image from the request or the running tasks.
+
+Enrollment compares both live executable identities with the installation
+pin before reading the request and before each reply attempt. These checks
+can reject mismatches but cannot prove continuous identity or authorize a
+launch. They end at enrollment because the waiting child then runs launchd.
 
 The service can call `SupervisorEndpoint::listenAt` with a pinned native
 `/run/darling` directory and the independently configured launcher group.
