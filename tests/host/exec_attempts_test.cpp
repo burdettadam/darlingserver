@@ -250,6 +250,10 @@ static Log processLog;
 static Log threadLog;
 #endif
 
+#ifdef EXEC_SPAWN_OPTIONS_INC
+using dtape_spawn_port_actions_t = int;
+static void dtape_spawn_port_actions_destroy(int* actions) { if (actions) ++*actions; }
+#endif
 namespace DarlingServer {
 using EternalID = uint64_t;
 static constexpr EternalID EternalIDInvalid = std::numeric_limits<EternalID>::max();
@@ -441,6 +445,18 @@ struct IOSurfaceRegistry {
 };
 struct Process: std::enable_shared_from_this<Process> {
     using ExecAttemptID = uint64_t;
+#ifdef EXEC_SPAWN_OPTIONS_INC
+#include EXEC_SPAWN_OPTIONS_INC
+    std::optional<SpawnExecOptions> _execSpawnOptions;
+    uint64_t _execGeneration = 0, _execSpawnAttempt = 0;
+    unsigned _nativeExecsInFlight = 0;
+    bool _spawnPortsEligible = false;
+    dtape_spawn_port_actions_t* _discardSpawnExecOptionsLocked();
+    bool bindSpawnExecAttempt(uint64_t, ExecAttemptID);
+    std::optional<uint64_t> noteSpawnExecCheckout(bool, std::optional<SpawnExecOptions>);
+    void noteSpawnExecFailed(uint64_t, bool);
+    void cancelSpawnExec(uint64_t);
+#endif
 #if EXEC_AUTHORITY_EXECUTABLE
     using ExecSource = const Filesystem::ReadableObject;
 #else
@@ -547,7 +563,7 @@ struct Process: std::enable_shared_from_this<Process> {
     std::unordered_set<ExecAttemptID> _pendingExecAttempts;
 #endif
     std::vector<uint32_t> _groups = {1001, 20};
-    unsigned int _execsInFlight = 0; // Historical body adapter only.
+    unsigned int _execsInFlight = 0;
     unsigned execNotifications = 0, exitNotifications = 0;
     std::atomic<unsigned> forkNotifications{0};
 #if EXEC_PROTOCOL
@@ -649,6 +665,7 @@ struct Server {
         if (failRegistration) throw std::system_error(EPERM, std::generic_category());
         monitors.push_back(std::move(monitor));
     }
+    void retireMonitor(std::shared_ptr<Monitor> monitor) { removeMonitor(std::move(monitor)); }
     void removeMonitor(std::shared_ptr<Monitor> monitor) {
         monitors.erase(std::remove(monitors.begin(), monitors.end(), monitor), monitors.end());
     }
@@ -1153,6 +1170,36 @@ static void monitorSetupAndExit() {
     Fixture fixture;
     Process::ExecAttemptID prior = 0;
     begin(*fixture.process, prior);
+#ifdef EXEC_SPAWN_OPTIONS_INC
+    auto& server = Server::sharedInstance();
+    for (int failure : {ENOMEM, EPERM, ESTALE, 0}) {
+        Process::ExecAttemptID attempt = 0;
+        CHECK(!begin(*fixture.process, attempt), "prepare independent spawn checkout");
+        if (failure == ESTALE) cancel(*fixture.process, attempt);
+        int fds[2], destroyed = 0;
+        if (pipe2(fds, O_CLOEXEC)) std::abort();
+        FD writer(fds[1]);
+        SpawnPorts actions(&destroyed, dtape_spawn_port_actions_destroy);
+        Process::SpawnExecOptions options;
+        options.portActions = actions.get();
+        options.launchRequirement = {1, 2};
+        uint64_t generation = 0;
+        failMonitorConstruction = failure == ENOMEM;
+        server.failRegistration = failure == EPERM;
+        int code = watchExecCheckout(fixture.process, fds[0], attempt, std::move(options), generation, actions);
+        server.failRegistration = failMonitorConstruction = false;
+        CHECK(code == -failure && fds[0] == -1 && !actions, "spawn transfers the listener and actions once");
+        if (!failure) {
+            CHECK(server.monitors.size() == 1 && !destroyed && fixture.process->_execSpawnAttempt == attempt,
+                "retry binds a fresh spawn attempt");
+            fixture.process->cancelSpawnExec(generation);
+            server.removeMonitor(server.monitors.front());
+        }
+        CHECK(server.monitors.empty() && destroyed == 1 && !fixture.process->_execSpawnOptions &&
+            !fixture.process->_execsInFlight && pending(*fixture.process) == 1,
+            "spawn rollback preserves unrelated attempts and releases actions before writer close");
+    }
+#endif
     failMonitorConstruction = true;
     try { Attempt attempt(fixture); CHECK(false, "construction fault is reached"); }
     catch (const std::bad_alloc&) {}

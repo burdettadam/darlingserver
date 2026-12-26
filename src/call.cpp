@@ -984,63 +984,63 @@ void Call::ForkWait::processCall() {
 
 using SpawnPorts = std::unique_ptr<dtape_spawn_port_actions_t, decltype(&dtape_spawn_port_actions_destroy)>;
 
+// Both spawn RPCs have already prepared an exact Mach-O attempt. Keep
+// allocation and registration inside one rollback boundary until binding.
 static int watchExecCheckout(const std::shared_ptr<DarlingServer::Process>& process, int& pipe,
-		bool managed, std::optional<DarlingServer::Process::SpawnExecOptions> options,
-		uint64_t& generation, SpawnPorts* actions = nullptr) {
+		DarlingServer::Process::ExecAttemptID attempt, DarlingServer::Process::SpawnExecOptions&& options,
+		uint64_t& generation, SpawnPorts& actions) {
 	using namespace DarlingServer;
 
-	int flags = fcntl(pipe, F_GETFL);
-	if (flags < 0 || fcntl(pipe, F_SETFL, flags | O_NONBLOCK) < 0) {
-		return -errno;
-	}
+	std::optional<uint64_t> checkout;
+	std::shared_ptr<Monitor> monitor;
+	auto install = [&]() -> int {
+		int flags = fcntl(pipe, F_GETFL);
+		if (flags < 0 || fcntl(pipe, F_SETFL, flags | O_NONBLOCK) < 0) return -errno;
 
-	auto fd = std::make_shared<FD>(pipe);
-	pipe = -1;
-	auto checkout = process->noteSpawnExecCheckout(managed, options);
-	if (!checkout) {
-		return -EBUSY;
-	}
-	generation = *checkout;
-	if (actions) {
-		actions->release(); // The checkout owns the prepared actions until commit or cancellation.
-	}
+		auto fd = std::make_shared<FD>(pipe);
+		pipe = -1;
+		checkout = process->noteSpawnExecCheckout(true, std::move(options));
+		if (!checkout) return -EBUSY;
+		actions.release(); // The checkout now owns the prepared port actions.
+		generation = *checkout;
 
-	// Record checkout before replying, so the new image can check in before the
-	// monitor handles the old image's exec pipe.
-	std::weak_ptr<Process> weakProcess = process;
-	auto onHangUp = [fd, weakProcess, managed, generation](std::shared_ptr<Monitor> monitor, Monitor::Event) {
-		Server::sharedInstance().removeMonitor(monitor);
-		auto process = weakProcess.lock();
-		if (!process) {
-			return;
-		}
+		// A successful replacement can check in before the hangup callback.
+		std::weak_ptr<Process> weakProcess = process;
+		auto onHangUp = [fd, weakProcess, generation](std::shared_ptr<Monitor> monitor, Monitor::Event) {
+			Server::sharedInstance().removeMonitor(monitor);
+			auto process = weakProcess.lock();
+			if (!process) return;
 
-		char failure;
-		int result = read(fd->fd(), &failure, sizeof(failure));
-		if (result < 0) {
-			throw std::system_error(errno, std::generic_category(), "Failed to read from exec listener pipe");
-		}
-		if (result > 0) {
-			process->noteSpawnExecFailed(generation, managed);
-		} else if (!managed) {
-			process->notifyDead();
-		}
+			char failure;
+			ssize_t result;
+			do { result = read(fd->fd(), &failure, sizeof(failure)); } while (result < 0 && errno == EINTR);
+			if (result < 0) {
+				throw std::system_error(errno, std::generic_category(), "Failed to read from exec listener pipe");
+			}
+			if (result > 0) process->noteSpawnExecFailed(generation, true);
+		};
+		monitor = std::make_shared<Monitor>(fd, Monitor::Event::HangUp, false, true, onHangUp);
+		Server::sharedInstance().addMonitor(monitor);
+		return process->bindSpawnExecAttempt(generation, attempt) ? 0 : -ESTALE;
 	};
-	int error = 0;
+
+	int error;
 	try {
-		Server::sharedInstance().addMonitor(std::make_shared<Monitor>(
-			fd, Monitor::Event::HangUp, false, true, onHangUp));
+		error = install();
 	} catch (const std::system_error& failure) {
-		error = failure.code().value();
+		error = -failure.code().value();
 	} catch (const std::bad_alloc&) {
-		error = ENOMEM;
+		error = -ENOMEM;
 	} catch (const std::length_error&) {
-		error = ENOMEM;
+		error = -ENOMEM;
 	}
-	if (error != 0) {
-		process->noteSpawnExecFailed(generation, managed);
+	if (error) {
+		// A failed bind must not wait for the remote writer to close.
+		if (monitor) Server::sharedInstance().retireMonitor(std::move(monitor));
+		if (checkout) process->cancelSpawnExec(*checkout);
+		process->noteExecFailed(attempt);
 	}
-	return -error;
+	return error;
 }
 
 void DarlingServer::Call::SpawnExecCheckout::processCall() {
@@ -1089,13 +1089,7 @@ void DarlingServer::Call::SpawnExecCheckout::processCall() {
 		int code = process->noteSelectedExecCheckout(attempt);
 		if (code != 0) return code;
 		identity = process->eternalID();
-		code = watchExecCheckout(process, _body.exec_listener_pipe, true, options, generation, &actions);
-		if (code != 0) process->noteExecFailed(attempt);
-		if (code == 0 && !process->bindSpawnExecAttempt(generation, attempt)) {
-			process->cancelSpawnExec(generation);
-			process->noteExecFailed(attempt);
-			code = -ESTALE;
-		}
+		code = watchExecCheckout(process, _body.exec_listener_pipe, attempt, std::move(options), generation, actions);
 		if (code == 0) {
 			std::unique_lock lock(thread->_rwlock);
 			actions.reset(thread->_takeSpawnPortsLocked());
@@ -1153,13 +1147,7 @@ void DarlingServer::Call::SelectedSpawnExecCheckout::processCall() {
 		int code = process->noteSelectedExecCheckout(attempt, _body.image_fd, thread.get());
 		if (code != 0) return code;
 		identity = process->eternalID();
-		code = watchExecCheckout(process, _body.exec_listener_pipe, true, options, generation, &actions);
-		if (code != 0) process->noteExecFailed(attempt);
-		if (code == 0 && !process->bindSpawnExecAttempt(generation, attempt)) {
-			process->cancelSpawnExec(generation);
-			process->noteExecFailed(attempt);
-			code = -ESTALE;
-		}
+		code = watchExecCheckout(process, _body.exec_listener_pipe, attempt, std::move(options), generation, actions);
 		if (code == 0) {
 			std::unique_lock lock(thread->_rwlock);
 			actions.reset(thread->_takeSpawnPortsLocked());

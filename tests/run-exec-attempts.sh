@@ -109,6 +109,17 @@ set -- -DEXEC_CANCEL_PROTOCOL="$cancel_protocol" -std=c++17 -g -O1 -Wall -Wextra
     -DEXEC_IMAGE_PROTOCOL="$image_protocol" -DEXEC_READABLE_OBJECT="$readable_object" \
     -DEXEC_MANAGED_CHECKOUT="$managed_checkout" -DEXEC_AUTHORITY_EXECUTABLE="$authority_executable" \
     -DEXEC_SELECTED_CHECKOUT_RENAMED="$renamed_checkout"
+# Keep historical comparisons on their original spawn interfaces.
+if [ "$source_root" = "$root" ]; then
+    sed -n '/struct SpawnExecOptions {/,/^[[:space:]]*};/p' \
+        "$root/internal-include/darlingserver/process.hpp" > "$work/spawn-options.inc"
+    for method in _discardSpawnExecOptionsLocked bindSpawnExecAttempt noteSpawnExecCheckout noteSpawnExecFailed cancelSpawnExec; do
+        sh "$root/tests/host/extract-static.sh" "$process_source" "DarlingServer::Process::$method" >> "$work/process.inc"
+    done
+    grep '^using SpawnPorts =' "$root/src/call.cpp" >> "$work/checkout.inc"
+    sh "$root/tests/host/extract-static.sh" "$root/src/call.cpp" watchExecCheckout >> "$work/checkout.inc"
+    set -- "$@" -DEXEC_SPAWN_OPTIONS_INC=\""$work/spawn-options.inc"\"
+fi
 # Historical comparison sources can predate the shared fork check-in predicate.
 header="$source_root/internal-include/darlingserver/process.hpp"
 if [ "$source_root" = "$root" ] || grep -q 'bool _execForkCheckinCompleteLocked(' "$header"; then

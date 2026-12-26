@@ -139,11 +139,11 @@ std::optional<uint64_t> DarlingServer::Process::noteSpawnExecCheckout(bool manag
 	if (_dead || _execSpawnOptions || (options && (!managed || _execsInFlight || _nativeExecsInFlight))) {
 		return std::nullopt;
 	}
+	processLog.info() << "Process " << id() << " (" << nsid() << ") is now pending replacement" << processLog.endLog;
 	if (options) {
 		++_execGeneration;
-		_execSpawnOptions = options;
+		_execSpawnOptions = std::move(options);
 	}
-	processLog.info() << "Process " << id() << " (" << nsid() << ") is now pending replacement" << processLog.endLog;
 
 	_spawnPortsEligible = false;
 	++(managed ? _execsInFlight : _nativeExecsInFlight);
