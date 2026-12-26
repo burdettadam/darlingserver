@@ -14,7 +14,7 @@ using namespace DarlingServer;
 using Protocol = SupervisorStandardProtocol;
 using Mode = ExternalSupervisor::StandardMode;
 enum class Case {
-	Normal, WrongAttempt, WrongPhase, ExtraRight, Replay, ConfirmFirst, Exited, UnknownMode,
+	Normal, WrongAttempt, WrongPhase, ExtraRight, Replay, ConfirmFirst, Exited, Retired, UnknownMode,
 	Reopen, StatusFlags, Cloexec, Close, Open, WrongConfirm, NewWorker, Cancel, Timeout, Observe,
 	Repair, Substitute, MissingIssue, MissingAuthority, RepairFlags, RepairCloexec, Inherited, RepairCancel
 };
@@ -255,6 +255,12 @@ static void launcher(int fixture, const ucred& supervisor, Case scenario, int is
 		check(!Protocol::encode(binding(child, confirm ? dserver_exec_startup_confirm : dserver_exec_startup_admit,
 			changed ? 8 : 7), request));
 		check(!sendSupervisorPacket(second.fd(), &request, sizeof(request), &descriptor, scenario == Case::ExtraRight));
+		if (scenario == Case::Retired) {
+			// Leave a valid Admit queued and both processes alive. The read
+			// half stays open so an incorrect reply would still be observable.
+			check(!shutdown(second.fd(), SHUT_WR));
+			check(write(fixture, ".", 1) == 1);
+		}
 	}
 	if (scenario != Case::Normal && scenario != Case::Observe && scenario != Case::Repair) {
 		char byte;
@@ -331,6 +337,8 @@ static void run(Case scenario) {
 	check(service.respondStandards(admit, Mode::PreserveExisting) == -EAGAIN);
 	check(write(fixture.fd(), ".", 1) == 1);
 	ready(service.replacement());
+	if (scenario == Case::Retired) ready(fixture.fd());
+	const int retiredStatus = scenario == Case::Retired ? service.status() : 0;
 	if (scenario == Case::Replay) {
 		check(!service.respondStandards(admit, Mode::ObserveOnly));
 		ready(service.replacement());
@@ -372,6 +380,7 @@ static void run(Case scenario) {
 			case Case::Inherited: case Case::Substitute: case Case::RepairFlags: case Case::RepairCloexec:
 				check(result == -ESTALE); break;
 			case Case::Exited: check(result == -ESRCH); break;
+			case Case::Retired: check(result == -EPIPE && retiredStatus == -EPIPE); break;
 			case Case::UnknownMode: check(result == -EOPNOTSUPP); break;
 			case Case::Cancel: case Case::RepairCancel: check(result == -ECANCELED); break;
 			case Case::Timeout: check(result == -ETIMEDOUT); break;
@@ -398,7 +407,7 @@ int main(int argc, char** argv) {
 	}
 	check(argc == 1);
 	for (auto scenario : {Case::Normal, Case::WrongAttempt, Case::WrongPhase, Case::ExtraRight,
-		Case::Replay, Case::ConfirmFirst, Case::Exited, Case::UnknownMode, Case::Reopen,
+		Case::Replay, Case::ConfirmFirst, Case::Exited, Case::Retired, Case::UnknownMode, Case::Reopen,
 		Case::StatusFlags, Case::Cloexec, Case::Close, Case::Open, Case::WrongConfirm,
 		Case::NewWorker, Case::Cancel, Case::Timeout, Case::Observe, Case::Repair,
 		Case::Substitute, Case::MissingIssue, Case::MissingAuthority, Case::RepairFlags,

@@ -40,6 +40,17 @@ inline int supervisorStatus(int lifetime) noexcept {
 	return error == -ESRCH ? -EPIPE : error;
 }
 
+// A live process can retire a stream with a final packet still queued.
+// Observe shutdown without consuming that packet or any attached rights.
+inline int channelShutdownStatus(int channel, int other = -1) noexcept {
+	if (channel < 0 || other < -1) return -EINVAL;
+	pollfd channels[]{{channel, POLLRDHUP, 0}, {other, POLLRDHUP, 0}};
+	int ready;
+	do { ready = poll(channels, other < 0 ? 1 : 2, 0); } while (ready < 0 && errno == EINTR);
+	if (ready < 0) return -errno;
+	return ready ? -EPIPE : 0;
+}
+
 inline int channelPairStatus(int initial, int replacement,
 	const struct ucred& supervisor, int parent = -1) {
 	if (initial < 0 || replacement < 0 || parent < -1 || initial == replacement) return -EINVAL;
@@ -66,11 +77,7 @@ inline int channelPairStatus(int initial, int replacement,
 	// A live supervisor can retire a session without exiting. Check both
 	// reply paths without consuming data. The enrollment control connection
 	// itself may already have closed after handing off the two endpoints.
-	pollfd channels[]{{initial, POLLRDHUP, 0}, {replacement, POLLRDHUP, 0}};
-	int ready;
-	do { ready = poll(channels, 2, 0); } while (ready < 0 && errno == EINTR);
-	if (ready < 0) return -errno;
-	return ready ? -EPIPE : 0;
+	return channelShutdownStatus(initial, replacement);
 }
 
 inline int prepareChannelPair(int initial, int replacement,

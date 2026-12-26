@@ -20,6 +20,7 @@ int ExternalSupervisor::status() const {
 		return ExecNativeObservers::inspectLaunch(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess);
 	}
 	if (_replacement.fd() < 0) return -ENOTCONN;
+	if (int error = SupervisorTransport::channelShutdownStatus(_replacement.fd())) return error;
 	return ExecNativeObservers::inspectSession(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess);
 }
 
@@ -160,6 +161,7 @@ struct StandardSample {
 };
 
 int receiveRequest(int channel, const ucred& launcher, const Protocol::Binding& binding) {
+	if (int error = SupervisorTransport::channelShutdownStatus(channel)) return error;
 	Protocol::Request expected{}, packet{};
 	if (int error = Protocol::encode(binding, expected)) return error;
 	FD first, second;
@@ -216,7 +218,8 @@ int ExternalSupervisor::respondStandards(const Protocol::Binding admit, Standard
 			StandardSample last;
 			if (int error = last.inspect(_child.fd(), _expected.nativeProcess)) return error;
 			if (int error = sample.compare(last)) return error;
-			return evidence.recheck();
+			if (int error = evidence.recheck()) return error;
+			return SupervisorTransport::channelShutdownStatus(channel);
 		}, [&] { return sendSupervisorPacket(channel, &response, sizeof(response)); });
 	};
 
