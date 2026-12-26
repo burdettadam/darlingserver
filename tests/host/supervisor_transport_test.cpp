@@ -11,8 +11,41 @@
 using namespace DarlingServer;
 static void check(bool ok) { if (!ok) std::abort(); }
 
+// Reject extra rights without publishing or retaining their descriptors.
+static void unexpectedDescriptor(bool peer) {
+	int pair[2];
+	check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+	FD client(pair[0]), server(pair[1]);
+	const int enable = 1;
+	if (peer) {
+#if defined(SO_PASSPIDFD) && defined(SCM_PIDFD)
+		if (setsockopt(client.fd(), SOL_SOCKET, SO_PASSPIDFD, &enable, sizeof(enable))) {
+			check(errno == ENOPROTOOPT);
+			return;
+		}
+#else
+		return;
+#endif
+	}
+	check(!setsockopt(client.fd(), SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable)));
+	char byte = 'x';
+	const int right = server.fd();
+	check(!sendSupervisorPacket(server.fd(), &byte, sizeof(byte), &right, peer ? 0 : 1));
+	// Single-threaded here. The next installed descriptor must be gone
+	// immediately after receive returns, even while the socket stays open.
+	const int slot = dup(client.fd());
+	check(slot >= 0 && !close(slot));
+	FD first, second;
+	check(receiveSupervisorPacket(client.fd(), {getpid(), getuid(), getgid()}, &byte,
+		sizeof(byte), 0, first, second) == -EPROTO);
+	check(!first && !second);
+	check(fcntl(slot, F_GETFD) == -1 && errno == EBADF);
+}
+
 int main() {
 	alarm(10);
+	unexpectedDescriptor(false);
+	unexpectedDescriptor(true);
 	int pair[2];
 	check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
 	FD client(pair[0]), server(pair[1]), inert(open("/dev/null", O_RDONLY | O_CLOEXEC));

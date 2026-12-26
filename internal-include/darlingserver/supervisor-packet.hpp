@@ -29,6 +29,7 @@ inline int decodeSupervisorPacket(msghdr& message, ssize_t count, size_t respons
 	unsigned expectedDescriptors, const ucred& expected, FD& first, FD& second) {
 	// recvmsg has installed any received rights in this process. Own and close
 	// all of them before a stop checkpoint can return from the packet exchange.
+	FD received[2];
 	unsigned descriptors = 0, credentials = 0, rightsRecords = 0;
 	bool shape = true;
 	struct ucred sender{};
@@ -42,9 +43,18 @@ inline int decodeSupervisorPacket(msghdr& message, ssize_t count, size_t respons
 				int descriptor = -1;
 				std::memcpy(&descriptor, CMSG_DATA(header) + index * sizeof(int), sizeof(descriptor));
 				FD owner(descriptor);
-				if (++descriptors == 1) first = std::move(owner);
-				else if (descriptors == 2) second = std::move(owner);
+				if (descriptors < 2) received[descriptors] = std::move(owner);
+				++descriptors;
 			}
+#ifdef SCM_PIDFD
+		} else if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_PIDFD &&
+			header->cmsg_len == CMSG_LEN(sizeof(int))) {
+			// A kernel-supplied pidfd is never a protocol right.
+			int descriptor;
+			std::memcpy(&descriptor, CMSG_DATA(header), sizeof(descriptor));
+			FD discard(descriptor >= 0 ? descriptor : -1);
+			shape = false;
+#endif
 		} else if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_CREDENTIALS &&
 			header->cmsg_len == CMSG_LEN(sizeof(sender))) {
 			++credentials;
@@ -54,6 +64,8 @@ inline int decodeSupervisorPacket(msghdr& message, ssize_t count, size_t respons
 	if (count != static_cast<ssize_t>(responseSize) || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
 		!shape || descriptors != expectedDescriptors || rightsRecords != unsigned(expectedDescriptors != 0) || credentials != 1 ||
 		sender.pid != expected.pid || sender.uid != expected.uid || sender.gid != expected.gid) return -EPROTO;
+	if (descriptors > 0) first = std::move(received[0]);
+	if (descriptors > 1) second = std::move(received[1]);
 	return 0;
 }
 
