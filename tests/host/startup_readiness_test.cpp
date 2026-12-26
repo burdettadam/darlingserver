@@ -61,7 +61,9 @@ static void rejectRights(bool credentials) {
 	check(read(witness.fd(), &marker, 1) == 0, "no delivered descriptor survives rejection");
 }
 
-static void guardedChild(bool exitEarly, bool extraThread = false) {
+enum class ChildCase { Release, ExitEarly, ExtraThread, MissingSupervisorAuthority };
+
+static void guardedChild(ChildCase scenario) {
 	int pair[2];
 	makePair(pair, true);
 	FD server(pair[0]), peer(pair[1]);
@@ -70,14 +72,14 @@ static void guardedChild(bool exitEarly, bool extraThread = false) {
 	if (!child) {
 		close(server.fd());
 		std::thread worker;
-		if (extraThread) worker = std::thread([] { for (;;) pause(); });
+		if (scenario == ChildCase::ExtraThread) worker = std::thread([] { for (;;) pause(); });
 		if (write(peer.fd(), ".", 1) != 1) _exit(1);
 		char release = 0;
 		_exit(read(peer.fd(), &release, 1) == 1 && release == '.' ? 0 : 1);
 	}
 	// Keep a copy of the peer open for the exit case. The socket alone will
 	// remain writable after child death and cannot prove its lifetime.
-	if (!exitEarly) peer = FD();
+	if (scenario != ChildCase::ExitEarly) peer = FD();
 	StartupComposefsChild guard;
 	check(StartupComposefsChild::adopt(child, server.fd(), guard) == 0, "pin direct child");
 	check(receiveStartupReadiness(server.fd(), {child, getuid(), getgid()}) == 0, "authenticate child after fork");
@@ -86,10 +88,18 @@ static void guardedChild(bool exitEarly, bool extraThread = false) {
 	check(getsockopt(server.fd(), SOL_SOCKET, SO_PASSCRED, &enabled, &length) == 0 && !enabled,
 		"restore socket before subsequent handoff");
 	int status;
-	if (extraThread) {
+	if (scenario == ChildCase::MissingSupervisorAuthority) {
+		StartupComposefsGeneration unselected;
+		check(guard.prepareNullDevice() == 0, "pin startup null device before enrollment");
+		check(guard.prepareExecutionSupervisor(unselected) == -ENODATA && !guard,
+			"refuse supervisor enrollment without a selected image");
+		check(guard.allowReady() == -ENOENT, "refused enrollment cannot release the startup child");
+		check(waitpid(child, &status, WNOHANG) < 0 && errno == ECHILD,
+			"enrollment refusal reaps the waiting child");
+	} else if (scenario == ChildCase::ExtraThread) {
 		check(guard.allowReady() == -EBUSY && !guard, "refuse multithreaded child before release");
 		check(waitpid(child, &status, WNOHANG) < 0 && errno == ECHILD, "reap rejected multithreaded child");
-	} else if (exitEarly) {
+	} else if (scenario == ChildCase::ExitEarly) {
 		check(kill(child, SIGKILL) == 0, "end child before release");
 		siginfo_t observed{};
 		check(waitid(P_PID, child, &observed, WEXITED | WNOWAIT) == 0 && observed.si_pid == child,
@@ -115,8 +125,9 @@ int main() {
 	check(receive(".", {self.pid, self.uid, self.gid ^ 1u}) == -EPERM, "reject wrong group");
 	rejectRights(false);
 	rejectRights(true);
-	guardedChild(false);
-	guardedChild(true);
-	guardedChild(false, true);
+	guardedChild(ChildCase::Release);
+	guardedChild(ChildCase::ExitEarly);
+	guardedChild(ChildCase::ExtraThread);
+	guardedChild(ChildCase::MissingSupervisorAuthority);
 	std::puts("PASS: protected startup credentials, descriptor cleanup and direct-child lifetime");
 }
