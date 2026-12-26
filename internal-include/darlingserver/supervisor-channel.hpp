@@ -63,6 +63,14 @@ inline int prepareChannelPair(int initial, int replacement,
 	}
 	for (unsigned i = 0; i < count; ++i)
 		if (int error = supervisorStatus(peers[i].fd())) return error;
+	// A live supervisor can retire a session without exiting. Check both
+	// reply paths without consuming data. The enrollment control connection
+	// itself may already have closed after handing off the two endpoints.
+	pollfd channels[]{{initial, POLLRDHUP, 0}, {replacement, POLLRDHUP, 0}};
+	int ready;
+	do { ready = poll(channels, 2, 0); } while (ready < 0 && errno == EINTR);
+	if (ready < 0) return -errno;
+	if (ready) return -EPIPE;
 	if (int error = prepareChannel(initial, supervisor)) return error;
 	return prepareChannel(replacement, supervisor);
 }

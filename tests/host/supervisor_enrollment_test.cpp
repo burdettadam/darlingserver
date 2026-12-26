@@ -41,8 +41,8 @@ int main() {
 	request.nativeProcess++;
 	check(enroll(-1, self) == -ESTALE, "reject mismatched lifetime before exchange");
 	request.nativeProcess = child;
-	enum Reply { Good, WrongManifest, Duplicate, Short, Extra, NotSocket, Control, ExitDuringExchange };
-	for (Reply reply : {Good, WrongManifest, Duplicate, Short, Extra, NotSocket, Control, ExitDuringExchange}) {
+	enum Reply { Good, WrongManifest, Duplicate, Short, Extra, NotSocket, Control, ClosedInitial, ExitDuringExchange };
+	for (Reply reply : {Good, WrongManifest, Duplicate, Short, Extra, NotSocket, Control, ClosedInitial, ExitDuringExchange}) {
 		int pair[2];
 		auto make = [&] {
 			check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), "create supervisor pair");
@@ -82,6 +82,7 @@ int main() {
 				return;
 			}
 			if (reply == WrongManifest) echo.manifest.back() ^= 1;
+			if (reply == ClosedInitial) check(!shutdown(watchA.fd(), SHUT_WR), "retire initial reply path");
 			int channels[] = {a.fd(), b.fd(), a.fd()};
 			if (reply == Duplicate) channels[1] = a.fd();
 			if (reply == NotSocket) channels[1] = lifetime.fd();
@@ -98,8 +99,13 @@ int main() {
 			check(!result && fcntl(initial.fd(), F_GETFD) == FD_CLOEXEC &&
 				fcntl(replacement.fd(), F_GETFD) == FD_CLOEXEC, "publish both close-on-exec channels");
 			check(enroll(client.fd(), self) == -EBUSY, "preserve existing enrollment");
+			check(!shutdown(watchB.fd(), SHUT_WR), "retire replacement reply path after enrollment");
+			check(SupervisorTransport::prepareChannelPair(initial.fd(), replacement.fd(), self) == -EPIPE,
+				"refuse a retired channel even while the supervisor is alive");
 			initial = FD();
 			replacement = FD();
+		} else if (reply == ClosedInitial) {
+			check(result == -EPIPE && !initial && !replacement, "reject a retired initial reply path");
 		} else if (reply == ExitDuringExchange) {
 			check(result == -ESRCH && initial.fd() < 0 && replacement.fd() < 0,
 				"abandon the exchange when the child exits with a live supervisor");
