@@ -80,6 +80,15 @@ It retains both descendant pidfds on success. Missing procfs children data,
 multiple children or identity mismatches fail the observation. These samples
 cannot establish continuous ancestry or supply an authorized launch record.
 
+For a protected legacy installation, link the full build's
+`dserver_external_supervisor` and use `ProtectedLegacy::prepareSupervisor`
+from `legacy-supervisor.hpp`. The service supplies independently recorded
+caller, launcher and child identities and the expected executables. The
+helper compares the waiting descendants with those records and takes the
+manifest from the configured installation. Disabled enrollment returns
+`EOPNOTSUPP`. The caller pin and CLI image remain with the service, which
+must monitor the caller through launch. No guest privilege is enabled.
+
 Use `acceptEnrollment` on a dedicated listener, or `enroll` with
 an already accepted connection. Both paths share one deadline capped at
 15 seconds. Cancellation, timeout and refusal consume the record. Serialize

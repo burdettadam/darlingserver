@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include <darlingserver/external-supervisor.hpp>
+#include <darlingserver/exec-native-observers.hpp>
+#include <darlingserver/protected-legacy.hpp>
+#include <optional>
+
+namespace DarlingServer::ProtectedLegacy {
+// For the independent service only. The caller supplies its single-use
+// launch record, never identities taken from a request or procfs sample.
+// This validates the record against the waiting processes and the same
+// installation selection as startup. It makes no authorization decision.
+// The caller pin and image are borrowed for this check only. Their owner
+// remains responsible for the caller throughout launch.
+inline int prepareSupervisor(pid_t caller, int callerPin, int callerImage,
+	ucred launcher, FD launcherPin, pid_t child, FD childPin, FD serverImage,
+	std::optional<ExternalSupervisor>& session) {
+	if (session) return -EBUSY;
+	if (!enrollSupervisor) return -EOPNOTSUPP;
+	if (caller <= 1 || launcher.pid <= 1 || child <= 1 ||
+		caller == launcher.pid || caller == child || launcher.pid == child ||
+		caller == getpid() || launcher.pid == getpid() || child == getpid()) return -EINVAL;
+	if (int error = ExecNativeObservers::inspectLaunch(callerPin, caller, launcherPin.fd(), launcher.pid))
+		return error;
+	if (int error = ExecNativeObservers::inspectLaunch(launcherPin.fd(), launcher.pid, childPin.fd(), child))
+		return error;
+
+	SupervisorDescendants observed;
+	if (int error = SupervisorDescendants::observe(callerPin, caller, callerImage, serverImage.fd(), observed))
+		return error;
+	if (observed.server != launcher.pid || observed.child != child) return -ESTALE;
+	if (int error = ExecNativeObservers::matchProcessPins(launcherPin.fd(), observed.serverPin.fd(), launcher.pid))
+		return error;
+	if (int error = ExecNativeObservers::matchProcessPins(childPin.fd(), observed.childPin.fd(), child))
+		return error;
+	if (int error = processLifetimeStatus(callerPin)) return error;
+
+	SupervisorEnrollment expected;
+	expected.nativeProcess = child;
+	expected.manifest = selection().manifestDigest;
+	if (!validEnrollment(expected)) return -EINVAL;
+	session.emplace(launcher, expected, std::move(launcherPin), std::move(childPin), std::move(serverImage));
+	return 0;
+}
+}
