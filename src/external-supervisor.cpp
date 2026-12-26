@@ -29,11 +29,23 @@ int serviceStatus(NativeWorkOutcome result) {
 	if (result.stop == NativeWorkStop::TimedOut) return -ETIMEDOUT;
 	return result.error;
 }
+
+bool wouldRetry(int error) {
+	return error == -EINTR || error == -EAGAIN || error == -EWOULDBLOCK;
+}
 }
 
-int ExternalSupervisor::awaitInput(int fd, const NativeWorkContext& budget) const {
+// Readiness can lapse before a nonblocking accept or receive. Retry only
+// unconsumed input, retaining the original deadline and both process pins.
+template<class Read>
+int ExternalSupervisor::awaitInput(int fd, const NativeWorkContext& budget, Read read) const {
 	if (fd < 0) return -EBADF;
-	return serviceStatus(SupervisorTransport::waitCapture(budget, fd, _child.fd(), _parent.fd(), POLLIN));
+	for (;;) {
+		if (int error = serviceStatus(SupervisorTransport::waitCapture(budget, fd, _child.fd(), _parent.fd(), POLLIN)))
+			return error;
+		int error = read();
+		if (!wouldRetry(error)) return error;
+	}
 }
 
 int ExternalSupervisor::acceptEnrollment(int listener, const NativeWorkContext& context) {
@@ -41,9 +53,10 @@ int ExternalSupervisor::acceptEnrollment(int listener, const NativeWorkContext& 
 	const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
 	if (int error = status()) return retire(error);
 	if (int error = SupervisorEndpoint::listenerStatus(listener)) return retire(error);
-	if (int error = awaitInput(listener, budget)) return retire(error);
 	FD connection;
-	if (int error = SupervisorEndpoint::acceptReady(listener, connection)) return retire(error);
+	if (int error = awaitInput(listener, budget, [&] {
+		return SupervisorEndpoint::acceptReady(listener, connection);
+	})) return retire(error);
 	return enroll(std::move(connection), budget);
 }
 
@@ -57,12 +70,11 @@ int ExternalSupervisor::enroll(FD connection, const NativeWorkContext& context) 
 		ExecNativeObservers::ThreadPolicy::Single)) return error;
 	int socket = connection.fd();
 	if (int error = validateCaptureChannel(socket, _launcher)) return error;
-	if (int error = awaitInput(socket, budget)) return error;
-
 	SupervisorEnrollment request{};
 	FD received, extra;
-	if (int error = receiveSupervisorPacket(socket, _launcher, &request, sizeof(request), 1, received, extra))
-		return error;
+	if (int error = awaitInput(socket, budget, [&] {
+		return receiveSupervisorPacket(socket, _launcher, &request, sizeof(request), 1, received, extra);
+	})) return error;
 	if (std::memcmp(&_expected, &request, sizeof(request))) return -ESTALE;
 	if (int error = ExecNativeObservers::matchProcessPins(_child.fd(), received.fd(),
 		_expected.nativeProcess)) return error;
@@ -141,10 +153,6 @@ int receiveRequest(int channel, const ucred& launcher, const Protocol::Binding& 
 		0, first, second)) return error;
 	return std::memcmp(&packet, &expected, sizeof(packet)) ? -EPROTO : 0;
 }
-
-bool wouldRetry(int error) {
-	return error == -EINTR || error == -EAGAIN || error == -EWOULDBLOCK;
-}
 }
 
 int ExternalSupervisor::retire(int error) {
@@ -204,13 +212,9 @@ int ExternalSupervisor::respondStandards(const Protocol::Binding admit, Standard
 	if (mode != StandardMode::ObserveOnly) {
 		auto confirm = admit;
 		confirm.phase = dserver_exec_startup_confirm;
-		for (;;) {
-			if (int error = awaitInput(channel, budget)) return retire(error);
-			const int error = receiveRequest(channel, _launcher, confirm);
-			if (wouldRetry(error)) continue;
-			if (error) return retire(error);
-			break;
-		}
+		if (int error = awaitInput(channel, budget, [&] {
+			return receiveRequest(channel, _launcher, confirm);
+		})) return retire(error);
 		if (int error = evidence.recheck()) return retire(error);
 		if (repair) {
 			if (int error = serviceStatus(budget.checkpoint())) return retire(error);

@@ -11,6 +11,25 @@
 
 using namespace DarlingServer;
 
+// Inject only in the listener child, before the kernel consumes anything.
+static bool interruptAccept, retryReceive;
+extern "C" int __real_accept4(int, sockaddr*, socklen_t*, int);
+extern "C" int __wrap_accept4(int fd, sockaddr* address, socklen_t* length, int flags) {
+	if (std::exchange(interruptAccept, false)) {
+		errno = EINTR;
+		return -1;
+	}
+	return __real_accept4(fd, address, length, flags);
+}
+extern "C" ssize_t __real_recvmsg(int, msghdr*, int);
+extern "C" ssize_t __wrap_recvmsg(int fd, msghdr* message, int flags) {
+	if (std::exchange(retryReceive, false)) {
+		errno = EAGAIN;
+		return -1;
+	}
+	return __real_recvmsg(fd, message, flags);
+}
+
 static void check(bool condition) {
 	if (!condition) std::abort();
 }
@@ -144,7 +163,9 @@ static int listenerExchange(pid_t child) {
 		check(timed.initial() < 0 && timed.replacement() < 0 && timed.status() == -ENOTCONN);
 		check(write(ready[1], ".", 1) == 1);
 		ExternalSupervisor session(launcher, request, std::move(parent), std::move(subject));
+		interruptAccept = retryReceive = true;
 		check(!session.acceptEnrollment(listener.fd()));
+		check(!interruptAccept && !retryReceive);
 		check(session.acceptEnrollment(listener.fd()) == -EALREADY);
 		char byte;
 		check(read(session.initial(), &byte, 1) == 1 && byte == 'a');

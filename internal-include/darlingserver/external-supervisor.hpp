@@ -17,7 +17,8 @@ class ExternalSupervisor final {
 	SupervisorStandardProtocol::Binding _last{};
 	int retire(int error);
 	int validateLaunch() const;
-	int awaitInput(int fd, const NativeWorkContext& budget) const;
+	template<class Read>
+	int awaitInput(int fd, const NativeWorkContext& budget, Read read) const;
 public:
 	ExternalSupervisor(ucred launcher, SupervisorEnrollment expected, FD parent, FD child):
 		_launcher(launcher), _expected(expected), _parent(std::move(parent)), _child(std::move(child)) {}
