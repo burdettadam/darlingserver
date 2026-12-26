@@ -162,6 +162,22 @@ template<class Operation> static void report(Operation operation, const char* me
 
 int main() {
 	alarm(90);
+#if IMPERSONATION_SCOPED
+	report([] {
+		auto borrower = makeThread(false), target = makeThread(); currentThreadVar = borrower;
+		// A native task mutex resolves current_thread() inside the exec lock.
+		auto current = [&] {
+			std::unique_lock lock(borrower->_rwlock);
+			return borrower->impersonatingThread();
+		};
+		if (current()) std::_Exit(1);
+		bool matched = false;
+		int status = scoped(borrower, target, [&] { matched = current() == target; });
+		bool restored = !current();
+		currentThreadVar.reset();
+		return status == 0 && matched && restored && retired(target);
+	}, "native current-thread lookup under the thread write lock preserves the admitted context");
+#endif
 	for (unsigned state = 0; state != 3; ++state) {
 		report([state] {
 			auto borrower = makeThread(false), target = makeThread(); currentThreadVar = borrower;

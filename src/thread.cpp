@@ -1181,7 +1181,7 @@ int DarlingServer::Thread::withImpersonation(const std::shared_ptr<Thread>& thre
 		if (!error) {
 			{
 				std::unique_lock lock(_rwlock);
-				_impersonating = thread;
+				std::atomic_store(&_impersonating, thread);
 				changed = true;
 			}
 			operation();
@@ -1192,7 +1192,7 @@ int DarlingServer::Thread::withImpersonation(const std::shared_ptr<Thread>& thre
 	// reservation. A canceled waiter never clears another user's running bit.
 	if (changed) {
 		std::unique_lock lock(_rwlock);
-		_impersonating = previous;
+		std::atomic_store(&_impersonating, previous);
 	}
 	bool release = false;
 	if (reserved) {
@@ -1217,8 +1217,9 @@ int DarlingServer::Thread::withImpersonation(const std::shared_ptr<Thread>& thre
 }
 
 std::shared_ptr<DarlingServer::Thread> DarlingServer::Thread::impersonatingThread() const {
-	std::shared_lock lock(_rwlock);
-	return _impersonating;
+	// Native mutex ownership calls current_thread() even while exec holds
+	// this Thread's write lock. Pin the admitted context without reentry.
+	return std::atomic_load(&_impersonating);
 };
 
 void DarlingServer::Thread::interruptDisable() {
