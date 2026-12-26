@@ -44,6 +44,9 @@ int main() {
 	alarm(12);
 	// Keep the waiting pair alive independently after its CLI exits.
 	check(!prctl(PR_SET_CHILD_SUBREAPER, 1));
+	// Reserve stdio before creating the fixture's pipes and caller pins.
+	for (int fd : {0, 1, 2})
+		if (fcntl(fd, F_GETFD) < 0) check(open("/dev/null", O_RDWR | O_CLOEXEC) == fd);
 	int ready[2], stop[2], release[2];
 	check(!pipe2(release, O_CLOEXEC));
 	check(!pipe2(ready, O_CLOEXEC) && !pipe2(stop, O_CLOEXEC));
@@ -67,13 +70,26 @@ int main() {
 		return ProtectedLegacy::prepareSupervisor(caller, callerPin.fd(), cli.fd(),
 			{record.server, getuid(), getgid()}, pin(record.server), record.child, pin(subject), image(), session);
 	};
+	for (int fd : {0, 1, 2}) check(!close(fd));
+	auto vacant = [] {
+		for (int fd : {0, 1, 2}) check(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+	};
 	if (ProtectedLegacy::enrollSupervisor) {
+		{
+			SupervisorDescendants observed;
+			check(!SupervisorDescendants::observe(callerPin.fd(), caller, cli.fd(), cli.fd(), observed));
+			check(observed.serverPin.fd() >= 3 && observed.childPin.fd() >= 3);
+			vacant();
+		}
 		check(prepare(record.server) == -ESTALE && !session);
 		check(!prepare(record.child) && session && !session->status());
 		check(prepare(record.child) == -EBUSY);
 	} else {
 		check(prepare(record.child) == -EOPNOTSUPP && !session);
 	}
+	vacant();
+	// Reopen all three slots while the session still owns its launch record.
+	for (int fd : {0, 1, 2}) check(open("/dev/null", O_RDWR | O_CLOEXEC) == fd);
 	auto exited = pin(caller);
 	callerPin = {};
 	cli = {};

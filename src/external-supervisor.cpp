@@ -5,6 +5,7 @@
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <darlingserver/exec-native-observers.hpp>
+#include <darlingserver/native-private-fd.hpp>
 #include <darlingserver/native-standard-inspection.hpp>
 #include <darlingserver/native-standard-metadata.hpp>
 #include <darlingserver/supervisor-endpoint.hpp>
@@ -59,6 +60,7 @@ int pinChild(pid_t parent, pid_t& child, FD& pin) {
 	if (int error = soleChild(parent, child)) return error;
 	pin = FD(syscall(SYS_pidfd_open, child, 0));
 	if (pin.fd() < 0) return -errno;
+	if (int error = moveAboveStdio(pin)) return error;
 	return ExecNativeObservers::inspect(pin.fd(), child, parent);
 }
 }

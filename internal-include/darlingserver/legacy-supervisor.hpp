@@ -2,6 +2,7 @@
 #pragma once
 #include <darlingserver/external-supervisor.hpp>
 #include <darlingserver/exec-native-observers.hpp>
+#include <darlingserver/native-private-fd.hpp>
 #include <darlingserver/protected-legacy.hpp>
 #include <optional>
 
@@ -20,6 +21,10 @@ inline int prepareSupervisor(pid_t caller, int callerPin, int callerImage,
 	if (caller <= 1 || launcher.pid <= 1 || child <= 1 ||
 		caller == launcher.pid || caller == child || launcher.pid == child ||
 		caller == getpid() || launcher.pid == getpid() || child == getpid()) return -EINVAL;
+	// The service may have started with any of its standard streams closed.
+	// Keep the transferred launch record separate from all three slots.
+	for (auto* handle : {&launcherPin, &childPin, &serverImage})
+		if (int error = moveAboveStdio(*handle)) return error;
 	if (int error = ExecNativeObservers::inspectLaunch(callerPin, caller, launcherPin.fd(), launcher.pid))
 		return error;
 	if (int error = ExecNativeObservers::inspectLaunch(launcherPin.fd(), launcher.pid, childPin.fd(), child))
