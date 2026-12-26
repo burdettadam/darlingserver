@@ -4,6 +4,7 @@
 #include <darlingserver/guest-metadata.hpp>
 #include <darlingserver/held-ownership.hpp>
 #include <darlingserver/filesystem-records.hpp>
+#include <initializer_list>
 #include <string_view>
 #include <sys/types.h>
 
@@ -12,6 +13,7 @@ namespace DarlingServer { class StartupProtectedGeneration; }
 namespace DarlingServer::Filesystem {
 class FilesystemAuthority;
 class LegacyProjectionRoot;
+struct ProjectionExecutable;
 
 // The publisher's explicit random 128-bit identifier, in its canonical textual
 // representation. Development and plain-EROFS records retain these 32 ASCII
@@ -101,7 +103,8 @@ public:
 	int observeRetained() const;
 	// Compare the disposable public copy after dropping privileges. Never
 	// registers a lower, installs ownership records or grants execution.
-	int verifyPublicCopy(const Object& lower, const LegacyProjectionRoot& proof, size_t& count) const;
+	int verifyPublicCopy(const Object& lower, const LegacyProjectionRoot& proof, size_t& count,
+		std::initializer_list<ProjectionExecutable> executables = {}) const;
 	// Reporting for the same retained object only. No path or executable rights.
 	int ownerOf(const Object& held, GuestOwner& output) const;
 	// Bounded internal read of an exact captured regular path under tree/.

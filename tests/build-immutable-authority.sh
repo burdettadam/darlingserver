@@ -12,9 +12,8 @@ if [ "$profile" = composefs ]; then
     # The native consumer is compiled on the runner host before it enters the
     # pinned VM. Refuse missing build-time UAPI instead of silently compiling
     # the selected native profile into an unconditional unsupported result.
-    "${CXX:-c++}" -x c++ -fsyntax-only - <<'CPP'
-#include <sys/syscall.h>
-#include <linux/mount.h>
+    "${CXX:-c++}" -I"$root/internal-include" -x c++ -fsyntax-only - <<'CPP'
+#include <darlingserver/native-statmount.hpp>
 #include <linux/stat.h>
 #include <linux/fsverity.h>
 #include <linux/magic.h>

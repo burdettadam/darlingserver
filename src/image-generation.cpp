@@ -20,7 +20,7 @@
 #include <map>
 #include <linux/capability.h>
 #include <linux/magic.h>
-#include <linux/mount.h>
+#include <darlingserver/native-statmount.hpp>
 #if defined(__has_include)
 #if __has_include(<linux/fsverity.h>)
 #include <linux/fsverity.h>
@@ -37,7 +37,6 @@
 #include <sys/statvfs.h>
 #include <sys/fsuid.h>
 #include <sys/prctl.h>
-#include <sys/syscall.h>
 #include <tuple>
 #include <sysexits.h>
 #include <unistd.h>
@@ -1017,12 +1016,13 @@ struct ProtectedGeneration::Contents : private ProtectedCaptureLifetime, Generat
 	}
 };
 
-int ProtectedGeneration::verifyPublicCopy(const Object& lower, const LegacyProjectionRoot& proof, size_t& count) const {
+int ProtectedGeneration::verifyPublicCopy(const Object& lower, const LegacyProjectionRoot& proof, size_t& count,
+	std::initializer_list<ProjectionExecutable> executables) const {
 	try {
 		if (int error = observeRetained()) return error;
 		std::vector<LegacyProjectionEntry> entries;
 		if (int error = _contents->publicProjectionEntries(entries)) return error;
-		if (int error = proof.verify(lower, entries)) return error;
+		if (int error = proof.verify(lower, entries, executables)) return error;
 		if (int error = confinementStatus()) return error;
 		count = entries.size() - 1; // Exclude the root, like entryCount().
 		return 0;

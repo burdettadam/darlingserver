@@ -57,6 +57,17 @@ static int controls(const std::string& root) {
         return LegacyProjectionDetail::verifyContents(held, input, getuid(), getgid());
     };
     check(verify(entries) == 0, "different native and authored set-ID modes match public projection");
+    auto match = [&](std::initializer_list<ProjectionExecutable> expected) {
+        return LegacyProjectionDetail::verifyContents(held, entries, getuid(), getgid(), expected);
+    };
+    Object tool;
+    DarlingServer::FD source(open((root + "/dir/tool").c_str(), O_PATH | O_CLOEXEC));
+    require(Object::pin(source.fd(), tool) == 0, "pin installed executable");
+    check(!match({{"dir/tool", tool}, {"alias", tool}}), "both declared names match the held executable");
+    check(match({{"dir/tool", tool}, {"missing", tool}}) == -ENOENT, "every requested executable must exist");
+    check(match({{"dir/tool", tool}, {"dir/tool", tool}}) == -EINVAL, "duplicate executable request rejected");
+    check(match({{"link", tool}}) == -EACCES, "a symlink cannot stand in for the executable");
+    check(match({{"alias", Object{}}}) == -EBADF, "missing executable pin rejected");
     auto partition = entries;
     partition.push_back(record("hidden/public", Kind::Directory, 0755));
     partition.push_back(record("hidden", Kind::Directory, 0700));
@@ -114,8 +125,13 @@ static int controls(const std::string& root) {
     require(unlink((root + "/alias").c_str()) == 0, "split hard link");
     write(root + "/alias", "payload", 0755);
     check(verify(entries) == -ESTALE, "same bytes in two distinct objects do not preserve aliases");
+    Object copy;
+    DarlingServer::FD other(open((root + "/alias").c_str(), O_PATH | O_CLOEXEC));
+    require(Object::pin(other.fd(), copy) == 0, "pin identical copy before restoring alias");
     require(unlink((root + "/alias").c_str()) == 0 &&
         link((root + "/dir/tool").c_str(), (root + "/alias").c_str()) == 0, "restore alias");
+    check(!verify(entries) && match({{"alias", copy}}) == -ESTALE,
+        "a valid projection rejects a held byte-identical replacement");
     write(root + "/alias", "changed", 0755);
     check(verify(entries) == -ESTALE, "changed hard-link data refused");
     write(root + "/alias", "payload", 0755);

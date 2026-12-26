@@ -16,7 +16,9 @@
 #include <linux/openat2.h>
 #endif
 #endif
+#include <initializer_list>
 #include <map>
+#include <string_view>
 #include <new>
 #include <darlingserver/file-digest.hpp>
 #include <set>
@@ -35,6 +37,13 @@ struct LegacyProjectionEntry {
     DeclarationGeneration digest{};
     // Every regular file has a group, including singleton aliases.
     std::string alias;
+};
+
+// Borrowed for one comparison on the same public mount. This does not
+// establish which file a child will execute or authorize a supervisor reply.
+struct ProjectionExecutable {
+    std::string_view path;
+    const Object& pin;
 };
 
 namespace LegacyProjectionDetail {
@@ -103,7 +112,7 @@ inline int payload(int descriptor, uint64_t size, const DeclarationGeneration& e
 // Content/graph verification is independently testable under ordinary native
 // IDs. Passing this function is NOT native protection or mount admission.
 inline int verifyContents(const Object& root, const std::vector<LegacyProjectionEntry>& entries,
-    uid_t expectedUid, gid_t expectedGid) {
+    uid_t expectedUid, gid_t expectedGid, std::initializer_list<ProjectionExecutable> executables = {}) {
     try {
         if (entries.empty() || entries.size() > InstallationDeclarations::maxEntries + 1) return -EINVAL;
         std::map<std::string, const LegacyProjectionEntry*> indexed;
@@ -152,6 +161,10 @@ inline int verifyContents(const Object& root, const std::vector<LegacyProjection
                     group->second->declaration.gid != entry.declaration.gid) return -EINVAL;
             }
         }
+        if (executables.size() > entries.size()) return -EINVAL;
+        std::map<std::string_view, const Object*> pending;
+        for (const auto& executable : executables)
+            if (!pending.emplace(executable.path, &executable.pin).second) return -EINVAL;
         NativeMetadata rootMetadata{};
         if (int error = root.metadata(rootMetadata)) return error;
         using Identity = std::pair<dev_t, ino_t>;
@@ -175,6 +188,16 @@ inline int verifyContents(const Object& root, const std::vector<LegacyProjection
             struct stat before{}, after{};
             if (fstat(fd, &before) < 0) return -errno;
             if (!nativeMode(entry.declaration, before, expectedUid, expectedGid)) return -EPERM;
+            // Compare against the object already pinned for hashing. Never
+            // resolve an extra pathname supplied by the launch record.
+            auto expected = pending.find(path);
+            if (expected != pending.end()) {
+                if (kind != Kind::File || !(entry.declaration.mode & 0111)) return -EACCES;
+                NativeMetadata pinned{};
+                if (int error = expected->second->metadata(pinned)) return error;
+                if (!sameNativeIdentity(native, pinned)) return -ESTALE;
+                pending.erase(expected);
+            }
             FD data;
             if (kind != Kind::Symlink) {
                 int readable = openPath(root.descriptor(), path,
@@ -213,7 +236,7 @@ inline int verifyContents(const Object& root, const std::vector<LegacyProjection
             if (fstat(fd, &after) < 0) return -errno;
             if (!HeldOwnership::unchanged(before, after)) return -ESTALE;
         }
-        return 0;
+        return pending.empty() ? 0 : -ENOENT;
     } catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
@@ -306,9 +329,10 @@ public:
         return LegacyProjectionDetail::readOnlyMount(lower);
     }
 
-    int verify(const Object& lower, const std::vector<LegacyProjectionEntry>& entries) const {
+    int verify(const Object& lower, const std::vector<LegacyProjectionEntry>& entries,
+        std::initializer_list<ProjectionExecutable> executables = {}) const {
         if (int error = status(lower)) return error;
-        if (int error = LegacyProjectionDetail::verifyContents(lower, entries, 0, 0)) return error;
+        if (int error = LegacyProjectionDetail::verifyContents(lower, entries, 0, 0, executables)) return error;
         return status(lower);
     }
 };
