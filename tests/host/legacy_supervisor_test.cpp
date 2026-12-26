@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/legacy-supervisor.hpp>
+#include <darlingserver/exec-native-observers.hpp>
 #include <cstdlib>
 #include <darlingserver/supervisor-transport.hpp>
 #include <sys/syscall.h>
@@ -74,13 +75,24 @@ int main() {
 	auto vacant = [] {
 		for (int fd : {0, 1, 2}) check(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
 	};
+	{
+		SupervisorDescendants observed;
+		check(!SupervisorDescendants::observe(callerPin.fd(), caller, cli.fd(), cli.fd(), observed));
+		check(observed.serverPin.fd() >= 3 && observed.childPin.fd() >= 3);
+		vacant();
+	}
+	// The same independent launch record must validate with Legacy disabled.
+	auto verify = [&](pid_t subject) {
+		auto serverPin = pin(record.server), childPin = pin(subject), executable = image();
+		int result = SupervisorDescendants::verifyLaunch(caller, callerPin.fd(), cli.fd(),
+			record.server, serverPin, record.child, childPin, executable);
+		check(serverPin.fd() >= 3 && childPin.fd() >= 3 && executable.fd() >= 3);
+		vacant();
+		return result;
+	};
+	check(verify(record.server) == -ESTALE);
+	check(!verify(record.child));
 	if (ProtectedLegacy::enrollSupervisor) {
-		{
-			SupervisorDescendants observed;
-			check(!SupervisorDescendants::observe(callerPin.fd(), caller, cli.fd(), cli.fd(), observed));
-			check(observed.serverPin.fd() >= 3 && observed.childPin.fd() >= 3);
-			vacant();
-		}
 		check(prepare(record.server) == -ESTALE && !session);
 		check(!prepare(record.child) && session && !session->status());
 		check(prepare(record.child) == -EBUSY);

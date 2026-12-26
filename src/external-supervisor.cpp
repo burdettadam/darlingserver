@@ -88,6 +88,32 @@ int SupervisorDescendants::observe(int callerPin, pid_t caller, int callerImage,
 	return 0;
 }
 
+int SupervisorDescendants::verifyLaunch(pid_t caller, int callerPin, int callerImage,
+	pid_t server, FD& launcherPin, pid_t child, FD& childPin, FD& serverImage) {
+	if (caller <= 1 || server <= 1 || child <= 1 ||
+		caller == server || caller == child || server == child ||
+		caller == getpid() || server == getpid() || child == getpid()) return -EINVAL;
+	// The service may have started with any of its standard streams closed.
+	// Keep the transferred launch record separate from all three slots.
+	for (auto* handle : {&launcherPin, &childPin, &serverImage})
+		if (int error = moveAboveStdio(*handle)) return error;
+	if (int error = ExecNativeObservers::inspectLaunch(callerPin, caller, launcherPin.fd(), server))
+		return error;
+	if (int error = ExecNativeObservers::inspectLaunch(launcherPin.fd(), server, childPin.fd(), child))
+		return error;
+
+	SupervisorDescendants observed;
+	if (int error = SupervisorDescendants::observe(callerPin, caller, callerImage, serverImage.fd(), observed))
+		return error;
+	if (observed.server != server || observed.child != child) return -ESTALE;
+	if (int error = ExecNativeObservers::matchProcessPins(launcherPin.fd(), observed.serverPin.fd(), server))
+		return error;
+	if (int error = ExecNativeObservers::matchProcessPins(childPin.fd(), observed.childPin.fd(), child))
+		return error;
+	if (int error = processLifetimeStatus(callerPin)) return error;
+	return 0;
+}
+
 int ExternalSupervisor::checkCaller() const {
 	if (!_caller) return 0;
 	if (int error = ExecNativeObservers::inspectLaunch(callerFd(), _caller->pid, _parent.fd(), _launcher.pid))

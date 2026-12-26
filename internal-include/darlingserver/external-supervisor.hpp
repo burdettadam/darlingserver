@@ -14,6 +14,11 @@ struct SupervisorDescendants {
 	FD serverPin, childPin;
 	static int observe(int callerPin, pid_t caller, int callerImage, int serverImage,
 		SupervisorDescendants& output);
+	// Compare both edges and executable pins with the service's independent
+	// record. Owned handles can move above stdio even on failure. This does
+	// not choose an installation, authorize a launcher or issue channels.
+	static int verifyLaunch(pid_t caller, int callerPin, int callerImage,
+		pid_t server, FD& launcherPin, pid_t child, FD& childPin, FD& serverImage);
 };
 
 // Construct only from the supervisor's independent, single-use launch record.
