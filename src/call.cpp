@@ -1149,7 +1149,14 @@ void DarlingServer::Call::SelectedSpawnExecCheckout::processCall() {
 			options.portActions = actions.get();
 		}
 
-		int code = process->noteSelectedExecCheckout(attempt, _body.image_fd, thread.get());
+		// Match ordinary Checkout. The startup source determines whether this
+		// descriptor must match a prepared image on the authenticated thread.
+		ExecRouting::Peer route{};
+		int code = ExecRouting::checkout(Server::sharedInstance().startupFilesystem().source(),
+			true, _body.image_fd, route);
+		if (code != 0) return code;
+		code = process->noteSelectedExecCheckout(attempt, _body.image_fd,
+			route == ExecRouting::Peer::Managed ? thread.get() : nullptr);
 		if (code != 0) return code;
 		identity = process->eternalID();
 		code = watchExecCheckout(process, _body.exec_listener_pipe, attempt, std::move(options), generation, actions);
