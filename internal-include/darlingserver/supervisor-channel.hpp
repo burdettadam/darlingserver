@@ -27,6 +27,7 @@ inline int pinCaptureSupervisor(int channel, FD& output) {
 	const int flags = fcntl(descriptor, F_GETFD);
 	if (flags < 0) return -errno;
 	if (!(flags & FD_CLOEXEC)) return -EPROTO;
+	if (int error = moveAboveStdio(peer)) return error;
 	output = std::move(peer);
 	return 0;
 #else

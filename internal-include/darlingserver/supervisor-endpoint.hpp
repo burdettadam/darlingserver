@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-#include <darlingserver/utility.hpp>
+#include <darlingserver/native-private-fd.hpp>
 #include <darlingserver/native-beneath.hpp>
 #include <darlingserver/native-work.hpp>
 #include <cerrno>
@@ -26,6 +26,7 @@ inline int connectPinned(int node, FD& output) {
 	if (length <= 0 || static_cast<size_t>(length) >= sizeof(address.sun_path)) return -EOVERFLOW;
 	FD control(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
 	if (control.fd() < 0) return -errno;
+	if (int error = moveAboveStdio(control)) return error;
 	if (connect(control.fd(), reinterpret_cast<const sockaddr*>(&address), sizeof(address))) return -errno;
 	output = std::move(control);
 	return 0;
@@ -94,6 +95,7 @@ inline int listenAt(int directory, gid_t group, FD& output) {
 	if (length <= 0 || static_cast<size_t>(length) >= sizeof(address.sun_path)) return -EOVERFLOW;
 	FD listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
 	if (listener.fd() < 0) return -errno;
+	if (int error = moveAboveStdio(listener)) return error;
 	int enable = 1;
 	if (setsockopt(listener.fd(), SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable))) return -errno;
 	// Linux uses the socket mode when creating the filesystem node. Keep
@@ -125,7 +127,9 @@ inline int acceptReady(int listener, FD& output) {
 	if (int error = listenerStatus(listener)) return error;
 	int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
 	if (fd < 0) return -errno;
-	output = FD(fd);
+	FD connection(fd);
+	if (int error = moveAboveStdio(connection)) return error;
+	output = std::move(connection);
 	return 0;
 }
 }

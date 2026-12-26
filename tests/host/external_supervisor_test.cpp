@@ -193,7 +193,9 @@ static int listenerExchange(pid_t child) {
 		alarm(5);
 		close(ready[0]);
 		FD listener;
+		close(STDERR_FILENO);
 		check(!SupervisorEndpoint::listenAt(directory.fd(), getgid(), listener));
+		check(listener.fd() >= 3);
 		check(SupervisorEndpoint::listenAt(directory.fd(), getgid(), listener) == -EBUSY);
 		check(SupervisorEndpoint::listenAt(directory.fd(), getgid(), refused) == -EADDRINUSE);
 		check(refused.fd() < 0 && fcntl(listener.fd(), F_GETFD) == FD_CLOEXEC);
@@ -218,9 +220,13 @@ static int listenerExchange(pid_t child) {
 		reap(departed);
 		check(SupervisorEndpoint::waitPending(listener.fd(), gone.fd(), until) == -ESRCH);
 		ExternalSupervisor session(launcher, request, std::move(parent), std::move(subject), serverImage());
+		close(STDIN_FILENO);
+		close(STDOUT_FILENO);
 		interruptAccept = retryReceive = true;
 		check(!session.acceptEnrollment(listener.fd()));
 		check(!interruptAccept && !retryReceive);
+		check(session.initial() >= 3 && session.replacement() >= 3);
+		for (int fd : {0, 1}) check(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
 		check(session.acceptEnrollment(listener.fd()) == -EALREADY);
 		char byte;
 		check(read(session.initial(), &byte, 1) == 1 && byte == 'a');
@@ -236,9 +242,12 @@ static int listenerExchange(pid_t child) {
 	check(!fstat(node.fd(), &info) && S_ISSOCK(info.st_mode) && (info.st_mode & 07777) == 0660 &&
 		info.st_uid == getuid() && info.st_gid == getgid());
 	FD control, first, second;
+	close(STDERR_FILENO);
 	check(!SupervisorEndpoint::connectPinned(node.fd(), control));
 	check(!unlinkat(directory.fd(), SupervisorEndpoint::socketName, 0) && !rmdir(path));
 	check(!SupervisorTransport::enroll(control.fd(), {service, getuid(), getgid()}, request, subject.fd(), first, second));
+	check(control.fd() >= 3 && first.fd() >= 3 && second.fd() >= 3);
+	check(fcntl(STDERR_FILENO, F_GETFD) == -1 && errno == EBADF);
 	check(send(first.fd(), "a", 1, MSG_NOSIGNAL) == 1);
 	check(send(second.fd(), "b", 1, MSG_NOSIGNAL) == 1);
 	reap(service);
@@ -307,6 +316,9 @@ int main(int argc, char** argv) {
 		}
 		reap(fixture);
 	}
+	// Reserve standard slots before allocating any fixture descriptors.
+	for (int fd : {0, 1, 2})
+		if (fcntl(fd, F_GETFD) < 0) check(open("/dev/null", O_RDWR | O_CLOEXEC) == fd);
 	int gate[2];
 	check(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, gate));
 	auto child = fork();

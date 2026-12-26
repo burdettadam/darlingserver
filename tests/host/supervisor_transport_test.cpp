@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <sys/syscall.h>
 #include <thread>
+#include <sys/resource.h>
+#include <sys/wait.h>
 
 using namespace DarlingServer;
 static void check(bool ok) { if (!ok) std::abort(); }
@@ -42,7 +44,49 @@ static void unexpectedDescriptor(bool peer) {
 	check(fcntl(slot, F_GETFD) == -1 && errno == EBADF);
 }
 
+// Exercise real SCM_RIGHTS delivery into vacant standard slots, then
+// force the second relocation to fail after the first one succeeded.
+static void closedSlots() {
+	auto child = fork();
+	check(child >= 0);
+	if (!child) {
+		for (int fd : {0, 1, 2})
+			if (fcntl(fd, F_GETFD) < 0) check(open("/dev/null", O_RDWR | O_CLOEXEC) == fd);
+		int pair[2], enable = 1;
+		check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+		check(!setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable)));
+		int spare = fcntl(pair[0], F_DUPFD_CLOEXEC, 3);
+		check(spare >= 3 && !close(spare));
+		close(0);
+		close(1);
+		const ucred peer{getpid(), getuid(), getgid()};
+		for (bool exhaust : {false, true}) {
+			if (exhaust) {
+				auto high = static_cast<rlim_t>(spare + 1);
+				struct rlimit limit{high, high};
+				check(!setrlimit(RLIMIT_NOFILE, &limit));
+			}
+			char byte = 's';
+			check(!sendSupervisorPacket(pair[1], &byte, 1, pair, 2));
+			FD first, second;
+			int error = receiveSupervisorPacket(pair[0], peer, &byte, 1, 2, first, second);
+			if (exhaust) {
+				check(error == -EMFILE && !first && !second);
+				check(fcntl(spare, F_GETFD) == -1 && errno == EBADF);
+			} else {
+				check(!error && first.fd() >= 3 && second.fd() >= 3);
+				check(fcntl(first.fd(), F_GETFD) == FD_CLOEXEC && fcntl(second.fd(), F_GETFD) == FD_CLOEXEC);
+			}
+			for (int fd : {0, 1}) check(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+		}
+		_exit(0);
+	}
+	int status;
+	check(waitpid(child, &status, 0) == child && status == 0);
+}
+
 int main() {
+	closedSlots();
 	alarm(10);
 	unexpectedDescriptor(false);
 	unexpectedDescriptor(true);

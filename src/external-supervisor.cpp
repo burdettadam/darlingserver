@@ -213,9 +213,11 @@ int ExternalSupervisor::enrollOnce(FD connection, const NativeWorkContext& conte
 		if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) return -errno;
 		local[i] = FD(pair[0]);
 		remote[i] = FD(pair[1]);
-		channels[i] = pair[1];
+		if (int error = moveAboveStdio(local[i])) return error;
+		if (int error = moveAboveStdio(remote[i])) return error;
+		channels[i] = remote[i].fd();
 		int enable = 1;
-		if (setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable))) return -errno;
+		if (setsockopt(local[i].fd(), SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable))) return -errno;
 	}
 	if (int error = sendReply(socket, budget, [&] {
 		if (int error = checkServerImages()) return error;

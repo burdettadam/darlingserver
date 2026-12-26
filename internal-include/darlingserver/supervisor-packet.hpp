@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-#include <darlingserver/utility.hpp>
+#include <darlingserver/native-private-fd.hpp>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -62,8 +62,12 @@ inline int decodeSupervisorPacket(msghdr& message, ssize_t count, size_t respons
 		} else shape = false;
 	}
 	if (count != static_cast<ssize_t>(responseSize) || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
-		!shape || descriptors != expectedDescriptors || rightsRecords != unsigned(expectedDescriptors != 0) || credentials != 1 ||
+		!shape || descriptors > 2 || descriptors != expectedDescriptors || rightsRecords != unsigned(expectedDescriptors != 0) || credentials != 1 ||
 		sender.pid != expected.pid || sender.uid != expected.uid || sender.gid != expected.gid) return -EPROTO;
+	// recvmsg may have used vacant local standard slots. Finish both
+	// relocations before publishing either right, even under FD pressure.
+	for (unsigned i = 0; i < descriptors; ++i)
+		if (int error = moveAboveStdio(received[i])) return error;
 	if (descriptors > 0) first = std::move(received[0]);
 	if (descriptors > 1) second = std::move(received[1]);
 	return 0;
