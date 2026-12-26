@@ -123,8 +123,11 @@ For initial image requests, pin the expected loader from the trusted
 installation before launch and pass the owned `O_PATH | O_CLOEXEC` descriptor
 as `initialLoader`. Both tasks still run the server at enrollment. At first
 check-in the child must instead match the pinned loader by device and inode.
-A matching checksum alone is insufficient. This check cannot establish
-which guest program the loader has mapped or authorize a response.
+A matching checksum alone is insufficient. On Legacy startup, the loader
+checks in with the source for `vchroot` open, before signing and mapping it.
+Only later does `vchroot` exec the configured init program. A check for
+mapped `launchd` at this point would reject ordinary startup. Neither an
+open source file nor the loader match authorizes a response.
 
 On initial channel readiness, call `receiveInitialRequest` once. It consumes
 one credential-checked request without accepting any descriptors. It checks

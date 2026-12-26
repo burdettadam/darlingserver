@@ -67,9 +67,9 @@ int main() {
 	auto image = [] { return FD(open("/proc/self/exe", O_PATH | O_CLOEXEC)); };
 	auto callerPin = pin(caller), cli = image();
 	std::optional<ExternalSupervisor> session;
-	auto prepare = [&](pid_t subject) {
+	auto prepare = [&](pid_t subject, FD loader = {}) {
 		return ProtectedLegacy::prepareSupervisor(caller, callerPin.fd(), cli.fd(),
-			{record.server, getuid(), getgid()}, pin(record.server), record.child, pin(subject), image(), session);
+			{record.server, getuid(), getgid()}, pin(record.server), record.child, pin(subject), image(), session, std::move(loader));
 	};
 	for (int fd : {0, 1, 2}) check(!close(fd));
 	auto vacant = [] {
@@ -94,7 +94,11 @@ int main() {
 	check(!verify(record.child));
 	if (ProtectedLegacy::enrollSupervisor) {
 		check(prepare(record.server) == -ESTALE && !session);
-		check(!prepare(record.child) && session && !session->status());
+		FD invalid(open("/proc/self/exe", O_PATH));
+		check(invalid.fd() == 0);
+		check(prepare(record.child, std::move(invalid)) == -EINVAL && !session);
+		vacant();
+		check(!prepare(record.child, image()) && session && !session->status());
 		check(prepare(record.child) == -EBUSY);
 	} else {
 		check(prepare(record.child) == -EOPNOTSUPP && !session);
