@@ -66,6 +66,7 @@ exec_component(credentials exec_credential_commit exec_backend)
 
 # Optional kernel capabilities are separate from the mandatory unit tests.
 target_link_options(dserver_external_supervisor_test PRIVATE -Wl,--wrap=accept4,--wrap=recvmsg)
+target_link_options(dserver_supervisor_session_test PRIVATE -Wl,--wrap=sendmsg)
 add_test(NAME darlingserver_exec_listener COMMAND dserver_external_supervisor_test --listener)
 add_test(NAME darlingserver_exec_traced COMMAND dserver_exec_supervisor_test --traced)
 set_tests_properties(darlingserver_exec_listener darlingserver_exec_traced

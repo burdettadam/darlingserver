@@ -48,6 +48,20 @@ int ExternalSupervisor::awaitInput(int fd, const NativeWorkContext& budget, Read
 	}
 }
 
+// SOCK_SEQPACKET sends the entire reply or none of it. Retain the original
+// evidence and rights across backpressure. Never retry a validation error.
+template<class Validate, class Send>
+int ExternalSupervisor::sendReply(int fd, const NativeWorkContext& budget, Validate validate, Send send) const {
+	for (;;) {
+		if (int error = serviceStatus(SupervisorTransport::waitCapture(budget, fd, _child.fd(), _parent.fd(), POLLOUT)))
+			return error;
+		if (int error = validate()) return error;
+		if (int error = serviceStatus(budget.checkpoint())) return error;
+		const int error = send();
+		if (!wouldRetry(error)) return error;
+	}
+}
+
 int ExternalSupervisor::acceptEnrollment(int listener, const NativeWorkContext& context) {
 	if (_spent) return -EALREADY;
 	const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
@@ -90,9 +104,9 @@ int ExternalSupervisor::enroll(FD connection, const NativeWorkContext& context) 
 		int enable = 1;
 		if (setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable))) return -errno;
 	}
-	if (int error = evidence.finish()) return error;
-	if (int error = serviceStatus(budget.checkpoint())) return error;
-	if (int error = sendSupervisorPacket(socket, &request, sizeof(request), channels, 2)) return error;
+	if (int error = sendReply(socket, budget, [&] { return evidence.recheck(); }, [&] {
+		return sendSupervisorPacket(socket, &request, sizeof(request), channels, 2);
+	})) return error;
 	_initial = std::move(local[0]);
 	_replacement = std::move(local[1]);
 	return 0;
@@ -191,9 +205,6 @@ int ExternalSupervisor::respondStandards(const Protocol::Binding admit, Standard
 		const StandardSample* previous) -> int {
 		if (int error = serviceStatus(budget.checkpoint())) return error;
 		if (int error = sample.inspect(_child.fd(), _expected.nativeProcess)) return error;
-		StandardSample last;
-		if (int error = last.inspect(_child.fd(), _expected.nativeProcess)) return error;
-		if (int error = sample.compare(last)) return error;
 		if (previous) {
 			if (int error = repair ? previous->verifyRepair(issued, sample) : previous->compare(sample)) return error;
 		} else if (repair) {
@@ -201,10 +212,12 @@ int ExternalSupervisor::respondStandards(const Protocol::Binding admit, Standard
 		}
 		Protocol::Response response{};
 		if (int error = Protocol::encodeResponse(binding, sample.slots, response)) return error;
-		const bool pairedAdmit = mode != StandardMode::ObserveOnly && !previous;
-		if (int error = pairedAdmit ? evidence.recheck() : evidence.finish()) return error;
-		if (int error = serviceStatus(budget.checkpoint())) return error;
-		return sendSupervisorPacket(channel, &response, sizeof(response));
+		return sendReply(channel, budget, [&] {
+			StandardSample last;
+			if (int error = last.inspect(_child.fd(), _expected.nativeProcess)) return error;
+			if (int error = sample.compare(last)) return error;
+			return evidence.recheck();
+		}, [&] { return sendSupervisorPacket(channel, &response, sizeof(response)); });
 	};
 
 	StandardSample admitted;

@@ -19,6 +19,8 @@ class ExternalSupervisor final {
 	int validateLaunch() const;
 	template<class Read>
 	int awaitInput(int fd, const NativeWorkContext& budget, Read read) const;
+	template<class Validate, class Send>
+	int sendReply(int fd, const NativeWorkContext& budget, Validate validate, Send send) const;
 public:
 	ExternalSupervisor(ucred launcher, SupervisorEnrollment expected, FD parent, FD child):
 		_launcher(launcher), _expected(expected), _parent(std::move(parent)), _child(std::move(child)) {}

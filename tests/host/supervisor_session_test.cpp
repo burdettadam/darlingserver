@@ -36,6 +36,22 @@ static bool paired(Case scenario) {
 }
 
 static void check(bool ok) { if (!ok) std::abort(); }
+
+// Only the service process injects interruptions. No packet or rights have
+// reached the peer until the real sendmsg succeeds.
+static bool interruptReplies;
+static unsigned replyAttempts;
+extern "C" ssize_t __real_sendmsg(int, const msghdr*, int);
+extern "C" ssize_t __wrap_sendmsg(int fd, const msghdr* message, int flags) {
+	if (interruptReplies) {
+		const unsigned step = replyAttempts++ % 3;
+		if (step != 2) {
+			errno = step ? EAGAIN : EINTR;
+			return -1;
+		}
+	}
+	return __real_sendmsg(fd, message, flags);
+}
 static FD pin(pid_t pid) {
 	FD fd(syscall(SYS_pidfd_open, pid, 0));
 	check(fd.fd() >= 0);
@@ -309,6 +325,8 @@ static void run(Case scenario) {
 	}
 	check(service.respondStandards(admit, Mode::PreserveExisting) == -ENOTCONN);
 	ready(control.fd());
+	interruptReplies = scenario == Case::Normal;
+	replyAttempts = 0;
 	check(!service.enroll(std::move(control)));
 	check(service.respondStandards(admit, Mode::PreserveExisting) == -EAGAIN);
 	check(write(fixture.fd(), ".", 1) == 1);
@@ -344,6 +362,8 @@ static void run(Case scenario) {
 		check(!service.respondStandards(binding(child, dserver_exec_startup_admit, 9), Mode::ObserveOnly));
 		ready(service.replacement());
 		check(!service.respondStandards(binding(child, dserver_exec_startup_admit, 10), Mode::PreserveExisting));
+		check(replyAttempts == 6 * 3); // enrollment and five phase replies
+		interruptReplies = false;
 	} else if (scenario == Case::Observe || scenario == Case::Repair) {
 		check(!result && service.initial() >= 0 && service.replacement() >= 0);
 	} else {
