@@ -76,6 +76,9 @@ public:
 	// correlates messages only. The service must separately validate the image
 	// and authorize any reply, or destroy the session without replying.
 	int receiveInitialRequest(SupervisorCaptureBinding& output, const NativeWorkContext& context = {});
+	// For a service worker starting immediately after enrollment. Await
+	// readiness and receive under one deadline, with the same reply rules.
+	int awaitInitialRequest(SupervisorCaptureBinding& output, const NativeWorkContext& context = {});
 	// The launch record selects this mode before the first request. An
 	// observation never retains endpoints beyond its reply. Preservation
 	// pairs Admit and Confirm on one bounded service worker.

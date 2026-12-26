@@ -8,19 +8,26 @@ namespace DarlingServer::SupervisorTransport {
 inline constexpr auto timeout = std::chrono::seconds(15);
 
 inline NativeWorkOutcome waitCapture(const NativeWorkContext& context, int channel,
-	int lifetimeDescriptor, int supervisorLifetime, short events, int callerLifetime = -1) {
+	int lifetimeDescriptor, int supervisorLifetime, short events, int callerLifetime = -1,
+	int pairedChannel = -1) {
 	for (;;) {
 		if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
-		struct pollfd pending[]{{channel, events, 0}, {lifetimeDescriptor, POLLIN | POLLHUP, 0},
-			{supervisorLifetime, POLLIN | POLLHUP, 0}, {callerLifetime, POLLIN | POLLHUP, 0}};
-		const int ready = poll(pending, callerLifetime < 0 ? 3 : 4, context.pollTimeoutMilliseconds());
+		// A paired socket is watched for shutdown only. Data queued for a
+		// different phase must neither wake this wait nor be consumed here.
+		const short requested = pairedChannel < 0 ? events : events | POLLRDHUP;
+		struct pollfd pending[]{{channel, requested, 0}, {lifetimeDescriptor, POLLIN | POLLHUP, 0},
+			{supervisorLifetime, POLLIN | POLLHUP, 0}, {callerLifetime, POLLIN | POLLHUP, 0},
+			{pairedChannel, POLLRDHUP, 0}};
+		const int ready = poll(pending, pairedChannel >= 0 ? 5 : callerLifetime < 0 ? 3 : 4, context.pollTimeoutMilliseconds());
 		if (ready < 0) { if (errno == EINTR) continue; return {-errno}; }
 		if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 		// A slice timeout is a chance to observe retirement. Only the single
 		// entry deadline ends the operation, including across interrupted polls.
 		if (!ready) continue;
 		if (pending[1].revents || pending[3].revents) return {-ESRCH};
-		if (pending[2].revents) return {-EPIPE};
+		if (pending[2].revents || pending[4].revents) return {-EPIPE};
+		if (pairedChannel >= 0 && (pending[0].revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)))
+			return {-EPIPE};
 		if (pending[0].revents & events) return {};
 		if (pending[0].revents) return {-EPIPE};
 	}

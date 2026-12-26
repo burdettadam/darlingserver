@@ -12,7 +12,7 @@
 using namespace DarlingServer;
 
 // Inject only in the service child, before the kernel consumes anything.
-static bool interruptAccept, retryReceive;
+static bool interruptAccept, retryReceive, receivedPacket;
 static unsigned receiveAttempts;
 extern "C" int __real_accept4(int, sockaddr*, socklen_t*, int);
 extern "C" int __wrap_accept4(int fd, sockaddr* address, socklen_t* length, int flags) {
@@ -29,7 +29,9 @@ extern "C" ssize_t __wrap_recvmsg(int fd, msghdr* message, int flags) {
 		errno = EAGAIN;
 		return -1;
 	}
-	return __real_recvmsg(fd, message, flags);
+	const auto count = __real_recvmsg(fd, message, flags);
+	if (count > 0) receivedPacket = true;
+	return count;
 }
 
 static void check(bool condition) {
@@ -50,7 +52,8 @@ static FD serverImage() {
 enum class Case { Valid, MissingImage, WrongImage, ChangedImage, WrongManifest, WrongLauncher, WrongChild, WrongLifetime, MissingCredentials,
 	Cancelled, CancelBeforeRetry, TimedOut, NotListening };
 
-enum class Initial { None, Valid, ChangedIdentity, MissingLoader, WrongLoader, WrongChild, ExtraRight, Cancel };
+enum class Initial { None, Valid, ChangedIdentity, MissingLoader, WrongLoader, WrongChild, ExtraRight,
+	Cancel, CancelAfterReceive, ReplacementClosed, Await };
 static void exchange(pid_t child, Case mode, int gate = -1, Initial initial = Initial::None) {
 	const ucred launcher{getpid(), getuid(), getgid()};
 	auto parent = pin(launcher.pid);
@@ -63,6 +66,8 @@ static void exchange(pid_t child, Case mode, int gate = -1, Initial initial = In
 	if (mode != Case::MissingCredentials)
 		check(!setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable)));
 	check(!setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable)));
+	int ready[2]{-1, -1};
+	if (initial == Initial::ReplacementClosed) check(!pipe2(ready, O_CLOEXEC));
 	auto service = fork();
 	check(service >= 0);
 	if (!service) {
@@ -122,21 +127,44 @@ static void exchange(pid_t child, Case mode, int gate = -1, Initial initial = In
 			if (initial != Initial::None) {
 				SupervisorCaptureBinding binding{};
 				retryReceive = true;
-				auto cancel = [&] { return initial == Initial::Cancel && !retryReceive; };
-				int error = session.receiveInitialRequest(binding, NativeWorkContext(cancel));
-				if (initial == Initial::Valid || initial == Initial::ChangedIdentity) {
+				// Distinguish cancellation on injected EAGAIN from cancellation
+				// after the kernel has actually handed us the initial packet.
+				receivedPacket = false;
+				auto cancel = [&] {
+					return (initial == Initial::Cancel && !retryReceive) ||
+						(initial == Initial::CancelAfterReceive && receivedPacket);
+				};
+				NativeWorkContext receiveContext(cancel);
+				if (initial == Initial::ReplacementClosed) {
+					close(ready[0]);
+					check(write(ready[1], "r", 1) == 1);
+					close(ready[1]);
+					receiveContext = receiveContext.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(2));
+				}
+				const bool await = initial == Initial::Await || initial == Initial::CancelAfterReceive ||
+					initial == Initial::ReplacementClosed;
+				int error = await
+					? session.awaitInitialRequest(binding, receiveContext)
+					: session.receiveInitialRequest(binding, receiveContext);
+				if (initial == Initial::Valid || initial == Initial::Await || initial == Initial::ChangedIdentity) {
 					check(!error && binding.initialFor(child) && binding.processIdentity == 42);
 					if (initial == Initial::ChangedIdentity) {
 						SupervisorStandardProtocol::Binding admit{3, child, 43, 1, 1, dserver_exec_startup_admit, 0};
 						check(session.respondStandards(admit, ExternalSupervisor::StandardMode::ObserveOnly) == -ESTALE);
 					} else {
-						check(session.receiveInitialRequest(binding) == -EALREADY);
+						check((await ? session.awaitInitialRequest(binding) :
+							session.receiveInitialRequest(binding)) == -EALREADY);
 					}
 				} else {
-					check(error == (initial == Initial::Cancel ? -ECANCELED :
+					const bool cancelled = initial == Initial::Cancel || initial == Initial::CancelAfterReceive;
+					if (cancelled) check(receivedPacket == (initial == Initial::CancelAfterReceive));
+					if (initial == Initial::ReplacementClosed) check(!receivedPacket);
+					check(error == (cancelled ? -ECANCELED :
+						initial == Initial::ReplacementClosed ? -EPIPE :
 						initial == Initial::MissingLoader ? -EBADF :
 						initial == Initial::WrongLoader ? -ESTALE : -EPROTO));
 					check(binding.nativeProcess == -1 && binding.processIdentity == UINT64_MAX);
+					check(session.receiveInitialRequest(binding) == -ENOTCONN);
 				}
 				check(session.initial() < 0 && session.replacement() < 0 && session.status() == -ENOTCONN);
 				_exit(0);
@@ -174,6 +202,17 @@ static void exchange(pid_t child, Case mode, int gate = -1, Initial initial = In
 		check(!receiveSupervisorPacket(control.fd(), supervisor, &offer, sizeof(offer), 2, first, second));
 		check(!std::memcmp(&offer, &expected, sizeof(offer)));
 		check(!SupervisorTransport::prepareChannelPair(first.fd(), second.fd(), supervisor));
+		if (initial == Initial::ReplacementClosed) {
+			// Keep the initial channel and both processes alive. The service
+			// must notice peer shutdown without waiting for an initial packet.
+			close(ready[1]);
+			char marker;
+			check(read(ready[0], &marker, 1) == 1 && marker == 'r');
+			close(ready[0]);
+			check(!shutdown(second.fd(), SHUT_WR));
+			reap(service);
+			return;
+		}
 		if (initial != Initial::None) {
 			SupervisorCaptureBinding request{1, initial == Initial::WrongChild ? launcher.pid : child, 42, 0};
 			check(!sendSupervisorPacket(first.fd(), &request, sizeof(request),
@@ -391,7 +430,8 @@ int main(int argc, char** argv) {
 			Case::WrongChild, Case::WrongLifetime, Case::MissingCredentials, Case::Cancelled,
 			Case::CancelBeforeRetry, Case::TimedOut, Case::NotListening}) exchange(child, mode);
 		for (auto initial : {Initial::Valid, Initial::ChangedIdentity, Initial::MissingLoader,
-			Initial::WrongLoader, Initial::WrongChild, Initial::ExtraRight, Initial::Cancel})
+			Initial::WrongLoader, Initial::WrongChild, Initial::ExtraRight, Initial::Cancel,
+			Initial::CancelAfterReceive, Initial::ReplacementClosed, Initial::Await})
 			exchange(child, Case::Valid, -1, initial);
 		exchange(child, Case::ChangedImage, gate[1]);
 	}

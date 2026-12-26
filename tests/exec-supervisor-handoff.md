@@ -80,6 +80,15 @@ It retains both descendant pidfds on success. Missing procfs children data,
 multiple children or identity mismatches fail the observation. These samples
 cannot establish continuous ancestry or supply an authorized launch record.
 
+For a separately verified installation such as Composefs, use
+`ExternalSupervisor::prepareLaunch` with the manifest digest checked by the
+service before launch. Supply the independently recorded caller, launcher,
+child, and executable pins, including the loader for initial capture.
+The service must verify the configured installation and launcher identity.
+The factory checks the launch record and binds enrollment to the supplied
+digest. Never use a digest from the enrollment packet or enable Legacy
+selection to construct this session.
+
 For a protected legacy installation, link the full build's
 `dserver_external_supervisor` and use `ProtectedLegacy::prepareSupervisor`
 from `legacy-supervisor.hpp`. The service supplies independently recorded
@@ -129,9 +138,17 @@ Only later does `vchroot` exec the configured init program. A check for
 mapped `launchd` at this point would reject ordinary startup. Neither an
 open source file nor the loader match authorizes a response.
 
-On initial channel readiness, call `receiveInitialRequest` once. It consumes
-one credential-checked request without accepting any descriptors. It checks
-the pinned launcher and child across the receive and binds subsequent
+A dedicated worker can call `awaitInitialRequest` immediately after enrollment.
+It waits for the initial packet while the launcher starts its workers. One
+15-second budget covers readiness and receipt. The wait observes both
+process lifetimes and shutdown of either channel. It leaves replacement
+data untouched. Cancellation after receipt still retires both channels
+without publishing the binding.
+
+If an event loop already signaled initial channel readiness, call
+`receiveInitialRequest` directly instead. Both routes consume
+one credential-checked request without accepting any descriptors. Both check
+the pinned launcher and child across the receive and bind subsequent
 standard descriptor requests to the same process identity. Errors retire
 the enrolled session. The binding correlates requests only. The service
 must independently authorize the image and any reply. Destroy the session

@@ -216,7 +216,8 @@ template<class Read>
 int ExternalSupervisor::awaitInput(int fd, const NativeWorkContext& budget, Read read) const {
 	if (fd < 0) return -EBADF;
 	for (;;) {
-		if (int error = serviceStatus(SupervisorTransport::waitCapture(budget, fd, _child.fd(), _parent.fd(), POLLIN, callerFd())))
+		if (int error = serviceStatus(SupervisorTransport::waitCapture(budget, fd, _child.fd(), _parent.fd(),
+			POLLIN, callerFd(), fd == _initial.fd() ? _replacement.fd() : -1)))
 			return error;
 		int error = read();
 		if (!wouldRetry(error)) return error;
@@ -364,6 +365,18 @@ int ExternalSupervisor::retire(int error) {
 	_initial = {};
 	_replacement = {};
 	return error;
+}
+
+int ExternalSupervisor::awaitInitialRequest(SupervisorCaptureBinding& output,
+	const NativeWorkContext& context) {
+	if (_initial.fd() < 0 || _replacement.fd() < 0) return -ENOTCONN;
+	if (_initialIdentity || _last.imageSequence) return retire(-EALREADY);
+	const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
+	// The launcher can still be starting workers. Observe the transaction
+	// from readiness through the receive, including all unconsumed retries.
+	if (int error = serviceStatus(SupervisorTransport::waitCapture(budget, _initial.fd(), _child.fd(),
+		_parent.fd(), POLLIN, callerFd(), _replacement.fd()))) return retire(error);
+	return receiveInitialRequest(output, budget);
 }
 
 int ExternalSupervisor::receiveInitialRequest(SupervisorCaptureBinding& output,
