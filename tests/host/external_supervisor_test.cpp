@@ -50,7 +50,8 @@ static FD serverImage() {
 enum class Case { Valid, MissingImage, WrongImage, ChangedImage, WrongManifest, WrongLauncher, WrongChild, WrongLifetime, MissingCredentials,
 	Cancelled, CancelBeforeRetry, TimedOut, NotListening };
 
-static void exchange(pid_t child, Case mode, int gate = -1) {
+enum class Initial { None, Valid, ChangedIdentity, WrongChild, ExtraRight, Cancel };
+static void exchange(pid_t child, Case mode, int gate = -1, Initial initial = Initial::None) {
 	const ucred launcher{getpid(), getuid(), getgid()};
 	auto parent = pin(launcher.pid);
 	auto subject = pin(child);
@@ -109,6 +110,26 @@ static void exchange(pid_t child, Case mode, int gate = -1) {
 		if (mode == Case::CancelBeforeRetry) check(receiveAttempts == 1 && !retryReceive);
 		if (mode == Case::Valid) {
 			check(!result && !session.status() && !session.runtimeStatus());
+			if (initial != Initial::None) {
+				SupervisorCaptureBinding binding{};
+				retryReceive = true;
+				auto cancel = [&] { return initial == Initial::Cancel && !retryReceive; };
+				int error = session.receiveInitialRequest(binding, NativeWorkContext(cancel));
+				if (initial == Initial::Valid || initial == Initial::ChangedIdentity) {
+					check(!error && binding.initialFor(child) && binding.processIdentity == 42);
+					if (initial == Initial::ChangedIdentity) {
+						SupervisorStandardProtocol::Binding admit{3, child, 43, 1, 1, dserver_exec_startup_admit, 0};
+						check(session.respondStandards(admit, ExternalSupervisor::StandardMode::ObserveOnly) == -ESTALE);
+					} else {
+						check(session.receiveInitialRequest(binding) == -EALREADY);
+					}
+				} else {
+					check(error == (initial == Initial::Cancel ? -ECANCELED : -EPROTO));
+					check(binding.nativeProcess == -1 && binding.processIdentity == UINT64_MAX);
+				}
+				check(session.initial() < 0 && session.replacement() < 0 && session.status() == -ENOTCONN);
+				_exit(0);
+			}
 			char a, b;
 			check(read(session.initial(), &a, 1) == 1 && a == 'a');
 			check(read(session.replacement(), &b, 1) == 1 && b == 'b');
@@ -142,6 +163,13 @@ static void exchange(pid_t child, Case mode, int gate = -1) {
 		check(!receiveSupervisorPacket(control.fd(), supervisor, &offer, sizeof(offer), 2, first, second));
 		check(!std::memcmp(&offer, &expected, sizeof(offer)));
 		check(!SupervisorTransport::prepareChannelPair(first.fd(), second.fd(), supervisor));
+		if (initial != Initial::None) {
+			SupervisorCaptureBinding request{1, initial == Initial::WrongChild ? launcher.pid : child, 42, 0};
+			check(!sendSupervisorPacket(first.fd(), &request, sizeof(request),
+				&descriptor, initial == Initial::ExtraRight ? 1 : 0));
+			reap(service);
+			return;
+		}
 		check(send(first.fd(), "a", 1, MSG_NOSIGNAL) == 1);
 		check(send(second.fd(), "b", 1, MSG_NOSIGNAL) == 1);
 	} else {
@@ -344,6 +372,8 @@ int main(int argc, char** argv) {
 		for (auto mode : {Case::Valid, Case::MissingImage, Case::WrongImage, Case::WrongManifest, Case::WrongLauncher,
 			Case::WrongChild, Case::WrongLifetime, Case::MissingCredentials, Case::Cancelled,
 			Case::CancelBeforeRetry, Case::TimedOut, Case::NotListening}) exchange(child, mode);
+		for (auto initial : {Initial::Valid, Initial::ChangedIdentity, Initial::WrongChild, Initial::ExtraRight, Initial::Cancel})
+			exchange(child, Case::Valid, -1, initial);
 		exchange(child, Case::ChangedImage, gate[1]);
 	}
 	close(gate[1]);

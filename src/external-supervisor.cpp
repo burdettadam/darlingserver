@@ -19,9 +19,9 @@ int ExternalSupervisor::validateLaunch() const {
 	return checkCaller();
 }
 
-// Until the launcher releases its waiting child, both must still be
-// running the executable pinned independently by the service. These are
-// rejection checks only. A pidfd continues to refer to a task across exec.
+// Both tasks must match the pinned server at enrollment. At initial
+// capture only the launcher must still match. These are rejection checks
+// only. A pidfd continues to refer to a task across exec.
 namespace {
 int checkImages(int image, std::initializer_list<pid_t> processes) {
 	struct stat expected{};
@@ -325,6 +325,33 @@ int ExternalSupervisor::retire(int error) {
 	return error;
 }
 
+int ExternalSupervisor::receiveInitialRequest(SupervisorCaptureBinding& output,
+	const NativeWorkContext& context) {
+	if (_initial.fd() < 0 || _replacement.fd() < 0) return -ENOTCONN;
+	if (_initialIdentity || _last.imageSequence) return retire(-EALREADY);
+	const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
+	if (int error = serviceStatus(budget.checkpoint())) return retire(error);
+	ExecNativeObservers::PairObservation evidence;
+	if (int error = evidence.begin(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess))
+		return retire(error);
+	SupervisorCaptureBinding request{};
+	FD first, second;
+	if (int error = awaitInput(_initial.fd(), budget, [&] {
+		return receiveSupervisorPacket(_initial.fd(), _launcher, &request, sizeof(request), 0, first, second);
+	})) return retire(error);
+	if (!request.initialFor(_expected.nativeProcess)) return retire(-EPROTO);
+	// The child has already entered its loader. Only the launcher should
+	// still match the executable pinned before enrollment.
+	if (int error = checkImages(_serverImage.fd(), {_launcher.pid})) return retire(error);
+	if (int error = evidence.recheck()) return retire(error);
+	for (int channel : {_initial.fd(), _replacement.fd()})
+		if (int error = SupervisorTransport::channelShutdownStatus(channel)) return retire(error);
+	if (int error = serviceStatus(budget.checkpoint())) return retire(error);
+	_initialIdentity = request.processIdentity;
+	output = request;
+	return 0;
+}
+
 int ExternalSupervisor::respondStandards(const Protocol::Binding admit, StandardMode mode,
 	const NativeWorkContext& context, IssuedStandards* authority) {
 	if (_replacement.fd() < 0) return -ENOTCONN;
@@ -335,6 +362,7 @@ int ExternalSupervisor::respondStandards(const Protocol::Binding admit, Standard
 	if (!Protocol::validBinding(admit)) return retire(-EINVAL);
 	if (admit.phase != dserver_exec_startup_admit) return retire(-EPROTO);
 	if (admit.nativeProcess != _expected.nativeProcess || admit.imageSequence <= _last.imageSequence ||
+		(_initialIdentity && admit.processIdentity != *_initialIdentity) ||
 		(_last.imageSequence && admit.processIdentity != _last.processIdentity)) return retire(-ESTALE);
 
 	const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);

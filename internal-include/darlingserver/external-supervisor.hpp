@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/native-work.hpp>
+#include <darlingserver/capture-policy.hpp>
 #include <optional>
 #include <darlingserver/native-standard-snapshot.hpp>
 #include <darlingserver/supervisor-packet.hpp>
@@ -36,6 +37,7 @@ private:
 	const SupervisorEnrollment _expected;
 	FD _parent, _child, _serverImage, _initial, _replacement;
 	bool _spent = false;
+	std::optional<uint64_t> _initialIdentity;
 	SupervisorStandardProtocol::Binding _last{};
 	int retire(int error);
 	int validateLaunch() const;
@@ -58,6 +60,10 @@ public:
 	// connection share one enrollment implementation and bounded wait.
 	int acceptEnrollment(int listener, const NativeWorkContext& context = {});
 	int enroll(FD connection, const NativeWorkContext& context = {});
+	// Consume one initial request on a readable channel. The returned binding
+	// correlates messages only. The service must separately validate the image
+	// and authorize any reply, or destroy the session without replying.
+	int receiveInitialRequest(SupervisorCaptureBinding& output, const NativeWorkContext& context = {});
 	// The launch record selects this mode before the first request. An
 	// observation never retains endpoints beyond its reply. Preservation
 	// pairs Admit and Confirm on one bounded service worker.

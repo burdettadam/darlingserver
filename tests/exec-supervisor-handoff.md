@@ -119,6 +119,14 @@ can survive socket closure while the child and original peer are still alive.
 Credential validation rechecks the memory receipt even when the profile does
 not request descriptor metadata.
 
+On initial channel readiness, call `receiveInitialRequest` once. It consumes
+one credential-checked request without accepting any descriptors. It checks
+the pinned launcher and child across the receive and binds subsequent
+standard descriptor requests to the same process identity. Errors retire
+the enrolled session. The binding correlates requests only. The service
+must independently authorize the image and any reply. Destroy the session
+immediately if the responder is unavailable.
+
 ## Descriptor requests
 
 On a readable replacement channel, the service calls
