@@ -26,18 +26,22 @@ inline NativeWorkOutcome waitCapture(const NativeWorkContext& context, int chann
 	}
 }
 
-// Enrollment exchanges the waiting child pidfd for two transport endpoints.
-// Memory returns one right. Metadata retains only the kernel peer pidfd.
+// Keep the kernel peer separate from the rights carried by a reply.
+// Publish all three together only after final lifetime checks.
+struct Reply {
+	FD peer;
+	FD first, second;
+};
 inline NativeWorkOutcome exchange(const NativeWorkContext& context,
 	int channel, const struct ucred& supervisor,
 	const void* request, size_t requestSize, void* response, size_t responseSize,
-	unsigned expectedDescriptors, int lifetimeDescriptor, FD& output, bool& exchangeStarted,
-	FD* replacement = nullptr) {
+	unsigned expectedDescriptors, int lifetimeDescriptor, Reply& output, bool& exchangeStarted) {
 	exchangeStarted = false;
 	if (!request || !response || !requestSize || !responseSize ||
 		requestSize > SupervisorStandardProtocol::requestSize ||
 		responseSize > SupervisorStandardProtocol::responseSize || expectedDescriptors > 2 ||
-		(expectedDescriptors == 2) != bool(replacement) || (replacement && lifetimeDescriptor < 0)) return {-EINVAL};
+		(expectedDescriptors == 2 && lifetimeDescriptor < 0)) return {-EINVAL};
+	const bool enrollment = expectedDescriptors == 2;
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	if (int error = prepareChannel(channel, supervisor)) return {error};
 	FD peer;
@@ -53,7 +57,7 @@ inline NativeWorkOutcome exchange(const NativeWorkContext& context,
 		// Never retry the higher-level operation on this channel after refusal.
 		exchangeStarted = true;
 		int error = sendSupervisorPacket(channel, request, requestSize,
-			replacement ? &lifetimeDescriptor : nullptr, replacement ? 1 : 0);
+			enrollment ? &lifetimeDescriptor : nullptr, enrollment ? 1 : 0);
 		if (error == -EINTR || error == -EAGAIN || error == -EWOULDBLOCK) continue;
 		if (error) return {error};
 		break;
@@ -70,14 +74,14 @@ inline NativeWorkOutcome exchange(const NativeWorkContext& context,
 		break;
 	}
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
-	if (replacement) {
-		if (int error = prepareChannelPair(
-			first.fd(), second.fd(), supervisor, channel)) return {error};
-		if (int error = processLifetimeStatus(lifetimeDescriptor)) return {error};
-		if (int error = processLifetimeStatus(peer.fd())) return {error == -ESRCH ? -EPIPE : error};
-		*replacement = std::move(second);
+	if (enrollment) {
+		if (int error = prepareChannelPair(first.fd(), second.fd(), supervisor, channel)) return {error};
 	}
-	output = expectedDescriptors ? std::move(first) : std::move(peer);
+	if (lifetimeDescriptor >= 0) {
+		if (int error = processLifetimeStatus(lifetimeDescriptor)) return {error};
+	}
+	if (int error = supervisorStatus(peer.fd())) return {error};
+	output = {std::move(peer), std::move(first), std::move(second)};
 	return {};
 }
 }

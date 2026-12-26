@@ -35,6 +35,11 @@ inline int pinCaptureSupervisor(int channel, FD& output) {
 #endif
 }
 
+inline int supervisorStatus(int lifetime) noexcept {
+	const int error = processLifetimeStatus(lifetime, MissingLifetime::InvalidDescriptor);
+	return error == -ESRCH ? -EPIPE : error;
+}
+
 inline int prepareChannelPair(int initial, int replacement,
 	const struct ucred& supervisor, int parent = -1) {
 	if (initial < 0 || replacement < 0 || parent < -1 || initial == replacement) return -EINVAL;
@@ -57,7 +62,7 @@ inline int prepareChannelPair(int initial, int replacement,
 				return -EINVAL;
 	}
 	for (unsigned i = 0; i < count; ++i)
-		if (int error = processLifetimeStatus(peers[i].fd())) return error == -ESRCH ? -EPIPE : error;
+		if (int error = supervisorStatus(peers[i].fd())) return error;
 	if (int error = prepareChannel(initial, supervisor)) return error;
 	return prepareChannel(replacement, supervisor);
 }

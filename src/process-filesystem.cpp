@@ -1,4 +1,3 @@
-#include <darlingserver/supervisor-channel.hpp>
 #include <darlingserver/process.hpp>
 #include <darlingserver/recorded-stat-projection.hpp>
 #include <darlingserver/thread.hpp>
@@ -42,16 +41,8 @@ int DarlingServer::Process::_prepareSelectedForkChannels(uint64_t issuer, int in
 		return -EOPNOTSUPP;
 	}
 	if (_selectedForkChannels.size() >= 1024) return -EAGAIN;
-	auto supervisor = _replacementImageMemoryCapture;
-	const auto& identity = supervisor->_supervisor;
-	{
-		std::unique_lock lock(supervisor->_mutex, std::try_to_lock);
-		if (!lock) return -EAGAIN;
-		if (supervisor->_channel.fd() < 0 || supervisor->_channelError ||
-			supervisor->_nativeProcess != id() || supervisor->_processIdentity != eternalID()) return -ESTALE;
-		if (int error = SupervisorTransport::prepareChannelPair(
-			initial, replacement, identity, supervisor->_channel.fd())) return error;
-	}
+	if (int error = _replacementImageMemoryCapture->prepareForkChannels(
+		id(), eternalID(), initial, replacement)) return error;
 	FD firstCopy(fcntl(initial, F_DUPFD_CLOEXEC, 0));
 	if (firstCopy.fd() < 0) return -errno;
 	FD secondCopy(fcntl(replacement, F_DUPFD_CLOEXEC, 0));
@@ -297,15 +288,8 @@ int DarlingServer::Process::_prepareForkChannels(const PendingRegistration& pend
 		return 0;
 	};
 	if (int error = current()) return error;
-	{
-		std::unique_lock lock(supervisor->_mutex, std::try_to_lock);
-		if (!lock) return -EAGAIN;
-		if (supervisor->_nativeProcess != parent->id() || supervisor->_processIdentity != parent->eternalID() ||
-			supervisor->_channelError ||
-			supervisor->_channel.fd() < 0) return -ESTALE;
-		if (int error = SupervisorTransport::prepareChannelPair(
-			initial.fd(), replacement.fd(), supervisor->_supervisor, supervisor->_channel.fd())) return error;
-	}
+	if (int error = supervisor->prepareForkChannels(
+		parent->id(), parent->eternalID(), initial.fd(), replacement.fd())) return error;
 	try {
 		auto candidate = std::make_unique<PreparedForkChannels>();
 		candidate->snapshot = snapshot;

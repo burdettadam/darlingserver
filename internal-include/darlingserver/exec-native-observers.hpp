@@ -5,15 +5,17 @@
 #include <darlingserver/utility.hpp>
 #include <algorithm>
 #include <charconv>
+#include <cstdio>
 #include <dirent.h>
+#include <fcntl.h>
 #include <memory>
 #include <new>
-#include <cstdio>
-#include <fcntl.h>
+#include <optional>
 #include <string_view>
 #include <sys/vfs.h>
 #include <linux/magic.h>
 #include <unistd.h>
+#include <utility>
 
 namespace DarlingServer::ExecNativeObservers {
 // Only negative evidence. A tracer outside the procfs PID namespace can be
@@ -116,9 +118,31 @@ inline int threadStatus(std::string_view record, int process, int thread, int co
 	return threads == count ? 0 : -ESTALE;
 }
 
+// One slot per thread reported by the kernel. An open proc task directory
+// continues to refer to the original thread, even if its TID is reused.
+struct LauncherThreads {
+	struct Member {
+		int tid;
+		FD directory;
+	};
+	std::unique_ptr<Member[]> members;
+	int count = 0;
+
+	int recheck(int pid, char (&buffer)[8192]) const noexcept {
+		for (int i = 0; i < count; ++i) {
+			std::string_view record;
+			int error = readRecord("status", buffer, sizeof(buffer), record, members[i].directory.fd());
+			if (error == -ENOENT || error == -ESRCH) return -ESTALE;
+			if (error) return error;
+			if (int status = threadStatus(record, pid, members[i].tid, count)) return status;
+		}
+		return 0;
+	}
+};
+
 // TracerPid is per thread. Use the leader's thread count as an upper bound,
 // refuse churn or repeated TIDs, and anchor all reads to one task directory.
-inline int inspectThreads(int pid, int count, char (&buffer)[8192]) noexcept {
+inline int inspectThreads(int pid, int count, char (&buffer)[8192], LauncherThreads* retained = nullptr) noexcept {
 	if (count < 2) return -EINVAL;
 	char path[64];
 	std::snprintf(path, sizeof(path), "/proc/%d/task", pid);
@@ -130,7 +154,8 @@ inline int inspectThreads(int pid, int count, char (&buffer)[8192]) noexcept {
 	std::unique_ptr<DIR, int(*)(DIR*)> entries(fdopendir(tasks.fd()), closedir);
 	if (!entries) return -errno;
 	tasks.extract(); // owned by entries
-	std::unique_ptr<int[]> seen(new (std::nothrow) int[count]);
+	using Member = LauncherThreads::Member;
+	std::unique_ptr<Member[]> seen(new (std::nothrow) Member[count]);
 	if (!seen) return -ENOMEM;
 	int used = 0;
 	bool leader = false;
@@ -147,19 +172,29 @@ inline int inspectThreads(int pid, int count, char (&buffer)[8192]) noexcept {
 		int tid;
 		auto parsed = std::from_chars(name.data(), name.data() + name.size(), tid);
 		if (parsed.ec != std::errc{} || parsed.ptr != name.data() + name.size() || tid <= 0) return -EPROTO;
-		std::snprintf(path, sizeof(path), "%d/status", tid);
+		int directory = dirfd(entries.get());
+		if (retained) {
+			seen[used].directory = FD(openat(directory, entry->d_name, O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+			if (seen[used].directory.fd() < 0) return -errno;
+			directory = seen[used].directory.fd();
+		} else {
+			std::snprintf(path, sizeof(path), "%d/status", tid);
+		}
 		std::string_view record;
-		if (int error = readRecord(path, buffer, sizeof(buffer), record, dirfd(entries.get()))) return error;
+		if (int error = readRecord(retained ? "status" : path, buffer, sizeof(buffer), record, directory)) return error;
 		if (int error = threadStatus(record, pid, tid, count)) return error;
-		seen[used++] = tid;
+		seen[used++].tid = tid;
 		if (tid == pid) leader = true;
 	}
 	if (!leader || used != count) return -ESTALE;
-	std::sort(seen.get(), seen.get() + used);
-	return std::adjacent_find(seen.get(), seen.get() + used) == seen.get() + used ? 0 : -ESTALE;
+	std::sort(seen.get(), seen.get() + used, [](const Member& a, const Member& b) { return a.tid < b.tid; });
+	for (int i = 1; i < count; ++i) if (seen[i - 1].tid == seen[i].tid) return -ESTALE;
+	if (retained) retained->members = std::move(seen);
+	return 0;
 }
 
-inline int inspectTask(int pidfd, int expectedProcess, int expectedParent, ThreadPolicy policy) noexcept {
+inline int inspectTask(int pidfd, int expectedProcess, int expectedParent, ThreadPolicy policy,
+	LauncherThreads* retained = nullptr) noexcept {
 	int pid;
 	if (int error = lifetimePid(pidfd, pid, expectedParent)) return error;
 	char path[64], buffer[8192];
@@ -173,9 +208,13 @@ inline int inspectTask(int pidfd, int expectedProcess, int expectedParent, Threa
 	if (expectedParent && (field(record, "PPid:", parent) || parent != expectedParent)) return -ESTALE;
 	int threads;
 	if (int error = checkStatus(record, pid, policy, &threads)) return error;
+	if (retained && retained->count && retained->count != threads) return -ESTALE;
 	if (threads > 1) {
-		if (int error = inspectThreads(pid, threads, buffer)) return error;
+		int error = retained && retained->members ? retained->recheck(pid, buffer)
+			: inspectThreads(pid, threads, buffer, retained);
+		if (error) return error;
 	}
+	if (retained) retained->count = threads;
 	return processLifetimeStatus(pidfd);
 }
 
@@ -183,13 +222,54 @@ inline int inspectTask(int pidfd, int expectedProcess, int expectedParent, Threa
 // relation. Keep the launcher alive through the child's status read. These
 // are rejection checks, never proof of exclusive access between observations.
 inline int inspectPair(int launcherFd, pid_t launcher, int childFd, pid_t child,
-	ThreadPolicy launcherPolicy) noexcept {
+	ThreadPolicy launcherPolicy, LauncherThreads* retained = nullptr) noexcept {
 	if (launcher <= 0 || child <= 0 || launcher == child) return -EINVAL;
-	if (int error = inspectTask(launcherFd, launcher, 0, launcherPolicy)) return error;
+	if (int error = inspectTask(launcherFd, launcher, 0, launcherPolicy, retained)) return error;
 	if (int error = inspectTask(childFd, child, launcher, ThreadPolicy::Single)) return error;
 	return processLifetimeStatus(launcherFd);
 }
 }
+
+// Keep both process identities and the launcher's observed membership for
+// one transaction. Matching endpoints cannot prove continuous exclusion.
+class PairObservation {
+	struct Evidence {
+		FD launcherFd, childFd;
+		pid_t launcher, child;
+		ThreadPolicy policy;
+		Detail::LauncherThreads threads;
+
+		int inspect() noexcept {
+			return Detail::inspectPair(launcherFd.fd(), launcher, childFd.fd(), child, policy, &threads);
+		}
+	};
+	std::optional<Evidence> pending;
+
+public:
+	PairObservation() = default;
+	PairObservation(const PairObservation&) = delete;
+	PairObservation& operator=(const PairObservation&) = delete;
+
+	int begin(int launcherFd, pid_t launcher, int childFd, pid_t child,
+		ThreadPolicy policy = ThreadPolicy::Server) noexcept {
+		if (pending) return -EBUSY;
+		Evidence candidate{FD(), FD(), launcher, child, policy, {}};
+		candidate.launcherFd = FD(fcntl(launcherFd, F_DUPFD_CLOEXEC, 3));
+		if (candidate.launcherFd.fd() < 0) return -errno;
+		candidate.childFd = FD(fcntl(childFd, F_DUPFD_CLOEXEC, 3));
+		if (candidate.childFd.fd() < 0) return -errno;
+		if (int error = candidate.inspect()) return error;
+		pending.emplace(std::move(candidate));
+		return 0;
+	}
+
+	int finish() noexcept {
+		if (!pending) return -ESTALE;
+		int result = pending->inspect();
+		pending.reset();
+		return result;
+	}
+};
 
 inline int inspect(int pidfd, int expectedProcess = 0, int expectedParent = 0) noexcept {
 	return Detail::inspectTask(pidfd, expectedProcess, expectedParent, ThreadPolicy::Single);

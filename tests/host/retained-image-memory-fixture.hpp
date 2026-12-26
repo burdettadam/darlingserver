@@ -1,7 +1,7 @@
 #ifndef _DARLINGSERVER_RETAINED_IMAGE_MEMORY_FIXTURE_HPP_
 #define _DARLINGSERVER_RETAINED_IMAGE_MEMORY_FIXTURE_HPP_
 
-#include <darlingserver/supervisor-channel.hpp>
+#include <darlingserver/supervisor-transport.hpp>
 #include <darlingserver/process.hpp>
 #include <darlingserver/thread.hpp>
 #include <darlingserver/retained-image-memory.hpp>
@@ -17,6 +17,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <unistd.h>
 
@@ -48,34 +49,6 @@ public:
 		return 0;
 	}
 
-	// Only the source-bound fixture's validated supervisor exchange may call
-	// this with an externally captured owner. A proc-looking FD alone supplies
-	// no target provenance; the held-child/channel checks belong to that caller.
-	// Consume the candidate on every path and preserve output on refusal.
-	static int adoptSupervisorCapture(Process& process, const CaptureBinding& selected, uint64_t admission,
-		FD memory, std::shared_ptr<const RetainedImageMemory>& output) {
-		if (selected.format != 1 || selected.nativeProcess <= 0) return -EINVAL;
-		if (selected.imageSequence) return -ESTALE;
-		CaptureBinding current;
-		if (int error = select(process, current)) return error;
-		if (current.nativeProcess != selected.nativeProcess ||
-			current.processIdentity != selected.processIdentity || current.imageSequence != selected.imageSequence)
-			return -ESTALE;
-		if (int error = RetainedImageMemory::validateMemory(memory.fd())) return error;
-		std::shared_ptr<const RetainedImageMemory> candidate;
-		try { candidate.reset(new RetainedImageMemory(std::move(memory), selected.processIdentity, selected.imageSequence)); }
-		catch (const std::bad_alloc&) { return -ENOMEM; }
-		{
-			std::shared_lock lock(process._rwlock);
-			if (process._dead || !process._dtapeTask) return -ESRCH;
-			if (process.id() != selected.nativeProcess || process.eternalID() != selected.processIdentity ||
-				process._execImageSequence != selected.imageSequence || process._lastExecAttempt != admission) return -ESTALE;
-			if (!process._pendingExecAttempts.empty() || process._activeExecAttempt) return -EBUSY;
-		}
-		output = std::move(candidate);
-		return 0;
-	}
-
 	static int capture(Process& process, int borrowedProcessDirectory,
 		std::shared_ptr<const RetainedImageMemory>& output) {
 		uint64_t identity, sequence, admission;
@@ -95,7 +68,9 @@ public:
 		FD memory(openat(directory.fd(), "mem", O_WRONLY | O_CLOEXEC | O_NOFOLLOW));
 		if (memory.fd() < 0) return -errno;
 		std::shared_ptr<const RetainedImageMemory> candidate;
-		try { candidate.reset(new RetainedImageMemory(std::move(memory), identity, sequence)); }
+		FD peer(syscall(SYS_pidfd_open, getpid(), 0));
+		if (peer.fd() < 0) return -errno;
+		try { candidate.reset(new RetainedImageMemory(std::move(memory), std::move(peer), identity, sequence)); }
 		catch (const std::bad_alloc&) { return -ENOMEM; }
 		{
 			std::shared_lock lock(process._rwlock);
@@ -134,10 +109,23 @@ public:
 		uint64_t admission = 0;
 		if (int error = select(process, selected, &admission)) return error;
 		if (selected.imageSequence) return -ESTALE;
-		FD memory;
-		if (int error = RetainedImageMemory::exchangeCapture(std::move(channel), supervisor, selected, -1, memory))
-			return error;
-		return adoptSupervisorCapture(process, selected, admission, std::move(memory), output);
+		std::shared_ptr<const RetainedImageMemory> candidate;
+		bool started = false;
+		auto result = RetainedImageMemory::exchangeCaptureOnChannel(
+			NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout),
+			channel.fd(), supervisor, selected, -1, candidate, started);
+		channel = FD();
+		if (!result.succeeded()) return result.stop == NativeWorkStop::TimedOut ? -ETIMEDOUT : result.error;
+		{
+			std::shared_lock lock(process._rwlock);
+			if (process._dead || !process._dtapeTask) return -ESRCH;
+			if (process.id() != selected.nativeProcess || process.eternalID() != selected.processIdentity ||
+				process._execImageSequence != selected.imageSequence || process._lastExecAttempt != admission ||
+				!candidate->matches(selected.processIdentity, selected.imageSequence)) return -ESTALE;
+			if (!process._pendingExecAttempts.empty() || process._activeExecAttempt) return -EBUSY;
+		}
+		output = std::move(candidate);
+		return 0;
 	}
 
 	struct InitialOwnerObservation {
@@ -338,7 +326,7 @@ public:
 			process._activeExecAttempt != attempt || process._lastExecAttempt != attempt ||
 			process._execImageSequence != attempt || !process._imageMemory ||
 			!process._imageMemory->matches(identity, attempt)) return -ESTALE;
-		if (int error = process._selectedExecCompletionStatusLocked(attempt)) return error;
+		if (int error = process._execCompletionStatusLocked(attempt)) return error;
 		SelectedExecObservation candidate{};
 		if (int error = observeCredentialsLocked(process, candidate)) return error;
 		candidate.lastExecAttempt = attempt;

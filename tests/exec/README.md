@@ -16,11 +16,11 @@ builds its own dependencies and runs only the corresponding CTest label.
 | Target | Production code under test | Host boundary |
 | --- | --- | --- |
 | `check-admission` | ExecAdmission, image classification and replacement prerequisites | In-memory metadata and exact credential plans |
-| `check-capture` | Capture binding, nonforcing policy and transport cancellation | Supplied command lines and an inert descriptor over a socket pair |
+| `check-capture` | Initial and replacement receipts, nonforcing policy and cancellation | Supplied command lines, inert descriptors, socket pairs and independent child and supervisor pidfds |
 | `check-enrollment` | Launcher and ExternalSupervisor enrollment | Separate process, pidfds, kernel credentials and real descriptor transfers |
-| `check-observers` | NativePidfd and ExecNativeObservers | Pinned parent and child, per-thread tracer checks and legacy fdinfo reader |
+| `check-observers` | NativePidfd and ExecNativeObservers | Pinned parent and child, worker replacement, per-thread tracer checks and legacy fdinfo reader |
 | `check-descriptors` | Standard descriptor messages and NativeStandardSnapshot | Local file descriptions, duplicates, reopen and flag changes |
-| `check-credentials` | ExecCredentialCommit and ExecTransaction | Real DTAPE task code, controlled admission and plan changes before and during commit |
+| `check-credentials` | ExecCredentialCommit and ExecTransaction | Real DTAPE task code, plan and confirmation replacement before and during commit |
 | `check-supervisor` | ExternalSupervisor replies and ExecSupervisor samples | Three local processes, kernel access to the test child, no installed listener |
 | `check-native` | Filesystem listener and an already traced child | Optional host capabilities, with unavailable cases reported as skipped |
 
@@ -38,6 +38,15 @@ operations, build and run the standalone executable.
 ```sh
 cmake --build build/exec --target dserver_supervisor_standard_protocol_test
 build/exec/dserver_supervisor_standard_protocol_test
+```
+
+Run the capture tests without an installed supervisor or guest memory. The
+receipt test uses the production cache with inert descriptors. It checks both
+image types before and after child or supervisor exit, expired receipts, and
+cancellation on either side of the first send.
+
+```sh
+cmake --build build/exec --target check-capture
 ```
 
 The supervisor test creates a launcher and a waiting child under the test

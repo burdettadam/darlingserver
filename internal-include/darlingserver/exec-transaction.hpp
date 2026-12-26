@@ -15,6 +15,7 @@ class ExecTransaction final {
 	std::shared_ptr<Session> _session;
 	std::shared_ptr<Selection> _selection;
 	std::shared_ptr<const Plan> _plan;
+	decltype(Selection::standardConfirmation) _confirmation;
 	decltype(Selection::supervisor) _supervisor;
 	decltype(Selection::credentialPlan) _credentialPlan;
 	std::shared_ptr<const ExecPublication> _publication;
@@ -30,6 +31,7 @@ class ExecTransaction final {
 	bool hasVerifiedOwners() const noexcept {
 		return _selection && ExecCredentials::samePlan(_credentialPlan, _selection->credentialPlan) &&
 			sameOwner(_plan, _selection->standardPlan) &&
+			sameOwner(_confirmation, _selection->standardConfirmation) &&
 			sameOwner(_supervisor, _selection->supervisor) &&
 			(!_supervisor || _activation.holds(_supervisor->gate, _imageLifetime, _selection->blockingDomain));
 	}
@@ -63,6 +65,7 @@ public:
 				// Bound under the Process lock, before any unlocked source work.
 				_credentialPlan = selection->credentialPlan;
 				_plan = selection->standardPlan;
+				_confirmation = selection->standardConfirmation;
 				_supervisor = selection->supervisor;
 			}
 			return 0;
@@ -99,9 +102,10 @@ public:
 		if (!hasVerifiedOwners()) return -ESTALE;
 		return _credentials.selected(task, _credentialPlan, [&] {
 			if (int error = validate()) return error;
-			if ((_publication || _supervisor) && (!_plan || !_supervisor)) return -EOPNOTSUPP;
-			// Validation may have crossed a callback boundary. Bind the task
-			// mutation to the same plan, supervisor and paused attempt.
+			if ((_publication || _supervisor) && (!_plan || !_confirmation || !_supervisor))
+				return -EOPNOTSUPP;
+			// Process checks receipt liveness. Require that exact Confirm
+			// owner, plan and paused attempt after the validation callback.
 			return hasVerifiedOwners() ? 0 : -ESTALE;
 		}, [&] {
 			if (_supervisor) _activation.committed();

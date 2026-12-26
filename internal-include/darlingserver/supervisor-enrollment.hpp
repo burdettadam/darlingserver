@@ -12,16 +12,16 @@ inline int enroll(int control, const struct ucred& supervisor, const SupervisorE
 	if (!validEnrollment(request) || request.nativeProcess == supervisor.pid || childLifetime < 0) return -EINVAL;
 	if (int error = ExecNativeObservers::inspect(childLifetime, request.nativeProcess)) return error;
 	SupervisorEnrollment echoed{};
-	FD first, second;
+	Reply reply;
 	bool started = false;
 	auto outcome = exchange(NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now() + timeout),
 		control, supervisor, &request, sizeof(request), &echoed, sizeof(echoed), 2,
-		childLifetime, first, started, &second);
+		childLifetime, reply, started);
 	if (!outcome.succeeded()) return outcome.stop == NativeWorkStop::TimedOut ? -ETIMEDOUT : outcome.error;
 	if (std::memcmp(&echoed, &request, sizeof(request))) return -EPROTO;
 	if (int error = ExecNativeObservers::inspect(childLifetime, request.nativeProcess)) return error;
-	initial = std::move(first);
-	replacement = std::move(second);
+	initial = std::move(reply.first);
+	replacement = std::move(reply.second);
 	return 0;
 }
 }

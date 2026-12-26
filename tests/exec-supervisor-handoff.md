@@ -47,6 +47,16 @@ an already accepted connection. Both paths share one deadline capped at
 15 seconds. Cancellation, timeout and refusal consume the record. Serialize
 all calls for a session.
 
+## Capture lifetime
+
+The launcher retains the connected peer pidfd alongside each authenticated
+memory descriptor. Both initial and replacement capture use one transaction
+implementation. Cancellation before the first send leaves the channel usable.
+After an uncertain exchange the channel is retired. An exact cached receipt
+can survive socket closure while the child and original peer are still alive.
+Credential validation rechecks the memory receipt even when the profile does
+not request descriptor metadata.
+
 ## Descriptor requests
 
 After the service has independently established the replacement image and
@@ -61,8 +71,12 @@ compare open descriptions across samples. Linux gives a duplicate its own
 close-on-exec bit, so the original slot flag comes from the pinned child's
 procfs fdinfo. Replies contain metadata only. The launcher and child must
 be single-threaded at enrollment. Once the launcher starts workers, service
-checks include the visible tracer of each launcher thread. The child must
-remain single-threaded for these observations.
+checks include the visible tracer of each launcher thread. Each exchange
+retains both process pins and the observed launcher task directories until
+the final check. Replacing a worker invalidates the sample even when the
+thread count stays constant. The child must remain single-threaded for
+these observations. A supervised credential commit also retains the exact
+confirmation owner through unlocked verification and the task lock.
 
 The service owner still has to install the listener, establish image
 authority independently, and supply the memory capture responder. These

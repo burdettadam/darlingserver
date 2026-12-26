@@ -75,10 +75,19 @@ void dtape_task_publish_credentials(dtape_task_t* task);
 // Ordinary execution refuses set-ID mode bits; it never ignores them. The
 // trusted set-ID policy is reserved for a complete loader/identity contract,
 // not a guest credential operation or a property of a caller-supplied FD.
-typedef enum dtape_exec_credential_policy {
+// Keep the full C storage range representable in C++ so admission can
+// reject unknown policy values before any credential transition.
+typedef enum dtape_exec_credential_policy
+#ifdef __cplusplus
+	: uint32_t
+#endif
+{
 	dtape_exec_credential_policy_ordinary,
 	dtape_exec_credential_policy_trusted_set_id,
 } dtape_exec_credential_policy_t;
+#ifndef __cplusplus
+_Static_assert(sizeof(dtape_exec_credential_policy_t) == sizeof(uint32_t), "exec policy ABI");
+#endif
 
 // Shared by image admission, planning and the locked commit. These checks
 // establish only internal consistency, never authority to activate a plan.

@@ -38,9 +38,11 @@ int DarlingServer::Process::_selectedExecStartupStatusLocked(const PreparedExec&
 int DarlingServer::Process::_selectedExecStandardObservationStatusLocked(const PreparedExec& selected) const {
 	const auto& observed = selected.admittedSupervisorStandards;
 	const auto& lifetime = selected.admittedSupervisorLifetime;
-	// The trusted startup option is immutable on the retained capture owner.
-	// A memory-only capture needs no descriptor receipt, but its child must
-	// still be live at credential publication.
+	// Recheck the memory receipt under the credential lock too. A live
+	// child or an inherited socket cannot stand in for its original peer.
+	if (_replacementImageMemoryCapture &&
+		(!_imageMemory || !_imageMemory->matches(eternalID(), _execImageSequence))) return -ESTALE;
+	// Memory-only capture needs no standard descriptor receipt.
 	if (!_replacementImageMemoryCapture || !_replacementImageMemoryCapture->standardObservationEnabled()) {
 		if (observed || lifetime) return -ESTALE;
 		if (!_replacementImageMemoryCapture) return 0;

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sys/socket.h>
 #include <utility>
 #include <vector>
@@ -35,29 +36,43 @@ private:
 		size_t transferred = 0;
 		int error = 0;
 	};
+	// The memory right and the authenticating socket peer have different
+	// lifetimes. Closing a channel does not revoke a live peer's receipt.
 	FD _memory;
+	const FD _supervisorLifetime;
 	const uint64_t _processIdentity;
 	const uint64_t _imageSequence;
-	RetainedImageMemory(FD memory, uint64_t processIdentity, uint64_t imageSequence):
-		_memory(std::move(memory)), _processIdentity(processIdentity), _imageSequence(imageSequence) {}
+	RetainedImageMemory(FD memory, FD peer, uint64_t processIdentity, uint64_t imageSequence):
+		_memory(std::move(memory)), _supervisorLifetime(std::move(peer)),
+		_processIdentity(processIdentity), _imageSequence(imageSequence) {}
+	int supervisorStatus() const noexcept;
 	bool matches(uint64_t processIdentity, uint64_t imageSequence) const noexcept {
-		return _memory.fd() >= 0 && _processIdentity == processIdentity && _imageSequence == imageSequence;
+		return _memory.fd() >= 0 && _processIdentity == processIdentity && _imageSequence == imageSequence &&
+			supervisorStatus() == 0;
 	}
 	// The caller retains this immutable, private source until the single native
 	// transfer returns. No automatic retry or numeric-PID reopening is allowed.
 	Delivery deliver(uintptr_t address, const std::vector<uint8_t>& bytes) const noexcept;
 	Delivery deliver(uintptr_t address, const uint8_t* bytes, size_t length) const noexcept;
 	static int validateMemory(int descriptor);
-	static int exchangeCapture(FD channel, const struct ucred& supervisor,
-		const CaptureBinding& selected, int lifetimeDescriptor, FD& output);
-	static int exchangeCaptureOnChannel(int channel, const struct ucred& supervisor,
-		const CaptureBinding& selected, int lifetimeDescriptor, FD& output);
+	using Image = std::shared_ptr<const RetainedImageMemory>;
 	static NativeWorkOutcome exchangeCaptureOnChannel(const NativeWorkContext& context,
 		int channel, const struct ucred& supervisor, const CaptureBinding& selected,
-		int lifetimeDescriptor, FD& output, bool& exchangeStarted);
-	static int exchangeStandardsOnChannel(int channel, const struct ucred& supervisor,
-		const SupervisorStandardObservation::Binding& selected, int lifetimeDescriptor,
-		SupervisorStandardObservation::Slots& output, bool& exchangeStarted);
+		int lifetimeDescriptor, Image& output, bool& exchangeStarted);
+
+	// Used only under the capture owner's timed mutex. Both kinds of capture
+	// share the same attempt, cancellation, replay and channel retirement rules.
+	struct CaptureState {
+		std::optional<CaptureBinding> binding;
+		std::weak_ptr<const RetainedImageMemory> image;
+		int error = 0;
+		// A failed metadata operation retires the channel independently
+		// of the already completed memory capture.
+		int channelError = 0;
+		NativeWorkOutcome capture(const NativeWorkContext& budget, FD& channel,
+			const struct ucred& supervisor, const CaptureBinding& selected,
+			int lifetimeDescriptor, Image& output);
+	};
 	static NativeWorkOutcome exchangeStandardsOnChannel(const NativeWorkContext& context,
 		int channel, const struct ucred& supervisor,
 		const SupervisorStandardObservation::Binding& selected, int lifetimeDescriptor,
@@ -79,10 +94,7 @@ class InitialImageMemoryCapture {
 	const pid_t _nativeProcess;
 	FD _channel;
 	const struct ucred _supervisor;
-	bool _attempted = false;
-	int _error = 0;
-	RetainedImageMemory::CaptureBinding _binding;
-	std::weak_ptr<const RetainedImageMemory> _image;
+	RetainedImageMemory::CaptureState _capture;
 	InitialImageMemoryCapture(pid_t process, FD channel, const struct ucred& supervisor):
 		_nativeProcess(process), _channel(std::move(channel)), _supervisor(supervisor) {}
 	static int prepare(pid_t process, FD channel, const struct ucred& supervisor,
@@ -112,12 +124,7 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 	const bool _standardObservationEnabled;
 	const bool _standardDispositionEnabled;
 	uint64_t _processIdentity = 0;
-	bool _attempted = false;
-	int _error = 0;
-	// Transport retirement is independent of a completed memory result.
-	int _channelError = 0;
-	RetainedImageMemory::CaptureBinding _binding;
-	std::weak_ptr<const RetainedImageMemory> _image;
+	RetainedImageMemory::CaptureState _capture;
 	struct StandardPhase {
 		bool attempted = false;
 		SupervisorStandardObservation::Binding binding;
@@ -134,6 +141,7 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 	static int prepare(pid_t process, FD channel, const struct ucred& supervisor,
 		std::shared_ptr<ReplacementImageMemoryCapture>& output, bool observeStandardDescriptors = false,
 		bool disposeStandardDescriptors = false);
+	int prepareForkChannels(pid_t process, uint64_t identity, int initial, int replacement);
 	int bindInitial(const std::shared_ptr<const RetainedImageMemory>& image);
 	int capture(const RetainedImageMemory::CaptureBinding& selected, int lifetimeDescriptor,
 		std::shared_ptr<const RetainedImageMemory>& output);

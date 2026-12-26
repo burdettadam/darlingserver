@@ -65,6 +65,18 @@ static void observerChecks() {
 	check(checkStatus("Pid:\t17\nThreads:\t3\n", 17, server) == -EPROTO);
 }
 
+static size_t descriptorCount() {
+	DIR* directory = opendir("/proc/self/fd");
+	check(directory != nullptr);
+	size_t count = 0;
+	errno = 0;
+	while (dirent* entry = readdir(directory)) {
+		if (entry->d_name[0] != '.') ++count;
+	}
+	check(!errno && !closedir(directory));
+	return count;
+}
+
 static void launcherChecks(int subject, pid_t child) {
 	using namespace ExecNativeObservers;
 	FD self(syscall(SYS_pidfd_open, getpid(), 0));
@@ -74,15 +86,61 @@ static void launcherChecks(int subject, pid_t child) {
 	check(inspectLaunch(self.fd(), getpid(), self.fd(), child) == -ESTALE);
 	check(inspectLaunch(self.fd(), getpid(), subject, getpid()) == -EINVAL);
 	check(inspectSession(self.fd(), getpid(), subject, -1) == -EINVAL);
+	const size_t before = descriptorCount();
+	PairObservation pair;
+	check(pair.finish() == -ESTALE);
+	check(pair.begin(self.fd(), getpid(), -1, child) == -EBADF);
+	check(pair.begin(self.fd(), getpid(), subject, getpid()) == -EINVAL);
+	check(pair.finish() == -ESTALE);
+	check(descriptorCount() == before);
+	check(!pair.begin(self.fd(), getpid(), subject, child, ThreadPolicy::Single));
+	check(pair.begin(self.fd(), getpid(), subject, child) == -EBUSY);
+	check(!pair.finish());
+	check(pair.finish() == -ESTALE);
+	{
+		FD borrowed(fcntl(subject, F_DUPFD_CLOEXEC, 3));
+		check(!pair.begin(self.fd(), getpid(), borrowed.fd(), child));
+		check(dup3(self.fd(), borrowed.fd(), O_CLOEXEC) == borrowed.fd());
+		check(!pair.finish()); // the transaction owns the original process pins
+	}
+	check(!pair.begin(self.fd(), getpid(), subject, child));
 	std::atomic<bool> stop{false};
-	std::thread peer([&] { while (!stop.load()) std::this_thread::yield(); });
+	auto wait = [&] { while (!stop.load()) std::this_thread::yield(); };
+	auto retire = [&](std::thread& worker) {
+		stop.store(true);
+		worker.join();
+		// The kernel may still count the exiting task after pthread_join.
+		int error;
+		while ((error = inspect(self.fd())) == -EBUSY) std::this_thread::yield();
+		check(!error);
+	};
+	std::thread peer(wait);
+	check(pair.finish() == -ESTALE); // worker added
 	check(inspect(self.fd()) == -EBUSY);
 	check(inspectLaunch(self.fd(), getpid(), subject, child) == -EBUSY);
 	check(!inspectSession(self.fd(), getpid(), subject, child));
 	char buffer[8192];
 	check(Detail::inspectThreads(getpid(), 3, buffer) == -ESTALE);
-	stop.store(true);
-	peer.join();
+	check(pair.begin(self.fd(), getpid(), subject, child, ThreadPolicy::Single) == -EBUSY);
+	{
+		PairObservation abandoned;
+		check(!abandoned.begin(self.fd(), getpid(), subject, child));
+	}
+	check(descriptorCount() == before);
+	check(!pair.begin(self.fd(), getpid(), subject, child));
+	check(!pair.finish());
+	check(!pair.begin(self.fd(), getpid(), subject, child));
+	retire(peer);
+	stop.store(false);
+	std::thread replacement(wait);
+	check(!inspectSession(self.fd(), getpid(), subject, child));
+	check(pair.finish() == -ESTALE); // same number of threads, different worker
+	check(pair.finish() == -ESTALE);
+	check(descriptorCount() == before);
+	check(!pair.begin(self.fd(), getpid(), subject, child));
+	check(!pair.finish());
+	retire(replacement);
+	check(descriptorCount() == before);
 }
 
 int main() {
@@ -123,14 +181,19 @@ int main() {
 	check(lifetimePid(gate[0], actual) == -ESTALE && actual == -1);
 	launcherChecks(subject.fd(), child);
 	FD self(syscall(SYS_pidfd_open, getpid(), 0));
+	PairObservation growth, exit;
+	check(!growth.begin(self.fd(), getpid(), subject.fd(), child));
+	check(!exit.begin(self.fd(), getpid(), subject.fd(), child));
 	char byte;
 	close(gate[0]);
 	check(write(gate[1], ".", 1) == 1 && read(ready[0], &byte, 1) == 1);
 	close(ready[0]);
 	check(inspectSession(self.fd(), getpid(), subject.fd(), child) == -EBUSY);
+	check(growth.finish() == -EBUSY);
 	close(gate[1]);
 	int status;
 	check(waitpid(child, &status, 0) == child && status == 0);
+	check(exit.finish() == -ESRCH);
 	check(lifetimePid(subject.fd(), actual) == -ESRCH && actual == -1);
 	check(inspect(subject.fd(), child, getpid()) == -ESRCH);
 	check(inspectSession(self.fd(), getpid(), subject.fd(), child) == -ESRCH);

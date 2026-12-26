@@ -33,19 +33,6 @@
 namespace DarlingServer {
 class Process {
 public:
-	// Seed only the receipt. The cache lookup and pidfd poll are production code.
-	template<class Capture>
-	static int replayImage(const RetainedImageMemory::CaptureBinding& binding, int lifetime,
-		const std::shared_ptr<const RetainedImageMemory>& image,
-		std::shared_ptr<const RetainedImageMemory>& output) {
-		Capture owner(binding.nativeProcess, FD(), {getpid(), getuid(), getgid()});
-		if constexpr (std::is_same_v<Capture, ReplacementImageMemoryCapture>)
-			owner._processIdentity = binding.processIdentity;
-		owner._attempted = true;
-		owner._binding = binding;
-		owner._image = image;
-		return owner.capture(binding, lifetime, output);
-	}
 	using ExecAttemptID = uint64_t;
 	struct ExecStartup {
 		std::optional<ExecAdmission> admission;
@@ -198,7 +185,7 @@ public:
 	static bool interruptedCapture(int channel, pid_t supervisor, int lifetime, uint32_t format) {
 		const RetainedImageMemory::CaptureBinding binding{format, getpid(), 17, format == 1 ? 0u : 1u};
 		const auto deadline = NativeWorkContext::Clock::now() + std::chrono::seconds(2);
-		FD output;
+		std::shared_ptr<const RetainedImageMemory> output;
 		bool started = false;
 		auto result = RetainedImageMemory::exchangeCaptureOnChannel(
 			NativeWorkContext{}.withDeadline(deadline), channel, {supervisor, getuid(), getgid()},
@@ -206,11 +193,12 @@ public:
 		return started && result.error == -EPIPE && result.stop == NativeWorkStop::None && !output;
 	}
 
-	static std::shared_ptr<const RetainedImageMemory> image(uint64_t process, uint64_t sequence) {
+	static std::shared_ptr<const RetainedImageMemory> image(uint64_t process, uint64_t sequence,
+		FD peer = FD(syscall(SYS_pidfd_open, getpid(), 0))) {
 		FD memory(open("/proc/self/mem", O_WRONLY | O_CLOEXEC));
 		if (RetainedImageMemory::validateMemory(memory.fd())) std::abort();
 		return std::shared_ptr<const RetainedImageMemory>(
-			new RetainedImageMemory(std::move(memory), process, sequence));
+			new RetainedImageMemory(std::move(memory), std::move(peer), process, sequence));
 	}
 	static std::shared_ptr<ReplacementImageMemoryCapture> capture(FD channel, bool enabled,
 		const SupervisorStandardObservation::Binding& binding,
@@ -219,9 +207,8 @@ public:
 		auto result = std::shared_ptr<ReplacementImageMemoryCapture>(new ReplacementImageMemoryCapture(
 			binding.nativeProcess, std::move(channel), {supervisor, getuid(), getgid()}, enabled, disposition));
 		result->_processIdentity = binding.processIdentity;
-		result->_attempted = true;
-		result->_binding = {2, binding.nativeProcess, binding.processIdentity, binding.imageSequence};
-		result->_image = image;
+		result->_capture.binding = SupervisorCaptureBinding{2, binding.nativeProcess, binding.processIdentity, binding.imageSequence};
+		result->_capture.image = image;
 		return result;
 	}
 };
@@ -261,37 +248,6 @@ static void supervisorPairControls() {
 	socklen_t size = sizeof(enabled);
 	check(!getsockopt(parent.fd(), SOL_SOCKET, SO_PASSCRED, &enabled, &size) && !enabled,
 		"pair preparation leaves the existing parent endpoint unchanged");
-}
-
-static void captureReplayControls() {
-	int gate[2];
-	check(pipe2(gate, O_CLOEXEC) == 0, "create child lifetime gate");
-	FD reader(gate[0]), writer(gate[1]);
-	const auto child = fork();
-	check(child >= 0, "create process for replay lifetime control");
-	if (!child) {
-		close(writer.fd());
-		char c;
-		_exit(read(reader.fd(), &c, 1) == 0 ? 0 : 1);
-	}
-	FD lifetime(static_cast<int>(syscall(SYS_pidfd_open, child, 0)));
-	check(lifetime.fd() >= 0, "pin replay lifetime with Linux pidfd");
-	auto initial = RetainedImageMemoryFixture::image(17, 0);
-	auto replacement = RetainedImageMemoryFixture::image(17, 1);
-	auto replay = [&](int fd, int expected) {
-		auto output = replacement;
-		check(Process::replayImage<InitialImageMemoryCapture>({1, child, 17, 0}, fd, initial, output) == expected &&
-			output == (expected ? replacement : initial), "initial replay requires live process and preserves output on failure");
-		output = initial;
-		check(Process::replayImage<ReplacementImageMemoryCapture>({2, child, 17, 1}, fd, replacement, output) == expected &&
-			output == (expected ? initial : replacement), "replacement replay requires live process and preserves output on failure");
-	};
-	replay(lifetime.fd(), 0);
-	writer = FD();
-	int status = 0;
-	check(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status), "retire replay lifetime");
-	replay(lifetime.fd(), -ESRCH);
-	replay(-1, -EBADF);
 }
 
 // The supervisor creates its own socketpair and passes both ends. Keep the
@@ -341,13 +297,22 @@ static void supervisorExit(bool beforeReply, uint32_t captureFormat = 0) {
 	process._pidfd = std::make_shared<FD>(static_cast<int>(syscall(SYS_pidfd_open, getpid(), 0)));
 	check(process._pidfd->fd() >= 0, "independent live guest pidfd");
 	if (captureFormat) {
-		FD channel(pair[0]);
+		FD channel(pair[0]), peer;
+		check(!SupervisorTransport::pinCaptureSupervisor(channel.fd(), peer), "pin memory supervisor");
+		process._imageMemory = RetainedImageMemoryFixture::image(
+			binding.processIdentity, binding.imageSequence, std::move(peer));
+		process._replacementImageMemoryCapture = RetainedImageMemoryFixture::capture(
+			FD(), false, binding, process._imageMemory, false, supervisor);
+		check(!process._selectedExecStandardObservationStatusLocked(selected),
+			"memory-only admission accepts a live supervisor and child");
 		const bool interrupted = RetainedImageMemoryFixture::interruptedCapture(
 			channel.fd(), supervisor, process._pidfd->fd(), captureFormat);
 		int status;
 		check(waitpid(supervisor, &status, 0) == supervisor && WIFEXITED(status) && !WEXITSTATUS(status),
 			"capture supervisor received the request before exiting");
 		check(interrupted, "capture stops on peer death despite a retained socket alias");
+		check(process._selectedExecStandardObservationStatusLocked(selected) == -ESTALE,
+			"memory-only credential validation rejects a dead supervisor with a live guest");
 		check(SupervisorTransport::prepareChannelPair(channel.fd(), extraPeer.fd(),
 			{supervisor, getuid(), getgid()}) < 0, "refuse stale supervisor during channel pairing");
 		return;
@@ -1177,7 +1142,6 @@ static void observerControls() {
 	check(ExecObservers::retirementStatus(restricted, true) == 0, "predecessor IPC retirement observed");
 	check(ExecObservers::tracerStatus(ExecObservers::Requirement::ResetBeforeCredentials, true) == -EPERM,
 		"IPC retirement cannot replace tracer exclusion");
-	captureReplayControls();
 }
 
 static void descriptorControls() {

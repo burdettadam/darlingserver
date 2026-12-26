@@ -22,15 +22,15 @@ int main() {
 	const SupervisorCaptureBinding request{2, getpid(), 17, 3};
 	SupervisorCaptureBinding response{};
 	bool sent = false;
-	FD received;
+	SupervisorTransport::Reply received;
 	auto exchange = [&](const NativeWorkContext& context) {
 		return SupervisorTransport::exchange(context, client.fd(), peer, &request, sizeof(request),
 			&response, sizeof(response), 1, lifetime.fd(), received, sent);
 	};
 	auto stopped = exchange(NativeWorkContext([] { return true; }));
-	check(stopped.stop == NativeWorkStop::Cancelled && !sent && received.fd() < 0);
+	check(stopped.stop == NativeWorkStop::Cancelled && !sent && received.first.fd() < 0);
 	auto expired = exchange(NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now()));
-	check(expired.stop == NativeWorkStop::TimedOut && !sent && received.fd() < 0);
+	check(expired.stop == NativeWorkStop::TimedOut && !sent && received.first.fd() < 0);
 	char byte;
 	check(recv(server.fd(), &byte, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
 
@@ -44,13 +44,16 @@ int main() {
 	check(exchange(NativeWorkContext{}).succeeded() && sent);
 	responder.join();
 	check(!std::memcmp(&response, &request, sizeof(response)));
-	check(fcntl(received.fd(), F_GETFD) == FD_CLOEXEC);
-	check(!dserver_native_standard_verify_alias(inert.fd(), received.fd()));
-	received = FD();
+	check(fcntl(received.first.fd(), F_GETFD) == FD_CLOEXEC);
+	check(!dserver_native_standard_verify_alias(inert.fd(), received.first.fd()));
+	check(!SupervisorTransport::supervisorStatus(received.peer.fd()) && !received.second);
+	check(fcntl(received.peer.fd(), F_GETFD) == FD_CLOEXEC);
+	const int savedPeer = received.peer.fd(), savedRight = received.first.fd();
 
 	// Stop once data is queued. The caller must retire an uncertain exchange.
 	auto result = exchange(NativeWorkContext([&] {
 		return recv(server.fd(), &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 1;
 	}));
-	check(result.stop == NativeWorkStop::Cancelled && sent && received.fd() < 0);
+	check(result.stop == NativeWorkStop::Cancelled && sent && received.first.fd() == savedRight &&
+		received.peer.fd() == savedPeer && !received.second);
 }

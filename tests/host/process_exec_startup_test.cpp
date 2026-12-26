@@ -25,7 +25,7 @@ std::atomic<unsigned> lockedAllocations{0}, lockedNativeCalls{0}, lockedReleases
 static unsigned checks, failures, submissions, callbacks, statuses, finalGates, observations;
 static int gateError, nativeError;
 static bool lockedStatuses, watching;
-static std::function<void()> beforeSubmission, duringStatus, acquiredLock, afterObservation;
+static std::function<void()> beforeSubmission, duringStatus, acquiredLock, afterObservation, afterWorker;
 struct TrackedDescriptor { int descriptor; bool closed = false; };
 static std::vector<TrackedDescriptor> tracked;
 static std::set<int> initialDescriptors;
@@ -74,7 +74,9 @@ void Thread::checkBlockingSubmission() {
 	if (auto action = std::move(beforeSubmission)) action();
 }
 BlockingCompletion Thread::runBlocking(std::function<void()> work) {
-	++callbacks; work(); return BlockingCompletion(std::move(work));
+	++callbacks; work();
+	if (auto action = std::move(afterWorker)) action();
+	return BlockingCompletion(std::move(work));
 }
 
 // These gates model selection and deliberately refuse the final credential
@@ -182,7 +184,10 @@ struct Case {
 				tracked.size() == 3 && std::none_of(tracked.begin(), tracked.end(), [](auto item) { return item.closed; });
 		};
 	}
-	~Case() { watching = false; beforeSubmission = {}; duringStatus = {}; acquiredLock = {}; afterObservation = {}; }
+	~Case() {
+		watching = false; beforeSubmission = {}; duringStatus = {};
+		acquiredLock = {}; afterObservation = {}; afterWorker = {};
+	}
 	SupervisorStandardObservation::Binding binding() const {
 		return {3, getpid(), process->eternalID(), process->_execImageSequence, 3, phase, 0};
 	}
@@ -267,6 +272,35 @@ static void refusals() {
 			fixture.weakMemory.expired() && fixture.weakLifetime.expired() && fixture.weakObserver.expired() &&
 			fixture.weakAttempt.expired() && fixture.weakBind.expired(), labels[row]);
 	}
+}
+template<class T> static void replaceOwner(std::shared_ptr<T>& owner) {
+	require(bool(owner), "owner fixture must be populated");
+	// Keep the actual object alive behind a distinct shared control block.
+	owner = std::shared_ptr<T>(std::make_shared<std::shared_ptr<T>>(owner), owner.get());
+}
+static void foreignOwners() {
+	auto verify = [](uint32_t phase, auto replace, const char* label) {
+		for (bool publishing : {false, true}) {
+			Case fixture(phase, phase == dserver_exec_startup_admit);
+			if (phase == dserver_exec_startup_admit) fixture.admitObservation();
+			auto& hook = publishing ? afterWorker : beforeSubmission;
+			hook = [&] { replace(fixture); };
+			const auto stage = std::string(label) + (publishing ? " at publication" : " at worker entry");
+			check(fixture.run() == -ESTALE && callbacks == 1 && observations == unsigned(publishing) &&
+				!finalGates && !fixture.selected->startupAdmitted && !fixture.selected->standardPlan &&
+				fixture.inputsReleased() && fixture.outputsUnchanged(), stage.c_str());
+		}
+	};
+	verify(dserver_exec_startup_bind, [](Case& f) { replaceOwner(f.process->_pendingSelectedExec); }, "foreign Bind attempt owner");
+	verify(dserver_exec_startup_bind, [](Case& f) { replaceOwner(f.selected->startup); }, "foreign startup owner");
+	verify(dserver_exec_startup_confirm, [](Case& f) { replaceOwner(f.selected->standardConfirmation); }, "foreign Confirm owner");
+	verify(dserver_exec_startup_admit, [](Case& f) { replaceOwner(f.process->_activeSelectedExec); }, "foreign Admit attempt owner");
+	verify(dserver_exec_startup_admit, [](Case& f) { replaceOwner(f.selected->admittedStandardDescriptors); }, "foreign descriptor owner");
+	verify(dserver_exec_startup_admit, [](Case& f) { replaceOwner(f.selected->admittedSupervisorStandards); }, "foreign receipt owner");
+	verify(dserver_exec_startup_admit, [](Case& f) { replaceOwner(f.selected->admittedSupervisorLifetime); }, "foreign receipt lifetime owner");
+	verify(dserver_exec_startup_admit, [](Case& f) { replaceOwner(f.process->_replacementImageMemoryCapture); }, "foreign capture owner");
+	verify(dserver_exec_startup_admit, [](Case& f) { replaceOwner(f.process->_pidfd); }, "foreign child lifetime owner");
+	verify(dserver_exec_startup_admit, [](Case& f) { replaceOwner(f.process->_imageMemory); }, "foreign image owner");
 }
 static void accepted() {
 	for (auto reason : {BlockingCancellationReason::None, BlockingCancellationReason::ExplicitRequest,
@@ -366,7 +400,7 @@ static void domainsAndExceptions() {
 	}
 }
 int main() {
-	refusals(); accepted(); domainsAndExceptions();
+	refusals(); foreignOwners(); accepted(); domainsAndExceptions();
 	std::printf("UNREACHED: production ExecStartup admission, native exec/capture and final credential/descriptor publication; admission gates are models\n");
 	std::printf("ExecStartup retained-submission controls: %u/%u passed\n", checks - failures, checks);
 	return failures ? 1 : 0;

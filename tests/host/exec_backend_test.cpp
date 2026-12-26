@@ -4,6 +4,7 @@
 #include <darlingserver/exec-transaction.hpp>
 #include <optional>
 #include <cstdlib>
+#include <cstring>
 using namespace DarlingServer;
 const security_token_t KERNEL_SECURITY_TOKEN = {{0, 1}};
 const audit_token_t KERNEL_AUDIT_TOKEN = {{0}};
@@ -44,6 +45,7 @@ int main() {
 	// Exercise real guest task mutation and token notification. Descriptor
 	// provenance and admission here are controlled test decisions.
 	struct Plan { int verifySourceFlags() const { return 0; } };
+	struct Confirmation {};
 	struct Supervisor {
 		ExecActivation::Gate gate;
 		int verify(const ExecActivation& activation, const std::shared_ptr<const Plan>& plan) const {
@@ -53,6 +55,7 @@ int main() {
 	struct Prepared : Selection {
 		std::shared_ptr<BlockingCancellationDomain> blockingDomain = std::make_shared<BlockingCancellationDomain>();
 		std::shared_ptr<const Plan> standardPlan = std::make_shared<Plan>();
+		std::shared_ptr<const Confirmation> standardConfirmation = std::make_shared<Confirmation>();
 		std::shared_ptr<const Supervisor> supervisor = std::make_shared<Supervisor>();
 	};
 	auto prepared = std::make_shared<Prepared>();
@@ -101,14 +104,27 @@ int main() {
 	rejectReplacement([](auto& p) { p.before_tainted = !p.before_tainted; });
 	check(tx.commit(&task, [] { return -EPERM; }, [] { std::abort(); }) == -EPERM);
 	check(task.credentials.effective_uid == 12 && !tx.needsPublication() && !notifications);
+	const auto security = task.xnu_task.sec_token;
+	const auto audit = task.xnu_task.audit_token;
 	auto refuseChangedOwner = [&](auto& owner, auto replacement) {
 		auto original = owner;
-		check(tx.commit(&task, [&] { owner = replacement; return 0; }, [] { std::abort(); }) == -ESTALE);
-		check(task.credentials.effective_uid == 12 && task.credentials.effective_gid == 22 &&
-			!tx.needsPublication() && !notifications);
+		owner = replacement;
+		check(tx.admit(true, session, prepared, {}, image) == -ESTALE);
+		check(tx.commit(&task, [] { std::abort(); return 0; }, never) == -ESTALE);
+		owner = original;
+		check(tx.admit(true, session, prepared, {}, image) == 0);
+		check(tx.commit(&task, [&] { owner = replacement; return 0; }, never) == -ESTALE);
+		check(dtape_exec_baseline_matches(&*admitted, &task.credentials, task.credentials_tainted));
+		check(!std::memcmp(security.val, task.xnu_task.sec_token.val, sizeof(security.val)) &&
+			!std::memcmp(audit.val, task.xnu_task.audit_token.val, sizeof(audit.val)));
+		check(!tx.needsPublication() && !notifications);
 		owner = original;
 	};
 	refuseChangedOwner(prepared->standardPlan, std::make_shared<Plan>());
+	refuseChangedOwner(prepared->standardConfirmation, nullptr);
+	refuseChangedOwner(prepared->standardConfirmation, std::make_shared<Confirmation>());
+	refuseChangedOwner(prepared->standardConfirmation,
+		std::shared_ptr<const Confirmation>(session, prepared->standardConfirmation.get()));
 	refuseChangedOwner(prepared->supervisor, std::make_shared<Supervisor>());
 	refuseChangedOwner(prepared->blockingDomain, std::make_shared<BlockingCancellationDomain>());
 	check(tx.commit(&task, [] { return 0; }, [] {}) == 0 && tx.needsPublication());

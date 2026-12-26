@@ -13,6 +13,8 @@ dserver_host_test(supervisor_standard_protocol SOURCES ${host}/supervisor_standa
 target_include_directories(dserver_supervisor_standard_protocol_test PRIVATE ${root}/internal-include ${root}/include)
 dserver_host_test(capture_policy SOURCES ${host}/capture_policy_test.cpp)
 target_include_directories(dserver_capture_policy_test PRIVATE ${root}/internal-include)
+dserver_host_test(capture_receipt SOURCES ${host}/capture_receipt_test.cpp ${root}/src/retained-image-memory.cpp ${root}/src/utility.cpp)
+target_include_directories(dserver_capture_receipt_test PRIVATE ${root}/internal-include ${root}/include)
 dserver_host_test(exec_policy SOURCES ${host}/exec_policy_test.cpp)
 target_include_directories(dserver_exec_policy_test PRIVATE ${root}/internal-include ${root}/include ${root}/duct-tape/include)
 foreach(topic exec_backend exec_credential_commit)
@@ -41,7 +43,7 @@ exec_component(enrollment supervisor_enrollment external_supervisor)
 exec_component(observers exec_native_observers)
 exec_component(descriptors supervisor_standard_protocol native_standard_snapshot)
 exec_component(supervisor exec_supervisor supervisor_session)
-exec_component(capture capture_policy supervisor_transport)
+exec_component(capture capture_policy supervisor_transport capture_receipt)
 exec_component(credentials exec_credential_commit exec_backend)
 
 # Optional kernel capabilities are separate from the mandatory unit tests.

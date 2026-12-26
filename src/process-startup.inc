@@ -162,6 +162,29 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		std::shared_ptr<const NativeNull> startupNull;
 		std::shared_ptr<const ExecSupervisor> inspector;
 		int error = 0;
+
+		// Recheck the same snapshot on worker resumption and publication.
+		// A shared pointer with the same address can have a different owner.
+		bool ownersMatchLocked(uint32_t phase) const noexcept {
+			using Descriptors = Filesystem::ExecStandardDescriptors;
+			const auto& current = phase == dserver_exec_startup_bind ?
+				process->_pendingSelectedExec : process->_activeSelectedExec;
+			if (!Descriptors::sameOwner(current, selected) ||
+				!Descriptors::sameOwner(selected->startup, expected) ||
+				!Descriptors::sameOwner(selected->standardPlan, expectedPlan) ||
+				!Descriptors::sameOwner(selected->standardConfirmation, expectedConfirmation)) return false;
+			if (restricted && (!selected->session ||
+				!Descriptors::sameOwner(selected->supervisor, inspector) ||
+				!Descriptors::sameOwner(selected->session->startupNull, startupNull))) return false;
+			if (phase == dserver_exec_startup_admit) {
+				if (!Descriptors::sameOwner(selected->admittedStandardDescriptors, expectedStandards)) return false;
+				if (capture && (!Descriptors::sameOwner(selected->admittedSupervisorStandards, expectedSupervisorStandards) ||
+					!Descriptors::sameOwner(selected->admittedSupervisorLifetime, expectedSupervisorLifetime))) return false;
+			}
+			return !capture || (Descriptors::sameOwner(process->_replacementImageMemoryCapture, capture) &&
+				Descriptors::sameOwner(process->_pidfd, lifetime) &&
+				Descriptors::sameOwner(process->_imageMemory, imageMemory));
+		}
 	};
 	auto work = std::make_shared<StartupWork>();
 	BlockingWorkOptions options;
@@ -264,19 +287,7 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		int error = work.process->_execStartupStatusLocked(work.thread,
 			processIdentity, attempt, phase, work.selected);
 		if (error) return error;
-		if (work.restricted && !Filesystem::ExecStandardDescriptors::sameOwner(
-			work.inspector, work.selected->supervisor)) return -ESTALE;
-		if (work.selected->startup != work.expected ||
-			work.selected->standardPlan != work.expectedPlan ||
-			work.selected->standardConfirmation != work.expectedConfirmation) return -ESTALE;
-		if (phase == dserver_exec_startup_admit &&
-			work.selected->admittedStandardDescriptors != work.expectedStandards) return -ESTALE;
-		if (work.capture && (work.process->_replacementImageMemoryCapture != work.capture ||
-			work.process->_pidfd != work.lifetime || work.process->_imageMemory != work.imageMemory ||
-			(phase == dserver_exec_startup_admit &&
-				(work.selected->admittedSupervisorStandards != work.expectedSupervisorStandards ||
-					work.selected->admittedSupervisorLifetime != work.expectedSupervisorLifetime))))
-			return -ESTALE;
+		if (!work.ownersMatchLocked(phase)) return -ESTALE;
 		constexpr auto unavailable = static_cast<uint32_t>(BlockingCancellationReason::StackRetired) |
 			static_cast<uint32_t>(BlockingCancellationReason::OriginUnavailable);
 		// Epoch/attempt/phase invalidation chooses the existing protocol
@@ -375,21 +386,8 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		constexpr auto unavailable = static_cast<uint32_t>(BlockingCancellationReason::StackRetired) |
 			static_cast<uint32_t>(BlockingCancellationReason::OriginUnavailable);
 		if (completed.cancellationReasons() & unavailable) return -ESRCH;
-		if (result->selected->startup != result->expected) return -ESTALE;
-		if (result->restricted && (!result->selected->session ||
-			!Filesystem::ExecStandardDescriptors::sameOwner(result->inspector, result->selected->supervisor) ||
-			!Filesystem::ExecStandardDescriptors::sameOwner(result->startupNull,
-				result->selected->session->startupNull))) return -ESTALE;
-		if (result->selected->standardPlan != result->expectedPlan ||
-			result->selected->standardConfirmation != result->expectedConfirmation) return -ESTALE;
-		if (phase == dserver_exec_startup_admit &&
-			result->selected->admittedStandardDescriptors != result->expectedStandards) return -ESTALE;
-		if (result->capture && (_replacementImageMemoryCapture != result->capture ||
-			_pidfd != result->lifetime || _imageMemory != result->imageMemory ||
-			(phase == dserver_exec_startup_admit &&
-				(result->selected->admittedSupervisorStandards != result->expectedSupervisorStandards ||
-					result->selected->admittedSupervisorLifetime != result->expectedSupervisorLifetime)) ||
-			!result->supervisorStandards || !result->supervisorStandards->matches(
+		if (!result->ownersMatchLocked(phase)) return -ESTALE;
+		if (result->capture && (!result->supervisorStandards || !result->supervisorStandards->matches(
 				result->capture, result->imageMemory, result->supervisorBinding))) return -ESTALE;
 		if (int error = _execStartupCredentialsLocked(*result->selected)) return error;
 		if (int error = _captureExecStandardDescriptorsLocked(result->standardObservation, attempt,

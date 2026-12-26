@@ -491,6 +491,7 @@ struct Process: std::enable_shared_from_this<Process> {
     // selected replacement/completion authority remains closed in this fixture.
     struct PreparedExec {
         std::shared_ptr<const ExecStandardPlan> standardPlan;
+        std::shared_ptr<const struct ExecStandardConfirmation> standardConfirmation;
         std::shared_ptr<const ExecSupervisor> supervisor;
         std::optional<ExecAdmission> publishedAdmission;
         std::weak_ptr<const int> registeredImage;

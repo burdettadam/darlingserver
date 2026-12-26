@@ -26,5 +26,13 @@ int main() {
 		check(ExecObservers::retirementStatus(plan.policy, false) == (flags ? -EPROTO : 0));
 		check(ExecObservers::retirementStatus(plan.policy, true) == 0);
 		check(ExecObservers::permitsAttach(plan) == !flags);
+		for (uint32_t unknown : {2u, 91u, UINT32_MAX}) {
+			auto invalid = plan;
+			invalid.policy = static_cast<dtape_exec_credential_policy_t>(unknown);
+			check(!ExecAdmission::prepare(1, 2, invalid));
+			check(!ExecAdmission::prepareForImage(1, 2, policy, image, invalid));
+			check(ExecAdmission::ordinaryExecutableStatus(policy, image, invalid) == -EOPNOTSUPP);
+			check(selection->status(1, 2, invalid, disposition) == -ESTALE);
+		}
 	}
 }

@@ -15,7 +15,7 @@ class ExternalSupervisor final {
 	bool _spent = false;
 	SupervisorStandardProtocol::Binding _last{};
 	int retire(int error);
-	int launchStatus() const;
+	int validateLaunch() const;
 	int awaitInput(int fd, const NativeWorkContext& budget) const;
 public:
 	ExternalSupervisor(ucred launcher, SupervisorEnrollment expected, FD parent, FD child):

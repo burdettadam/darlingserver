@@ -67,6 +67,7 @@ struct ExecStandardPlan {
 		return error;
 	}
 };
+struct ExecStandardConfirmation {};
 struct Supervisor {
 	ExecActivation::Gate gate;
 	int verify(const ExecActivation& activation, const std::shared_ptr<const ExecStandardPlan>& plan) const { REQUIRE(activation.owns(gate)); return plan ? plan->verifySourceFlags() : 0; }
@@ -77,6 +78,7 @@ struct PreparedExec {
 	std::shared_ptr<const ExecStandardPlan> standardPlan{};
 	std::optional<int> credentialPlan{3};
 	std::shared_ptr<const Supervisor> supervisor{};
+	std::shared_ptr<const ExecStandardConfirmation> standardConfirmation{};
 };
 constexpr int NOTE_EXEC = 1;
 struct Process {
@@ -189,6 +191,8 @@ static void sessionlessSources() {
 	native->standardPlan = plan;
 	auto supervisor = std::make_shared<Supervisor>();
 	native->supervisor = supervisor;
+	native->standardConfirmation = std::make_shared<ExecStandardConfirmation>();
+	std::weak_ptr<const ExecStandardConfirmation> confirmed = native->standardConfirmation;
 	ExecTransaction<Filesystem::ProcessState, PreparedExec, ExecStandardPlan> tx;
 	REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Accepted);
 	REQUIRE(tx.admit(false, {}, native, publication, image) == -EBUSY);
@@ -207,7 +211,11 @@ static void sessionlessSources() {
 	REQUIRE(native->blockingDomain->tryEnroll() == BlockingWorkAdmission::Busy);
 	REQUIRE(tx.verifySources() == -ESTALE && tx.needsVerification());
 	plan->error = 0;
+	// The transaction alone retains the exact receipt during unlocked verification.
+	native->standardConfirmation.reset();
 	REQUIRE(tx.verifySources() == 0 && !tx.needsVerification());
+	REQUIRE(!confirmed.expired() && tx.admit(false, {}, native, publication, image) == -ESTALE);
+	native->standardConfirmation = confirmed.lock();
 	native->supervisor = std::make_shared<Supervisor>();
 	REQUIRE(tx.admit(false, {}, native, publication, image) == -ESTALE);
 	native->supervisor = supervisor;
@@ -290,6 +298,12 @@ static void publicationExclusion() {
 	prepared->supervisor = std::make_shared<Supervisor>();
 	prepared->standardPlan = std::make_shared<ExecStandardPlan>(ExecStandardPlan{&p._rwlock});
 	p._activeSelectedExec = prepared;
+	// Even an accepting Process callback cannot authorize a supervised task
+	// mutation without a Confirm receipt. The attempt must remain retryable.
+	REQUIRE(p.completeExecReplacement(7, 3) == -EOPNOTSUPP);
+	REQUIRE(!p.task.applied && !p.task.publications && !p.retired && !p.notifications);
+	REQUIRE(p._execReplacementReady && p._activeSelectedExec == prepared && !domain->cancellations);
+	prepared->standardConfirmation = std::make_shared<ExecStandardConfirmation>();
 	p.task.busy = true;
 	REQUIRE(p.completeExecReplacement(7, 3) == -EAGAIN);
 	REQUIRE(domain->tryEnroll() == BlockingWorkAdmission::Accepted);

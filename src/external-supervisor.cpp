@@ -8,15 +8,18 @@
 #include <sys/stat.h>
 
 namespace DarlingServer {
-int ExternalSupervisor::launchStatus() const {
+int ExternalSupervisor::validateLaunch() const {
 	if (!validEnrollment(_expected) ||
 		_launcher.pid <= 0 || _launcher.pid == _expected.nativeProcess ||
 		_launcher.pid == getpid() || _expected.nativeProcess == getpid()) return -EINVAL;
-	return ExecNativeObservers::inspectLaunch(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess);
+	return 0;
 }
 
 int ExternalSupervisor::status() const {
-	if (!_spent) return launchStatus();
+	if (!_spent) {
+		if (int error = validateLaunch()) return error;
+		return ExecNativeObservers::inspectLaunch(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess);
+	}
 	if (_replacement.fd() < 0) return -ENOTCONN;
 	return ExecNativeObservers::inspectSession(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess);
 }
@@ -37,7 +40,7 @@ int ExternalSupervisor::awaitInput(int fd, const NativeWorkContext& budget) cons
 int ExternalSupervisor::acceptEnrollment(int listener, const NativeWorkContext& context) {
 	if (_spent) return -EALREADY;
 	const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
-	if (int error = launchStatus()) return retire(error);
+	if (int error = status()) return retire(error);
 	if (int error = awaitInput(listener, budget)) return retire(error);
 	FD connection;
 	if (int error = SupervisorEndpoint::acceptReady(listener, connection)) return retire(error);
@@ -48,7 +51,10 @@ int ExternalSupervisor::enroll(FD connection, const NativeWorkContext& context) 
 	if (_spent) return -EALREADY;
 	_spent = true;
 	const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
-	if (int error = launchStatus()) return error;
+	if (int error = validateLaunch()) return error;
+	ExecNativeObservers::PairObservation evidence;
+	if (int error = evidence.begin(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess,
+		ExecNativeObservers::ThreadPolicy::Single)) return error;
 	int socket = connection.fd();
 	if (int error = validateCaptureChannel(socket, _launcher)) return error;
 	if (int error = awaitInput(socket, budget)) return error;
@@ -76,7 +82,7 @@ int ExternalSupervisor::enroll(FD connection, const NativeWorkContext& context) 
 		int enable = 1;
 		if (setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable))) return -errno;
 	}
-	if (int error = launchStatus()) return error;
+	if (int error = evidence.finish()) return error;
 	if (int error = serviceStatus(budget.checkpoint())) return error;
 	if (int error = sendSupervisorPacket(socket, &request, sizeof(request), channels, 2)) return error;
 	_initial = std::move(local[0]);
@@ -138,7 +144,9 @@ int ExternalSupervisor::retire(int error) {
 
 int ExternalSupervisor::respondStandards(const Protocol::Binding& expected) {
 	if (_replacement.fd() < 0) return -ENOTCONN;
-	if (int error = status()) return retire(error);
+	ExecNativeObservers::PairObservation evidence;
+	if (int error = evidence.begin(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess))
+		return retire(error);
 	Protocol::Request encoded{};
 	if (int error = Protocol::encode(expected, encoded)) return retire(error);
 	if (expected.nativeProcess != _expected.nativeProcess ||
@@ -161,7 +169,7 @@ int ExternalSupervisor::respondStandards(const Protocol::Binding& expected) {
 	if (int failure = observe(_child.fd(), _expected.nativeProcess, slots)) return retire(failure);
 	Protocol::Response response{};
 	if (int failure = Protocol::encodeResponse(expected, slots, response)) return retire(failure);
-	if (int failure = status()) return retire(failure);
+	if (int failure = evidence.finish()) return retire(failure);
 	if (int failure = sendSupervisorPacket(_replacement.fd(), &response, sizeof(response))) return retire(failure);
 	_last = expected;
 	return 0;

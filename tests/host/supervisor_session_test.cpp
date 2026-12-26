@@ -75,9 +75,10 @@ static void launcher(int fixture, const ucred& supervisor, Case scenario) {
 		Protocol::Response response{};
 		check(!Protocol::encode(binding(child, kind, sequence), request));
 		bool started = false;
-		FD peer;
+		SupervisorTransport::Reply reply;
 		auto result = SupervisorTransport::exchange(NativeWorkContext{}, second.fd(), supervisor,
-			&request, sizeof(request), &response, sizeof(response), 0, descriptor, peer, started);
+			&request, sizeof(request), &response, sizeof(response), 0, descriptor, reply, started);
+		check(!SupervisorTransport::supervisorStatus(reply.peer.fd()) && !reply.first && !reply.second);
 		check(started && result.succeeded());
 		Protocol::Slots slots{};
 		check(!Protocol::decode(request, response, slots));
