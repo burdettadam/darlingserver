@@ -1,10 +1,43 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/native-standard-snapshot.hpp>
 #include <cstdlib>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 using namespace DarlingServer;
 static void check(bool ok) { if (!ok) std::abort(); }
 
+// pidfd_getfd can return a local standard slot when the supervisor
+// inherited closed streams. The snapshot must never retain that number.
+static void closedStreams() {
+	auto child = fork();
+	check(child >= 0);
+	if (!child) {
+		for (int i = 0; i < 3; ++i) close(i);
+		NativeStandardSnapshot held;
+		FD low[3];
+		for (int i = 0; i < 3; ++i) low[i] = FD(open("/dev/null", O_RDWR | O_CLOEXEC));
+		for (int i = 0; i < 3; ++i) {
+			if (low[i].fd() != i || held.record(i, std::move(low[i]))) _exit(1);
+			if (held.slots[i].fd() < 3 || fcntl(held.slots[i].fd(), F_GETFD) != FD_CLOEXEC) _exit(2);
+			if (fcntl(i, F_GETFD) != -1 || errno != EBADF) _exit(3);
+		}
+		struct rlimit limit{3, 3};
+		if (setrlimit(RLIMIT_NOFILE, &limit)) _exit(4);
+		NativeStandardSnapshot refused;
+		FD last(open("/dev/null", O_RDWR | O_CLOEXEC));
+		if (last.fd() != 0) _exit(5);
+		const int error = refused.record(0, std::move(last));
+		if ((error != -EINVAL && error != -EMFILE) || refused.slots[0].fd() >= 0 ||
+			fcntl(0, F_GETFD) != -1 || errno != EBADF) _exit(6);
+		_exit(0);
+	}
+	int status;
+	check(waitpid(child, &status, 0) == child && status == 0);
+}
+
 int main() {
+	closedStreams();
 	NativeStandardSnapshot original;
 	NativeStandardSnapshot::Slots now;
 	check(!original.compare(now));

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/native-standard-descriptors.h>
-#include <darlingserver/utility.hpp>
+#include <darlingserver/native-private-fd.hpp>
 #include <array>
 #include <utility>
 
@@ -29,6 +29,7 @@ struct NativeStandardSnapshot {
 	int record(size_t i, FD descriptor) noexcept {
 		if (i >= slots.size() || descriptor.fd() < 0) return -EINVAL;
 		if (slots[i].fd() >= 0) return -EBUSY;
+		if (int error = moveAboveStdio(descriptor)) return error;
 		const int status = readFlags(descriptor.fd());
 		if (status < 0) return status;
 		flags[i] = status;

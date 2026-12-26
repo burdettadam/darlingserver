@@ -1,7 +1,7 @@
 #ifndef _DARLINGSERVER_NATIVE_PIPE_HPP_
 #define _DARLINGSERVER_NATIVE_PIPE_HPP_
 
-#include <darlingserver/utility.hpp>
+#include <darlingserver/native-private-fd.hpp>
 #include <cerrno>
 #include <cstdio>
 #include <cstdint>
@@ -65,11 +65,8 @@ public:
 		do { fd = open(path, access | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
 		if (fd < 0) return -errno;
 		FD endpoint(fd);
-		if (fd < 3) {
-			fd = fcntl(endpoint.fd(), F_DUPFD_CLOEXEC, 3);
-			if (fd < 0) return -errno;
-			endpoint = FD(fd);
-		}
+		if (int error = moveAboveStdio(endpoint)) return error;
+		fd = endpoint.fd();
 		struct stat info{};
 		if (fstat(fd, &info)) return -errno;
 		if (!S_ISFIFO(info.st_mode) || !matches(info.st_dev, info.st_ino)) return -ESTALE;

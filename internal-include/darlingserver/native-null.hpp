@@ -2,7 +2,7 @@
 #ifndef DARLINGSERVER_NATIVE_NULL_HPP
 #define DARLINGSERVER_NATIVE_NULL_HPP
 
-#include <darlingserver/utility.hpp>
+#include <darlingserver/native-private-fd.hpp>
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
@@ -54,11 +54,7 @@ class NativeNull final {
 		do { descriptor = open(path, O_RDWR | O_CLOEXEC | O_NOCTTY | extra); } while (descriptor < 0 && errno == EINTR);
 		if (descriptor < 0) return -errno;
 		FD source(descriptor);
-		if (descriptor < 3) {
-			do { descriptor = fcntl(source.fd(), F_DUPFD_CLOEXEC, 3); } while (descriptor < 0 && errno == EINTR);
-			if (descriptor < 0) return -errno;
-			source = FD(descriptor);
-		}
+		if (int error = moveAboveStdio(source)) return error;
 		if (int error = inspect(source.fd(), metadata)) return error;
 		output = std::move(source);
 		return 0;
