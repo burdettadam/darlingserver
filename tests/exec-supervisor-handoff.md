@@ -33,3 +33,20 @@ peer. It does not install a service or qualify native observer exclusion.
 A clean tracer and thread check cannot rule out previously granted access.
 Integrated acceptance still requires the production supervisor, the required
 nonforcing memory policy, protected guest startup, and real sudo and PAM checks.
+
+## Service integration
+
+The dserver_external_supervisor static library implements the enrollment
+side for an independent launch service. Construct one ExternalSupervisor per
+launch with the previously recorded launcher credentials, expected child PID
+and manifest, and owned pidfds for both processes. The service must own its
+listener, enable SO_PASSCRED before accepting connections, and call enroll
+once with a readable accepted socket. Each attempt consumes the record, even
+on refusal. The service owns the two returned channels through that session.
+
+The external_supervisor host test forks a separate supervisor and uses an
+inherited socket pair. It checks the actual packet sender and channel peers.
+The library provides no listener installation, capture responder, or proof
+that no earlier observer holds access. Its status check is a rejection
+condition only. Keep the restricted activation gate closed without continuous
+protection through credential publication.

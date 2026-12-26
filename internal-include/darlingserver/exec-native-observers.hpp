@@ -64,17 +64,26 @@ inline int readRecord(const char* path, char* buffer, size_t capacity, std::stri
 
 // Use the PID reported for the retained pidfd in this same procfs mount.
 // Poll on both sides so exit and numeric PID reuse cannot validate a successor.
-inline int inspect(int pidfd, int expectedProcess = 0) noexcept {
+inline int lifetimePid(int pidfd, int& pid) noexcept {
 	if (int error = processLifetimeStatus(pidfd)) return error;
 	char path[64], buffer[8192];
 	std::string_view record;
 	std::snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", pidfd);
 	if (int error = readRecord(path, buffer, sizeof(buffer), record)) return error;
-	int pid;
 	if (field(record, "Pid:", pid) || pid <= 0) return -ESTALE;
+	return processLifetimeStatus(pidfd);
+}
+
+inline int inspect(int pidfd, int expectedProcess = 0, int expectedParent = 0) noexcept {
+	int pid;
+	if (int error = lifetimePid(pidfd, pid)) return error;
+	char path[64], buffer[8192];
+	std::string_view record;
 	if (expectedProcess && pid != expectedProcess) return -ESTALE;
 	std::snprintf(path, sizeof(path), "/proc/%d/status", pid);
 	if (int error = readRecord(path, buffer, sizeof(buffer), record)) return error;
+	int parent;
+	if (expectedParent && (field(record, "PPid:", parent) || parent != expectedParent)) return -ESTALE;
 	if (int error = checkStatus(record, pid)) return error;
 	return processLifetimeStatus(pidfd);
 }

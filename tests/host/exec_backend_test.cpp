@@ -67,6 +67,16 @@ int main() {
 	check(tx.admit(true, session, prepared, {}, image) == 0 && tx.verifySources() == 0);
 	check(tx.commit(&task, [] { return -EPERM; }, [] { std::abort(); }) == -EPERM);
 	check(task.credentials.effective_uid == 12 && !tx.needsPublication() && !notifications);
+	auto refuseChangedOwner = [&](auto& owner, auto replacement) {
+		auto original = owner;
+		check(tx.commit(&task, [&] { owner = replacement; return 0; }, [] { std::abort(); }) == -ESTALE);
+		check(task.credentials.effective_uid == 12 && task.credentials.effective_gid == 22 &&
+			!tx.needsPublication() && !notifications);
+		owner = original;
+	};
+	refuseChangedOwner(prepared->standardPlan, std::make_shared<Plan>());
+	refuseChangedOwner(prepared->supervisor, std::make_shared<Supervisor>());
+	refuseChangedOwner(prepared->blockingDomain, std::make_shared<BlockingCancellationDomain>());
 	check(tx.commit(&task, [] { return 0; }, [] {}) == 0 && tx.needsPublication());
 	check(task.credentials.real_uid == 11 && task.credentials.real_gid == 21 &&
 		task.credentials.effective_uid == 31 && task.credentials.saved_uid == 31 &&

@@ -21,11 +21,17 @@ class ExecTransaction final {
 	// Process retains the exact task across the unlocked notification.
 	const void* _pendingTask = nullptr;
 	bool _publishing = false;
+	std::shared_ptr<const BlockingCancellationDomain> _imageLifetime;
 	ExecActivation _activation;
 
 	template<class T>
 	static bool sameOwner(const std::shared_ptr<T>& a, const std::shared_ptr<T>& b) noexcept {
 		return a == b && !a.owner_before(b) && !b.owner_before(a);
+	}
+	bool hasVerifiedOwners() const noexcept {
+		return _selection && sameOwner(_plan, _selection->standardPlan) &&
+			sameOwner(_supervisor, _selection->supervisor) &&
+			(!_supervisor || _activation.holds(_supervisor->gate, _imageLifetime, _selection->blockingDomain));
 	}
 public:
 	ExecTransaction() = default;
@@ -45,6 +51,7 @@ public:
 			if (selection && selection->supervisor) {
 				if (int error = _activation.begin(selection->supervisor, imageLifetime,
 					selection->blockingDomain)) return error;
+				_imageLifetime = imageLifetime;
 			}
 			_route = route;
 			_session = session;
@@ -60,8 +67,7 @@ public:
 			!_activation.holds(_supervisor->gate, imageLifetime, selection->blockingDomain))) return -ESTALE;
 		if (_route != route || !sameOwner(_session, session) || !sameOwner(_selection, selection) ||
 			!ExecPublication::sameOwner(_publication, publication) ||
-			(selection && (!sameOwner(_plan, selection->standardPlan) ||
-				!sameOwner(_supervisor, selection->supervisor)))) return -ESTALE;
+			(selection && !hasVerifiedOwners())) return -ESTALE;
 		return 0;
 	}
 
@@ -100,7 +106,9 @@ public:
 		if (_route != Route::Ordinary) {
 			if (int error = validate()) return error;
 			if ((_publication || _supervisor) && (!_plan || !_supervisor)) return -EOPNOTSUPP;
-			if (_supervisor && !_activation.owns(_supervisor->gate)) return -ESTALE;
+			// Validation may have crossed a callback boundary. Bind the task
+			// mutation to the same plan, supervisor and paused attempt.
+			if (!hasVerifiedOwners()) return -ESTALE;
 			if (int error = credentials.applySelected(*_selection, publish)) return error;
 		} else {
 			if (int error = credentials.recordOrdinaryExec()) return error;
