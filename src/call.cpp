@@ -982,6 +982,17 @@ void Call::ForkWait::processCall() {
 
 } // namespace DarlingServer
 
+// Hangup monitors are removed before reading. Retry interruptions here so
+// a failure byte cannot be lost and EOF still means successful replacement.
+static bool execListenerFailed(int fd) {
+	char failure;
+	ssize_t result;
+	do { result = read(fd, &failure, sizeof(failure)); } while (result < 0 && errno == EINTR);
+	if (result < 0)
+		throw std::system_error(errno, std::generic_category(), "Failed to read from exec listener pipe");
+	return result > 0;
+}
+
 using SpawnPorts = std::unique_ptr<dtape_spawn_port_actions_t, decltype(&dtape_spawn_port_actions_destroy)>;
 
 // Both spawn RPCs have already prepared an exact Mach-O attempt. Keep
@@ -1011,13 +1022,7 @@ static int watchExecCheckout(const std::shared_ptr<DarlingServer::Process>& proc
 			auto process = weakProcess.lock();
 			if (!process) return;
 
-			char failure;
-			ssize_t result;
-			do { result = read(fd->fd(), &failure, sizeof(failure)); } while (result < 0 && errno == EINTR);
-			if (result < 0) {
-				throw std::system_error(errno, std::generic_category(), "Failed to read from exec listener pipe");
-			}
-			if (result > 0) process->noteSpawnExecFailed(generation, true);
+			if (execListenerFailed(fd->fd())) process->noteSpawnExecFailed(generation, true);
 		};
 		monitor = std::make_shared<Monitor>(fd, Monitor::Event::HangUp, false, true, onHangUp);
 		Server::sharedInstance().addMonitor(monitor);
@@ -1411,15 +1416,7 @@ void DarlingServer::Call::Checkout::processCall() {
 										return;
 									}
 
-									char tmp;
-									int result = read(fd->fd(), &tmp, sizeof(tmp));
-
-									if (result < 0) {
-										// we shouldn't even get EAGAIN
-										throw std::system_error(errno, std::generic_category(), "Failed to read from exec listener pipe");
-									}
-
-									if (result == 0) {
+									if (!execListenerFailed(fd->fd())) {
 										// the execve succeeded
 										if (!replacingWithDarlingProcess) {
 											// the Darling process was replaced with a non-Darling process

@@ -726,7 +726,23 @@ static void disposeThreadContext(void* context, dtape_thread_t* thread) {
 #endif
 
 #include EXEC_PROCESS_INC
+#ifdef EXEC_SPAWN_OPTIONS_INC
+static int interruptListener = -1;
+static ssize_t readListener(int fd, void* data, size_t size) {
+    if (fd >= 0 && fd == interruptListener) {
+        interruptListener = -1;
+        errno = EINTR;
+        return -1;
+    }
+    return ::read(fd, data, size);
+}
+// Limit fault injection to the extracted checkout callbacks.
+#define read readListener
+#endif
 #include EXEC_CHECKOUT_INC
+#ifdef EXEC_SPAWN_OPTIONS_INC
+#undef read
+#endif
 
 #if defined(EXEC_REPLACEMENT_CAPTURE_INC)
 static int capturedPresentedDescriptor = -1;
@@ -1167,6 +1183,23 @@ static void forkCheckinLifecycle() {
 }
 
 static void monitorSetupAndExit() {
+#ifdef EXEC_SPAWN_OPTIONS_INC
+    for (bool failed : {true, false}) {
+        Fixture current;
+        Attempt attempt(current);
+        if (failed) attempt.returnedFailure();
+        else attempt.replaced();
+        interruptListener = attempt.monitor->descriptor->fd();
+        bool threw = false;
+        try { attempt.dispatch(); }
+        catch (const std::system_error&) { threw = true; }
+        CHECK(interruptListener == -1 && !threw && pending(*current.process) == (failed ? 0u : 1u),
+            "interrupted listener retries before distinguishing failed exec from successful EOF");
+        if (!failed) replace(current, attempt.id);
+        CHECK(pending(*current.process) == 0 && current.generation() == (failed ? 0 : 1),
+            "interrupted failure retires its attempt and only successful check-in replaces");
+    }
+#endif
     Fixture fixture;
     Process::ExecAttemptID prior = 0;
     begin(*fixture.process, prior);

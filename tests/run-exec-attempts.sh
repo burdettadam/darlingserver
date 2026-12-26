@@ -82,8 +82,11 @@ fi
 if [ -f "$source_root/internal-include/darlingserver/readable-object.hpp" ]; then
     readable_object=1
 fi
+if grep -q '^static bool execListenerFailed(' "$source_root/src/call.cpp"; then
+    sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" execListenerFailed > "$work/checkout.inc"
+fi
 sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
-    DarlingServer::Call::Checkout::processCall > "$work/checkout.inc"
+    DarlingServer::Call::Checkout::processCall >> "$work/checkout.inc"
 if [ "$protocol" = 1 ]; then
     for name in Checkin ExecCheckin ExecComplete; do
         sh "$root/tests/host/extract-static.sh" "$source_root/src/call.cpp" \
