@@ -260,7 +260,7 @@ struct Process;
 struct ExecSupervisor {
     ExecActivation::Gate gate;
     static inline int failure = 0;
-    static int capture(const std::shared_ptr<FD>&, uint64_t, uint64_t,
+    static int capture(const std::shared_ptr<FD>&, pid_t, uint64_t, uint64_t,
             std::shared_ptr<const ExecSupervisor>& output) {
         if (processLockDepth || threadLockDepth) std::abort();
         if (failure) return failure;

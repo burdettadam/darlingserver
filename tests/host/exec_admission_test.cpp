@@ -1088,7 +1088,7 @@ static void admissionControls() {
 		candidate->publishedAdmission = restricted;
 		candidate->predecessorIPCRetired = true;
 		check(native._execCompletionStatusLocked(3) == -EPERM, "missing native supervisor prevents publication");
-		check(!ExecSupervisor::capture(native._execPidfd, 17, 3, candidate->supervisor) &&
+		check(!ExecSupervisor::capture(native._execPidfd, native.id(), 17, 3, candidate->supervisor) &&
 			native._publicationAcceptedLocked(), "registration is bound to the pinned executing process");
 		check(native._execCompletionStatusLocked(3) == -EOPNOTSUPP,
 			"kernel observations alone cannot authorize restricted credential activation");

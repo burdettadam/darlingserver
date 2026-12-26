@@ -93,10 +93,12 @@ int main(int argc, char** argv) {
 	auto subject = std::make_shared<FD>(syscall(SYS_pidfd_open, pid, 0));
 	REQUIRE(subject->fd() >= 0);
 	std::shared_ptr<const ExecSupervisor> observation;
-	REQUIRE(ExecSupervisor::capture({}, 7, 2, observation) == -ESRCH);
-	REQUIRE(ExecSupervisor::capture(subject, 7, 0, observation) == -EINVAL);
-	REQUIRE(ExecSupervisor::capture(subject, 7, 2, observation) == 0);
-	REQUIRE(ExecSupervisor::capture(subject, 7, 2, observation) == -EBUSY);
+	REQUIRE(ExecSupervisor::capture({}, pid, 7, 2, observation) == -ESRCH);
+	REQUIRE(ExecSupervisor::capture(subject, pid, 7, 0, observation) == -EINVAL);
+	REQUIRE(ExecSupervisor::capture(subject, 0, 7, 2, observation) == -EINVAL && !observation);
+	REQUIRE(ExecSupervisor::capture(subject, getpid(), 7, 2, observation) == -ESTALE && !observation);
+	REQUIRE(ExecSupervisor::capture(subject, pid, 7, 2, observation) == 0);
+	REQUIRE(ExecSupervisor::capture(subject, pid, 7, 2, observation) == -EBUSY);
 	REQUIRE(observation->matches(subject, 7, 2) && !observation->matches(subject, 7, 3) &&
 		!observation->matches(subject, 8, 2) &&
 		!observation->matches(std::make_shared<FD>(dup(subject->fd())), 7, 2));
@@ -161,7 +163,7 @@ int main(int argc, char** argv) {
 			REQUIRE(ExecNativeObservers::inspect(subject->fd()) == -EPERM);
 			REQUIRE(observation->verify(activation, none) == -EPERM);
 			std::shared_ptr<const ExecSupervisor> refused;
-			REQUIRE(ExecSupervisor::capture(subject, 7, 3, refused) == -EPERM && !refused);
+			REQUIRE(ExecSupervisor::capture(subject, pid, 7, 3, refused) == -EPERM && !refused);
 		}
 	}
 	REQUIRE(write(channel.fd(), "Q", 1) == 1);
