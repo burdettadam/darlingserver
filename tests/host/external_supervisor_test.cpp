@@ -11,8 +11,9 @@
 
 using namespace DarlingServer;
 
-// Inject only in the listener child, before the kernel consumes anything.
+// Inject only in the service child, before the kernel consumes anything.
 static bool interruptAccept, retryReceive;
+static unsigned receiveAttempts;
 extern "C" int __real_accept4(int, sockaddr*, socklen_t*, int);
 extern "C" int __wrap_accept4(int fd, sockaddr* address, socklen_t* length, int flags) {
 	if (std::exchange(interruptAccept, false)) {
@@ -23,6 +24,7 @@ extern "C" int __wrap_accept4(int fd, sockaddr* address, socklen_t* length, int 
 }
 extern "C" ssize_t __real_recvmsg(int, msghdr*, int);
 extern "C" ssize_t __wrap_recvmsg(int fd, msghdr* message, int flags) {
+	++receiveAttempts;
 	if (std::exchange(retryReceive, false)) {
 		errno = EAGAIN;
 		return -1;
@@ -42,7 +44,8 @@ static FD pin(pid_t pid) {
 	check(result.fd() >= 0);
 	return result;
 }
-enum class Case { Valid, WrongManifest, WrongLauncher, WrongChild, WrongLifetime, MissingCredentials, Cancelled, TimedOut, NotListening };
+enum class Case { Valid, WrongManifest, WrongLauncher, WrongChild, WrongLifetime, MissingCredentials,
+	Cancelled, CancelBeforeRetry, TimedOut, NotListening };
 
 static void exchange(pid_t child, Case mode) {
 	const ucred launcher{getpid(), getuid(), getgid()};
@@ -71,10 +74,18 @@ static void exchange(pid_t child, Case mode) {
 		NativeWorkContext context;
 		if (mode == Case::TimedOut) context = context.withDeadline(NativeWorkContext::Clock::now());
 		if (mode == Case::Cancelled) context = NativeWorkContext([] { return true; });
+		if (mode == Case::CancelBeforeRetry) {
+			// A queued request remains readable after the injected EAGAIN.
+			// Cancellation must win before another receive takes the process pin.
+			receiveAttempts = 0;
+			retryReceive = true;
+			context = NativeWorkContext([] { return receiveAttempts != 0; });
+		}
 		if (mode == Case::NotListening) check(fcntl(client.fd(), F_SETFL, O_NONBLOCK) == 0);
 		int result = mode == Case::NotListening ? session.acceptEnrollment(client.fd(), context) :
 			session.enroll(std::move(client), context);
 		check(session.enroll(FD()) == -EALREADY);
+		if (mode == Case::CancelBeforeRetry) check(receiveAttempts == 1 && !retryReceive);
 		if (mode == Case::Valid) {
 			check(!result && !session.status());
 			char a, b;
@@ -82,7 +93,8 @@ static void exchange(pid_t child, Case mode) {
 			check(read(session.replacement(), &b, 1) == 1 && b == 'b');
 		} else {
 			check(result == (mode == Case::WrongLauncher ? -EPERM :
-				mode == Case::Cancelled ? -ECANCELED : mode == Case::TimedOut ? -ETIMEDOUT :
+				(mode == Case::Cancelled || mode == Case::CancelBeforeRetry) ? -ECANCELED :
+				mode == Case::TimedOut ? -ETIMEDOUT :
 				(mode == Case::MissingCredentials || mode == Case::NotListening) ? -EPROTO : -ESTALE));
 			check(session.status() == -ENOTCONN);
 			check(session.initial() < 0 && session.replacement() < 0);
@@ -95,7 +107,7 @@ static void exchange(pid_t child, Case mode) {
 	int descriptor = mode == Case::WrongLifetime ? parent.fd() : subject.fd();
 	// Early identity and cancellation refusals can close the socket before a send.
 	if (mode == Case::Valid || mode == Case::WrongManifest || mode == Case::WrongLifetime ||
-		mode == Case::MissingCredentials)
+		mode == Case::MissingCredentials || mode == Case::CancelBeforeRetry)
 		check(!sendSupervisorPacket(control.fd(), &offer, sizeof(offer), &descriptor, 1));
 	offer = {};
 	pollfd input{control.fd(), POLLIN, 0};
@@ -207,7 +219,8 @@ int main(int argc, char** argv) {
 	else {
 		endpointRefusals();
 		for (auto mode : {Case::Valid, Case::WrongManifest, Case::WrongLauncher,
-			Case::WrongChild, Case::WrongLifetime, Case::MissingCredentials, Case::Cancelled, Case::TimedOut, Case::NotListening}) exchange(child, mode);
+			Case::WrongChild, Case::WrongLifetime, Case::MissingCredentials, Case::Cancelled,
+			Case::CancelBeforeRetry, Case::TimedOut, Case::NotListening}) exchange(child, mode);
 	}
 	close(gate[1]);
 	reap(child);
