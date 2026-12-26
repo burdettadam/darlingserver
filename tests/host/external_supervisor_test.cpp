@@ -50,7 +50,7 @@ static FD serverImage() {
 enum class Case { Valid, MissingImage, WrongImage, ChangedImage, WrongManifest, WrongLauncher, WrongChild, WrongLifetime, MissingCredentials,
 	Cancelled, CancelBeforeRetry, TimedOut, NotListening };
 
-enum class Initial { None, Valid, ChangedIdentity, WrongChild, ExtraRight, Cancel };
+enum class Initial { None, Valid, ChangedIdentity, MissingLoader, WrongLoader, WrongChild, ExtraRight, Cancel };
 static void exchange(pid_t child, Case mode, int gate = -1, Initial initial = Initial::None) {
 	const ucred launcher{getpid(), getuid(), getgid()};
 	auto parent = pin(launcher.pid);
@@ -76,7 +76,16 @@ static void exchange(pid_t child, Case mode, int gate = -1, Initial initial = In
 		if (mode == Case::WrongChild) subject = pin(launcher.pid);
 		FD image = mode == Case::MissingImage ? FD() :
 			mode == Case::WrongImage ? FD(open("/bin/sh", O_PATH | O_CLOEXEC)) : serverImage();
-		ExternalSupervisor session(peer, expected, std::move(parent), std::move(subject), std::move(image));
+		FD loader;
+		if (initial != Initial::None && initial != Initial::MissingLoader)
+			loader = initial == Initial::WrongLoader ? FD(open("/bin/sh", O_PATH | O_CLOEXEC)) : serverImage();
+		if (initial == Initial::Valid) {
+			check(dup3(loader.fd(), 0, O_CLOEXEC) == 0);
+			loader = FD(0);
+		}
+		ExternalSupervisor session(peer, expected, std::move(parent), std::move(subject), std::move(image),
+			std::nullopt, std::move(loader));
+		if (initial == Initial::Valid) check(fcntl(0, F_GETFD) == -1 && errno == EBADF);
 		check(session.runtimeStatus() == -ENOTCONN);
 		NativeWorkContext context;
 		if (mode == Case::TimedOut) context = context.withDeadline(NativeWorkContext::Clock::now());
@@ -124,7 +133,9 @@ static void exchange(pid_t child, Case mode, int gate = -1, Initial initial = In
 						check(session.receiveInitialRequest(binding) == -EALREADY);
 					}
 				} else {
-					check(error == (initial == Initial::Cancel ? -ECANCELED : -EPROTO));
+					check(error == (initial == Initial::Cancel ? -ECANCELED :
+						initial == Initial::MissingLoader ? -EBADF :
+						initial == Initial::WrongLoader ? -ESTALE : -EPROTO));
 					check(binding.nativeProcess == -1 && binding.processIdentity == UINT64_MAX);
 				}
 				check(session.initial() < 0 && session.replacement() < 0 && session.status() == -ENOTCONN);
@@ -369,10 +380,18 @@ int main(int argc, char** argv) {
 	if (argc == 2) result = listenerExchange(child);
 	else {
 		endpointRefusals();
+		for (int flags : {O_PATH, O_RDONLY | O_CLOEXEC}) {
+			FD invalid(open("/proc/self/exe", flags));
+			check(invalid.fd() >= 0);
+			ExternalSupervisor refused({getpid(), getuid(), getgid()}, {4, child, {0x49}},
+				pin(getpid()), pin(child), serverImage(), std::nullopt, std::move(invalid));
+			check(refused.status() == -EINVAL && refused.enroll(FD()) == -EINVAL);
+		}
 		for (auto mode : {Case::Valid, Case::MissingImage, Case::WrongImage, Case::WrongManifest, Case::WrongLauncher,
 			Case::WrongChild, Case::WrongLifetime, Case::MissingCredentials, Case::Cancelled,
 			Case::CancelBeforeRetry, Case::TimedOut, Case::NotListening}) exchange(child, mode);
-		for (auto initial : {Initial::Valid, Initial::ChangedIdentity, Initial::WrongChild, Initial::ExtraRight, Initial::Cancel})
+		for (auto initial : {Initial::Valid, Initial::ChangedIdentity, Initial::MissingLoader,
+			Initial::WrongLoader, Initial::WrongChild, Initial::ExtraRight, Initial::Cancel})
 			exchange(child, Case::Valid, -1, initial);
 		exchange(child, Case::ChangedImage, gate[1]);
 	}

@@ -12,7 +12,21 @@
 #include <darlingserver/supervisor-transport.hpp>
 
 namespace DarlingServer {
+int ExternalSupervisor::pinLoader(FD source, FD& target) {
+	if (source.fd() < 0) return 0; // Enrollment without initial capture.
+	int flags = fcntl(source.fd(), F_GETFD);
+	if (flags < 0) return -errno;
+	if (!(flags & FD_CLOEXEC)) return -EINVAL;
+	flags = fcntl(source.fd(), F_GETFL);
+	if (flags < 0) return -errno;
+	if (!(flags & O_PATH)) return -EINVAL;
+	if (int error = moveAboveStdio(source)) return error;
+	target = std::move(source);
+	return 0;
+}
+
 int ExternalSupervisor::validateLaunch() const {
+	if (_loaderStatus) return _loaderStatus;
 	if (!validEnrollment(_expected) ||
 		_launcher.pid <= 0 || _launcher.pid == _expected.nativeProcess ||
 		_launcher.pid == getpid() || _expected.nativeProcess == getpid()) return -EINVAL;
@@ -343,6 +357,7 @@ int ExternalSupervisor::receiveInitialRequest(SupervisorCaptureBinding& output,
 	// The child has already entered its loader. Only the launcher should
 	// still match the executable pinned before enrollment.
 	if (int error = checkImages(_serverImage.fd(), {_launcher.pid})) return retire(error);
+	if (int error = checkImages(_initialLoader.fd(), {_expected.nativeProcess})) return retire(error);
 	if (int error = evidence.recheck()) return retire(error);
 	for (int channel : {_initial.fd(), _replacement.fd()})
 		if (int error = SupervisorTransport::channelShutdownStatus(channel)) return retire(error);

@@ -35,7 +35,9 @@ private:
 	int enrollOnce(FD connection, const NativeWorkContext& context);
 	const ucred _launcher;
 	const SupervisorEnrollment _expected;
-	FD _parent, _child, _serverImage, _initial, _replacement;
+	FD _parent, _child, _serverImage, _initialLoader, _initial, _replacement;
+	static int pinLoader(FD source, FD& target);
+	const int _loaderStatus;
 	bool _spent = false;
 	std::optional<uint64_t> _initialIdentity;
 	SupervisorStandardProtocol::Binding _last{};
@@ -48,9 +50,9 @@ private:
 	int sendReply(int fd, const NativeWorkContext& budget, Validate validate, Send send) const;
 public:
 	ExternalSupervisor(ucred launcher, SupervisorEnrollment expected, FD parent, FD child, FD serverImage,
-		std::optional<LaunchCaller> caller = std::nullopt):
+		std::optional<LaunchCaller> caller = std::nullopt, FD initialLoader = {}):
 		_caller(std::move(caller)), _launcher(launcher), _expected(expected), _parent(std::move(parent)), _child(std::move(child)),
-		_serverImage(std::move(serverImage)) {}
+		_serverImage(std::move(serverImage)), _loaderStatus(pinLoader(std::move(initialLoader), _initialLoader)) {}
 	ExternalSupervisor(const ExternalSupervisor&) = delete;
 	ExternalSupervisor& operator=(const ExternalSupervisor&) = delete;
 	int status() const;
@@ -60,6 +62,8 @@ public:
 	// connection share one enrollment implementation and bounded wait.
 	int acceptEnrollment(int listener, const NativeWorkContext& context = {});
 	int enroll(FD connection, const NativeWorkContext& context = {});
+	// Supply the independently pinned installed loader at construction for
+	// this operation. Enrollment-only sessions may omit it.
 	// Consume one initial request on a readable channel. The returned binding
 	// correlates messages only. The service must separately validate the image
 	// and authorize any reply, or destroy the session without replying.

@@ -13,7 +13,7 @@ namespace DarlingServer::ProtectedLegacy {
 // The CLI can exit normally while the established session remains live.
 inline int prepareSupervisor(pid_t caller, int callerPin, int callerImage,
 	ucred launcher, FD launcherPin, pid_t child, FD childPin, FD serverImage,
-	std::optional<ExternalSupervisor>& session) {
+	std::optional<ExternalSupervisor>& session, FD initialLoader = {}) {
 	if (session) return -EBUSY;
 	if (!enrollSupervisor) return -EOPNOTSUPP;
 	if (int error = SupervisorDescendants::verifyLaunch(caller, callerPin, callerImage,
@@ -28,7 +28,7 @@ inline int prepareSupervisor(pid_t caller, int callerPin, int callerImage,
 	FD image(fcntl(callerImage, F_DUPFD_CLOEXEC, 3));
 	if (image.fd() < 0) return -errno;
 	session.emplace(launcher, expected, std::move(launcherPin), std::move(childPin), std::move(serverImage),
-		ExternalSupervisor::LaunchCaller{caller, std::move(lifetime), std::move(image)});
+		ExternalSupervisor::LaunchCaller{caller, std::move(lifetime), std::move(image)}, std::move(initialLoader));
 	return 0;
 }
 }

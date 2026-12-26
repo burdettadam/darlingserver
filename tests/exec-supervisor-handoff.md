@@ -57,7 +57,7 @@ the expected image from the request or the running tasks.
 Enrollment compares both live executable identities with the installation
 pin before reading the request and before each reply attempt. These checks
 can reject mismatches but cannot prove continuous identity or authorize a
-launch. They end at enrollment because the waiting child then runs launchd.
+launch. The dual server comparison ends when the child enters its loader.
 
 The service calls `SupervisorEndpoint::listenNative` as native root with
 the independently configured launcher group. It checks the ancestry of
@@ -118,6 +118,13 @@ After an uncertain exchange the channel is retired. An exact cached receipt
 can survive socket closure while the child and original peer are still alive.
 Credential validation rechecks the memory receipt even when the profile does
 not request descriptor metadata.
+
+For initial image requests, pin the expected loader from the trusted
+installation before launch and pass the owned `O_PATH | O_CLOEXEC` descriptor
+as `initialLoader`. Both tasks still run the server at enrollment. At first
+check-in the child must instead match the pinned loader by device and inode.
+A matching checksum alone is insufficient. This check cannot establish
+which guest program the loader has mapped or authorize a response.
 
 On initial channel readiness, call `receiveInitialRequest` once. It consumes
 one credential-checked request without accepting any descriptors. It checks
