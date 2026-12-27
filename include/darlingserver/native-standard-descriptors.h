@@ -6,6 +6,10 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <sys/syscall.h>
+#if defined(SYS_kcmp) && defined(SYS_gettid) && __has_include(<linux/kcmp.h>)
+#include <linux/kcmp.h>
+#endif
 
 #define DSERVER_NATIVE_STANDARD_COUNT 3
 #define DSERVER_NATIVE_STANDARD_MASK UINT32_C(7)
@@ -22,8 +26,28 @@ static inline int dserver_native_standard_verify_alias(int original, int receive
 #endif
 	int result;
 	do { result = fcntl(original, query, received); } while (result < 0 && errno == EINTR);
-	if (result < 0) return errno == EINVAL ? -EOPNOTSUPP : -errno;
-	return result == 1 ? 0 : -ESTALE;
+	if (result == 1) return 0;
+	if (result == 0) return -ESTALE;
+	// Callers use ESTALE as proof of distinct descriptions. Never report
+	// a failed comparison as a successful negative observation.
+	if (result > 0 || errno == ESTALE) return -EIO;
+	if (errno != EINVAL) return -errno;
+#if defined(SYS_kcmp) && defined(SYS_gettid) && __has_include(<linux/kcmp.h>)
+	// Older Linux kernels lack F_DUPFD_QUERY. Compare only our two held
+	// references in the calling thread's table, even if it is unshared.
+	const long tid = syscall(SYS_gettid);
+	if (tid <= 0) return -EIO;
+	long order;
+	do {
+		order = syscall(SYS_kcmp, tid, tid, KCMP_FILE, (unsigned long)original, (unsigned long)received);
+	} while (order < 0 && errno == EINTR);
+	if (order == 0) return 0;
+	if (order >= 1 && order <= 3) return -ESTALE;
+	if (order > 0 || errno == ESTALE) return -EIO;
+	return errno == ENOSYS ? -EOPNOTSUPP : -errno;
+#else
+	return -EOPNOTSUPP;
+#endif
 }
 
 // This native-only helper executes an already-authorized fixed-slot plan. It

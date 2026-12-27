@@ -50,6 +50,8 @@ int main() {
 	check(now[0].fd() >= 0 && original.compare(now) == -ESTALE);
 	now[0] = FD(dup(source));
 	check(!original.compare(now));
+	check(dserver_native_standard_verify_alias(source, -1) == -EBADF);
+	check(dserver_native_standard_verify_alias(-1, source) == -EBADF);
 	check(NativeStandardSnapshot::readFlags(-1) == -EBADF);
 	check(NativeStandardSnapshot::verifyFlags(-1, 0) == -EBADF);
 	NativeStandardSnapshot remote;

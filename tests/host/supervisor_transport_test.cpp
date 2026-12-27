@@ -94,16 +94,22 @@ static void closedThreeSlots() {
         int pair[2], enable = 1;
         check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
         check(!setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable)));
-        const int spare = fcntl(pair[0], F_DUPFD_CLOEXEC, 3); check(spare >= 3 && !close(spare));
+        // Inherited descriptors can separate the first two free slots.
+        // Reserve both so only the third relocation runs out of space.
+        const int first = fcntl(pair[0], F_DUPFD_CLOEXEC, 3);
+        const int second = fcntl(pair[0], F_DUPFD_CLOEXEC, 3);
+        check(first >= 3 && second > first);
+        check(!close(first) && !close(second));
         for (int fd : {0, 1, 2}) check(!close(fd));
-        const struct rlimit limit{static_cast<rlim_t>(spare + 2), static_cast<rlim_t>(spare + 2)};
+        const auto high = static_cast<rlim_t>(second) + 1;
+        const struct rlimit limit{high, high};
         check(!setrlimit(RLIMIT_NOFILE, &limit));
         char byte = '3'; const int rights[3]{pair[0], pair[1], pair[0]};
         check(!sendSupervisorPacket3(pair[1], &byte, 1, rights, 3));
         std::array<FD, 3> output;
         check(receiveSupervisorPacket3(pair[0], {getpid(), getuid(), getgid()}, &byte, 1, 3, output) == -EMFILE);
         for (const auto& owner : output) check(owner.fd() < 0);
-        for (int fd : {0, 1, 2, spare, spare + 1}) check(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+        for (int fd : {0, 1, 2, first, second}) check(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
         _exit(0);
     }
     int status; check(waitpid(child, &status, 0) == child && status == 0);

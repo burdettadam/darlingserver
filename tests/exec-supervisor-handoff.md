@@ -199,7 +199,9 @@ endpoint. A standalone Confirm is rejected. The comparison ends at Confirm.
 It does not establish continuous stability through credential activation.
 
 The supervisor uses pidfd_getfd for slots 0 through 2 and F_DUPFD_QUERY to
-compare open descriptions across samples. Linux gives a duplicate its own
+compare open descriptions across samples. On kernels without that fcntl
+operation, KCMP_FILE compares the two local copies in the calling thread.
+Permission errors remain fatal. Linux gives a duplicate its own
 close-on-exec bit, so the original slot flag comes from the pinned child's
 procfs fdinfo. The in-process supervisor uses the same sampler before
 issue and during credential verification. Replies contain metadata only. The launcher and child must

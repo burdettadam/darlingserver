@@ -115,7 +115,8 @@ cmake --build build/exec --target check-supervisor
 ```
 
 Linux identifies sockets through SO_COOKIE and open file descriptions through
-F_DUPFD_QUERY. Native enrollment needs SO_PEERPIDFD. Process identity uses
+F_DUPFD_QUERY. On EINVAL, KCMP_FILE compares the same held descriptors
+within the calling thread. Native enrollment needs SO_PEERPIDFD. Process identity uses
 PIDFD_GET_INFO where supported. Unsupported kernels retain the procfs reader.
 A permission denial is a failure, never a reason to accept weaker evidence.
 
