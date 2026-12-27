@@ -1675,7 +1675,11 @@ int main(int argc, char** argv) {
 	// and still be able to spawn new processes and threads of our own
 	// NonRoot cannot create namespaces: launchd's process is then an ordinary child, and shares the host's
 	// process table.
-	if (runMode == DarlingServer::RunMode::Mode::NonRoot) {
+	DarlingServer::StartupComposefsChild protectedStartupChild;
+	if (protectedStartup) {
+		launchdGlobalPID = protectedStartupChild.cloneInit(childWaitFDs[1]);
+		if (launchdGlobalPID < 0) errno = -launchdGlobalPID;
+	} else if (runMode == DarlingServer::RunMode::Mode::NonRoot) {
 		launchdGlobalPID = fork();
 	} else {
 		launchdGlobalPID = syscall(SYS_clone, CLONE_NEWPID | SIGCHLD, NULL, NULL, NULL, 0);
@@ -1781,7 +1785,6 @@ int main(int argc, char** argv) {
 	DarlingServer::StartupProtectedGeneration preparedGeneration;
 	DarlingServer::StartupComposefsGeneration preparedComposefsGeneration;
 	DarlingServer::StartupComposefsRequest composefsRequest;
-	DarlingServer::StartupComposefsChild protectedStartupChild;
 
 	// An empty build-time path retains legacy startup. Once configured, every
 	// selection failure is terminal; no environment, caller pathname or absent
@@ -1789,11 +1792,8 @@ int main(int argc, char** argv) {
 	int generationError = 0;
 	const char* generationStage = "child readiness";
 	if (protectedStartup) {
-		// Pin the direct child before receiving its post-drop credentials so a
-		// refused handshake takes the same kill-and-reap path as failed setup.
-		generationError = DarlingServer::StartupComposefsChild::adopt(
-			launchdGlobalPID, childWaitFDs[1], protectedStartupChild);
-		if (!generationError) generationError = DarlingServer::receiveStartupReadiness(
+		// cloneInit already owns the exact child on a refused handshake.
+		generationError = DarlingServer::receiveStartupReadiness(
 			childWaitFDs[1], {launchdGlobalPID, userUID, userGID});
 		try {
 			// The temporary ID changes above can reset dumpability. Re-establish

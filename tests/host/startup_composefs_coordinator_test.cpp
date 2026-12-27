@@ -270,9 +270,12 @@ int main(int argc, char** argv) {
 	check(waitingChildIdentity(waiting, childSelection, namespaces) == -ESTALE,
 		"waiting child in a different mount namespace refuses");
 	FD tcp(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+	check(tcp.fd() >= 0 && child.cloneInit(tcp.fd()) == -EINVAL && !child,
+		"protected creation rejects a network socket before cloning");
 	check(tcp.fd() >= 0 && StartupComposefsChild::adopt(waiting, tcp.fd(), child) == -EINVAL && !child,
 		"network stream cannot replace fixed local startup readiness socket");
 	check(StartupComposefsChild::adopt(waiting, sockets[0], child) == 0 && child, "guard adopts only a live direct child");
+	check(child.cloneInit(sockets[0]) == -EBUSY, "protected creation cannot replace an owned lifetime");
 	check(StartupComposefsChild::adopt(waiting, sockets[0], child) == -EBUSY, "occupied child guard refuses replacement");
 	check(child.allowReady() == 0 && !child, "fixed readiness byte transfers child ownership and retires its pidfd");
 	status = statusOf(waiting); check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "waiting child receives exact fixed ready byte");

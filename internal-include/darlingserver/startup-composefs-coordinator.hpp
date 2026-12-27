@@ -86,6 +86,9 @@ public:
 	StartupComposefsChild(const StartupComposefsChild&) = delete;
 	StartupComposefsChild& operator=(const StartupComposefsChild&) = delete;
 	static int adopt(pid_t process, int borrowedReadinessFd, StartupComposefsChild& output);
+	// Protected startup only. Returns the host PID to the parent, zero in
+	// the new PID namespace, or a negative errno. Only the parent owns the pin.
+	int cloneInit(int borrowedReadinessFd);
 	// Optional initial nonterminal streams, prepared after the native identity
 	// drop and before Server construction. All channels originate here; no
 	// inherited or caller-supplied descriptor becomes a startup grant. Success

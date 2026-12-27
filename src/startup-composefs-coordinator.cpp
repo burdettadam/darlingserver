@@ -38,6 +38,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sched.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -744,9 +745,8 @@ int StartupComposefsRequest::installedSelection(const char* path, uid_t launcher
 
 StartupComposefsChild::~StartupComposefsChild() { retire(); }
 
-int StartupComposefsChild::adopt(pid_t process, int readiness, StartupComposefsChild& output) {
-	if (output) return -EBUSY;
-	if (process <= 0 || process == getpid() || readiness < 0) return -EINVAL;
+static int checkReadinessSocket(int readiness) {
+	if (readiness < 0) return -EINVAL;
 	int type = 0; socklen_t length = sizeof(type);
 	if (getsockopt(readiness, SOL_SOCKET, SO_TYPE, &type, &length) < 0) return -errno;
 	if (type != SOCK_STREAM) return -EINVAL;
@@ -756,13 +756,55 @@ int StartupComposefsChild::adopt(pid_t process, int readiness, StartupComposefsC
 	int flags = fcntl(readiness, F_GETFD);
 	if (flags < 0) return -errno;
 	if (!(flags & FD_CLOEXEC)) return -EINVAL;
+	return 0;
+}
+
+static int checkWaitingChild(pid_t process, bool reapExited) {
 	siginfo_t observation{};
 	if (waitid(P_PID, process, &observation, WEXITED | WNOHANG | WNOWAIT) < 0) return -errno;
 	if (observation.si_pid) {
-		int status;
-		while (waitpid(process, &status, WNOHANG) < 0 && errno == EINTR) {}
+		if (reapExited) {
+			int status;
+			while (waitpid(process, &status, WNOHANG) < 0 && errno == EINTR) {}
+		}
 		return -ECHILD;
 	}
+	return 0;
+}
+
+int StartupComposefsChild::cloneInit(int readiness) {
+	if (*this) return -EBUSY;
+	if (int error = checkReadinessSocket(readiness)) return error;
+#if defined(SYS_clone) && defined(CLONE_PIDFD)
+	// The kernel writes the pidfd only in the parent. This is local lifetime
+	// ownership, never independent evidence for supervisor enrollment.
+	int pin = -1;
+	pid_t child = syscall(SYS_clone, CLONE_NEWPID | CLONE_PIDFD | SIGCHLD, nullptr, &pin, nullptr, 0);
+	if (child < 0) return -errno;
+	if (!child) return 0;
+	if (pin < 0) {
+		shutdown(readiness, SHUT_RDWR);
+		killAndReap(child, -1);
+		return -ENOTSUP;
+	}
+	_process = child;
+	_readiness = readiness;
+	_pidfd = pin;
+	if (int error = checkWaitingChild(child, false)) {
+		retire();
+		return error;
+	}
+	return child;
+#else
+	return -ENOSYS;
+#endif
+}
+
+int StartupComposefsChild::adopt(pid_t process, int readiness, StartupComposefsChild& output) {
+	if (output) return -EBUSY;
+	if (process <= 0 || process == getpid()) return -EINVAL;
+	if (int error = checkReadinessSocket(readiness)) return error;
+	if (int error = checkWaitingChild(process, true)) return error;
 #if !defined(SYS_pidfd_open)
 	shutdown(readiness, SHUT_RDWR); killAndReap(process, -1);
 	return -ENOSYS;
