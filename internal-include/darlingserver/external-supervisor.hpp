@@ -38,6 +38,8 @@ public:
 		// It validates shape only. The launch owner selects authorized bytes
 		// before launch and delivers an alias of this same snapshot to mldr.
 		int (*validateInitialImage)(int) = nullptr;
+		// Immutable launch selection. Initially ordinary preservation only.
+		bool escrowStandardPlans = false;
 	};
 private:
 	std::optional<LaunchCaller> _caller;

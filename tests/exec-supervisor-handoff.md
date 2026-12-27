@@ -216,3 +216,34 @@ authority independently, and supply the memory capture responder. These
 checks cannot prove absence of previously acquired observer handles or
 continuous descriptor stability. Production restricted activation stays
 disabled pending that evidence and guest acceptance.
+
+## Ordinary Process-plan escrow
+
+Trusted startup may select `escrowStandardPlans`; it defaults off. The native
+fixture selects it independently in both startup and the supervisor launch
+record. No guest RPC or received packet selects this mode. Fork channel setup
+refuses this option until a separate child launch is qualified.
+
+After Admit, Process duplicates its actual immutable `ExecStandardPlan` and
+escrows those exact aliases before replying to the loader. Format 6 is a fixed
+40-byte little-endian tuple: format, child PID, process identity, image sequence,
+attempt, plan kind and open-slot mask. Rights follow ascending selected slots.
+The ACK echoes the entire tuple and means only that escrow was retained.
+This version accepts ordinary preservation plans; repair plans remain refused.
+
+The sender uses the replacement owner's existing timed mutex and pinned peer.
+It binds the exact plan, accepted Admit and shared lifetime owner. Accepted
+replay requires that same retained plan and sends nothing; equivalent new
+objects or expired owners cannot remint rights. Uncertain or cancelled sends
+retire the channel. The first issuance precedes locked table classification,
+so it uses existing alias/source-flag checks; full plan `status()` remains
+mandatory during final locked publication.
+
+The service derives the expected mask from its Admit observation, authenticates
+and atomically retains the complete rights set, then holds the child while
+checking aliases and sending the ACK. Confirm must match both Admit and the
+retained escrow. Existing two-right packet entry points remain limited to two;
+the explicit three-right helpers share the same ancillary-data cleanup.
+
+This ordinary transport establishes issued-description identity. It does not
+authorize a privileged source, reset observers, or enable restricted admission.

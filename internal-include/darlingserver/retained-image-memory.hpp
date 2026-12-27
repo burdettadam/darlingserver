@@ -18,6 +18,7 @@
 
 namespace DarlingServer {
 class Process;
+class ExecStandardPlan;
 class RetainedImageMemoryFixture;
 class StartupComposefsChild;
 class InitialImageMemoryCapture;
@@ -135,6 +136,7 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 	const struct ucred _supervisor;
 	const bool _standardObservationEnabled;
 	const bool _standardDispositionEnabled;
+	const bool _standardPlanEscrowEnabled;
 	uint64_t _processIdentity = 0;
 	RetainedImageMemory::CaptureState _capture;
 	struct StandardPhase {
@@ -145,15 +147,21 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 	// Admit and Confirm each consume one exact tuple. Neither phase may
 	// resample after its receipt expires or replace the other phase's cache.
 	std::array<StandardPhase, 2> _standardPhases;
+	struct IssuedPhase {
+		bool attempted = false, accepted = false;
+		SupervisorStandardObservation::Binding binding{};
+		std::weak_ptr<const ExecStandardPlan> plan;
+	} _issuedPhase;
 	ReplacementImageMemoryCapture(pid_t process, FD channel, const struct ucred& supervisor,
 		bool observeStandardDescriptors = false, bool disposeStandardDescriptors = false,
-		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly):
+		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly, bool escrowStandardPlans = false):
 		_nativeProcess(process), _mode(mode), _channel(std::move(channel)), _supervisor(supervisor),
 		_standardObservationEnabled(observeStandardDescriptors),
-		_standardDispositionEnabled(disposeStandardDescriptors) {}
+		_standardDispositionEnabled(disposeStandardDescriptors), _standardPlanEscrowEnabled(escrowStandardPlans) {}
 	static int prepare(pid_t process, FD channel, const struct ucred& supervisor,
 		std::shared_ptr<ReplacementImageMemoryCapture>& output, bool observeStandardDescriptors = false,
-		bool disposeStandardDescriptors = false, SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly);
+		bool disposeStandardDescriptors = false, SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly,
+		bool escrowStandardPlans = false);
 	int prepareForkChannels(pid_t process, uint64_t identity, int initial, int replacement);
 	int bindInitial(const std::shared_ptr<const RetainedImageMemory>& image);
 	int capture(const RetainedImageMemory::CaptureBinding& selected, int lifetimeDescriptor,
@@ -164,6 +172,13 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 public:
 	bool standardObservationEnabled() const noexcept { return _standardObservationEnabled; }
 	bool standardDispositionEnabled() const noexcept { return _standardDispositionEnabled; }
+	bool standardPlanEscrowEnabled() const noexcept { return _standardPlanEscrowEnabled; }
+	// Selected by trusted startup, never by RPC. Retain this exact plan owner;
+	// its existing aliases are escrowed before the loader receives its reply.
+	NativeWorkOutcome escrowStandards(const NativeWorkContext& context,
+		const SupervisorStandardObservation::Binding& selected,
+		const std::shared_ptr<const RetainedImageMemory>& image, const std::shared_ptr<FD>& lifetime,
+		const std::shared_ptr<const ExecStandardPlan>& plan, const std::array<FD, 3>& descriptors);
 	// Blocking-lane only. A local preflight refusal sends nothing; uncertain
 	// exchanges retire this shared channel for memory and metadata operations.
 	int observeStandards(const SupervisorStandardObservation::Binding& selected,

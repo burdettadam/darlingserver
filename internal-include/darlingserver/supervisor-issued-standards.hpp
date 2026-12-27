@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include <darlingserver/supervisor-standard-protocol.hpp>
+
+namespace DarlingServer {
+// Internal escrow correlation only. A frame never selects descriptors or
+// authorizes a source. The independent sender retains the issued rights;
+// the receiver checks them against its held Admit before acknowledging.
+struct SupervisorIssuedStandards {
+    struct Frame {
+        uint32_t format;
+        int32_t nativeProcess;
+        uint64_t processIdentity, imageSequence, attempt;
+        uint32_t planKind, openMask;
+    };
+    static_assert(sizeof(Frame) == 40 && offsetof(Frame, planKind) == 32);
+    static unsigned count(uint32_t mask) noexcept {
+        unsigned result = 0;
+        for (; mask; mask >>= 1) result += mask & 1;
+        return result;
+    }
+    static int encode(const SupervisorStandardProtocol::Binding& admit, uint32_t kind,
+            uint32_t mask, Frame& output) noexcept {
+        if (!SupervisorStandardProtocol::validBinding(admit) ||
+                admit.phase != dserver_exec_startup_admit || (mask & ~uint32_t(7))) return -EINVAL;
+        // Restricted repair requires its separate source-authorization review.
+        if (kind != dserver_exec_standard_plan_preserve) return -EOPNOTSUPP;
+        output = {htole32(6), static_cast<int32_t>(htole32(static_cast<uint32_t>(admit.nativeProcess))),
+            htole64(admit.processIdentity), htole64(admit.imageSequence), htole64(admit.attempt),
+            htole32(kind), htole32(mask)};
+        return 0;
+    }
+    static bool valid(const Frame& frame) noexcept {
+        const SupervisorStandardProtocol::Binding admit{3,
+            static_cast<int32_t>(le32toh(static_cast<uint32_t>(frame.nativeProcess))),
+            le64toh(frame.processIdentity), le64toh(frame.imageSequence), le64toh(frame.attempt),
+            dserver_exec_startup_admit, 0};
+        Frame expected{};
+        return !encode(admit, le32toh(frame.planKind), le32toh(frame.openMask), expected) &&
+            !std::memcmp(&frame, &expected, sizeof(frame));
+    }
+    // The ACK must be this exact frame, including the independently expected
+    // plan kind and slot mask. Rights are ordered by ascending selected slot.
+    static int validate(const Frame& frame, const SupervisorStandardProtocol::Binding& admit,
+            uint32_t kind, uint32_t mask) noexcept {
+        Frame expected{};
+        if (int error = encode(admit, kind, mask, expected)) return error;
+        return std::memcmp(&frame, &expected, sizeof(frame)) ? -ESTALE : 0;
+    }
+};
+}

@@ -3,6 +3,7 @@
 // a memory right. Inert descriptors stand in only for a completed receipt.
 #include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/supervisor-transport.hpp>
+#include <darlingserver/exec-standard-plan.hpp>
 #include <cstdlib>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -36,6 +37,91 @@ class Process {
 	}
 
 public:
+	static void issuedStandards(unsigned scenario) {
+		int pair[2]; check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+		const ucred peer{getpid(), getuid(), getgid()};
+		FD service(pair[1]);
+		check(!SupervisorTransport::prepareChannel(service.fd(), peer));
+		auto owner = std::shared_ptr<ReplacementImageMemoryCapture>(new ReplacementImageMemoryCapture(
+			getpid(), FD(pair[0]), peer, true, true, SupervisorMemoryMode::WriteOnly, true));
+		const Binding memory{2, getpid(), 17, 2};
+		auto image = receipt(memory, getpid());
+		owner->_processIdentity = memory.processIdentity;
+		owner->_capture.binding = memory;
+		owner->_capture.image = image;
+		auto lifetime = std::make_shared<FD>(pin(getpid()));
+		using Protocol = SupervisorStandardProtocol;
+		const Protocol::Binding admit{3, getpid(), 17, 2, 2, dserver_exec_startup_admit, 0};
+		std::thread observer([&] {
+			pollfd wait{service.fd(), POLLIN, 0}; check(poll(&wait, 1, 2000) == 1);
+			Protocol::Request request{}, expected{}; Protocol::Response response{}; FD first, second;
+			check(!receiveSupervisorPacket(service.fd(), peer, &request, sizeof(request), 0, first, second));
+			check(!Protocol::encode(admit, expected) && !memcmp(&request, &expected, sizeof(request)));
+			check(!Protocol::encodeResponse(admit, {}, response));
+			check(!sendSupervisorPacket(service.fd(), &response, sizeof(response)));
+		});
+		std::shared_ptr<const SupervisorStandardObservation> observation;
+		check(owner->observeStandards({}, admit, image, lifetime->fd(), observation).succeeded());
+		observer.join();
+		auto standards = std::make_shared<const Filesystem::ExecStandardDescriptors>();
+		auto prepare = [&] {
+			std::shared_ptr<const ExecStandardPlan> result;
+			check(!ExecStandardPlan::prepare(ExecStandardPlan::Mode::PreserveExisting, standards,
+				observation, lifetime, {}, {}, result));
+			return result;
+		};
+		auto plan = prepare();
+		check(plan->status() == -EPROTO); // Classification still belongs to final Process publication.
+		std::array<FD, 3> copies;
+		check(!plan->duplicate(copies));
+		auto issue = [&](const NativeWorkContext& context = {}) {
+			return owner->escrowStandards(context, admit, image, lifetime, plan, copies);
+		};
+		SupervisorIssuedStandards::Frame expected{};
+		check(!SupervisorIssuedStandards::encode(admit, dserver_exec_standard_plan_preserve, 0, expected));
+		char byte;
+		if (scenario == 0) {
+			check(issue(NativeWorkContext([] { return true; })).stop == NativeWorkStop::Cancelled);
+			check(!owner->_issuedPhase.attempted && owner->_channel.fd() >= 0);
+			check(recv(service.fd(), &byte, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+		}
+		if (scenario == 2) {
+			check(issue(NativeWorkContext([&] {
+				return recv(service.fd(), &byte, 1, MSG_PEEK | MSG_DONTWAIT) > 0;
+			})).stop == NativeWorkStop::Cancelled);
+			check(owner->_issuedPhase.attempted && !owner->_issuedPhase.accepted && owner->_channel.fd() < 0);
+			SupervisorIssuedStandards::Frame received{}; std::array<FD, 3> rights;
+			check(!receiveSupervisorPacket3(service.fd(), peer, &received, sizeof(received), 0, rights));
+			check(!memcmp(&received, &expected, sizeof(expected)));
+			check(issue().error == -EPIPE && recv(service.fd(), &byte, 1, MSG_DONTWAIT) == 0);
+			return;
+		}
+		std::thread receiver([&] {
+			pollfd wait{service.fd(), POLLIN, 0}; check(poll(&wait, 1, 2000) == 1);
+			SupervisorIssuedStandards::Frame received{}; std::array<FD, 3> rights;
+			check(!receiveSupervisorPacket3(service.fd(), peer, &received, sizeof(received), 0, rights));
+			check(!memcmp(&received, &expected, sizeof(expected)));
+			if (scenario == 1) received.attempt = htole64(le64toh(received.attempt) + 1);
+			check(!sendSupervisorPacket(service.fd(), &received, sizeof(received)));
+		});
+		const auto result = issue(); receiver.join();
+		if (scenario == 1) {
+			check(result.error == -ESTALE && owner->_channel.fd() < 0 && !owner->_issuedPhase.accepted);
+			check(issue().error == -ESTALE && recv(service.fd(), &byte, 1, MSG_DONTWAIT) == 0);
+			return;
+		}
+		check(result.succeeded() && owner->_issuedPhase.accepted && plan->status() == -EPROTO);
+		check(issue().succeeded());
+		auto equivalent = prepare();
+		check(owner->escrowStandards({}, admit, image, lifetime, equivalent, copies).error == -ESTALE);
+		check(issue().succeeded() && recv(service.fd(), &byte, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+		plan.reset();
+		check(owner->escrowStandards({}, admit, image, lifetime, equivalent, copies).error == -ESTALE);
+		auto foreignLifetime = std::make_shared<FD>(pin(getpid()));
+		check(owner->escrowStandards({}, admit, image, foreignLifetime, equivalent, copies).error == -ESTALE);
+		check(owner->_channel.fd() < 0 && recv(service.fd(), &byte, 1, MSG_DONTWAIT) == 0);
+	}
+
 	template<class Capture>
 	static void replay(Binding binding, bool retireSupervisor) {
 		int gate[2];
@@ -158,6 +244,7 @@ public:
 int main() {
 	using namespace DarlingServer;
 	alarm(10);
+	for (unsigned scenario = 0; scenario < 3; ++scenario) Process::issuedStandards(scenario);
 	Process::forkChannels();
 	Process::exercise<InitialImageMemoryCapture>({1, getpid(), 17, 0});
 	Process::exercise<ReplacementImageMemoryCapture>({2, getpid(), 17, 2});

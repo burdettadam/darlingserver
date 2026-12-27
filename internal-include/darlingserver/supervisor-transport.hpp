@@ -3,6 +3,7 @@
 #include <darlingserver/native-work.hpp>
 #include <darlingserver/supervisor-channel.hpp>
 #include <darlingserver/supervisor-standard-protocol.hpp>
+#include <darlingserver/supervisor-issued-standards.hpp>
 
 namespace DarlingServer::SupervisorTransport {
 inline constexpr auto timeout = std::chrono::seconds(15);
@@ -39,19 +40,23 @@ struct Reply {
 	FD peer;
 	FD first, second;
 };
-enum class ReplyKind { ExistingProtocol, IndependentMemoryPair };
+enum class ReplyKind { ExistingProtocol, IndependentMemoryPair, IssuedStandards };
 inline NativeWorkOutcome exchange(const NativeWorkContext& context,
 	int channel, const struct ucred& supervisor,
 	const void* request, size_t requestSize, void* response, size_t responseSize,
 	unsigned expectedDescriptors, int lifetimeDescriptor, Reply& output, bool& exchangeStarted,
-	ReplyKind kind = ReplyKind::ExistingProtocol) {
+	ReplyKind kind = ReplyKind::ExistingProtocol, const int* issued = nullptr, unsigned issuedCount = 0) {
 	exchangeStarted = false;
 	if (!request || !response || !requestSize || !responseSize ||
 		requestSize > SupervisorStandardProtocol::requestSize ||
 		responseSize > SupervisorStandardProtocol::responseSize || expectedDescriptors > 2 ||
 		(expectedDescriptors == 2 && lifetimeDescriptor < 0) ||
-		(kind != ReplyKind::ExistingProtocol && kind != ReplyKind::IndependentMemoryPair) ||
-		(kind == ReplyKind::IndependentMemoryPair && expectedDescriptors != 2)) return {-EINVAL};
+		(kind != ReplyKind::ExistingProtocol && kind != ReplyKind::IndependentMemoryPair && kind != ReplyKind::IssuedStandards) ||
+		(kind == ReplyKind::IndependentMemoryPair && expectedDescriptors != 2) ||
+		(kind != ReplyKind::IssuedStandards && (issued || issuedCount)) ||
+		(kind == ReplyKind::IssuedStandards && (expectedDescriptors || issuedCount > 3 ||
+			(issuedCount && !issued) || requestSize != sizeof(SupervisorIssuedStandards::Frame) ||
+			responseSize != sizeof(SupervisorIssuedStandards::Frame)))) return {-EINVAL};
 	// Descriptor count alone cannot distinguish sockets from memory rights.
 	// The new role is selected by the internal capture operation, never IPC.
 	const bool enrollment = expectedDescriptors == 2 && kind == ReplyKind::ExistingProtocol;
@@ -69,8 +74,10 @@ inline NativeWorkOutcome exchange(const NativeWorkContext& context,
 		// Once a send is attempted, any failure is conservatively uncertain.
 		// Never retry the higher-level operation on this channel after refusal.
 		exchangeStarted = true;
-		int error = sendSupervisorPacket(channel, request, requestSize,
-			enrollment ? &lifetimeDescriptor : nullptr, enrollment ? 1 : 0);
+		int error = kind == ReplyKind::IssuedStandards ?
+			sendSupervisorPacket3(channel, request, requestSize, issued, issuedCount) :
+			sendSupervisorPacket(channel, request, requestSize,
+				enrollment ? &lifetimeDescriptor : nullptr, enrollment ? 1 : 0);
 		if (error == -EINTR || error == -EAGAIN || error == -EWOULDBLOCK) continue;
 		if (error) return {error};
 		break;

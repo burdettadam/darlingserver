@@ -4,6 +4,7 @@
 #include <darlingserver/capture-policy.hpp>
 #include <darlingserver/supervisor-transport.hpp>
 #include <darlingserver/native-standard-descriptors.h>
+#include <darlingserver/supervisor-issued-standards.hpp>
 #include <cstdlib>
 #include <sys/syscall.h>
 #include <thread>
@@ -85,7 +86,109 @@ static void closedSlots() {
 	check(waitpid(child, &status, 0) == child && status == 0);
 }
 
+static void closedThreeSlots() {
+    const pid_t child = fork(); check(child >= 0);
+    if (!child) {
+        for (int fd : {0, 1, 2})
+            if (fcntl(fd, F_GETFD) < 0) check(open("/dev/null", O_RDWR | O_CLOEXEC) == fd);
+        int pair[2], enable = 1;
+        check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+        check(!setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable)));
+        const int spare = fcntl(pair[0], F_DUPFD_CLOEXEC, 3); check(spare >= 3 && !close(spare));
+        for (int fd : {0, 1, 2}) check(!close(fd));
+        const struct rlimit limit{static_cast<rlim_t>(spare + 2), static_cast<rlim_t>(spare + 2)};
+        check(!setrlimit(RLIMIT_NOFILE, &limit));
+        char byte = '3'; const int rights[3]{pair[0], pair[1], pair[0]};
+        check(!sendSupervisorPacket3(pair[1], &byte, 1, rights, 3));
+        std::array<FD, 3> output;
+        check(receiveSupervisorPacket3(pair[0], {getpid(), getuid(), getgid()}, &byte, 1, 3, output) == -EMFILE);
+        for (const auto& owner : output) check(owner.fd() < 0);
+        for (int fd : {0, 1, 2, spare, spare + 1}) check(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+        _exit(0);
+    }
+    int status; check(waitpid(child, &status, 0) == child && status == 0);
+}
+
+static void issuedStandardsPackets() {
+    using Issued = SupervisorIssuedStandards;
+    const SupervisorStandardProtocol::Binding admit{3, getpid(), 17, 3, 3, dserver_exec_startup_admit, 0};
+    Issued::Frame frame{}, ack{};
+    check(Issued::encode(admit, dserver_exec_standard_plan_repair, 7, frame) == -EOPNOTSUPP);
+    check(Issued::encode(admit, dserver_exec_standard_plan_preserve, 8, frame) == -EINVAL);
+    int pair[2], enable = 1;
+    check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+    FD client(pair[0]), server(pair[1]), inert(open("/dev/null", O_RDWR | O_CLOEXEC));
+    for (int fd : pair) check(!setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable)));
+    const ucred peer{getpid(), getuid(), getgid()};
+    // Repeated borrowed sender numbers intentionally issue distinct owned
+    // aliases of one OFD. Slot aliasing is legitimate, not duplicate ownership.
+    const int rights[3]{inert.fd(), inert.fd(), inert.fd()};
+    for (uint32_t mask = 0; mask <= 7; ++mask) {
+        check(!Issued::encode(admit, dserver_exec_standard_plan_preserve, mask, frame));
+        check(Issued::valid(frame) && Issued::count(mask) <= 3);
+        check(!sendSupervisorPacket3(server.fd(), &frame, sizeof(frame), rights, Issued::count(mask)));
+        std::array<FD, 3> received;
+        check(!receiveSupervisorPacket3(client.fd(), peer, &ack, sizeof(ack), Issued::count(mask), received));
+        check(!Issued::validate(ack, admit, dserver_exec_standard_plan_preserve, mask));
+        for (unsigned i = 0; i < received.size(); ++i) {
+            if (i >= Issued::count(mask)) { check(!received[i]); continue; }
+            check(received[i].fd() > 2 && fcntl(received[i].fd(), F_GETFD) == FD_CLOEXEC);
+            for (unsigned j = 0; j < i; ++j) check(received[i].fd() != received[j].fd());
+        }
+        check(!sendSupervisorPacket3(client.fd(), &ack, sizeof(ack)));
+        std::array<FD, 3> noRights;
+        check(!receiveSupervisorPacket3(server.fd(), peer, &ack, sizeof(ack), 0, noRights));
+        check(!Issued::validate(ack, admit, dserver_exec_standard_plan_preserve, mask));
+    }
+    auto wrong = frame;
+    wrong.attempt = htole64(le64toh(frame.attempt) + 1);
+    check(!Issued::valid(wrong) && Issued::validate(wrong, admit, dserver_exec_standard_plan_preserve, 7) == -ESTALE);
+    wrong = frame; wrong.format = htole32(7); check(!Issued::valid(wrong));
+    wrong = frame; wrong.openMask = htole32(8); check(!Issued::valid(wrong));
+    check(sendSupervisorPacket(server.fd(), &frame, sizeof(frame), rights, 3) == -EINVAL);
+    check(sendSupervisorPacket3(server.fd(), &frame, sizeof(frame), rights, 4) == -EINVAL);
+    // Every rejection must close all installed rights and preserve outputs.
+    for (unsigned failure = 0; failure < 8; ++failure) {
+        std::array<FD, 3> output;
+        if (failure == 5) output[2] = FD(dup(inert.fd()));
+        std::array<bool, 256> before{};
+        for (unsigned fd = 0; fd < before.size(); ++fd) before[fd] = fcntl(fd, F_GETFD) >= 0;
+        if (failure == 6) {
+            const int disabled = 0;
+            check(!setsockopt(client.fd(), SOL_SOCKET, SO_PASSCRED, &disabled, sizeof(disabled)));
+        }
+        check(!sendSupervisorPacket3(server.fd(), &frame, sizeof(frame), rights, 3));
+        ucred expected = peer;
+        if (failure == 1) ++expected.pid;
+        int error;
+        if (failure == 0) {
+            FD first, second;
+            error = receiveSupervisorPacket(client.fd(), peer, &ack, sizeof(ack), 2, first, second);
+            check(!first && !second);
+        } else if (failure == 7) {
+            iovec payload{&ack, sizeof(ack)};
+            alignas(cmsghdr) char control[CMSG_SPACE(3 * sizeof(int)) + CMSG_SPACE(sizeof(ucred))]{};
+            msghdr packet{}; packet.msg_iov = &payload; packet.msg_iovlen = 1;
+            packet.msg_control = control; packet.msg_controllen = sizeof(control);
+            const auto size = recvmsg(client.fd(), &packet, MSG_DONTWAIT);
+            check(size == static_cast<ssize_t>(sizeof(ack)));
+            error = decodeSupervisorPacketN(packet, size, sizeof(ack), 3, peer, output);
+        } else error = receiveSupervisorPacket3(client.fd(), expected, &ack,
+            failure == 2 ? sizeof(ack) - 1 : sizeof(ack), failure == 3 ? 2 : failure == 4 ? 0 : 3, output);
+        check(error == (failure == 5 ? -EBUSY : -EPROTO));
+        if (failure == 6) check(!setsockopt(client.fd(), SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable)));
+        check(!output[0] && !output[1] && (bool(output[2]) == (failure == 5)));
+        for (unsigned fd = 0; fd < before.size(); ++fd) check((fcntl(fd, F_GETFD) >= 0) == before[fd]);
+    }
+    check(!sendSupervisorPacket3(server.fd(), &frame, sizeof(frame), rights, 3));
+    std::array<FD, 3> aliases;
+    check(!receiveSupervisorPacket3(client.fd(), peer, &ack, sizeof(ack), 3, aliases));
+    for (const auto& owner : aliases) check(!dserver_native_standard_verify_alias(inert.fd(), owner.fd()));
+}
+
 int main() {
+    closedThreeSlots();
+    issuedStandardsPackets();
 	closedSlots();
 	alarm(10);
 	unexpectedDescriptor(false);

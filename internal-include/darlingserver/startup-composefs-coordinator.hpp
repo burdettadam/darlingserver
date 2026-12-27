@@ -77,7 +77,7 @@ class StartupComposefsChild {
 	static int legacyChannelStatus(pid_t process, InitialImageMemoryCapture& initial,
 		ReplacementImageMemoryCapture& replacement);
 	int enrollSupervisor(const Filesystem::DeclarationGeneration& manifest,
-		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly);
+		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly, bool escrowStandardPlans = false);
 	friend class StartupComposefsCoordinator;
 	friend class StartupFilesystem;
 public:
@@ -101,9 +101,9 @@ public:
 	// Connect only to the fixed protected native endpoint after dropping
 	// native IDs. Missing or invalid supervision retires the waiting child.
 	int prepareExecutionSupervisor(const StartupComposefsGeneration& generation,
-		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly);
+		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly, bool escrowStandardPlans = false);
 	int prepareExecutionSupervisor(const StartupProtectedGeneration& generation,
-		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly);
+		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly, bool escrowStandardPlans = false);
 	// Configure one post-loader capture by the already trusted native startup
 	// supervisor. The channel is consumed on every path. This neither accepts
 	// a memory descriptor nor captures the child's pre-exec address space.
@@ -117,7 +117,8 @@ public:
 	// Ordinary disposition additionally requires a separately observed Confirm
 	// phase. It grants no restricted credential or native-exec-event authority.
 	int prepareReplacementImageMemory(FD channel, const struct ucred& supervisor,
-		bool observeStandardDescriptors = false, bool disposeStandardDescriptors = false);
+		bool observeStandardDescriptors = false, bool disposeStandardDescriptors = false,
+		bool escrowStandardPlans = false);
 	// Native child half, before its first loader exec. The private readiness
 	// socket must be above the standard slots. Receive atomically CLOEXEC,
 	// remap all three endpoints collision-safely, and acknowledge installation.

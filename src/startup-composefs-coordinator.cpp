@@ -805,15 +805,17 @@ int StartupComposefsChild::prepareNullDevice() {
 	return 0;
 }
 
-int StartupComposefsChild::prepareExecutionSupervisor(const StartupComposefsGeneration& generation, SupervisorMemoryMode mode) {
+int StartupComposefsChild::prepareExecutionSupervisor(const StartupComposefsGeneration& generation,
+	SupervisorMemoryMode mode, bool escrowStandardPlans) {
 	if (_pidfd < 0) return -ENOENT;
 	const Filesystem::ComposefsGeneration* image = nullptr;
 	int error = generation.get(image);
 	if (error || !image) { retire(); return error ? error : -ENODATA; }
-	return enrollSupervisor(image->manifestDigest(), mode);
+	return enrollSupervisor(image->manifestDigest(), mode, escrowStandardPlans);
 }
 
-int StartupComposefsChild::prepareExecutionSupervisor(const StartupProtectedGeneration& generation, SupervisorMemoryMode mode) {
+int StartupComposefsChild::prepareExecutionSupervisor(const StartupProtectedGeneration& generation,
+	SupervisorMemoryMode mode, bool escrowStandardPlans) {
 	if (_pidfd < 0) return -ENOENT;
 	const Filesystem::ProtectedGeneration* image = nullptr;
 	int error = generation.get(image);
@@ -822,14 +824,16 @@ int StartupComposefsChild::prepareExecutionSupervisor(const StartupProtectedGene
 	if (!error) error = image->observeRetained();
 	if (error) { retire(); return error; }
 	const auto manifest = image->manifestDigest();
-	if (int result = enrollSupervisor(manifest, mode)) return result;
+	if (int result = enrollSupervisor(manifest, mode, escrowStandardPlans)) return result;
 	_legacyEnrollment = manifest;
 	return 0;
 }
 
-int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGeneration& manifest, SupervisorMemoryMode mode) {
+int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGeneration& manifest,
+	SupervisorMemoryMode mode, bool escrowStandardPlans) {
 	auto refuse = [&](int error) { retire(); return error; };
 	if (mode != SupervisorMemoryMode::WriteOnly && mode != SupervisorMemoryMode::IndependentReadWrite) return refuse(-EINVAL);
+	if (escrowStandardPlans && mode != SupervisorMemoryMode::IndependentReadWrite) return refuse(-EINVAL);
 	if (_imageMemoryCapture || _replacementImageMemoryCapture) return refuse(-EBUSY);
 	if (!_nullDevice) return refuse(-ENODATA);
 	if (int error = startupResourceStatus(_pidfd)) return refuse(error);
@@ -855,7 +859,7 @@ int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGenerat
 	if (int error = SupervisorTransport::enroll(control.fd(), peer,
 		{4, _process, manifest}, _pidfd, initial, replacement)) return refuse(error);
 	if (int error = prepareImageMemory(std::move(initial), peer, mode)) return error;
-	return prepareReplacementImageMemory(std::move(replacement), peer, true, true);
+	return prepareReplacementImageMemory(std::move(replacement), peer, true, true, escrowStandardPlans);
 }
 
 int StartupComposefsChild::prepareImageMemory(FD channel, const struct ucred& supervisor, SupervisorMemoryMode mode) {
@@ -870,7 +874,7 @@ int StartupComposefsChild::prepareImageMemory(FD channel, const struct ucred& su
 }
 
 int StartupComposefsChild::prepareReplacementImageMemory(FD channel, const struct ucred& supervisor,
-	bool observeStandardDescriptors, bool disposeStandardDescriptors) {
+	bool observeStandardDescriptors, bool disposeStandardDescriptors, bool escrowStandardPlans) {
 	if (_pidfd < 0) return -ENOENT;
 	auto refuse = [&](int error) { retire(); return error; };
 	if (_replacementImageMemoryCapture) return refuse(-EBUSY);
@@ -878,12 +882,14 @@ int StartupComposefsChild::prepareReplacementImageMemory(FD channel, const struc
 	if (!_imageMemoryCapture || supervisor.pid != _imageMemoryCapture->_supervisor.pid ||
 		supervisor.uid != _imageMemoryCapture->_supervisor.uid ||
 		supervisor.gid != _imageMemoryCapture->_supervisor.gid) return refuse(-EINVAL);
+	if (escrowStandardPlans && (_imageMemoryCapture->_mode != SupervisorMemoryMode::IndependentReadWrite ||
+		!observeStandardDescriptors || !disposeStandardDescriptors)) return refuse(-EINVAL);
 	if (int error = SupervisorTransport::prepareChannelPair(
 		_imageMemoryCapture->_channel.fd(), channel.fd(), supervisor)) return refuse(error);
 	if (int error = processLifetimeStatus(_pidfd)) return refuse(error);
 	if (int error = ReplacementImageMemoryCapture::prepare(_process, std::move(channel), supervisor,
 		_replacementImageMemoryCapture, observeStandardDescriptors, disposeStandardDescriptors,
-		_imageMemoryCapture->_mode)) return refuse(error);
+		_imageMemoryCapture->_mode, escrowStandardPlans)) return refuse(error);
 	return 0;
 }
 

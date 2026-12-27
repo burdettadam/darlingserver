@@ -361,6 +361,12 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 				// These exact received objects retain OFD state. The plan's
 				// table classification is validated before any output is sent.
 				work->error = work->plan->duplicate(work->replyPlanDescriptors);
+				if (!work->error && work->capture->standardPlanEscrowEnabled()) {
+					NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
+					const auto outcome = work->capture->escrowStandards(context, work->supervisorBinding,
+						work->imageMemory, work->lifetime, work->plan, work->replyPlanDescriptors);
+					work->error = Process::_nativeWorkStatus(outcome, publicationStatus());
+				}
 			} else if (work->confirmation) {
 				work->confirmation->supervisor = work->supervisorStandards;
 			}

@@ -596,6 +596,8 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 	};
 	if (_replacement.fd() < 0) return owned ? refuse(-ENOTCONN) : -ENOTCONN;
 	const bool repair = mode == StandardMode::RepairClosed;
+	const bool escrow = _memoryLaunch && _memoryLaunch->escrowStandardPlans;
+	if (escrow && (!owned || mode != StandardMode::PreserveExisting)) return refuse(-EOPNOTSUPP);
 	if (!repair && mode != StandardMode::ObserveOnly && mode != StandardMode::PreserveExisting)
 		return refuse(-EOPNOTSUPP);
 	if (repair != bool(authority)) return refuse(-EINVAL);
@@ -645,6 +647,7 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 			if (int error = inspect(sample)) return error;
 			if (previous) {
 				if (int error = repair ? previous->verifyRepair(issued, sample) : previous->compare(sample)) return error;
+				if (escrow) if (int error = issued.compare(sample.descriptions)) return error;
 			} else if (repair) {
 				for (auto flags : sample.descriptions.descriptorFlags) if (flags) return -EOPNOTSUPP;
 			}
@@ -670,6 +673,42 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 
 		StandardSample admitted;
 		if (int error = respond(admit, admitted, nullptr)) return refuse(error);
+		if (escrow) {
+			uint32_t mask = 0;
+			for (size_t i = 0; i < admitted.slots.size(); ++i)
+				if (admitted.slots[i].present) mask |= uint32_t(1) << i;
+			SupervisorIssuedStandards::Frame request{};
+			std::array<FD, 3> rights;
+			if (int error = awaitInput(channel, budget, [&] {
+				return receiveSupervisorPacket3(channel, _launcher, &request, sizeof(request),
+					SupervisorIssuedStandards::count(mask), rights);
+			})) return refuse(error);
+			if (int error = SupervisorIssuedStandards::validate(request, admit,
+				dserver_exec_standard_plan_preserve, mask)) return refuse(error);
+			unsigned index = 0;
+			for (size_t slot = 0; slot < rights.size(); ++slot) {
+				if (!(mask & (uint32_t(1) << slot))) continue;
+				if (int error = issued.record(slot, std::move(rights[index++]))) return refuse(error);
+			}
+			NativeExecGenerationObserver::Generation held;
+			if (int error = serviceStatus(observer->hold(budget, *lastResumed, _initialLoader.fd(), held)))
+				return refuse(error);
+			auto validateIssue = [&]() -> int {
+				if (int error = serviceStatus(budget.checkpoint())) return error;
+				if (int error = parentStatus()) return error;
+				StandardSample current;
+				if (int error = current.inspectHeld(*observer, held, memoryBinding())) return error;
+				if (int error = admitted.compare(current)) return error;
+				if (int error = current.descriptions.compare(issued)) return error;
+				return SupervisorTransport::channelShutdownStatus(channel);
+			};
+			if (int error = sendReply(channel, budget, validateIssue, [&] {
+				return sendSupervisorPacket(channel, &request, sizeof(request));
+			})) return refuse(error);
+			if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
+			if (int error = observer->resume(held)) return refuse(error);
+			*lastResumed = held;
+		}
 		if (mode != StandardMode::ObserveOnly) {
 			auto confirm = admit;
 			confirm.phase = dserver_exec_startup_confirm;

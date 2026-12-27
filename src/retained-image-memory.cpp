@@ -3,6 +3,7 @@
 #include <darlingserver/supervisor-transport.hpp>
 #include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/exec-startup.h>
+#include <darlingserver/exec-standard-plan.hpp>
 #include <darlingserver/process-lifetime.hpp>
 #include <cerrno>
 #include <chrono>
@@ -224,15 +225,16 @@ NativeWorkOutcome InitialImageMemoryCapture::capture(const NativeWorkContext& co
 
 int ReplacementImageMemoryCapture::prepare(pid_t process, FD channel, const struct ucred& supervisor,
 	std::shared_ptr<ReplacementImageMemoryCapture>& output, bool observeStandardDescriptors,
-	bool disposeStandardDescriptors, SupervisorMemoryMode mode) {
-	if (process <= 0 || (disposeStandardDescriptors && !observeStandardDescriptors)) return -EINVAL;
+	bool disposeStandardDescriptors, SupervisorMemoryMode mode, bool escrowStandardPlans) {
+	if (process <= 0 || (disposeStandardDescriptors && !observeStandardDescriptors) ||
+		(escrowStandardPlans && !disposeStandardDescriptors)) return -EINVAL;
 	if (mode != SupervisorMemoryMode::WriteOnly && mode != SupervisorMemoryMode::IndependentReadWrite) return -EINVAL;
 	if (int error = SupervisorTransport::prepareChannel(channel.fd(), supervisor)) return error;
 	try {
 		if (int error = NativeImageMemory::nonforcingPolicy()) return error;
 		auto candidate = std::shared_ptr<ReplacementImageMemoryCapture>(
 			new ReplacementImageMemoryCapture(process, std::move(channel), supervisor,
-				observeStandardDescriptors, disposeStandardDescriptors, mode));
+				observeStandardDescriptors, disposeStandardDescriptors, mode, escrowStandardPlans));
 		output = std::move(candidate);
 		return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -240,6 +242,8 @@ int ReplacementImageMemoryCapture::prepare(pid_t process, FD channel, const stru
 
 int ReplacementImageMemoryCapture::prepareForkChannels(pid_t process, uint64_t identity,
 	int initial, int replacement) {
+	// An escrow-enabled child needs its own independently selected launch.
+	if (_standardPlanEscrowEnabled) return -EOPNOTSUPP;
 	// The caller can hold the parent Process lock. Never wait for an exchange.
 	std::unique_lock lock(_mutex, std::try_to_lock);
 	if (!lock) return -EAGAIN;
@@ -310,11 +314,17 @@ NativeWorkOutcome ReplacementImageMemoryCapture::observeStandards(const NativeWo
 	// Keep the checked prerequisite alive through the blocking exchange and
 	// receipt construction, independently of the caller's retained plan.
 	std::shared_ptr<const SupervisorStandardObservation> before;
+	std::shared_ptr<const ExecStandardPlan> escrowPlan;
 	if (confirm) {
 		before = _standardPhases[0].observation.lock();
 		auto binding = selected;
 		binding.phase = dserver_exec_startup_admit;
 		if (!before || !before->matches(self, image, binding)) return {-ESTALE};
+		if (_standardPlanEscrowEnabled) {
+			escrowPlan = _issuedPhase.plan.lock();
+			if (!_issuedPhase.accepted || !escrowPlan ||
+				!SupervisorStandardObservation::sameBinding(_issuedPhase.binding, binding)) return {-ESTALE};
+		}
 	}
 	auto& phase = _standardPhases[confirm ? 1 : 0];
 	if (phase.attempted && selected.imageSequence <= phase.binding.imageSequence) {
@@ -353,4 +363,82 @@ NativeWorkOutcome ReplacementImageMemoryCapture::observeStandards(const NativeWo
 		_channel = FD();
 	}
 	return outcome;
+}
+
+NativeWorkOutcome ReplacementImageMemoryCapture::escrowStandards(const NativeWorkContext& context,
+	const SupervisorStandardObservation::Binding& selected,
+	const std::shared_ptr<const RetainedImageMemory>& image, const std::shared_ptr<FD>& lifetime,
+	const std::shared_ptr<const ExecStandardPlan>& plan, const std::array<FD, 3>& descriptors) {
+	const auto budget = context.withDeadline(Clock::now() + captureTimeout);
+	std::unique_lock lock(_mutex, std::defer_lock);
+	if (auto outcome = budget.lock(lock); !outcome.succeeded()) return outcome;
+	if (!_standardPlanEscrowEnabled || !_standardDispositionEnabled) return {-EOPNOTSUPP};
+	if (!SupervisorStandardProtocol::validBinding(selected) || selected.phase != dserver_exec_startup_admit)
+		return {-EINVAL};
+	if (_capture.error) return {_capture.error};
+	if (_capture.channelError) return {_capture.channelError};
+	auto current = _capture.image.lock();
+	auto self = weak_from_this().lock();
+	auto admit = _standardPhases[0].observation.lock();
+	if (selected.nativeProcess != _nativeProcess || selected.processIdentity != _processIdentity ||
+		!current || !image || current != image || current.owner_before(image) || image.owner_before(current) ||
+		!self || !admit || !admit->matches(self, image, selected)) return {-ESTALE};
+	auto refuse = [&](NativeWorkOutcome error) {
+		_capture.channelError = retiredTransportStatus(error);
+		_channel = FD();
+		return error;
+	};
+	// Only the ordinary producer is enabled. Receiving escrow is never an
+	// authorization to construct a restricted plan or activate credentials.
+	if (!plan || plan->mode() != ExecStandardPlan::Mode::PreserveExisting) return refuse({-EOPNOTSUPP});
+	// The first plan is still unclassified on this blocking lane. Its final
+	// status() remains mandatory after Process captures/classifies the table
+	// under its locks. Bind issuance to the accepted Admit and exact lifetime.
+	if (!lifetime || !plan->matches(plan->standards(), admit, lifetime)) return refuse({-ESTALE});
+	if (int error = plan->verifyAliases(descriptors)) return refuse({error});
+	if (int error = current->supervisorStatus()) return refuse({error});
+	if (int error = processLifetimeStatus(lifetime->fd(), MissingLifetime::InvalidDescriptor)) return refuse({error});
+	if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return refuse(outcome);
+	if (_issuedPhase.attempted && selected.imageSequence <= _issuedPhase.binding.imageSequence) {
+		auto previous = _issuedPhase.plan.lock();
+		if (!_issuedPhase.accepted || !SupervisorStandardObservation::sameBinding(selected, _issuedPhase.binding) ||
+			!previous || previous != plan || previous.owner_before(plan) || plan.owner_before(previous)) return {-ESTALE};
+		return {}; // Same retained plan, never another send or another set of rights.
+	}
+	std::array<int, 3> compact{};
+	unsigned count = 0;
+	const uint32_t mask = plan->openMask();
+	for (size_t i = 0; i < descriptors.size(); ++i) {
+		const int descriptor = descriptors[i].fd();
+		if (!(mask & (uint32_t(1) << i))) {
+			if (descriptor >= 0) return refuse({-ESTALE});
+			continue;
+		}
+		if (descriptor < 3) return refuse({-EINVAL});
+		const int flags = fcntl(descriptor, F_GETFD);
+		if (flags < 0) return refuse({-errno});
+		if (!(flags & FD_CLOEXEC)) return refuse({-EINVAL});
+		for (unsigned prior = 0; prior < count; ++prior)
+			if (compact[prior] == descriptor) return refuse({-EINVAL});
+		compact[count++] = descriptor;
+	}
+	SupervisorIssuedStandards::Frame request{}, response{};
+	if (int error = SupervisorIssuedStandards::encode(selected, dserver_exec_standard_plan_preserve, mask, request))
+		return refuse({error});
+	_issuedPhase.attempted = true;
+	_issuedPhase.accepted = false;
+	_issuedPhase.binding = selected;
+	_issuedPhase.plan = plan;
+	SupervisorTransport::Reply reply;
+	bool started = false;
+	auto outcome = SupervisorTransport::exchange(budget, _channel.fd(), _supervisor,
+		&request, sizeof(request), &response, sizeof(response), 0, lifetime->fd(), reply, started,
+		SupervisorTransport::ReplyKind::IssuedStandards, compact.data(), count);
+	if (!outcome.succeeded()) return refuse(outcome);
+	if (int error = SupervisorIssuedStandards::validate(response, selected, dserver_exec_standard_plan_preserve, mask))
+		return refuse({error});
+	if (int error = plan->verifyAliases(descriptors)) return refuse({error});
+	if (auto stop = budget.checkpoint(); !stop.succeeded()) return refuse(stop);
+	_issuedPhase.accepted = true;
+	return {};
 }
