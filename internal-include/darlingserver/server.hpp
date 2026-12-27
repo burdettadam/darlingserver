@@ -91,7 +91,9 @@ namespace DarlingServer {
 		Server(Server&&) = delete;
 		Server& operator=(Server&&) = delete;
 
-		void start();
+		// After check-in, an embedding caller may own the child's wait status.
+		enum class AttachedInitReaper { Caller, Server };
+		void start(AttachedInitReaper reaper = AttachedInitReaper::Caller);
 
 		void monitorProcess(std::shared_ptr<Process> process);
 

@@ -1943,7 +1943,7 @@ int main(int argc, char** argv) {
 	close(childWaitFDs[1]);
 
 	// start the main loop
-	server->start();
+	server->start(DarlingServer::Server::AttachedInitReaper::Server);
 
 	// this should never happen
 	std::cerr << "Server exited main loop!" << std::endl;

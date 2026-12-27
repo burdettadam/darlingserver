@@ -857,7 +857,7 @@ void DarlingServer::Server::_dropMonitorThatThrew(std::shared_ptr<Monitor> monit
 	}
 };
 
-void DarlingServer::Server::start() {
+void DarlingServer::Server::start(AttachedInitReaper reaper) {
 	{
 		const char* spin = getenv("DSERVER_SPIN_US");
 		unsigned long us = DSERVER_SPIN_US_DEFAULT;
@@ -1003,11 +1003,12 @@ void DarlingServer::Server::start() {
 				// we allow the loop to go back to the top and try to send some messages
 				// (if _canWrite is true, the eventfd will be reset; otherwise, there's no point in resetting it)
 			} else if (event->data.ptr == &_startupFilesystem._initialProcessFD) {
-				// This is PID 1 in a private PID namespace. Its exit ends the
-				// instance even if check-in consumed the startup resources
-				// before the loader failed. Reap only the pinned direct child.
+				// Pre-attachment exit always aborts startup. Once attached,
+				// only the designated waiter may consume the child's status.
 				if (event->events & (EPOLLIN | EPOLLHUP)) {
 					auto pending = _startupFilesystem.takeInitialResources();
+					if (!pending && reaper == AttachedInitReaper::Caller)
+						continue;
 					siginfo_t info{};
 					int result;
 					do {
