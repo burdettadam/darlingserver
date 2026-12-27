@@ -316,6 +316,29 @@ int ExternalSupervisor::sendReply(int fd, const NativeWorkContext& budget, Valid
 	}
 }
 
+int ExternalSupervisor::enrollLaunch(int listener, std::optional<LaunchRecord>& pending,
+	std::optional<ExternalSupervisor>& session, const NativeWorkContext& context) {
+	if (session) return -EBUSY;
+	if (!pending) return -EALREADY;
+	auto record = std::move(*pending);
+	pending.reset();
+	const auto deadline = NativeWorkContext::Clock::now() + SupervisorTransport::timeout;
+	const auto budget = context.withDeadline(deadline);
+	// Wait for the server to reach its post-drop enrollment point before
+	// comparing the recorded participants with the waiting processes.
+	if (int error = SupervisorEndpoint::waitPending(listener, record.caller.lifetime.fd(), deadline, budget))
+		return error;
+	if (int error = prepareLaunch(record.verifiedManifest, record.caller.pid, record.caller.lifetime.fd(),
+		record.caller.image.fd(), record.launcher, std::move(record.launcherPin), record.child,
+		std::move(record.childPin), std::move(record.serverImage), session,
+		std::move(record.initialLoader), std::move(record.memory))) return error;
+	if (int error = session->acceptEnrollment(listener, budget)) {
+		session.reset();
+		return error;
+	}
+	return 0;
+}
+
 int ExternalSupervisor::acceptEnrollment(int listener, const NativeWorkContext& context) {
 	if (_spent) return -EALREADY;
 	const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);

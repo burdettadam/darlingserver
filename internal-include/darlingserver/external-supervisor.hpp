@@ -41,6 +41,21 @@ public:
 		// Immutable launch selection. Initially ordinary preservation only.
 		bool escrowStandardPlans = false;
 	};
+	// Owned by the independent service. All pins and the verified selection
+	// must come from its launch transaction, never from enrollment traffic.
+	struct LaunchRecord {
+		decltype(SupervisorEnrollment::manifest) verifiedManifest;
+		LaunchCaller caller;
+		ucred launcher;
+		FD launcherPin;
+		pid_t child;
+		FD childPin, serverImage, initialLoader;
+		std::optional<MemoryLaunch> memory;
+	};
+	// Single worker, dedicated listener. Consume the record on every attempt
+	// except a busy output. Only publish a successfully enrolled session.
+	static int enrollLaunch(int listener, std::optional<LaunchRecord>& pending,
+		std::optional<ExternalSupervisor>& session, const NativeWorkContext& context = {});
 private:
 	std::optional<LaunchCaller> _caller;
 	int callerFd() const { return _caller ? _caller->lifetime.fd() : -1; }

@@ -1186,7 +1186,8 @@ set_tests_properties(darlingserver_exec_retirement PROPERTIES TIMEOUT 10)
 
 dserver_host_test(legacy_supervisor SOURCES ${host}/legacy_supervisor_test.cpp)
 target_link_libraries(dserver_legacy_supervisor_test PRIVATE dserver_external_supervisor)
-set_tests_properties(darlingserver_legacy_supervisor PROPERTIES TIMEOUT 15)
+add_test(NAME darlingserver_enroll_launch COMMAND dserver_legacy_supervisor_test --enroll)
+set_tests_properties(darlingserver_legacy_supervisor darlingserver_enroll_launch PROPERTIES TIMEOUT 15)
 
 add_test(NAME darlingserver_protected_legacy_config
 	COMMAND python3 "${host}/protected-legacy-config.py" "${CMAKE_COMMAND}")

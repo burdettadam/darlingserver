@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/legacy-supervisor.hpp>
+#include <darlingserver/supervisor-endpoint.hpp>
+#include <darlingserver/supervisor-enrollment.hpp>
 #include <darlingserver/exec-native-observers.hpp>
 #include <cstdlib>
+#include <cstring>
+#include <poll.h>
 #include <darlingserver/supervisor-transport.hpp>
 #include <sys/syscall.h>
 #include <sys/prctl.h>
@@ -20,7 +24,7 @@ static void reap(pid_t pid) {
 
 // Record both forks at creation, independently of the supervisor's lookup.
 struct Record { pid_t server, child; };
-static void launch(int ready, int stop, int release) {
+static void launch(int ready, int stop, int release, int directory, pid_t owner) {
 	auto server = fork();
 	check(server >= 0);
 	if (!server) {
@@ -33,6 +37,15 @@ static void launch(int ready, int stop, int release) {
 		}
 		Record record{getpid(), child};
 		check(write(ready, &record, sizeof(record)) == sizeof(record));
+		if (directory >= 0) {
+			FD node(openat(directory, SupervisorEndpoint::socketName, O_PATH | O_NOFOLLOW | O_CLOEXEC));
+			FD control, initial, replacement, subject(syscall(SYS_pidfd_open, child, 0));
+			check(!SupervisorEndpoint::connectPinned(node.fd(), control));
+			check(!SupervisorTransport::enroll(control.fd(), {owner, getuid(), getgid()},
+				{4, child, {1}}, subject.fd(), initial, replacement));
+			check(send(initial.fd(), "i", 1, MSG_NOSIGNAL) == 1);
+			check(send(replacement.fd(), "r", 1, MSG_NOSIGNAL) == 1);
+		}
 		reap(child);
 		_exit(0);
 	}
@@ -41,7 +54,7 @@ static void launch(int ready, int stop, int release) {
 	_exit(0);
 }
 
-int main() {
+int main(int argc, char** argv) {
 	alarm(12);
 	// Keep the waiting pair alive independently after its CLI exits.
 	check(!prctl(PR_SET_CHILD_SUBREAPER, 1));
@@ -51,12 +64,21 @@ int main() {
 	int ready[2], stop[2], release[2];
 	check(!pipe2(release, O_CLOEXEC));
 	check(!pipe2(ready, O_CLOEXEC) && !pipe2(stop, O_CLOEXEC));
+	char path[] = "/tmp/dserver-launch-XXXXXX";
+	FD directory, listener;
+	const auto owner = getpid();
+	if (argc == 2 && !strcmp(argv[1], "--enroll")) {
+		check(mkdtemp(path));
+		directory = FD(open(path, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+		check(!SupervisorEndpoint::listenAt(directory.fd(), getgid(), listener));
+	}
 	auto caller = fork();
 	check(caller >= 0);
 	if (!caller) {
 		close(stop[1]);
 		close(release[1]);
-		launch(ready[1], stop[0], release[0]);
+		listener = {};
+		launch(ready[1], stop[0], release[0], directory.fd(), owner);
 	}
 	close(ready[1]);
 	close(stop[0]);
@@ -67,6 +89,37 @@ int main() {
 	auto image = [] { return FD(open("/proc/self/exe", O_PATH | O_CLOEXEC)); };
 	auto callerPin = pin(caller), cli = image();
 	std::optional<ExternalSupervisor> session;
+	if (listener) {
+		auto issue = [&] {
+			return std::optional<ExternalSupervisor::LaunchRecord>({{1}, {caller, pin(caller), image()},
+				{record.server, getuid(), getgid()}, pin(record.server), record.child,
+				pin(record.child), image(), {}, {}});
+		};
+		auto cancelled = issue();
+		check(ExternalSupervisor::enrollLaunch(listener.fd(), cancelled, session,
+			NativeWorkContext([] { return true; })) == -ECANCELED);
+		check(!session && !cancelled);
+		check(ExternalSupervisor::enrollLaunch(listener.fd(), cancelled, session) == -EALREADY);
+		auto pending = issue();
+		check(!ExternalSupervisor::enrollLaunch(listener.fd(), pending, session));
+		check(session && !pending);
+		auto receive = [](int fd, char expected) {
+			pollfd event{fd, POLLIN, 0};
+			char byte;
+			check(poll(&event, 1, 2000) == 1 && recv(fd, &byte, 1, 0) == 1 && byte == expected);
+		};
+		receive(session->initial(), 'i');
+		receive(session->replacement(), 'r');
+		session.reset();
+		check(ExternalSupervisor::enrollLaunch(listener.fd(), pending, session) == -EALREADY);
+		listener = {};
+		check(!unlinkat(directory.fd(), SupervisorEndpoint::socketName, 0) && !rmdir(path));
+		close(release[1]);
+		reap(caller);
+		close(stop[1]);
+		reap(record.server);
+		return 0;
+	}
 	auto prepare = [&](pid_t subject, FD loader = {}) {
 		return ProtectedLegacy::prepareSupervisor(caller, callerPin.fd(), cli.fd(),
 			{record.server, getuid(), getgid()}, pin(record.server), record.child, pin(subject), image(), session, std::move(loader));
