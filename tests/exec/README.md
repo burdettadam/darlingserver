@@ -4,6 +4,10 @@ The supervisor group includes a native exec-event owner with a separate
 pre-exec gate supplied by its caller. One worker owns ptrace and exact-child
 wait events. It validates the pinned executable at each exec stop and consumes
 each held generation once on resume. Creation events are refused and retired.
+After resume, the owner can interrupt and hold the same exec generation with
+a fresh hold serial. A consumed ticket cannot release the later stop.
+A queued exec event retires the reservation even when the executable inode
+is unchanged. Future acquisition must stay on the worker throughout that hold.
 Retirement must drain termination events before reporting success. Destruction
 only requests termination, so an uncertain retirement requires worker exit
 to apply the kernel's EXITKILL guarantee to any unknown tracees.

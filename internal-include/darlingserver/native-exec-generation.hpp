@@ -22,8 +22,9 @@ public:
         friend class NativeExecGenerationObserver;
         std::shared_ptr<const Session> _session;
         uint64_t _event = 0;
-        Generation(std::shared_ptr<const Session> session, uint64_t event):
-            _session(std::move(session)), _event(event) {}
+        uint64_t _hold = 0;
+        Generation(std::shared_ptr<const Session> session, uint64_t event, uint64_t hold):
+            _session(std::move(session)), _event(event), _hold(hold) {}
     public:
         Generation() = default;
     };
@@ -39,6 +40,7 @@ private:
     bool _attached = false, _retired = false, _held = false, _stopped = false;
     bool _interruptPending = false, _killIssued = false;
     uint64_t _event = 0;
+    uint64_t _holdVersion = 0, _lastResumed = 0;
     NativeExecGenerationObserver(FD child, pid_t pid, FD parent):
         _child{pid, std::move(child), false}, _parent(std::move(parent)),
         _ownerProcess(getpid()), _ownerThread(static_cast<pid_t>(syscall(SYS_gettid))),
@@ -77,6 +79,7 @@ private:
         _held = false;
         if (_child.terminal) return;
         if (_stopped) { issueKills(); return; }
+        if (_interruptPending) return;
         // Stop first so a queued creation event cannot be lost behind our kill.
         if (ptrace(PTRACE_INTERRUPT, _child.pid, nullptr, nullptr) == 0) _interruptPending = true;
         else { _untrackedCreation = true; issueKills(); }
@@ -94,6 +97,27 @@ private:
         if (selected.st_dev != actual.st_dev || selected.st_ino != actual.st_ino) return -ESTALE;
         if (int error = processLifetimeStatus(_parent.fd())) return error;
         return processLifetimeStatus(_child.lifetime.fd());
+    }
+    NativeWorkOutcome nextEvent(const NativeWorkContext& budget, int& status) {
+        for (;;) {
+            if (auto error = budget.checkpoint(); !error.succeeded()) return error;
+            if (int error = processLifetimeStatus(_parent.fd())) return {error};
+            const pid_t waited = waitpid(_child.pid, &status, __WALL | __WNOTHREAD | WNOHANG);
+            if (waited < 0) {
+                if (errno == EINTR) continue;
+                return {-errno};
+            }
+            if (waited == _child.pid) return {};
+            pollfd lifetime{_child.lifetime.fd(), POLLIN, 0};
+            if (poll(&lifetime, 1, budget.pollTimeoutMilliseconds()) < 0 && errno != EINTR) return {-errno};
+        }
+    }
+    NativeWorkOutcome publishHold(Generation& output) {
+        if (_holdVersion == UINT64_MAX) return fail({-EOVERFLOW});
+        ++_holdVersion;
+        _held = true;
+        output = Generation(_session, _event, _holdVersion);
+        return {};
     }
 public:
     NativeExecGenerationObserver(const NativeExecGenerationObserver&) = delete;
@@ -140,20 +164,8 @@ public:
         if (_held) return {-EBUSY};
         const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
         for (;;) {
-            if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
-            if (int error = processLifetimeStatus(_parent.fd())) return fail({error});
             int status = 0;
-            const pid_t waited = waitpid(_child.pid, &status, __WALL | __WNOTHREAD | WNOHANG);
-            if (waited < 0) {
-                if (errno == EINTR) continue;
-                return fail({-errno});
-            }
-            if (waited == 0) {
-                pollfd lifetime{_child.lifetime.fd(), POLLIN, 0};
-                if (poll(&lifetime, 1, budget.pollTimeoutMilliseconds()) < 0 && errno != EINTR)
-                    return fail({-errno});
-                continue;
-            }
+            if (auto error = nextEvent(budget, status); !error.succeeded()) return fail(error);
             if (WIFEXITED(status) || WIFSIGNALED(status)) {
                 _child.terminal = true;
                 return fail({-ESRCH});
@@ -170,15 +182,47 @@ public:
             if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
             if (_event == UINT64_MAX) return fail({-EOVERFLOW});
             ++_event;
-            _held = true;
-            output = Generation(_session, _event);
-            return {};
+            return publishHold(output);
         }
+    }
+    // Reacquire a stop for the exact last resumed exec generation. The
+    // worker must keep this stop held throughout any later reviewed capture.
+    NativeWorkOutcome hold(const NativeWorkContext& context, const Generation& resumed,
+            int expectedImage, Generation& output) {
+        if (!ownerThread()) return {-EPERM};
+        if (!_attached || _retired) return {-EPIPE};
+        if (_held) return {-EBUSY};
+        if (!resumed._event || resumed._session != _session || resumed._event != _event ||
+                resumed._hold != _lastResumed) return {-ESTALE};
+        const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
+        if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
+        if (int error = processLifetimeStatus(_parent.fd())) return fail({error});
+        if (int error = processLifetimeStatus(_child.lifetime.fd())) return fail({error});
+        if (ptrace(PTRACE_INTERRUPT, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
+        _interruptPending = true;
+        int status = 0;
+        if (auto error = nextEvent(budget, status); !error.succeeded()) return fail(error);
+        if (WIFEXITED(status) || WIFSIGNALED(status)) {
+            _child.terminal = true;
+            return fail({-ESRCH});
+        }
+        _stopped = WIFSTOPPED(status);
+        const unsigned event = static_cast<unsigned>(status) >> 16;
+        if (int error = recordCreation(event)) return fail({error});
+        // An exec stop is a new mm, including re-exec of the same ELF inode.
+        if (event == PTRACE_EVENT_EXEC) return fail({-ESTALE});
+        if (!_stopped || WSTOPSIG(status) != SIGTRAP || event != PTRACE_EVENT_STOP)
+            return fail({-EPROTO});
+        _interruptPending = false;
+        if (int error = imageStatus(expectedImage)) return fail({error});
+        if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
+        return publishHold(output);
     }
     int resume(const Generation& generation) noexcept {
         if (!ownerThread()) return -EPERM;
         if (_retired || !_attached) return -EPIPE;
-        if (!_held || generation._session != _session || generation._event != _event) return -ESTALE;
+        if (!_held || generation._session != _session || generation._event != _event ||
+                generation._hold != _holdVersion) return -ESTALE;
         if (int error = processLifetimeStatus(_parent.fd())) { beginRetirement(); return error; }
         if (int error = processLifetimeStatus(_child.lifetime.fd())) { beginRetirement(); return error; }
         if (ptrace(PTRACE_CONT, _child.pid, nullptr, nullptr) < 0) {
@@ -186,6 +230,7 @@ public:
         }
         _held = false;
         _stopped = false;
+        _lastResumed = _holdVersion;
         return 0;
     }
     // May request termination from another thread after external serialization.

@@ -10,13 +10,29 @@
 using namespace DarlingServer;
 using Observer = NativeExecGenerationObserver;
 static int waitInterrupts = 0;
+static bool cancelAtWait = false, cancelledAtWait = false;
 extern "C" pid_t __real_waitpid(pid_t, int*, int);
 extern "C" pid_t __wrap_waitpid(pid_t pid, int* status, int options) {
+    if (cancelAtWait) {
+        cancelAtWait = false; cancelledAtWait = true; errno = EINTR; return -1;
+    }
     if (waitInterrupts) { --waitInterrupts; errno = EINTR; return -1; }
     return __real_waitpid(pid, status, options);
 }
 static FD pin(pid_t pid) { return FD(static_cast<int>(syscall(SYS_pidfd_open, pid, 0))); }
 static void byte(int fd) { char value; assert(read(fd, &value, 1) == 1); }
+static void tracingStop(pid_t pid) {
+    char path[64], buffer[8192];
+    assert(snprintf(path, sizeof(path), "/proc/%d/status", pid) > 0);
+    const auto limit = NativeWorkContext::Clock::now() + std::chrono::seconds(3);
+    for (;;) {
+        std::string_view record;
+        assert(NativeProc::readRecord(path, buffer, sizeof(buffer), record) == 0);
+        if (record.find("\nState:\tt") != std::string_view::npos) return;
+        assert(NativeWorkContext::Clock::now() < limit);
+        assert(poll(nullptr, 0, 1) == 0);
+    }
+}
 struct Child {
     pid_t pid;
     FD release, input;
@@ -72,6 +88,65 @@ int main(int argc, char** argv) {
     assert(executable.fd() > 2);
     Observer::Generation retiredTicket;
     {
+        Child child("--hold"); auto observer = observe(child); child.go();
+        Observer::Generation initial, held, next;
+        assert(observer->waitExec({}, executable.fd(), initial).succeeded());
+        assert(observer->resume(initial) == 0);
+        assert(observer->hold({}, initial, executable.fd(), held).succeeded());
+        assert(observer->resume(initial) == -ESTALE);
+        assert(observer->resume(held) == 0);
+        assert(observer->hold({}, initial, executable.fd(), next).error == -ESTALE);
+        assert(observer->hold({}, held, executable.fd(), next).succeeded());
+        assert(observer->resume(held) == -ESTALE);
+        assert(observer->resume(next) == 0);
+        NativeWorkOutcome wrongThread;
+        std::thread other([&] { wrongThread = observer->hold({}, next, executable.fd(), held); });
+        other.join();
+        assert(wrongThread.error == -EPERM);
+        assert(observer->hold({}, Observer::Generation(), executable.fd(), held).error == -ESTALE);
+        assert(observer->hold({}, next, executable.fd(), held).succeeded());
+        assert(observer->retire().succeeded());
+    }
+    {
+        // The inode is unchanged, but a queued exec is a different mm.
+        Child child("--again"); auto observer = observe(child); child.go();
+        Observer::Generation initial, held;
+        assert(observer->waitExec({}, executable.fd(), initial).succeeded());
+        assert(observer->resume(initial) == 0);
+        tracingStop(child.pid);
+        assert(observer->hold({}, initial, executable.fd(), held).error == -ESTALE);
+        assert(observer->retire().succeeded());
+    }
+    {
+        Child child("--fork"); auto observer = observe(child); child.go();
+        Observer::Generation initial, held;
+        assert(observer->waitExec({}, executable.fd(), initial).succeeded());
+        assert(observer->resume(initial) == 0);
+        tracingStop(child.pid);
+        assert(observer->hold({}, initial, executable.fd(), held).error == -EOPNOTSUPP);
+        assert(observer->retire().succeeded());
+    }
+    {
+        Child child("--signal"); auto observer = observe(child); child.go();
+        Observer::Generation initial, held;
+        assert(observer->waitExec({}, executable.fd(), initial).succeeded());
+        assert(observer->resume(initial) == 0);
+        tracingStop(child.pid);
+        assert(observer->hold({}, initial, executable.fd(), held).error == -EPROTO);
+        assert(observer->retire().succeeded());
+    }
+    {
+        Child child("--hold"); auto observer = observe(child); child.go();
+        Observer::Generation initial, held;
+        assert(observer->waitExec({}, executable.fd(), initial).succeeded());
+        assert(observer->resume(initial) == 0);
+        cancelAtWait = true; cancelledAtWait = false;
+        auto stopped = observer->hold(NativeWorkContext([] { return cancelledAtWait; }),
+            initial, executable.fd(), held);
+        assert(stopped.stop == NativeWorkStop::Cancelled && cancelledAtWait && !cancelAtWait);
+        assert(observer->retire().succeeded());
+    }
+    {
         Child child("--again");
         {
             FD leaky = pin(child.pid);
@@ -103,6 +178,34 @@ int main(int argc, char** argv) {
         int status;
         errno = 0;
         assert(waitpid(child.pid, &status, WNOHANG) == -1 && errno == ECHILD);
+    }
+    {
+        Child child("--hold"); auto observer = observe(child); child.go();
+        Observer::Generation initial, held;
+        assert(observer->waitExec({}, executable.fd(), initial).succeeded());
+        assert(observer->resume(initial) == 0);
+        assert(observer->hold({}, retiredTicket, executable.fd(), held).error == -ESTALE);
+        assert(observer->hold({}, initial, executable.fd(), held).succeeded());
+        assert(observer->retire().succeeded());
+    }
+    {
+        Child child("--hold"); auto observer = observe(child); child.go();
+        Observer::Generation initial, held;
+        assert(observer->waitExec({}, executable.fd(), initial).succeeded());
+        assert(observer->resume(initial) == 0);
+        FD wrong(memfd_create("wrong-held-image", MFD_CLOEXEC));
+        assert(wrong.fd() > 2);
+        assert(observer->hold({}, initial, wrong.fd(), held).error == -ESTALE);
+        assert(observer->retire().succeeded());
+    }
+    {
+        Child child("--hold"); auto observer = observe(child); child.go();
+        Observer::Generation initial, held;
+        assert(observer->waitExec({}, executable.fd(), initial).succeeded());
+        assert(observer->resume(initial) == 0);
+        auto stopped = observer->hold(NativeWorkContext([] { return true; }), initial, executable.fd(), held);
+        assert(stopped.stop == NativeWorkStop::Cancelled);
+        assert(observer->retire().succeeded());
     }
     {
         Child child("--hold");
