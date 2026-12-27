@@ -32,6 +32,23 @@ int openRecord(std::initializer_list<const char*> parents, const char* leaf, FD&
 	return 0;
 }
 
+// Keep independent reference files for the lifetime of the listener. The
+// client never chooses the images used for live executable comparisons.
+// A pin identifies a file, not the process executing it.
+struct InstalledExecutables {
+	FD caller, server;
+
+	int load() {
+		struct stat cli{}, daemon{};
+		if (int error = openRecord({"usr", "bin"}, "darling", caller, cli)) return error;
+		if (int error = openRecord({"usr", "bin"}, "darlingserver", server, daemon)) return error;
+		if (!(cli.st_mode & S_IXUSR) || !(daemon.st_mode & S_IXUSR) ||
+			!cli.st_size || !daemon.st_size) return -ENOEXEC;
+		if (cli.st_dev == daemon.st_dev && cli.st_ino == daemon.st_ino) return -ESTALE;
+		return 0;
+	}
+};
+
 // Configuration and image identity alone cannot authorize a launch or
 // replace installedSelection's checks of the complete installation.
 int loadSelection(StartupComposefsSelection& selection, FD& image) {
@@ -86,6 +103,8 @@ int serve() {
 	StartupComposefsSelection selection;
 	FD image;
 	if (int error = loadSelection(selection, image)) return error;
+	InstalledExecutables executables;
+	if (int error = executables.load()) return error;
 	FD listener;
 	if (int error = SupervisorEndpoint::listenNative(group, listener)) return error;
 	sd_event* event = nullptr;
