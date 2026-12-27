@@ -1,5 +1,15 @@
 # Develop execution components on Linux
 
+The capture group includes structural checks for the independent retained-image
+read component. Its private fixture factory accepts an already acquired
+read-only procfs descriptor. It provides no acquisition, launch authorization,
+protocol or Process wiring. The write-only capture interface is unchanged.
+
+Run `dserver_retained_image_read_test --native` in the isolated Linux VM
+with `proc_mem.force_override=never` to check protected pages, partial reads,
+unmapped holes and target address-space exhaustion. The default invocation
+does not qualify those native semantics.
+
 Run the following commands from the darlingserver checkout. From a Darling
 checkout, first change to `src/external/darlingserver`. Use CMake 3.16 or
 later, a C11 and C++17 toolchain, and Linux development headers. The build
