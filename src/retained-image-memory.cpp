@@ -51,16 +51,7 @@ RetainedImageMemory::Delivery RetainedImageMemory::deliver(
 }
 
 int RetainedImageMemory::validateMemory(int descriptor) {
-	if (descriptor < 0) return -EBADF;
-	struct stat metadata{};
-	struct statfs filesystem{};
-	if (fstat(descriptor, &metadata) || fstatfs(descriptor, &filesystem)) return -errno;
-	const int flags = fcntl(descriptor, F_GETFL), descriptorFlags = fcntl(descriptor, F_GETFD);
-	if (flags < 0 || descriptorFlags < 0) return -errno;
-	if (!S_ISREG(metadata.st_mode) || filesystem.f_type != PROC_SUPER_MAGIC ||
-		(flags & O_ACCMODE) != O_WRONLY || (flags & (O_PATH | O_APPEND | O_NONBLOCK)) ||
-		!(descriptorFlags & FD_CLOEXEC)) return -EINVAL;
-	return 0;
+	return NativeImageMemory::validate(descriptor, O_WRONLY);
 }
 
 namespace {
@@ -81,18 +72,6 @@ int retiredTransportStatus(const NativeWorkOutcome& outcome) noexcept {
 	return outcome.stop == NativeWorkStop::Cancelled ? -EPIPE : 0;
 }
 
-// The initial profile requires the documented nonforcing kernel policy.
-// A successful memory probe is not a substitute for this fixed policy.
-int nonforcingMemoryPolicy() {
-	// The extra byte lets the bounded procfs reader distinguish an exact
-	// maximum-sized record from a truncated prefix.
-	constexpr size_t capacity = captureCommandLineLimit + 1;
-	std::unique_ptr<char[]> buffer(new char[capacity]);
-	std::string_view line;
-	if (int error = NativeProc::readRecord("/proc/cmdline", buffer.get(), capacity, line))
-		return error == -EOVERFLOW ? -E2BIG : error;
-	return nonforcingCaptureStatus(line);
-}
 }
 
 NativeWorkOutcome RetainedImageMemory::exchangeCaptureOnChannel(const NativeWorkContext& context,
@@ -220,7 +199,7 @@ int InitialImageMemoryCapture::prepare(pid_t process, FD channel, const struct u
 	if (mode != SupervisorMemoryMode::WriteOnly && mode != SupervisorMemoryMode::IndependentReadWrite) return -EINVAL;
 	if (int error = SupervisorTransport::prepareChannel(channel.fd(), supervisor)) return error;
 	try {
-		if (int error = nonforcingMemoryPolicy()) return error;
+		if (int error = NativeImageMemory::nonforcingPolicy()) return error;
 		auto candidate = std::shared_ptr<InitialImageMemoryCapture>(
 			new InitialImageMemoryCapture(process, std::move(channel), supervisor, mode));
 		output = std::move(candidate);
@@ -250,7 +229,7 @@ int ReplacementImageMemoryCapture::prepare(pid_t process, FD channel, const stru
 	if (mode != SupervisorMemoryMode::WriteOnly && mode != SupervisorMemoryMode::IndependentReadWrite) return -EINVAL;
 	if (int error = SupervisorTransport::prepareChannel(channel.fd(), supervisor)) return error;
 	try {
-		if (int error = nonforcingMemoryPolicy()) return error;
+		if (int error = NativeImageMemory::nonforcingPolicy()) return error;
 		auto candidate = std::shared_ptr<ReplacementImageMemoryCapture>(
 			new ReplacementImageMemoryCapture(process, std::move(channel), supervisor,
 				observeStandardDescriptors, disposeStandardDescriptors, mode));

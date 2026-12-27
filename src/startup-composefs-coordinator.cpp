@@ -8,6 +8,7 @@
 #include <darlingserver/utility.hpp>
 #include <darlingserver/exec-native-observers.hpp>
 #include <darlingserver/native-null.hpp>
+#include <darlingserver/native-process-identity.hpp>
 #include <darlingserver/native-standard-descriptors.h>
 
 #include <algorithm>
@@ -410,21 +411,6 @@ void killAndReap(pid_t process, int pidfd) noexcept {
 	}
 }
 
-int statusNumbers(std::string_view text, std::vector<uint64_t>& output, int base) {
-	while (!text.empty()) {
-		while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
-		if (text.empty()) break;
-		uint64_t value = 0;
-		auto parsed = std::from_chars(text.data(), text.data() + text.size(), value, base);
-		if (parsed.ec != std::errc() || parsed.ptr == text.data() ||
-			(parsed.ptr != text.data() + text.size() && *parsed.ptr != ' ' && *parsed.ptr != '\t')) return -EPROTO;
-		text.remove_prefix(parsed.ptr - text.data());
-		if (output.size() == 65536) return -E2BIG;
-		output.push_back(value);
-	}
-	return 0;
-}
-
 int waitingChildIdentity(pid_t process, const Filesystem::ComposefsGenerationSelection& selected,
 	const std::array<struct stat, 3>& namespaces) {
 	siginfo_t observation{};
@@ -448,30 +434,8 @@ int waitingChildIdentity(pid_t process, const Filesystem::ComposefsGenerationSel
 		if (size_t(count) > 1024 * 1024 - bytes.size()) return -E2BIG;
 		bytes.append(block, count);
 	}
-	const std::string_view keys[] = {"Uid:", "Gid:", "Groups:", "CapInh:", "CapPrm:", "CapEff:", "CapAmb:"};
-	std::array<bool, 7> found{};
-	std::string_view remaining(bytes);
-	while (!remaining.empty()) {
-		size_t end = remaining.find('\n');
-		if (end == std::string_view::npos) return -EPROTO;
-		auto line = remaining.substr(0, end); remaining.remove_prefix(end + 1);
-		for (size_t index = 0; index < found.size(); ++index) {
-			if (line.substr(0, keys[index].size()) != keys[index]) continue;
-			if (found[index]) return -EPROTO;
-			found[index] = true; std::vector<uint64_t> numbers;
-			int error = statusNumbers(line.substr(keys[index].size()), numbers, index < 3 ? 10 : 16);
-			if (error) return error;
-			if (index < 2) {
-				uint64_t expected = index ? selected.finalGid : selected.finalUid;
-				if (numbers.size() != 4 || !std::all_of(numbers.begin(), numbers.end(),
-					[expected](uint64_t actual) { return actual == expected; })) return -EPERM;
-			} else if (index == 2) {
-				if (numbers.size() != selected.finalGroups.size() ||
-					!std::equal(numbers.begin(), numbers.end(), selected.finalGroups.begin())) return -EPERM;
-			} else if (numbers.size() != 1 || numbers[0]) return -EPERM;
-		}
-	}
-	if (!std::all_of(found.begin(), found.end(), [](bool value) { return value; })) return -EPROTO;
+	if (int error = NativeProcessIdentity::credentials(bytes, selected.finalUid, selected.finalGid,
+		selected.finalGroups)) return error;
 	const char* names[] = {"ns/user", "ns/mnt"};
 	for (size_t index = 0; index < 2; ++index) {
 		FD descriptor(openat(task.fd(), names[index], O_RDONLY | O_CLOEXEC)); struct stat current{};

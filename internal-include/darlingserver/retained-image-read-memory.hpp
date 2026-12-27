@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/capture-policy.hpp>
+#include <darlingserver/native-image-memory.hpp>
 #include <darlingserver/native-private-fd.hpp>
 #include <darlingserver/supervisor-channel.hpp>
 #include <limits>
@@ -36,16 +37,7 @@ class RetainedImageReadMemory final {
         return 0;
     }
     static int validate(int descriptor) noexcept {
-        if (descriptor < 0) return -EBADF;
-        struct stat state{};
-        struct statfs filesystem{};
-        if (fstat(descriptor, &state) || fstatfs(descriptor, &filesystem)) return -errno;
-        const int flags = fcntl(descriptor, F_GETFL), privateFlags = fcntl(descriptor, F_GETFD);
-        if (flags < 0 || privateFlags < 0) return -errno;
-        if (!S_ISREG(state.st_mode) || filesystem.f_type != PROC_SUPER_MAGIC ||
-                (flags & O_ACCMODE) != O_RDONLY || (flags & (O_PATH | O_APPEND | O_NONBLOCK)) ||
-                !(privateFlags & FD_CLOEXEC)) return -EINVAL;
-        return 0;
+        return NativeImageMemory::validate(descriptor, O_RDONLY);
     }
 public:
     RetainedImageReadMemory(const RetainedImageReadMemory&) = delete;

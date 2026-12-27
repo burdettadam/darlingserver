@@ -4,8 +4,10 @@ The paired capture control exercises a distinct format-5 packet carrying
 separate write-only and read-only rights. One cached bundle retains both
 rights and their authenticated supervisor lifetime. The mode is fixed by
 the first trusted internal operation and cannot change on a later image.
-Legacy one-right capture and enrollment remain unchanged. Startup selection
-and Process routing do not opt into paired capture yet.
+Legacy one-right capture and enrollment remain unchanged. Trusted startup
+can select paired ownership, which Process preserves through fork and exec
+with its image cancellation seal. Production enrollment still defaults to
+legacy capture. The parent first-MachO fixture has a separate paired opt-in.
 
 The supervisor group includes a native exec-event owner with a separate
 pre-exec gate supplied by its caller. One worker owns ptrace and exact-child
@@ -14,17 +16,28 @@ each held generation once on resume. Creation events are refused and retired.
 After resume, the owner can interrupt and hold the same exec generation with
 a fresh hold serial. A consumed ticket cannot release the later stop.
 A queued exec event retires the reservation even when the executable inode
-is unchanged. Future acquisition must stay on the worker throughout that hold.
+is unchanged. Optional acquisition stays on that worker throughout the hold.
+Its immutable launch profile checks all native IDs, groups, zero capabilities
+and a pinned user namespace before and after opening independent write-only
+and read-only rights. An event can issue only one pair, even after reholding.
+The required nonforcing boot policy and descriptor validators are shared with
+the receiver. The operation neither resumes the child nor sends a response.
 Retirement must drain termination events before reporting success. Destruction
 only requests termination, so an uncertain retirement requires worker exit
 to apply the kernel's EXITKILL guarantee to any unknown tracees.
-These controls provide no launch authorization, memory acquisition or
-production observer exception.
+These controls provide no launch authorization or production observer exception.
+
+Run `dserver_native_exec_generation_test --capture` as the native supervisor
+in the isolated Linux VM with `proc_mem.force_override=never` and the selected
+scope-2 policy. The target and receipt receiver run as ordinary UID/GID 1001.
+This exercises acquisition through the paired receiver, same-loader re-exec,
+retirement and refusal. Missing native prerequisites return 77. It does not
+qualify an installed production supervisor or authenticated sudo execution.
 
 The capture group includes structural checks for the independent retained-image
 read component. Its private fixture factory accepts an already acquired
-read-only procfs descriptor. It provides no acquisition, launch authorization,
-protocol or Process wiring. The write-only capture interface is unchanged.
+read-only procfs descriptor. This isolated component test supplies no launch
+authorization. The write-only capture interface is unchanged.
 
 Run `dserver_retained_image_read_test --native` in the isolated Linux VM
 with `proc_mem.force_override=never` to check protected pages, partial reads,

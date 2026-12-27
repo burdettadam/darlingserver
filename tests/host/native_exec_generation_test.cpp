@@ -35,12 +35,19 @@ static void tracingStop(pid_t pid) {
 }
 struct Child {
     pid_t pid;
-    FD release, input;
+    FD release, input, output;
     explicit Child(const char* mode) {
-        int start[2], finish[2], ready[2];
+        int start[2], finish[2], ready[2], report[2]{-1, -1};
+        const bool reporting = !strcmp(mode, "--capture-child");
+        if (reporting) assert(pipe2(report, O_CLOEXEC) == 0);
         assert(pipe2(start, O_CLOEXEC) == 0 && pipe2(finish, O_CLOEXEC) == 0 && pipe2(ready, O_CLOEXEC) == 0);
         pid = fork(); assert(pid >= 0);
         if (!pid) {
+            if (reporting) {
+                close(report[0]);
+                assert(dup2(report[1], STDOUT_FILENO) == STDOUT_FILENO);
+                close(report[1]);
+            }
             close(start[1]); close(finish[1]); close(ready[0]);
             if (geteuid() == 0) {
                 assert(setgroups(0, nullptr) == 0 && setresgid(1001, 1001, 1001) == 0 &&
@@ -54,6 +61,7 @@ struct Child {
             _exit(125);
         }
         close(start[0]); close(finish[0]); close(ready[1]);
+        if (reporting) { close(report[1]); output = FD(report[0]); }
         byte(ready[0]); close(ready[0]);
         release = FD(start[1]); input = FD(finish[1]);
     }
@@ -64,7 +72,10 @@ static std::unique_ptr<Observer> observe(Child& child) {
     assert(Observer::prepare(pin(child.pid), child.pid, pin(getpid()), getpid(), observer) == 0);
     return observer;
 }
+#include "native_exec_capture_fixture.hpp"
 int main(int argc, char** argv) {
+    if (argc == 2 && !strcmp(argv[1], "--capture-child")) return captureChildMain();
+    if (argc == 2 && !strcmp(argv[1], "--capture")) return captureTests();
     if (argc == 2) {
         if (!strcmp(argv[1], "--again")) {
             execl("/proc/self/exe", "/proc/self/exe", "--hold", nullptr);
