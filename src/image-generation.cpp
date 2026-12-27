@@ -19,7 +19,7 @@
 #include <grp.h>
 #include <map>
 #include <linux/capability.h>
-#include <darlingserver/composefs-uapi.hpp>
+#include <darlingserver/composefs-image.hpp>
 #if defined(__has_include)
 #if __has_include(<linux/openat2.h>)
 #include <linux/openat2.h>
@@ -1234,36 +1234,6 @@ int composefsMountProfile(int descriptor) {
 #endif
 }
 
-int verityImageDigest(const Held& image, Hash& output) {
-#if !DSERVER_HAVE_COMPOSEFS_VERITY
-	(void)image; (void)output;
-	return -ENOTSUP;
-#else
-	// This is a kernel-defined flexible-array ABI, bounded to one SHA-256.
-	alignas(struct fsverity_digest) uint8_t bytes[sizeof(struct fsverity_digest) + 32]{};
-	auto* digest = reinterpret_cast<struct fsverity_digest*>(bytes);
-	digest->digest_size = 32;
-	if (ioctl(image.object->descriptor(), FS_IOC_MEASURE_VERITY, digest) < 0) return -errno;
-	if (digest->digest_algorithm != FS_VERITY_HASH_ALG_SHA256 || digest->digest_size != 32) return -ENOTSUP;
-	struct fsverity_descriptor descriptor{};
-	struct fsverity_read_metadata_arg request{};
-	request.metadata_type = FS_VERITY_METADATA_TYPE_DESCRIPTOR;
-	request.length = sizeof(descriptor);
-	request.buf_ptr = reinterpret_cast<uintptr_t>(&descriptor);
-	int length = ioctl(image.object->descriptor(), FS_IOC_READ_VERITY_METADATA, &request);
-	if (length < 0) return -errno;
-	if (static_cast<size_t>(length) != sizeof(descriptor)) return -EIO;
-	if (descriptor.version != 1 || descriptor.hash_algorithm != FS_VERITY_HASH_ALG_SHA256 ||
-		descriptor.log_blocksize != 12 || descriptor.salt_size ||
-		le64toh(descriptor.data_size) != static_cast<uint64_t>(image.observed.st_size)) return -ENOTSUP;
-	struct stat after{};
-	if (fstat(image.object->descriptor(), &after) < 0) return -errno;
-	if (!HeldOwnership::unchanged(image.observed, after)) return -ESTALE;
-	std::copy(digest->digest, digest->digest + output.size(), output.begin());
-	return 0;
-#endif
-}
-
 int immutableProjection(const struct stat& observed, Declaration::Kind kind) {
 	if (observed.st_uid || observed.st_gid || observed.st_size < 0) return -EPERM;
 	mode_t mode = observed.st_mode & 07777;
@@ -1428,7 +1398,7 @@ int captureImmutableGeneration(int borrowedRoot, int borrowedImage, int borrowed
 		if (profile == ImmutableImageProfile::Erofs &&
 			((image.observed.st_mode & 07777) != 0600 || image.observed.st_nlink != 1)) return -EPERM;
 		auto measureImage = [&](Hash& digest) {
-			return profile == ImmutableImageProfile::Erofs ? hashBytes(image, digest) : verityImageDigest(image, digest);
+			return profile == ImmutableImageProfile::Erofs ? hashBytes(image, digest) : ComposefsImage::measure(image.object->descriptor(), image.observed, digest);
 		};
 		Hash imageHash{}; error = measureImage(imageHash); if (error) return error;
 		if (imageHash != expected.imageDigest) return -ESTALE;

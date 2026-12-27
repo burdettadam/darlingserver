@@ -3,6 +3,7 @@
 
 #include <darlingserver/image-generation.hpp>
 #include <darlingserver/readonly-guest-stat-policy.hpp>
+#include <string>
 #include <string_view>
 
 namespace DarlingServer {
@@ -22,6 +23,13 @@ struct StartupComposefsSelection {
 	std::optional<Filesystem::ReadonlyGuestReportingSelection> reporting;
 
 	static constexpr size_t maxBytes = 4096;
+	static std::string imageDigestText(const Filesystem::DeclarationGeneration& digest) {
+		static constexpr char digits[] = "0123456789abcdef";
+		std::string text; text.reserve(2 * digest.size());
+		for (uint8_t byte : digest) { text.push_back(digits[byte >> 4]); text.push_back(digits[byte & 15]); }
+		return text;
+	}
+
 	// Exact format-1 or complete format-2 schema, bounded ASCII JSON,
 	// no unknown/duplicate fields or
 	// implicit conversions. Refusal preserves output. This format cannot enable

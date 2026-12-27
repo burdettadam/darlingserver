@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/supervisor-endpoint.hpp>
+#include <darlingserver/composefs-image.hpp>
 #include <darlingserver/startup-composefs-selection.hpp>
 #include <systemd/sd-daemon.h>
 #include <systemd/sd-event.h>
@@ -9,13 +10,11 @@
 using namespace DarlingServer;
 
 namespace {
-// The manager supplies a snapshot for the lifetime of this service. Parsing
-// it never replaces installedSelection's source and backing checks, nor does
-// it supply the identity of a caller or authorize a launch.
-int loadSelection(StartupComposefsSelection& selection) {
+// Only literal components or hex encoded digest bytes, never supplied paths.
+int openRecord(std::initializer_list<const char*> parents, const char* leaf, FD& file, struct stat& record) {
 	FD directory(open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
 	if (directory.fd() < 0) return -errno;
-	for (const char* name : {"run", "credentials", "darling-exec-supervisor.service"}) {
+	for (const char* name : parents) {
 		FD next(openat(directory.fd(), name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
 		if (next.fd() < 0) return -errno;
 		struct stat info{};
@@ -23,11 +22,23 @@ int loadSelection(StartupComposefsSelection& selection) {
 		if (info.st_uid || (info.st_mode & 0022)) return -EPERM;
 		directory = std::move(next);
 	}
-	FD input(openat(directory.fd(), "selection.json", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
+	FD input(openat(directory.fd(), leaf, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY));
 	if (input.fd() < 0) return -errno;
 	struct stat info{};
 	if (fstat(input.fd(), &info)) return -errno;
 	if (!S_ISREG(info.st_mode) || info.st_uid || (info.st_mode & 0022)) return -EPERM;
+	file = std::move(input);
+	record = info;
+	return 0;
+}
+
+// Configuration and image identity alone cannot authorize a launch or
+// replace installedSelection's checks of the complete installation.
+int loadSelection(StartupComposefsSelection& selection, FD& image) {
+	FD input;
+	struct stat info{};
+	if (int error = openRecord({"run", "credentials", "darling-exec-supervisor.service"},
+		"selection.json", input, info)) return error;
 	char buffer[StartupComposefsSelection::maxBytes + 1];
 	if (info.st_size <= 0 || info.st_size >= static_cast<off_t>(sizeof(buffer))) return -EINVAL;
 	size_t used = 0;
@@ -39,7 +50,14 @@ int loadSelection(StartupComposefsSelection& selection) {
 		used += count;
 	}
 	if (used != static_cast<size_t>(info.st_size)) return -ESTALE;
-	return StartupComposefsSelection::parse({buffer, used}, selection);
+	if (int error = StartupComposefsSelection::parse({buffer, used}, selection)) return error;
+	const auto digest = StartupComposefsSelection::imageDigestText(selection.imageVerityDigest);
+	const auto prefix = digest.substr(0, 2);
+	if (int error = openRecord({"var", "lib", "darling", "composefs", "repo", "objects", prefix.c_str()},
+		digest.c_str() + 2, image, info)) return error;
+	Filesystem::DeclarationGeneration measured{};
+	if (int error = Filesystem::ComposefsImage::measure(image.fd(), info, measured)) return error;
+	return measured == selection.imageVerityDigest ? 0 : -ESTALE;
 }
 
 // Only the service owns the listening socket. A connection cannot establish
@@ -66,7 +84,8 @@ int serve() {
 	}
 	if (!group) return -EINVAL;
 	StartupComposefsSelection selection;
-	if (int error = loadSelection(selection)) return error;
+	FD image;
+	if (int error = loadSelection(selection, image)) return error;
 	FD listener;
 	if (int error = SupervisorEndpoint::listenNative(group, listener)) return error;
 	sd_event* event = nullptr;

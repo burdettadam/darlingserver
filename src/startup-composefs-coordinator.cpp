@@ -86,13 +86,6 @@ bool validSelection(const Filesystem::ComposefsGenerationSelection& selected) {
 		std::find(selected.finalGroups.begin(), selected.finalGroups.end(), static_cast<gid_t>(-1)) == selected.finalGroups.end();
 }
 
-std::string digestText(const Filesystem::DeclarationGeneration& digest) {
-	static constexpr char digits[] = "0123456789abcdef";
-	std::string text; text.reserve(64);
-	for (uint8_t byte : digest) { text.push_back(digits[byte >> 4]); text.push_back(digits[byte & 15]); }
-	return text;
-}
-
 using NativePath::beneath;
 
 bool sameObject(const struct stat& left, const struct stat& right) {
@@ -664,7 +657,7 @@ struct StartupComposefsRequest::Contents {
 	}
 
 	int complete() {
-		digest = digestText(selected.imageVerityDigest);
+		digest = StartupComposefsSelection::imageDigestText(selected.imageVerityDigest);
 		imagePath = installationPath + "/repo/objects/" + digest.substr(0, 2) + "/" + digest.substr(2);
 		if (imagePath.size() >= 4096) return -ENAMETOOLONG;
 		size_t code, generation, objects, prefix, image, images, repositoryMetadata;
