@@ -104,7 +104,8 @@ public:
 	// Configure one post-loader capture by the already trusted native startup
 	// supervisor. The channel is consumed on every path. This neither accepts
 	// a memory descriptor nor captures the child's pre-exec address space.
-	int prepareImageMemory(FD channel, const struct ucred& supervisor);
+	int prepareImageMemory(FD channel, const struct ucred& supervisor,
+		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly);
 	// Optional separate channel for subsequent images of this exact child.
 	// Initial capture must already be configured with the same supervisor.
 	// The initial one-shot channel and its retirement contract are unchanged.

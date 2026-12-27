@@ -96,6 +96,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 				architecture == Architecture::x86_64, bool(_replacementImageMemoryCapture),
 				_pidfd && _pidfd->fd() >= 0)) return error;
 		if (_replacementImageMemoryCapture != memoryCapture || _pidfd != memoryLifetime) return -ESTALE;
+		if (memoryCapture->_mode != _memoryMode) return -ESTALE;
 		return 0;
 	};
 	if (int error = checkPendingLocked()) return error;
@@ -494,7 +495,10 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	lock.lock();
 	if (_dead || _activeExecAttempt != attempt || _execImageSequence != attempt) return -ESRCH;
 	if (int error = checkActiveLocked()) return error;
-	if (selectedStartup) _imageMemory = std::move(replacementMemory);
+	if (selectedStartup) {
+		if (!replacementMemory || replacementMemory->_mode != _memoryMode) return -ESTALE;
+		_imageMemory = std::move(replacementMemory);
+	}
 	if (restrictedReplacement) (published ? published : selection)->predecessorIPCRetired = true;
 	// Neither route can register or complete before predecessor IPC retirement.
 	_execReplacementReady = true;

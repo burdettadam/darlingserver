@@ -893,14 +893,14 @@ int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGenerat
 	return prepareReplacementImageMemory(std::move(replacement), peer, true, true);
 }
 
-int StartupComposefsChild::prepareImageMemory(FD channel, const struct ucred& supervisor) {
+int StartupComposefsChild::prepareImageMemory(FD channel, const struct ucred& supervisor, SupervisorMemoryMode mode) {
 	if (_pidfd < 0) return -ENOENT;
 	auto refuse = [&](int error) { retire(); return error; };
 	if (_imageMemoryCapture) return refuse(-EBUSY);
 	if (supervisor.pid == _process) return refuse(-EPERM);
 	if (int error = startupResourceStatus(_pidfd)) return refuse(error);
 	if (int error = InitialImageMemoryCapture::prepare(_process, std::move(channel), supervisor,
-		_imageMemoryCapture)) return refuse(error);
+		_imageMemoryCapture, mode)) return refuse(error);
 	return 0;
 }
 
@@ -917,7 +917,8 @@ int StartupComposefsChild::prepareReplacementImageMemory(FD channel, const struc
 		_imageMemoryCapture->_channel.fd(), channel.fd(), supervisor)) return refuse(error);
 	if (int error = processLifetimeStatus(_pidfd)) return refuse(error);
 	if (int error = ReplacementImageMemoryCapture::prepare(_process, std::move(channel), supervisor,
-		_replacementImageMemoryCapture, observeStandardDescriptors, disposeStandardDescriptors)) return refuse(error);
+		_replacementImageMemoryCapture, observeStandardDescriptors, disposeStandardDescriptors,
+		_imageMemoryCapture->_mode)) return refuse(error);
 	return 0;
 }
 

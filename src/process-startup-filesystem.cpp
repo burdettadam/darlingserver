@@ -185,6 +185,7 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 		if (startup.takeInitialResources() != resources) return -ESTALE;
 		candidate->attachment = ++_lastFilesystemAttachment;
 		_developmentFilesystem = std::move(candidate);
+		_memoryMode = imageMemory ? imageMemory->_mode : SupervisorMemoryMode::WriteOnly;
 		_imageMemory = std::move(imageMemory);
 		_replacementImageMemoryCapture = std::move(replacementCapture);
 	}

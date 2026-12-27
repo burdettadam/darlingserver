@@ -4,6 +4,7 @@
 #include <darlingserver/duct-tape/fork-credentials.h>
 #include <darlingserver/utility.hpp>
 #include <darlingserver/inert-pipe.hpp>
+#include <darlingserver/supervisor-memory-protocol.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -30,6 +31,9 @@ namespace DarlingServer {
 		// The table/context are immutable; open descriptions retain their shared
 		// cursors and status flags. No later parent lookup supplies this state.
 		const std::shared_ptr<const Filesystem::ProcessState> filesystem = {};
+		// Captured with the parent image. A child must not silently fall back
+		// to ambient memory access when its owned capture is unavailable.
+		const SupervisorMemoryMode memoryMode = SupervisorMemoryMode::WriteOnly;
 	};
 
 	// A private, deliberately delegable authority to instantiate captured guest

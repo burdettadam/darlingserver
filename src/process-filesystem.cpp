@@ -269,7 +269,7 @@ int DarlingServer::Process::_prepareForkChannels(const PendingRegistration& pend
 		parent->nsid() != pending._forkParentNSID || !snapshot->parentTask) return -ESRCH;
 	if (!snapshot->filesystem || !snapshot->filesystem->startupIdentity) return -EOPNOTSUPP;
 	if (!_pidfd || _dtapeTask || _developmentFilesystem || _imageMemory || _replacementImageMemoryCapture ||
-		!_threads.empty() || _dead) return -EBUSY;
+		_memoryMode != SupervisorMemoryMode::WriteOnly || !_threads.empty() || _dead) return -EBUSY;
 	auto lifetime = observedLifetime ? observedLifetime : _pidfd;
 	if (!lifetime || lifetime->fd() < 0) return -ESRCH;
 	if (int error = processLifetimeStatus(lifetime->fd())) return error;
@@ -283,6 +283,8 @@ int DarlingServer::Process::_prepareForkChannels(const PendingRegistration& pend
 			active->attachment != snapshot->filesystem->attachment ||
 			parent->_dtapeTask != snapshot->parentTask.get()) return -ESTALE;
 		if (!parent->_replacementImageMemoryCapture) return -EOPNOTSUPP;
+		if (parent->_memoryMode != snapshot->memoryMode ||
+			parent->_replacementImageMemoryCapture->_mode != snapshot->memoryMode) return -ESTALE;
 		if (supervisor && supervisor != parent->_replacementImageMemoryCapture) return -ESTALE;
 		supervisor = parent->_replacementImageMemoryCapture;
 		return 0;
@@ -296,12 +298,12 @@ int DarlingServer::Process::_prepareForkChannels(const PendingRegistration& pend
 		candidate->child = pending._process;
 		candidate->lifetime = lifetime;
 		if (int error = InitialImageMemoryCapture::prepare(id(), std::move(initial),
-			supervisor->_supervisor, candidate->initial)) return error;
+			supervisor->_supervisor, candidate->initial, snapshot->memoryMode)) return error;
 		// The fresh child channel uses the retained supervisor's immutable
 		// descriptor protocol, never the parent's capture state or samples.
 		if (int error = ReplacementImageMemoryCapture::prepare(id(), std::move(replacement),
 			supervisor->_supervisor, candidate->replacement, supervisor->standardObservationEnabled(),
-			supervisor->standardDispositionEnabled())) return error;
+			supervisor->standardDispositionEnabled(), snapshot->memoryMode)) return error;
 		if (int error = current()) return error;
 		if (int error = processLifetimeStatus(lifetime->fd())) return error;
 		std::shared_ptr<const ForkCredentials> rechecked;
@@ -336,7 +338,9 @@ int DarlingServer::Process::installDevelopmentForkFilesystem(ForkReservation::Co
 		~CancelOnFailure() { if (completion) completion->fail(error); }
 	} cancel{&completion};
 	if (!captured->parentTask || !captured->parentProcess || !captured->tainted.has_value() ||
-		captured->groups.size() > DSERVER_GROUPS_MAX) {
+		captured->groups.size() > DSERVER_GROUPS_MAX ||
+		(captured->memoryMode != SupervisorMemoryMode::WriteOnly &&
+			captured->memoryMode != SupervisorMemoryMode::IndependentReadWrite)) {
 		cancel.error = EINVAL;
 		return -EINVAL;
 	}
@@ -379,13 +383,16 @@ int DarlingServer::Process::installDevelopmentForkFilesystem(ForkReservation::Co
 			candidate->threadDirectories = {};
 		}
 	} catch (const std::bad_alloc&) { cancel.error = ENOMEM; return -ENOMEM; }
+	if (captured->memoryMode == SupervisorMemoryMode::IndependentReadWrite && !selectedChannels) {
+		cancel.error = EOPNOTSUPP; return -EOPNOTSUPP;
+	}
 	if (selectedChannels) {
 		const RetainedImageMemory::CaptureBinding binding{1, id(), eternalID(), 0};
 		if (int error = selectedChannels->initial->capture(binding,
 			selectedChannels->lifetime->fd(), selectedImage); error) {
 			cancel.error = -error; return error;
 		}
-		if (!selectedImage) { cancel.error = EIO; return -EIO; }
+		if (!selectedImage || selectedImage->_mode != captured->memoryMode) { cancel.error = ESTALE; return -ESTALE; }
 		selectedReplacement = selectedChannels->replacement;
 		if (int error = selectedReplacement->bindInitial(selectedImage); error) {
 			cancel.error = -error; return error;
@@ -394,7 +401,7 @@ int DarlingServer::Process::installDevelopmentForkFilesystem(ForkReservation::Co
 	{
 		std::unique_lock lock(_rwlock);
 		int error = _filesystemAdmissionStatusLocked();
-		if (!error && (_developmentFilesystem || !_threads.empty() || _lastExecAttempt != 0 ||
+		if (!error && (_memoryMode != SupervisorMemoryMode::WriteOnly || _developmentFilesystem || !_threads.empty() || _lastExecAttempt != 0 ||
 			_execImageSequence != 0 || _dtapeTask == captured->parentTask.get())) error = -EBUSY;
 		if (!error && candidate && _lastFilesystemAttachment == std::numeric_limits<uint64_t>::max()) error = -EOVERFLOW;
 		if (!error && selectedChannels && (_selectedPreparedChannels.get() != selectedChannels ||
@@ -417,6 +424,7 @@ int DarlingServer::Process::installDevelopmentForkFilesystem(ForkReservation::Co
 		// no later parent lookup or credential-change notification supplies them.
 		dtape_task_install_fork_credentials_locked(_dtapeTask, &captured->values, *captured->tainted);
 		_groups.swap(groups);
+		_memoryMode = captured->memoryMode;
 		if (candidate) {
 			candidate->attachment = ++_lastFilesystemAttachment;
 			for (auto& handle : handles) handle.attachment = candidate->attachment;

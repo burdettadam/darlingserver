@@ -2139,25 +2139,32 @@ void forkRefusalAndCancellation(const std::string& base, ComponentVolume config)
 		closeHandle(*first, firstThread, output.front());
 		okay(first->detachDevelopmentFilesystem(), "retried child detach");
 	}
-	for (int variant = 0; variant < 4; ++variant) {
+	for (int variant = 0; variant < 6; ++variant) {
 		Task childTask;
 		auto pending = std::make_shared<Process>(&childTask.value);
 		auto& child = *pending; child.identity = 8; child.nativeID = 1902;
 		if (variant == 1) okay(child.attachDevelopmentFilesystem(context(authority), 0), "occupied child");
 		if (variant == 2) child._dead = true;
 		if (variant == 3) child._lastFilesystemAttachment = std::numeric_limits<uint64_t>::max();
-		FD client; auto reservation = ForkReservation::create(captured, client);
+		auto selected = captured;
+		if (variant >= 4) selected = std::make_shared<const ForkCredentials>(ForkCredentials{
+			captured->values, captured->groups, captured->tainted, captured->parentTask,
+			captured->parentProcess, captured->filesystem, variant == 4 ? SupervisorMemoryMode::IndependentReadWrite :
+				static_cast<SupervisorMemoryMode>(-1)});
+		FD client; auto reservation = ForkReservation::create(selected, client);
 		auto consumed = reservation->consume(client.fd(), child.id(), false, pending);
 		DevelopmentHandle sentinel{9, 8, 7}; std::vector<DevelopmentHandle> output{sentinel};
 		if (variant == 0) failNextAllocation = true;
 		int result = child.installDevelopmentForkFilesystem(consumed.completion, output);
-		const int expected = variant == 0 ? -ENOMEM : variant == 1 ? -EBUSY : variant == 2 ? -ESRCH : -EOVERFLOW;
+		const int expected = variant == 0 ? -ENOMEM : variant == 1 ? -EBUSY : variant == 2 ? -ESRCH :
+			variant == 3 ? -EOVERFLOW : variant == 4 ? -EOPNOTSUPP : -EINVAL;
 		auto status = reservation->completionStatus(parent);
 		check(result == expected && output.size() == 1 && same(output[0], sentinel) && status &&
 			status->phase == ForkReservation::Phase::Failed && status->error == expected &&
 			consumed.completion.installed() == -EALREADY &&
-			child.installDevelopmentForkFilesystem(consumed.completion, output) == -EALREADY,
-			"allocation occupation death or epoch exhaustion cancels installation without output changes or replay");
+			child.installDevelopmentForkFilesystem(consumed.completion, output) == -EALREADY &&
+			child._memoryMode == SupervisorMemoryMode::WriteOnly,
+			"failed preparation including missing paired channels preserves child policy and refuses replay");
 		if (variant == 1) okay(child.detachDevelopmentFilesystem(), "occupied child cleanup");
 	}
 	{

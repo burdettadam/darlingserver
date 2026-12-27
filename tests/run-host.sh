@@ -214,8 +214,9 @@ case $test in
 		"$here/host/extract-static.sh" "$root/src/process.cpp" \
 			DarlingServer::Process::_readOrWriteMemory DarlingServer::Process::readMemory DarlingServer::Process::writeMemory \
 			> "$work/process_memory.inc"
-		$cxx $flags -DPROCESS_MEMORY_INC="\"$work/process_memory.inc\"" -o "$work/t" \
-			"$here/host/process_memory_test.cpp" "$here/host/log_stub.cpp"
+		$cxx $flags -I"$root/include" -DPROCESS_MEMORY_INC="\"$work/process_memory.inc\"" -o "$work/t" \
+			"$here/host/process_memory_test.cpp" "$here/host/log_stub.cpp" \
+			"$root/src/retained-image-memory.cpp" "$root/src/utility.cpp"
 		;;
 	process_credentials|legacy_uidgid|credential_taint_query|guest_uid|supplementary_groups)
 		if [ "$test" = credential_taint_query ]; then arg=taint; fi

@@ -1,5 +1,6 @@
 // Exercise the real Process memory methods using Linux's own process_vm calls.
 #include <cerrno>
+#include <darlingserver/retained-image-memory.hpp>
 #include "../../internal-include/darlingserver/blocking-work.hpp"
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +24,10 @@ struct Process {
 	mutable std::shared_mutex _rwlock;
 	std::shared_ptr<BlockingCancellationDomain> _blockingImageLifetime = std::make_shared<BlockingCancellationDomain>();
 	bool _dead = false;
+	SupervisorMemoryMode _memoryMode = SupervisorMemoryMode::WriteOnly;
+	std::shared_ptr<const RetainedImageMemory> _imageMemory;
+	uint64_t _execImageSequence = 0;
+	uint64_t eternalID() const { return 42; }
 	pid_t id() const { return getpid(); }
 	pid_t nsid() const { return id(); }
 	bool _readOrWriteMemory(bool write, uintptr_t address, void* buffer, size_t length, int* error) const;

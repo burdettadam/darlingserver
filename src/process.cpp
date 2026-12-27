@@ -496,13 +496,26 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 	static DarlingServer::Log processMemoryAccessLog("procmem");
 
 	// Synchronous memory transfers must participate in the same seal as
-	// asynchronous image work. Never hold Process across process_vm_*.
+	// asynchronous image work. Select the complete owner and its seal under
+	// one lock, then release Process before performing any native transfer.
 	std::shared_ptr<BlockingCancellationDomain> lifetime;
+	std::shared_ptr<const RetainedImageMemory> image;
 	{
 		std::shared_lock lock(_rwlock);
 		if (_dead || !_blockingImageLifetime) {
 			if (errorCode) *errorCode = ESRCH;
 			return false;
+		}
+		if (_memoryMode != SupervisorMemoryMode::WriteOnly) {
+			const RetainedImageMemory::CaptureBinding binding{
+				_execImageSequence ? 2u : 1u, id(), eternalID(), _execImageSequence};
+			if (_memoryMode != SupervisorMemoryMode::IndependentReadWrite || !_imageMemory ||
+				_imageMemory->_mode != _memoryMode || !_imageMemory->matches(eternalID(), _execImageSequence) ||
+				!_imageMemory->_read || !_imageMemory->_read->matches(binding)) {
+				if (errorCode) *errorCode = ESTALE;
+				return false;
+			}
+			image = _imageMemory;
 		}
 		lifetime = _blockingImageLifetime;
 		if (lifetime->tryEnroll() != BlockingWorkAdmission::Accepted) {
@@ -517,8 +530,22 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 	remote.iov_base = (void*)remoteAddress;
 	remote.iov_len = length;
 
-	ssize_t transferred = func(id(), &local, 1, &remote, 1, 0);
-	const int transferError = errno;
+	ssize_t transferred;
+	int transferError;
+	if (image) {
+		int status;
+		if (isWrite) {
+			const auto result = image->deliver(remoteAddress, static_cast<const uint8_t*>(localBuffer), length);
+			status = result.error ? result.error : result.transferred == length ? 0 : -EFAULT;
+		} else {
+			status = image->_read->read(remoteAddress, localBuffer, length);
+		}
+		transferred = status ? -1 : static_cast<ssize_t>(length);
+		transferError = -status;
+	} else {
+		transferred = func(id(), &local, 1, &remote, 1, 0);
+		transferError = errno;
+	}
 	lifetime->finishEnrolled();
 	if (transferred < 0 || static_cast<size_t>(transferred) != length) {
 		// Linux may stop at an inaccessible page after copying a prefix. These

@@ -25,6 +25,7 @@ int DarlingServer::Process::tryCaptureForkCredentials(std::shared_ptr<const Fork
 	auto groups = _groups;
 	auto parent = shared_from_this();
 	auto task = _dtapeTask;
+	const auto memoryMode = _memoryMode;
 	if (!dtape_task_try_lock_credentials(task)) return -EAGAIN;
 	dtape_fork_credentials_t values;
 	bool tainted;
@@ -47,7 +48,7 @@ int DarlingServer::Process::tryCaptureForkCredentials(std::shared_ptr<const Fork
 		Thread::postKernelCleanup(std::move(work));
 	});
 	output = std::make_shared<const ForkCredentials>(ForkCredentials{
-		values, std::move(groups), tainted, std::move(retained), std::move(parent), std::move(filesystem)
+		values, std::move(groups), tainted, std::move(retained), std::move(parent), std::move(filesystem), memoryMode
 	});
 	return 0;
 }

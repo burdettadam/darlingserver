@@ -236,6 +236,7 @@ int main() {
 	auto parent = std::make_shared<Process>();
 	parent->_dtapeTask = &task;
 	parent->_groups = {20, 80};
+	parent->_memoryMode = SupervisorMemoryMode::IndependentReadWrite;
 	std::shared_ptr<const ForkCredentials> captured;
 	task_lock(&task.xnu_task);
 	CHECK(parent->tryCaptureForkCredentials(captured) == -EAGAIN && !captured && references[&task] == 1 && !pendingKernelWork(),
@@ -255,10 +256,16 @@ int main() {
 		"a real setter changes IDs and sticky taint immediately after capture unlocks");
 	CHECK(captured && captured->values.ids.effective_uid == 0 && captured->tainted == false,
 		"capture keeps the old ID and known untainted state from the same lock epoch");
+	CHECK(captured && captured->memoryMode == SupervisorMemoryMode::IndependentReadWrite,
+		"fork snapshot retains the parent's selected memory mode");
+	parent->_memoryMode = SupervisorMemoryMode::WriteOnly;
 	std::shared_ptr<const ForkCredentials> advanced;
 	CHECK(parent->tryCaptureForkCredentials(advanced) == 0 && advanced && advanced->values.ids.effective_uid == 502 &&
 		advanced->values.security_token[0] == 502 && advanced->values.audit_token[1] == 502 && advanced->tainted == true,
 		"a later capture gets the new ID, both updated tokens and known tainted state");
+	CHECK(advanced && advanced->memoryMode == SupervisorMemoryMode::WriteOnly &&
+		captured->memoryMode == SupervisorMemoryMode::IndependentReadWrite,
+		"a later parent selection cannot change an issued fork snapshot");
 	advanced.reset();
 	drainKernelWork();
 	{

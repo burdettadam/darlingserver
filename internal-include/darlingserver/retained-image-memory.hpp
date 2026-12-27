@@ -101,13 +101,15 @@ class InitialImageMemoryCapture {
 	friend class Process;
 	std::timed_mutex _mutex;
 	const pid_t _nativeProcess;
+	const SupervisorMemoryMode _mode;
 	FD _channel;
 	const struct ucred _supervisor;
 	RetainedImageMemory::CaptureState _capture;
-	InitialImageMemoryCapture(pid_t process, FD channel, const struct ucred& supervisor):
-		_nativeProcess(process), _channel(std::move(channel)), _supervisor(supervisor) {}
+	InitialImageMemoryCapture(pid_t process, FD channel, const struct ucred& supervisor,
+		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly):
+		_nativeProcess(process), _mode(mode), _channel(std::move(channel)), _supervisor(supervisor) {}
 	static int prepare(pid_t process, FD channel, const struct ucred& supervisor,
-		std::shared_ptr<InitialImageMemoryCapture>& output);
+		std::shared_ptr<InitialImageMemoryCapture>& output, SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly);
 	int capture(const RetainedImageMemory::CaptureBinding& selected, int lifetimeDescriptor,
 		std::shared_ptr<const RetainedImageMemory>& output);
 	NativeWorkOutcome capture(const NativeWorkContext& context,
@@ -128,6 +130,7 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 	friend class RetainedImageMemoryFixture;
 	std::timed_mutex _mutex;
 	const pid_t _nativeProcess;
+	const SupervisorMemoryMode _mode;
 	FD _channel;
 	const struct ucred _supervisor;
 	const bool _standardObservationEnabled;
@@ -143,13 +146,14 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 	// resample after its receipt expires or replace the other phase's cache.
 	std::array<StandardPhase, 2> _standardPhases;
 	ReplacementImageMemoryCapture(pid_t process, FD channel, const struct ucred& supervisor,
-		bool observeStandardDescriptors = false, bool disposeStandardDescriptors = false):
-		_nativeProcess(process), _channel(std::move(channel)), _supervisor(supervisor),
+		bool observeStandardDescriptors = false, bool disposeStandardDescriptors = false,
+		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly):
+		_nativeProcess(process), _mode(mode), _channel(std::move(channel)), _supervisor(supervisor),
 		_standardObservationEnabled(observeStandardDescriptors),
 		_standardDispositionEnabled(disposeStandardDescriptors) {}
 	static int prepare(pid_t process, FD channel, const struct ucred& supervisor,
 		std::shared_ptr<ReplacementImageMemoryCapture>& output, bool observeStandardDescriptors = false,
-		bool disposeStandardDescriptors = false);
+		bool disposeStandardDescriptors = false, SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly);
 	int prepareForkChannels(pid_t process, uint64_t identity, int initial, int replacement);
 	int bindInitial(const std::shared_ptr<const RetainedImageMemory>& image);
 	int capture(const RetainedImageMemory::CaptureBinding& selected, int lifetimeDescriptor,

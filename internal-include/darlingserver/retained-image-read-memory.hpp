@@ -13,8 +13,8 @@
 namespace DarlingServer {
 class RetainedImageReadMemoryFixture;
 // A separate read capability for one retained native address space.
-// No acquisition or protocol path exists yet. Descriptor shape is not proof
-// of image provenance. Production installation requires a reviewed capture.
+// Imported only as part of the private paired capture bundle. Descriptor shape
+// is not proof of image provenance; the trusted issuer must hold that image.
 class RetainedImageReadMemory final {
     friend class RetainedImageReadMemoryFixture;
     friend class RetainedImageMemory;

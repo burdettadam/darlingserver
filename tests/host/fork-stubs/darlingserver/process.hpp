@@ -17,6 +17,7 @@ namespace DarlingServer {
 	struct Process: std::enable_shared_from_this<Process> {
 		mutable std::shared_mutex _rwlock;
 		bool _dead = false;
+		SupervisorMemoryMode _memoryMode = SupervisorMemoryMode::WriteOnly;
 		dtape_task_t* _dtapeTask = nullptr;
 		std::vector<uint32_t> _groups;
 		// Credential-only fixture. The composed Process filesystem suite links

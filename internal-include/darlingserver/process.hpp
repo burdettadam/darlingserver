@@ -314,6 +314,7 @@ namespace DarlingServer {
 		// Published atomically with the first selected filesystem attachment.
 		// Accepted I/O retains its own reference; retirement removes this grant.
 		std::shared_ptr<const RetainedImageMemory> _imageMemory;
+		SupervisorMemoryMode _memoryMode = SupervisorMemoryMode::WriteOnly;
 		// Optional trusted startup channel bound to this Process's accepted
 		// initial image. It never moves to a fork child or another Process.
 		std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;

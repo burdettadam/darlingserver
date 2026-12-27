@@ -172,7 +172,8 @@ add_custom_command(
 	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp ${process_parts}
 	VERBATIM
 )
-dserver_host_test(process_memory SOURCES ${host}/process_memory_test.cpp ${host}/log_stub.cpp ${gen}/process_memory.inc)
+dserver_host_test(process_memory SOURCES ${host}/process_memory_test.cpp ${host}/log_stub.cpp ${gen}/process_memory.inc
+	${root}/src/retained-image-memory.cpp ${root}/src/utility.cpp)
 target_compile_definitions(dserver_process_memory_test PRIVATE PROCESS_MEMORY_INC="${gen}/process_memory.inc")
 set_tests_properties(darlingserver_process_memory PROPERTIES TIMEOUT 15)
 
@@ -520,7 +521,8 @@ add_custom_command(
 	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp ${process_parts}
 	VERBATIM
 )
-dserver_host_test(process_memory_transfer SOURCES ${host}/process_memory_transfer_test.cpp ${gen}/process_memory.inc)
+dserver_host_test(process_memory_transfer SOURCES ${host}/process_memory_transfer_test.cpp ${gen}/process_memory.inc
+	${root}/src/retained-image-memory.cpp ${root}/src/utility.cpp)
 target_compile_definitions(dserver_process_memory_transfer_test PRIVATE PROCESS_MEMORY_INC="${gen}/process_memory.inc")
 
 dserver_host_test(vchroot TEMP_DIR SOURCES ${host}/vchroot_test.cpp ${gen}/vchroot/process.inc ${gen}/vchroot/call.inc

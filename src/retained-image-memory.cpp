@@ -215,13 +215,14 @@ NativeWorkOutcome RetainedImageMemory::exchangeStandardsOnChannel(const NativeWo
 }
 
 int InitialImageMemoryCapture::prepare(pid_t process, FD channel, const struct ucred& supervisor,
-	std::shared_ptr<InitialImageMemoryCapture>& output) {
+	std::shared_ptr<InitialImageMemoryCapture>& output, SupervisorMemoryMode mode) {
 	if (process <= 0) return -EINVAL;
+	if (mode != SupervisorMemoryMode::WriteOnly && mode != SupervisorMemoryMode::IndependentReadWrite) return -EINVAL;
 	if (int error = SupervisorTransport::prepareChannel(channel.fd(), supervisor)) return error;
 	try {
 		if (int error = nonforcingMemoryPolicy()) return error;
 		auto candidate = std::shared_ptr<InitialImageMemoryCapture>(
-			new InitialImageMemoryCapture(process, std::move(channel), supervisor));
+			new InitialImageMemoryCapture(process, std::move(channel), supervisor, mode));
 		output = std::move(candidate);
 		return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -239,19 +240,20 @@ NativeWorkOutcome InitialImageMemoryCapture::capture(const NativeWorkContext& co
 	if (!selected.initialFor(_nativeProcess)) return {-ESTALE};
 	std::unique_lock lock(_mutex, std::defer_lock);
 	if (auto outcome = budget.lock(lock); !outcome.succeeded()) return outcome;
-	return _capture.capture(budget, _channel, _supervisor, selected, lifetimeDescriptor, output);
+	return _capture.capture(budget, _channel, _supervisor, selected, lifetimeDescriptor, output, _mode);
 }
 
 int ReplacementImageMemoryCapture::prepare(pid_t process, FD channel, const struct ucred& supervisor,
 	std::shared_ptr<ReplacementImageMemoryCapture>& output, bool observeStandardDescriptors,
-	bool disposeStandardDescriptors) {
+	bool disposeStandardDescriptors, SupervisorMemoryMode mode) {
 	if (process <= 0 || (disposeStandardDescriptors && !observeStandardDescriptors)) return -EINVAL;
+	if (mode != SupervisorMemoryMode::WriteOnly && mode != SupervisorMemoryMode::IndependentReadWrite) return -EINVAL;
 	if (int error = SupervisorTransport::prepareChannel(channel.fd(), supervisor)) return error;
 	try {
 		if (int error = nonforcingMemoryPolicy()) return error;
 		auto candidate = std::shared_ptr<ReplacementImageMemoryCapture>(
 			new ReplacementImageMemoryCapture(process, std::move(channel), supervisor,
-				observeStandardDescriptors, disposeStandardDescriptors));
+				observeStandardDescriptors, disposeStandardDescriptors, mode));
 		output = std::move(candidate);
 		return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -268,7 +270,7 @@ int ReplacementImageMemoryCapture::prepareForkChannels(pid_t process, uint64_t i
 }
 
 int ReplacementImageMemoryCapture::bindInitial(const std::shared_ptr<const RetainedImageMemory>& image) {
-	if (!image || !image->_processIdentity || image->_processIdentity == UINT64_MAX ||
+	if (!image || image->_mode != _mode || !image->_processIdentity || image->_processIdentity == UINT64_MAX ||
 		!image->matches(image->_processIdentity, 0)) return -ESTALE;
 	// First attachment runs on the Server worker. Do not wait there behind a
 	// replacement exchange that is running on the blocking lane.
@@ -291,7 +293,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::capture(const NativeWorkContext
 	std::unique_lock lock(_mutex, std::defer_lock);
 	if (auto outcome = budget.lock(lock); !outcome.succeeded()) return outcome;
 	if (!selected.replacementFor(_nativeProcess, _processIdentity)) return {-ESTALE};
-	return _capture.capture(budget, _channel, _supervisor, selected, lifetimeDescriptor, output);
+	return _capture.capture(budget, _channel, _supervisor, selected, lifetimeDescriptor, output, _mode);
 }
 
 int ReplacementImageMemoryCapture::observeStandards(const SupervisorStandardObservation::Binding& selected,
