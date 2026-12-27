@@ -4,6 +4,7 @@
 #include <darlingserver/exec-startup.h>
 #include <darlingserver/native-proc-record.hpp>
 #include <darlingserver/native-standard-snapshot.hpp>
+#include <darlingserver/native-exec-generation.hpp>
 #include <cstdio>
 #include <string_view>
 #include <sys/syscall.h>
@@ -23,11 +24,10 @@ inline int remoteFlags(pid_t child, unsigned slot, int status, uint32_t& alias) 
 	return 0;
 }
 
-// The pidfd selects every right. Only the slot flags come from procfs,
-// using the PID checked against this pin and the caller's PID namespace.
-inline int sample(int pidfd, NativeStandardSnapshot& output, int expectedProcess = 0) noexcept {
-	int child;
-	if (int error = ExecNativeObservers::inspect(pidfd, expectedProcess, 0, &child)) return error;
+namespace Detail {
+// Shared acquisition only. Each caller must validate its exact process pin
+// before and after this operation; this helper grants no observer exception.
+inline int samplePinned(int pidfd, int child, NativeStandardSnapshot& output) noexcept {
 	NativeStandardSnapshot snapshot;
 	for (unsigned i = 0; i < snapshot.slots.size(); ++i) {
 		int fd;
@@ -45,7 +45,32 @@ inline int sample(int pidfd, NativeStandardSnapshot& output, int expectedProcess
 		if (int error = snapshot.record(i, FD(fd))) return error;
 		if (int error = remoteFlags(child, i, snapshot.flags[i], snapshot.descriptorFlags[i])) return error;
 	}
+	output = std::move(snapshot);
+	return 0;
+}
+}
+
+// The pidfd selects every right. Only the slot flags come from procfs,
+// using the PID checked against this pin and the caller's PID namespace.
+inline int sample(int pidfd, NativeStandardSnapshot& output, int expectedProcess = 0) noexcept {
+	int child;
+	if (int error = ExecNativeObservers::inspect(pidfd, expectedProcess, 0, &child)) return error;
+	NativeStandardSnapshot snapshot;
+	if (int error = Detail::samplePinned(pidfd, child, snapshot)) return error;
 	if (int error = ExecNativeObservers::inspect(pidfd, child)) return error;
+	output = std::move(snapshot);
+	return 0;
+}
+
+// Only the named observer can validate its opaque held generation against
+// this independent launch binding. No sampled tracer PID authorizes access.
+inline int sampleHeld(const NativeExecGenerationObserver& observer,
+	const NativeExecGenerationObserver::Generation& generation,
+	const NativeExecGenerationObserver::LaunchBinding& launch, NativeStandardSnapshot& output) noexcept {
+	if (int error = observer.validateHeldForLaunch(generation, launch)) return error;
+	NativeStandardSnapshot snapshot;
+	if (int error = Detail::samplePinned(launch.childPin, launch.child, snapshot)) return error;
+	if (int error = observer.validateHeldForLaunch(generation, launch)) return error;
 	output = std::move(snapshot);
 	return 0;
 }

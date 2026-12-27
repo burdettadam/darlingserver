@@ -46,8 +46,8 @@ nonforcing memory policy, protected guest startup, and real sudo and PAM checks.
 
 ## Service integration
 
-The `dserver_external_supervisor` library implements enrollment and replies
-for the three standard descriptors. Construct one `ExternalSupervisor` per
+The `dserver_external_supervisor` library implements enrollment, ordinary paired
+memory responses and replies for the three standard descriptors. Construct one `ExternalSupervisor` per
 independent launch record, with previously recorded launcher credentials,
 child PID, manifest, retained pidfds for both processes and an owned file
 descriptor for the installed darlingserver executable. The service pins
@@ -114,6 +114,22 @@ Enrollment, `status()` and standard descriptor exchanges still require a
 single-threaded child and can return EBUSY while launchd is running.
 
 ## Capture lifetime
+
+Ordinary paired responses require an independently supplied `MemoryLaunch`
+before enrollment. It retains the selected native IDs, groups, user namespace
+and a verified initial-image snapshot alias. Its fixed descriptor validator
+checks shape, not source authorization. The launch owner must deliver an alias
+of that same snapshot to the original loader. Legacy sessions omit this record.
+
+After launcher enrollment and startup validation finish, the sole worker calls
+`prepareMemoryObserver` while its independent pre-exec gate remains closed.
+Memory responses require that exact observer and held generation and leave it
+held. `respondStandardsWithObserver` drives separate hold/sample/send/resume
+cycles for Admit and Confirm so the child can progress between phases. Terminal
+failure begins controlled retirement; the worker must still drain or exit.
+The parent native-memory-session fixture checks this protocol with an ordinary
+native target. Full Darling native-worker integration and independent production
+source authority remain qualification requirements. Privilege activation stays off.
 
 The nonforcing policy check reads one complete, bounded record from procfs.
 It requires a single literal `proc_mem.force_override=never` before `--`.

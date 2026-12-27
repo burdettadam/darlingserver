@@ -15,7 +15,7 @@ namespace DarlingServer {
 int ExternalSupervisor::prepareLaunch(const decltype(SupervisorEnrollment::manifest)& verifiedManifest,
 	pid_t caller, int callerPin, int callerImage, ucred launcher, FD launcherPin,
 	pid_t child, FD childPin, FD serverImage, std::optional<ExternalSupervisor>& session,
-	FD initialLoader) {
+	FD initialLoader, std::optional<MemoryLaunch> memoryLaunch) {
 	if (session) return -EBUSY;
 	if (int error = SupervisorDescendants::verifyLaunch(caller, callerPin, callerImage,
 		launcher.pid, launcherPin, child, childPin, serverImage)) return error;
@@ -29,7 +29,8 @@ int ExternalSupervisor::prepareLaunch(const decltype(SupervisorEnrollment::manif
 	FD image(fcntl(callerImage, F_DUPFD_CLOEXEC, 3));
 	if (image.fd() < 0) return -errno;
 	session.emplace(launcher, expected, std::move(launcherPin), std::move(childPin), std::move(serverImage),
-		ExternalSupervisor::LaunchCaller{caller, std::move(lifetime), std::move(image)}, std::move(initialLoader));
+		ExternalSupervisor::LaunchCaller{caller, std::move(lifetime), std::move(image)}, std::move(initialLoader),
+		std::move(memoryLaunch));
 	// Pinning the loader can fail even after the launch record was verified.
 	// Never publish a failed session or leave the caller stuck at EBUSY.
 	if (int error = session->status()) {
@@ -54,10 +55,76 @@ int ExternalSupervisor::pinLoader(FD source, FD& target) {
 
 int ExternalSupervisor::validateLaunch() const {
 	if (_loaderStatus) return _loaderStatus;
+	if (_memoryLaunchStatus) return _memoryLaunchStatus;
+	if (_memoryLaunch) {
+		if (_memoryLaunch->identity.uid != _launcher.uid || _memoryLaunch->identity.gid != _launcher.gid)
+			return -ESTALE;
+		if (int error = memorySourceStatus()) return error;
+	}
 	if (!validEnrollment(_expected) ||
 		_launcher.pid <= 0 || _launcher.pid == _expected.nativeProcess ||
 		_launcher.pid == getpid() || _expected.nativeProcess == getpid()) return -EINVAL;
 	return checkCaller();
+}
+
+int ExternalSupervisor::prepareMemoryLaunch(std::optional<MemoryLaunch>& launch) {
+	if (!launch) return 0;
+	const auto& identity = launch->identity;
+	if (!identity.uid || identity.uid == static_cast<uid_t>(-1) ||
+		!identity.gid || identity.gid == static_cast<gid_t>(-1) ||
+		identity.groups.size() > 65536 || !launch->validateInitialImage) return -EINVAL;
+	for (int descriptor : {identity.userNamespace.fd(), launch->verifiedInitialImage.fd()}) {
+		const int flags = fcntl(descriptor, F_GETFD);
+		if (flags < 0) return -errno;
+		if (!(flags & FD_CLOEXEC)) return -EINVAL;
+	}
+	struct statfs filesystem{};
+	if (fstatfs(identity.userNamespace.fd(), &filesystem)) return -errno;
+	if (filesystem.f_type != NSFS_MAGIC) return -EINVAL;
+	if (int error = moveAboveStdio(launch->identity.userNamespace)) return error;
+	if (int error = moveAboveStdio(launch->verifiedInitialImage)) return error;
+	const int status = launch->validateInitialImage(launch->verifiedInitialImage.fd());
+	return status > 0 ? -EPROTO : status;
+}
+
+int ExternalSupervisor::memorySourceStatus() const {
+	if (!_memoryLaunch) return -EOPNOTSUPP;
+	if (_memoryLaunchStatus) return _memoryLaunchStatus;
+	if (_initialLoader.fd() < 0) return -EBADF;
+	const int flags = fcntl(_memoryLaunch->verifiedInitialImage.fd(), F_GETFD);
+	if (flags < 0) return -errno;
+	if (!(flags & FD_CLOEXEC)) return -EINVAL;
+	const int status = _memoryLaunch->validateInitialImage(_memoryLaunch->verifiedInitialImage.fd());
+	return status > 0 ? -EPROTO : status;
+}
+
+NativeExecGenerationObserver::LaunchBinding ExternalSupervisor::memoryBinding() const {
+	return {_parent.fd(), _child.fd(), _launcher, _expected.nativeProcess,
+		_memoryLaunch->identity, _initialLoader.fd()};
+}
+
+int ExternalSupervisor::prepareMemoryObserver(std::unique_ptr<NativeExecGenerationObserver>& output) {
+	if (!_memoryLaunch) return -EOPNOTSUPP;
+	if (!_spent || _initial.fd() < 0 || _replacement.fd() < 0) return -ENOTCONN;
+	if (output) return -EBUSY;
+	if (_memoryObserverSession || _initialIdentity || _nativeMemoryEvent) return -EALREADY;
+	if (int error = status()) return retire(error);
+	if (int error = memorySourceStatus()) return retire(error);
+	try {
+		const auto& selected = _memoryLaunch->identity;
+		FD parent(fcntl(_parent.fd(), F_DUPFD_CLOEXEC, 3));
+		if (parent.fd() < 0) return retire(-errno);
+		FD child(fcntl(_child.fd(), F_DUPFD_CLOEXEC, 3));
+		if (child.fd() < 0) return retire(-errno);
+		FD user(fcntl(selected.userNamespace.fd(), F_DUPFD_CLOEXEC, 3));
+		if (user.fd() < 0) return retire(-errno);
+		NativeExecGenerationObserver::CaptureIdentity profile{
+			selected.uid, selected.gid, selected.groups, std::move(user)};
+		if (int error = NativeExecGenerationObserver::prepare(std::move(child), _expected.nativeProcess,
+			std::move(parent), _launcher.pid, output, std::move(profile))) return retire(error);
+		_memoryObserverSession = output->_session;
+		return 0;
+	} catch (const std::bad_alloc&) { return retire(-ENOMEM); }
 }
 
 // Both tasks must match the pinned server at enrollment. At initial
@@ -313,6 +380,15 @@ struct StandardSample {
 
 	int inspect(int lifetime, pid_t child) {
 		if (int error = NativeStandardInspection::sample(lifetime, descriptions, child)) return error;
+		return metadata();
+	}
+	int inspectHeld(const NativeExecGenerationObserver& observer,
+		const NativeExecGenerationObserver::Generation& held,
+		const NativeExecGenerationObserver::LaunchBinding& launch) {
+		if (int error = NativeStandardInspection::sampleHeld(observer, held, launch, descriptions)) return error;
+		return metadata();
+	}
+	int metadata() {
 		for (unsigned i = 0; i < slots.size(); ++i) {
 			const int fd = descriptions.slots[i].fd();
 			if (fd < 0) continue;
@@ -369,6 +445,7 @@ int ExternalSupervisor::retire(int error) {
 
 int ExternalSupervisor::awaitInitialRequest(SupervisorCaptureBinding& output,
 	const NativeWorkContext& context) {
+	if (_memoryLaunch) return retire(-EOPNOTSUPP);
 	if (_initial.fd() < 0 || _replacement.fd() < 0) return -ENOTCONN;
 	if (_initialIdentity || _last.imageSequence) return retire(-EALREADY);
 	const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
@@ -381,6 +458,7 @@ int ExternalSupervisor::awaitInitialRequest(SupervisorCaptureBinding& output,
 
 int ExternalSupervisor::receiveInitialRequest(SupervisorCaptureBinding& output,
 	const NativeWorkContext& context) {
+	if (_memoryLaunch) return retire(-EOPNOTSUPP);
 	if (_initial.fd() < 0 || _replacement.fd() < 0) return -ENOTCONN;
 	if (_initialIdentity || _last.imageSequence) return retire(-EALREADY);
 	const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
@@ -409,69 +487,186 @@ int ExternalSupervisor::receiveInitialRequest(SupervisorCaptureBinding& output,
 	return 0;
 }
 
+int ExternalSupervisor::respondInitialMemory(NativeExecGenerationObserver& observer,
+	const NativeExecGenerationObserver::Generation& held, SupervisorCaptureBinding& output,
+	const NativeWorkContext& context) {
+	return respondMemory(true, observer, held, output, context);
+}
+
+int ExternalSupervisor::respondReplacementMemory(NativeExecGenerationObserver& observer,
+	const NativeExecGenerationObserver::Generation& held, SupervisorCaptureBinding& output,
+	const NativeWorkContext& context) {
+	return respondMemory(false, observer, held, output, context);
+}
+
+int ExternalSupervisor::respondMemory(bool initial, NativeExecGenerationObserver& observer,
+	const NativeExecGenerationObserver::Generation& held, SupervisorCaptureBinding& output,
+	const NativeWorkContext& context) {
+	if (!_memoryLaunch) return -EOPNOTSUPP;
+	if (!observer.ownerThread()) return -EPERM;
+	// Establish ownership before any cleanup can signal a tracee. A borrowed
+	// observer from another launch cannot become this session's operation.
+	if (!_memoryObserverSession || _memoryObserverSession != observer._session) return retire(-ESTALE);
+	auto refuse = [&](int error) { observer.beginRetirement(); return retire(error); };
+	if (!_spent || _replacement.fd() < 0 || (initial && _initial.fd() < 0)) return refuse(-ENOTCONN);
+	if (initial ? bool(_initialIdentity) || _nativeMemoryEvent != 0 : !_initialIdentity)
+		return refuse(-EALREADY);
+	if (initial ? observer._event != 1 : observer._event <= _nativeMemoryEvent) return refuse(-ESTALE);
+	try {
+		const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
+		const auto launch = memoryBinding();
+		ExecNativeObservers::Detail::LauncherThreads serverThreads;
+		auto validate = [&]() -> int {
+			if (int error = serviceStatus(budget.checkpoint())) return error;
+			if (int error = memorySourceStatus()) return error;
+			if (int error = checkImages(_serverImage.fd(), {_launcher.pid})) return error;
+			if (int error = ExecNativeObservers::Detail::inspectTask(_parent.fd(), _launcher.pid, 0,
+				ExecNativeObservers::ThreadPolicy::Server, &serverThreads)) return error;
+			if (int error = observer.validateHeldForLaunch(held, launch)) return error;
+			return SupervisorTransport::channelShutdownStatus(initial ? _initial.fd() : _replacement.fd(),
+				initial ? _replacement.fd() : -1);
+		};
+		if (int error = validate()) return refuse(error);
+		SupervisorMemoryProtocol::Pair request{};
+		FD first, second;
+		const int channel = initial ? _initial.fd() : _replacement.fd();
+		if (int error = awaitInput(channel, budget, [&] {
+			return receiveSupervisorPacket(channel, _launcher, &request, sizeof(request), 0, first, second);
+		})) return refuse(error);
+		if (request.format != 5 || request.access != 3) return refuse(-EPROTO);
+		const auto binding = request.image;
+		if (initial ? !binding.initialFor(_expected.nativeProcess) :
+			!binding.replacementFor(_expected.nativeProcess, *_initialIdentity)) return refuse(-EPROTO);
+		if (!initial && binding.imageSequence <= _memorySequence) return refuse(-ESTALE);
+		if (int error = validate()) return refuse(error);
+		NativeExecGenerationObserver::MemoryPair pair;
+		if (int error = serviceStatus(observer.acquireMemoryPair(budget, held, _initialLoader.fd(), pair))) return refuse(error);
+		const int descriptors[]{pair.writer(), pair.reader()};
+		if (int error = sendReply(channel, budget, [&] {
+			if (int error = validate()) return error;
+			return observer.validateIssuedPair(held, pair);
+		}, [&] { return sendSupervisorPacket(channel, &request, sizeof(request), descriptors, 2); })) return refuse(error);
+		// No fallible work follows publication. Keep native events, guest image
+		// sequences and standards attempts as independent counters.
+		if (initial) { _initialIdentity = binding.processIdentity; _initial = {}; }
+		_memorySequence = binding.imageSequence;
+		_nativeMemoryEvent = observer._event;
+		output = binding;
+		return 0;
+	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }
+}
+
 int ExternalSupervisor::respondStandards(const Protocol::Binding admit, StandardMode mode,
 	const NativeWorkContext& context, IssuedStandards* authority) {
-	if (_replacement.fd() < 0) return -ENOTCONN;
+	return respondStandardsOwned(admit, mode, context, authority, nullptr, nullptr);
+}
+
+int ExternalSupervisor::respondStandardsWithObserver(NativeExecGenerationObserver& observer,
+	NativeExecGenerationObserver::Generation& lastResumed, Protocol::Binding admit, StandardMode mode,
+	const NativeWorkContext& context, IssuedStandards* authority) {
+	return respondStandardsOwned(admit, mode, context, authority, &observer, &lastResumed);
+}
+
+int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, StandardMode mode,
+	const NativeWorkContext& context, IssuedStandards* authority,
+	NativeExecGenerationObserver* observer, NativeExecGenerationObserver::Generation* lastResumed) {
+	const bool owned = observer && lastResumed;
+	if (owned && !observer->ownerThread()) return -EPERM;
+	if (owned && (!_memoryLaunch || !_memoryObserverSession || _memoryObserverSession != observer->_session))
+		return retire(-ESTALE);
+	if (!owned && _memoryLaunch) return retire(-EOPNOTSUPP);
+	auto refuse = [&](int error) {
+		if (owned) observer->beginRetirement();
+		return retire(error);
+	};
+	if (_replacement.fd() < 0) return owned ? refuse(-ENOTCONN) : -ENOTCONN;
 	const bool repair = mode == StandardMode::RepairClosed;
 	if (!repair && mode != StandardMode::ObserveOnly && mode != StandardMode::PreserveExisting)
-		return retire(-EOPNOTSUPP);
-	if (repair != bool(authority)) return retire(-EINVAL);
-	if (!Protocol::validBinding(admit)) return retire(-EINVAL);
-	if (admit.phase != dserver_exec_startup_admit) return retire(-EPROTO);
+		return refuse(-EOPNOTSUPP);
+	if (repair != bool(authority)) return refuse(-EINVAL);
+	if (!Protocol::validBinding(admit)) return refuse(-EINVAL);
+	if (admit.phase != dserver_exec_startup_admit) return refuse(-EPROTO);
 	if (admit.nativeProcess != _expected.nativeProcess || admit.imageSequence <= _last.imageSequence ||
 		(_initialIdentity && admit.processIdentity != *_initialIdentity) ||
-		(_last.imageSequence && admit.processIdentity != _last.processIdentity)) return retire(-ESTALE);
+		(_last.imageSequence && admit.processIdentity != _last.processIdentity)) return refuse(-ESTALE);
+	if (owned && (!_initialIdentity || admit.imageSequence != _memorySequence ||
+		observer->_event != _nativeMemoryEvent)) return refuse(-ESTALE);
 
-	const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
-	if (int error = serviceStatus(budget.checkpoint())) return retire(error);
-	ExecNativeObservers::PairObservation evidence;
-	if (int error = evidence.begin(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess))
-		return retire(error);
+	try {
+		const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
+		if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
+		ExecNativeObservers::PairObservation evidence;
+		ExecNativeObservers::Detail::LauncherThreads serverThreads;
+		auto parentStatus = [&]() -> int {
+			if (!owned) return evidence.recheck();
+			if (int error = memorySourceStatus()) return error;
+			if (int error = checkImages(_serverImage.fd(), {_launcher.pid})) return error;
+			return ExecNativeObservers::Detail::inspectTask(_parent.fd(), _launcher.pid, 0,
+				ExecNativeObservers::ThreadPolicy::Server, &serverThreads);
+		};
+		if (!owned) {
+			if (int error = evidence.begin(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess))
+				return refuse(error);
+		} else if (int error = parentStatus()) return refuse(error);
 
-	// Only a premature readiness notification leaves the session retryable.
-	// After consuming Admit, even a timeout waiting for Confirm retires it.
-	const int channel = _replacement.fd();
-	if (int error = receiveRequest(channel, _launcher, admit))
-		return wouldRetry(error) ? error : retire(error);
+		// Only a premature readiness notification leaves the session retryable.
+		// After consuming Admit, even a timeout waiting for Confirm retires it.
+		const int channel = _replacement.fd();
+		if (int error = receiveRequest(channel, _launcher, admit))
+			return wouldRetry(error) ? error : refuse(error);
 
-	NativeStandardSnapshot issued;
-	auto respond = [&](const Protocol::Binding& binding, StandardSample& sample,
-		const StandardSample* previous) -> int {
-		if (int error = serviceStatus(budget.checkpoint())) return error;
-		if (int error = sample.inspect(_child.fd(), _expected.nativeProcess)) return error;
-		if (previous) {
-			if (int error = repair ? previous->verifyRepair(issued, sample) : previous->compare(sample)) return error;
-		} else if (repair) {
-			for (auto flags : sample.descriptions.descriptorFlags) if (flags) return -EOPNOTSUPP;
+		NativeStandardSnapshot issued;
+		auto respond = [&](const Protocol::Binding& binding, StandardSample& sample,
+			const StandardSample* previous) -> int {
+			if (int error = serviceStatus(budget.checkpoint())) return error;
+			NativeExecGenerationObserver::Generation held;
+			if (owned) {
+				if (int error = serviceStatus(observer->hold(budget, *lastResumed, _initialLoader.fd(), held))) return error;
+			}
+			auto inspect = [&](StandardSample& target) {
+				return owned ? target.inspectHeld(*observer, held, memoryBinding()) :
+					target.inspect(_child.fd(), _expected.nativeProcess);
+			};
+			if (int error = inspect(sample)) return error;
+			if (previous) {
+				if (int error = repair ? previous->verifyRepair(issued, sample) : previous->compare(sample)) return error;
+			} else if (repair) {
+				for (auto flags : sample.descriptions.descriptorFlags) if (flags) return -EOPNOTSUPP;
+			}
+			Protocol::Response response{};
+			if (int error = Protocol::encodeResponse(binding, sample.slots, response)) return error;
+			if (int error = sendReply(channel, budget, [&] {
+				StandardSample last;
+				if (int error = inspect(last)) return error;
+				if (int error = sample.compare(last)) return error;
+				if (int error = parentStatus()) return error;
+				return SupervisorTransport::channelShutdownStatus(channel);
+			}, [&] { return sendSupervisorPacket(channel, &response, sizeof(response)); })) return error;
+			if (owned) {
+				if (int error = observer->resume(held)) return error;
+				*lastResumed = held;
+			}
+			return 0;
+		};
+
+		StandardSample admitted;
+		if (int error = respond(admit, admitted, nullptr)) return refuse(error);
+		if (mode != StandardMode::ObserveOnly) {
+			auto confirm = admit;
+			confirm.phase = dserver_exec_startup_confirm;
+			if (int error = awaitInput(channel, budget, [&] {
+				return receiveRequest(channel, _launcher, confirm);
+			})) return refuse(error);
+			if (int error = parentStatus()) return refuse(error);
+			if (repair) {
+				if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
+				if (int error = authority->take(admit, issued)) return refuse(error);
+			}
+			StandardSample installed;
+			if (int error = respond(confirm, installed, &admitted)) return refuse(error);
 		}
-		Protocol::Response response{};
-		if (int error = Protocol::encodeResponse(binding, sample.slots, response)) return error;
-		return sendReply(channel, budget, [&] {
-			StandardSample last;
-			if (int error = last.inspect(_child.fd(), _expected.nativeProcess)) return error;
-			if (int error = sample.compare(last)) return error;
-			if (int error = evidence.recheck()) return error;
-			return SupervisorTransport::channelShutdownStatus(channel);
-		}, [&] { return sendSupervisorPacket(channel, &response, sizeof(response)); });
-	};
-
-	StandardSample admitted;
-	if (int error = respond(admit, admitted, nullptr)) return retire(error);
-	if (mode != StandardMode::ObserveOnly) {
-		auto confirm = admit;
-		confirm.phase = dserver_exec_startup_confirm;
-		if (int error = awaitInput(channel, budget, [&] {
-			return receiveRequest(channel, _launcher, confirm);
-		})) return retire(error);
-		if (int error = evidence.recheck()) return retire(error);
-		if (repair) {
-			if (int error = serviceStatus(budget.checkpoint())) return retire(error);
-			if (int error = authority->take(admit, issued)) return retire(error);
-		}
-		StandardSample installed;
-		if (int error = respond(confirm, installed, &admitted)) return retire(error);
-	}
-	_last = admit;
-	return 0;
+		_last = admit;
+		return 0;
+	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }
 }
 }

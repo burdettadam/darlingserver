@@ -6,6 +6,8 @@
 #include <darlingserver/native-standard-snapshot.hpp>
 #include <darlingserver/supervisor-packet.hpp>
 #include <darlingserver/supervisor-standard-protocol.hpp>
+#include <darlingserver/native-exec-generation.hpp>
+#include <darlingserver/supervisor-memory-protocol.hpp>
 
 namespace DarlingServer {
 // A point-in-time observation for comparing with independent launch records.
@@ -28,6 +30,15 @@ struct SupervisorDescendants {
 class ExternalSupervisor final {
 public:
 	struct LaunchCaller { pid_t pid; FD lifetime, image; };
+	struct MemoryLaunch {
+		NativeExecGenerationObserver::CaptureIdentity identity;
+		FD verifiedInitialImage;
+		// Fixed service-supplied descriptor validator, e.g. the existing
+		// mldr_initial_image_validate. Bounded, nonthrowing, negative errno.
+		// It validates shape only. The launch owner selects authorized bytes
+		// before launch and delivers an alias of this same snapshot to mldr.
+		int (*validateInitialImage)(int) = nullptr;
+	};
 private:
 	std::optional<LaunchCaller> _caller;
 	int callerFd() const { return _caller ? _caller->lifetime.fd() : -1; }
@@ -38,6 +49,17 @@ private:
 	FD _parent, _child, _serverImage, _initialLoader, _initial, _replacement;
 	static int pinLoader(FD source, FD& target);
 	const int _loaderStatus;
+	// Immutable after construction; retained through terminal response cleanup.
+	std::optional<MemoryLaunch> _memoryLaunch;
+	const int _memoryLaunchStatus;
+	std::shared_ptr<const void> _memoryObserverSession;
+	uint64_t _memorySequence = 0, _nativeMemoryEvent = 0;
+	static int prepareMemoryLaunch(std::optional<MemoryLaunch>& launch);
+	int memorySourceStatus() const;
+	NativeExecGenerationObserver::LaunchBinding memoryBinding() const;
+	int respondMemory(bool initial, NativeExecGenerationObserver& observer,
+		const NativeExecGenerationObserver::Generation& held, SupervisorCaptureBinding& output,
+		const NativeWorkContext& context);
 	bool _spent = false;
 	std::optional<uint64_t> _initialIdentity;
 	SupervisorStandardProtocol::Binding _last{};
@@ -56,11 +78,13 @@ public:
 	static int prepareLaunch(const decltype(SupervisorEnrollment::manifest)& verifiedManifest,
 		pid_t caller, int callerPin, int callerImage, ucred launcher, FD launcherPin,
 		pid_t child, FD childPin, FD serverImage, std::optional<ExternalSupervisor>& session,
-		FD initialLoader);
+		FD initialLoader, std::optional<MemoryLaunch> memoryLaunch = {});
 	ExternalSupervisor(ucred launcher, SupervisorEnrollment expected, FD parent, FD child, FD serverImage,
-		std::optional<LaunchCaller> caller = std::nullopt, FD initialLoader = {}):
+		std::optional<LaunchCaller> caller = std::nullopt, FD initialLoader = {},
+		std::optional<MemoryLaunch> memoryLaunch = {}):
 		_caller(std::move(caller)), _launcher(launcher), _expected(expected), _parent(std::move(parent)), _child(std::move(child)),
-		_serverImage(std::move(serverImage)), _loaderStatus(pinLoader(std::move(initialLoader), _initialLoader)) {}
+		_serverImage(std::move(serverImage)), _loaderStatus(pinLoader(std::move(initialLoader), _initialLoader)),
+		_memoryLaunch(std::move(memoryLaunch)), _memoryLaunchStatus(prepareMemoryLaunch(_memoryLaunch)) {}
 	ExternalSupervisor(const ExternalSupervisor&) = delete;
 	ExternalSupervisor& operator=(const ExternalSupervisor&) = delete;
 	int status() const;
@@ -79,6 +103,20 @@ public:
 	// For a service worker starting immediately after enrollment. Await
 	// readiness and receive under one deadline, with the same reply rules.
 	int awaitInitialRequest(SupervisorCaptureBinding& output, const NativeWorkContext& context = {});
+	// Ordinary paired capture only. The independent launch owner supplies the
+	// complete MemoryLaunch before enrollment. After the launcher has finished
+	// enrollment and startup resource validation, the sole worker creates this
+	// observer while still holding the independent private pre-exec gate.
+	// Failure after seize retains the existing explicit drain/worker-exit duty.
+	int prepareMemoryObserver(std::unique_ptr<NativeExecGenerationObserver>& output);
+	// These operations keep the exact native reservation held through sending.
+	// They never resume, select an image, or activate guest credentials.
+	int respondInitialMemory(NativeExecGenerationObserver& observer,
+		const NativeExecGenerationObserver::Generation& held, SupervisorCaptureBinding& output,
+		const NativeWorkContext& context = {});
+	int respondReplacementMemory(NativeExecGenerationObserver& observer,
+		const NativeExecGenerationObserver::Generation& held, SupervisorCaptureBinding& output,
+		const NativeWorkContext& context = {});
 	// The launch record selects this mode before the first request. An
 	// observation never retains endpoints beyond its reply. Preservation
 	// pairs Admit and Confirm on one bounded service worker.
@@ -94,7 +132,17 @@ public:
 	};
 	int respondStandards(SupervisorStandardProtocol::Binding admit, StandardMode mode,
 		const NativeWorkContext& context = {}, IssuedStandards* authority = nullptr);
+	// The sole observer worker drives separate holds around Admit and Confirm.
+	// It resumes after each successful phase so the loader can install slots
+	// between them. Input/output is the exact last successfully resumed ticket.
+	int respondStandardsWithObserver(NativeExecGenerationObserver& observer,
+		NativeExecGenerationObserver::Generation& lastResumed, SupervisorStandardProtocol::Binding admit,
+		StandardMode mode, const NativeWorkContext& context = {}, IssuedStandards* authority = nullptr);
 	int initial() const { return _initial.fd(); }
 	int replacement() const { return _replacement.fd(); }
+private:
+	int respondStandardsOwned(SupervisorStandardProtocol::Binding admit, StandardMode mode,
+		const NativeWorkContext& context, IssuedStandards* authority,
+		NativeExecGenerationObserver* observer, NativeExecGenerationObserver::Generation* lastResumed);
 };
 }

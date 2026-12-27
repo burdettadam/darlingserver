@@ -8,16 +8,19 @@
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/socket.h>
 #include <limits>
 #include <optional>
 
 namespace DarlingServer {
+class ExternalSupervisor;
 // The launch owner must hold a private pre-exec gate until prepare succeeds.
 // This object owns wait/ptrace on one worker thread. No other reaper may
 // consume these events, including preinspection through seize. The trusted
 // gate/reap owner must prevent exit/reap/PID reuse during numeric seize.
 // It provides event evidence, never image authority.
 class NativeExecGenerationObserver final {
+    friend class ExternalSupervisor;
     struct Session {};
 public:
     // Independently selected by the launch owner before observing the child.
@@ -27,6 +30,13 @@ public:
         gid_t gid;
         std::vector<uint32_t> groups;
         FD userNamespace;
+    };
+    struct LaunchBinding {
+        int parentPin, childPin;
+        ucred launcher;
+        pid_t child;
+        const CaptureIdentity& identity;
+        int loader;
     };
     class Generation {
         friend class NativeExecGenerationObserver;
@@ -171,6 +181,20 @@ private:
         if (int error = NativeProcessIdentity::credentials(record, identity.uid, identity.gid, identity.groups)) return error;
         return NativeProcessIdentity::matchUserNamespace(directory, identity.userNamespace.fd());
     }
+    int captureDirectory(int expectedImage, char* buffer, size_t capacity, FD& output) const {
+        std::string_view self;
+        if (int error = NativeProc::readRecord("/proc/self/status", buffer, capacity, self)) return error;
+        if (int error = ExecNativeObservers::procNamespace(self, getpid())) return error;
+        char path[64];
+        const int size = snprintf(path, sizeof(path), "/proc/%d", _child.pid);
+        if (size <= 0 || static_cast<size_t>(size) >= sizeof(path)) return -EOVERFLOW;
+        FD directory(open(path, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (directory.fd() < 0) return -errno;
+        if (int error = imageStatus(expectedImage, directory.fd())) return error;
+        if (int error = captureIdentityStatus(directory.fd(), buffer, capacity)) return error;
+        output = std::move(directory);
+        return 0;
+    }
 public:
     NativeExecGenerationObserver(const NativeExecGenerationObserver&) = delete;
     NativeExecGenerationObserver& operator=(const NativeExecGenerationObserver&) = delete;
@@ -297,6 +321,39 @@ public:
         _lastResumed = _holdVersion;
         return 0;
     }
+    // Bind an already held reservation to an enclosing service's independent
+    // record. This is not a tracer-number exception to generic inspection.
+    int validateHeldForLaunch(const Generation& generation, const LaunchBinding& launch) const {
+        if (!ownerThread()) return -EPERM;
+        if (_retired || !_attached) return -EPIPE;
+        if (!heldGeneration(generation)) return -ESTALE;
+        if (!_captureIdentity || launch.child != _child.pid) return -ESTALE;
+        const auto& recorded = *_captureIdentity;
+        const auto& selected = launch.identity;
+        if (recorded.uid != selected.uid || recorded.gid != selected.gid || recorded.groups != selected.groups ||
+                launch.launcher.uid != selected.uid || launch.launcher.gid != selected.gid) return -ESTALE;
+        if (int error = ExecNativeObservers::matchProcessPins(_parent.fd(), launch.parentPin, launch.launcher.pid)) return error;
+        if (int error = ExecNativeObservers::matchProcessPins(_child.lifetime.fd(), launch.childPin, launch.child)) return error;
+        if (int error = ExecNativeObservers::Detail::inspectTask(launch.parentPin, launch.launcher.pid, 0,
+                ExecNativeObservers::ThreadPolicy::Server)) return error;
+        struct stat original{}, supplied{};
+        if (fstat(recorded.userNamespace.fd(), &original) || fstat(selected.userNamespace.fd(), &supplied)) return -errno;
+        if (original.st_dev != supplied.st_dev || original.st_ino != supplied.st_ino) return -ESTALE;
+        try {
+            constexpr size_t capacity = 1024 * 1024 + 1;
+            std::unique_ptr<char[]> buffer(new char[capacity]);
+            FD directory;
+            return captureDirectory(launch.loader, buffer.get(), capacity, directory);
+        } catch (const std::bad_alloc&) { return -ENOMEM; }
+    }
+    int validateIssuedPair(const Generation& generation, const MemoryPair& pair) const noexcept {
+        if (!ownerThread()) return -EPERM;
+        if (_retired || !_attached) return -EPIPE;
+        if (!heldGeneration(generation) || _capturedEvent != _event ||
+                pair._generation._session != _session || pair._generation._event != _event ||
+                pair._generation._hold != _holdVersion || pair.writer() < 3 || pair.reader() < 3) return -ESTALE;
+        return 0;
+    }
     // Acquire while this worker holds the exact event reservation. This is
     // not a launch/image grant. Guest sequences are not native generations.
     // Reholding an event must not mint another pair for the same image.
@@ -315,16 +372,8 @@ public:
             if (int error = NativeImageMemory::nonforcingPolicy()) return fail({error});
             constexpr size_t capacity = 1024 * 1024 + 1;
             std::unique_ptr<char[]> buffer(new char[capacity]);
-            std::string_view self;
-            if (int error = NativeProc::readRecord("/proc/self/status", buffer.get(), capacity, self)) return fail({error});
-            if (int error = ExecNativeObservers::procNamespace(self, getpid())) return fail({error});
-            char path[64];
-            const int size = snprintf(path, sizeof(path), "/proc/%d", _child.pid);
-            if (size <= 0 || static_cast<size_t>(size) >= sizeof(path)) return fail({-EOVERFLOW});
-            FD directory(open(path, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-            if (directory.fd() < 0) return fail({-errno});
-            if (int error = imageStatus(expectedImage, directory.fd())) return fail({error});
-            if (int error = captureIdentityStatus(directory.fd(), buffer.get(), capacity)) return fail({error});
+            FD directory;
+            if (int error = captureDirectory(expectedImage, buffer.get(), capacity, directory)) return fail({error});
             MemoryPair candidate;
             candidate._writer = FD(openat(directory.fd(), "mem", O_WRONLY | O_NOFOLLOW | O_CLOEXEC));
             if (candidate.writer() < 0) return fail({-errno});
