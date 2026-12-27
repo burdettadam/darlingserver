@@ -8,6 +8,7 @@
 #include <darlingserver/exec-routing.hpp>
 #include <darlingserver/exec-publication.hpp>
 #include <darlingserver/exec-transaction.hpp>
+#include <darlingserver/supervisor-memory-protocol.hpp>
 #include <condition_variable>
 #include <chrono>
 #include <algorithm>
@@ -283,6 +284,7 @@ struct ExecStandardPlan {
 };
 class RetainedImageMemory {
 public:
+    const SupervisorMemoryMode _mode = SupervisorMemoryMode::WriteOnly;
     struct CaptureBinding {
         uint32_t format;
         int32_t nativeProcess;
@@ -292,6 +294,7 @@ public:
 };
 class ReplacementImageMemoryCapture {
 public:
+    const SupervisorMemoryMode _mode = SupervisorMemoryMode::WriteOnly;
     static inline thread_local unsigned calls = 0;
     static inline thread_local std::function<NativeWorkOutcome(const NativeWorkContext&)> duringCapture;
     int capture(const RetainedImageMemory::CaptureBinding&, int,
@@ -501,6 +504,7 @@ struct Process: std::enable_shared_from_this<Process> {
     bool _publicationAcceptedLocked() const;
     std::shared_ptr<Filesystem::ProcessState> _developmentFilesystem;
     std::shared_ptr<const RetainedImageMemory> _imageMemory;
+    SupervisorMemoryMode _memoryMode = SupervisorMemoryMode::WriteOnly;
     std::shared_ptr<ReplacementImageMemoryCapture> _replacementImageMemoryCapture;
     // Explicit metadata/admission seams let the actual selected checkout body
     // exercise lineage publication. They do not authenticate a guest image;
@@ -2333,7 +2337,7 @@ static void selectedReplacementPreflightRefusals() {
     ImageFiles files;
     // Stub only the selected authority status, never a successful replacement
     // or credential commit. Run the real beginExecReplacement refusal paths.
-    for (unsigned row = 0; row != 10; ++row) {
+    for (unsigned row = 0; row != 11; ++row) {
         Fixture fixture;
         auto prepared = selectedAccountingPreparation(fixture, files.first.fd());
         Process::ExecAttemptID attempt = 0;
@@ -2362,6 +2366,7 @@ static void selectedReplacementPreflightRefusals() {
             if (row == 7) process._pidfd = otherLifetime;
             if (row == 8) process.selectedStartupFilesystem = false;
             if (row == 9) prepared->session = process._developmentFilesystem = otherSession;
+            if (row == 10) process._memoryMode = SupervisorMemoryMode::IndependentReadWrite;
         };
         if (row >= 5) allocationObserver = &revoke;
         int result = activate(process, process.eternalID(), attempt, true, architecture, files.first.fd());
