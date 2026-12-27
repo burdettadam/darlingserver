@@ -1003,10 +1003,19 @@ void DarlingServer::Server::start() {
 				// we allow the loop to go back to the top and try to send some messages
 				// (if _canWrite is true, the eventfd will be reset; otherwise, there's no point in resetting it)
 			} else if (event->data.ptr == &_startupFilesystem._initialProcessFD) {
-				// Once attached, ordinary process teardown owns this event.
-				// Otherwise the launcher can stop waiting for shellspawn.
+				// This is PID 1 in a private PID namespace. Its exit ends the
+				// instance even if check-in consumed the startup resources
+				// before the loader failed. Reap only the pinned direct child.
 				if (event->events & (EPOLLIN | EPOLLHUP)) {
-					if (auto pending = _startupFilesystem.takeInitialResources()) _exit(EX_OSERR);
+					auto pending = _startupFilesystem.takeInitialResources();
+					siginfo_t info{};
+					int result;
+					do {
+						result = waitid(P_PIDFD, _startupFilesystem._initialProcessFD.fd(), &info, WEXITED | WNOHANG);
+					} while (result < 0 && errno == EINTR);
+					if (pending || result < 0 || info.si_pid != _startupFilesystem._initialProcess)
+						_exit(EX_OSERR);
+					_exit(info.si_code == CLD_EXITED ? info.si_status : EXIT_FAILURE);
 				}
 			} else if (event->data.ptr == &_timerFD) {
 				std::unique_lock lock(_timerLock);
