@@ -805,15 +805,15 @@ int StartupComposefsChild::prepareNullDevice() {
 	return 0;
 }
 
-int StartupComposefsChild::prepareExecutionSupervisor(const StartupComposefsGeneration& generation) {
+int StartupComposefsChild::prepareExecutionSupervisor(const StartupComposefsGeneration& generation, SupervisorMemoryMode mode) {
 	if (_pidfd < 0) return -ENOENT;
 	const Filesystem::ComposefsGeneration* image = nullptr;
 	int error = generation.get(image);
 	if (error || !image) { retire(); return error ? error : -ENODATA; }
-	return enrollSupervisor(image->manifestDigest());
+	return enrollSupervisor(image->manifestDigest(), mode);
 }
 
-int StartupComposefsChild::prepareExecutionSupervisor(const StartupProtectedGeneration& generation) {
+int StartupComposefsChild::prepareExecutionSupervisor(const StartupProtectedGeneration& generation, SupervisorMemoryMode mode) {
 	if (_pidfd < 0) return -ENOENT;
 	const Filesystem::ProtectedGeneration* image = nullptr;
 	int error = generation.get(image);
@@ -822,13 +822,14 @@ int StartupComposefsChild::prepareExecutionSupervisor(const StartupProtectedGene
 	if (!error) error = image->observeRetained();
 	if (error) { retire(); return error; }
 	const auto manifest = image->manifestDigest();
-	if (int result = enrollSupervisor(manifest)) return result;
+	if (int result = enrollSupervisor(manifest, mode)) return result;
 	_legacyEnrollment = manifest;
 	return 0;
 }
 
-int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGeneration& manifest) {
+int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGeneration& manifest, SupervisorMemoryMode mode) {
 	auto refuse = [&](int error) { retire(); return error; };
+	if (mode != SupervisorMemoryMode::WriteOnly && mode != SupervisorMemoryMode::IndependentReadWrite) return refuse(-EINVAL);
 	if (_imageMemoryCapture || _replacementImageMemoryCapture) return refuse(-EBUSY);
 	if (!_nullDevice) return refuse(-ENODATA);
 	if (int error = startupResourceStatus(_pidfd)) return refuse(error);
@@ -853,7 +854,7 @@ int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGenerat
 	FD initial, replacement;
 	if (int error = SupervisorTransport::enroll(control.fd(), peer,
 		{4, _process, manifest}, _pidfd, initial, replacement)) return refuse(error);
-	if (int error = prepareImageMemory(std::move(initial), peer)) return error;
+	if (int error = prepareImageMemory(std::move(initial), peer, mode)) return error;
 	return prepareReplacementImageMemory(std::move(replacement), peer, true, true);
 }
 

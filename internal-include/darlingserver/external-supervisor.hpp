@@ -135,14 +135,20 @@ public:
 	// The sole observer worker drives separate holds around Admit and Confirm.
 	// It resumes after each successful phase so the loader can install slots
 	// between them. Input/output is the exact last successfully resumed ticket.
+	// A nonnull heldConfirmation requests ownership of the successful Confirm
+	// hold instead: lastResumed remains at Admit and the caller must resume or
+	// explicitly transfer the hold after ending this response session. This
+	// output must not alias lastResumed and is invalid for ObserveOnly.
 	int respondStandardsWithObserver(NativeExecGenerationObserver& observer,
 		NativeExecGenerationObserver::Generation& lastResumed, SupervisorStandardProtocol::Binding admit,
-		StandardMode mode, const NativeWorkContext& context = {}, IssuedStandards* authority = nullptr);
+		StandardMode mode, const NativeWorkContext& context = {}, IssuedStandards* authority = nullptr,
+		NativeExecGenerationObserver::Generation* heldConfirmation = nullptr);
 	int initial() const { return _initial.fd(); }
 	int replacement() const { return _replacement.fd(); }
 private:
 	int respondStandardsOwned(SupervisorStandardProtocol::Binding admit, StandardMode mode,
 		const NativeWorkContext& context, IssuedStandards* authority,
-		NativeExecGenerationObserver* observer, NativeExecGenerationObserver::Generation* lastResumed);
+		NativeExecGenerationObserver* observer, NativeExecGenerationObserver::Generation* lastResumed,
+		NativeExecGenerationObserver::Generation* heldConfirmation = nullptr);
 };
 }

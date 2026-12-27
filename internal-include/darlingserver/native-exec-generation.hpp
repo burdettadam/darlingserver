@@ -9,6 +9,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
+#include <sys/statvfs.h>
 #include <limits>
 #include <optional>
 
@@ -30,6 +31,9 @@ public:
         gid_t gid;
         std::vector<uint32_t> groups;
         FD userNamespace;
+        // Optional independently retained procfs view in this PID namespace.
+        // Never supplied by a capture request or inherited by the guest.
+        FD procRoot{};
     };
     struct LaunchBinding {
         int parentPin, childPin;
@@ -37,6 +41,20 @@ public:
         pid_t child;
         const CaptureIdentity& identity;
         int loader;
+    };
+    struct ExecFailure {
+        uint64_t generation = 0;
+        uint32_t auditArch = 0;
+        uint64_t syscallNumber = 0;
+        int expectedErrno = 0, armStatus = 0, entryStatus = 0, exitStatus = 0;
+        unsigned stops = 0, entryIndex = 0, exitIndex = 0;
+        int64_t returnValue = 0;
+        bool isError = false, initialUnpairedExit = false;
+    };
+    struct HeldObservation {
+        uint64_t generation;
+        pid_t child, formerThread;
+        int waitStatus;
     };
     class Generation {
         friend class NativeExecGenerationObserver;
@@ -78,6 +96,9 @@ private:
     uint64_t _event = 0;
     uint64_t _holdVersion = 0, _lastResumed = 0;
     uint64_t _capturedEvent = 0;
+    uint64_t _failureEvent = 0;
+    int _heldStatus = 0;
+    pid_t _lastFormerThread = -1;
     NativeExecGenerationObserver(FD child, pid_t pid, FD parent, std::optional<CaptureIdentity> identity):
         _child{pid, std::move(child), false}, _parent(std::move(parent)),
         _ownerProcess(getpid()), _ownerThread(static_cast<pid_t>(syscall(SYS_gettid))),
@@ -153,10 +174,11 @@ private:
             if (poll(&lifetime, 1, budget.pollTimeoutMilliseconds()) < 0 && errno != EINTR) return {-errno};
         }
     }
-    NativeWorkOutcome publishHold(Generation& output) {
+    NativeWorkOutcome publishHold(Generation& output, int status) {
         if (_holdVersion == UINT64_MAX) return fail({-EOVERFLOW});
         ++_holdVersion;
         _held = true;
+        _heldStatus = status;
         output = Generation(_session, _event, _holdVersion);
         return {};
     }
@@ -182,13 +204,18 @@ private:
         return NativeProcessIdentity::matchUserNamespace(directory, identity.userNamespace.fd());
     }
     int captureDirectory(int expectedImage, char* buffer, size_t capacity, FD& output) const {
+        const int root = _captureIdentity->procRoot.fd();
         std::string_view self;
-        if (int error = NativeProc::readRecord("/proc/self/status", buffer, capacity, self)) return error;
+        if (root >= 0) {
+            if (int error = validateProcRoot(root)) return error;
+        }
+        if (int error = NativeProc::readRecord(root >= 0 ? "self/status" : "/proc/self/status",
+                buffer, capacity, self, root >= 0 ? root : AT_FDCWD)) return error;
         if (int error = ExecNativeObservers::procNamespace(self, getpid())) return error;
         char path[64];
-        const int size = snprintf(path, sizeof(path), "/proc/%d", _child.pid);
+        const int size = snprintf(path, sizeof(path), root >= 0 ? "%d" : "/proc/%d", _child.pid);
         if (size <= 0 || static_cast<size_t>(size) >= sizeof(path)) return -EOVERFLOW;
-        FD directory(open(path, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        FD directory(openat(root >= 0 ? root : AT_FDCWD, path, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         if (directory.fd() < 0) return -errno;
         if (int error = imageStatus(expectedImage, directory.fd())) return error;
         if (int error = captureIdentityStatus(directory.fd(), buffer, capacity)) return error;
@@ -196,6 +223,34 @@ private:
         return 0;
     }
 public:
+    // Validate the service's optional procfs pin before acquiring any rights.
+    static int validateProcRoot(int root) {
+        struct statfs filesystem{};
+        struct stat object{};
+        if (fstatfs(root, &filesystem) || fstat(root, &object)) return -errno;
+        if (filesystem.f_type != PROC_SUPER_MAGIC || !S_ISDIR(object.st_mode) || object.st_ino != 1) return -EINVAL;
+        struct statvfs mount{};
+        if (fstatvfs(root, &mount)) return -errno;
+        if (mount.f_flag & ST_RDONLY) return -EROFS;
+        const int flags = fcntl(root, F_GETFD), status = fcntl(root, F_GETFL);
+        if (flags < 0 || status < 0) return -errno;
+        if (!(flags & FD_CLOEXEC) || (status & (O_PATH | O_DIRECTORY)) != (O_PATH | O_DIRECTORY)) return -EINVAL;
+        char buffer[8192]; std::string_view record;
+        if (int error = NativeProc::readRecord("self/status", buffer, sizeof(buffer), record, root)) return error;
+        return ExecNativeObservers::procNamespace(record, getpid());
+    }
+    static int matchProcRoots(int original, int supplied) noexcept {
+        // Distinct proc mounts can share a superblock and root inode. Keep
+        // the independently retained mount itself bound to this session.
+        struct statx first{}, second{};
+        constexpr auto flags = AT_EMPTY_PATH | AT_NO_AUTOMOUNT;
+        if (syscall(SYS_statx, original, "", flags, STATX_MNT_ID | STATX_INO, &first) ||
+                syscall(SYS_statx, supplied, "", flags, STATX_MNT_ID | STATX_INO, &second)) return -errno;
+        constexpr auto required = STATX_MNT_ID | STATX_INO;
+        if ((first.stx_mask & required) != required || (second.stx_mask & required) != required) return -EOPNOTSUPP;
+        return first.stx_mnt_id == second.stx_mnt_id && first.stx_ino == second.stx_ino &&
+            first.stx_dev_major == second.stx_dev_major && first.stx_dev_minor == second.stx_dev_minor ? 0 : -ESTALE;
+    }
     NativeExecGenerationObserver(const NativeExecGenerationObserver&) = delete;
     NativeExecGenerationObserver& operator=(const NativeExecGenerationObserver&) = delete;
     // Destruction requests termination only. The worker must explicitly
@@ -219,6 +274,10 @@ public:
             const int flags = fcntl(identity->userNamespace.fd(), F_GETFD);
             if (flags < 0) return -errno;
             if (!(flags & FD_CLOEXEC)) return -EINVAL;
+            if (identity->procRoot.fd() >= 0) {
+                if (int error = moveAboveStdio(identity->procRoot)) return error;
+                if (int error = validateProcRoot(identity->procRoot.fd())) return error;
+            }
         }
         if (int error = moveAboveStdio(childPin)) return error;
         if (int error = moveAboveStdio(parentPin)) return error;
@@ -234,7 +293,7 @@ public:
         std::unique_ptr<NativeExecGenerationObserver> owned;
         try { owned.reset(new NativeExecGenerationObserver(std::move(childPin), child, std::move(parentPin), std::move(identity))); }
         catch (const std::bad_alloc&) { return -ENOMEM; }
-        const unsigned long options = PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL |
+        const unsigned long options = PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL | PTRACE_O_TRACESYSGOOD |
             PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK;
         if (ptrace(PTRACE_SEIZE, child, nullptr, options) < 0) return -errno;
         owned->_attached = true;
@@ -269,8 +328,9 @@ public:
             if (int error = imageStatus(expectedImage)) return fail({error});
             if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
             if (_event == UINT64_MAX) return fail({-EOVERFLOW});
+            _lastFormerThread = static_cast<pid_t>(former);
             ++_event;
-            return publishHold(output);
+            return publishHold(output, status);
         }
     }
     // Reacquire a stop for the exact last resumed exec generation. The
@@ -304,7 +364,7 @@ public:
         _interruptPending = false;
         if (int error = imageStatus(expectedImage)) return fail({error});
         if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
-        return publishHold(output);
+        return publishHold(output, status);
     }
     int resume(const Generation& generation) noexcept {
         if (!ownerThread()) return -EPERM;
@@ -320,6 +380,136 @@ public:
         _stopped = false;
         _lastResumed = _holdVersion;
         return 0;
+    }
+    // Observe a bounded syscall-entry/exit pair after the owner has armed its
+    // causal gate while held. Metadata only; no syscall arguments are decoded.
+    // Success leaves the actual error-return stop held under a fresh ticket.
+    NativeWorkOutcome waitExecFailure(const NativeWorkContext& context, const Generation& held,
+            int expectedImage, int expectedErrno, ExecFailure& output, Generation& heldAfter) {
+        if (!ownerThread()) return {-EPERM};
+        if (_retired || !_attached) return {-EPIPE};
+        if (!heldGeneration(held)) return {-ESTALE};
+        if (expectedErrno <= 0 || expectedErrno > 4095) return {-EINVAL};
+        if (_failureEvent == _event) return {-EALREADY};
+#if !defined(__x86_64__)
+        return {-EOPNOTSUPP};
+#else
+        _failureEvent = _event;
+        try {
+            const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(5));
+            auto profileStatus = [&]() {
+                if (!_captureIdentity) return imageStatus(expectedImage);
+                constexpr size_t capacity = 1024 * 1024 + 1;
+                std::unique_ptr<char[]> buffer(new char[capacity]);
+                FD directory;
+                return captureDirectory(expectedImage, buffer.get(), capacity, directory);
+            };
+            if (int error = profileStatus()) return fail({error});
+            ExecFailure candidate;
+            candidate.generation = _event; candidate.expectedErrno = expectedErrno; candidate.armStatus = _heldStatus;
+            std::optional<uint64_t> pending;
+            bool synchronizing = true;
+            for (unsigned stops = 1; stops <= 128; ++stops) {
+                if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
+                if (int error = imageStatus(expectedImage)) return fail({error});
+                if (ptrace(PTRACE_SYSCALL, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
+                _held = false; _stopped = false;
+                int status = 0;
+                if (auto error = nextEvent(budget, status); !error.succeeded()) return fail(error);
+                if (WIFEXITED(status) || WIFSIGNALED(status)) {
+                    _child.terminal = true; return fail({-ESRCH});
+                }
+                _stopped = WIFSTOPPED(status);
+                const unsigned event = static_cast<unsigned>(status) >> 16;
+                if (int error = recordCreation(event)) return fail({error});
+                if (!_stopped || event || WSTOPSIG(status) != (SIGTRAP | 0x80)) return fail({-EPROTO});
+                __ptrace_syscall_info info{};
+                const long count = ptrace(PTRACE_GET_SYSCALL_INFO, _child.pid, sizeof(info), &info);
+                if (count < 0) return fail({-errno});
+                if (count < 8 || info.arch != 0xc000003e) return fail({-EPROTO});
+                candidate.stops = stops;
+                if (info.op == PTRACE_SYSCALL_INFO_ENTRY) {
+                    if (count < 80 || pending || info.entry.nr >= 0x40000000) return fail({-EPROTO});
+                    pending = info.entry.nr; synchronizing = false;
+                    if (*pending == SYS_execve || *pending == SYS_execveat) {
+                        if (candidate.entryIndex) return fail({-EPROTO});
+                        candidate.entryStatus = status; candidate.entryIndex = stops;
+                        candidate.syscallNumber = *pending; candidate.auditArch = info.arch;
+                    }
+                } else if (info.op == PTRACE_SYSCALL_INFO_EXIT) {
+                    if (count < 33 || info.exit.is_error > 1) return fail({-EPROTO});
+                    if (!pending) {
+                        if (!synchronizing) return fail({-EPROTO});
+                        synchronizing = false; candidate.initialUnpairedExit = true;
+                    } else {
+                        const auto number = *pending; pending.reset();
+                        if (number == SYS_execve || number == SYS_execveat) {
+                            if (!info.exit.is_error || info.exit.rval != -expectedErrno) return fail({-EPROTO});
+                            candidate.exitStatus = status; candidate.exitIndex = stops;
+                            candidate.returnValue = info.exit.rval; candidate.isError = true;
+                            if (int error = profileStatus()) return fail({error});
+                            if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
+                            if (auto error = publishHold(heldAfter, status); !error.succeeded()) return error;
+                            output = candidate; return {};
+                        }
+                    }
+                } else return fail({-EPROTO});
+            }
+            return fail({-E2BIG});
+        } catch (const std::bad_alloc&) { return fail({-ENOMEM}); }
+#endif
+    }
+    // Consume natural termination before the real parent can reap it. Unlike
+    // retirement, this never turns an already queued exit into a kill request.
+    NativeWorkOutcome waitExit(const NativeWorkContext& context, const Generation& resumed, int& output) {
+        if (!ownerThread()) return {-EPERM};
+        if (_retired || !_attached) return {-EPIPE};
+        if (_held || resumed._session != _session || resumed._event != _event ||
+                !resumed._event || resumed._hold != _lastResumed) return {-ESTALE};
+        try {
+            const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
+            int status = 0;
+            if (auto error = nextEvent(budget, status); !error.succeeded()) return fail(error);
+            if (!WIFEXITED(status) && !WIFSIGNALED(status)) {
+                _stopped = WIFSTOPPED(status);
+                if (int error = recordCreation(static_cast<unsigned>(status) >> 16)) return fail({error});
+                return fail({-EPROTO});
+            }
+            _child.terminal = true; _attached = false; _retired = true;
+            output = status; return {};
+        } catch (const std::bad_alloc&) { return fail({-ENOMEM}); }
+    }
+    int heldObservation(HeldObservation& output) const noexcept {
+        if (!ownerThread()) return -EPERM;
+        if (!_attached || _retired) return -EPIPE;
+        if (!_held || !_stopped || !_event || _lastFormerThread <= 0) return -ESTALE;
+        output = {_event, _child.pid, _lastFormerThread, _heldStatus};
+        return 0;
+    }
+    // Release an exact interrupt hold. The enclosing service must first end
+    // its response session and arrange explicit event/reap ownership transfer.
+    // This releases tracing; it does not establish terminal/drained cleanup.
+    NativeWorkOutcome detach(const NativeWorkContext& context, const Generation& held,
+            int expectedImage, int& observedWaitStatus) {
+        if (!ownerThread()) return {-EPERM};
+        if (_retired || !_attached) return {-EPIPE};
+        if (!heldGeneration(held)) return {-ESTALE};
+        if (!WIFSTOPPED(_heldStatus) || WSTOPSIG(_heldStatus) != SIGTRAP ||
+                (static_cast<unsigned>(_heldStatus) >> 16) != PTRACE_EVENT_STOP) return {-EPROTO};
+        try {
+            if (auto error = context.checkpoint(); !error.succeeded()) return fail(error);
+            if (_captureIdentity) {
+                constexpr size_t capacity = 1024 * 1024 + 1;
+                std::unique_ptr<char[]> buffer(new char[capacity]);
+                FD directory;
+                if (int error = captureDirectory(expectedImage, buffer.get(), capacity, directory)) return fail({error});
+            } else if (int error = imageStatus(expectedImage)) return fail({error});
+            if (auto error = context.checkpoint(); !error.succeeded()) return fail(error);
+            if (ptrace(PTRACE_DETACH, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
+            observedWaitStatus = _heldStatus;
+            _attached = false; _retired = true; _held = false; _stopped = false;
+            return {};
+        } catch (const std::bad_alloc&) { return fail({-ENOMEM}); }
     }
     // Bind an already held reservation to an enclosing service's independent
     // record. This is not a tracer-number exception to generic inspection.
@@ -339,6 +529,10 @@ public:
         struct stat original{}, supplied{};
         if (fstat(recorded.userNamespace.fd(), &original) || fstat(selected.userNamespace.fd(), &supplied)) return -errno;
         if (original.st_dev != supplied.st_dev || original.st_ino != supplied.st_ino) return -ESTALE;
+        if ((recorded.procRoot.fd() >= 0) != (selected.procRoot.fd() >= 0)) return -ESTALE;
+        if (recorded.procRoot.fd() >= 0) {
+            if (int error = matchProcRoots(recorded.procRoot.fd(), selected.procRoot.fd())) return error;
+        }
         try {
             constexpr size_t capacity = 1024 * 1024 + 1;
             std::unique_ptr<char[]> buffer(new char[capacity]);
@@ -409,6 +603,7 @@ public:
     }
     NativeWorkOutcome retire(const NativeWorkContext& context = {}) {
         if (!ownerThread()) return {-EPERM};
+        if (!_attached) return {_child.terminal ? 0 : -EPIPE};
         beginRetirement();
         const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(5));
         for (;;) {

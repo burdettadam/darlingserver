@@ -2,6 +2,7 @@
 #include <darlingserver/native-exec-generation.hpp>
 #include <cassert>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <grp.h>
 #include <sys/prctl.h>
@@ -38,7 +39,7 @@ struct Child {
     FD release, input, output;
     explicit Child(const char* mode) {
         int start[2], finish[2], ready[2], report[2]{-1, -1};
-        const bool reporting = !strcmp(mode, "--capture-child");
+        const bool reporting = !strcmp(mode, "--capture-child") || !strcmp(mode, "--failed");
         if (reporting) assert(pipe2(report, O_CLOEXEC) == 0);
         assert(pipe2(start, O_CLOEXEC) == 0 && pipe2(finish, O_CLOEXEC) == 0 && pipe2(ready, O_CLOEXEC) == 0);
         pid = fork(); assert(pid >= 0);
@@ -77,6 +78,16 @@ int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--capture-child")) return captureChildMain();
     if (argc == 2 && !strcmp(argv[1], "--capture")) return captureTests();
     if (argc == 2) {
+        if (!strcmp(argv[1], "--failed")) {
+            assert(write(STDOUT_FILENO, "F", 1) == 1);
+            byte(STDIN_FILENO);
+            const std::string oversized(128 * 1024, 'x');
+            execl("/proc/self/exe", "/proc/self/exe", oversized.c_str(), nullptr);
+            assert(errno == E2BIG);
+            byte(STDIN_FILENO);
+            execl("/proc/self/exe", "/proc/self/exe", "--hold", nullptr);
+            return 125;
+        }
         if (!strcmp(argv[1], "--again")) {
             execl("/proc/self/exe", "/proc/self/exe", "--hold", nullptr);
             return 125;
@@ -94,10 +105,83 @@ int main(int argc, char** argv) {
     }
     assert(argc == 1);
     alarm(30);
+    {
+        FD regular(open("/proc/self/status", O_PATH | O_CLOEXEC));
+        FD task(open("/proc/self", O_PATH | O_DIRECTORY | O_CLOEXEC));
+        FD root(open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC));
+        FD rootAlias(fcntl(root.fd(), F_DUPFD_CLOEXEC, 3));
+        assert(regular.fd() >= 0 && task.fd() >= 0 && root.fd() >= 0 && rootAlias.fd() >= 0);
+        assert(Observer::validateProcRoot(-1) == -EBADF);
+        assert(Observer::validateProcRoot(regular.fd()) == -EINVAL);
+        assert(Observer::validateProcRoot(task.fd()) == -EINVAL);
+        assert(Observer::matchProcRoots(root.fd(), rootAlias.fd()) == 0);
+        assert(Observer::matchProcRoots(root.fd(), task.fd()) == -ESTALE);
+        struct statvfs flags{};
+        assert(fstatvfs(root.fd(), &flags) == 0);
+        assert(Observer::validateProcRoot(root.fd()) == ((flags.f_flag & ST_RDONLY) ? -EROFS : 0));
+        assert(fcntl(rootAlias.fd(), F_SETFD, 0) == 0);
+        assert(Observer::validateProcRoot(rootAlias.fd()) == ((flags.f_flag & ST_RDONLY) ? -EROFS : -EINVAL));
+    }
     assert(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
     FD executable(open("/proc/self/exe", O_PATH | O_CLOEXEC));
     assert(executable.fd() > 2);
     Observer::Generation retiredTicket;
+    {
+        Child child("--hold"); auto observer = observe(child); child.go();
+        Observer::Generation first, held;
+        assert(observer->waitExec({}, executable.fd(), first).succeeded());
+        Observer::HeldObservation observed{};
+        assert(observer->heldObservation(observed) == 0 && observed.generation == 1 &&
+            observed.child == child.pid && observed.formerThread == child.pid &&
+            (static_cast<unsigned>(observed.waitStatus) >> 16) == PTRACE_EVENT_EXEC);
+        assert(observer->resume(first) == 0 && observer->hold({}, first, executable.fd(), held).succeeded());
+        assert(observer->heldObservation(observed) == 0 &&
+            (static_cast<unsigned>(observed.waitStatus) >> 16) == PTRACE_EVENT_STOP);
+        int status = -1; NativeWorkOutcome wrongWorker;
+        std::thread worker([&] { wrongWorker = observer->detach({}, held, executable.fd(), status); });
+        worker.join(); assert(wrongWorker.error == -EPERM && status == -1);
+        assert(observer->detach({}, first, executable.fd(), status).error == -ESTALE && status == -1);
+        assert(observer->detach({}, held, executable.fd(), status).succeeded() && status == observed.waitStatus);
+        assert(observer->retire().error == -EPIPE && processLifetimeStatus(pin(child.pid).fd()) == 0);
+        child.input = FD();
+        assert(waitpid(child.pid, &status, 0) == child.pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    {
+        Child child("--failed"); auto observer = observe(child); child.go();
+        Observer::Generation first, held, after, replacement;
+        assert(observer->waitExec({}, executable.fd(), first).succeeded());
+        assert(observer->resume(first) == 0);
+        byte(child.output.fd());
+        assert(observer->hold({}, first, executable.fd(), held).succeeded());
+        Observer::ExecFailure result;
+        NativeWorkOutcome wrongWorker;
+        std::thread worker([&] { wrongWorker = observer->waitExecFailure({}, held, executable.fd(), E2BIG, result, after); });
+        worker.join(); assert(wrongWorker.error == -EPERM && result.stops == 0);
+        assert(observer->waitExecFailure({}, first, executable.fd(), E2BIG, result, after).error == -ESTALE);
+        assert(write(child.input.fd(), "F", 1) == 1);
+        assert(observer->waitExecFailure({}, held, executable.fd(), E2BIG, result, after).succeeded());
+        assert(result.generation == 1 && result.syscallNumber == SYS_execve && result.isError &&
+            result.returnValue == -E2BIG && result.entryIndex < result.exitIndex && result.stops <= 128);
+        assert(observer->waitExecFailure({}, after, executable.fd(), E2BIG, result, held).error == -EALREADY);
+        assert(observer->resume(after) == 0);
+        assert(write(child.input.fd(), "E", 1) == 1);
+        assert(observer->waitExec({}, executable.fd(), replacement).succeeded());
+        assert(observer->resume(replacement) == 0);
+        child.input = FD(); int status = -1;
+        assert(observer->waitExit({}, replacement, status).succeeded());
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0 && observer->retire().succeeded());
+    }
+    {
+        Child child("--failed"); auto observer = observe(child); child.go();
+        Observer::Generation first, held, after;
+        assert(observer->waitExec({}, executable.fd(), first).succeeded());
+        assert(observer->resume(first) == 0 && observer->hold({}, first, executable.fd(), held).succeeded());
+        Observer::ExecFailure result; result.returnValue = 77;
+        auto outcome = observer->waitExecFailure(NativeWorkContext([] { return true; }), held,
+            executable.fd(), E2BIG, result, after);
+        assert(outcome.stop == NativeWorkStop::Cancelled && result.returnValue == 77);
+        assert(observer->retire().succeeded());
+    }
     {
         Child child("--hold"); auto observer = observe(child); child.go();
         Observer::Generation initial, held, next;

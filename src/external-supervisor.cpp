@@ -81,6 +81,10 @@ int ExternalSupervisor::prepareMemoryLaunch(std::optional<MemoryLaunch>& launch)
 	struct statfs filesystem{};
 	if (fstatfs(identity.userNamespace.fd(), &filesystem)) return -errno;
 	if (filesystem.f_type != NSFS_MAGIC) return -EINVAL;
+	if (identity.procRoot.fd() >= 0) {
+		if (int error = NativeExecGenerationObserver::validateProcRoot(identity.procRoot.fd())) return error;
+		if (int error = moveAboveStdio(launch->identity.procRoot)) return error;
+	}
 	if (int error = moveAboveStdio(launch->identity.userNamespace)) return error;
 	if (int error = moveAboveStdio(launch->verifiedInitialImage)) return error;
 	const int status = launch->validateInitialImage(launch->verifiedInitialImage.fd());
@@ -91,6 +95,8 @@ int ExternalSupervisor::memorySourceStatus() const {
 	if (!_memoryLaunch) return -EOPNOTSUPP;
 	if (_memoryLaunchStatus) return _memoryLaunchStatus;
 	if (_initialLoader.fd() < 0) return -EBADF;
+	if (_memoryLaunch->identity.procRoot.fd() >= 0)
+		if (int error = NativeExecGenerationObserver::validateProcRoot(_memoryLaunch->identity.procRoot.fd())) return error;
 	const int flags = fcntl(_memoryLaunch->verifiedInitialImage.fd(), F_GETFD);
 	if (flags < 0) return -errno;
 	if (!(flags & FD_CLOEXEC)) return -EINVAL;
@@ -118,8 +124,13 @@ int ExternalSupervisor::prepareMemoryObserver(std::unique_ptr<NativeExecGenerati
 		if (child.fd() < 0) return retire(-errno);
 		FD user(fcntl(selected.userNamespace.fd(), F_DUPFD_CLOEXEC, 3));
 		if (user.fd() < 0) return retire(-errno);
+		FD proc;
+		if (selected.procRoot.fd() >= 0) {
+			proc = FD(fcntl(selected.procRoot.fd(), F_DUPFD_CLOEXEC, 3));
+			if (proc.fd() < 0) return retire(-errno);
+		}
 		NativeExecGenerationObserver::CaptureIdentity profile{
-			selected.uid, selected.gid, selected.groups, std::move(user)};
+			selected.uid, selected.gid, selected.groups, std::move(user), std::move(proc)};
 		if (int error = NativeExecGenerationObserver::prepare(std::move(child), _expected.nativeProcess,
 			std::move(parent), _launcher.pid, output, std::move(profile))) return retire(error);
 		_memoryObserverSession = output->_session;
@@ -563,15 +574,19 @@ int ExternalSupervisor::respondStandards(const Protocol::Binding admit, Standard
 
 int ExternalSupervisor::respondStandardsWithObserver(NativeExecGenerationObserver& observer,
 	NativeExecGenerationObserver::Generation& lastResumed, Protocol::Binding admit, StandardMode mode,
-	const NativeWorkContext& context, IssuedStandards* authority) {
-	return respondStandardsOwned(admit, mode, context, authority, &observer, &lastResumed);
+	const NativeWorkContext& context, IssuedStandards* authority,
+	NativeExecGenerationObserver::Generation* heldConfirmation) {
+	return respondStandardsOwned(admit, mode, context, authority, &observer, &lastResumed, heldConfirmation);
 }
 
 int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, StandardMode mode,
 	const NativeWorkContext& context, IssuedStandards* authority,
-	NativeExecGenerationObserver* observer, NativeExecGenerationObserver::Generation* lastResumed) {
+	NativeExecGenerationObserver* observer, NativeExecGenerationObserver::Generation* lastResumed,
+	NativeExecGenerationObserver::Generation* heldConfirmation) {
 	const bool owned = observer && lastResumed;
 	if (owned && !observer->ownerThread()) return -EPERM;
+	if (heldConfirmation && (!owned || heldConfirmation == lastResumed || mode == StandardMode::ObserveOnly))
+		return -EINVAL;
 	if (owned && (!_memoryLaunch || !_memoryObserverSession || _memoryObserverSession != observer->_session))
 		return retire(-ESTALE);
 	if (!owned && _memoryLaunch) return retire(-EOPNOTSUPP);
@@ -643,6 +658,10 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 				return SupervisorTransport::channelShutdownStatus(channel);
 			}, [&] { return sendSupervisorPacket(channel, &response, sizeof(response)); })) return error;
 			if (owned) {
+				if (heldConfirmation && binding.phase == dserver_exec_startup_confirm) {
+					*heldConfirmation = held;
+					return 0;
+				}
 				if (int error = observer->resume(held)) return error;
 				*lastResumed = held;
 			}

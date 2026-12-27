@@ -76,7 +76,8 @@ class StartupComposefsChild {
 	int legacyHandoffStatus(const Filesystem::ProtectedGeneration* image) const noexcept;
 	static int legacyChannelStatus(pid_t process, InitialImageMemoryCapture& initial,
 		ReplacementImageMemoryCapture& replacement);
-	int enrollSupervisor(const Filesystem::DeclarationGeneration& manifest);
+	int enrollSupervisor(const Filesystem::DeclarationGeneration& manifest,
+		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly);
 	friend class StartupComposefsCoordinator;
 	friend class StartupFilesystem;
 public:
@@ -99,8 +100,10 @@ public:
 	int prepareNullDevice();
 	// Connect only to the fixed protected native endpoint after dropping
 	// native IDs. Missing or invalid supervision retires the waiting child.
-	int prepareExecutionSupervisor(const StartupComposefsGeneration& generation);
-	int prepareExecutionSupervisor(const StartupProtectedGeneration& generation);
+	int prepareExecutionSupervisor(const StartupComposefsGeneration& generation,
+		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly);
+	int prepareExecutionSupervisor(const StartupProtectedGeneration& generation,
+		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly);
 	// Configure one post-loader capture by the already trusted native startup
 	// supervisor. The channel is consumed on every path. This neither accepts
 	// a memory descriptor nor captures the child's pre-exec address space.
