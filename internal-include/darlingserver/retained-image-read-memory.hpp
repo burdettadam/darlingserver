@@ -17,6 +17,7 @@ class RetainedImageReadMemoryFixture;
 // of image provenance. Production installation requires a reviewed capture.
 class RetainedImageReadMemory final {
     friend class RetainedImageReadMemoryFixture;
+    friend class RetainedImageMemory;
     FD _memory, _supervisor;
     const SupervisorCaptureBinding _binding;
     RetainedImageReadMemory(FD memory, FD supervisor, SupervisorCaptureBinding binding):

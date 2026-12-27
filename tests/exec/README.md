@@ -1,5 +1,12 @@
 # Develop execution components on Linux
 
+The paired capture control exercises a distinct format-5 packet carrying
+separate write-only and read-only rights. One cached bundle retains both
+rights and their authenticated supervisor lifetime. The mode is fixed by
+the first trusted internal operation and cannot change on a later image.
+Legacy one-right capture and enrollment remain unchanged. Startup selection
+and Process routing do not opt into paired capture yet.
+
 The supervisor group includes a native exec-event owner with a separate
 pre-exec gate supplied by its caller. One worker owns ptrace and exact-child
 wait events. It validates the pinned executable at each exec stop and consumes

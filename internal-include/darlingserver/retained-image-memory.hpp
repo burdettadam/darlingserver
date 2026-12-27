@@ -3,6 +3,8 @@
 
 #include <darlingserver/utility.hpp>
 #include <darlingserver/capture-policy.hpp>
+#include <darlingserver/supervisor-memory-protocol.hpp>
+#include <darlingserver/retained-image-read-memory.hpp>
 #include <darlingserver/native-work.hpp>
 #include <darlingserver/supervisor-standard-observation.hpp>
 #include <cstddef>
@@ -39,16 +41,20 @@ private:
 	// The memory right and the authenticating socket peer have different
 	// lifetimes. Closing a channel does not revoke a live peer's receipt.
 	FD _memory;
+	const SupervisorMemoryMode _mode;
+	const std::shared_ptr<const RetainedImageReadMemory> _read;
 	const FD _supervisorLifetime;
 	const uint64_t _processIdentity;
 	const uint64_t _imageSequence;
-	RetainedImageMemory(FD memory, FD peer, uint64_t processIdentity, uint64_t imageSequence):
-		_memory(std::move(memory)), _supervisorLifetime(std::move(peer)),
+	RetainedImageMemory(FD memory, FD peer, uint64_t processIdentity, uint64_t imageSequence,
+		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly,
+		std::shared_ptr<const RetainedImageReadMemory> read = {}):
+		_memory(std::move(memory)), _mode(mode), _read(std::move(read)), _supervisorLifetime(std::move(peer)),
 		_processIdentity(processIdentity), _imageSequence(imageSequence) {}
 	int supervisorStatus() const noexcept;
 	bool matches(uint64_t processIdentity, uint64_t imageSequence) const noexcept {
 		return _memory.fd() >= 0 && _processIdentity == processIdentity && _imageSequence == imageSequence &&
-			supervisorStatus() == 0;
+			(_mode == SupervisorMemoryMode::WriteOnly || _read) && supervisorStatus() == 0;
 	}
 	// The caller retains this immutable, private source until the single native
 	// transfer returns. No automatic retry or numeric-PID reopening is allowed.
@@ -58,11 +64,13 @@ private:
 	using Image = std::shared_ptr<const RetainedImageMemory>;
 	static NativeWorkOutcome exchangeCaptureOnChannel(const NativeWorkContext& context,
 		int channel, const struct ucred& supervisor, const CaptureBinding& selected,
-		int lifetimeDescriptor, Image& output, bool& exchangeStarted);
+		int lifetimeDescriptor, Image& output, bool& exchangeStarted,
+		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly);
 
 	// Used only under the capture owner's timed mutex. Both kinds of capture
 	// share the same attempt, cancellation, replay and channel retirement rules.
 	struct CaptureState {
+		std::optional<SupervisorMemoryMode> configuredMode;
 		std::optional<CaptureBinding> binding;
 		std::weak_ptr<const RetainedImageMemory> image;
 		int error = 0;
@@ -71,7 +79,8 @@ private:
 		int channelError = 0;
 		NativeWorkOutcome capture(const NativeWorkContext& budget, FD& channel,
 			const struct ucred& supervisor, const CaptureBinding& selected,
-			int lifetimeDescriptor, Image& output);
+			int lifetimeDescriptor, Image& output,
+			SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly);
 	};
 	static NativeWorkOutcome exchangeStandardsOnChannel(const NativeWorkContext& context,
 		int channel, const struct ucred& supervisor,

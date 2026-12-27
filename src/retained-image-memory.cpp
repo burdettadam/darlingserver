@@ -97,19 +97,46 @@ int nonforcingMemoryPolicy() {
 
 NativeWorkOutcome RetainedImageMemory::exchangeCaptureOnChannel(const NativeWorkContext& context,
 	int channel, const struct ucred& supervisor, const CaptureBinding& selected,
-	int lifetimeDescriptor, Image& output, bool& exchangeStarted) {
+	int lifetimeDescriptor, Image& output, bool& exchangeStarted, SupervisorMemoryMode mode) {
+	exchangeStarted = false;
+	if (mode != SupervisorMemoryMode::WriteOnly && mode != SupervisorMemoryMode::IndependentReadWrite)
+		return {-EINVAL};
+	const bool paired = mode == SupervisorMemoryMode::IndependentReadWrite;
 	CaptureBinding received{};
+	SupervisorMemoryProtocol::Pair requestPair{}, responsePair{};
+	if (paired) {
+		if (int error = SupervisorMemoryProtocol::encode(selected, requestPair)) return {error};
+	}
 	SupervisorTransport::Reply reply;
-	if (auto outcome = SupervisorTransport::exchange(context, channel, supervisor, &selected, sizeof(selected),
-		&received, sizeof(received), 1, lifetimeDescriptor, reply, exchangeStarted); !outcome.succeeded())
+	if (auto outcome = SupervisorTransport::exchange(context, channel, supervisor,
+		paired ? static_cast<const void*>(&requestPair) : &selected, paired ? sizeof(requestPair) : sizeof(selected),
+		paired ? static_cast<void*>(&responsePair) : &received, paired ? sizeof(responsePair) : sizeof(received),
+		paired ? 2 : 1, lifetimeDescriptor, reply, exchangeStarted,
+		paired ? SupervisorTransport::ReplyKind::IndependentMemoryPair :
+			SupervisorTransport::ReplyKind::ExistingProtocol); !outcome.succeeded())
 		return outcome;
-	if (std::memcmp(&received, &selected, sizeof(selected))) return {-EPROTO};
+	if (paired) {
+		if (int error = SupervisorMemoryProtocol::decode(responsePair, requestPair)) return {error};
+	} else if (std::memcmp(&received, &selected, sizeof(selected))) return {-EPROTO};
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	if (int error = validateMemory(reply.first.fd())) return {error};
 	Image candidate;
 	try {
+		std::shared_ptr<const RetainedImageReadMemory> read;
+		if (paired) {
+			struct stat writeState{}, readState{};
+			if (fstat(reply.first.fd(), &writeState) || fstat(reply.second.fd(), &readState)) return {-errno};
+			// Necessary descriptor correlation only. Same-mm provenance still
+			// requires the issuer's continuously held generation reservation.
+			if (writeState.st_dev != readState.st_dev || writeState.st_ino != readState.st_ino) return {-ESTALE};
+			int duplicate;
+			do { duplicate = fcntl(reply.peer.fd(), F_DUPFD_CLOEXEC, 3); } while (duplicate < 0 && errno == EINTR);
+			if (duplicate < 0) return {-errno};
+			if (int error = RetainedImageReadMemory::prepare(std::move(reply.second), FD(duplicate), selected, read))
+				return {error};
+		}
 		candidate.reset(new RetainedImageMemory(std::move(reply.first), std::move(reply.peer),
-			selected.processIdentity, selected.imageSequence));
+			selected.processIdentity, selected.imageSequence, mode, std::move(read)));
 	} catch (const std::bad_alloc&) { return {-ENOMEM}; }
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	if (lifetimeDescriptor >= 0) {
@@ -122,12 +149,18 @@ NativeWorkOutcome RetainedImageMemory::exchangeCaptureOnChannel(const NativeWork
 
 NativeWorkOutcome RetainedImageMemory::CaptureState::capture(const NativeWorkContext& budget,
 	FD& channel, const struct ucred& supervisor, const CaptureBinding& selected,
-	int lifetimeDescriptor, Image& output) {
+	int lifetimeDescriptor, Image& output, SupervisorMemoryMode mode) {
+	if (mode != SupervisorMemoryMode::WriteOnly && mode != SupervisorMemoryMode::IndependentReadWrite)
+		return {-EINVAL};
+	if (configuredMode && *configuredMode != mode) return {-ESTALE};
+	if (!configuredMode) configuredMode = mode;
 	if (binding && selected.imageSequence <= binding->imageSequence) {
 		if (std::memcmp(&*binding, &selected, sizeof(selected))) return {-ESTALE};
 		if (error) return {error};
 		auto retained = image.lock();
 		if (!retained) return {-ESTALE};
+		if (retained->_mode != mode ||
+			(mode == SupervisorMemoryMode::IndependentReadWrite && !retained->_read)) return {-ESTALE};
 		if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
 		if (int failure = processLifetimeStatus(lifetimeDescriptor, MissingLifetime::InvalidDescriptor))
 			return {failure};
@@ -144,7 +177,7 @@ NativeWorkOutcome RetainedImageMemory::CaptureState::capture(const NativeWorkCon
 	bool started = false;
 	if (outcome.succeeded())
 		outcome = exchangeCaptureOnChannel(budget, channel.fd(), supervisor, selected,
-			lifetimeDescriptor, candidate, started);
+			lifetimeDescriptor, candidate, started, mode);
 	// A stop before any send preserves the channel and the preceding receipt.
 	// After an uncertain send a late reply cannot be reused for another image.
 	if (outcome.stop != NativeWorkStop::None && !started) return outcome;
