@@ -43,6 +43,7 @@
 #include <climits>
 #include <string>
 #include <sys/wait.h>
+#include <darlingserver/monitor.hpp>
 #include <sysexits.h>
 #include <grp.h>
 #include <vector>
@@ -1900,6 +1901,26 @@ int main(int argc, char** argv) {
 		server = new DarlingServer::Server(prefix, std::move(startupDirectories),
 			std::move(preparedGeneration), std::move(preparedComposefsGeneration),
 			protectedStartup ? &protectedStartupChild : nullptr);
+
+		// Rootless init is PID 1 of a private PID namespace. Once it exits
+		// there are no clients left, even if it died before checking in.
+		// Pin our direct child while it is still behind the ready pipe.
+		if (runMode == DarlingServer::RunMode::Mode::Rootless) {
+			using DarlingServer::Monitor;
+			auto init = std::make_shared<DarlingServer::FD>(syscall(SYS_pidfd_open, launchdGlobalPID, 0));
+			if (init->fd() >= 0) {
+				server->addMonitor(std::make_shared<Monitor>(init, Monitor::Event::Readable, false, true,
+					[launchdGlobalPID](std::shared_ptr<Monitor>, Monitor::Event) {
+						int status;
+						pid_t child;
+						do {
+							child = waitpid(launchdGlobalPID, &status, WNOHANG);
+						} while (child < 0 && errno == EINTR);
+						if (child == launchdGlobalPID)
+							_exit(WIFEXITED(status) ? WEXITSTATUS(status) : EXIT_FAILURE);
+					}));
+			}
+		}
 	} catch (...) {
 		protectedStartupChild.retire();
 		throw;
