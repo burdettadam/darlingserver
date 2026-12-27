@@ -1,5 +1,15 @@
 # Develop execution components on Linux
 
+The supervisor group includes a native exec-event owner with a separate
+pre-exec gate supplied by its caller. One worker owns ptrace and exact-child
+wait events. It validates the pinned executable at each exec stop and consumes
+each held generation once on resume. Creation events are refused and retired.
+Retirement must drain termination events before reporting success. Destruction
+only requests termination, so an uncertain retirement requires worker exit
+to apply the kernel's EXITKILL guarantee to any unknown tracees.
+These controls provide no launch authorization, memory acquisition or
+production observer exception.
+
 The capture group includes structural checks for the independent retained-image
 read component. Its private fixture factory accepts an already acquired
 read-only procfs descriptor. It provides no acquisition, launch authorization,
