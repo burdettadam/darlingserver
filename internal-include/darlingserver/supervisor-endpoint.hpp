@@ -62,9 +62,12 @@ inline int runtimeDirectory(FD& output) {
 		return 0;
 	};
 	if (int error = validate()) return error;
+	// RestrictSUIDSGID can make openat2 unavailable. Each literal is a
+	// single directory name, so O_NOFOLLOW covers the entire lookup.
+	// Never pass variable paths through this fixed directory walk.
 	for (const char* part : {"run", "darling"}) {
-		int next = NativePath::beneath(current.fd(), part, O_PATH, false);
-		if (next < 0) return next;
+		int next = openat(current.fd(), part, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (next < 0) return -errno;
 		current = FD(next);
 		if (int error = validate()) return error;
 	}
