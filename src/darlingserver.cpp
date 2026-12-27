@@ -566,7 +566,7 @@ static bool dropTookEffect(uid_t uid, gid_t gid) {
 	       dropIdsMatch(uid, gid, ruid, euid, suid, rgid, egid, sgid);
 };
 
-// one byte over the socket pair between the server and launchd's process says "ready"
+// The launcher pipe and the launchd socket pair use the same ready byte.
 static bool sendReadyByte(int fd) {
 	ssize_t ret;
 	do {
@@ -1653,7 +1653,8 @@ int main(int argc, char** argv) {
 	}
 
 	// Tell the parent we're ready
-	write(pipefd, ".", 1);
+	if (!sendReadyByte(pipefd))
+		exit(EX_OSERR);
 	close(pipefd);
 
 	setsid();
