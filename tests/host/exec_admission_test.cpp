@@ -298,7 +298,7 @@ static void supervisorExit(bool beforeReply, uint32_t captureFormat = 0) {
 	check(process._pidfd->fd() >= 0, "independent live guest pidfd");
 	if (captureFormat) {
 		FD channel(pair[0]), peer;
-		check(!SupervisorTransport::pinCaptureSupervisor(channel.fd(), peer), "pin memory supervisor");
+		check(!SupervisorTransport::pinChannelPeer(channel.fd(), peer), "pin memory supervisor");
 		process._imageMemory = RetainedImageMemoryFixture::image(
 			binding.processIdentity, binding.imageSequence, std::move(peer));
 		process._replacementImageMemoryCapture = RetainedImageMemoryFixture::capture(

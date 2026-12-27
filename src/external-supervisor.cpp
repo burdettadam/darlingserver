@@ -370,6 +370,13 @@ int ExternalSupervisor::enrollOnce(FD connection, const NativeWorkContext& conte
 	if (int error = checkServerImages()) return error;
 	int socket = connection.fd();
 	if (int error = validateCaptureChannel(socket, _launcher)) return error;
+	// The kernel identifies the connecting server independently of the
+	// enrollment packet. Compare against the retained launch pin before
+	// receiving rights. A connection never establishes a launch record.
+	FD peer;
+	if (int error = SupervisorTransport::pinChannelPeer(socket, peer)) return error;
+	if (int error = ExecNativeObservers::matchProcessPins(_parent.fd(), peer.fd(), _launcher.pid))
+		return error;
 	SupervisorEnrollment request{};
 	FD received, extra;
 	if (int error = awaitInput(socket, budget, [&] {

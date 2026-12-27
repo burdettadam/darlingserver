@@ -65,7 +65,7 @@ inline NativeWorkOutcome exchange(const NativeWorkContext& context,
 	FD peer;
 	// An inherited socket can remain writable after its supervisor exits.
 	// Watch the kernel peer during both memory and standard-slot exchanges.
-	if (int error = pinCaptureSupervisor(channel, peer)) return {error};
+	if (int error = pinChannelPeer(channel, peer)) return {error};
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	for (;;) {
 		if (auto outcome = waitCapture(context, channel, lifetimeDescriptor, peer.fd(), POLLOUT); !outcome.succeeded())

@@ -16,7 +16,7 @@ inline int prepareChannel(int channel, const struct ucred& supervisor) {
 
 // SO_PEERCRED and SCM_CREDENTIALS remain mandatory. Pin the actual peer of
 // this connected supervisor socket instead of reopening its numeric PID.
-inline int pinCaptureSupervisor(int channel, FD& output) {
+inline int pinChannelPeer(int channel, FD& output) {
 #ifdef SO_PEERPIDFD
 	int descriptor = -1;
 	socklen_t size = sizeof(descriptor);
@@ -65,7 +65,7 @@ inline int channelPairStatus(int initial, int replacement,
 	uint64_t sockets[3]{};
 	for (unsigned i = 0; i < count; ++i) {
 		if (int error = validateCaptureChannel(endpoints[i], supervisor)) return error;
-		if (int error = pinCaptureSupervisor(endpoints[i], peers[i])) return error;
+		if (int error = pinChannelPeer(endpoints[i], peers[i])) return error;
 		socklen_t length = sizeof(sockets[i]);
 		if (getsockopt(endpoints[i], SOL_SOCKET, SO_COOKIE, &sockets[i], &length)) return -errno;
 		if (length != sizeof(sockets[i])) return -EPROTO;
