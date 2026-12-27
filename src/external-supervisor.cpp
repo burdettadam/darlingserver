@@ -281,11 +281,11 @@ int SupervisorEndpoint::listenNative(gid_t group, FD& output) {
 }
 
 int SupervisorEndpoint::waitPending(int listener, int callerPin, NativeWorkContext::Clock::time_point deadline,
-	const NativeWorkContext& context) {
+	const NativeWorkContext& context, int childPin, int launcherPin) {
 	if (callerPin < 0) return -EBADF;
 	if (int error = listenerStatus(listener)) return error;
 	return serviceStatus(SupervisorTransport::waitCapture(context.withDeadline(deadline),
-		listener, callerPin, -1, POLLIN));
+		listener, childPin, launcherPin, POLLIN, callerPin));
 }
 
 // Readiness can lapse before a nonblocking accept or receive. Retry only
@@ -326,7 +326,9 @@ int ExternalSupervisor::enrollLaunch(int listener, std::optional<LaunchRecord>& 
 	const auto budget = context.withDeadline(deadline);
 	// Wait for the server to reach its post-drop enrollment point before
 	// comparing the recorded participants with the waiting processes.
-	if (int error = SupervisorEndpoint::waitPending(listener, record.caller.lifetime.fd(), deadline, budget))
+	if (record.childPin.fd() < 0 || record.launcherPin.fd() < 0) return -EBADF;
+	if (int error = SupervisorEndpoint::waitPending(listener, record.caller.lifetime.fd(), deadline, budget,
+		record.childPin.fd(), record.launcherPin.fd()))
 		return error;
 	if (int error = prepareLaunch(record.verifiedManifest, record.caller.pid, record.caller.lifetime.fd(),
 		record.caller.image.fd(), record.launcher, std::move(record.launcherPin), record.child,

@@ -112,11 +112,19 @@ int main(int argc, char** argv) {
 		receive(session->replacement(), 'r');
 		session.reset();
 		check(ExternalSupervisor::enrollLaunch(listener.fd(), pending, session) == -EALREADY);
+		// The CLI stays alive while the waiting child exits without a new
+		// connection. Its pidfd must interrupt the otherwise idle listener.
+		auto stopped = issue();
+		close(stop[1]);
+		pollfd exited{stopped->childPin.fd(), POLLIN, 0};
+		check(poll(&exited, 1, 2000) == 1 && (exited.revents & POLLIN));
+		auto limit = NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(1));
+		check(ExternalSupervisor::enrollLaunch(listener.fd(), stopped, session, limit) == -ESRCH);
+		check(!stopped && !session);
 		listener = {};
 		check(!unlinkat(directory.fd(), SupervisorEndpoint::socketName, 0) && !rmdir(path));
 		close(release[1]);
 		reap(caller);
-		close(stop[1]);
 		reap(record.server);
 		return 0;
 	}
