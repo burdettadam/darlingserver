@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/supervisor-endpoint.hpp>
+#include <darlingserver/startup-composefs-selection.hpp>
 #include <systemd/sd-daemon.h>
 #include <systemd/sd-event.h>
 #include <memory>
@@ -8,6 +9,39 @@
 using namespace DarlingServer;
 
 namespace {
+// The manager supplies a snapshot for the lifetime of this service. Parsing
+// it never replaces installedSelection's source and backing checks, nor does
+// it supply the identity of a caller or authorize a launch.
+int loadSelection(StartupComposefsSelection& selection) {
+	FD directory(open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
+	if (directory.fd() < 0) return -errno;
+	for (const char* name : {"run", "credentials", "darling-exec-supervisor.service"}) {
+		FD next(openat(directory.fd(), name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+		if (next.fd() < 0) return -errno;
+		struct stat info{};
+		if (fstat(next.fd(), &info)) return -errno;
+		if (info.st_uid || (info.st_mode & 0022)) return -EPERM;
+		directory = std::move(next);
+	}
+	FD input(openat(directory.fd(), "selection.json", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
+	if (input.fd() < 0) return -errno;
+	struct stat info{};
+	if (fstat(input.fd(), &info)) return -errno;
+	if (!S_ISREG(info.st_mode) || info.st_uid || (info.st_mode & 0022)) return -EPERM;
+	char buffer[StartupComposefsSelection::maxBytes + 1];
+	if (info.st_size <= 0 || info.st_size >= static_cast<off_t>(sizeof(buffer))) return -EINVAL;
+	size_t used = 0;
+	while (used < sizeof(buffer)) {
+		ssize_t count = read(input.fd(), buffer + used, sizeof(buffer) - used);
+		if (count < 0 && errno == EINTR) continue;
+		if (count < 0) return -errno;
+		if (!count) break;
+		used += count;
+	}
+	if (used != static_cast<size_t>(info.st_size)) return -ESTALE;
+	return StartupComposefsSelection::parse({buffer, used}, selection);
+}
+
 // Only the service owns the listening socket. A connection cannot establish
 // a launch record. Close unsolicited requests without receiving any rights.
 int unregistered(sd_event_source* source, int listener, uint32_t events, void*) {
@@ -31,6 +65,8 @@ int serve() {
 		group = groups[i];
 	}
 	if (!group) return -EINVAL;
+	StartupComposefsSelection selection;
+	if (int error = loadSelection(selection)) return error;
 	FD listener;
 	if (int error = SupervisorEndpoint::listenNative(group, listener)) return error;
 	sd_event* event = nullptr;

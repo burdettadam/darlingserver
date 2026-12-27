@@ -1,5 +1,6 @@
 [Unit]
 Description=Darling native execution supervisor
+RequiresMountsFor=/var/lib/darling/composefs
 
 [Service]
 Type=notify
@@ -7,6 +8,7 @@ ExecStart=/usr/libexec/darling-exec-supervisor
 User=root
 Group=root
 SupplementaryGroups=darling
+LoadCredential=selection.json:/var/lib/darling/composefs/selection.json
 RuntimeDirectory=darling
 RuntimeDirectoryMode=0755
 UMask=0077
