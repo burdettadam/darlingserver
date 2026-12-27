@@ -1,0 +1,25 @@
+[Unit]
+Description=Darling native execution supervisor
+
+[Service]
+Type=notify
+ExecStart=/usr/libexec/darling-exec-supervisor
+User=root
+Group=root
+SupplementaryGroups=darling
+RuntimeDirectory=darling
+RuntimeDirectoryMode=0755
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
