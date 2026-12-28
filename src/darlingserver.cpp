@@ -1365,6 +1365,8 @@ int main(int argc, char** argv) {
 	runMode = DarlingServer::RunMode::detect(originalUID, originalGID);
 	const bool composefsSelected = DARLING_COMPOSEFS_INSTALLATION_ROOT[0] != '\0';
 	const bool protectedStartup = composefsSelected || DarlingServer::ProtectedLegacy::selected;
+	const bool enrollmentRequired = (composefsSelected && DARLING_COMPOSEFS_EXEC_SUPERVISOR) ||
+		DarlingServer::ProtectedLegacy::enrollSupervisor;
 	if (protectedStartup && runMode != DarlingServer::RunMode::Mode::Root) {
 		fprintf(stderr, "The configured protected installation requires native Root mode\n");
 		exit(EX_OSERR);
@@ -1394,6 +1396,20 @@ int main(int argc, char** argv) {
 	const uid_t userUID = runningAsRoot() ? originalUID : getuid();
 	const gid_t userGID = runningAsRoot() ? originalGID : getgid();
 
+	// A supervised start keeps the launcher waiting through enrollment.
+	// Validate the inherited writer before setup can reuse a closed slot.
+	if (enrollmentRequired) {
+		struct stat info{};
+		int flags = fcntl(pipefd, F_GETFL);
+		if (flags < 0 || (flags & O_ACCMODE) != O_WRONLY ||
+			fstat(pipefd, &info) != 0 || !S_ISFIFO(info.st_mode))
+			exit(EX_OSERR);
+		// Keep it out of stdio and do not pass it to setup helpers.
+		int writer = fcntl(pipefd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+		if (writer < 0) exit(EX_OSERR);
+		close(pipefd);
+		pipefd = writer;
+	}
 	sanitizeProcessState(pipefd);
 
 	// the launcher starts us with the user's supplementary groups
@@ -1652,10 +1668,13 @@ int main(int argc, char** argv) {
 		}
 	}
 
-	// Tell the parent we're ready
-	if (!sendReadyByte(pipefd))
-		exit(EX_OSERR);
-	close(pipefd);
+	// The CLI publishes .init.pid after this byte. A supervised launch
+	// must first finish the drop and enroll its waiting child.
+	if (!enrollmentRequired) {
+		if (!sendReadyByte(pipefd))
+			exit(EX_OSERR);
+		close(pipefd);
+	}
 
 	setsid();
 
@@ -1691,6 +1710,7 @@ int main(int argc, char** argv) {
 		exit(1);
 	} else if (launchdGlobalPID == 0) {
 		// this is the child
+		if (enrollmentRequired) close(pipefd);
 		close(childWaitFDs[1]);
 
 		// Detach launchd into its own session + process group, so that any
@@ -1885,6 +1905,15 @@ int main(int argc, char** argv) {
 	// this is done only here, after launchd's process has been created, because an ignored
 	// SIGPIPE survives execve() and launchd (and every process it spawns) must start with the default.
 	signal(SIGPIPE, SIG_IGN);
+
+	if (enrollmentRequired) {
+		bool notified = sendReadyByte(pipefd);
+		close(pipefd);
+		if (!notified) {
+			protectedStartupChild.retire();
+			exit(EX_OSERR);
+		}
+	}
 
 #if DSERVER_ASAN
 	// set up a signal handler to print leak info
