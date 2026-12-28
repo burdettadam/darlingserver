@@ -90,18 +90,21 @@ int main(int argc, char** argv) {
 	auto callerPin = pin(caller), cli = image();
 	std::optional<ExternalSupervisor> session;
 	if (listener) {
-		auto issue = [&] {
-			return std::optional<ExternalSupervisor::LaunchRecord>({{1}, {caller, pin(caller), image()},
+		auto issue = [&](bool wrongChild = false) {
+			return ExternalSupervisor::LaunchAuthority({FD(fcntl(listener.fd(), F_DUPFD_CLOEXEC, 3)),
+				{1}, {caller, pin(caller), image()},
 				{record.server, getuid(), getgid()}, pin(record.server), record.child,
-				pin(record.child), image(), {}, {}});
+				pin(wrongChild ? record.server : record.child), image(), {}, {}});
 		};
 		auto cancelled = issue();
-		check(ExternalSupervisor::enrollLaunch(listener.fd(), cancelled, session,
+		check(cancelled.enroll(session,
 			NativeWorkContext([] { return true; })) == -ECANCELED);
 		check(!session && !cancelled);
-		check(ExternalSupervisor::enrollLaunch(listener.fd(), cancelled, session) == -EALREADY);
+		check(cancelled.enroll(session) == -EALREADY);
+		auto wrong = issue(true);
+		check(wrong.enroll(session) == -ESTALE && !wrong && !session);
 		auto pending = issue();
-		check(!ExternalSupervisor::enrollLaunch(listener.fd(), pending, session));
+		check(!pending.enroll(session));
 		check(session && !pending);
 		auto receive = [](int fd, char expected) {
 			pollfd event{fd, POLLIN, 0};
@@ -110,16 +113,18 @@ int main(int argc, char** argv) {
 		};
 		receive(session->initial(), 'i');
 		receive(session->replacement(), 'r');
+		auto stopped = issue();
+		check(stopped.enroll(session) == -EBUSY && stopped);
 		session.reset();
-		check(ExternalSupervisor::enrollLaunch(listener.fd(), pending, session) == -EALREADY);
+		check(pending.enroll(session) == -EALREADY);
 		// The CLI stays alive while the waiting child exits without a new
 		// connection. Its pidfd must interrupt the otherwise idle listener.
-		auto stopped = issue();
+		auto exitPin = pin(record.child);
 		close(stop[1]);
-		pollfd exited{stopped->childPin.fd(), POLLIN, 0};
+		pollfd exited{exitPin.fd(), POLLIN, 0};
 		check(poll(&exited, 1, 2000) == 1 && (exited.revents & POLLIN));
 		auto limit = NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(1));
-		check(ExternalSupervisor::enrollLaunch(listener.fd(), stopped, session, limit) == -ESRCH);
+		check(stopped.enroll(session, limit) == -ESRCH);
 		check(!stopped && !session);
 		listener = {};
 		check(!unlinkat(directory.fd(), SupervisorEndpoint::socketName, 0) && !rmdir(path));

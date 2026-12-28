@@ -316,17 +316,27 @@ int ExternalSupervisor::sendReply(int fd, const NativeWorkContext& budget, Valid
 	}
 }
 
-int ExternalSupervisor::enrollLaunch(int listener, std::optional<LaunchRecord>& pending,
+int ExternalSupervisor::LaunchAuthority::enroll(
 	std::optional<ExternalSupervisor>& session, const NativeWorkContext& context) {
 	if (session) return -EBUSY;
-	if (!pending) return -EALREADY;
-	auto record = std::move(*pending);
-	pending.reset();
+	if (!_pending) return -EALREADY;
+	auto record = std::move(*_pending);
+	_pending.reset();
+	const int listener = record.listener.fd();
 	const auto deadline = NativeWorkContext::Clock::now() + SupervisorTransport::timeout;
 	const auto budget = context.withDeadline(deadline);
-	// Wait for the server to reach its post-drop enrollment point before
-	// comparing the recorded participants with the waiting processes.
-	if (record.childPin.fd() < 0 || record.launcherPin.fd() < 0) return -EBADF;
+	if (int error = serviceStatus(budget.checkpoint())) return error;
+	// Reject stale or transposed pins before waiting. Defer the full image,
+	// parentage and observer checks until the server reaches enrollment.
+	auto checkPin = [](int fd, pid_t expected, pid_t parent) -> int {
+		if (fd < 0) return -EBADF;
+		int pid;
+		if (int error = ExecNativeObservers::lifetimePid(fd, pid, parent)) return error;
+		return pid == expected ? 0 : -ESTALE;
+	};
+	if (int error = checkPin(record.caller.lifetime.fd(), record.caller.pid, 0)) return error;
+	if (int error = checkPin(record.launcherPin.fd(), record.launcher.pid, record.caller.pid)) return error;
+	if (int error = checkPin(record.childPin.fd(), record.child, record.launcher.pid)) return error;
 	if (int error = SupervisorEndpoint::waitPending(listener, record.caller.lifetime.fd(), deadline, budget,
 		record.childPin.fd(), record.launcherPin.fd()))
 		return error;

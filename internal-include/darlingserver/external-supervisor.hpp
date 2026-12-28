@@ -44,6 +44,7 @@ public:
 	// Owned by the independent service. All pins and the verified selection
 	// must come from its launch transaction, never from enrollment traffic.
 	struct LaunchRecord {
+		FD listener;
 		decltype(SupervisorEnrollment::manifest) verifiedManifest;
 		LaunchCaller caller;
 		ucred launcher;
@@ -54,8 +55,15 @@ public:
 	};
 	// Single worker, dedicated listener. Consume the record on every attempt
 	// except a busy output. Only publish a successfully enrolled session.
-	static int enrollLaunch(int listener, std::optional<LaunchRecord>& pending,
-		std::optional<ExternalSupervisor>& session, const NativeWorkContext& context = {});
+	class LaunchAuthority final {
+		std::optional<LaunchRecord> _pending;
+	public:
+		explicit LaunchAuthority(LaunchRecord record) : _pending(std::move(record)) {}
+		LaunchAuthority(const LaunchAuthority&) = delete;
+		LaunchAuthority& operator=(const LaunchAuthority&) = delete;
+		explicit operator bool() const { return _pending.has_value(); }
+		int enroll(std::optional<ExternalSupervisor>& session, const NativeWorkContext& context = {});
+	};
 private:
 	std::optional<LaunchCaller> _caller;
 	int callerFd() const { return _caller ? _caller->lifetime.fd() : -1; }
