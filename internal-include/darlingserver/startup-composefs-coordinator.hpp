@@ -40,6 +40,11 @@ public:
 		const Filesystem::ComposefsGenerationSelection& selected,
 		StartupComposefsRequest& output);
 
+	// A necessary precondition only. The installed record must still match.
+	static constexpr bool validInvokingIds(uid_t uid, gid_t gid) noexcept {
+		return uid && gid && uid != static_cast<uid_t>(-1) && gid != static_cast<gid_t>(-1);
+	}
+
 	// Read required selection.json in the configured installation, with the
 	// same protected ancestry and fixed layout as above. The record explicitly
 	// authorizes one native UID/GID and the helper/policy/image/volume binding.

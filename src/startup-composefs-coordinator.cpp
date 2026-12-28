@@ -680,8 +680,7 @@ int StartupComposefsRequest::protectedInstallation(const char* path,
 int StartupComposefsRequest::installedSelection(const char* path, uid_t launcherUid, gid_t launcherGid,
 	const std::vector<gid_t>& launcherGroups, StartupComposefsRequest& output) {
 	if (output) return -EBUSY;
-	if (!absoluteInstallationPath(path) || !launcherUid || !launcherGid ||
-		launcherUid == static_cast<uid_t>(-1) || launcherGid == static_cast<gid_t>(-1) || launcherGroups.size() > 65536 ||
+	if (!absoluteInstallationPath(path) || !validInvokingIds(launcherUid, launcherGid) || launcherGroups.size() > 65536 ||
 		!std::is_sorted(launcherGroups.begin(), launcherGroups.end()) ||
 		std::adjacent_find(launcherGroups.begin(), launcherGroups.end()) != launcherGroups.end() ||
 		std::find(launcherGroups.begin(), launcherGroups.end(), static_cast<gid_t>(-1)) != launcherGroups.end()) return -EINVAL;

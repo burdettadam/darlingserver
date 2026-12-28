@@ -133,6 +133,11 @@ int main() {
 			"configured installation path must be absolute and canonical");
 	check(StartupComposefsRequest::installedSelection("/unopened-installation", 0, getgid(), {}, request) == -EINVAL && !request,
 		"root cannot be selected as final native launcher identity");
+	check(StartupComposefsRequest::installedSelection("/unopened-installation", getuid(), 0, {}, request) == -EINVAL && !request,
+		"root group cannot be selected as final native launcher identity");
+	static_assert(!StartupComposefsRequest::validInvokingIds(static_cast<uid_t>(-1), 1000));
+	static_assert(!StartupComposefsRequest::validInvokingIds(1000, static_cast<gid_t>(-1)));
+	static_assert(StartupComposefsRequest::validInvokingIds(1000, 1000));
 	char name[] = "/tmp/darling-selection-digest.XXXXXX";
 	FD file(mkstemp(name));
 	check(file.fd() >= 0 && write(file.fd(), "abc", 3) == 3, "create bounded native helper hash input");

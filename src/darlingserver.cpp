@@ -1367,6 +1367,10 @@ int main(int argc, char** argv) {
 	const bool protectedStartup = composefsSelected || DarlingServer::ProtectedLegacy::selected;
 	const bool enrollmentRequired = (composefsSelected && DARLING_COMPOSEFS_EXEC_SUPERVISOR) ||
 		DarlingServer::ProtectedLegacy::enrollSupervisor;
+	// An invalid invoking identity cannot become valid by retrying another
+	// filesystem mode. Reject it before setupUserHome or prefix assembly.
+	if (composefsSelected && !DarlingServer::StartupComposefsRequest::validInvokingIds(originalUID, originalGID))
+		exit(EX_OSERR);
 	if (protectedStartup && runMode != DarlingServer::RunMode::Mode::Root) {
 		fprintf(stderr, "The configured protected installation requires native Root mode\n");
 		exit(EX_OSERR);
