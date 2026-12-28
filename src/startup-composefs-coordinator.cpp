@@ -569,13 +569,15 @@ int startupRecipientStatus(int pidfd) {
 
 // All selected startup resources are prepared under the same permanent
 // identity drop and single-threaded waiting-child requirement.
-int startupResourceStatus(int pidfd) {
+int startupResourceStatus(int pidfd, std::optional<pid_t> namespaceInit = std::nullopt) {
 	uid_t real, effective, saved;
 	gid_t group, effectiveGroup, savedGroup;
 	if (getresuid(&real, &effective, &saved) < 0 || getresgid(&group, &effectiveGroup, &savedGroup) < 0)
 		return -errno;
 	if (!real || real != effective || real != saved || !group || group != effectiveGroup || group != savedGroup)
 		return -EPERM;
+	if (namespaceInit)
+		return ExecNativeObservers::inspectNamespaceInit(pidfd, *namespaceInit);
 	return ExecNativeObservers::inspect(pidfd);
 }
 
@@ -871,7 +873,7 @@ int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGenerat
 	if (escrowStandardPlans && mode != SupervisorMemoryMode::IndependentReadWrite) return refuse(-EINVAL);
 	if (_imageMemoryCapture || _replacementImageMemoryCapture) return refuse(-EBUSY);
 	if (!_nullDevice) return refuse(-ENODATA);
-	if (int error = startupResourceStatus(_pidfd)) return refuse(error);
+	if (int error = startupResourceStatus(_pidfd, _process)) return refuse(error);
 
 	// Resolve from the native root after the drop. Pin each component and
 	// connect through the socket inode, never an environment or guest path.

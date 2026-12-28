@@ -34,6 +34,11 @@ static void records() {
 	check(procNamespace("NSpid:\t42\t42\n", 42) == -ESTALE);
 	check(procNamespace("NSpid:\t43\n", 42) == -ESTALE);
 	check(procNamespace("Pid:\t42\n", 42) == -ESTALE);
+	check(namespaceInit("NSpid:\t42\t1\n", 42) == 0);
+	check(namespaceInit("NSpid:\t42\n", 42) == -ESTALE);
+	check(namespaceInit("NSpid:\t42\t2\n", 42) == -ESTALE);
+	check(namespaceInit("NSpid:\t42\t2\t1\n", 42) == -ESTALE);
+	check(namespaceInit("NSpid:\t42\t1\nNSpid:\t42\t1\n", 42) == -EPROTO);
 	int flags;
 	check(!field("pos:\t0\nflags:\t02100002\n", "flags:", flags, 8) && flags == 02100002);
 	check(field("flags:\t08\n", "flags:", flags, 8) == -EPROTO);
@@ -197,6 +202,7 @@ int main() {
 	check(!lifetimePid(subject.fd(), actual) && actual == child);
 	actual = -1;
 	check(!inspect(subject.fd(), child, getpid(), &actual) && actual == child);
+	check(inspectNamespaceInit(subject.fd(), child) == -ESTALE);
 	actual = -1;
 	check(inspect(subject.fd(), getpid(), getpid(), &actual) == -ESTALE && actual == -1);
 	check(inspect(subject.fd(), child, child) == -ESTALE);

@@ -22,8 +22,7 @@
 namespace DarlingServer::ExecNativeObservers {
 // Only negative evidence. A tracer outside the procfs PID namespace can be
 // invisible and a clean status cannot revoke a previously acquired handle.
-inline int field(std::string_view input, std::string_view key, int& value, int base = 10) noexcept {
-	if (base < 2 || base > 36) return -EINVAL;
+inline int fieldText(std::string_view input, std::string_view key, std::string_view& value) noexcept {
 	bool seen = false;
 	while (!input.empty()) {
 		auto end = input.find('\n');
@@ -36,15 +35,30 @@ inline int field(std::string_view input, std::string_view key, int& value, int b
 		row.remove_prefix(key.size());
 		auto first = row.find_first_not_of(" \t");
 		if (first == row.npos) return -EPROTO;
-		row.remove_prefix(first);
-		if (row.front() == '-') return -EPROTO;
-		auto parsed = std::from_chars(row.data(), row.data() + row.size(), value, base);
-		if (parsed.ec != std::errc{} || parsed.ptr != row.data() + row.size() || value < 0) return -EPROTO;
+		value = row.substr(first);
 	}
 	return seen ? 0 : -EPROTO;
 }
 
-enum class ThreadPolicy { Single, Server };
+inline int field(std::string_view input, std::string_view key, int& value, int base = 10) noexcept {
+	if (base < 2 || base > 36) return -EINVAL;
+	std::string_view row;
+	if (fieldText(input, key, row) || row.front() == '-') return -EPROTO;
+	auto parsed = std::from_chars(row.data(), row.data() + row.size(), value, base);
+	return parsed.ec == std::errc{} && parsed.ptr == row.data() + row.size() && value >= 0 ? 0 : -EPROTO;
+}
+
+// inspectTask checks that procfs starts at our PID namespace. The waiting
+// init must occupy PID 1 exactly one level below it, before any enrollment.
+inline int namespaceInit(std::string_view status, int pid) noexcept {
+	std::string_view ids;
+	if (fieldText(status, "NSpid:", ids)) return -EPROTO;
+	char expected[32];
+	std::snprintf(expected, sizeof(expected), "%d\t1", pid);
+	return pid > 0 && ids == expected ? 0 : -ESTALE;
+}
+
+enum class ThreadPolicy { Single, Server, NamespaceInit };
 
 inline int checkStatus(std::string_view status, int pid, ThreadPolicy policy = ThreadPolicy::Single,
 	int* observedThreads = nullptr) noexcept {
@@ -54,7 +68,10 @@ inline int checkStatus(std::string_view status, int pid, ThreadPolicy policy = T
 	if (subject != pid || pid <= 0) return -ESTALE;
 	if (tracer) return -EPERM;
 	if (threads < 1) return -ESTALE;
-	if (policy == ThreadPolicy::Single && threads != 1) return -EBUSY;
+	if (policy != ThreadPolicy::Server && threads != 1) return -EBUSY;
+	if (policy == ThreadPolicy::NamespaceInit) {
+		if (int error = namespaceInit(status, pid)) return error;
+	}
 	if (observedThreads) *observedThreads = threads;
 	return 0;
 }
@@ -281,6 +298,11 @@ public:
 inline int inspect(int pidfd, int expectedProcess = 0, int expectedParent = 0,
 	int* observedProcess = nullptr) noexcept {
 	return Detail::inspectTask(pidfd, expectedProcess, expectedParent, ThreadPolicy::Single, nullptr, observedProcess);
+}
+
+inline int inspectNamespaceInit(int pidfd, pid_t child) noexcept {
+	if (child <= 0) return -EINVAL;
+	return Detail::inspectTask(pidfd, child, getpid(), ThreadPolicy::NamespaceInit);
 }
 
 inline int inspectLaunch(int launcherFd, pid_t launcher, int childFd, pid_t child) noexcept {
