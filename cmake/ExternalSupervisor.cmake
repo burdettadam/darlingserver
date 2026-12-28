@@ -8,6 +8,11 @@ target_compile_features(dserver_external_supervisor PUBLIC cxx_std_17)
 
 option(DSERVER_BUILD_SUPERVISOR_SERVICE "Build the independent systemd enrollment listener" OFF)
 if(DSERVER_BUILD_SUPERVISOR_SERVICE)
+	# The integrated server compiles its loader path into darling-config.h.
+	# An install-time --prefix cannot relocate that executable reference.
+	if(TARGET darlingserver AND NOT CMAKE_INSTALL_PREFIX STREQUAL "/usr")
+		message(FATAL_ERROR "Configure Darling with -DCMAKE_INSTALL_PREFIX=/usr for the execution supervisor. Use DESTDIR for staging.")
+	endif()
 	if(NOT DARLING_COMPOSEFS_INSTALLATION_ROOT STREQUAL "/var/lib/darling/composefs")
 		message(FATAL_ERROR "The supervisor unit requires the fixed /var/lib/darling/composefs installation")
 	endif()
