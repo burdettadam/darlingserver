@@ -54,13 +54,14 @@ public:
 	// Only process lifetimes are learned after launch. This is a native
 	// ownership transfer, never a request format or a source of credentials.
 	struct ProcessPins {
-		pid_t caller, launcher, child;
-		FD callerPin, launcherPin, childPin;
+		pid_t launcher, child;
+		FD launcherPin, childPin;
 	};
 	// Single worker, dedicated listener. Once bound, every enrollment attempt
 	// except a busy output consumes the record, including cancellation.
 	class LaunchAuthority final {
 		std::optional<LaunchInputs> _inputs;
+		std::optional<LaunchCaller> _caller;
 		std::optional<ProcessPins> _processes;
 	public:
 		explicit LaunchAuthority(LaunchInputs inputs) : _inputs(std::move(inputs)) {}
@@ -68,9 +69,13 @@ public:
 		LaunchAuthority& operator=(const LaunchAuthority&) = delete;
 		explicit operator bool() const { return _processes.has_value(); }
 		int listener() const { return _inputs ? _inputs->listener.fd() : -1; }
-		void reset() { _processes.reset(); _inputs.reset(); }
+		void reset() { _processes.reset(); _caller.reset(); _inputs.reset(); }
+		// The native owner retains its own child before accepting the two
+		// descendant pins. This alone never authorizes enrollment.
+		int retainCaller(pid_t pid, FD lifetime);
 		int bind(ProcessPins processes) {
 			if (!_inputs || _processes) return -EALREADY;
+			if (!_caller) return -ENODATA;
 			_processes.emplace(std::move(processes));
 			return 0;
 		}

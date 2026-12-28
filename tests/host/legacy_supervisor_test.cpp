@@ -95,20 +95,35 @@ int main(int argc, char** argv) {
 				{1}, getuid(), getgid(), image(), image(), {}, {}});
 		};
 		auto processes = [&](bool wrongChild = false) {
-			return ExternalSupervisor::ProcessPins{caller, record.server, record.child,
-				pin(caller), pin(record.server), pin(wrongChild ? record.server : record.child)};
+			return ExternalSupervisor::ProcessPins{record.server, record.child,
+				pin(record.server), pin(wrongChild ? record.server : record.child)};
 		};
 		auto cancelled = issue();
+		check(!cancelled.retainCaller(caller, pin(caller)));
 		check(!cancelled.bind(processes()));
 		check(cancelled.enroll(session,
 			NativeWorkContext([] { return true; })) == -ECANCELED);
 		check(!session && !cancelled);
 		check(cancelled.enroll(session) == -EALREADY);
 		auto wrong = issue();
+		check(!wrong.retainCaller(caller, pin(caller)));
 		check(!wrong.bind(processes(true)));
 		check(wrong.enroll(session) == -ESTALE && !wrong && !session);
 		auto pending = issue();
 		check(!pending && pending.enroll(session) == -ENODATA && !session);
+		check(pending.bind(processes()) == -ENODATA);
+		auto exitedCaller = fork();
+		check(exitedCaller >= 0);
+		if (!exitedCaller) _exit(0);
+		auto exitedPin = pin(exitedCaller);
+		pollfd done{exitedPin.fd(), POLLIN, 0};
+		check(poll(&done, 1, 2000) == 1 && (done.revents & POLLIN));
+		check(pending.retainCaller(exitedCaller, std::move(exitedPin)) == -ESRCH);
+		reap(exitedCaller);
+		check(pending.retainCaller(record.server, pin(record.server)) == -ECHILD);
+		check(pending.retainCaller(record.server, pin(caller)) == -ESTALE);
+		check(!pending.retainCaller(caller, pin(caller)));
+		check(pending.retainCaller(caller, pin(caller)) == -EALREADY);
 		check(!pending.bind(processes()) && pending);
 		check(pending.bind(processes(true)) == -EALREADY);
 		check(pending.rejectUnregistered(pending.listener()) == -EBUSY);
@@ -123,6 +138,7 @@ int main(int argc, char** argv) {
 		receive(session->initial(), 'i');
 		receive(session->replacement(), 'r');
 		auto stopped = issue();
+		check(!stopped.retainCaller(caller, pin(caller)));
 		check(!stopped.bind(processes()));
 		check(stopped.enroll(session) == -EBUSY && stopped);
 		session.reset();

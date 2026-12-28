@@ -4,6 +4,7 @@ RequiresMountsFor=/var/lib/darling/composefs
 
 [Service]
 Type=notify
+KillMode=control-group
 ExecStart=/usr/libexec/darling-exec-supervisor
 User=root
 Group=root

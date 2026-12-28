@@ -4,6 +4,7 @@
 #include <charconv>
 #include <sys/syscall.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <darlingserver/exec-native-observers.hpp>
 #include <darlingserver/native-private-fd.hpp>
 #include <darlingserver/native-standard-inspection.hpp>
@@ -316,6 +317,26 @@ int ExternalSupervisor::sendReply(int fd, const NativeWorkContext& budget, Valid
 	}
 }
 
+int ExternalSupervisor::LaunchAuthority::retainCaller(pid_t pid, FD lifetime) {
+	if (!_inputs || _caller) return -EALREADY;
+	if (pid <= 1 || pid == getpid()) return -EINVAL;
+	if (int error = moveAboveStdio(lifetime)) return error;
+	// Require a direct, live child even when PIDFD_GET_INFO is unavailable.
+	// WNOWAIT leaves exit collection to the native launch owner.
+	siginfo_t status{};
+	int result;
+	do {
+		result = waitid(P_PIDFD, lifetime.fd(), &status, WEXITED | WNOHANG | WNOWAIT);
+	} while (result < 0 && errno == EINTR);
+	if (result < 0) return -errno;
+	if (status.si_pid) return -ESRCH;
+	int observed;
+	if (int error = ExecNativeObservers::lifetimePid(lifetime.fd(), observed, getpid())) return error;
+	if (observed != pid) return -ESTALE;
+	_caller.emplace(LaunchCaller{pid, std::move(lifetime), std::move(_inputs->callerImage)});
+	return 0;
+}
+
 int ExternalSupervisor::LaunchAuthority::rejectUnregistered(int fd) const {
 	if (_processes) return -EBUSY;
 	if (fd < 0 || fd != listener()) return -EBADF;
@@ -329,6 +350,7 @@ int ExternalSupervisor::LaunchAuthority::enroll(
 	if (!_inputs) return -EALREADY;
 	if (!_processes) return -ENODATA;
 	auto record = std::move(*_inputs);
+	auto caller = std::move(*_caller);
 	auto pins = std::move(*_processes);
 	reset();
 	const int listener = record.listener.fd();
@@ -343,14 +365,14 @@ int ExternalSupervisor::LaunchAuthority::enroll(
 		if (int error = ExecNativeObservers::lifetimePid(fd, pid, parent)) return error;
 		return pid == expected ? 0 : -ESTALE;
 	};
-	if (int error = checkPin(pins.callerPin.fd(), pins.caller, 0)) return error;
-	if (int error = checkPin(pins.launcherPin.fd(), pins.launcher, pins.caller)) return error;
+	if (int error = checkPin(caller.lifetime.fd(), caller.pid, getpid())) return error;
+	if (int error = checkPin(pins.launcherPin.fd(), pins.launcher, caller.pid)) return error;
 	if (int error = checkPin(pins.childPin.fd(), pins.child, pins.launcher)) return error;
-	if (int error = SupervisorEndpoint::waitPending(listener, pins.callerPin.fd(), deadline, budget,
+	if (int error = SupervisorEndpoint::waitPending(listener, caller.lifetime.fd(), deadline, budget,
 		pins.childPin.fd(), pins.launcherPin.fd()))
 		return error;
-	if (int error = prepareLaunch(record.verifiedManifest, pins.caller, pins.callerPin.fd(),
-		record.callerImage.fd(), {pins.launcher, record.uid, record.gid}, std::move(pins.launcherPin), pins.child,
+	if (int error = prepareLaunch(record.verifiedManifest, caller.pid, caller.lifetime.fd(),
+		caller.image.fd(), {pins.launcher, record.uid, record.gid}, std::move(pins.launcherPin), pins.child,
 		std::move(pins.childPin), std::move(record.serverImage), session,
 		std::move(record.initialLoader), std::move(record.memory))) return error;
 	if (int error = session->acceptEnrollment(listener, budget)) {
