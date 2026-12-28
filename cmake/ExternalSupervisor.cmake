@@ -20,4 +20,16 @@ if(DSERVER_BUILD_SUPERVISOR_SERVICE)
 		${CMAKE_CURRENT_LIST_DIR}/../src/startup-composefs-selection.cpp)
 	target_include_directories(darling-exec-supervisor PRIVATE ${DSERVER_SYSTEMD_INCLUDE_DIR})
 	target_link_libraries(darling-exec-supervisor PRIVATE dserver_external_supervisor ${DSERVER_SYSTEMD_LIBRARY})
+
+	# The unit and the listener both use fixed native /usr paths. Stage with
+	# DESTDIR so the installed paths still match. Installation never starts it.
+	install(CODE [[
+		if(NOT CMAKE_INSTALL_PREFIX STREQUAL "/usr")
+			message(FATAL_ERROR "The execution supervisor requires an install prefix of /usr")
+		endif()
+	]] COMPONENT darling-exec-supervisor)
+	install(TARGETS darling-exec-supervisor RUNTIME DESTINATION libexec
+		COMPONENT darling-exec-supervisor)
+	install(FILES ${CMAKE_CURRENT_LIST_DIR}/../darling-exec-supervisor.service
+		DESTINATION lib/systemd/system COMPONENT darling-exec-supervisor)
 endif()
