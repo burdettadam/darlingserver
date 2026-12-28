@@ -12,7 +12,9 @@ using namespace DarlingServer;
 
 namespace {
 // Only literal components or hex encoded digest bytes, never supplied paths.
-int openRecord(std::initializer_list<const char*> parents, const char* leaf, FD& file, struct stat& record) {
+enum class RecordUse { Read, Executable, Loader };
+int openRecord(std::initializer_list<const char*> parents, const char* leaf, FD& file, struct stat& record,
+	RecordUse use = RecordUse::Read) {
 	FD directory(open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
 	if (directory.fd() < 0) return -errno;
 	for (const char* name : parents) {
@@ -23,11 +25,15 @@ int openRecord(std::initializer_list<const char*> parents, const char* leaf, FD&
 		if (info.st_uid || (info.st_mode & 0022)) return -EPERM;
 		directory = std::move(next);
 	}
-	FD input(openat(directory.fd(), leaf, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY));
+	// ExternalSupervisor::pinLoader requires an O_PATH reference. Keep
+	// requiring readable records for the CLI, server and installation data.
+	const int access = use == RecordUse::Loader ? O_PATH : O_RDONLY | O_NONBLOCK | O_NOCTTY;
+	FD input(openat(directory.fd(), leaf, access | O_NOFOLLOW | O_CLOEXEC));
 	if (input.fd() < 0) return -errno;
 	struct stat info{};
 	if (fstat(input.fd(), &info)) return -errno;
 	if (!S_ISREG(info.st_mode) || info.st_uid || (info.st_mode & 0022)) return -EPERM;
+	if (use != RecordUse::Read && (!(info.st_mode & S_IXUSR) || !info.st_size)) return -ENOEXEC;
 	file = std::move(input);
 	record = info;
 	return 0;
@@ -37,15 +43,20 @@ int openRecord(std::initializer_list<const char*> parents, const char* leaf, FD&
 // client never chooses the images used for live executable comparisons.
 // A pin identifies a file, not the process executing it.
 struct InstalledExecutables {
-	FD caller, server;
+	FD caller, server, loader;
 
 	int load() {
-		struct stat cli{}, daemon{};
-		if (int error = openRecord({"usr", "bin"}, "darling", caller, cli)) return error;
-		if (int error = openRecord({"usr", "bin"}, "darlingserver", server, daemon)) return error;
-		if (!(cli.st_mode & S_IXUSR) || !(daemon.st_mode & S_IXUSR) ||
-			!cli.st_size || !daemon.st_size) return -ENOEXEC;
-		if (cli.st_dev == daemon.st_dev && cli.st_ino == daemon.st_ino) return -ESTALE;
+		struct stat cli{}, daemon{}, mldr{};
+		constexpr auto executable = RecordUse::Executable;
+		if (int error = openRecord({"usr", "bin"}, "darling", caller, cli, executable)) return error;
+		if (int error = openRecord({"usr", "bin"}, "darlingserver", server, daemon, executable)) return error;
+		if (int error = openRecord({"usr", "libexec", "darling", "bin"}, "mldr", loader, mldr, RecordUse::Loader))
+			return error;
+		if (mldr.st_mode & (S_ISUID | S_ISGID)) return -EPERM;
+		auto same = [](const struct stat& a, const struct stat& b) {
+			return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+		};
+		if (same(cli, daemon) || same(cli, mldr) || same(daemon, mldr)) return -ESTALE;
 		return 0;
 	}
 };
@@ -116,7 +127,7 @@ int serve() {
 	// callback cannot register processes or replace these references.
 	ExternalSupervisor::LaunchAuthority owner({std::move(listener), selection.generation.manifestDigest,
 		selection.launcherUid, selection.launcherGid, std::move(executables.caller),
-		std::move(executables.server), {}, {}});
+		std::move(executables.server), std::move(executables.loader), {}});
 	sd_event* event = nullptr;
 	int result = sd_event_new(&event);
 	if (result < 0) return result;

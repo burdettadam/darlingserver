@@ -1,6 +1,6 @@
 [Unit]
 Description=Darling native execution supervisor
-RequiresMountsFor=/var/lib/darling/composefs
+RequiresMountsFor=/var/lib/darling/composefs /usr/libexec/darling/bin/mldr
 
 [Service]
 Type=notify
