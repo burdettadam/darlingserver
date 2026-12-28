@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/supervisor-endpoint.hpp>
+#include <darlingserver/external-supervisor.hpp>
 #include <darlingserver/composefs-image.hpp>
 #include <darlingserver/startup-composefs-selection.hpp>
 #include <systemd/sd-daemon.h>
@@ -83,9 +84,9 @@ int loadSelection(StartupComposefsSelection& selection, FD& image) {
 
 // Only the service owns the listening socket. A connection cannot establish
 // a launch record. Close unsolicited requests without receiving any rights.
-int unregistered(sd_event_source* source, int listener, uint32_t events, void*) {
-	FD control;
-	int result = events & (EPOLLERR | EPOLLHUP) ? -EPIPE : SupervisorEndpoint::acceptReady(listener, control);
+int unregistered(sd_event_source* source, int listener, uint32_t events, void* userdata) {
+	auto& owner = *static_cast<ExternalSupervisor::LaunchAuthority*>(userdata);
+	int result = events & (EPOLLERR | EPOLLHUP) ? -EPIPE : owner.rejectUnregistered(listener);
 	if (!result || result == -EAGAIN || result == -EINTR) return 0;
 	return sd_event_exit(sd_event_source_get_event(source), 1);
 }
@@ -111,11 +112,16 @@ int serve() {
 	if (int error = executables.load()) return error;
 	FD listener;
 	if (int error = SupervisorEndpoint::listenNative(group, listener)) return error;
+	// Installation selection supplies fixed expectations only. The socket
+	// callback cannot register processes or replace these references.
+	ExternalSupervisor::LaunchAuthority owner({std::move(listener), selection.generation.manifestDigest,
+		selection.launcherUid, selection.launcherGid, std::move(executables.caller),
+		std::move(executables.server), {}, {}});
 	sd_event* event = nullptr;
 	int result = sd_event_new(&event);
 	if (result < 0) return result;
 	std::unique_ptr<sd_event, decltype(&sd_event_unref)> loop(event, sd_event_unref);
-	result = sd_event_add_io(event, nullptr, listener.fd(), EPOLLIN, unregistered, nullptr);
+	result = sd_event_add_io(event, nullptr, owner.listener(), EPOLLIN, unregistered, &owner);
 	if (result < 0) return result;
 	result = sd_notify(1, "READY=1");
 	if (result <= 0) return -ENOTCONN;

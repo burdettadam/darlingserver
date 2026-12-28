@@ -90,22 +90,31 @@ int main(int argc, char** argv) {
 	auto callerPin = pin(caller), cli = image();
 	std::optional<ExternalSupervisor> session;
 	if (listener) {
-		auto issue = [&](bool wrongChild = false) {
+		auto issue = [&] {
 			return ExternalSupervisor::LaunchAuthority({FD(fcntl(listener.fd(), F_DUPFD_CLOEXEC, 3)),
-				{1}, {caller, pin(caller), image()},
-				{record.server, getuid(), getgid()}, pin(record.server), record.child,
-				pin(wrongChild ? record.server : record.child), image(), {}, {}});
+				{1}, getuid(), getgid(), image(), image(), {}, {}});
+		};
+		auto processes = [&](bool wrongChild = false) {
+			return ExternalSupervisor::ProcessPins{caller, record.server, record.child,
+				pin(caller), pin(record.server), pin(wrongChild ? record.server : record.child)};
 		};
 		auto cancelled = issue();
+		check(!cancelled.bind(processes()));
 		check(cancelled.enroll(session,
 			NativeWorkContext([] { return true; })) == -ECANCELED);
 		check(!session && !cancelled);
 		check(cancelled.enroll(session) == -EALREADY);
-		auto wrong = issue(true);
+		auto wrong = issue();
+		check(!wrong.bind(processes(true)));
 		check(wrong.enroll(session) == -ESTALE && !wrong && !session);
 		auto pending = issue();
+		check(!pending && pending.enroll(session) == -ENODATA && !session);
+		check(!pending.bind(processes()) && pending);
+		check(pending.bind(processes(true)) == -EALREADY);
+		check(pending.rejectUnregistered(pending.listener()) == -EBUSY);
 		check(!pending.enroll(session));
 		check(session && !pending);
+		check(pending.listener() == -1 && pending.bind(processes()) == -EALREADY);
 		auto receive = [](int fd, char expected) {
 			pollfd event{fd, POLLIN, 0};
 			char byte;
@@ -114,6 +123,7 @@ int main(int argc, char** argv) {
 		receive(session->initial(), 'i');
 		receive(session->replacement(), 'r');
 		auto stopped = issue();
+		check(!stopped.bind(processes()));
 		check(stopped.enroll(session) == -EBUSY && stopped);
 		session.reset();
 		check(pending.enroll(session) == -EALREADY);

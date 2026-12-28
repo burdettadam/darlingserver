@@ -316,12 +316,21 @@ int ExternalSupervisor::sendReply(int fd, const NativeWorkContext& budget, Valid
 	}
 }
 
+int ExternalSupervisor::LaunchAuthority::rejectUnregistered(int fd) const {
+	if (_processes) return -EBUSY;
+	if (fd < 0 || fd != listener()) return -EBADF;
+	FD control;
+	return SupervisorEndpoint::acceptReady(fd, control);
+}
+
 int ExternalSupervisor::LaunchAuthority::enroll(
 	std::optional<ExternalSupervisor>& session, const NativeWorkContext& context) {
 	if (session) return -EBUSY;
-	if (!_pending) return -EALREADY;
-	auto record = std::move(*_pending);
-	_pending.reset();
+	if (!_inputs) return -EALREADY;
+	if (!_processes) return -ENODATA;
+	auto record = std::move(*_inputs);
+	auto pins = std::move(*_processes);
+	reset();
 	const int listener = record.listener.fd();
 	const auto deadline = NativeWorkContext::Clock::now() + SupervisorTransport::timeout;
 	const auto budget = context.withDeadline(deadline);
@@ -334,15 +343,15 @@ int ExternalSupervisor::LaunchAuthority::enroll(
 		if (int error = ExecNativeObservers::lifetimePid(fd, pid, parent)) return error;
 		return pid == expected ? 0 : -ESTALE;
 	};
-	if (int error = checkPin(record.caller.lifetime.fd(), record.caller.pid, 0)) return error;
-	if (int error = checkPin(record.launcherPin.fd(), record.launcher.pid, record.caller.pid)) return error;
-	if (int error = checkPin(record.childPin.fd(), record.child, record.launcher.pid)) return error;
-	if (int error = SupervisorEndpoint::waitPending(listener, record.caller.lifetime.fd(), deadline, budget,
-		record.childPin.fd(), record.launcherPin.fd()))
+	if (int error = checkPin(pins.callerPin.fd(), pins.caller, 0)) return error;
+	if (int error = checkPin(pins.launcherPin.fd(), pins.launcher, pins.caller)) return error;
+	if (int error = checkPin(pins.childPin.fd(), pins.child, pins.launcher)) return error;
+	if (int error = SupervisorEndpoint::waitPending(listener, pins.callerPin.fd(), deadline, budget,
+		pins.childPin.fd(), pins.launcherPin.fd()))
 		return error;
-	if (int error = prepareLaunch(record.verifiedManifest, record.caller.pid, record.caller.lifetime.fd(),
-		record.caller.image.fd(), record.launcher, std::move(record.launcherPin), record.child,
-		std::move(record.childPin), std::move(record.serverImage), session,
+	if (int error = prepareLaunch(record.verifiedManifest, pins.caller, pins.callerPin.fd(),
+		record.callerImage.fd(), {pins.launcher, record.uid, record.gid}, std::move(pins.launcherPin), pins.child,
+		std::move(pins.childPin), std::move(record.serverImage), session,
 		std::move(record.initialLoader), std::move(record.memory))) return error;
 	if (int error = session->acceptEnrollment(listener, budget)) {
 		session.reset();

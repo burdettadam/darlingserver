@@ -43,25 +43,38 @@ public:
 	};
 	// Owned by the independent service. All pins and the verified selection
 	// must come from its launch transaction, never from enrollment traffic.
-	struct LaunchRecord {
+	struct LaunchInputs {
 		FD listener;
 		decltype(SupervisorEnrollment::manifest) verifiedManifest;
-		LaunchCaller caller;
-		ucred launcher;
-		FD launcherPin;
-		pid_t child;
-		FD childPin, serverImage, initialLoader;
+		uid_t uid;
+		gid_t gid;
+		FD callerImage, serverImage, initialLoader;
 		std::optional<MemoryLaunch> memory;
 	};
-	// Single worker, dedicated listener. Consume the record on every attempt
-	// except a busy output. Only publish a successfully enrolled session.
+	// Only process lifetimes are learned after launch. This is a native
+	// ownership transfer, never a request format or a source of credentials.
+	struct ProcessPins {
+		pid_t caller, launcher, child;
+		FD callerPin, launcherPin, childPin;
+	};
+	// Single worker, dedicated listener. Once bound, every enrollment attempt
+	// except a busy output consumes the record, including cancellation.
 	class LaunchAuthority final {
-		std::optional<LaunchRecord> _pending;
+		std::optional<LaunchInputs> _inputs;
+		std::optional<ProcessPins> _processes;
 	public:
-		explicit LaunchAuthority(LaunchRecord record) : _pending(std::move(record)) {}
+		explicit LaunchAuthority(LaunchInputs inputs) : _inputs(std::move(inputs)) {}
 		LaunchAuthority(const LaunchAuthority&) = delete;
 		LaunchAuthority& operator=(const LaunchAuthority&) = delete;
-		explicit operator bool() const { return _pending.has_value(); }
+		explicit operator bool() const { return _processes.has_value(); }
+		int listener() const { return _inputs ? _inputs->listener.fd() : -1; }
+		void reset() { _processes.reset(); _inputs.reset(); }
+		int bind(ProcessPins processes) {
+			if (!_inputs || _processes) return -EALREADY;
+			_processes.emplace(std::move(processes));
+			return 0;
+		}
+		int rejectUnregistered(int fd) const;
 		int enroll(std::optional<ExternalSupervisor>& session, const NativeWorkContext& context = {});
 	};
 private:
