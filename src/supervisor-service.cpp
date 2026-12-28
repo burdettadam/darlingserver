@@ -2,10 +2,14 @@
 #include <darlingserver/supervisor-endpoint.hpp>
 #include <darlingserver/external-supervisor.hpp>
 #include <darlingserver/composefs-image.hpp>
+#include <darlingserver/metadata-parser.hpp>
+#include <darlingserver/sealed-payload.hpp>
 #include <darlingserver/startup-composefs-selection.hpp>
 #include <systemd/sd-daemon.h>
 #include <systemd/sd-event.h>
 #include <memory>
+#include <map>
+#include <set>
 #include <sys/prctl.h>
 
 using namespace DarlingServer;
@@ -64,6 +68,87 @@ struct InstalledExecutables {
 	}
 };
 
+}
+
+namespace DarlingServer::Filesystem {
+#include "guest-metadata-schema.inc"
+namespace {
+#include "generation-schema.inc"
+
+// Read only the fixed generation records needed to select the startup bytes.
+// Verify each record against its parent before interpreting any of its fields.
+int readSelected(std::initializer_list<const char*> parents, const char* name,
+	const Hash& expected, std::string& bytes) {
+	FD file;
+	struct stat info{};
+	if (int error = openRecord(parents, name, file, info)) return error;
+	if (info.st_gid || (info.st_mode & 07777) != 0600) return -EPERM;
+	if (info.st_size <= 0 || uint64_t(info.st_size) > InstallationDeclarations::maxBytes) return -EINVAL;
+	bytes.resize(info.st_size);
+	size_t used = 0;
+	while (used < bytes.size()) {
+		ssize_t count = read(file.fd(), bytes.data() + used, bytes.size() - used);
+		if (count < 0 && errno == EINTR) continue;
+		if (count < 0) return -errno;
+		if (!count) return -ESTALE;
+		used += count;
+	}
+	struct stat after{};
+	if (fstat(file.fd(), &after)) return -errno;
+	if (!SealedPayload::sameSealedSourceObservation(info, after)) return -ESTALE;
+	Hash digest{};
+	if (int error = MetadataParsing::digest(bytes, digest)) return error;
+	return digest == expected ? 0 : -ESTALE;
+}
+
+// Retain bytes only. A matching generation does not register a process or
+// authorize execution. The server still verifies the complete installation.
+int prepareInitialImage(const ProtectedGenerationSelection& selected, ReadableObject& output) {
+	const auto root = {"var", "lib", "darling", "composefs", "generation"};
+	std::string bytes;
+	if (int error = readSelected(root, "generation.json", selected.manifestDigest, bytes)) return error;
+	Manifest manifest;
+	if (int error = GenerationParser(bytes).manifest(manifest)) return error;
+	if (manifest.developmentKind || manifest.development || !manifest.observed ||
+		manifest.nativeUid || manifest.nativeGid) return -EPERM;
+	if (manifest.generation != selected.identifier) return -ESTALE;
+	if (int error = readSelected(root, "input.json", manifest.input, bytes)) return error;
+	Envelope envelope;
+	if (int error = GenerationParser(bytes).envelope(envelope)) return error;
+	if (manifest.staging != envelope.staging || !sameDeclaration(manifest.root, envelope.root) ||
+		manifest.aliases != envelope.aliases) return -ESTALE;
+	auto payloads = manifest.metadata.find("payloads.manifest");
+	if (payloads == manifest.metadata.end() || payloads->second != envelope.payloads) return -ESTALE;
+	if (int error = readSelected({"var", "lib", "darling", "composefs", "generation", "metadata"},
+		"payloads.manifest", envelope.payloads, bytes)) return error;
+	Hash declarations{};
+	std::vector<InstallationDeclarations::PayloadDigest> files;
+	if (int error = InstallationDeclarations::parsePayloadManifest(bytes, declarations, files)) return error;
+	if (declarations != envelope.declarations) return -ESTALE;
+	auto initial = [](const auto& entry) { return entry.path == "usr/libexec/darling/vchroot"; };
+	auto entry = std::find_if(manifest.entries.begin(), manifest.entries.end(), initial);
+	auto payload = std::find_if(files.begin(), files.end(), initial);
+	if (entry == manifest.entries.end() || payload == files.end()) return -ENODATA;
+	// Match SupervisorInitialImage::pin and MLDR_INITIAL_IMAGE_MAX.
+	constexpr uint64_t maxInitialImage = 64ULL * 1024 * 1024;
+	if (payload->size <= 32) return -EINVAL;
+	if (payload->size > maxInitialImage) return -EFBIG;
+	if (entry->kind != Declaration::Kind::File || entry->uid || entry->gid || entry->mode != 0755) return -EPERM;
+	FD file;
+	struct stat info{};
+	// The installed runtime is the launch source. A publisher's private
+	// tree is not required to survive installation.
+	if (int error = openRecord({"usr", "libexec", "darling", "usr", "libexec", "darling"},
+		"vchroot", file, info, RecordUse::Executable)) return error;
+	if (info.st_gid || (info.st_mode & 07777) != entry->mode) return -EPERM;
+	ReadableObject source;
+	if (int error = ReadableObject::pin(file.fd(), source)) return error;
+	return SealedPayload::capture(source, payload->size, payload->digest, maxInitialImage, output);
+}
+}
+}
+
+namespace {
 // Configuration and image identity alone cannot authorize a launch or
 // replace installedSelection's checks of the complete installation.
 int loadSelection(StartupComposefsSelection& selection, FD& image) {
@@ -122,6 +207,8 @@ int serve() {
 	StartupComposefsSelection selection;
 	FD image;
 	if (int error = loadSelection(selection, image)) return error;
+	Filesystem::ReadableObject initialImage;
+	if (int error = Filesystem::prepareInitialImage(selection.generation, initialImage)) return error;
 	InstalledExecutables executables;
 	if (int error = executables.load()) return error;
 	FD listener;

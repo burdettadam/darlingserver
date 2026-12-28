@@ -21,10 +21,16 @@ if(DSERVER_BUILD_SUPERVISOR_SERVICE)
 	if(NOT DSERVER_SYSTEMD_INCLUDE_DIR OR NOT DSERVER_SYSTEMD_LIBRARY)
 		message(FATAL_ERROR "The supervisor service requires libsystemd development files")
 	endif()
+	find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
 	add_executable(darling-exec-supervisor ${CMAKE_CURRENT_LIST_DIR}/../src/supervisor-service.cpp
+		${CMAKE_CURRENT_LIST_DIR}/../src/filesystem-object.cpp
+		${CMAKE_CURRENT_LIST_DIR}/../src/readable-object.cpp
 		${CMAKE_CURRENT_LIST_DIR}/../src/startup-composefs-selection.cpp)
+	if(NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
+		target_include_directories(darling-exec-supervisor PRIVATE ${OPENSSL_INCLUDE_DIR})
+	endif()
 	target_include_directories(darling-exec-supervisor PRIVATE ${DSERVER_SYSTEMD_INCLUDE_DIR})
-	target_link_libraries(darling-exec-supervisor PRIVATE dserver_external_supervisor ${DSERVER_SYSTEMD_LIBRARY})
+	target_link_libraries(darling-exec-supervisor PRIVATE dserver_external_supervisor ${DSERVER_SYSTEMD_LIBRARY} ${OPENSSL_CRYPTO_LIBRARY})
 
 	# The unit and the listener both use fixed native /usr paths. Stage with
 	# DESTDIR so the installed paths still match. Installation never starts it.
