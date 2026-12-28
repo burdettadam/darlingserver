@@ -1,6 +1,6 @@
 // Tests the real task-credentials.c with a pthread task lock. Public contracts and
 // the activation boundary are recorded in tests/task-credentials.md.
-#include <darlingserver/duct-tape/task.h>
+#include "guest-credential-fixture.h"
 #include <darlingserver/rpc-supplement.h>
 #include <stdio.h>
 #include <string.h>
@@ -98,7 +98,7 @@ static int credential_tokens_match(const dtape_task_t* task) {
 		task->xnu_task.audit_token.val[5] == task->saved_pid;
 }
 
-static void test_initial_and_legacy_state(void) {
+static void test_initial_and_typed_state(void) {
 	dtape_task_t task, kernel, zero_pid_guest;
 	dtape_credentials_t snapshot;
 	prepare_task(&kernel, 0);
@@ -123,34 +123,45 @@ static void test_initial_and_legacy_state(void) {
 	task.xnu_task.audit_token.val[6] = 92;
 	task.xnu_task.audit_token.val[7] = 93;
 
-	int uid = -1, gid = -1;
-	dtape_task_uidgid(&task, 501, 20, &uid, &gid);
-	CHECK(uid == 0 && gid == 0, "legacy update returns the preceding effective IDs");
+	CHECK(snapshot.effective_uid == 0 && snapshot.effective_gid == 0, "initial effective IDs precede the drop");
+	fixture_drop_ids(&task, 501, 20);
 	dtape_task_get_credentials(&task, &snapshot);
-	const dtape_credentials_t legacy = {501, 501, 501, 20, 20, 20};
-	CHECK(equal_credentials(&snapshot, &legacy), "legacy updates preserve the client's collapsed identity");
-	CHECK(credential_tokens_match(&task), "legacy updates align security and audit effective and real IDs");
+	const dtape_credentials_t dropped = {501, 501, 501, 20, 20, 20};
+	CHECK(equal_credentials(&snapshot, &dropped), "typed setters update all six IDs");
+	CHECK(credential_tokens_match(&task), "typed updates align security and audit effective and real IDs");
 	CHECK(task.xnu_task.audit_token.val[0] == 91 && task.xnu_task.audit_token.val[6] == 92 &&
 		task.xnu_task.audit_token.val[7] == 93,
-		"legacy token alignment preserves unrelated audit identity and session fields");
-	CHECK(task.notifications == 1, "a legacy update publishes the credential-token change");
+		"token alignment preserves unrelated audit identity and session fields");
+	CHECK(task.notifications == 2, "each changed token is published once");
+	CHECK(dtape_task_credentials(&task, dserver_credential_get, 0, 0, &snapshot) == dtape_credential_success &&
+		equal_credentials(&snapshot, &dropped), "typed query returns the current IDs");
+	CHECK(task.notifications == 2, "a read-only query does not publish a token change");
 
-	dtape_task_uidgid(&task, -1, -1, &uid, &gid);
-	CHECK(uid == 501 && gid == 20, "legacy query returns the current effective IDs");
-	CHECK(task.notifications == 1, "a read-only query does not publish a token change");
-
-	dtape_task_uidgid(&task, -2, -1, NULL, NULL);
-	dtape_task_get_credentials(&task, &snapshot);
+	dtape_task_t high;
+	new_task(&high, 43, NULL);
+	fixture_drop_ids(&high, UINT32_MAX - 1, 20);
+	CHECK(dtape_task_credentials(&high, dserver_credential_setreuid, UINT32_MAX, UINT32_MAX,
+		&snapshot) == dtape_credential_success, "unchanged pair preserves nobody");
 	const dtape_credentials_t nobody = {UINT32_MAX - 1, UINT32_MAX - 1, UINT32_MAX - 1, 20, 20, 20};
 	CHECK(equal_credentials(&snapshot, &nobody), "only minus one is a sentinel; nobody retains its unsigned ID");
-	CHECK(credential_tokens_match(&task), "high unsigned IDs remain coherent in every credential-token field");
+	CHECK(credential_tokens_match(&high), "high unsigned IDs remain coherent in every credential-token field");
 
-	dtape_task_uidgid(&task, -1, -2, NULL, NULL);
-	dtape_task_get_credentials(&task, &snapshot);
+	dtape_task_initialize_credentials(&high, NULL);
+	fixture_drop_ids(&high, UINT32_MAX - 1, UINT32_MAX - 1);
+	CHECK(dtape_task_credentials(&high, dserver_credential_setregid, UINT32_MAX, UINT32_MAX,
+		&snapshot) == dtape_credential_success, "unchanged group pair preserves nobody");
 	CHECK(snapshot.real_gid == UINT32_MAX - 1 && snapshot.effective_gid == UINT32_MAX - 1 &&
 		snapshot.saved_gid == UINT32_MAX - 1 && snapshot.real_uid == UINT32_MAX - 1,
 		"the same sentinel and unsigned-ID rules apply to groups");
-	CHECK(credential_tokens_match(&task), "high unsigned group IDs remain coherent in both tokens");
+	CHECK(credential_tokens_match(&high), "high unsigned group IDs remain coherent in both tokens");
+	dtape_task_initialize_credentials(&high, NULL);
+	fixture_drop_ids(&high, 0x80000000u, 0xfffffff0u);
+	dtape_task_get_credentials(&high, &snapshot);
+	const dtape_credentials_t highBits = {0x80000000u, 0x80000000u, 0x80000000u,
+		0xfffffff0u, 0xfffffff0u, 0xfffffff0u};
+	CHECK(equal_credentials(&snapshot, &highBits) && credential_tokens_match(&high),
+		"IDs above INT32_MAX survive typed changes and reads without sign extension");
+	pthread_mutex_destroy(&high.xnu_task.lock);
 	CHECK(equal_credentials(&kernel.credentials, &root) && !kernel.credentials_tainted &&
 		memcmp(&kernel.xnu_task.sec_token, &KERNEL_SECURITY_TOKEN, sizeof(KERNEL_SECURITY_TOKEN)) == 0 &&
 		memcmp(&kernel.xnu_task.audit_token, &KERNEL_AUDIT_TOKEN, sizeof(KERNEL_AUDIT_TOKEN)) == 0 && kernel.notifications == 0,
@@ -216,8 +227,8 @@ static void test_task_copy_and_exec_state(void) {
 static void* change_credentials(void* context) {
 	dtape_task_t* task = context;
 	for (int index = 0; index < 20000; ++index) {
-		if (index & 1) dtape_task_uidgid(task, 600, 700, NULL, NULL);
-		else dtape_task_uidgid(task, 400, 500, NULL, NULL);
+		if (index & 1) fixture_next_generation(task, 600, 700);
+		else fixture_next_generation(task, 400, 500);
 	}
 	return NULL;
 }
@@ -232,7 +243,7 @@ static void test_concurrent_snapshot(void) {
 	dtape_task_t parent, child;
 	new_task(&parent, 60, NULL);
 	new_task(&child, 61, NULL);
-	dtape_task_uidgid(&parent, 400, 500, NULL, NULL);
+	fixture_drop_ids(&parent, 400, 500);
 	pthread_t writer;
 	if (pthread_create(&writer, NULL, change_credentials, &parent) != 0) abort();
 	int snapshots_ok = 1, child_copies_ok = 1;
@@ -386,13 +397,12 @@ static void test_typed_lifecycle_and_publication(void) {
 	task.xnu_task.audit_token = (audit_token_t){{91, 0, 1, 0, 0, 71, 92, 93}};
 	const security_token_t stale_security = task.xnu_task.sec_token;
 	const audit_token_t stale_audit = task.xnu_task.audit_token;
-	int uid = -1, gid = -1;
-	dtape_task_uidgid(&task, -1, -1, &uid, &gid);
-	CHECK(uid == 501 && gid == 20 && equal_credentials(&task.credentials, &ordinary) &&
+	dtape_task_get_credentials(&task, &result);
+	CHECK(result.effective_uid == 501 && result.effective_gid == 20 && equal_credentials(&task.credentials, &ordinary) &&
 		memcmp(&stale_security, &task.xnu_task.sec_token, sizeof(stale_security)) == 0 &&
 		memcmp(&stale_audit, &task.xnu_task.audit_token, sizeof(stale_audit)) == 0 &&
 		!task.credentials_tainted && task.notifications == 0,
-		"a read-only legacy query neither repairs adversarial tokens nor taints or publishes");
+		"a task snapshot neither repairs adversarial tokens nor taints or publishes");
 	CHECK(dtape_task_credentials(&task, dserver_credential_get, 0, 0, &result) == dtape_credential_success &&
 		equal_credentials(&result, &ordinary) && equal_credentials(&task.credentials, &ordinary) &&
 		memcmp(&stale_security, &task.xnu_task.sec_token, sizeof(stale_security)) == 0 &&
@@ -598,17 +608,18 @@ static void test_taint_changes(void) {
 		new_task(&task, 82, NULL);
 		fixture_credentials(&task, c->before);
 		bool group = c->operation == dserver_credential_setgid || c->operation == dserver_credential_setegid;
-		dtape_task_uidgid(&task, group ? -1 : (int)c->value, group ? (int)c->value : -1, NULL, NULL);
-		CHECK(dtape_task_is_tainted(&task), "legacy collapsed writes also taint a changed real/effective/saved ID");
+		CHECK(dtape_task_credentials(&task, group ? dserver_credential_setregid : dserver_credential_setreuid,
+			c->value, c->value, &result) == dtape_credential_success && dtape_task_is_tainted(&task),
+			"paired setters also taint a changed real/effective/saved ID");
 		pthread_mutex_destroy(&task.xnu_task.lock);
 	}
 
 	dtape_task_t clean;
 	new_task(&clean, 83, NULL);
 	CHECK(!dtape_task_is_tainted(&clean), "initial task state is untainted");
-	dtape_task_uidgid(&clean, -1, -1, NULL, NULL);
-	dtape_task_uidgid(&clean, 0, 0, NULL, NULL);
-	CHECK(!dtape_task_is_tainted(&clean), "legacy queries and unchanged collapsed IDs do not taint");
+	dtape_credentials_t unchanged;
+	CHECK(dtape_task_credentials(&clean, dserver_credential_get, 0, 0, &unchanged) == dtape_credential_success &&
+		!dtape_task_is_tainted(&clean), "an initial query does not taint");
 	const uint32_t no_ops[] = {dserver_credential_setuid, dserver_credential_seteuid, dserver_credential_setgid, dserver_credential_setegid};
 	for (size_t index = 0; index < sizeof(no_ops) / sizeof(no_ops[0]); ++index) {
 		dtape_credentials_t result;
@@ -639,9 +650,9 @@ static void test_taint_lifecycle(void) {
 	CHECK(!dtape_task_is_tainted(&parent), "an unchanged untainted task remains untainted through current exec handling");
 	pthread_mutex_destroy(&child.xnu_task.lock);
 
-	dtape_task_uidgid(&parent, 501, 20, NULL, NULL);
+	fixture_drop_ids(&parent, 501, 20);
 	new_task(&child, 92, &parent);
-	CHECK(dtape_task_is_tainted(&parent) && dtape_task_is_tainted(&child), "fork inherits legacy credential-change taint");
+	CHECK(dtape_task_is_tainted(&parent) && dtape_task_is_tainted(&child), "fork inherits typed credential-change taint");
 	CHECK(dtape_task_credentials(&child, dserver_credential_seteuid, 0, 0, &result) == dtape_credential_denied &&
 		dtape_task_is_tainted(&child), "a rejected call cannot clear existing taint");
 	pthread_mutex_destroy(&child.xnu_task.lock);
@@ -861,7 +872,7 @@ int main(int argc, char** argv) {
 	} else {
 		test_numeric_credential_equality();
 		test_exec_baseline_equality();
-		test_initial_and_legacy_state();
+		test_initial_and_typed_state();
 		test_task_copy_and_exec_state();
 		test_concurrent_snapshot();
 	}

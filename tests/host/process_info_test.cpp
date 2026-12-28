@@ -1,7 +1,7 @@
 // Exercises the production Process snapshot and RPC bodies, with real task
 // credential locking and controlled replacement/exit boundaries. No guest or
 // native process credentials are changed by this host control.
-#include <darlingserver/duct-tape/task.h>
+#include "guest-credential-fixture.h"
 #include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
 #include <darlingserver/utility.hpp>
@@ -397,14 +397,14 @@ static void testConcurrentReplacement() {
 static void testConcurrentChanges() {
 	dtape_task_t task;
 	initTask(task, 501);
-	dtape_task_uidgid(&task, 501, 20, nullptr, nullptr);
+	fixture_next_generation(&task, 501, 20);
 	DarlingServer::Process process{&task};
 	process._groups = {21, 31};
 	std::atomic<bool> start{false};
 	std::thread credentials([&] {
 		while (!start.load()) std::this_thread::yield();
 		for (unsigned i = 0; i < 2000; ++i)
-			dtape_task_uidgid(&task, (i & 1) ? 701 : 501, (i & 1) ? 30 : 20, nullptr, nullptr);
+			fixture_next_generation(&task, (i & 1) ? 701 : 501, (i & 1) ? 30 : 20);
 	});
 	std::thread groups([&] {
 		while (!start.load()) std::this_thread::yield();

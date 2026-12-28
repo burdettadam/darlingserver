@@ -193,36 +193,3 @@ void dtape_task_credentials_on_exec(dtape_task_t* task) {
 	dtape_task_credentials_on_exec_locked(task);
 	task_unlock(&task->xnu_task);
 }
-
-void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_uid, int* old_gid) {
-	task_lock(&task->xnu_task);
-	dtape_credentials_t previous = task->credentials;
-	if (old_uid) {
-		*old_uid = task->credentials.effective_uid;
-	}
-	if (old_gid) {
-		*old_gid = task->credentials.effective_gid;
-	}
-	// This internal helper retains collapsed IDs and previous-value returns.
-	// Guest legacy RPC writes remain rejected. -1 alone means unchanged; other
-	// negative values carry valid unsigned IDs, including nobody (-2).
-	if (new_uid != -1) {
-		task->credentials.real_uid = (uint32_t)new_uid;
-		task->credentials.effective_uid = (uint32_t)new_uid;
-		task->credentials.saved_uid = (uint32_t)new_uid;
-	}
-	if (new_gid != -1) {
-		task->credentials.real_gid = (uint32_t)new_gid;
-		task->credentials.effective_gid = (uint32_t)new_gid;
-		task->credentials.saved_gid = (uint32_t)new_gid;
-	}
-	task->credentials_tainted |= !dtape_credentials_equal(&previous, &task->credentials);
-	if (new_uid != -1 || new_gid != -1) {
-		update_token_ids(task);
-	}
-	task_unlock(&task->xnu_task);
-
-	if (new_uid != -1 || new_gid != -1) {
-		dtape_sq_task_tokens_changed(task);
-	}
-}

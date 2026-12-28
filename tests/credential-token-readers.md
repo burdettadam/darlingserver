@@ -92,9 +92,8 @@ The original token-reader component did not itself close the legacy unrestricted
 setter or complete the other activation dependencies. In composed server
 `f49bb60910dc7661624235d4ab63b33e69efdc7d`, the separate legacy RPC closure and
 identity-reader repair leave no production caller of `dtape_task_uidgid`.
-Legacy `uidgid` RPC mutations remain rejected. The activation fixture calls the
-internal helper directly; its new host pass does not exercise or reopen that
-RPC mutation route.
+Legacy `uidgid` RPC mutations remain rejected. The activation fixture now
+uses the typed group and user setters. The internal helper has been removed.
 
 Locked copying returns stored tokens and does not repair initial guest tokens
 or the internal legacy writer. The separate coherence change handles those

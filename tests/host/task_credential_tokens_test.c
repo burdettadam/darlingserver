@@ -1,6 +1,6 @@
 // Activation contract: deliberately fails while legacy Mach token behavior is
 // preserved. Enable DSERVER_TEST_CREDENTIAL_TOKEN_ACTIVATION to discover it in CTest.
-#include <darlingserver/duct-tape/task.h>
+#include "guest-credential-fixture.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -26,7 +26,7 @@ int main(void) {
 	dtape_task_initialize_credentials(&task, NULL);
 	CHECK(task.xnu_task.sec_token.val[0] == 0 && task.xnu_task.sec_token.val[1] == 0,
 		"an initial guest task reports its root UID and GID in its security token");
-	dtape_task_uidgid(&task, 501, 20, NULL, NULL);
+	fixture_drop_ids(&task, 501, 20);
 	CHECK(task.xnu_task.sec_token.val[0] == 501 && task.xnu_task.sec_token.val[1] == 20,
 		"security-token effective IDs follow the process credentials");
 	CHECK(task.xnu_task.audit_token.val[3] == 501 && task.xnu_task.audit_token.val[4] == 20,

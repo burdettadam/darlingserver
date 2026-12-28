@@ -14,9 +14,8 @@ policy. At that stage, the `uidgid` RPC retained its wire format, previous-value
 return convention, unsigned-ID handling and permissive identity changes. A
 legacy change updated all three IDs in the selected tuple, matching the collapsed
 identity exposed by those clients. The later [typed operations](credential-operations.md)
-and [legacy RPC closure](legacy-uidgid.md) supersede that guest-callable policy;
-the internal legacy helper retains its calling convention. The coherence change
-explicitly updates its earlier token expectations.
+and [legacy RPC closure](legacy-uidgid.md) supersede that guest-callable policy.
+The internal legacy writer was subsequently removed.
 
 At the preparation baseline, `dtape_task_initialize_credentials()` initializes the kernel/initial guest state
 or copies a parent snapshot while holding the parent's task lock. It preserves
@@ -68,8 +67,8 @@ tests/run-host.sh task_credentials
 ```
 
 The test compiles the real `duct-tape/src/task-credentials.c` with a small task
-container and a real pthread mutex. It checks initialization, legacy return
-values, the unchanged-value sentinel, high unsigned IDs, coherent guest tokens,
+container and a real pthread mutex. It checks initialization, typed updates,
+the unchanged-value sentinel, high unsigned IDs, coherent guest tokens,
 snapshot inheritance, successful-exec saved IDs and independent parent state.
 Concurrent reader/writer loops exercise complete UID/GID updates and parent
 snapshot copying. The notification stub reacquires the task lock to catch a
@@ -113,7 +112,7 @@ This section is the retained source audit of `f49bb609`, before the separate
 coherence change. Its historical failures and conflicting preparation
 expectations are evidence, not requirements to preserve stale production state.
 
-The fixture creates a task with PID 42 and no parent, then calls the internal
+The historical fixture created a task with PID 42 and no parent, then called the internal
 `dtape_task_uidgid(task, 501, 20, ...)` helper directly. The source at `f49bb609`
 has the following behavior:
 

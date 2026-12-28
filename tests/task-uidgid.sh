@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
-# Build the real dtape_task_uidgid() from duct-tape/src/task.c on the host and
-# check that only -1 means "unchanged": other ids, including negative ones such
-# as -2 (nobody), are stored and read back.
+# Check the typed task operations and the read-only compatibility RPC.
+# With a historical revision, run its original task.c sentinel check.
 # Usage: tests/task-uidgid.sh [git revision]
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-if [[ $# -ge 1 ]]; then
-    source=$(git -C "$root" show "$1:duct-tape/src/task.c")
-else
-    source=$(cat "$root/duct-tape/src/task.c")
+if [[ $# == 0 ]]; then
+    bash "$root/tests/run-host.sh" task_credentials
+    exec bash "$root/tests/run-host.sh" legacy_uidgid
 fi
+source=$(git -C "$root" show "$1:duct-tape/src/task.c")
 body=$(awk '/^void dtape_task_uidgid\(/ { grab = 1 } grab { print } grab && /^};?$/ { exit }' <<<"$source")
 [[ -n $body ]] || { echo "dtape_task_uidgid not found" >&2; exit 2; }
 work=$(mktemp -d)

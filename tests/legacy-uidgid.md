@@ -43,11 +43,9 @@ pin `f0ec3a35342741bfb32d308ebc3e943ba9af0c52`.
 That internal-reader list is superseded in composed server
 `f49bb60910dc7661624235d4ab63b33e69efdc7d`. The separate
 [identity-reader repair](credential-identity-readers.md) routes those consumers
-through the checked Process credential path. A source audit of `src/` and
-`duct-tape/src/` finds no remaining production call to `dtape_task_uidgid`; only
-its definition remains there. Host fixtures still call the helper directly.
-`Call::Uidgid::processCall` continues to reject every mutation tuple and does
-not select that helper, even for a privileged caller.
+through the checked Process credential path. The internal collapsed-ID writer
+has been removed. Host fixtures use typed operations. `Call::Uidgid::processCall`
+continues to reject every mutation tuple, even for a privileged caller.
 
 The pending token-activation fixture therefore exercises an internal legacy
 writer, not an open guest RPC write route. Its expectations and the preserved

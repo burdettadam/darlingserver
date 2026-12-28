@@ -1,7 +1,7 @@
 // Execute task.c's actual creation/attachment functions and task-credentials.c.
 // Native IPC, VM, scheduler and reference objects are host stand-ins; see
 // tests/task-construction.md for the exact boundary and negative control.
-#include <darlingserver/duct-tape/task.h>
+#include "guest-credential-fixture.h"
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -287,7 +287,7 @@ static void test_parent_and_replacement(void) {
 	dtape_task_t* parent = dtape_task_create(kernel, 50, &other_context, native_architecture());
 	CHECK(parent != kernel && guest_tokens_match(parent) && enabled_with_final_tokens(parent) && kernel_tokens_match(kernel),
 		"a guest copied from the kernel receives guest tokens without changing the kernel");
-	dtape_task_uidgid(parent, 501, 20, NULL, NULL);
+	fixture_drop_ids(parent, 501, 20);
 	parent->xnu_task.audit_token.val[0] = 91;
 	parent->xnu_task.audit_token.val[6] = 92;
 	parent->xnu_task.audit_token.val[7] = 93;
@@ -326,7 +326,7 @@ static void test_restricted_candidate(void) {
 	dtape_task_init();
 	dtape_task_t* kernel = attach_context(&kernel_context);
 	dtape_task_t* parent = dtape_task_create(kernel, 50, &other_context, native_architecture());
-	dtape_task_uidgid(parent, 501, 20, NULL, NULL);
+	fixture_drop_ids(parent, 501, 20);
 	struct fixture_ipc_port unprivileged = {1}, privileged = {1};
 	parent->xnu_task.exc_actions[1] = (struct fixture_exception_action){&unprivileged, 1, 2, false};
 	parent->xnu_task.exc_actions[2] = (struct fixture_exception_action){&privileged, 3, 4, true};
