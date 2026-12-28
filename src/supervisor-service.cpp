@@ -50,7 +50,10 @@ struct InstalledExecutables {
 		constexpr auto executable = RecordUse::Executable;
 		if (int error = openRecord({"usr", "bin"}, "darling", caller, cli, executable)) return error;
 		if (int error = openRecord({"usr", "bin"}, "darlingserver", server, daemon, executable)) return error;
-		if (int error = openRecord({"usr", "libexec", "darling", "bin"}, "mldr", loader, mldr, RecordUse::Loader))
+		// Match Config::defaultMldrPath() for the installed server. The binfmt
+		// copy in bin/mldr has the same bytes but a different executable inode.
+		if (int error = openRecord({"usr", "libexec", "darling", "usr", "libexec", "darling"},
+			"mldr", loader, mldr, RecordUse::Loader))
 			return error;
 		if (mldr.st_mode & (S_ISUID | S_ISGID)) return -EPERM;
 		auto same = [](const struct stat& a, const struct stat& b) {
