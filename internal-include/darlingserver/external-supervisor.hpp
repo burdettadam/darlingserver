@@ -66,6 +66,7 @@ public:
 		std::optional<MemoryLaunch> _memory;
 		std::optional<LaunchCaller> _caller;
 		std::optional<ProcessPins> _processes;
+		int retainCallerPin(pid_t pid, FD& lifetime);
 	public:
 		explicit LaunchAuthority(LaunchInputs inputs) : _inputs(std::move(inputs)) {}
 		LaunchAuthority(const LaunchAuthority&) = delete;
@@ -73,9 +74,10 @@ public:
 		explicit operator bool() const { return _processes.has_value(); }
 		int listener() const { return _inputs ? _inputs->listener.fd() : -1; }
 		void reset() { _processes.reset(); _caller.reset(); _memory.reset(); _inputs.reset(); }
-		// Before creating the caller, validate the independent native identity
-		// and return a close-on-exec alias of the owner's selected image.
-		int prepareDelivery(NativeExecGenerationObserver::CaptureIdentity identity,
+		// Single-threaded owner only. Return a retained child PID to the
+		// supervisor, zero and a private image alias to the child, or -errno.
+		// The supervisor remains responsible for reaping a successful child.
+		pid_t createCaller(NativeExecGenerationObserver::CaptureIdentity identity,
 			int (*validate)(int), FD& delivery, bool escrowStandardPlans = false);
 		// The native owner retains its own child before accepting the two
 		// descendant pins. This alone never authorizes enrollment.
