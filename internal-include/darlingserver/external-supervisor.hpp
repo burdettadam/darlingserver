@@ -49,7 +49,9 @@ public:
 		uid_t uid;
 		gid_t gid;
 		FD callerImage, serverImage, initialLoader;
-		std::optional<MemoryLaunch> memory;
+		// An installed snapshot requires a complete memory launch. Only
+		// enrollment-only owners may omit it.
+		std::optional<FD> verifiedInitialImage;
 	};
 	// Only process lifetimes are learned after launch. This is a native
 	// ownership transfer, never a request format or a source of credentials.
@@ -61,6 +63,7 @@ public:
 	// except a busy output consumes the record, including cancellation.
 	class LaunchAuthority final {
 		std::optional<LaunchInputs> _inputs;
+		std::optional<MemoryLaunch> _memory;
 		std::optional<LaunchCaller> _caller;
 		std::optional<ProcessPins> _processes;
 	public:
@@ -69,7 +72,11 @@ public:
 		LaunchAuthority& operator=(const LaunchAuthority&) = delete;
 		explicit operator bool() const { return _processes.has_value(); }
 		int listener() const { return _inputs ? _inputs->listener.fd() : -1; }
-		void reset() { _processes.reset(); _caller.reset(); _inputs.reset(); }
+		void reset() { _processes.reset(); _caller.reset(); _memory.reset(); _inputs.reset(); }
+		// Before creating the caller, validate the independent native identity
+		// and return a close-on-exec alias of the owner's selected image.
+		int prepareDelivery(NativeExecGenerationObserver::CaptureIdentity identity,
+			int (*validate)(int), FD& delivery, bool escrowStandardPlans = false);
 		// The native owner retains its own child before accepting the two
 		// descendant pins. This alone never authorizes enrollment.
 		int retainCaller(pid_t pid, FD lifetime);

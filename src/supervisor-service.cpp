@@ -103,7 +103,7 @@ int readSelected(std::initializer_list<const char*> parents, const char* name,
 
 // Retain bytes only. A matching generation does not register a process or
 // authorize execution. The server still verifies the complete installation.
-int prepareInitialImage(const ProtectedGenerationSelection& selected, ReadableObject& output) {
+int prepareInitialImage(const ProtectedGenerationSelection& selected, FD& output) {
 	const auto root = {"var", "lib", "darling", "composefs", "generation"};
 	std::string bytes;
 	if (int error = readSelected(root, "generation.json", selected.manifestDigest, bytes)) return error;
@@ -143,7 +143,13 @@ int prepareInitialImage(const ProtectedGenerationSelection& selected, ReadableOb
 	if (info.st_gid || (info.st_mode & 07777) != entry->mode) return -EPERM;
 	ReadableObject source;
 	if (int error = ReadableObject::pin(file.fd(), source)) return error;
-	return SealedPayload::capture(source, payload->size, payload->digest, maxInitialImage, output);
+	ReadableObject sealed;
+	if (int error = SealedPayload::capture(source, payload->size, payload->digest, maxInitialImage, sealed))
+		return error;
+	FD retained(fcntl(sealed.descriptor(), F_DUPFD_CLOEXEC, 3));
+	if (retained.fd() < 0) return -errno;
+	output = std::move(retained);
+	return 0;
 }
 }
 }
@@ -207,7 +213,7 @@ int serve() {
 	StartupComposefsSelection selection;
 	FD image;
 	if (int error = loadSelection(selection, image)) return error;
-	Filesystem::ReadableObject initialImage;
+	FD initialImage;
 	if (int error = Filesystem::prepareInitialImage(selection.generation, initialImage)) return error;
 	InstalledExecutables executables;
 	if (int error = executables.load()) return error;
@@ -217,7 +223,7 @@ int serve() {
 	// callback cannot register processes or replace these references.
 	ExternalSupervisor::LaunchAuthority owner({std::move(listener), selection.generation.manifestDigest,
 		selection.launcherUid, selection.launcherGid, std::move(executables.caller),
-		std::move(executables.server), std::move(executables.loader), {}});
+		std::move(executables.server), std::move(executables.loader), std::move(initialImage)});
 	sd_event* event = nullptr;
 	int result = sd_event_new(&event);
 	if (result < 0) return result;

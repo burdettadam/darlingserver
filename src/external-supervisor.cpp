@@ -317,8 +317,31 @@ int ExternalSupervisor::sendReply(int fd, const NativeWorkContext& budget, Valid
 	}
 }
 
+int ExternalSupervisor::LaunchAuthority::prepareDelivery(
+	NativeExecGenerationObserver::CaptureIdentity identity, int (*validate)(int),
+	FD& delivery, bool escrowStandardPlans) {
+	if (!_inputs || _caller || _memory) return -EALREADY;
+	if (delivery.fd() >= 0) return -EBUSY;
+	if (!_inputs->verifiedInitialImage) return -ENODATA;
+	if (identity.uid != _inputs->uid || identity.gid != _inputs->gid) return -ESTALE;
+	auto& image = *_inputs->verifiedInitialImage;
+	FD copy(fcntl(image.fd(), F_DUPFD_CLOEXEC, 3));
+	if (copy.fd() < 0) return -errno;
+	std::optional<MemoryLaunch> candidate(MemoryLaunch{std::move(identity),
+		std::move(image), validate, escrowStandardPlans});
+	if (int error = prepareMemoryLaunch(candidate)) {
+		image = std::move(candidate->verifiedInitialImage);
+		return error;
+	}
+	_memory = std::move(candidate);
+	_inputs->verifiedInitialImage.reset();
+	delivery = std::move(copy);
+	return 0;
+}
+
 int ExternalSupervisor::LaunchAuthority::retainCaller(pid_t pid, FD lifetime) {
 	if (!_inputs || _caller) return -EALREADY;
+	if (_inputs->verifiedInitialImage) return -ENODATA;
 	if (pid <= 1 || pid == getpid()) return -EINVAL;
 	if (int error = moveAboveStdio(lifetime)) return error;
 	// Require a direct, live child even when PIDFD_GET_INFO is unavailable.
@@ -350,6 +373,7 @@ int ExternalSupervisor::LaunchAuthority::enroll(
 	if (!_inputs) return -EALREADY;
 	if (!_processes) return -ENODATA;
 	auto record = std::move(*_inputs);
+	auto memory = std::move(_memory);
 	auto caller = std::move(*_caller);
 	auto pins = std::move(*_processes);
 	reset();
@@ -374,7 +398,7 @@ int ExternalSupervisor::LaunchAuthority::enroll(
 	if (int error = prepareLaunch(record.verifiedManifest, caller.pid, caller.lifetime.fd(),
 		caller.image.fd(), {pins.launcher, record.uid, record.gid}, std::move(pins.launcherPin), pins.child,
 		std::move(pins.childPin), std::move(record.serverImage), session,
-		std::move(record.initialLoader), std::move(record.memory))) return error;
+		std::move(record.initialLoader), std::move(memory))) return error;
 	if (int error = session->acceptEnrollment(listener, budget)) {
 		session.reset();
 		return error;
