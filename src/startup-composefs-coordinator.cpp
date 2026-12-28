@@ -878,25 +878,11 @@ int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGenerat
 	if (!_nullDevice) return refuse(-ENODATA);
 	if (int error = startupResourceStatus(_pidfd, _process)) return refuse(error);
 
-	// Resolve from the native root after the drop. Pin each component and
-	// connect through the socket inode, never an environment or guest path.
-	FD parent;
-	if (int error = SupervisorEndpoint::runtimeDirectory(parent)) return refuse(error);
-	int node = beneath(parent.fd(), SupervisorEndpoint::socketName, O_PATH, false);
-	if (node < 0) return refuse(node);
-	parent = FD(node);
-	struct stat socketNode{};
-	if (fstat(parent.fd(), &socketNode)) return refuse(-errno);
-	if (!S_ISSOCK(socketNode.st_mode) || socketNode.st_uid || (socketNode.st_mode & 0002)) return refuse(-EPERM);
-	FD control;
-	if (int error = SupervisorEndpoint::connectPinned(parent.fd(), control)) return refuse(error);
-	struct ucred peer{};
-	socklen_t size = sizeof(peer);
-	if (getsockopt(control.fd(), SOL_SOCKET, SO_PEERCRED, &peer, &size)) return refuse(-errno);
-	if (size != sizeof(peer) || peer.pid <= 0 || peer.uid || peer.gid ||
-		peer.pid == _process || peer.pid == getpid()) return refuse(-EPERM);
+	SupervisorEndpoint::NativeConnection connection;
+	if (int error = SupervisorEndpoint::connectNative(_process, connection)) return refuse(error);
+	const auto& peer = connection.peer;
 	FD initial, replacement;
-	if (int error = SupervisorTransport::enroll(control.fd(), peer,
+	if (int error = SupervisorTransport::enroll(connection.control.fd(), peer,
 		{4, _process, manifest}, _pidfd, initial, replacement)) return refuse(error);
 	if (int error = prepareImageMemory(std::move(initial), peer, mode)) return error;
 	return prepareReplacementImageMemory(std::move(replacement), peer, true, true, escrowStandardPlans);

@@ -75,6 +75,35 @@ inline int runtimeDirectory(FD& output) {
 	return 0;
 }
 
+// Keep the socket inode pinned through enrollment. Only the fixed native
+// directory and the kernel's peer identity participate in this lookup.
+struct NativeConnection {
+	FD node, control;
+	struct ucred peer{};
+};
+
+inline int connectNative(pid_t child, NativeConnection& output) {
+	if (output.node.fd() >= 0 || output.control.fd() >= 0) return -EBUSY;
+	if (child <= 0 || child == getpid()) return -EINVAL;
+	FD parent;
+	if (int error = runtimeDirectory(parent)) return error;
+	int node = NativePath::beneath(parent.fd(), socketName, O_PATH, false);
+	if (node < 0) return node;
+	NativeConnection candidate;
+	candidate.node = FD(node);
+	struct stat info{};
+	if (fstat(node, &info)) return -errno;
+	if (!S_ISSOCK(info.st_mode) || info.st_uid || (info.st_mode & 0002)) return -EPERM;
+	if (int error = connectPinned(node, candidate.control)) return error;
+	auto& peer = candidate.peer;
+	socklen_t size = sizeof(peer);
+	if (getsockopt(candidate.control.fd(), SOL_SOCKET, SO_PEERCRED, &peer, &size)) return -errno;
+	if (size != sizeof(peer) || peer.pid <= 0 || peer.uid || peer.gid ||
+		peer.pid == child || peer.pid == getpid()) return -EPERM;
+	output = std::move(candidate);
+	return 0;
+}
+
 // Readiness alone conveys no identity. The service must still supply an
 // independent launch record to acceptEnrollment.
 int listenNative(gid_t group, FD& output);
