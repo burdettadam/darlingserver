@@ -8,6 +8,7 @@
 #include <darlingserver/utility.hpp>
 #include <darlingserver/exec-native-observers.hpp>
 #include <darlingserver/native-null.hpp>
+#include <darlingserver/native-child.hpp>
 #include <darlingserver/native-process-identity.hpp>
 #include <darlingserver/native-standard-descriptors.h>
 
@@ -778,13 +779,9 @@ static int checkReadinessSocket(int readiness) {
 int StartupComposefsChild::cloneInit(int readiness) {
 	if (*this) return -EBUSY;
 	if (int error = checkReadinessSocket(readiness)) return error;
-#if defined(SYS_clone) && defined(CLONE_PIDFD)
-	// The kernel writes the pidfd only in the parent. This is local lifetime
-	// ownership, never independent evidence for supervisor enrollment.
 	int pin = -1;
-	pid_t child = syscall(SYS_clone, CLONE_NEWPID | CLONE_PIDFD | SIGCHLD, nullptr, &pin, nullptr, 0);
-	if (child < 0) return -errno;
-	if (!child) return 0;
+	const pid_t child = DarlingServer::NativeChild::create(DarlingServer::NativeChild::PidNamespace::New, pin);
+	if (child <= 0) return child;
 	if (pin < 0) {
 		shutdown(readiness, SHUT_RDWR);
 		killAndReap(child, -1);
@@ -798,9 +795,6 @@ int StartupComposefsChild::cloneInit(int readiness) {
 		return error;
 	}
 	return child;
-#else
-	return -ENOSYS;
-#endif
 }
 
 int StartupComposefsChild::adopt(pid_t process, int readiness, StartupComposefsChild& output) {
