@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <new>
+#include <unistd.h>
 
 namespace DarlingServer {
 namespace {
@@ -68,6 +69,26 @@ public:
 	}
 };
 
+}
+
+int StartupComposefsSelection::readInstalled(int fd, const struct stat& observed,
+	StartupComposefsSelection& output, std::optional<std::string_view> snapshot) {
+	if (!S_ISREG(observed.st_mode) || observed.st_nlink != 1 ||
+		(observed.st_mode & (S_ISUID | S_ISGID | S_ISVTX | 0111))) return -EPERM;
+	if (observed.st_size <= 0) return -EINVAL;
+	if (observed.st_size > static_cast<off_t>(maxBytes)) return -E2BIG;
+	char buffer[maxBytes + 1];
+	size_t used = 0;
+	while (used < sizeof(buffer)) {
+		ssize_t count = pread(fd, buffer + used, sizeof(buffer) - used, used);
+		if (count < 0 && errno == EINTR) continue;
+		if (count < 0) return -errno;
+		if (!count) break;
+		used += count;
+	}
+	const std::string_view bytes(buffer, used);
+	if (used != static_cast<size_t>(observed.st_size) || (snapshot && bytes != *snapshot)) return -ESTALE;
+	return parse(bytes, output);
 }
 
 int StartupComposefsSelection::parse(std::string_view bytes, StartupComposefsSelection& output) {

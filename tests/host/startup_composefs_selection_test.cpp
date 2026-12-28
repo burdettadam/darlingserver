@@ -43,6 +43,26 @@ static std::string reportingRecord() {
 
 int main() {
 	StartupComposefsSelection selected;
+	{
+		char path[] = "/tmp/darling-selection-XXXXXX";
+		FD input(mkstemp(path));
+		const auto bytes = record();
+		struct stat observed{};
+		check(input && write(input.fd(), bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()) &&
+			!fstat(input.fd(), &observed), "prepare selection snapshot");
+		check(!StartupComposefsSelection::readInstalled(input.fd(), observed, selected, bytes) &&
+			selected.launcherUid == 1000, "match installed record independently of file offset");
+		selected.launcherUid = 1234;
+		const auto other = replaced(bytes, "1000", "1002");
+		check(StartupComposefsSelection::readInstalled(input.fd(), observed, selected, other) == -ESTALE &&
+			selected.launcherUid == 1234, "reject divergent valid selection without publishing");
+		check(write(input.fd(), " ", 1) == 1 &&
+			StartupComposefsSelection::readInstalled(input.fd(), observed, selected) == -ESTALE,
+			"reject growth even if the original prefix parses");
+		check(!unlink(path) && !fstat(input.fd(), &observed) &&
+			StartupComposefsSelection::readInstalled(input.fd(), observed, selected) == -EPERM &&
+			selected.launcherUid == 1234, "reject retired selection despite a retained descriptor");
+	}
 	check(StartupComposefsSelection::parse(record(), selected) == 0 && selected.generation.identifier == std::string(32, '1') &&
 		selected.generation.manifestDigest[0] == 0x22 && selected.imageVerityDigest[0] == 0x33 &&
 		selected.volume[0] == 0x44 && selected.helperDigest[0] == 0x55 && selected.launcherUid == 1000 && selected.launcherGid == 1001 && !selected.reporting,

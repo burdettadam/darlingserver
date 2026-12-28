@@ -5,6 +5,8 @@
 #include <darlingserver/readonly-guest-stat-policy.hpp>
 #include <string>
 #include <string_view>
+#include <optional>
+#include <sys/stat.h>
 
 namespace DarlingServer {
 
@@ -35,6 +37,10 @@ struct StartupComposefsSelection {
 	// implicit conversions. Refusal preserves output. This format cannot enable
 	// guest authority; guest_activation must be false.
 	static int parse(std::string_view bytes, StartupComposefsSelection& output);
+	// Caller authenticates the directory walk, owner and permissions. The
+	// supervisor also has an independent systemd snapshot to match exactly.
+	static int readInstalled(int fd, const struct stat& observed, StartupComposefsSelection& output,
+		std::optional<std::string_view> snapshot = std::nullopt);
 };
 
 }

@@ -67,7 +67,11 @@ int loadSelection(StartupComposefsSelection& selection, FD& image) {
 		used += count;
 	}
 	if (used != static_cast<size_t>(info.st_size)) return -ESTALE;
-	if (int error = StartupComposefsSelection::parse({buffer, used}, selection)) return error;
+	FD installed;
+	if (int error = openRecord({"var", "lib", "darling", "composefs"}, "selection.json",
+		installed, info)) return error;
+	if (int error = StartupComposefsSelection::readInstalled(installed.fd(), info, selection,
+		std::string_view(buffer, used))) return error;
 	const auto digest = StartupComposefsSelection::imageDigestText(selection.imageVerityDigest);
 	const auto prefix = digest.substr(0, 2);
 	if (int error = openRecord({"var", "lib", "darling", "composefs", "repo", "objects", prefix.c_str()},

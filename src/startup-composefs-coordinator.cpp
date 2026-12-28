@@ -740,14 +740,9 @@ int StartupComposefsRequest::installedSelection(const char* path, uid_t launcher
 		error = addNode(candidate->nodes, candidate->installationNode, "selection.json", false, true, record);
 		if (error) return error;
 		const auto& input = candidate->nodes[record];
-		if (input.observed.st_nlink != 1 || (input.observed.st_mode & (S_ISUID | S_ISGID | S_ISVTX | 0111))) return -EPERM;
-		if (input.observed.st_size <= 0) return -EINVAL;
-		if (input.observed.st_size > static_cast<off_t>(StartupComposefsSelection::maxBytes)) return -E2BIG;
-		std::string bytes(input.observed.st_size, '\0');
-		error = readAt(input.descriptor.fd(), bytes.data(), bytes.size(), 0);
-		if (error) return error == -ENOEXEC ? -ESTALE : error;
 		StartupComposefsSelection authored;
-		error = StartupComposefsSelection::parse(bytes, authored); if (error) return error;
+		error = StartupComposefsSelection::readInstalled(input.descriptor.fd(), input.observed, authored);
+		if (error) return error;
 		if (authored.launcherUid != launcherUid || authored.launcherGid != launcherGid) return -EPERM;
 		candidate->selected.generation = std::move(authored.generation);
 		candidate->selected.imageVerityDigest = authored.imageVerityDigest;
