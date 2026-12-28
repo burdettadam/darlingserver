@@ -376,6 +376,24 @@ int64_t milliseconds() {
 	return int64_t(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
 }
 
+// Use the same kernel handle for observation, signaling and reaping. A
+// numeric wait is only for adoption or cleanup before a pin was acquired.
+int waitStartupChild(pid_t process, int pidfd, siginfo_t& info, int flags) noexcept {
+	// Timed callers must revisit their deadlines on interruption.
+	info = {};
+	int result = waitid(pidfd >= 0 ? P_PIDFD : P_PID, pidfd >= 0 ? pidfd : process,
+		&info, WEXITED | WNOHANG | flags);
+	if (result < 0) return -errno;
+	return info.si_pid && info.si_pid != process ? -ESTALE : 0;
+}
+
+int checkWaitingChild(pid_t process, int pidfd) noexcept {
+	if (pidfd < 0) return -EBADF;
+	siginfo_t info{};
+	if (int error = waitStartupChild(process, pidfd, info, WNOWAIT)) return error;
+	return info.si_pid ? -ECHILD : 0;
+}
+
 void killAndReap(pid_t process, int pidfd) noexcept {
 	if (process <= 0) return;
 #if defined(SYS_pidfd_send_signal)
@@ -392,12 +410,13 @@ void killAndReap(pid_t process, int pidfd) noexcept {
 	int64_t start = milliseconds();
 	if (start < 0) _exit(EX_OSERR);
 	for (;;) {
-		int status = 0;
-		pid_t result = waitpid(process, &status, WNOHANG);
-		if (result == process || (result < 0 && errno == ECHILD)) return;
-		if (result < 0 && errno != EINTR) _exit(EX_OSERR);
+		siginfo_t info{};
+		int error = waitStartupChild(process, pidfd, info, 0);
+		if (error == -ECHILD || (!error && info.si_pid)) return;
+		if (error && error != -EINTR) _exit(EX_OSERR);
 		int64_t now = milliseconds();
 		if (now < 0 || now - start >= 5000) _exit(EX_OSERR);
+		if (error == -EINTR) continue;
 		struct pollfd wait{pidfd, POLLIN, 0};
 		int ready = poll(pidfd < 0 ? nullptr : &wait, pidfd < 0 ? 0 : 1,
 			pidfd < 0 ? 10 : static_cast<int>(5000 - (now - start)));
@@ -405,11 +424,12 @@ void killAndReap(pid_t process, int pidfd) noexcept {
 	}
 }
 
-int waitingChildIdentity(pid_t process, const Filesystem::ComposefsGenerationSelection& selected,
+int waitingChildIdentity(pid_t process, int pidfd, const Filesystem::ComposefsGenerationSelection& selected,
 	const std::array<struct stat, 3>& namespaces) {
-	siginfo_t observation{};
-	if (waitid(P_PID, process, &observation, WEXITED | WNOHANG | WNOWAIT) < 0) return -errno;
-	if (observation.si_pid) return -ECHILD;
+	if (int error = checkWaitingChild(process, pidfd)) return error;
+	int pinned;
+	if (int error = ExecNativeObservers::lifetimePid(pidfd, pinned, getpid())) return error;
+	if (pinned != process) return -ESTALE;
 	FD proc(open("/proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
 	if (proc.fd() < 0) return -errno;
 	struct statfs filesystem{};
@@ -436,9 +456,7 @@ int waitingChildIdentity(pid_t process, const Filesystem::ComposefsGenerationSel
 		if (descriptor.fd() < 0 || fstat(descriptor.fd(), &current) < 0 || fstatfs(descriptor.fd(), &filesystem) < 0) return -errno;
 		if (filesystem.f_type != NSFS_MAGIC || !sameObject(current, namespaces[index])) return -ESTALE;
 	}
-	observation = {};
-	if (waitid(P_PID, process, &observation, WEXITED | WNOHANG | WNOWAIT) < 0) return -errno;
-	return observation.si_pid ? -ECHILD : 0;
+	return checkWaitingChild(process, pidfd);
 }
 
 // The caller has already allocated all strings and pinned all inputs. Only
@@ -493,11 +511,10 @@ int drain(int fd, std::string& text, size_t limit, bool& eof) {
 	}
 }
 
-int helperReceipt(std::string_view receipt, std::string_view digest, int status) {
-	if (!WIFEXITED(status)) return -ECHILD;
-	if (WEXITSTATUS(status) == 0) return receipt == std::string("DSCM1 OK ") + std::string(digest) + "\n" ? 0 : -EPROTO;
+int helperReceipt(std::string_view receipt, std::string_view digest, int exitCode) {
+	if (exitCode == 0) return receipt == std::string("DSCM1 OK ") + std::string(digest) + "\n" ? 0 : -EPROTO;
 	constexpr std::string_view prefix = "DSCM1 ERR ";
-	if (WEXITSTATUS(status) != 2 || receipt.substr(0, prefix.size()) != prefix || receipt.empty() || receipt.back() != '\n') return -EPROTO;
+	if (exitCode != 2 || receipt.substr(0, prefix.size()) != prefix || receipt.empty() || receipt.back() != '\n') return -EPROTO;
 	auto number = receipt.substr(prefix.size(), receipt.size() - prefix.size() - 1);
 	if (number.empty() || number.size() > 4 || number.front() == '0') return -EPROTO;
 	int error = 0;
@@ -528,28 +545,30 @@ int runHelper(int executable, int repository, int target, const std::string& dig
 	killAndReap(helper, -1); return -ENOSYS;
 #endif
 	bool outputDone = false, diagnosticDone = false, exited = false;
-	int status = 0, error = 0;
+	siginfo_t status{};
+	int error = 0;
 	for (;;) {
 		error = drain(outputRead.fd(), receipt, helperReceiptLimit, outputDone); if (error) break;
 		error = drain(diagnosticRead.fd(), diagnostic, helperDiagnosticsLimit, diagnosticDone); if (error) break;
 		if (!exited) {
-			pid_t observed;
-			do { observed = waitpid(helper, &status, WNOHANG); } while (observed < 0 && errno == EINTR);
-			if (observed < 0) { error = -errno; break; }
-			if (observed == helper) exited = true;
+			error = waitStartupChild(helper, pidfd.fd(), status, 0);
+			if (error && error != -EINTR) break;
+			exited = !error && status.si_pid != 0;
 		}
 		if (exited && outputDone && diagnosticDone) break;
 		int64_t now = milliseconds();
 		if (now < 0) { error = -errno; break; }
 		int64_t remaining = helperDeadlineMilliseconds - (now - start);
 		if (remaining <= 0) { error = -ETIMEDOUT; break; }
+		if (error == -EINTR) continue;
 		struct pollfd watched[] = {{outputDone ? -1 : outputRead.fd(), POLLIN, 0},
 			{diagnosticDone ? -1 : diagnosticRead.fd(), POLLIN, 0}, {exited ? -1 : pidfd.fd(), POLLIN, 0}};
 		int ready = poll(watched, 3, static_cast<int>(remaining));
 		if (ready < 0 && errno != EINTR) { error = -errno; break; }
 	}
 	if (error) { if (!exited) killAndReap(helper, pidfd.fd()); return error; }
-	return helperReceipt(receipt, digest, status);
+	if (status.si_code != CLD_EXITED) return -ECHILD;
+	return helperReceipt(receipt, digest, status.si_status);
 }
 
 [[noreturn]] void terminateStartup(const char* stage, int error, StartupComposefsChild& child) {
@@ -761,19 +780,6 @@ static int checkReadinessSocket(int readiness) {
 	return 0;
 }
 
-static int checkWaitingChild(pid_t process, bool reapExited) {
-	siginfo_t observation{};
-	if (waitid(P_PID, process, &observation, WEXITED | WNOHANG | WNOWAIT) < 0) return -errno;
-	if (observation.si_pid) {
-		if (reapExited) {
-			int status;
-			while (waitpid(process, &status, WNOHANG) < 0 && errno == EINTR) {}
-		}
-		return -ECHILD;
-	}
-	return 0;
-}
-
 int StartupComposefsChild::cloneInit(int readiness) {
 	if (*this) return -EBUSY;
 	if (int error = checkReadinessSocket(readiness)) return error;
@@ -792,7 +798,7 @@ int StartupComposefsChild::cloneInit(int readiness) {
 	_process = child;
 	_readiness = readiness;
 	_pidfd = pin;
-	if (int error = checkWaitingChild(child, false)) {
+	if (int error = checkWaitingChild(child, pin)) {
 		retire();
 		return error;
 	}
@@ -806,7 +812,9 @@ int StartupComposefsChild::adopt(pid_t process, int readiness, StartupComposefsC
 	if (output) return -EBUSY;
 	if (process <= 0 || process == getpid()) return -EINVAL;
 	if (int error = checkReadinessSocket(readiness)) return error;
-	if (int error = checkWaitingChild(process, true)) return error;
+	siginfo_t observation{};
+	if (int error = waitStartupChild(process, -1, observation, 0)) return error;
+	if (observation.si_pid) return -ECHILD;
 #if !defined(SYS_pidfd_open)
 	shutdown(readiness, SHUT_RDWR); killAndReap(process, -1);
 	return -ENOSYS;
@@ -1089,7 +1097,7 @@ int StartupComposefsCoordinator::prepare(StartupComposefsRequest&& request, Star
 		error = rootEnvironment(&namespaces); if (error) return refuse(error);
 		for (size_t index = 0; index < namespaces.size(); ++index)
 			if (!sameObject(namespaces[index], selected->namespaces[index])) return refuse(-ESTALE);
-		error = waitingChildIdentity(child._process, selected->selected, selected->namespaces);
+		error = waitingChildIdentity(child._process, child._pidfd, selected->selected, selected->namespaces);
 		if (error) return refuse(error);
 		if (int observer = ExecNativeObservers::inspect(child._pidfd)) return refuse(observer);
 		error = verifyNodes(selected->nodes); if (error) return refuse(error);
@@ -1111,7 +1119,7 @@ int StartupComposefsCoordinator::prepare(StartupComposefsRequest&& request, Star
 		error = rootEnvironment(&namespaces); if (error) terminateStartup("parent", error, child);
 		for (size_t index = 0; index < namespaces.size(); ++index)
 			if (!sameObject(namespaces[index], selected->namespaces[index])) terminateStartup("namespace", -ESTALE, child);
-		error = waitingChildIdentity(child._process, selected->selected, selected->namespaces);
+		error = waitingChildIdentity(child._process, child._pidfd, selected->selected, selected->namespaces);
 		if (error) terminateStartup("child", error, child);
 		selected->nodes.clear();
 		// No root-granted source descriptor crosses a credential transition.

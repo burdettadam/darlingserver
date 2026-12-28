@@ -213,10 +213,10 @@ int main(int argc, char** argv) {
 		"strict helper receipt binds the complete independently selected digest");
 	check(helperReceipt("DSCM1 OK " + std::string(64, '1') + "\nextra", std::string(64, '1'), 0) == -EPROTO,
 		"trailing receipt output refuses");
-	check(helperReceipt("DSCM1 ERR 95\n", std::string(64, '1'), 2 << 8) == -EOPNOTSUPP,
+	check(helperReceipt("DSCM1 ERR 95\n", std::string(64, '1'), 2) == -EOPNOTSUPP,
 		"helper error receipt preserves a native errno");
 	for (const char* receipt : {"DSCM1 ERR 0\n", "DSCM1 ERR 05\n", "DSCM1 ERR -5\n", "DSCM1 ERR 4096\n", "DSCM1 ERR 5\n\n"})
-		check(helperReceipt(receipt, std::string(64, '1'), 2 << 8) == -EPROTO, "malformed errno receipt refuses");
+		check(helperReceipt(receipt, std::string(64, '1'), 2) == -EPROTO, "malformed errno receipt refuses");
 	FD helper(open(argv[1], O_RDONLY | O_CLOEXEC));
 	check(helper.fd() >= 0 && staticExecutable(helper.fd()) == 0, "actual static fixture passes bounded ELF and execution-property checks");
 	check(fchmod(helper.fd(), 04700) == 0 && staticExecutable(helper.fd()) == -ENOEXEC,
@@ -260,14 +260,18 @@ int main(int argc, char** argv) {
 	std::array<struct stat, 3> namespaces{};
 	check(stat("/proc/self/ns/user", &namespaces[0]) == 0 && stat("/proc/self/ns/mnt", &namespaces[1]) == 0 &&
 		stat("/proc/self/ns/pid", &namespaces[2]) == 0, "observe expected native namespace identities");
-	check(waitingChildIdentity(waiting, childSelection, namespaces) == 0,
+	FD waitingPin(syscall(SYS_pidfd_open, waiting, 0));
+	check(waitingPin.fd() >= 0 && checkWaitingChild(waiting, -1) == -EBADF, "require a pinned child for observation");
+	check(waitingChildIdentity(getpid(), waitingPin.fd(), childSelection, namespaces) == -ESTALE,
+		"refuse a numeric identity different from the pinned child");
+	check(waitingChildIdentity(waiting, waitingPin.fd(), childSelection, namespaces) == 0,
 		"actual waiting child binds final native IDs, groups, zero capabilities and namespaces");
 	++childSelection.finalUid;
-	check(waitingChildIdentity(waiting, childSelection, namespaces) == -EPERM,
+	check(waitingChildIdentity(waiting, waitingPin.fd(), childSelection, namespaces) == -EPERM,
 		"different child UID refuses before a native parent drop could make retirement fail");
 	--childSelection.finalUid;
 	++namespaces[1].st_ino;
-	check(waitingChildIdentity(waiting, childSelection, namespaces) == -ESTALE,
+	check(waitingChildIdentity(waiting, waitingPin.fd(), childSelection, namespaces) == -ESTALE,
 		"waiting child in a different mount namespace refuses");
 	FD tcp(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
 	check(tcp.fd() >= 0 && child.cloneInit(tcp.fd()) == -EINVAL && !child,
