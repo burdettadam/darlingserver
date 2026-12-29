@@ -452,12 +452,16 @@ static void evidenceTerminating(int sig, siginfo_t* si, void*) {
 	raise(sig);
 }
 
+// Only glibc supplies the exit status to an exit handler. The service
+// owner can still collect the process status with waitpid on Bionic.
+#ifdef __GLIBC__
 static void evidenceExit(int status, void*) {
 	char a[24];
 	evidenceWrite("darlingserver: exit(");
 	evidenceWrite(evidenceNumber(a + sizeof(a), status));
 	evidenceWrite(")\n");
 }
+#endif
 
 static void leaveEvidence(const char* prefix) {
 	std::string path = std::string(prefix) + "/private/var/log/dserver.log";
@@ -494,7 +498,9 @@ static void leaveEvidence(const char* prefix) {
 	for (int sig: { SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGALRM, SIGVTALRM, SIGXCPU, SIGXFSZ, SIGUSR2, SIGPWR, SIGSTKFLT }) {
 		sigaction(sig, &sa, NULL);
 	}
+#ifdef __GLIBC__
 	on_exit(evidenceExit, NULL);
+#endif
 }
 
 void spawnLaunchd(const char* prefix)

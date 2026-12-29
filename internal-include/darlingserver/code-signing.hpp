@@ -46,7 +46,12 @@ namespace DarlingServer {
 			bool teamVerified = false;
 		};
 
-		using LaunchRequirementBytes = std::basic_string_view<uint8_t>;
+		// C++17 does not specify char_traits<uint8_t>. Keep this binary
+		// input unsigned, including the two-byte lengths and category.
+		struct LaunchRequirementBytes {
+			const uint8_t* data;
+			size_t size;
+		};
 
 		/** The result of verifying an image. */
 		struct Image {

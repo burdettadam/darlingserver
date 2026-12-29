@@ -30,6 +30,8 @@ vm_size_t kalloc_max_prerounded = 0;
 
 void* calloc(size_t count, size_t size);
 #if defined(__ANDROID__)
+// The XNU build uses its own stdlib.h, without Bionic's declaration.
+int posix_memalign(void** ptr, size_t alignment, size_t size);
 static inline void* darling_aligned_alloc(size_t alignment, size_t size) {
 	void* ptr = NULL;
 	if (alignment < sizeof(void*)) {

@@ -40,6 +40,9 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/inotify.h>
+#include <poll.h>
+#include <unordered_set>
 #include <unistd.h>
 
 #include <algorithm>
@@ -589,9 +592,9 @@ namespace {
 	// read. Checking the pages hashes the whole image, and a shared cache is gigabytes, so doing it for
 	// every process that maps the same files stalls the server (which serves every process) for
 	// minutes during the start of a process tree such as a simulator's.
-	// The key is the file's identity: device, inode, size and the change times (the status change time
-	// moves with every write, whatever the modification time was set to), the image's offset and its
-	// CDHash.
+	// Two writes can share both timestamps. Watch the opened inode before
+	// taking its metadata and discard the cache on any filesystem event,
+	// including queue overflow. Without a watch always verify the pages.
 	class PageVerificationCache {
 	public:
 		static PageVerificationCache& sharedInstance() {
@@ -599,7 +602,32 @@ namespace {
 			return instance;
 		}
 
-		static std::optional<std::string> key(int fd, uint64_t offset, const dc_cs_image& image) {
+		struct Key {
+			uint64_t generation;
+			std::string bytes;
+		};
+
+		~PageVerificationCache() {
+			if (_events >= 0) close(_events);
+		}
+
+		std::optional<Key> key(int fd, uint64_t offset, const dc_cs_image& image) {
+			std::lock_guard<std::mutex> lock(_mutex);
+			if (_events >= 0 && (changed() || _entries.size() >= maxEntries || _watches.size() >= maxEntries)) {
+				close(_events);
+				_events = -1;
+				_entries.clear();
+				_watches.clear();
+				++_generation;
+			}
+			if (_events < 0) _events = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+			auto path = "/proc/self/fd/" + std::to_string(fd);
+			if (_events < 0) return std::nullopt;
+			int watch = inotify_add_watch(_events, path.c_str(),
+				IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF);
+			if (watch < 0) return std::nullopt;
+			// A failed page read retains no result but still owns a watch.
+			_watches.insert(watch);
 			struct stat st;
 			if (fstat(fd, &st) != 0) {
 				return std::nullopt;
@@ -620,12 +648,13 @@ namespace {
 			append(image.code_slot_count);
 			append(image.code_limit);
 			result.append(reinterpret_cast<const char*>(image.cdhash), sizeof(image.cdhash));
-			return result;
+			return Key{_generation, std::move(result)};
 		}
 
-		bool lookup(const std::string& key, std::string& problem) {
+		bool lookup(const Key& key, std::string& problem) {
 			std::lock_guard<std::mutex> lock(_mutex);
-			auto it = _entries.find(key);
+			if (key.generation != _generation || changed()) return false;
+			auto it = _entries.find(key.bytes);
 			if (it == _entries.end()) {
 				return false;
 			}
@@ -633,15 +662,20 @@ namespace {
 			return true;
 		}
 
-		void store(const std::string& key, const std::string& problem) {
+		void store(const Key& key, const std::string& problem) {
 			std::lock_guard<std::mutex> lock(_mutex);
-			if (_entries.size() >= maxEntries) {
-				_entries.clear();
-			}
-			_entries[key] = problem;
+			if (key.generation == _generation && !changed() && _entries.size() < maxEntries)
+				_entries[key.bytes] = problem;
 		}
 
 	private:
+		bool changed() const {
+			pollfd pending{_events, POLLIN, 0};
+			return poll(&pending, 1, 0) != 0;
+		}
+		std::unordered_set<int> _watches;
+		int _events = -1;
+		uint64_t _generation = 0;
 		static constexpr size_t maxEntries = 16384;
 		std::mutex _mutex;
 		std::unordered_map<std::string, std::string> _entries;
@@ -650,7 +684,7 @@ namespace {
 	// `keep` says whether an earlier result may be used and this one kept.
 	std::string codePageProblem(int fd, uint64_t offset, const dc_cs_image& image, bool keep = true) {
 		auto& cache = PageVerificationCache::sharedInstance();
-		auto key = keep ? PageVerificationCache::key(fd, offset, image) : std::nullopt;
+		auto key = keep ? cache.key(fd, offset, image) : std::nullopt;
 		std::string problem;
 		if (key && cache.lookup(*key, problem)) {
 			return problem;
@@ -983,34 +1017,33 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 };
 
 int DarlingServer::CodeSigning::checkLaunchRequirement(const Image& image, LaunchRequirementBytes bytes) {
-	if (bytes.size() < 2 || bytes.size() > DSERVER_LAUNCH_REQUIREMENT_MAX ||
-			bytes[0] != DSERVER_LAUNCH_REQUIREMENT_VERSION ||
-			(bytes[1] != DSERVER_LAUNCH_REQUIREMENT_ALL && bytes[1] != DSERVER_LAUNCH_REQUIREMENT_ANY)) {
+	if (!bytes.data || bytes.size < 2 || bytes.size > DSERVER_LAUNCH_REQUIREMENT_MAX ||
+			bytes.data[0] != DSERVER_LAUNCH_REQUIREMENT_VERSION ||
+			(bytes.data[1] != DSERVER_LAUNCH_REQUIREMENT_ALL && bytes.data[1] != DSERVER_LAUNCH_REQUIREMENT_ANY)) {
 		return -EINVAL;
 	}
 
-	const bool all = bytes[1] == DSERVER_LAUNCH_REQUIREMENT_ALL;
+	const bool all = bytes.data[1] == DSERVER_LAUNCH_REQUIREMENT_ALL;
 	bool matched = all;
 	unsigned seen = 0;
-	bytes.remove_prefix(2);
+	bytes = {bytes.data + 2, bytes.size - 2};
 
 	auto take = [](LaunchRequirementBytes& input, LaunchRequirementBytes& value) {
-		if (input.size() < 2) {
+		if (input.size < 2) {
 			return false;
 		}
-		size_t length = (size_t(input[0]) << 8) | input[1];
-		input.remove_prefix(2);
-		if (length > input.size()) {
+		size_t length = (size_t(input.data[0]) << 8) | input.data[1];
+		if (length > input.size - 2) {
 			return false;
 		}
-		value = input.substr(0, length);
-		input.remove_prefix(length);
+		value = {input.data + 2, length};
+		input = {value.data + length, input.size - 2 - length};
 		return true;
 	};
 
-	while (!bytes.empty()) {
-		uint8_t kind = bytes.front();
-		bytes.remove_prefix(1);
+	while (bytes.size) {
+		uint8_t kind = *bytes.data++;
+		--bytes.size;
 		if (kind < DSERVER_LAUNCH_FACT_IDENTIFIER || kind > DSERVER_LAUNCH_FACT_CATEGORY || (seen & (1u << kind))) {
 			return -EINVAL;
 		}
@@ -1021,24 +1054,24 @@ int DarlingServer::CodeSigning::checkLaunchRequirement(const Image& image, Launc
 			return -EINVAL;
 		}
 		bool factMatched = false;
-		while (!values.empty()) {
+		while (values.size) {
 			LaunchRequirementBytes value;
 			if (!take(values, value)) {
 				return -EINVAL;
 			}
 			if (kind == DSERVER_LAUNCH_FACT_CATEGORY) {
-				if (value.size() != 1 || value[0] > 10) {
+				if (value.size != 1 || value.data[0] > 10) {
 					return -EINVAL;
 				}
 				factMatched |= image.launchIdentity.category != LaunchCategory::unknown &&
-					value[0] == static_cast<uint8_t>(image.launchIdentity.category);
+					value.data[0] == static_cast<uint8_t>(image.launchIdentity.category);
 			} else {
 				std::string_view expected(kind == DSERVER_LAUNCH_FACT_IDENTIFIER ? image.state.identifier : image.state.team_id);
 				// QUIRK: a team identifier that the signature only claims counts, whoever signed. Evidence:
 				// black-box observation of macOS's on-disk checks (darlinghq/darling#6022), applied to launches
 				// because Darling enforces nothing by default. Test: testLaunchRequirement, "claimed team".
-				factMatched |= !expected.empty() && expected.size() == value.size() &&
-					std::memcmp(expected.data(), value.data(), value.size()) == 0;
+				factMatched |= !expected.empty() && expected.size() == value.size &&
+					std::memcmp(expected.data(), value.data, value.size) == 0;
 			}
 		}
 		matched = all ? (matched && factMatched) : (matched || factMatched);

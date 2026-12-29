@@ -27,6 +27,11 @@ int captureKey(int fd, const VolumeId& volume, const GenerationId& generation,
 	NativeHandleProfile profile, Key& output, uint64_t& liveMountId) {
 	try {
 		if (!validNativeHandleProfile(profile) || !nonzero(volume) || !nonzero(generation)) return -EINVAL;
+#ifndef MAX_HANDLE_SZ
+		// Bionic has no name_to_handle_at interface. A path or inode
+		// number cannot substitute for an opaque filesystem identity.
+		return -EOPNOTSUPP;
+#else
 		int flags = AT_EMPTY_PATH;
 		if (profile == NativeHandleProfile::IdentityOnly) {
 #ifdef AT_HANDLE_FID
@@ -47,6 +52,7 @@ int captureKey(int fd, const VolumeId& volume, const GenerationId& generation,
 		Key candidate{volume, generation, handle->handle_type,
 			std::vector<uint8_t>(handle->f_handle, handle->f_handle + handle->handle_bytes), profile};
 		output = std::move(candidate); liveMountId = mount; return 0;
+#endif
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 

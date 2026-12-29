@@ -34,6 +34,11 @@
 #include <mach/coalition.h>
 #include <kern/thread_group.h>
 
+// Darling also supplies this query for ARM64 bank tasks without coalitions.
+#if CONFIG_COALITIONS || (defined(__DARLING__) && CONFIG_THREAD_GROUPS)
+struct thread_group *task_coalition_get_thread_group(task_t task);
+#endif
+
 #if CONFIG_COALITIONS
 
 void coalitions_init(void);
@@ -68,7 +73,6 @@ boolean_t task_coalition_adjust_focal_count(task_t task, int count, uint32_t *ne
 uint32_t task_coalition_focal_count(task_t task);
 boolean_t task_coalition_adjust_nonfocal_count(task_t task, int count, uint32_t *new_count);
 uint32_t task_coalition_nonfocal_count(task_t task);
-struct thread_group *task_coalition_get_thread_group(task_t task);
 void     coalition_set_thread_group(coalition_t coal, struct thread_group *tg);
 struct thread_group *kdp_coalition_get_thread_group(coalition_t coal);
 struct thread_group *coalition_get_thread_group(coalition_t coal);
