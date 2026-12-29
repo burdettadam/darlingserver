@@ -76,6 +76,10 @@ public:
 		// A retry keeps the listener and selection, never part of a prior launch.
 		std::optional<Attempt> _attempt;
 		int retainCallerPin(pid_t pid, FD& lifetime);
+		using Request = SupervisorTransport::RequestLifetime;
+		using Clock = NativeWorkContext::Clock;
+		int checkRequest(const Request& requester, Clock::time_point deadline) const;
+		int prepareInputs(Request requester, Clock::time_point deadline);
 	public:
 		LaunchAuthority(FD listener, std::unique_ptr<const SupervisorSelection> selection)
 			: _selection(std::move(selection)), _listener(std::move(listener)) {}
@@ -84,6 +88,26 @@ public:
 		explicit operator bool() const { return _attempt && _attempt->processes.has_value(); }
 		int listener() const { return _listener.fd(); }
 		bool hasInputs() const { return _attempt.has_value(); }
+		// A single packet, bound to this installation and requester. This
+		// records intent only. No attempt exists while policy is pending.
+		class StartIntent final {
+			LaunchAuthority& owner;
+			Request retained;
+			Clock::time_point deadline{};
+		public:
+			explicit StartIntent(LaunchAuthority& authority) : owner(authority) {}
+			StartIntent(const StartIntent&) = delete;
+			StartIntent& operator=(const StartIntent&) = delete;
+			int receive(const Request& requester, Clock::time_point limit = Clock::time_point::max());
+			const StartupComposefsSelection* selection() const {
+				return owner._selection && owner._selection->initialImage ? &owner._selection->selection : nullptr;
+			}
+			const Request& request() const { return retained; }
+			void discard() { retained = {}; }
+			// The trusted launch producer consumes this once, after its
+			// independent checks. Revalidate the original pins and budget.
+			int begin();
+		};
 		// Start the enrollment budget when the request is retained. Waiting for
 		// the caller or descendant pins must not extend it.
 		int begin(SupervisorTransport::RequestLifetime requester,

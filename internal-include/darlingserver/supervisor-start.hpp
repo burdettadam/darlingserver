@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <darlingserver/external-supervisor.hpp>
 #include <darlingserver/supervisor-endpoint.hpp>
 #include <darlingserver/supervisor-policy.hpp>
 #include <systemd/sd-event.h>
@@ -10,12 +11,13 @@ namespace DarlingServer::SupervisorEvent {
 class StartWatch final {
 	using Request = SupervisorTransport::RequestLifetime;
 	using Clock = NativeWorkContext::Clock;
-	const StartupComposefsSelection& selected;
 	FD listener;
 	sd_event_source *incoming = nullptr, *channel = nullptr, *process = nullptr, *timer = nullptr;
 	sd_bus* bus = nullptr;
 	sd_bus_slot* pending = nullptr;
 	Request request;
+	ExternalSupervisor::LaunchAuthority::StartIntent intent;
+	const StartupComposefsSelection* const selected;
 
 	int finish() {
 		timer = sd_event_source_disable_unref(timer);
@@ -26,6 +28,7 @@ class StartWatch final {
 			sd_bus_detach_event(bus);
 			bus = sd_bus_close_unref(bus);
 		}
+		intent.discard();
 		request = {};
 		return 0;
 	}
@@ -45,7 +48,7 @@ class StartWatch final {
 				sd_bus_message_read(message, "bb", &allowed, &challenge) > 0 &&
 				sd_bus_message_skip(message, "a{ss}") > 0 &&
 				sd_bus_message_exit_container(message) >= 0 && !allowed &&
-				!self.request.checkOrdinary(self.selected.launcherUid, self.selected.launcherGid) &&
+				!self.request.checkOrdinary(self.selected->launcherUid, self.selected->launcherGid) &&
 				Clock::now() < self.request.retainedAt() + SupervisorPolicy::window) {
 			const char refusal = 'D';
 			(void)send(self.request.channel(), &refusal, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
@@ -58,11 +61,11 @@ class StartWatch final {
 		auto& self = *static_cast<StartWatch*>(data);
 		if (fd != self.request.channel() || (events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) ||
 				self.pending) return self.finish();
-		int result = self.request.receiveOrdinaryMarker(Request::startMarker);
+		int result = self.intent.receive(self.request);
 		if (result == -EAGAIN || result == -EINTR) return 0;
 		if (result || sd_bus_open_system(&self.bus) < 0 ||
 				sd_bus_attach_event(self.bus, sd_event_source_get_event(source), 0) < 0 ||
-				SupervisorPolicy::submit(self.bus, self.request, self.selected,
+				SupervisorPolicy::submit(self.bus, self.intent.request(), *self.selected,
 					"io.github.burdettadam.darling.start", answer, &self, &self.pending) < 0)
 			return self.finish();
 		return 0;
@@ -78,7 +81,7 @@ class StartWatch final {
 		if (result) return sd_event_exit(loop, 1);
 		if (self.channel) return 0;
 		ucred peer{};
-		if (readChannelPeer(client.fd(), peer) || !self.selected.matchesLauncher(peer.uid, peer.gid) ||
+		if (readChannelPeer(client.fd(), peer) || !self.selected->matchesLauncher(peer.uid, peer.gid) ||
 				self.request.retain(client.fd(), peer, Request::Check::OrdinaryIds)) return 0;
 		const auto left = std::chrono::duration_cast<std::chrono::microseconds>(
 			self.request.retainedAt() + SupervisorPolicy::window - Clock::now()).count();
@@ -90,7 +93,8 @@ class StartWatch final {
 		return 0;
 	}
 public:
-	explicit StartWatch(const StartupComposefsSelection& selection) : selected(selection) {}
+	explicit StartWatch(ExternalSupervisor::LaunchAuthority& owner)
+		: intent(owner), selected(intent.selection()) {}
 	StartWatch(const StartWatch&) = delete;
 	StartWatch& operator=(const StartWatch&) = delete;
 	~StartWatch() {
@@ -100,6 +104,7 @@ public:
 
 	int attach(sd_event* loop, gid_t group) {
 		if (incoming) return -EBUSY;
+		if (!selected) return -ENODATA;
 		FD directory;
 		if (int error = SupervisorEndpoint::runtimeDirectory(directory)) return error;
 		if (int error = SupervisorEndpoint::listenAt(directory.fd(), group, listener,

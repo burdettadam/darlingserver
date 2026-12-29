@@ -326,27 +326,48 @@ static int copyLaunchDescriptor(const FD& source, FD& target) {
 	return 0;
 }
 
-int ExternalSupervisor::LaunchAuthority::begin(SupervisorTransport::RequestLifetime requester,
-	NativeWorkContext::Clock::time_point limit) {
+int ExternalSupervisor::LaunchAuthority::checkRequest(const Request& requester, Clock::time_point deadline) const {
 	if (_attempt || _busy) return -EBUSY;
-	if (!_listener) return -EBADF;
+	if (_listener.fd() < 0) return -EBADF;
 	if (!_selection) return -ENODATA;
 	const auto& selected = _selection->selection;
 	const int error = _selection->initialImage
 		? requester.checkOrdinary(selected.launcherUid, selected.launcherGid)
 		: requester.status();
 	if (error) return error;
-	Attempt inputs;
-	// An empty nonblocking read must not renew the request's budget.
-	const auto deadline = requester.retainedAt() + SupervisorTransport::timeout;
-	inputs.deadline = limit < deadline ? limit : deadline;
-	if (NativeWorkContext::Clock::now() >= inputs.deadline) return -ETIMEDOUT;
-	if (_selection->initialImage) {
-		// The start request travels on the independent ordinary channel.
-		// The enrollment listener never accepts a command or selects a peer.
-		if (int result = requester.receiveOrdinaryMarker(SupervisorTransport::RequestLifetime::startMarker))
-			return result;
+	return Clock::now() >= deadline ? -ETIMEDOUT : 0;
+}
+
+int ExternalSupervisor::LaunchAuthority::StartIntent::receive(const Request& requester, Clock::time_point limit) {
+	if (retained.channel() >= 0) return -EBUSY;
+	if (!selection()) return -ENODATA;
+	const auto end = requester.retainedAt() + SupervisorTransport::timeout;
+	deadline = limit < end ? limit : end;
+	if (int error = owner.checkRequest(requester, deadline)) return error;
+	if (int error = requester.receiveOrdinaryMarker(Request::startMarker)) return error;
+	retained = requester;
+	return 0;
+}
+
+int ExternalSupervisor::LaunchAuthority::StartIntent::begin() {
+	if (retained.channel() < 0) return -ENODATA;
+	return owner.prepareInputs(std::move(retained), deadline);
+}
+
+int ExternalSupervisor::LaunchAuthority::begin(Request requester, Clock::time_point limit) {
+	if (_selection && _selection->initialImage) {
+		StartIntent intent(*this);
+		if (int error = intent.receive(requester, limit)) return error;
+		return intent.begin();
 	}
+	const auto end = requester.retainedAt() + SupervisorTransport::timeout;
+	return prepareInputs(std::move(requester), limit < end ? limit : end);
+}
+
+int ExternalSupervisor::LaunchAuthority::prepareInputs(Request requester, Clock::time_point deadline) {
+	if (int error = checkRequest(requester, deadline)) return error;
+	Attempt inputs;
+	inputs.deadline = deadline;
 	if (int result = copyLaunchDescriptor(_selection->caller, inputs.callerImage)) return result;
 	if (int result = copyLaunchDescriptor(_selection->server, inputs.serverImage)) return result;
 	if (_selection->loader.fd() >= 0 || _selection->initialImage)
