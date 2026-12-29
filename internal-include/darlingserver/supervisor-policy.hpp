@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include <darlingserver/supervisor-request-lifetime.hpp>
+#include <darlingserver/startup-composefs-selection.hpp>
+#include <systemd/sd-bus.h>
+#include <limits>
+
+namespace DarlingServer::SupervisorPolicy {
+using Reply = std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)>;
+
+// For a dedicated native worker bus. The caller supplies a fixed host action
+// after checking the request packet. A completed query returns a message,
+// never a launch decision. Do not dispatch the service event loop here.
+inline int query(sd_bus* bus, const SupervisorTransport::RequestLifetime& request,
+		const StartupComposefsSelection& selected, const char* action, Reply& output,
+		const NativeWorkContext& parent = {}) {
+	if (!bus || !action || !*action) return -EINVAL;
+	if (output) return -EBUSY;
+	const auto uid = selected.launcherUid;
+	const auto gid = selected.launcherGid;
+	if (!StartupComposefsSelection::validInvokingIds(uid, gid) ||
+			uid > std::numeric_limits<int32_t>::max()) return -EPERM;
+
+	// An outstanding policy call must not keep a disconnected request alive.
+	// All queries for this request share the original absolute deadline.
+	const auto budget = parent.withDeadline(request.retainedAt() + std::chrono::seconds(3));
+	auto checkpoint = [&]() -> int {
+		if (int error = request.checkOrdinary(uid, gid)) return error;
+		const auto state = budget.checkpoint();
+		if (state.stop == NativeWorkStop::Cancelled) return -ECANCELED;
+		if (state.stop == NativeWorkStop::TimedOut) return -ETIMEDOUT;
+		return state.error;
+	};
+	if (int error = checkpoint()) return error;
+
+	Reply reply(nullptr, sd_bus_message_unref);
+	auto receive = [](sd_bus_message* message, void* data, sd_bus_error*) {
+		static_cast<Reply*>(data)->reset(sd_bus_message_ref(message));
+		return 1;
+	};
+	sd_bus_slot* pending = nullptr;
+	int status = sd_bus_call_method_async(bus, &pending, "org.freedesktop.PolicyKit1",
+		"/org/freedesktop/PolicyKit1/Authority", "org.freedesktop.PolicyKit1.Authority",
+		"CheckAuthorization", receive, &reply, "(sa{sv})sa{ss}us", "unix-process", 2,
+		"pidfd", "h", request.process(), "uid", "i", static_cast<int32_t>(uid),
+		action, 0, 0U, "");
+	if (status < 0) return status;
+	// Destroy the slot before the callback's storage on every exit.
+	std::unique_ptr<sd_bus_slot, decltype(&sd_bus_slot_unref)> slot(pending, sd_bus_slot_unref);
+	for (;;) {
+		if (int error = checkpoint()) return error;
+		status = sd_bus_process(bus, nullptr);
+		if (int error = checkpoint()) return error;
+		if (status == -EINTR) continue;
+		if (status < 0) return status;
+		if (reply) {
+			// The callback also receives remote errors and local bus failures.
+			// Do not publish either as a policy response.
+			const int error = sd_bus_message_get_errno(reply.get());
+			if (error) return error > 0 ? -error : error;
+			if (sd_bus_message_has_signature(reply.get(), "(bba{ss})") <= 0) return -EPROTO;
+			output = std::move(reply);
+			return 0;
+		}
+		if (status > 0) continue;
+		status = sd_bus_wait(bus, budget.pollTimeoutMilliseconds() * 1000ULL);
+		if (status < 0 && status != -EINTR) return status;
+	}
+}
+}

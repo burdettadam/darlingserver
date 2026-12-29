@@ -46,6 +46,14 @@ directories and link the VM driver to dserver_external_supervisor,
 dserver_supervisor_installation, OpenSSL Crypto and libsystemd.
 Keep the same two policy actions and start polkitd.
 
+The peer checks share three seconds from request retention. Use a dedicated
+bus for the worker. In the disposable VM, pause polkitd after it owns its
+bus name and before sending a fresh probe. Require \`-ETIMEDOUT\` with no
+reply after the shared deadline. On a second connection, shut down the
+sender's write side during the wait. Require \`-EPIPE\` before the deadline.
+Resume the daemon before running the original denial and challenge checks.
+Neither timeout nor disconnect counts as a policy denial.
+
 Use a separate disposable image without the production supervisor binary.
 Run the test driver under the unit name darling-exec-supervisor.service
 so the fixed systemd credential path matches. Keep the unit's LoadCredential
