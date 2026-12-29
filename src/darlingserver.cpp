@@ -27,7 +27,6 @@
 #include <string.h>
 #include <stdbool.h>
 #include <sys/prctl.h>
-#include <sys/utsname.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <pwd.h>
@@ -60,6 +59,7 @@
 #include <darlingserver/kernel-overlay.hpp>
 #include <darlingserver/indexed-overlay-preparation.hpp>
 #include <darlingserver/startup-directories.hpp>
+#include <darlingserver/startup-mounts.hpp>
 #include <darlingserver/filesystem-object.hpp>
 #include <darlingserver/run-mode.hpp>
 #include <darlingserver/container-enrollment.hpp>
@@ -495,20 +495,7 @@ static bool testEnvVar(const char* var_name) {
 	return false;
 };
 
-static bool isOnWsl1() {
-	static bool initialized = false;
-	static bool result = false;
-	if (!initialized) {
-		initialized = true;
-		// WSL1 kernels report a release such as "4.4.0-19041-Microsoft"; WSL2 uses "-microsoft-standard".
-		// The match is case-sensitive on purpose: a case-insensitive one would also match WSL2,
-		// which does not need the WSL1 workarounds.
-		struct utsname name;
-		result = uname(&name) == 0 && strstr(name.release, "Microsoft") != NULL;
-	}
-
-	return result;
-}
+using DarlingServer::StartupMounts::isOnWsl1;
 
 static void temp_drop_privileges(uid_t uid, gid_t gid) {
 	// without root there is nothing to drop; the ids are already the user's
@@ -1484,38 +1471,9 @@ int main(int argc, char** argv) {
 		core_limit.rlim_cur = core_limit.rlim_max;
 	}
 
-	// NonRoot has no namespaces and cannot mount anything: the prefix is a copy and /dev/shm is the host's.
-	if (runMode != DarlingServer::RunMode::Mode::NonRoot)
-	{
-		// Since overlay cannot be mounted inside user namespaces, we have to setup a new mount namespace
-		// and do the mount while we can be root
-		if (unshare(CLONE_NEWNS) != 0)
-		{
-			fprintf(stderr, "Cannot unshare PID and mount namespaces: %s\n", strerror(errno));
-			exit(1);
-		}
-
-		// systemd marks / as MS_SHARED and the new namespace inherits that, so without this the
-		// /dev/shm tmpfs and overlay mounts below would propagate back into the host's namespace.
-		if (mount(NULL, "/", NULL, MS_REC | MS_SLAVE, NULL) != 0)
-		{
-			fprintf(stderr, "Cannot remount / as slave: %s\n", strerror(errno));
-			exit(1);
-		}
-
-		int shmMountFlags = MS_NOSUID | MS_NODEV;
-		// Workaround for dumb Microsoft bug: https://github.com/microsoft/WSL/issues/8777
-		if (!isOnWsl1())
-		{
-			shmMountFlags |= MS_NOEXEC;
-		}
-
-		umount("/dev/shm");
-		if (mount("tmpfs", "/dev/shm", "tmpfs", shmMountFlags, NULL) != 0)
-		{
-			fprintf(stderr, "Cannot mount new /dev/shm: %s\n", strerror(errno));
-			exit(1);
-		}
+	if (const char* failure = DarlingServer::StartupMounts::prepare(runMode)) {
+		fprintf(stderr, "%s: %s\n", failure, strerror(errno));
+		exit(1);
 	}
 
 	// Pin the prefix only now, inside the new mount namespace. A descriptor opened before unshare()
