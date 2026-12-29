@@ -329,8 +329,9 @@ case $test in
 		$cxx $flags -DLAUNCHD_HANDSHAKE_INC="\"$work/launchd_handshake.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	overlay_usable)
-		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" overlayIsUsable mountOverlayfs showImageDirectoriesInPrefix > "$work/overlay_usable.inc"
-		$cxx $flags -DOVERLAY_USABLE_INC="\"$work/overlay_usable.inc\"" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/prefix-setup.cpp"
+		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" overlayIsUsable checkImageSource mountOverlayfs showImageDirectoriesInPrefix > "$work/overlay_usable.inc"
+		$cxx $flags -DOVERLAY_USABLE_INC="\"$work/overlay_usable.inc\"" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/prefix-setup.cpp" \
+			"$root/src/startup-directories.cpp" "$root/src/filesystem-object.cpp" "$root/src/utility.cpp"
 		;;
 	guest_core_limit)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" guestCoreLimit > "$work/guest_core_limit.inc"

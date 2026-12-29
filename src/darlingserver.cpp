@@ -1078,7 +1078,8 @@ static int mountOverlayfs(int prefixFd, int workFd, DarlingServer::FD* installed
 	}
 	int mounted = index == OverlayIndex::Required ?
 		DarlingServer::PrefixSetup::mountKernelOverlay<OverlayIndex::Required>(mount, merged.c_str(), lowerPath, upper, work) :
-		DarlingServer::PrefixSetup::mountKernelOverlay<OverlayIndex::Legacy>(mount, merged.c_str(), lowerPath, upper, work);
+		DarlingServer::PrefixSetup::mountKernelOverlay<OverlayIndex::Legacy>(mount, merged.c_str(), lowerPath, upper, work,
+			runMode == DarlingServer::RunMode::Mode::Rootless && !measured && !installedLower);
 	if (mounted != 0) {
 		fprintf(stderr, "Cannot mount overlay: %s\n", strerror(errno));
 		return -1;

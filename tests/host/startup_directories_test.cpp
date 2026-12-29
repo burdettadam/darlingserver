@@ -433,6 +433,7 @@ static bool runAsUser(uid_t uid, gid_t gid, Fn&& fn) {
 }
 [[maybe_unused]] static bool isOnWsl1() { return false; }
 #define open controlled_open
+[[maybe_unused]] static constexpr Mode runMode = Mode::Root;
 #define mount controlled_mount
 #include STARTUP_HELPERS_INC
 #undef mount

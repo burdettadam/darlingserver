@@ -21,6 +21,8 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include <darlingserver/kernel-overlay.hpp>
+#include <darlingserver/startup-directories.hpp>
 #include <darlingserver/prefix-setup.hpp>
 #include <darlingserver/run-mode.hpp>
 
@@ -76,7 +78,7 @@ static int moveOntoPrefix(const std::string& merged, int) { return open(realMoun
 
 #define fstatvfs(fd, st) injectedFstatvfs(fd, st)
 #define openat(...) injectedOpenat(__VA_ARGS__)
-#define mount(...) injectedMount(__VA_ARGS__)
+#define mount injectedMount
 #include OVERLAY_USABLE_INC
 #undef mount
 #undef openat
