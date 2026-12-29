@@ -54,11 +54,17 @@ omit RuntimeDirectory. Stage the verified read-only ComposeFS installation,
 the CLI, server, loader and selected initial image at their installed paths.
 The installation must select UID and GID 1000 with guest activation disabled.
 
-Use a private AF_UNIX SOCK_SEQPACKET listener in the isolated VM. The
-controlled non-set-ID client must independently check that real, effective
+Use a private AF_UNIX SOCK_SEQPACKET listener in the isolated VM. Enable
+SO_PASSCRED on the listener before connecting (PassCredentials=yes for
+a systemd socket). The controlled non-set-ID client must check that real, effective
 and saved user and group IDs are all 1000 and keep its connection open.
-Pass the accepted socket to `extern "C" int check_peer_refusals(int)`.
-Require zero for the two expected refusals. Then have the client close its
+Send one byte `R` with no rights from that same client. This is a test
+probe only. After bounded polling for readability, pass the accepted
+socket to `extern "C" int check_peer_refusals(int)`. The packet's kernel
+credentials must match the original connector. On a separate connection,
+have a child send the probe through the inherited socket while the connector
+remains alive. Require -EPROTO before policy lookup and close that connection.
+For the original sender require zero for the two expected refusals. Then have the client close its
 write side while staying alive. After POLLRDHUP require -EPIPE from a
 second call before closing the socket. Keep the client and observer bounded
 by the VM driver's deadline.

@@ -9,6 +9,16 @@
 using namespace DarlingServer;
 
 namespace {
+// Private refusal fixture only. A connected socket is not a request.
+// Match the sender to the pinned connector before consulting policy.
+int receiveRefusalProbe(int channel, const ucred& peer) {
+	char probe = 0;
+	std::array<FD, 1> none;
+	if (int error = receiveSupervisorPacketN(channel, peer, &probe, sizeof(probe), 0, none))
+		return error;
+	return probe == 'R' ? 0 : -EPROTO;
+}
+
 int check(sd_bus* bus, int pin, const char* action) {
 	sd_bus_message* reply = nullptr;
 	sd_bus_error error = SD_BUS_ERROR_NULL;
@@ -29,6 +39,7 @@ extern "C" int check_peer_refusals(int channel) {
 	FD pin;
 	if (int error = SupervisorTransport::pinExpectedChannelPeer(channel, peer, pin)) return error;
 	if (int error = SupervisorTransport::channelShutdownStatus(channel)) return error;
+	if (int error = receiveRefusalProbe(channel, peer)) return error;
 	std::unique_ptr<const SupervisorInstallation> installation;
 	if (int error = SupervisorInstallation::load(installation)) return error;
 	const auto live = [&]() {
