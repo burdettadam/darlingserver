@@ -38,4 +38,23 @@ inline int watchCaller(sd_event* event, const ExternalSupervisor::LaunchAuthorit
 	source = child;
 	return 0;
 }
+
+// For createCaller, arm the same event source before release. The event
+// loop owner keeps the source on success and remains its sole dispatcher.
+struct CallerWatch final : ExternalSupervisor::LaunchAuthority::CallerWatch {
+	sd_event* event;
+	sd_event_source*& source;
+	sd_event_child_handler_t handler;
+	void* userdata;
+
+	CallerWatch(sd_event* loop, sd_event_source*& output, sd_event_child_handler_t callback, void* data)
+		: event(loop), source(output), handler(callback), userdata(data) {}
+
+	int attach(const ExternalSupervisor::LaunchAuthority& owner) noexcept override {
+		return watchCaller(event, owner, source, handler, userdata);
+	}
+	void rollback() noexcept override {
+		source = sd_event_source_disable_unref(source);
+	}
+};
 }

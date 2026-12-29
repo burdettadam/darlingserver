@@ -320,7 +320,7 @@ int ExternalSupervisor::sendReply(int fd, const NativeWorkContext& budget, Valid
 
 pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	NativeExecGenerationObserver::CaptureIdentity identity, int (*validate)(int),
-	FD& delivery, bool escrowStandardPlans, const NativeWorkContext& context) {
+	FD& delivery, bool escrowStandardPlans, const NativeWorkContext& context, CallerWatch* watch) {
 	if (!_inputs || _caller || _memory) return -EALREADY;
 	if (delivery.fd() >= 0) return -EBUSY;
 	if (!_inputs->verifiedInitialImage) return -ENODATA;
@@ -370,6 +370,11 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	reader = {};
 	FD lifetime(pin);
 	int error = retainCallerPin(child, lifetime);
+	if (!error && watch) {
+		error = watch->attach(*this);
+		if (error > 0) error = -EPROTO;
+	}
+	const bool attached = watch && !error;
 	while (!error) {
 		// The release byte commits the handoff. Recheck the original
 		// deadline and cancellation state on every interrupted send.
@@ -382,6 +387,7 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	}
 	// EOF alone cannot retire a stopped child. Keep the creation pin
 	// until the bounded wait completes, including after a failed release.
+	if (attached) watch->rollback();
 	writer = {};
 	NativeChild::killAndReap(child, _caller ? _caller->lifetime.fd() : lifetime.fd());
 	reset();
