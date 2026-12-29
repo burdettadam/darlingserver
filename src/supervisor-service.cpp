@@ -2,6 +2,7 @@
 #include <darlingserver/supervisor-endpoint.hpp>
 #include <darlingserver/supervisor-event.hpp>
 #include <darlingserver/supervisor-installation.hpp>
+#include <darlingserver/supervisor-start.hpp>
 #include <systemd/sd-daemon.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -29,6 +30,7 @@ int serve() {
 	if (int error = SupervisorEndpoint::listenNative(group, listener)) return error;
 	// Readiness is not a launch request. Leave the owner unarmed and keep
 	// installation evidence out of the unsolicited connection handler.
+	const auto& selected = installation->selection;
 	ExternalSupervisor::LaunchAuthority owner(std::move(listener), std::move(installation));
 	sd_event* event = nullptr;
 	int result = sd_event_new(&event);
@@ -41,6 +43,9 @@ int serve() {
 	std::optional<ExternalSupervisor> session;
 	SupervisorEvent::ListenerWatch enrollment(owner, session);
 	result = enrollment.attach(event);
+	if (result < 0) return result;
+	SupervisorEvent::StartWatch start(selected);
+	result = start.attach(event, group);
 	if (result < 0) return result;
 	result = sd_notify(1, "READY=1");
 	if (result <= 0) return -ENOTCONN;

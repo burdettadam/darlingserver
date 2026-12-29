@@ -96,4 +96,19 @@ Pass the readable connection to `check_start_refusals`. This requires
 the real start marker and the same two policy refusals as the wrapped
 control. A join-only shell followed by an ordinary cold shell must
 produce exactly one connection, two failing exits and no prefix.
-The installed service has no start listener or launch grant yet.
+The adapter above is separate from the installed service.
+
+## Installed service refusal check
+
+Use the isolated image with the deny-only start action in the fixture policy.
+Install the actual supervisor unit and executable with the selected installation
+and the matching non-set-ID CLI. Keep the existing hardening and use UID and GID
+1000 for the client with an empty writable home at \`/trial/home\`.
+Build \`installed-start.c\` with the host C compiler for the VM. With polkit
+paused, run \`installed-start paused\` as that ordinary user. Resume polkit
+and run \`installed-start retry\` under the same identity. Both must exit zero
+with the same supervisor PID. Stopping the service must remove both sockets.
+
+The noninteractive action is fixed by the service. A verified refusal
+returns a single \`D\`. Other outcomes close the channel without granting a
+launch. The fixture policy belongs only in the test image.
