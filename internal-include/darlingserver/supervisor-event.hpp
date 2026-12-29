@@ -5,17 +5,51 @@
 #include <sys/wait.h>
 
 namespace DarlingServer::SupervisorEvent {
-// The owner must outlive the event loop. Never accept registration or
-// receive rights through the unsolicited connection handler.
-inline int watchListener(sd_event* event, ExternalSupervisor::LaunchAuthority& owner) {
-	return sd_event_add_io(event, nullptr, owner.listener(), EPOLLIN,
-		[](sd_event_source* source, int listener, uint32_t events, void* userdata) {
-			auto& launch = *static_cast<ExternalSupervisor::LaunchAuthority*>(userdata);
-			int result = events & (EPOLLERR | EPOLLHUP) ? -EPIPE : launch.rejectUnregistered(listener);
-			if (!result || result == -EAGAIN || result == -EINTR) return 0;
-			return sd_event_exit(sd_event_source_get_event(source), 1);
-		}, &owner);
-}
+// The single event thread owns this watch. Only LaunchAuthority owns the
+// socket. Never accept registration or rights in the unsolicited handler.
+class ListenerWatch final {
+	ExternalSupervisor::LaunchAuthority& owner;
+	sd_event_source* source = nullptr;
+
+	static int reject(sd_event_source* source, int listener, uint32_t events, void* userdata) {
+		auto& launch = *static_cast<ExternalSupervisor::LaunchAuthority*>(userdata);
+		int result = events & (EPOLLERR | EPOLLHUP) ? -EPIPE : launch.rejectUnregistered(listener);
+		if (!result || result == -EAGAIN || result == -EINTR) return 0;
+		return sd_event_exit(sd_event_source_get_event(source), 1);
+	}
+public:
+	explicit ListenerWatch(ExternalSupervisor::LaunchAuthority& launch) : owner(launch) {}
+	ListenerWatch(const ListenerWatch&) = delete;
+	ListenerWatch& operator=(const ListenerWatch&) = delete;
+	~ListenerWatch() { sd_event_source_disable_unref(source); }
+
+	int attach(sd_event* event) {
+		if (source) return -EBUSY;
+		if (!event) return -EINVAL;
+		if (owner.listener() < 0) return -EBADF;
+		return sd_event_add_io(event, &source, owner.listener(), EPOLLIN, reject, &owner);
+	}
+
+	// A previously bound launch is the only consumer during enrollment.
+	// Remove the socket from polling before the owner can close it.
+	int enroll(std::optional<ExternalSupervisor>& session, const NativeWorkContext& context = {}) {
+		if (!source) return -ENODATA;
+		if (session) return -EBUSY;
+		if (!owner) return -ENODATA;
+		int result = sd_event_source_set_enabled(source, SD_EVENT_OFF);
+		if (result < 0) return result;
+		result = owner.enroll(session, context);
+		if (!result) {
+			source = sd_event_source_unref(source);
+			return 0;
+		}
+		// The failed attempt consumed its record but kept the listener.
+		// Never leave a running service silently unable to refuse peers.
+		if (sd_event_source_set_enabled(source, SD_EVENT_ON) < 0)
+			sd_event_exit(sd_event_source_get_event(source), 1);
+		return result;
+	}
+};
 
 // Block SIGCHLD in the owning event thread before attaching. On success
 // sd-event reaps the caller after the callback, including an already exited

@@ -96,6 +96,16 @@ int main(int argc, char** argv) {
 	if (listener) {
 		const int watched = listener.fd();
 		ExternalSupervisor::LaunchAuthority pending(std::move(listener));
+#ifdef DSERVER_TEST_SUPERVISOR_EVENT
+		sd_event* event = nullptr;
+		check(sd_event_new(&event) >= 0);
+		SupervisorEvent::ListenerWatch enrollment(pending);
+		check(!enrollment.attach(event));
+		check(enrollment.attach(event) == -EBUSY);
+		check(enrollment.enroll(session) == -ENODATA);
+#else
+		auto& enrollment = pending;
+#endif
 		auto issue = [&] {
 			return pending.begin({{1}, getuid(), getgid(), image(), image(), {}, {}});
 		};
@@ -106,8 +116,11 @@ int main(int argc, char** argv) {
 		check(!issue());
 		check(!pending.retainCaller(caller, pin(caller)));
 		check(!pending.bind(processes()));
-		check(pending.enroll(session, NativeWorkContext([&] {
+		check(enrollment.enroll(session, NativeWorkContext([&] {
 			check(issue() == -EBUSY && pending.rejectUnregistered(watched) == -EBUSY);
+#ifdef DSERVER_TEST_SUPERVISOR_EVENT
+			check(sd_event_run(event, 0) == 0);
+#endif
 			return true;
 		})) == -ECANCELED);
 		check(!session && !pending);
@@ -150,7 +163,10 @@ int main(int argc, char** argv) {
 		check(!pending.bind(processes()) && pending);
 		check(pending.bind(processes(true)) == -EALREADY);
 		check(pending.rejectUnregistered(pending.listener()) == -EBUSY);
-		check(!pending.enroll(session));
+		check(!enrollment.enroll(session));
+#ifdef DSERVER_TEST_SUPERVISOR_EVENT
+		check(enrollment.attach(event) == -EBADF);
+#endif
 		check(session && !pending);
 		check(pending.enroll(session) == -EBUSY);
 		check(!pending.hasInputs() && pending.listener() == -1 && pending.bind(processes()) == -EALREADY);
@@ -173,9 +189,9 @@ int main(int argc, char** argv) {
 		sigemptyset(&signals);
 		sigaddset(&signals, SIGCHLD);
 		check(!sigprocmask(SIG_BLOCK, &signals, nullptr));
-		sd_event* event = nullptr;
 		sd_event_source* watch = nullptr;
-		check(sd_event_new(&event) >= 0);
+		SupervisorEvent::ListenerWatch retry(stopped);
+		check(!retry.attach(event));
 		auto callerExited = [](sd_event_source* source, const siginfo_t* info, void* data) {
 			check(info->si_pid == *static_cast<pid_t*>(data));
 			check(info->si_code == CLD_EXITED && !info->si_status);
@@ -200,7 +216,11 @@ int main(int argc, char** argv) {
 		pollfd exited{exitPin.fd(), POLLIN, 0};
 		check(poll(&exited, 1, 2000) == 1 && (exited.revents & POLLIN));
 		auto limit = NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(1));
+#ifdef DSERVER_TEST_SUPERVISOR_EVENT
+		check(retry.enroll(session, limit) == -ESRCH);
+#else
 		check(stopped.enroll(session, limit) == -ESRCH);
+#endif
 		check(stopped.enroll(session) == -EALREADY);
 		check(!stopped && !session);
 		check(!stopped.hasInputs() && stopped.listener() == next);
@@ -209,6 +229,13 @@ int main(int argc, char** argv) {
 		check(!SupervisorEndpoint::connectPinned(node.fd(), unsolicited));
 		check(stopped.rejectUnregistered(node.fd()) == -EBADF);
 		check(!stopped.rejectUnregistered(next));
+#ifdef DSERVER_TEST_SUPERVISOR_EVENT
+		FD peer;
+		check(!SupervisorEndpoint::connectPinned(node.fd(), peer));
+		check(sd_event_run(event, 1000000) > 0);
+		char byte;
+		check(recv(peer.fd(), &byte, 1, MSG_DONTWAIT) == 0);
+#endif
 		check(!unlinkat(directory.fd(), SupervisorEndpoint::socketName, 0) && !rmdir(path));
 		close(release[1]);
 #ifdef DSERVER_TEST_SUPERVISOR_EVENT
