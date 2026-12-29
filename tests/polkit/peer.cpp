@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Test-only adapter for an ordinary, non-set-ID CLI in the isolated VM.
 #include <darlingserver/supervisor-request-lifetime.hpp>
-#include <darlingserver/native-pidfd.hpp>
 #include <darlingserver/supervisor-installation.hpp>
 #include <memory>
 #include "refusal.h"
@@ -37,28 +36,21 @@ extern "C" int check_peer_refusals(int channel) {
 	if (int error = readChannelPeer(channel, peer)) return error;
 	if (peer.uid != 1000 || peer.gid != 1000) return -EPERM;
 	SupervisorTransport::RequestLifetime request;
-	if (int error = request.retain(channel, peer)) return error;
+	if (int error = request.retain(channel, peer, SupervisorTransport::RequestLifetime::Check::OrdinaryIds)) return error;
 	if (int error = receiveRefusalProbe(request.channel(), peer)) return error;
 	std::unique_ptr<const SupervisorInstallation> installation;
 	if (int error = SupervisorInstallation::load(installation)) return error;
-	const auto live = [&]() {
-		if (int error = request.status()) return error;
-		NativePidfd::Info current{};
-		if (int error = NativePidfd::readInfo(request.process(), NativePidfd::pidMask | NativePidfd::credsMask, current))
-			return error;
-		if (int error = NativePidfd::checkOrdinaryIds(current, peer.pid, peer.uid, peer.gid)) return error;
-		if (!installation->selection.matchesLauncher(current.ruid, current.rgid)) return -EPERM;
-		return request.status();
-	};
-	if (int error = live()) return error;
+	// Both the verified selection and the pinned connector IDs are immutable.
+	if (!installation->selection.matchesLauncher(peer.uid, peer.gid)) return -EPERM;
+	if (int error = request.status()) return error;
 	sd_bus* connection = nullptr;
 	int status = sd_bus_open_system(&connection);
 	if (status < 0) return status;
 	std::unique_ptr<sd_bus, decltype(&sd_bus_unref)> bus(connection, sd_bus_unref);
 	if (int error = sd_bus_set_method_call_timeout(bus.get(), 3000000); error < 0) return error;
-	if (int error = live()) return error;
+	if (int error = request.status()) return error;
 	if (check(bus.get(), request.process(), "org.darlinghq.fixture.no") != DENIED) return -EPROTO;
-	if (int error = live()) return error;
+	if (int error = request.status()) return error;
 	if (check(bus.get(), request.process(), "org.darlinghq.fixture.auth_admin") != CHALLENGE) return -EPROTO;
-	return live();
+	return request.status();
 }

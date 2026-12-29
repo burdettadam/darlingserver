@@ -138,8 +138,9 @@ int main(int argc, char** argv) {
 			SupervisorTransport::RequestLifetime lifetime;
 			check(lifetime.context().checkpoint().stop == NativeWorkStop::Cancelled);
 			ucred peer{getpid(), geteuid(), getegid()};
-			check(!lifetime.retain(accepted.fd(), peer));
-			check(lifetime.retain(accepted.fd(), peer) == -EBUSY);
+			using Check = SupervisorTransport::RequestLifetime::Check;
+			check(!lifetime.retain(accepted.fd(), peer, Check::LifetimeOnly));
+			check(lifetime.retain(accepted.fd(), peer, Check::OrdinaryIds) == -EBUSY);
 			return lifetime.context();
 		}();
 		check(request.checkpoint().succeeded());

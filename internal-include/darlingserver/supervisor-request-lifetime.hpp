@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/native-work.hpp>
+#include <darlingserver/native-pidfd.hpp>
 #include <darlingserver/supervisor-channel.hpp>
 #include <memory>
 
@@ -9,22 +10,44 @@ namespace DarlingServer::SupervisorTransport {
 // Cancellation evidence only. Neither a live connection nor a live peer
 // establishes request authorship, installation ownership or authorization.
 class RequestLifetime {
+public:
+	enum class Check { LifetimeOnly, OrdinaryIds };
+private:
 	struct Pins {
 		FD channel, peer;
-		Pins(FD socket, FD process) : channel(std::move(socket)), peer(std::move(process)) {}
+		ucred expected;
+		Check check;
+
+		int live() const noexcept {
+			if (int error = channelShutdownStatus(channel.fd())) return error;
+			return processLifetimeStatus(peer.fd());
+		}
+
+		int status() const noexcept {
+			if (int error = live()) return error;
+			if (check == Check::LifetimeOnly) return 0;
+			NativePidfd::Info current{};
+			if (int error = NativePidfd::readInfo(peer.fd(), NativePidfd::pidMask | NativePidfd::credsMask, current))
+				return error;
+			if (int error = NativePidfd::checkOrdinaryIds(current, expected.pid, expected.uid, expected.gid))
+				return error;
+			return live();
+		}
 	};
 	std::shared_ptr<const Pins> pins;
 public:
-	int retain(int channel, const ucred& expected) {
+	// Ordinary requester work rechecks the pinned connector's IDs at every
+	// checkpoint. LifetimeOnly is for cancellation independent of identity.
+	int retain(int channel, const ucred& expected, Check check) {
 		if (pins) return -EBUSY;
 		FD socket(fcntl(channel, F_DUPFD_CLOEXEC, 3));
 		if (socket.fd() < 0) return -errno;
 		FD process;
 		if (int error = pinExpectedChannelPeer(socket.fd(), expected, process)) return error;
-		if (int error = channelShutdownStatus(socket.fd())) return error;
-		if (int error = processLifetimeStatus(process.fd())) return error;
+		Pins candidate{std::move(socket), std::move(process), expected, check};
+		if (int error = candidate.status()) return error;
 		try {
-			pins = std::make_shared<Pins>(std::move(socket), std::move(process));
+			pins = std::make_shared<Pins>(std::move(candidate));
 		} catch (const std::bad_alloc&) {
 			return -ENOMEM;
 		}
@@ -35,13 +58,11 @@ public:
 	int process() const noexcept { return pins ? pins->peer.fd() : -1; }
 
 	int status() const noexcept {
-		if (!pins) return -ENODATA;
-		if (int error = channelShutdownStatus(channel())) return error;
-		return processLifetimeStatus(process());
+		return pins ? pins->status() : -ENODATA;
 	}
 
 	// Copies of the context must survive the original callback and descriptor
-	// reuse. Only poll the retained handles at synchronous work checkpoints.
+	// reuse. Only inspect the retained handles at synchronous work checkpoints.
 	NativeWorkContext context() const {
 		return NativeWorkContext([held = *this]() noexcept { return held.status() != 0; });
 	}
