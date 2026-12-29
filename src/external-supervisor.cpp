@@ -318,13 +318,42 @@ int ExternalSupervisor::sendReply(int fd, const NativeWorkContext& budget, Valid
 	}
 }
 
+int ExternalSupervisor::LaunchAuthority::begin(SupervisorTransport::RequestLifetime requester) {
+	if (_inputs || _enrolling) return -EBUSY;
+	if (!_listener) return -EBADF;
+	if (!_selection) return -ENODATA;
+	const auto& selected = _selection->selection;
+	const int error = _selection->initialImage
+		? requester.checkOrdinary(selected.launcherUid, selected.launcherGid)
+		: requester.status();
+	if (error) return error;
+	LaunchInputs inputs;
+	auto copy = [](const FD& source, FD& target) {
+		int fd;
+		do { fd = fcntl(source.fd(), F_DUPFD_CLOEXEC, 3); } while (fd < 0 && errno == EINTR);
+		if (fd < 0) return -errno;
+		target = FD(fd);
+		return 0;
+	};
+	if (int result = copy(_selection->caller, inputs.callerImage)) return result;
+	if (int result = copy(_selection->server, inputs.serverImage)) return result;
+	if (_selection->loader.fd() >= 0 || _selection->initialImage)
+		if (int result = copy(_selection->loader, inputs.initialLoader)) return result;
+	if (_selection->initialImage)
+		if (int result = copy(*_selection->initialImage, inputs.verifiedInitialImage.emplace())) return result;
+	if (int result = requester.status()) return result;
+	inputs.requester = std::move(requester);
+	_inputs.emplace(std::move(inputs));
+	return 0;
+}
+
 pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	NativeExecGenerationObserver::CaptureIdentity identity, int (*validate)(int),
 	FD& delivery, bool escrowStandardPlans, const NativeWorkContext& context, CallerWatch* watch) {
 	if (!_inputs || _caller || _memory) return -EALREADY;
 	if (delivery.fd() >= 0) return -EBUSY;
 	if (!_inputs->verifiedInitialImage) return -ENODATA;
-	if (identity.uid != _inputs->uid || identity.gid != _inputs->gid) return -ESTALE;
+	if (!_selection->selection.matchesLauncher(identity.uid, identity.gid)) return -ESTALE;
 	// A failing predicate must not unwind past a gated child.
 	// Do not copy the request into the child. Its reset() drops our pins.
 	const auto checkpoint = [this, &context]() noexcept {
@@ -363,6 +392,7 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	if (!child) {
 		writer = {};
 		_listener = {};
+		_selection.reset();
 		reset();
 		char ready;
 		ssize_t count;
@@ -479,8 +509,9 @@ int ExternalSupervisor::LaunchAuthority::enroll(
 	if (int error = SupervisorEndpoint::waitPending(listener, caller.lifetime.fd(), deadline, budget,
 		pins.childPin.fd(), pins.launcherPin.fd()))
 		return error;
-	if (int error = prepareLaunch(record.verifiedManifest, caller.pid, caller.lifetime.fd(),
-		caller.image.fd(), {pins.launcher, record.uid, record.gid}, std::move(pins.launcherPin), pins.child,
+	const auto& selected = _selection->selection;
+	if (int error = prepareLaunch(selected.generation.manifestDigest, caller.pid, caller.lifetime.fd(),
+		caller.image.fd(), {pins.launcher, selected.launcherUid, selected.launcherGid}, std::move(pins.launcherPin), pins.child,
 		std::move(pins.childPin), std::move(record.serverImage), session,
 		std::move(record.initialLoader), std::move(memory))) return error;
 	if (int error = session->acceptEnrollment(listener, budget)) {

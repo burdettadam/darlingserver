@@ -23,13 +23,13 @@ int serve() {
 		group = groups[i];
 	}
 	if (!group) return -EINVAL;
-	std::unique_ptr<const SupervisorInstallation> installation;
-	if (int error = SupervisorInstallation::load(installation)) return error;
+	std::unique_ptr<const SupervisorSelection> installation;
+	if (int error = loadSupervisorInstallation(installation)) return error;
 	FD listener;
 	if (int error = SupervisorEndpoint::listenNative(group, listener)) return error;
 	// Readiness is not a launch request. Leave the owner unarmed and keep
 	// installation evidence out of the unsolicited connection handler.
-	ExternalSupervisor::LaunchAuthority owner(std::move(listener));
+	ExternalSupervisor::LaunchAuthority owner(std::move(listener), std::move(installation));
 	sd_event* event = nullptr;
 	int result = sd_event_new(&event);
 	if (result < 0) return result;

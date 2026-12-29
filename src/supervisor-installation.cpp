@@ -180,11 +180,11 @@ int loadSelection(StartupComposefsSelection& selection, FD& image) {
 
 }
 
-int SupervisorInstallation::load(std::unique_ptr<const SupervisorInstallation>& output) {
+int DarlingServer::loadSupervisorInstallation(std::unique_ptr<const SupervisorSelection>& output) {
 	if (output) return -EBUSY;
-	std::unique_ptr<SupervisorInstallation> candidate(new SupervisorInstallation);
+	auto candidate = std::make_unique<SupervisorSelection>();
 	if (int error = loadSelection(candidate->selection, candidate->image)) return error;
-	if (int error = Filesystem::prepareInitialImage(candidate->selection.generation, candidate->initialImage))
+	if (int error = Filesystem::prepareInitialImage(candidate->selection.generation, candidate->initialImage.emplace()))
 		return error;
 	if (int error = loadExecutables(candidate->caller, candidate->server, candidate->loader)) return error;
 	output = std::move(candidate);

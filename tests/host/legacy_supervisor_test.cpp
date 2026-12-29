@@ -96,7 +96,16 @@ int main(int argc, char** argv) {
 	std::optional<ExternalSupervisor> session;
 	if (listener) {
 		const int watched = listener.fd();
-		ExternalSupervisor::LaunchAuthority pending(std::move(listener));
+		auto selection = [&] {
+			auto result = std::make_unique<SupervisorSelection>();
+			result->selection.generation.manifestDigest = {1};
+			result->selection.launcherUid = getuid();
+			result->selection.launcherGid = getgid();
+			result->caller = image();
+			result->server = image();
+			return result;
+		};
+		ExternalSupervisor::LaunchAuthority pending(std::move(listener), selection());
 #ifdef DSERVER_TEST_SUPERVISOR_EVENT
 		sd_event* event = nullptr;
 		check(sd_event_new(&event) >= 0);
@@ -123,11 +132,11 @@ int main(int argc, char** argv) {
 		FD client;
 		auto issue = [&] {
 			FD next;
-			auto result = pending.begin({{1}, getuid(), getgid(), image(), image(), {}, {}, request(next)});
+			auto result = pending.begin(request(next));
 			if (!result) client = std::move(next);
 			return result;
 		};
-		check(pending.begin({{1}, getuid(), getgid(), image(), image(), {}, {}, {}}) == -ENODATA);
+		check(pending.begin({}) == -ENODATA);
 		check(!pending.hasInputs());
 		auto processes = [&](bool wrongChild = false) {
 			return ExternalSupervisor::ProcessPins{record.server, record.child,
@@ -214,8 +223,8 @@ int main(int argc, char** argv) {
 		check(!unlinkat(directory.fd(), SupervisorEndpoint::socketName, 0));
 		check(!SupervisorEndpoint::listenAt(directory.fd(), getgid(), listener));
 		const int next = listener.fd();
-		ExternalSupervisor::LaunchAuthority stopped(std::move(listener));
-		check(!stopped.begin({{1}, getuid(), getgid(), image(), image(), {}, {}, request(client)}));
+		ExternalSupervisor::LaunchAuthority stopped(std::move(listener), selection());
+		check(!stopped.begin(request(client)));
 		check(!stopped.retainCaller(caller, pin(caller)));
 #ifdef DSERVER_TEST_SUPERVISOR_EVENT
 		sigset_t signals;

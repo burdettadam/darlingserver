@@ -38,8 +38,8 @@ extern "C" int check_peer_refusals(int channel) {
 	SupervisorTransport::RequestLifetime request;
 	if (int error = request.retain(channel, peer, SupervisorTransport::RequestLifetime::Check::OrdinaryIds)) return error;
 	if (int error = receiveRefusalProbe(request.channel(), peer)) return error;
-	std::unique_ptr<const SupervisorInstallation> installation;
-	if (int error = SupervisorInstallation::load(installation)) return error;
+	std::unique_ptr<const SupervisorSelection> installation;
+	if (int error = loadSupervisorInstallation(installation)) return error;
 	// Both the verified selection and the pinned connector IDs are immutable.
 	if (!installation->selection.matchesLauncher(peer.uid, peer.gid)) return -EPERM;
 	if (int error = request.status()) return error;
