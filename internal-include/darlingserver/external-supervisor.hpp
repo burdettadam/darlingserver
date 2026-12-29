@@ -5,6 +5,7 @@
 #include <optional>
 #include <darlingserver/native-standard-snapshot.hpp>
 #include <darlingserver/supervisor-packet.hpp>
+#include <darlingserver/supervisor-request-lifetime.hpp>
 #include <darlingserver/supervisor-standard-protocol.hpp>
 #include <darlingserver/native-exec-generation.hpp>
 #include <darlingserver/supervisor-memory-protocol.hpp>
@@ -51,6 +52,9 @@ public:
 		// An installed snapshot requires a complete memory launch. Only
 		// enrollment-only owners may omit it.
 		std::optional<FD> verifiedInitialImage;
+		// Cancellation only. Never use the request channel as an enrollment
+		// channel or as the source of the selected identity.
+		SupervisorTransport::RequestLifetime requester;
 	};
 	// Only process lifetimes are learned after launch. This is a native
 	// ownership transfer, never a request format or a source of credentials.
@@ -79,6 +83,7 @@ public:
 		int begin(LaunchInputs inputs) {
 			if (_inputs || _enrolling) return -EBUSY;
 			if (!_listener) return -EBADF;
+			if (int error = inputs.requester.status()) return error;
 			_inputs.emplace(std::move(inputs));
 			return 0;
 		}

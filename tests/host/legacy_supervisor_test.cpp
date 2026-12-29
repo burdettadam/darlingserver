@@ -107,9 +107,28 @@ int main(int argc, char** argv) {
 #else
 		auto& enrollment = pending;
 #endif
-		auto issue = [&] {
-			return pending.begin({{1}, getuid(), getgid(), image(), image(), {}, {}});
+		using Lifetime = SupervisorTransport::RequestLifetime;
+		auto request = [](FD& client) {
+			int pair[2];
+			check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+			client = FD(pair[0]);
+			FD accepted(pair[1]);
+			Lifetime lifetime;
+			check(lifetime.context().checkpoint().stop == NativeWorkStop::Cancelled);
+			ucred peer{getpid(), geteuid(), getegid()};
+			check(!lifetime.retain(accepted.fd(), peer, Lifetime::Check::LifetimeOnly));
+			check(lifetime.retain(accepted.fd(), peer, Lifetime::Check::OrdinaryIds) == -EBUSY);
+			return lifetime;
 		};
+		FD client;
+		auto issue = [&] {
+			FD next;
+			auto result = pending.begin({{1}, getuid(), getgid(), image(), image(), {}, {}, request(next)});
+			if (!result) client = std::move(next);
+			return result;
+		};
+		check(pending.begin({{1}, getuid(), getgid(), image(), image(), {}, {}, {}}) == -ENODATA);
+		check(!pending.hasInputs());
 		auto processes = [&](bool wrongChild = false) {
 			return ExternalSupervisor::ProcessPins{record.server, record.child,
 				pin(record.server), pin(wrongChild ? record.server : record.child)};
@@ -130,25 +149,12 @@ int main(int argc, char** argv) {
 		// The request connection is independent of the queued server connection.
 		// Keep the requester alive, but close its write side after the callback
 		// has returned and the original socket descriptor has been released.
-		int pair[2];
-		check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
-		FD client(pair[0]);
-		auto request = [&] {
-			FD accepted(pair[1]);
-			SupervisorTransport::RequestLifetime lifetime;
-			check(lifetime.context().checkpoint().stop == NativeWorkStop::Cancelled);
-			ucred peer{getpid(), geteuid(), getegid()};
-			using Check = SupervisorTransport::RequestLifetime::Check;
-			check(!lifetime.retain(accepted.fd(), peer, Check::LifetimeOnly));
-			check(lifetime.retain(accepted.fd(), peer, Check::OrdinaryIds) == -EBUSY);
-			return lifetime.context();
-		}();
-		check(request.checkpoint().succeeded());
 		check(!issue());
 		check(!pending.retainCaller(caller, pin(caller)));
 		check(!pending.bind(processes()));
 		check(!shutdown(client.fd(), SHUT_WR));
-		check(enrollment.enroll(session, request) == -ECANCELED);
+		// No per-call context: the launch itself must retain cancellation.
+		check(enrollment.enroll(session) == -ECANCELED);
 		check(!session && !pending && !pending.hasInputs() && pending.listener() == watched);
 		check(pending.enroll(session) == -EALREADY);
 #endif
@@ -209,7 +215,7 @@ int main(int argc, char** argv) {
 		check(!SupervisorEndpoint::listenAt(directory.fd(), getgid(), listener));
 		const int next = listener.fd();
 		ExternalSupervisor::LaunchAuthority stopped(std::move(listener));
-		check(!stopped.begin({{1}, getuid(), getgid(), image(), image(), {}, {}}));
+		check(!stopped.begin({{1}, getuid(), getgid(), image(), image(), {}, {}, request(client)}));
 		check(!stopped.retainCaller(caller, pin(caller)));
 #ifdef DSERVER_TEST_SUPERVISOR_EVENT
 		sigset_t signals;

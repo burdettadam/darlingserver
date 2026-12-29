@@ -326,8 +326,12 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	if (!_inputs->verifiedInitialImage) return -ENODATA;
 	if (identity.uid != _inputs->uid || identity.gid != _inputs->gid) return -ESTALE;
 	// A failing predicate must not unwind past a gated child.
-	const auto checkpoint = [&context]() noexcept {
-		try { return serviceStatus(context.checkpoint()); }
+	// Do not copy the request into the child. Its reset() drops our pins.
+	const auto checkpoint = [this, &context]() noexcept {
+		try {
+			if (int error = serviceStatus(context.checkpoint())) return error;
+			return _inputs && !_inputs->requester.status() ? 0 : -ECANCELED;
+		}
 		catch (const std::bad_alloc&) { return -ENOMEM; }
 		catch (...) { return -EIO; }
 	};
@@ -459,7 +463,7 @@ int ExternalSupervisor::LaunchAuthority::enroll(
 	reset();
 	const int listener = _listener.fd();
 	const auto deadline = NativeWorkContext::Clock::now() + SupervisorTransport::timeout;
-	const auto budget = context.withDeadline(deadline);
+	const auto budget = record.requester.context(context.withDeadline(deadline));
 	if (int error = serviceStatus(budget.checkpoint())) return error;
 	// Reject stale or transposed pins before waiting. Defer the full image,
 	// parentage and observer checks until the server reaches enrollment.

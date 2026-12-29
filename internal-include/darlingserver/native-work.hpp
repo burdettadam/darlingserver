@@ -42,6 +42,17 @@ public:
 	NativeWorkContext() = default;
 	explicit NativeWorkContext(std::function<bool()> cancelled): _cancelled(std::move(cancelled)) {}
 
+	// Add a cancellation source without converting an inherited deadline
+	// into cancellation or extending it when work changes owners.
+	NativeWorkContext withCancellation(std::function<bool()> extra) const {
+		auto result = *this;
+		if (!result._cancelled) result._cancelled = std::move(extra);
+		else if (extra) result._cancelled = [prior = std::move(result._cancelled), next = std::move(extra)] {
+			return prior() || next();
+		};
+		return result;
+	}
+
 	NativeWorkOutcome checkpoint() const {
 		if (_cancelled && _cancelled()) return {0, NativeWorkStop::Cancelled};
 		if (_deadline && Clock::now() >= *_deadline) return {0, NativeWorkStop::TimedOut};

@@ -63,8 +63,8 @@ public:
 
 	// Copies of the context must survive the original callback and descriptor
 	// reuse. Only inspect the retained handles at synchronous work checkpoints.
-	NativeWorkContext context() const {
-		return NativeWorkContext([held = *this]() noexcept { return held.status() != 0; });
+	NativeWorkContext context(const NativeWorkContext& parent = {}) const {
+		return parent.withCancellation([held = *this]() noexcept { return held.status() != 0; });
 	}
 };
 }
