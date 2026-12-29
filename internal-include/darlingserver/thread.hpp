@@ -31,6 +31,7 @@
 #include <atomic>
 #include <vector>
 #include <optional>
+#include <ostream>
 
 #include <darlingserver/message.hpp>
 #ifdef DARLING_TEST_FORK_BIRTH
@@ -147,8 +148,12 @@ namespace DarlingServer {
 		HardwareBreakpoints::ThreadBreakpoints _hwBreakpoints;
 		std::function<void()> _continuationCallback = nullptr;
 		bool _running = false;
+		// a worker was scheduled while another still ran this thread; the running worker reschedules it when done
+		bool _rerunRequested = false;
 		bool _terminating = false;
 		std::shared_ptr<Call> _activeCall = nullptr;
+		// CLOCK_MONOTONIC time at which `_activeCall` became active, for the state dump; guarded by `_rwlock`
+		uint64_t _activeCallSinceNs = 0;
 		std::shared_ptr<RpcRingLane> _rpcRingLane;
 		std::shared_ptr<Thread> _impersonating = nullptr;
 		// Reservations belong to scopes, independently of public defer().
@@ -159,27 +164,38 @@ namespace DarlingServer {
 		std::shared_ptr<ImpersonationWake> _impersonationWake;
 		bool _processingSignal = false;
 		bool _pendingCallOverride = false;
+		// a call stored under the override (a nested interrupt_enter) had its schedule used up resuming the interrupted
+		// call; `doneWorking` schedules it once after the override clears
+		bool _runPendingCallAfterOverride = false;
 		dtape_semaphore_t* _s2cPerformSempahore = nullptr;
 		dtape_semaphore_t* _s2cReplySempahore = nullptr;
 		std::optional<Message> _s2cReply = std::nullopt;
 		// true from the moment an S2C call is sent until its reply is consumed or abandoned; guarded by `_rwlock`
 		bool _s2cCallInFlight = false;
-		// true while an S2C call that was sent, but whose reply we stopped waiting for (the wait was interrupted), is still unanswered.
-		// the client still performs the call and replies; that reply must be discarded when it arrives.
-		// no other S2C call is sent to the thread until then, so a reply can never be matched to the wrong call
-		// (the client may have been interrupted while servicing the call, and would then answer a newer call first); guarded by `_rwlock`
-		bool _s2cStaleReplyPending = false;
-		// whether that abandoned call was performed through the S2C interrupt (see `_s2cInterruptAbandoned`); guarded by `_rwlock`
-		bool _s2cStaleReplyUsedInterrupt = false;
+		// set when the server dropped the in-flight S2C call instead of sending it (so no reply will ever come), with the errno; guarded by `_rwlock`
+		bool _s2cSendFailed = false;
+		int _s2cSendFailedErrno = 0;
+		// the sequence number of the last S2C call sent; the client's reply repeats it; guarded by `_rwlock`
+		uint32_t _s2cSequence = 0;
+		// S2C calls that were sent, but whose reply we stopped waiting for (the wait was interrupted), oldest first.
+		// the client still performs such a call and replies, and that reply must be discarded when it arrives. it comes
+		// after the replies to newer calls if a signal interrupted the client while it performed the call, and never if
+		// the signal handler doesn't return; guarded by `_rwlock`
+		struct S2CStaleCall {
+			uint32_t sequence;
+			// whether the call was performed through the S2C interrupt (see `_s2cInterruptAbandoned`)
+			bool usedInterrupt;
+			// the length of the mapping the call makes, if it is an mmap whose result must be undone (0 if there is nothing to undo)
+			size_t mappingLength;
+			// whether that mapping is plain read-write anonymous memory placed by the client (see `_s2cReusableStaleMappings`)
+			bool mappingReusable;
+		};
+		static constexpr size_t s2cStaleCallsMax = 64;
+		std::vector<S2CStaleCall> _s2cStaleCalls;
 		// number of S2C interrupts we signalled but stopped waiting for; guarded by `_rwlock`
 		size_t _s2cInterruptAbandoned = 0;
 		// set by the S2C interrupt handler (S2CPerform) right before it gives the green light; guarded by `_rwlock`
 		bool _s2cInterruptEntered = false;
-		// the length of the mapping that the abandoned call (see `_s2cStaleReplyPending`) makes, if it is an mmap whose result
-		// must be undone (0 if there is nothing to undo); guarded by `_rwlock`
-		size_t _s2cStaleMappingLength = 0;
-		// whether that mapping is plain read-write anonymous memory placed by the client (see `_s2cReusableStaleMappings`); guarded by `_rwlock`
-		bool _s2cStaleMappingReusable = false;
 		// mappings made by abandoned mmap calls, unmapped before the next S2C call on this thread; guarded by `_rwlock`
 		std::vector<std::pair<uintptr_t, size_t>> _s2cStaleMappings;
 		// mappings made by abandoned mmap calls for fresh read-write anonymous memory anywhere in the task. a restarted call
@@ -216,6 +232,8 @@ namespace DarlingServer {
 			std::function<void()> savedContinuation;
 			std::function<void()> continuation;
 			int signal = 0;
+			// `_activeCallSinceNs` of the call that was interrupted; the handler's own calls overwrite the thread's stamp
+			uint64_t interruptedCallSinceNs = 0;
 		};
 		std::stack<InterruptContext> _interrupts;
 		std::queue<std::shared_ptr<Call>> _pendingInterrupts;
@@ -346,6 +364,14 @@ namespace DarlingServer {
 		void resume();
 		void terminate();
 
+		/**
+		 * Drops the continuation the current thread is running, and so whatever it holds. For a function that
+		 * never returns from its continuation, as a kernel async runner ending with terminate(): otherwise anything
+		 * the continuation holds, including a reference on the thread itself, is never released.
+		 * Only for the current thread.
+		 */
+		void releaseCurrentContinuation();
+
 		void setThreadHandles(uintptr_t pthreadHandle, uintptr_t dispatchQueueAddress, uintptr_t cancelMarkedAddress);
 
 		int pthreadCanceled(int action);
@@ -393,7 +419,7 @@ namespace DarlingServer {
 
 		uintptr_t allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite);
 		void freePages(uintptr_t address, size_t pageCount);
-		uintptr_t mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite);
+		uintptr_t mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite, bool copyOnWrite = false);
 		void changeProtection(uintptr_t address, size_t pageCount, int protection);
 		void syncMemory(uintptr_t address, size_t size, int sync_flags);
 
@@ -412,13 +438,11 @@ namespace DarlingServer {
 		RunState getRunState() const;
 
 		/**
-		 * Reads the thread's name and its user and system CPU time (in nanoseconds) from Linux.
-		 *
-		 * The name is the Linux thread name (at most 15 characters), written NUL-terminated into `name`.
+		 * Reads the thread's user and system CPU time (in nanoseconds) from Linux.
 		 *
 		 * @returns `true` if the thread's information could be read; `false` if the thread is gone.
 		 */
-		bool getStats(char* name, size_t nameSize, uint64_t& userTimeNs, uint64_t& systemTimeNs) const;
+		bool getStats(uint64_t& userTimeNs, uint64_t& systemTimeNs) const;
 
 		void waitWhileUserSuspended(dserver_rpc_architecture_t callerArchitecture, uintptr_t threadStateAddress, uintptr_t floatStateAddress);
 		void sendSignal(int signal) const;
@@ -440,6 +464,17 @@ namespace DarlingServer {
 		 */
 		void notifyDead();
 		bool isDead() const;
+
+		/**
+		 * Writes what this thread has outstanding, for the runtime state dump. Never blocks: if `_rwlock` is held it
+		 * writes only the identity fields.
+		 *
+		 * The interrupt fields describe the INNERMOST entry only, since `_interrupts` is a stack and cannot be
+		 * iterated. With `interrupts` greater than 1 there are parked calls and saved replies in the outer entries
+		 * that are not shown, so `topSavedReplies` plus `pendingSavedReplies` is a lower bound on the replies the
+		 * server is holding, never a total.
+		 */
+		void describeState(std::ostream& out) const;
 
 		/**
 		 * @note Only to be used by direct XNU traps! (e.g. Mach IPC, psynch, etc.)

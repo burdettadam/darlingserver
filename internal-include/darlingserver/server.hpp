@@ -23,6 +23,7 @@
 #include <string>
 #include <sys/epoll.h>
 #include <thread>
+#include <atomic>
 
 #include <darlingserver/message.hpp>
 #include <darlingserver/workers.hpp>
@@ -35,6 +36,9 @@
 #include <darlingserver/startup-filesystem.hpp>
 
 namespace DarlingServer {
+	// throws when a socket at this path cannot be bound, because it does not fit in sockaddr_un::sun_path
+	void checkSocketPathLength(const std::string& path);
+
 	// NOTE: server instances MUST be created with `new` rather than as a normal local/stack variable
 	class Server {
 		friend class Monitor;
@@ -44,6 +48,10 @@ namespace DarlingServer {
 		std::string _prefix;
 		StartupFilesystem _startupFilesystem;
 		std::string _socketPath;
+		// The clients' watch on the server's life: a FIFO nothing is ever written to, which the server holds open.
+		// A client asks for a SIGKILL from its end, and the kernel sends it when the server's end closes.
+		std::string _alivePath;
+		int _aliveFD;
 		int _epollFD;
 		MessageQueue _inbox;
 		MessageQueue _outbox;
@@ -68,6 +76,13 @@ namespace DarlingServer {
 		unsigned int _closeCalls = 0;
 
 		void _noteCallForSpin(uint64_t arrivalNs);
+
+		uint64_t _startNs = 0;
+		// set by the SIGUSR1 handler (see `requestStateDump`), acted on by the main loop; the eventfd is written
+		// from the handler, so it is kept where the handler can read it without a lock
+		static inline std::atomic<bool> _stateDumpRequested{false};
+		static inline std::atomic<int> _stateDumpWakeFD{-1};
+		void _dumpState();
 		int _timerFD;
 		uint64_t _currentTimerDeadline = 0;
 		std::mutex _timerLock;
@@ -95,7 +110,20 @@ namespace DarlingServer {
 		enum class AttachedInitReaper { Caller, Server };
 		void start(AttachedInitReaper reaper = AttachedInitReaper::Caller);
 
+		/**
+		 * CLOCK_MONOTONIC in nanoseconds. Shared with Thread, which stamps a call's start time with it.
+		 */
+		static uint64_t monotonicNs();
+
+
 		void monitorProcess(std::shared_ptr<Process> process);
+
+		/**
+		 * Ends the server when launchd's process (a child of the server) exits, as nothing in the container can
+		 * run without it, and writes its wait status to `launcherPipe` for a launcher that is still waiting for
+		 * the container to start.
+		 */
+		void monitorInitProcess(pid_t pid, int launcherPipe);
 
 		std::string prefix() const;
 		const Filesystem::StartupDirectories& startupDirectories() const;
@@ -122,6 +150,16 @@ namespace DarlingServer {
 		void retireMonitor(std::shared_ptr<Monitor> monitor) noexcept;
 
 		void sendMessage(Message&& message);
+
+		/**
+		 * Asks the main loop to log the state of every thread. Async-signal-safe: it stores an atomic and writes an eventfd.
+		 */
+		static void requestStateDump();
+
+		/**
+		 * Inbound messages dropped because `Call::callFromMessage` threw (main loop only; read it from there).
+		 */
+		static uint64_t unroutableDropCount();
 	};
 };
 

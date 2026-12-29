@@ -69,11 +69,31 @@ dtape_task_t* dtape_task_attach_kernel_context(void* context);
 typedef struct dtape_spawn_port_actions dtape_spawn_port_actions_t;
 int dtape_spawn_port_actions_prepare(const uint32_t* names, uint32_t bootstrap_count,
 	uint32_t registered_count, dtape_spawn_port_actions_t** prepared);
+int dtape_spawn_port_actions_add_exception(dtape_spawn_port_actions_t* actions, uint32_t mask, uint32_t name,
+	int32_t behavior, int32_t flavor);
 int dtape_spawn_port_actions_apply(dtape_task_t* child, dtape_spawn_port_actions_t* actions);
 void dtape_spawn_port_actions_destroy(dtape_spawn_port_actions_t* actions);
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context);
 // arms a new thread with the task-wide debug state (task_set_state), if the task has one
 void dtape_thread_inherit_debug_state(dtape_thread_t* thread);
+
+/**
+ * Records the shared-memory object mapped at @p address in @p task. The
+ * descriptor must cover @p size bytes from offset zero. The task map takes
+ * ownership of @p fd, including on failure.
+ *
+ * Returns zero or an errno value.
+ */
+int dtape_task_register_shared_memory(dtape_task_t* task, int fd, uint64_t address, uint64_t size);
+
+/**
+ * Forgets or trims every registered shared-memory range overlapping the
+ * page-aligned half-open range [address, address + size).
+ *
+ * Returns zero or an errno value.
+ */
+int dtape_task_unregister_shared_memory(dtape_task_t* task, uint64_t address, uint64_t size);
+
 dtape_kqchan_mach_port_t* dtape_kqchan_mach_port_create(dtape_task_t* owning_task, uint32_t port, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, dtape_kqchan_mach_port_notification_callback_f notification_callback, void* context);
 dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* owning_task, int initial_value);
 
@@ -85,6 +105,13 @@ dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* owning_task, int initial
  * and `dtape_fileport_result_invalid_port` if the right could not be added to the task.
  */
 dtape_fileport_result_t dtape_fileport_makeport(dtape_task_t* task, int fd, uint32_t* out_port_name);
+
+/**
+ * Internal variant for descriptors carrying an additional service hold.
+ * release(context) runs once, even if allocation or publication fails.
+ */
+dtape_fileport_result_t dtape_fileport_makeport_with_release(dtape_task_t* task, int fd, uint32_t* out_port_name,
+    void (*release)(void*), void* context);
 
 /**
  * Stores a new descriptor (a `dup()` of the one held by the fileport named @p port_name in @p task) in @p out_fd.
@@ -105,6 +132,21 @@ void dtape_semaphore_destroy(dtape_semaphore_t* semaphore);
 void dtape_thread_entering(dtape_thread_t* thread);
 void dtape_thread_exiting(dtape_thread_t* thread);
 void dtape_thread_set_handles(dtape_thread_t* thread, uintptr_t pthread_handle, uintptr_t dispatch_qaddr);
+/** Sets the name that the thread gave itself. @p name is at most 63 characters long. */
+void dtape_thread_set_user_name(dtape_thread_t* thread, const char* name);
+
+typedef struct dtape_thread_user_info {
+	uint64_t user_time, system_time; // in nanoseconds
+	int policy, run_state, current_priority, priority, max_priority;
+	char name[64];
+} dtape_thread_user_info_t;
+
+/**
+ * What proc_pidinfo() reports of the thread.
+ *
+ * @returns `false` if @p key is not the ID (@p by_id) or the handle of the thread, or if the thread has exited.
+ */
+bool dtape_thread_user_info(dtape_thread_t* thread, uint64_t key, bool by_id, dtape_thread_user_info_t* out);
 /**
  * Returns the thread corresponding to the given thread port.
  *
@@ -145,6 +187,7 @@ void dtape_task_dying(dtape_task_t* task);
 void dtape_task_set_dyld_info(dtape_task_t* task, uint64_t address, uint64_t length);
 void dtape_task_inherit_dyld_info(dtape_task_t* task, dtape_task_t* parent_task);
 void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled);
+bool dtape_task_sigexc_enabled(dtape_task_t* task);
 void dtape_task_set_executable_path(dtape_task_t* task, const char* path);
 void dtape_task_set_executable_uuid(dtape_task_t* task, const uint8_t uuid[16]);
 void dtape_task_get_proc_identifiers(dtape_task_t* task, uint64_t* unique_id,
@@ -152,10 +195,17 @@ void dtape_task_get_proc_identifiers(dtape_task_t* task, uint64_t* unique_id,
 uint32_t dtape_task_pidversion(dtape_task_t* task);
 bool dtape_task_try_resume(dtape_task_t* task);
 /**
- * Whether a thread of the task waits for a debugger to handle a signal exception that no earlier call reported.
+ * Whether a thread of the task waits for a debugger to handle a signal exception, or went on because there was no handler
+ * for it, and no earlier call reported that.
  * Returns true at most once per stop and sets *bsd_signal_number to the signal.
  */
 bool dtape_task_take_sigexc_stop(dtape_task_t* task, int* bsd_signal_number);
+
+// the stop of a classically traced process: its suspension, and the stop that take_sigexc_stop reports
+void dtape_task_classic_suspend(dtape_task_t* task);
+void dtape_task_classic_unsuspend(dtape_task_t* task);
+void dtape_task_classic_report(dtape_task_t* task, int bsd_signal_number);
+void dtape_task_classic_clear_report(dtape_task_t* task);
 
 /**
  * Looks up a live process by its PID.

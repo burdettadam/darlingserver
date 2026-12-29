@@ -34,6 +34,7 @@
 #include <array>
 #include <darlingserver/registry.hpp>
 #include <sys/eventfd.h>
+#include <sstream>
 #include <darlingserver/duct-tape.h>
 #include <sys/timerfd.h>
 #include <sys/mman.h>
@@ -230,8 +231,8 @@ struct DTapeHooks {
 		return static_cast<dtape_thread_state_t>(static_cast<DarlingServer::Thread*>(thread_context)->getRunState());
 	};
 
-	static bool dtape_hook_thread_get_stats(void* thread_context, char* name, size_t name_size, uint64_t* user_time_ns, uint64_t* system_time_ns) {
-		return static_cast<DarlingServer::Thread*>(thread_context)->getStats(name, name_size, *user_time_ns, *system_time_ns);
+	static bool dtape_hook_thread_get_stats(void* thread_context, uint64_t* user_time_ns, uint64_t* system_time_ns) {
+		return static_cast<DarlingServer::Thread*>(thread_context)->getStats(*user_time_ns, *system_time_ns);
 	};
 
 	static int dtape_hook_thread_send_signal(void* thread_context, int signal) {
@@ -290,6 +291,10 @@ struct DTapeHooks {
 			return 0;
 		}
 		return thread->_takeReusableStaleMapping(length);
+	};
+
+	static bool dtape_hook_task_read_protected_memory(void* task_context, uintptr_t remote_address, void* local_buffer, size_t length) {
+		return static_cast<DarlingServer::Process*>(task_context)->readProtectedMemory(remote_address, local_buffer, length);
 	};
 
 	static bool dtape_hook_task_read_memory(void* task_context, uintptr_t remote_address, void* local_buffer, size_t length) {
@@ -450,9 +455,21 @@ struct DTapeHooks {
 
 	static uintptr_t dtape_hook_task_map_file(void* task_context, int fd, size_t page_count, int protection, uintptr_t address_hint, size_t page_offset, dtape_memory_flags_t flags) {
 		try {
-			return static_cast<DarlingServer::Process*>(task_context)->mapFile(fd, page_count, protection, address_hint, page_offset, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite);
+			return static_cast<DarlingServer::Process*>(task_context)->mapFile(fd, page_count, protection, address_hint, page_offset, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite, flags & dtape_memory_flag_private);
 		} catch (std::system_error e) {
 			return 0;
+		}
+	};
+
+	static bool dtape_hook_task_has_locked_memory(void* task_context) {
+		return static_cast<DarlingServer::Process*>(task_context)->hasLockedMemory();
+	};
+
+	static int dtape_hook_task_open_mapped_file(void* task_context, uint64_t device, uint64_t inode, bool writable, uint64_t* size) {
+		try {
+			return static_cast<DarlingServer::Process*>(task_context)->openMappedFile(device, inode, writable, *size);
+		} catch (...) {
+			return -1;
 		}
 	};
 
@@ -611,6 +628,7 @@ struct DTapeHooks {
 
 		.task_read_memory = dtape_hook_task_read_memory,
 		.task_write_memory = dtape_hook_task_write_memory,
+		.task_read_protected_memory = dtape_hook_task_read_protected_memory,
 		.task_lookup = dtape_hook_task_lookup,
 		.task_lookup_eternal = dtape_hook_task_lookup_eternal,
 		.task_list = dtape_hook_task_list,
@@ -622,6 +640,8 @@ struct DTapeHooks {
 		.task_free_pages = dtape_hook_task_free_pages,
 		.task_map_file = dtape_hook_task_map_file,
 		.fd_identity = dtape_hook_fd_identity,
+		.task_open_mapped_file = dtape_hook_task_open_mapped_file,
+		.task_has_locked_memory = dtape_hook_task_has_locked_memory,
 		.task_get_next_region = dtape_hook_task_get_next_region,
 		.task_get_region_residency = dtape_hook_task_get_region_residency,
 		.task_change_protection = dtape_hook_task_change_protection,
@@ -646,6 +666,14 @@ struct DTapeHooks {
 // set while the main loop runs a call inline; the loop flushes the outbox itself right afterwards, so no eventfd wakeup is needed
 static thread_local bool runningInline = false;
 
+// bind() uses sun_path as a NUL-terminated string and strncpy() would silently cut a longer path, leaving the socket under the cut name
+void DarlingServer::checkSocketPathLength(const std::string& path) {
+	struct sockaddr_un addr;
+	if (path.size() >= sizeof(addr.sun_path)) {
+		throw std::runtime_error("darlingserver socket path is " + std::to_string(path.size()) + " bytes, over the " + std::to_string(sizeof(addr.sun_path) - 1) + "-byte limit of sun_path: " + path + "; use a shorter prefix path");
+	}
+}
+
 DarlingServer::Server::Server(std::string prefix, Filesystem::StartupDirectories startupDirectories,
 	StartupProtectedGeneration&& protectedGeneration, StartupComposefsGeneration&& composefsGeneration,
 	const StartupComposefsChild* startupChild):
@@ -656,6 +684,7 @@ DarlingServer::Server::Server(std::string prefix, Filesystem::StartupDirectories
 	_startupFilesystem(std::move(startupDirectories), std::move(protectedGeneration),
 		std::move(composefsGeneration), DARLING_GUEST_METADATA_PATH, startupChild),
 	_socketPath(_prefix + "/.darlingserver.sock"),
+	_alivePath(_prefix + "/.darlingserver.alive"),
 	_inbox(DSERVER_RPC_CALL_MAX_LENGTH, DSERVER_RPC_CALL_MAX_FD_COUNT),
 	_workQueue(std::bind(&Server::_worker, this, std::placeholders::_1))
 {
@@ -663,6 +692,22 @@ DarlingServer::Server::Server(std::string prefix, Filesystem::StartupDirectories
 
 	// remove the old socket (if it exists)
 	unlink(_socketPath.c_str());
+
+	// A client blocked in recvmsg() on its datagram socket is not told that the server died; see _aliveFD.
+	// Opening a FIFO for reading and writing does not block, and keeps a writer until this process is gone.
+	unlink(_alivePath.c_str());
+	if (mkfifo(_alivePath.c_str(), 0600) != 0) {
+		throw std::system_error(errno, std::generic_category(), "Failed to create the server's life FIFO");
+	}
+	_aliveFD = open(_alivePath.c_str(), O_RDWR | O_CLOEXEC);
+	if (_aliveFD < 0) {
+		throw std::system_error(errno, std::generic_category(), "Failed to open the server's life FIFO");
+	}
+	// Nobody else is to open it for writing: another writer would keep it open after the server's death, and
+	// writing to it would signal every process.
+	if (fchmod(_aliveFD, 0400) != 0) {
+		throw std::system_error(errno, std::generic_category(), "Failed to set the permissions of the server's life FIFO");
+	}
 
 	// create the socket
 	_listenerSocket = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -693,6 +738,8 @@ DarlingServer::Server::Server(std::string prefix, Filesystem::StartupDirectories
 	if (_wakeupFD < 0) {
 		throw std::system_error(errno, std::generic_category(), "Failed to create eventfd for on-demand epoll wakeups");
 	}
+	// until this is set the handler's write fails harmlessly with EBADF
+	_stateDumpWakeFD = _wakeupFD;
 
 	_epollFD = epoll_create1(EPOLL_CLOEXEC);
 	if (_epollFD < 0) {
@@ -749,10 +796,14 @@ DarlingServer::Server::Server(std::string prefix, Filesystem::StartupDirectories
 };
 
 DarlingServer::Server::~Server() {
+	// the SIGUSR1 handler writes to this descriptor from any thread; once it is closed the number can belong to anything else
+	_stateDumpWakeFD = -1;
 	close(_epollFD);
 	close(_wakeupFD);
 	close(_listenerSocket);
 	unlink(_socketPath.c_str());
+	unlink(_alivePath.c_str());
+	close(_aliveFD);
 };
 
 const DarlingServer::Filesystem::StartupDirectories& DarlingServer::Server::startupDirectories() const {
@@ -788,10 +839,17 @@ int DarlingServer::Server::attachStartupFilesystem(std::shared_ptr<Thread> threa
 	return process->_attachStartupFilesystem(std::move(thread), _startupFilesystem);
 }
 
-static uint64_t monotonicNs() {
+uint64_t DarlingServer::Server::monotonicNs() {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+};
+
+// inbound messages whose Call::callFromMessage threw; touched only by the main loop
+static uint64_t unroutableDropped = 0;
+
+uint64_t DarlingServer::Server::unroutableDropCount() {
+	return unroutableDropped;
 };
 
 #ifndef DSERVER_SPIN_US_DEFAULT
@@ -857,6 +915,33 @@ void DarlingServer::Server::_dropMonitorThatThrew(std::shared_ptr<Monitor> monit
 	}
 };
 
+void DarlingServer::Server::requestStateDump() {
+	_stateDumpRequested = true;
+	// the loop may be asleep in epoll_wait; the result is ignored, a full eventfd already means a wake-up is pending
+	(void)!eventfd_write(_stateDumpWakeFD, 1);
+};
+
+void DarlingServer::Server::_dumpState() {
+	try {
+		// one string, one log call: log messages are written without a lock and would interleave with other threads' lines
+		std::ostringstream out;
+		const auto threads = threadRegistry().copyEntries();
+		out << "state dump: server pid=" << getpid() << " prefix=" << _prefix
+			<< " uptimeMs=" << (monotonicNs() - _startNs) / 1000000
+			<< " processes=" << processRegistry().size() << " threads=" << threads.size()
+			<< " outgoingDrops=" << MessageQueue::outgoingDropCount()
+			<< " receiveBufferDrops=" << MessageQueue::incomingDropCount()
+			<< " unroutableDrops=" << unroutableDropped << "\n";
+		for (const auto& thread: threads) {
+			thread->describeState(out);
+			out << "\n";
+		}
+		serverLog.error() << out.str() << serverLog.endLog;
+	} catch (const std::exception& e) {
+		serverLog.error() << "state dump failed: " << e.what() << serverLog.endLog;
+	}
+};
+
 void DarlingServer::Server::start(AttachedInitReaper reaper) {
 	{
 		const char* spin = getenv("DSERVER_SPIN_US");
@@ -884,7 +969,14 @@ void DarlingServer::Server::start(AttachedInitReaper reaper) {
 	// initialization and parks before ordinary registrations are accepted.
 	Thread::initializeKernelCleanup();
 
+	_startNs = monotonicNs();
+
 	while (true) {
+		// first, before any path that `continue`s: the EINTR and retry-timer paths below skip everything after `epoll_wait`
+		if (_stateDumpRequested.exchange(false)) {
+			_dumpState();
+		}
+
 		if (_canRead) {
 			const uint64_t arrivalNs = _spinNs ? monotonicNs() : 0;
 			_canRead = _inbox.receiveMany(_listenerSocket);
@@ -898,8 +990,7 @@ void DarlingServer::Server::start(AttachedInitReaper reaper) {
 				try {
 					call = DarlingServer::Call::callFromMessage(std::move(*msg));
 				} catch (const std::exception& e) {
-					static uint64_t dropped = 0;
-					serverLog.error() << "Dropping message from PID " << senderPid << " (its client gets no reply): " << e.what() << " (" << ++dropped << " so far)" << serverLog.endLog;
+					serverLog.error() << "Dropping message from PID " << senderPid << " (its client gets no reply): " << e.what() << " (" << ++unroutableDropped << " so far)" << serverLog.endLog;
 					continue;
 				}
 				if (call) {
@@ -959,6 +1050,9 @@ void DarlingServer::Server::start(AttachedInitReaper reaper) {
 			sendRetryMs = unwritableRetryMs;
 		}
 
+		// the timeout is -1 only while `_canWrite` is true, and the eventfd is armed whenever `_canWrite` is (the arming
+		// block above), so a state-dump wake-up can always interrupt this wait; do not arm it while unwritable, that would
+		// spin the loop on outbox notifications
 		int ret = epoll_wait(_epollFD, events, 16, spinning ? 0 : sendRetryMs);
 
 		if (!spinning && sendRetryMs >= 0) {
@@ -1089,6 +1183,40 @@ void DarlingServer::Server::start(AttachedInitReaper reaper) {
 
 	// shouldn't ever be reached (exiting the main loop would be an error), but just in case
 	dtape_deinit();
+};
+
+void DarlingServer::Server::monitorInitProcess(pid_t pid, int launcherPipe) {
+	int pidfd = syscall(SYS_pidfd_open, pid, 0);
+	if (pidfd < 0) {
+		serverLog.error() << "cannot watch launchd's process: " << strerror(errno) << serverLog.endLog;
+		return;
+	}
+
+	addMonitor(std::make_shared<Monitor>(std::make_shared<FD>(pidfd), Monitor::Event::Readable, false, false, [pid, launcherPipe](std::shared_ptr<Monitor>, Monitor::Event) {
+		int status;
+		const pid_t waited = waitpid(pid, &status, WNOHANG);
+		if (waited == 0) {
+			return;
+		}
+
+		if (waited != pid) {
+			// reaped by the ptrace attach to launchd's main thread (Thread::Thread()), which waits for the same pid
+			serverLog.error() << "launchd exited; stopping" << serverLog.endLog;
+			_exit(1);
+		}
+
+		if (WIFSIGNALED(status)) {
+			serverLog.error() << "launchd was killed by signal " << WTERMSIG(status) << " (" << strsignal(WTERMSIG(status)) << "); stopping" << serverLog.endLog;
+		} else if (WEXITSTATUS(status) != 0) {
+			serverLog.error() << "launchd exited with status " << WEXITSTATUS(status) << "; stopping" << serverLog.endLog;
+		}
+
+		// the launcher may be gone (EPIPE; SIGPIPE is ignored)
+		if (write(launcherPipe, &status, sizeof(status)) < 0) {
+			serverLog.debug() << "no launcher is waiting for launchd's status" << serverLog.endLog;
+		}
+		_exit(1);
+	}));
 };
 
 void DarlingServer::Server::monitorProcess(std::shared_ptr<Process> process) {

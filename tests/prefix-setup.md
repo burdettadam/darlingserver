@@ -34,6 +34,13 @@ temporary directory. It checks:
   refuses a shared upper and leaves an inaccessible subtree unchanged. The production
   observer separately requires a read-only source and refuses a legacy eager stamp;
   these host checks do not qualify the actual kernel mount or guest ownership;
+- a directory of the prefix that the user cannot write to (the guest's root took it over) is left alone by the mirroring:
+  a missing directory below it is not created and nothing is reported, while missing directories elsewhere are still created;
+- the opaque mark overlayfs gives a directory made where the image had none: it is removed, at any depth,
+  where the image has a directory now, kept elsewhere, and links are not followed (the test uses a mark in
+  the `user` namespace and reports SKIP without user extended attributes);
+- the files of `/private/etc` that are changed in place (`hosts`, `shells`): the prefix gets the user's own copy,
+  one it already has is kept, and links are not followed;
 - the copy mode: new, older, newer and same-time files and links, entries of another kind, and
   symbolic links and a hard link planted in the upper tree that lead out of it. Nothing outside
   the upper tree may change, a file with another hard link is not changed, and a set-group-ID bit is
@@ -52,8 +59,8 @@ temporary directory. It checks:
   are never joined from their contents or timestamps. Unsupported links and groups
   beyond the bounded descriptor cache are copied independently. Incomplete groups
   with peers outside the copied tree do not exhaust a small descriptor limit;
-- where the destination supports `O_TMPFILE`, terminating an ordinary copier after
-  one byte leaves no partial file at the final name. A retry installs the complete
+- where the destination supports `O_TMPFILE`, terminating an ordinary copier, or one
+  that only adds what is missing, after one byte leaves no partial file at the final name. A retry installs the complete
   contents, mode and timestamp. This case reports SKIP on filesystems without
   unnamed temporary files, where the existing exclusive-create behavior remains;
 - reading the user's directories from an xdg-user-dirs `user-dirs.dirs` file: `$HOME` expansion,

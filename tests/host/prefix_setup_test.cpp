@@ -12,6 +12,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 using namespace DarlingServer::PrefixSetup;
@@ -429,6 +430,80 @@ static void testMirrorRetry() {
 	close(upper);
 }
 
+// A directory the prefix made where the image had none is marked opaque by overlayfs; once the image has a
+// directory there, the mark goes, at any depth. The test uses a mark an ordinary user can set.
+static void testShowImageDirectories() {
+	const char* mark = "user.overlay.opaque";
+	mkdirs("o");
+	mkdirs("o/lower");
+	mkdirs("o/lower/Panes");
+	mkdirs("o/lower/Panes/A.pane");
+	mkdirs("o/lower/redirected");
+	mkdirs("o/upper");
+	mkdirs("o/upper/Panes");
+	mkdirs("o/upper/Panes/A.pane");
+	mkdirs("o/upper/Own");
+	writeFile("o/upper/Panes/user-file", "x", 0644, 1000);
+	makeOutside("o/outside");
+	mkdirs("o/outside/dir");
+	makeLink("../outside/dir", "o/upper/redirected", 1000);
+	const char* marked[] = { "o/upper/Panes", "o/upper/Panes/A.pane", "o/upper/Own", "o/outside/dir" };
+	for (const char* rel: marked) {
+		if (setxattr(at(rel).c_str(), mark, "y", 1, 0) != 0) {
+			std::printf("SKIP opaque marks: no user extended attributes here\n");
+			return;
+		}
+	}
+
+	int lower = openDir("o/lower"), upper = openDir("o/upper");
+	showImageDirectories(lower, upper, mark);
+	close(lower);
+	close(upper);
+
+	auto isMarked = [mark](const char* rel) { return getxattr(at(rel).c_str(), mark, nullptr, 0) >= 0; };
+	CHECK(!isMarked("o/upper/Panes") && !isMarked("o/upper/Panes/A.pane"), "directories the image has are no longer opaque");
+	CHECK(isMarked("o/upper/Own"), "a directory the image does not have keeps its mark");
+	CHECK(isMarked("o/outside/dir"), "a link in the user's tree is not followed");
+	CHECK(exists("o/upper/Panes/user-file"), "the user's entries stay");
+}
+
+// The files of /etc that are changed in place become the user's own; what the user has is kept.
+static void testMirrorEditedFiles() {
+	mkdirs("e");
+	for (const char* dir: { "e/lower", "e/lower/private", "e/lower/private/etc", "e/new", "e/new/private",
+			"e/new/private/etc", "e/used", "e/used/private", "e/used/private/etc", "e/linked", "e/linked/private", "e/none" }) {
+		mkdirs(dir);
+	}
+	writeFile("e/lower/private/etc/shells", "/bin/sh\n", 0644, 2000);
+	writeFile("e/lower/private/etc/hosts", "127.0.0.1 localhost\n", 0644, 2000);
+	writeFile("e/lower/private/etc/services", "ssh 22/tcp\n", 0644, 2000);
+	writeFile("e/used/private/etc/shells", "edited\n", 0600, 1000);
+	makeOutside("e/outside");
+	makeLink("../../../outside/victim", "e/used/private/etc/hosts", 1000);
+	makeLink("../../outside", "e/linked/private/etc", 1000);
+
+	int lower = openDir("e/lower");
+	for (const char* prefix: { "e/new", "e/used", "e/linked", "e/none" }) {
+		int upper = openDir(prefix);
+		mirrorEditedFiles(lower, upper);
+		close(upper);
+	}
+	close(lower);
+
+	int shells = open(at("e/new/private/etc/shells").c_str(), O_WRONLY | O_APPEND);
+	CHECK(shells >= 0 && write(shells, "/bin/new\n", 9) == 9, "the user can add to the prefix's shells");
+	close(shells);
+	CHECK(readFile("e/new/private/etc/shells") == "/bin/sh\n/bin/new\n" && modeOf("e/new/private/etc/shells") == 0644, "which began as the image's");
+	CHECK(readFile("e/lower/private/etc/shells") == "/bin/sh\n", "the image's file does not change");
+	CHECK(readFile("e/new/private/etc/hosts") == "127.0.0.1 localhost\n", "hosts is copied too");
+	CHECK(!exists("e/new/private/etc/services"), "other files stay the image's");
+	CHECK(readFile("e/used/private/etc/shells") == "edited\n" && modeOf("e/used/private/etc/shells") == 0600, "a file the prefix has is kept, also an older one");
+	CHECK(linkTarget("e/used/private/etc/hosts") == "../../../outside/victim", "so is a link");
+	CHECK(!exists("e/none/private"), "a prefix without /private/etc gets none");
+	CHECK(!exists("e/outside/shells") && !exists("e/outside/hosts"), "an /etc that is a link is not followed");
+	outsideUntouched("e/outside", "copying the edited files does not follow a link");
+}
+
 static void testCopy() {
 	mkdirs("c");
 	mkdirs("c/lower");
@@ -589,30 +664,38 @@ static void testInterruptedCopy() {
 	}
 	close(probe);
 	writeFile("interrupted/lower/data", "complete", 04755, 2000);
-	auto interrupt = [&] {
+	// the ordinary copy and the one that only adds what is missing
+	auto refresh = +[](int from, int to) { return copyTree(from, to, false); };
+	auto interrupt = [&](auto copy) {
 		// Stop the writer after one byte, before it can clean up a partial copy.
 		pid_t child = fork();
 		if (child == 0) {
 			const struct rlimit limit = { 1, 1 }, noCore = { 0, 0 };
 			if (setrlimit(RLIMIT_CORE, &noCore) != 0 || signal(SIGXFSZ, SIG_DFL) == SIG_ERR ||
 				setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(2);
-			copyTree(lower, upper, false);
+			copy(lower, upper);
 			_exit(3);
 		}
 		int status = 0;
 		CHECK(child > 0 && waitpid(child, &status, 0) == child &&
 			WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ, "interrupt a partial prefix write");
 	};
-	interrupt();
+	for (auto copy: { fillTree, refresh }) {
+		interrupt(copy);
+		struct stat st;
+		CHECK(fstatat(upper, "data", &st, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT,
+			"an interrupted copy leaves no partial installation name");
+		CHECK(copy(lower, upper) && readFile("interrupted/upper/data") == "complete" &&
+			modeOf("interrupted/upper/data") == 0755 && lstatOk("interrupted/upper/data", st) &&
+			st.st_mtime == 2000 && readFile("interrupted/lower/data") == "complete",
+			"retry publishes complete contents and metadata with set-ID stripped");
+		if (copy == fillTree)
+			CHECK(unlinkat(upper, "data", 0) == 0, "remove the copy");
+	}
 	struct stat st;
-	CHECK(fstatat(upper, "data", &st, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT,
-		"an interrupted copy leaves no partial installation name");
-	CHECK(copyTree(lower, upper, false) && readFile("interrupted/upper/data") == "complete" &&
-		modeOf("interrupted/upper/data") == 0755 && lstatOk("interrupted/upper/data", st) &&
-		st.st_mtime == 2000 && readFile("interrupted/lower/data") == "complete",
-		"retry publishes complete contents and metadata with set-ID stripped");
+	CHECK(lstatOk("interrupted/upper/data", st), "retain installed copy for refresh");
 	writeFile("interrupted/lower/data", "replacement", 02755, 3000);
-	interrupt();
+	interrupt(refresh);
 	struct stat retained;
 	CHECK(lstatOk("interrupted/upper/data", retained) && retained.st_ino == st.st_ino &&
 		retained.st_mtime == 2000 && modeOf("interrupted/upper/data") == 0755 &&
@@ -623,6 +706,74 @@ static void testInterruptedCopy() {
 		st.st_mtime == 3000, "retry upgrades the retained copy without set-ID bits");
 	close(upper);
 	close(lower);
+}
+
+// An alias of the install gives way to what a later image ships at that path; no other link does.
+static void testReplacedAliases() {
+	const std::string frameworks = "System/iOSSupport/System/Library/Frameworks";
+	const std::string privateFrameworks = "System/iOSSupport/System/Library/PrivateFrameworks";
+	const std::string swift = "System/iOSSupport/usr/lib/swift";
+	mkdirs("alias");
+	for (const std::string root: { "alias/lower", "alias/upper" }) {
+		for (const std::string& dir: { frameworks, privateFrameworks, swift, std::string("Elsewhere") }) {
+			std::string path = root + "/" + dir;
+			for (size_t slash = path.find('/', strlen("alias/")); ; slash = path.find('/', slash + 1)) {
+				if (mkdir(at(path.substr(0, slash)).c_str(), 0755) != 0 && errno != EEXIST) {
+					std::perror(path.c_str());
+					std::exit(2);
+				}
+				if (slash == std::string::npos) {
+					break;
+				}
+			}
+		}
+	}
+	const std::string lower = "alias/lower/", upper = "alias/upper/";
+	const std::string up4 = "../../../../Library/", up5 = "../../../../../usr/lib/swift/";
+
+	// what the image ships now
+	for (const std::string& path: { frameworks + "/Twin.framework", frameworks + "/Half.framework", frameworks + "/Theirs.framework",
+			privateFrameworks + "/Twin.framework", std::string("Elsewhere/Twin.framework") }) {
+		mkdirs(lower + path);
+		writeFile(lower + path + "/Twin", "twin", 0755, 3000);
+		writeFile(lower + path + "/second", "second", 0644, 3000);
+	}
+	writeFile(lower + swift + "/libTwin.dylib", "twin library", 0755, 3000);
+	writeFile(lower + swift + "/libTheirs.dylib", "twin library", 0755, 3000);
+	makeLink((up4 + "Frameworks/Still.framework").c_str(), lower + frameworks + "/Still.framework", 3000);
+
+	// what an older install left, newer than the image to show that the time plays no part
+	makeLink((up4 + "Frameworks/Twin.framework").c_str(), upper + frameworks + "/Twin.framework", 4000);
+	makeLink((up4 + "PrivateFrameworks/Twin.framework").c_str(), upper + privateFrameworks + "/Twin.framework", 4000);
+	makeLink((up5 + "libTwin.dylib").c_str(), upper + swift + "/libTwin.dylib", 4000);
+	makeLink((up4 + "Frameworks/Still.framework").c_str(), upper + frameworks + "/Still.framework", 3000);
+	// an earlier start removed the link and ended while the directory was being filled
+	mkdirs(upper + frameworks + "/Half.framework");
+	writeFile(upper + frameworks + "/Half.framework/second", "second", 0644, 3000);
+	// the user's: another target, and our target at a path where the install makes no alias
+	makeLink((up4 + "Frameworks/Other.framework").c_str(), upper + frameworks + "/Theirs.framework", 1000);
+	makeLink("../../../../../usr/lib/other.dylib", upper + swift + "/libTheirs.dylib", 1000);
+	makeLink((up4 + "Frameworks/Twin.framework").c_str(), upper + "Elsewhere/Twin.framework", 1000);
+
+	int from = openDir("alias/lower"), to = openDir("alias/upper");
+	CHECK(fillTree(from, to) && linkTarget(upper + frameworks + "/Twin.framework") == up4 + "Frameworks/Twin.framework",
+		"filling only what is missing replaces no alias");
+	CHECK(copyTree(from, to, false), "the update of a copy with older aliases succeeds");
+	close(from);
+	close(to);
+
+	struct stat st;
+	CHECK(lstatOk(upper + frameworks + "/Twin.framework", st) && S_ISDIR(st.st_mode) &&
+		readFile(upper + frameworks + "/Twin.framework/Twin") == "twin", "a framework's alias gives way to the image's directory");
+	CHECK(lstatOk(upper + privateFrameworks + "/Twin.framework", st) && S_ISDIR(st.st_mode), "a private framework's alias does");
+	CHECK(lstatOk(upper + swift + "/libTwin.dylib", st) && S_ISREG(st.st_mode) && readFile(upper + swift + "/libTwin.dylib") == "twin library",
+		"a Swift library's alias gives way to the image's file");
+	CHECK(linkTarget(upper + frameworks + "/Still.framework") == up4 + "Frameworks/Still.framework", "an alias the image still has stays");
+	CHECK(readFile(upper + frameworks + "/Half.framework/Twin") == "twin" &&
+		readFile(upper + frameworks + "/Half.framework/second") == "second", "a half filled directory is completed");
+	CHECK(linkTarget(upper + frameworks + "/Theirs.framework") == up4 + "Frameworks/Other.framework", "a link with another target stays");
+	CHECK(linkTarget(upper + swift + "/libTheirs.dylib") == "../../../../../usr/lib/other.dylib", "so does one in place of a file");
+	CHECK(linkTarget(upper + "Elsewhere/Twin.framework") == up4 + "Frameworks/Twin.framework", "the same target at another path stays");
 }
 
 // Without root the owners cannot be given; the set-ID bits, which would name the copier, are dropped.
@@ -724,7 +875,7 @@ static void testUserDirs() {
 	const char* config =
 		"# This file is written by xdg-user-dirs-update\n"
 		"XDG_DESKTOP_DIR=\"$HOME/Desktop\"\n"
-		"XDG_DOWNLOAD_DIR=\"$HOME/StaÃ…Â¾enÃƒÂ©\"\n"
+		"XDG_DOWNLOAD_DIR=\"$HOME/StaÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¾enÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â©\"\n"
 		"  XDG_MUSIC_DIR=\"/data/music\"  \n"
 		"XDG_PICTURES_DIR=\"$HOME\"\n"
 		"XDG_VIDEOS_DIR=\"$HOME/a \\\"b\\\" \\$c \\\\d\"\n"
@@ -739,7 +890,7 @@ static void testUserDirs() {
 	std::string dir;
 
 	CHECK(findUserDir(config, "DESKTOP", "/home/u", dir) && dir == "/home/u/Desktop", "$HOME is expanded");
-	CHECK(findUserDir(config, "DOWNLOAD", "/home/u", dir) && dir == "/home/u/StaÃ…Â¾enÃƒÂ©", "non-ASCII names are kept");
+	CHECK(findUserDir(config, "DOWNLOAD", "/home/u", dir) && dir == "/home/u/StaÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¾enÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â©", "non-ASCII names are kept");
 	CHECK(findUserDir(config, "MUSIC", "/home/u", dir) && dir == "/data/music", "an absolute path and surrounding blanks are accepted");
 	CHECK(findUserDir(config, "PICTURES", "/home/u", dir) && dir == "/home/u", "$HOME alone is the home directory");
 	CHECK(findUserDir(config, "VIDEOS", "/home/u", dir) && dir == "/home/u/a \"b\" $c \\d", "escapes inside the quotes are undone");
@@ -784,8 +935,11 @@ int main(int argc, char** argv) {
 #ifdef PREFIX_SETUP_SOURCE_CONTROLS
 	testMirrorSourceChange();
 #endif
+	testMirrorEditedFiles();
+	testShowImageDirectories();
 	testCopy();
 	testCopyWithoutOwners();
+	testReplacedAliases();
 	testCopiedLinks();
 	testLinkDescriptorLimit();
 	testInterruptedCopy();

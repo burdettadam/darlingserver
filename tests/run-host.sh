@@ -39,25 +39,39 @@
 #              PROCESS_REGION_LOOKUP_SOURCE selects one frozen process.cpp for before/after comparisons.
 #   process_state  includes closeInheritedFds() and sanitizeProcessState() cut out of
 #              <source-root>/src/darlingserver.cpp (tests/host/extract-static.sh).
-#   prefix_preinit  includes wipeDir() and darlingPreInit() cut out of <source-root>/src/darlingserver.cpp
-#              (tests/host/extract-static.sh) and runs them on prefixes in a private directory.
+#   prefix_preinit  includes openDirBelowWalk(), openDirBelow(), wipeDir() and darlingPreInit() cut out of <source-root>/src/darlingserver.cpp
+#              (tests/host/extract-static.sh) and runs them on prefixes in a private directory, then,
+#              where user namespaces allow it, on prefixes with mounts under /var/run; a second build without
+#              SYS_openat2 runs the same checks through the openat walk.
 #   launchd_handshake  includes sendReadyByte() and readReadyByte() cut out of
 #              <source-root>/src/darlingserver.cpp (tests/host/extract-static.sh).
+#   overlay_usable  includes overlayIsUsable(), mountOverlayfs() and showImageDirectoriesInPrefix() cut out of <source-root>/src/darlingserver.cpp
+#              (tests/host/extract-static.sh): injected errors, and real overlays in a new user namespace.
 #   guest_core_limit  includes guestCoreLimit() cut out of <source-root>/src/darlingserver.cpp
 #              (tests/host/extract-static.sh) and crashes a child under the limit it gives.
+#   hw_breakpoints  links <source-root>/src/hw-breakpoints.cpp, compiled unchanged; arms real perf breakpoint events
+#              on itself where the host allows them, and skips those checks where it does not.
+#   socket_path_length  includes checkSocketPathLength() cut out of <source-root>/src/server.cpp
+#              (tests/host/extract-static.sh); paths under, at and over the sun_path limit.
 #   prefix_setup  links <source-root>/src/prefix-setup.cpp, compiled unchanged, and runs it as the
 #              current (unprivileged) user in a private directory.
 #   run_mode  links <source-root>/src/run-mode.cpp, compiled unchanged; checks the mode decision, in
 #              children that make their own user namespaces, and the libexec override rule.
 #   thread_discovery  includes findThreadByStackHint() cut out of <source-root>/src/thread.cpp
 #              (tests/host/extract-static.sh) and runs it against the threads of a child process.
+#   thread_id_lookup  includes readInnermostNSpid(), probeThreadByNSID() and scanThreadByNSID() cut out of
+#              <source-root>/src/thread.cpp and looks up the threads of a child in its own PID namespace.
 #   kernel_sync includes Thread::kernelSync() cut out of <source-root>/src/thread.cpp;
 #              checks native early completion and controlled notification lifetime ordering.
+#   voucher_ledger  includes thread_replace_voucher() and what uses it cut out of <source-root>/duct-tape/src/thread.c
+#              (tests/host/extract-static.sh); checks that the old voucher's ledger is billed before the voucher goes.
 #   kqchan_send_stall  includes Kqchan::setup() and the send methods cut out of <source-root>/src/kqchan.cpp
 #              (tests/host/kqchan-send-inc.sh) with the real <source-root>/src/message.cpp and the monitor registry
 #              from src/server.cpp; sendmmsg() fails with ENOBUFS and ENOMEM on request, and a native epoll loop dispatches monitors.
 #   microthread_migration  includes the scheduler, continuation, suspend and return functions cut out of
 #              <source-root>/src/thread.cpp (tests/host/microthread-inc.sh) and migrates a microthread across OS threads.
+#   thread_death  includes Thread::notifyDead(), _scheduleRelease() and the scheduler cut out of <source-root>/src/thread.cpp;
+#              a worker ends the active call and the thread is released while notifyDead() runs.
 #   blocking_offload  includes Thread::runBlocking() and the scheduler, suspend and resume functions cut out of
 #              <source-root>/src/thread.cpp with the real workers.hpp, and checks that calls go on while one call's
 #              blocking work runs and scoped retirement preserves native ownership until return;
@@ -69,6 +83,8 @@
 #              FILESYSTEM_AUTHORITY_SANITIZE=1 enables that runner's ASan/UBSan build.
 #   code_signing  links <source-root>/src/code-signing.cpp and trust-store.cpp with the parser and runs
 #              against tests/fixtures/codesign; also checks what tools/dc-trustcache.py writes.
+#   launch_category  links <source-root>/src/code-signing.cpp twice: unchanged, and with a root certificate made
+#              for the run in place of Apple's; checks which certificate chains count as Developer ID.
 #   codesign   links <source-root>/src/codesign (the code signature parser), compiled unchanged, the host's
 #              libcrypto and libxml2, and runs against tests/fixtures/codesign of this checkout.
 # SANITIZE overrides the sanitizer list (ASan needs far more address space than `ulimit -v` allows).
@@ -189,7 +205,7 @@ case $test in
 		if [ "$test" = call_fork_checkin ]; then
 			call_flags="$call_flags -DDARLING_TEST_FORK_BIRTH=1"
 		fi
-		$cxx $flags $call_flags -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" \
+		$cxx $flags $call_flags -I"$root/include" -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" \
 			"$here/host/${test}_test.cpp" "$root/src/utility.cpp"
 		;;
 	system_config)
@@ -300,16 +316,33 @@ case $test in
 		$cxx $flags -DPROCESS_STATE_INC="\"$work/process_state.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	prefix_preinit)
-		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" wipeDir darlingPreInit > "$work/prefix_preinit.inc"
+		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" openDirBelowWalk openDirBelow wipeDir darlingPreInit > "$work/prefix_preinit.inc"
 		$cxx $flags -DPREFIX_PREINIT_INC="\"$work/prefix_preinit.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
-    ;;
+		"$work/t" "$work"
+		"$work/t" mounts "$work" || [ $? = 77 ]
+		$cxx $flags -DPREFIX_PREINIT_NO_OPENAT2 -DPREFIX_PREINIT_INC="\"$work/prefix_preinit.inc\"" -o "$work/t_walk" "$here/host/${test}_test.cpp"
+		"$work/t_walk" "$work"
+		exit
+		;;
 	launchd_handshake)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" sendReadyByte readReadyByte > "$work/launchd_handshake.inc"
 		$cxx $flags -DLAUNCHD_HANDSHAKE_INC="\"$work/launchd_handshake.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
+	overlay_usable)
+		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" overlayIsUsable mountOverlayfs showImageDirectoriesInPrefix > "$work/overlay_usable.inc"
+		$cxx $flags -DOVERLAY_USABLE_INC="\"$work/overlay_usable.inc\"" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/prefix-setup.cpp"
+		;;
 	guest_core_limit)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" guestCoreLimit > "$work/guest_core_limit.inc"
 		$cxx $flags -DGUEST_CORE_LIMIT_INC="\"$work/guest_core_limit.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	socket_path_length)
+		"$here/host/extract-static.sh" "$root/src/server.cpp" DarlingServer::checkSocketPathLength > "$work/socket_path_length.inc"
+		$cxx $flags -DSOCKET_PATH_LENGTH_INC="\"$work/socket_path_length.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	hw_breakpoints)
+		$cxx $flags -Wall -Wextra -Werror -I"$root/duct-tape/include" -o "$work/t" \
+			"$here/host/${test}_test.cpp" "$root/src/hw-breakpoints.cpp"
 		;;
 	prefix_setup)
 		$cxx $flags -DPREFIX_SETUP_SOURCE_CONTROLS=1 -Wl,--wrap=fstatat \
@@ -318,6 +351,11 @@ case $test in
 	run_mode)
 		echo "#define LIBEXEC_PATH \"/usr/local/libexec/darling\"" > "$work/darling-config.h"
 		$cxx $flags -I"$work" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/run-mode.cpp"
+		;;
+	thread_id_lookup)
+		grep '^#define THREAD_ID_PROBE_WINDOW ' "$root/src/thread.cpp" > "$work/thread_id_lookup.inc"
+		"$here/host/extract-static.sh" "$root/src/thread.cpp" readInnermostNSpid probeThreadByNSID scanThreadByNSID >> "$work/thread_id_lookup.inc"
+		$cxx $flags -pthread -DTHREAD_ID_LOOKUP_INC="\"$work/thread_id_lookup.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	thread_discovery)
 		"$here/host/extract-static.sh" "$root/src/thread.cpp" findThreadByStackHint > "$work/thread_discovery.inc"
@@ -351,6 +389,11 @@ case $test in
 		"$here/host/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::kernelSync > "$work/kernel_sync.inc"
 		$cxx $flags -Wall -Wextra -Werror -pthread -DKERNEL_SYNC_INC="\"$work/kernel_sync.inc\"" \
 			-o "$work/t" "$here/host/kernel_sync_test.cpp"
+		;;
+	voucher_ledger)
+		"$here/host/extract-static.sh" "$root/duct-tape/src/thread.c" bank_swap_thread_bank_ledger thread_replace_voucher \
+			thread_set_mach_voucher thread_set_voucher_name > "$work/voucher_ledger.inc"
+		$cxx $flags -Wall -Wextra -Werror -I"$work" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	microthread_migration)
 		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"
@@ -387,6 +430,13 @@ case $test in
 			-I"$root/internal-include" -I"$libsimple_root/include" -I"$work" -DDSERVER_SINGLE_THREADED=${SINGLE_THREADED:-1} \
 			$kernel_control_flags \
 			-o "$work/t" "$here/host/${test}_test.cpp" $kernel_control_extra_source "$work/lock.o"
+		;;
+	thread_death)
+		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"
+		sh "$here/host/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::resume \
+			DarlingServer::Thread::notifyDead DarlingServer::Thread::_scheduleRelease DarlingServer::Thread::_releasePrimaryResources >> "$work/microthread.inc"
+		$cxx -std=c++17 -O2 -g -pthread -DMICROTHREAD_INC="\"$work/microthread.inc\"" \
+			-o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	blocking_offload)
 		sh "$here/host/blocking-offload-inc.sh" "$root" "$work/microthread.inc"
@@ -433,6 +483,24 @@ case $test in
 			set -- "$@" "$work/tool-store" "$work/tool.pub"
 		fi
 		"$work/t" "$@"
+		exit
+		;;
+	launch_category)
+		xnu="-I$root/include -I$root/duct-tape/include -idirafter $root/duct-tape/xnu/osfmk -idirafter $root/duct-tape/xnu/bsd"
+		san="-fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined"
+		$cc -std=gnu11 -g -O0 $san $xnu $(pkg-config --cflags libxml-2.0) -c "$root/src/codesign/dc_codesign.c" -o "$work/dc_codesign.o"
+		$cc -std=gnu11 -g -O0 $san $xnu $(pkg-config --cflags libxml-2.0) -c "$root/src/codesign/dc_entitlements.c" -o "$work/dc_entitlements.o"
+		$cc -g -O0 $san $xnu -c "$root/duct-tape/src/csr.c" -o "$work/csr.o"
+		objects="$work/dc_codesign.o $work/dc_entitlements.o $work/csr.o -lcrypto $(pkg-config --libs libxml-2.0)"
+		$cxx $flags $xnu -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/code-signing.cpp" $objects
+		"$work/t" forged "$work/root.pem"
+		# the second build finds its root next to the copied source file
+		mkdir -p "$work/test-root/codesign"
+		{ echo 'static constexpr char appleSigningRoots[] = R"PEM('; sed '/END CERTIFICATE/q' "$work/root.pem"; echo ')PEM";'; } \
+			> "$work/test-root/codesign/apple-signing-roots.inc"
+		cp "$root/src/code-signing.cpp" "$work/test-root/"
+		$cxx $flags $xnu -o "$work/t" "$here/host/${test}_test.cpp" "$work/test-root/code-signing.cpp" $objects
+		"$work/t" trusted "$work/root.pem"
 		exit
 		;;
 	*)

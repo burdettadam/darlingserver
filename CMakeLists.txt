@@ -158,6 +158,11 @@ add_executable(darlingserver
 	src/utility.cpp
 	src/kqchan.cpp
 	src/kernel-control.cpp
+	src/necp.cpp
+	src/necp-evaluator.cpp
+	src/netsrc.cpp
+	src/route-lookup.cpp
+	src/route-socket.cpp
 	src/network-authority.cpp
 	src/async-writer.cpp
 	src/stack-pool.cpp
@@ -166,7 +171,6 @@ add_executable(darlingserver
 	src/iosurface.cpp
 	src/code-signing.cpp
 	src/trust-store.cpp
-	src/container-enrollment.cpp
 	src/prefix-setup.cpp
 	src/filesystem-object.cpp
 	src/startup-directories.cpp
@@ -191,6 +195,7 @@ add_executable(darlingserver
 	src/protected-installation.cpp
 	src/readable-object.cpp
 	src/run-mode.cpp
+	src/translation-job.cpp
 )
 
 set(DARLING_COMPOSEFS_INSTALLATION_ROOT "" CACHE PATH

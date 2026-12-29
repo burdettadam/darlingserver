@@ -336,10 +336,11 @@ public:
     dtape_semaphore_t *_s2cInterruptEnterSemaphore = nullptr, *_s2cInterruptExitSemaphore = nullptr;
     ExecObservedMutex _rwlock{true};
     std::optional<int> _s2cReply;
-    bool _s2cCallInFlight = false, _s2cStaleReplyPending = false, _s2cStaleReplyUsedInterrupt = false;
-    bool _s2cInterruptEntered = false, _s2cStaleMappingReusable = false;
-    unsigned _s2cInterruptAbandoned = 0, _s2cStaleMappingLength = 0;
-    std::vector<int> _s2cStaleMappings, _s2cReusableStaleMappings;
+    bool _s2cCallInFlight = false, _s2cSendFailed = false;
+    int _s2cSendFailedErrno = 0;
+    bool _s2cInterruptEntered = false;
+    unsigned _s2cInterruptAbandoned = 0;
+    std::vector<int> _s2cStaleCalls, _s2cStaleMappings, _s2cReusableStaleMappings;
     unsigned deaths = 0, deactivations = 0;
     std::function<void()> onDeath;
     std::shared_ptr<Process> process() { return _process; }
@@ -450,6 +451,7 @@ struct Process: std::enable_shared_from_this<Process> {
     using ExecAttemptID = uint64_t;
 #ifdef EXEC_SPAWN_OPTIONS_INC
 #include EXEC_SPAWN_OPTIONS_INC
+    std::weak_ptr<Process> _responsibleProcess;
     std::optional<SpawnExecOptions> _execSpawnOptions;
     uint64_t _execGeneration = 0, _execSpawnAttempt = 0;
     unsigned _nativeExecsInFlight = 0;

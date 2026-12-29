@@ -122,6 +122,8 @@ void DarlingServer::Process::_completeSpawnExecCheckoutLocked(ExecAttemptID atte
 	_imageLaunchRequirement = std::move(_execSpawnOptions->launchRequirement);
 	if (_execSpawnOptions->datalessPolicy)
 		_materializeDatalessFiles = *_execSpawnOptions->datalessPolicy;
+	if (_execSpawnOptions->disclaimResponsibility)
+		_responsibleProcess = weak_from_this();
 	if (auto* actions = _execSpawnOptions->portActions) {
 		int error = dtape_spawn_port_actions_apply(_dtapeTask, actions);
 		dtape_spawn_port_actions_destroy(actions);

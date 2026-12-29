@@ -84,6 +84,7 @@ namespace DarlingServer {
 			_workItems.pop();
 			return item;
 		}
+		bool _unlimitedThreads = false;
 
 		static constexpr unsigned int minimumThreads() {
 			return (Config::singleThreadedWorkQueue) ? 1 : 2;
@@ -170,8 +171,14 @@ namespace DarlingServer {
 		};
 
 	public:
-		WorkQueue(std::function<void(WorkItem)> workerFunction):
-			_workerFunction(workerFunction)
+		/**
+		 * With `unlimitedThreads`, a temporary worker is started whenever no worker is free, however many there are
+		 * already. This is for work that can wait for a long time (such as reading a file served by a guest process),
+		 * where a limit would leave new work waiting behind work that is stuck.
+		 */
+		WorkQueue(std::function<void(WorkItem)> workerFunction, bool unlimitedThreads = false):
+			_workerFunction(workerFunction),
+			_unlimitedThreads(unlimitedThreads)
 		{
 			std::scoped_lock lock(_queueMutex);
 
@@ -202,7 +209,21 @@ namespace DarlingServer {
 		std::shared_ptr<PreparedItem> prepare(WorkItem item) {
 			static_assert(std::is_nothrow_copy_constructible_v<WorkItem>,
 				"Prepared work must be copyable without allocation or exceptions");
-			return std::shared_ptr<PreparedItem>(new PreparedItem(this, std::move(item)));
+			auto slot = std::shared_ptr<PreparedItem>(new PreparedItem(this, std::move(item)));
+			if (_unlimitedThreads) {
+				// Offloaded calls may block one another. Grow before admission so
+				// pushPrepared remains allocation-free and cannot fail on release.
+				std::scoped_lock lock(_queueMutex);
+				if (!_dying && _threadsAvailable == 0) {
+					// Reserve the map entry before constructing a joinable thread.
+					auto entry = _workerThreads.try_emplace(std::thread::id{}).first;
+					auto node = _workerThreads.extract(entry);
+					node.mapped() = std::thread(&WorkQueue::worker, this, false);
+					node.key() = node.mapped().get_id();
+					_workerThreads.insert(std::move(node));
+				}
+			}
+			return slot;
 		}
 
 		void pushPrepared(const std::shared_ptr<PreparedItem>& slot) noexcept {
@@ -277,7 +298,7 @@ namespace DarlingServer {
 
 			// if there are no threads available to perform the work AND we have less than the
 			// maximum number of worker threads currently active, spawn a temporary worker thread.
-			if (_threadsAvailable == 0 && _workerThreads.size() < maximumThreads()) {
+			if (_threadsAvailable == 0 && (_unlimitedThreads || _workerThreads.size() < maximumThreads())) {
 				std::thread worker = std::thread(&WorkQueue::worker, this, false);
 				_workerThreads[worker.get_id()] = std::move(worker);
 

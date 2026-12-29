@@ -26,6 +26,13 @@ access to, writes a read-only page, reads an unmapped page, and reads a file map
 file, with an `EXC_BAD_ACCESS` port whose handler fails the exception, then a `sigaction` handler.
 Darling delivers the same codes and signals for these accesses.
 
+The codes are those of the task's architecture, not the server's: an arm64 program that runs translated on an x86 host
+gets the ARM ones. A `brk` has its address as the subcode, and a single step 0.
+
 Pass a checkout, or a `git archive` of another revision, to run the same test against it. Before the
 codes followed `si_code`, every `SIGSEGV` gave `KERN_INVALID_ADDRESS` and every `SIGBUS` the alignment
 code without an address, and the test fails.
+
+The test also sends signals to a process attached with `PT_ATTACHEXC` and checks which signal its thread goes on with and
+which stop `wait4` can report. The results without an exception port are those of macOS 26.7.3; `tests/attach-no-handler.c`
+is a guest test for them, which also runs on macOS (as root).

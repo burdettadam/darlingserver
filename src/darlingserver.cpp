@@ -29,6 +29,7 @@
 #include <sys/prctl.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <pwd.h>
 #include <sys/mman.h>
 #include <fcntl.h>
@@ -38,6 +39,11 @@
 #include <sys/syscall.h>
 #include <sys/signal.h>
 #include <sys/socket.h>
+#if !defined(__ANDROID__) && !defined(__BIONIC__) && defined(__has_include)
+	#if __has_include(<linux/openat2.h>)
+		#include <linux/openat2.h>
+	#endif
+#endif
 #include <filesystem>
 #include <climits>
 #include <string>
@@ -62,12 +68,13 @@
 #include <darlingserver/startup-mounts.hpp>
 #include <darlingserver/filesystem-object.hpp>
 #include <darlingserver/run-mode.hpp>
-#include <darlingserver/container-enrollment.hpp>
 #include <darlingserver/startup-composefs-coordinator.hpp>
 #include <darlingserver/startup-readiness.hpp>
 #include <darlingserver/native-data-volume.hpp>
 #include <darlingserver/protected-legacy.hpp>
 #include <darlingserver/legacy-lower-projection.hpp>
+#include <darlingserver/system-config.hpp>
+#include <darlingserver/translation-job.hpp>
 
 #ifndef DARLINGSERVER_INIT_PROCESS
 	#define DARLINGSERVER_INIT_PROCESS "/sbin/launchd"
@@ -230,26 +237,75 @@ void setupCoredumpPattern(void)
 	}
 }
 
-static void wipeDir(const char* dirpath)
+// Walks the relative `path` below `parentFd` one component at a time, refusing links but not mounts.
+static int openDirBelowWalk(int parentFd, const char* path)
 {
-	char path[4096];
-	struct dirent* ent;
-	DIR* dir = opendir(dirpath);
+	int fd = fcntl(parentFd, F_DUPFD_CLOEXEC, 0);
+	for (std::string rest = path; fd >= 0 && !rest.empty();)
+	{
+		size_t slash = rest.find('/');
+		int next = openat(fd, rest.substr(0, slash).c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		int error = errno;
+		close(fd);
+		errno = error;
+		fd = next;
+		rest.erase(0, (slash == std::string::npos) ? slash : slash + 1);
+	}
+	return fd;
+}
+
+// Opens the directory at the relative `path` below `parentFd` without following
+// a symbolic link or, on Linux hosts with openat2(), entering another mount.
+static int openDirBelow(int parentFd, const char* path)
+{
+#if !defined(__ANDROID__) && !defined(__BIONIC__) && defined(SYS_openat2) && defined(RESOLVE_BENEATH)
+	struct open_how how = {};
+	how.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+	how.resolve = RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS;
+	int fd = syscall(SYS_openat2, parentFd, path, &how, sizeof(how));
+	// kernels before 5.6 (ENOSYS) and seccomp filters (EPERM) lack openat2()
+	if (fd >= 0 || (errno != ENOSYS && errno != EPERM))
+		return fd;
+#endif
+	// Android's app seccomp filter can kill on openat2(), and an app cannot
+	// mount anything, so only links are refused
+	return openDirBelowWalk(parentFd, path);
+}
+
+// Empties the directory `name` below `parentFd`, staying within Darling's own files.
+// Directories it could not empty are counted in `skipped`; `reason` keeps why the first was.
+static void wipeDir(int parentFd, const char* name, int depth, int& skipped, const char*& reason)
+{
+	// one descriptor and one stack frame per level; runtime state is shallow
+	if (depth >= 64)
+	{
+		if (skipped++ == 0)
+			reason = "nested too deeply";
+		return;
+	}
+
+	int fd = openDirBelow(parentFd, name);
+	DIR* dir = (fd < 0) ? NULL : fdopendir(fd);
 
 	if (!dir)
+	{
+		if (errno != ENOENT && skipped++ == 0)
+			reason = strerror(errno);
+		if (fd >= 0)
+			close(fd);
 		return;
+	}
 
+	struct dirent* ent;
 	while ((ent = readdir(dir)) != NULL)
 	{
 		if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
 			continue;
 
-		snprintf(path, sizeof(path), "%s/%s", dirpath, ent->d_name);
-
 		if (ent->d_type == DT_DIR)
 		{
-			wipeDir(path);
-			rmdir(path);
+			wipeDir(fd, ent->d_name, depth + 1, skipped, reason);
+			unlinkat(fd, ent->d_name, AT_REMOVEDIR);
 		}
 		else if (ent->d_type == DT_SOCK)
 		{
@@ -263,31 +319,25 @@ static void wipeDir(const char* dirpath)
 			 * after this runs. */
 		}
 		else
-			unlink(path);
+			unlinkat(fd, ent->d_name, 0);
 	}
 
 	closedir(dir);
 }
 
-static void darlingPreInit(const char* prefix)
+static void darlingPreInit(int prefixFd)
 {
 	// TODO: Run /usr/libexec/makewhatis
 	// Clear runtime state, not /var/tmp files that applications may need
 	// across separate server invocations using the same prefix.
-	const char* dirs[] = {
-		"/var/run"
-	};
-
-	char fullpath[4096];
-	strcpy(fullpath, prefix);
-	const size_t prefixLen = strlen(fullpath);
-
-	for (size_t i = 0; i < sizeof(dirs)/sizeof(dirs[0]); i++)
-	{
-		fullpath[prefixLen] = 0;
-		strcat(fullpath, dirs[i]);
-		wipeDir(fullpath);
-	}
+	// var is a link to private/var, except in a prefix the launcher has not converted
+	struct stat st;
+	bool plainVar = fstatat(prefixFd, "var", &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode);
+	int skipped = 0;
+	const char* reason = NULL;
+	wipeDir(prefixFd, plainVar ? "var/run" : "private/var/run", 0, skipped, reason);
+	if (skipped)
+		fprintf(stderr, "Not emptying all of /var/run in the prefix (%d skipped): %s\n", skipped, reason);
 }
 
 static void detachStdio(void)
@@ -332,6 +382,16 @@ static char* evidenceNumber(char* end, long v) {
 	return end;
 }
 
+static const char* signalAbbreviation(int sig) {
+#ifdef __GLIBC_PREREQ
+	#if __GLIBC_PREREQ(2, 32)
+	if (const char* name = sigabbrev_np(sig))
+		return name;
+	#endif
+#endif
+	return "?";
+}
+
 static void evidenceLine(const char* what, int sig, const siginfo_t* si) {
 	char a[24], b[24], c[24], d[24];
 	struct timespec ts;
@@ -345,7 +405,7 @@ static void evidenceLine(const char* what, int sig, const siginfo_t* si) {
 	evidenceWrite(" ");
 	evidenceWrite(evidenceNumber(a + sizeof(a), sig));
 	evidenceWrite(" (");
-	evidenceWrite(sigabbrev_np(sig) ? sigabbrev_np(sig) : "?");
+	evidenceWrite(signalAbbreviation(sig));
 	evidenceWrite(") code ");
 	evidenceWrite(evidenceNumber(b + sizeof(b), si ? si->si_code : 0));
 	if (si && si->si_code <= 0) {
@@ -1069,6 +1129,26 @@ static int captureOwnerReference(const DarlingServer::Filesystem::Object& lower,
 	}
 	return error;
 }
+// A mounted overlay can still be unusable: the kernel mounts it read-only when it cannot use the work
+// directory, and opening proc through it has been seen to fail in a virtual machine.
+static bool overlayIsUsable(int mergedFd) {
+	struct statvfs st;
+	if (fstatvfs(mergedFd, &st) != 0) {
+		fprintf(stderr, "Cannot check the overlay: %s\n", strerror(errno));
+		return false;
+	}
+	if (st.f_flag & ST_RDONLY) {
+		fprintf(stderr, "The kernel mounted the overlay read-only: it cannot use the overlay's work directory (check free space too)\n");
+		return false;
+	}
+	int procFd = openat(mergedFd, "proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (procFd < 0) {
+		fprintf(stderr, "Cannot open proc through the overlay: %s\n", strerror(errno));
+		return false;
+	}
+	close(procFd);
+	return true;
+};
 
 // Unlike the kernel's overlayfs, fuse-overlayfs does not place restrictions on the filesystem holding the upper layer.
 // It takes paths, and resolves them again after starting, so it gets paths in root's setup directory,
@@ -1137,6 +1217,21 @@ static int copyIntoPrefix(int prefixFd) {
 	return fcntl(prefixFd, F_DUPFD_CLOEXEC, 0);
 };
 
+// A directory of the prefix that was made where the image had none must not keep hiding what the image
+// has there now. overlayfs keeps the mark in trusted.*, which only root can remove, or, for the rootless
+// mount with userxattr (mountOverlayfs), in user.*.
+static void showImageDirectoriesInPrefix(int prefixFd) {
+	const std::string& libexec = DarlingServer::Config::libexecPath();
+	int lowerFd = open(libexec.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (lowerFd < 0) {
+		fprintf(stderr, "Cannot open %s: %s\n", libexec.c_str(), strerror(errno));
+		return;
+	}
+	const char* mark = runMode == DarlingServer::RunMode::Mode::Rootless ? "user.overlay.opaque" : "trusted.overlay.opaque";
+	DarlingServer::PrefixSetup::showImageDirectories(lowerFd, prefixFd, mark);
+	close(lowerFd);
+};
+
 // The directories of the system image are mirrored into the prefix when it is created, so that the user owns
 // them and can create files in them (a root-owned directory that only exists in the read-only lower layer
 // refuses the user, also as the guest's root). A newer Darling can bring directories the prefix has never
@@ -1190,7 +1285,7 @@ static bool imageIdentity(std::string& identity, const DarlingServer::Filesystem
 	long long newest = 0;
 	size_t count = 0;
 	measureImage(fd, 0, newest, count);
-	identity = "1 " + std::to_string(newest) + " " + std::to_string(count) + "\n";
+	identity = "2 " + std::to_string(newest) + " " + std::to_string(count) + "\n";
 	return count > 0;
 };
 
@@ -1229,6 +1324,7 @@ static bool mirrorDirectoriesIntoPrefix(int prefixFd, uid_t uid, gid_t gid, cons
 		// Keep legacy first launch best-effort. The walker records a successful
 		// refresh itself, leaving incomplete updates eligible for retry.
 		DarlingServer::PrefixSetup::mirrorDirectories(lowerFd, prefixFd, identity);
+		if (!measured) DarlingServer::PrefixSetup::mirrorEditedFiles(lowerFd, prefixFd);
 		close(lowerFd);
 		return true;
 	});
@@ -1289,26 +1385,12 @@ static bool restoreProcMountPoint(int prefixFd, uid_t uid, gid_t gid) {
 };
 
 #if DSERVER_ASAN
-static void handle_sigusr1(int signum) {
+static void handle_leak_check(int signum) {
 	__lsan_do_recoverable_leak_check();
 };
 #endif
 
 int main(int argc, char** argv) {
-	if (argc >= 2 && strcmp(argv[1], "--check-container-enrollment") == 0) {
-		if (argc != 3) {
-			fputs("usage: darlingserver --check-container-enrollment RECORD\n", stderr);
-			return 1;
-		}
-		std::string error;
-		if (!DarlingServer::ContainerEnrollment::read("/etc/darling/container-enrollments", argv[2], error)) {
-			fprintf(stderr, "container enrollment refused: %s\n", error.c_str());
-			return 1;
-		}
-		puts("container enrollment verified");
-		return 0;
-	}
-
 	const char* prefix = NULL;
 	uid_t originalUID = -1;
 	gid_t originalGID = -1;
@@ -1340,6 +1422,14 @@ int main(int argc, char** argv) {
 	originalUID = parseIdArgument("uid", argv[2]);
 	originalGID = parseIdArgument("gid", argv[3]);
 	pipefd = parseNumericArgument("pipe fd", argv[4], 0, INT_MAX);
+
+	// before any work on the prefix: Server binds <prefix>/.darlingserver.sock much later
+	try {
+		DarlingServer::checkSocketPathLength(std::string(prefix) + "/.darlingserver.sock");
+	} catch (const std::exception& e) {
+		fprintf(stderr, "%s\n", e.what());
+		exit(1);
+	}
 
 	if (argv[5][0] == '1') {
 		fix_permissions = true;
@@ -1540,6 +1630,7 @@ int main(int argc, char** argv) {
 				fprintf(stderr, "The Darling image has changed: updating the directories of the prefix\n");
 			}
 			if (fix_permissions || imageChanged) {
+				if (!measured && fsMode != FsMode::Copy) showImageDirectoriesInPrefix(prefixFd);
 				if (!mirrorDirectoriesIntoPrefix(prefixFd, userUID, userGID, known ? &identity : nullptr, measured)) {
 					fprintf(stderr, "Cannot create the prefix's directories\n");
 					if (fix_permissions || measured) {
@@ -1569,6 +1660,14 @@ int main(int argc, char** argv) {
 			fprintf(stderr, "Cannot mount %s onto %s\n", kernelOverlay ? "an overlay" : "fuse-overlayfs", prefix);
 			exit(indexed ? 1 : EX_UNAVAILABLE);
 		}
+		// Not EX_UNAVAILABLE: this is typically a prefix that has been used, and the other mode the
+		// client would then record changes such a prefix for good.
+		if (fsMode == FsMode::Overlayfs && !overlayIsUsable(mergedFd)) {
+			fprintf(stderr, "Cannot use the overlay on %s. Use this prefix where it last worked, or another DPREFIX here.\n"
+				"Writing \"copy\" into %s/.darling-fsmode avoids the overlay, but cannot be undone: files you\n"
+				"changed can then be replaced by newer ones of the Darling image.\n", prefix, prefix);
+			exit(1);
+		}
 	} else {
 		mergedFd = copyIntoPrefix(prefixFd);
 		if (mergedFd < 0) {
@@ -1594,7 +1693,7 @@ int main(int argc, char** argv) {
 
 	// temporarily drop privileges and do some prefix work
 	temp_drop_privileges(originalUID, originalGID);
-	darlingPreInit(prefix);
+	darlingPreInit(mergedFd);
 	regain_privileges();
 
 	// Opt in only through a native root-owned, per-prefix mount. An absent
@@ -1635,7 +1734,10 @@ int main(int argc, char** argv) {
 	if (!enrollmentRequired) {
 		if (!sendReadyByte(pipefd))
 			exit(EX_OSERR);
-		close(pipefd);
+		if (protectedStartup)
+			close(pipefd);
+		else if (fcntl(pipefd, F_SETFD, FD_CLOEXEC) < 0)
+			exit(EX_OSERR);
 	}
 
 	setsid();
@@ -1672,7 +1774,7 @@ int main(int argc, char** argv) {
 		exit(1);
 	} else if (launchdGlobalPID == 0) {
 		// this is the child
-		if (enrollmentRequired) close(pipefd);
+		if (enrollmentRequired || !protectedStartup) close(pipefd);
 		close(childWaitFDs[1]);
 
 		// Detach launchd into its own session + process group, so that any
@@ -1690,7 +1792,12 @@ int main(int argc, char** argv) {
 		if (runMode != DarlingServer::RunMode::Mode::NonRoot)
 		{
 			int procFd = openat(mergedFd, "proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-			if (procFd < 0 || mount("proc", procFdPath(procFd).c_str(), "proc", 0, "") != 0)
+			if (procFd < 0)
+			{
+				fprintf(stderr, "Cannot open the prefix's /proc: %s\n", strerror(errno));
+				exit(1);
+			}
+			if (mount("proc", procFdPath(procFd).c_str(), "proc", 0, "") != 0)
 			{
 				fprintf(stderr, "Cannot mount procfs: %s\n", strerror(errno));
 				exit(1);
@@ -1880,7 +1987,7 @@ int main(int argc, char** argv) {
 #if DSERVER_ASAN
 	// set up a signal handler to print leak info
 	struct sigaction leak_info_action;
-	leak_info_action.sa_handler = handle_sigusr1;
+	leak_info_action.sa_handler = handle_leak_check;
 	leak_info_action.sa_flags = SA_RESTART;
 	sigemptyset(&leak_info_action.sa_mask);
 	sigaction(SIGUSR1, &leak_info_action, NULL);
@@ -1921,6 +2028,12 @@ int main(int argc, char** argv) {
 	detachStdio();
 	leaveEvidence(prefix);
 
+	auto translationSettings = DarlingServer::TranslationJob::settingsFor(prefix, DarlingServer::Config::libexecPath(), geteuid());
+	translationSettings.turnedOff = [] {
+		return DarlingServer::SystemConfig::sharedInstance().current().disable_shared_cache_translation != 0;
+	};
+	DarlingServer::TranslationJob::start(std::move(translationSettings));
+
 	// tell the child to go ahead; the socket has been created
 	if (protectedStartup) {
 		int readyError = server->startupFilesystem().releaseChild(protectedStartupChild);
@@ -1933,6 +2046,9 @@ int main(int argc, char** argv) {
 		sendReadyByte(childWaitFDs[1]);
 	}
 	close(childWaitFDs[1]);
+
+	// Protected sessions already have a dedicated init reaper.
+	if (!protectedStartup) server->monitorInitProcess(launchdGlobalPID, pipefd);
 
 	// start the main loop
 	server->start(DarlingServer::Server::AttachedInitReaper::Server);

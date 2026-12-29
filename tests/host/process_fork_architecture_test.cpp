@@ -31,6 +31,7 @@
 #include <unistd.h>
 #include <darlingserver/utility.hpp>
 #include "../../internal-include/darlingserver/prepared-kernel-work.hpp"
+#include "../../src/linux-syscalls.h"
 
 static bool failNextAllocation = false;
 static bool allocationFailureObserved = false;

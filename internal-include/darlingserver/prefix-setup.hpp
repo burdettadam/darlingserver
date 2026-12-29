@@ -75,6 +75,21 @@ namespace DarlingServer::PrefixSetup {
 	// The indexed startup caller observes the read-only lower separately.
 	bool resumeOverlayDirectories(int lowerFd, int upperFd);
 
+	// Overlayfs marks a directory that was made through the mount, where the image had none, as opaque:
+	// what a later image has at that path would stay hidden for good. This removes the mark (the
+	// extended attribute opaqueMark) from every directory of the tree at upperFd where the tree below
+	// lowerFd has a directory too, so that both are seen together again; the entries of the upper tree
+	// stay, and hide image entries of the same name. Nothing in the upper tree is followed if it is not
+	// a real directory. The kernel's mark is in the trusted namespace, so this needs root. It must run
+	// while the overlay is not mounted.
+	void showImageDirectories(int lowerFd, int upperFd, const char* opaqueMark = "trusted.overlay.opaque");
+
+	// Gives the prefix its own copy of the files in /private/etc that administrators and package scripts
+	// change in place (hosts and shells), so that they are the user's like the mirrored directories: the
+	// guest's root keeps the user's real ids and cannot write to a file of the image. A copy that exists
+	// stays as it is, and so does an /etc that is a link or not the user's.
+	void mirrorEditedFiles(int lowerFd, int upperFd);
+
 	// Copies the tree below lowerFd into upperFd (the copy mode). A file or symbolic link replaces an
 	// older one of the same kind, gets the attributes of the lower one when both have the same
 	// modification time, and is left alone when it is newer or of a different kind. A new directory

@@ -92,6 +92,8 @@ namespace DarlingServer {
 			std::optional<bool> datalessPolicy;
 			dtape_spawn_port_actions_t* portActions = nullptr;
 			std::vector<uint8_t> launchRequirement;
+			// The new image answers for itself: it is its own responsible process, and that of what it starts.
+			bool disclaimResponsibility = false;
 		};
 
 		enum class Architecture {
@@ -207,6 +209,10 @@ namespace DarlingServer {
 		void _closeSmapsDescriptor();
 		std::weak_ptr<Process> _parentProcess;
 		bool _spawnPortsEligible = false;
+		// what the parent's wait4/waitid has not been told yet of the stop at start-up and the resume from it
+		bool _stopAtStartUnreported = false;
+		bool _continuedFromStartUnreported = false;
+		// Process-scoped I/O policy, inherited at fork and kept across exec.
 		bool _materializeDatalessFiles = true;
 		unsigned int _execsInFlight = 0;
 		unsigned int _nativeExecsInFlight = 0;
@@ -297,6 +303,10 @@ namespace DarlingServer {
 		dtape_semaphore_t* _dtapeForkWaitSemaphore = nullptr;
 		Architecture _architecture;
 		std::weak_ptr<Process> _tracerProcess;
+		// classic ptrace tracing (PT_ATTACH, PT_TRACE_ME), and the signal of the stop or of the resume from it
+		bool _classicTraced = false;
+		bool _classicStopped = false;
+		int _classicResumeSignal = 0;
 		std::string _executablePath;
 		std::array<uint8_t, 16> _executableUuid = {};
 		uint32_t _executablePlatform = 0;
@@ -525,6 +535,7 @@ namespace DarlingServer {
 		bool _readOrWriteMemory(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode) const;
 
 		void _notifyListeningKqchannels(uint32_t event, int64_t data, ExecAttemptID execGeneration = 0);
+		int _exitWaitStatus() const;
 
 #if DSERVER_EXTENDED_DEBUG
 		void _registerName(uint32_t name, uintptr_t pointer);
@@ -622,6 +633,19 @@ namespace DarlingServer {
 		void setStartSuspended(bool startSuspended);
 		bool stoppedAtStart() const;
 		void setStoppedAtStart(bool stoppedAtStart);
+
+		// A process started suspended waits without being stopped by Linux, so its parent's wait4/waitid gets the
+		// stop (and the resume after it) from here rather than from Linux.
+		enum class StartStopEvent {
+			None = 0,
+			Stopped = 1,
+			Continued = 2,
+		};
+		// The event a wait for stopped (`stopped`) and/or continued (`continued`) children would report for this
+		// process; `consume` marks it as reported.
+		StartStopEvent startStopEvent(bool stopped, bool continued, bool consume);
+		// Whether such an event may still come: the process is about to stop at its start, or is stopped there.
+		bool startStopPending(bool stopped, bool continued) const;
 		bool datalessMaterialization() const;
 		void setDatalessMaterialization(bool allowed);
 
@@ -629,6 +653,7 @@ namespace DarlingServer {
 		// partial transfer; neither the local nor remote buffer is rolled back.
 		bool readMemory(uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode = nullptr) const;
 		bool writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode = nullptr) const;
+		bool readProtectedMemory(uintptr_t remoteAddress, void* localBuffer, size_t length) const;
 
 		/**
 		 * Handles an initial, fork or worker check-in. A Process constructed as a fork
@@ -667,7 +692,7 @@ namespace DarlingServer {
 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);
 		void unregisterKqchan(std::shared_ptr<Kqchan> kqchan);
 
-		void registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan);
+		bool registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan);
 		void unregisterListeningKqchan(uintptr_t kqchanID);
 
 		/**
@@ -705,7 +730,15 @@ namespace DarlingServer {
 		bool eventCounts(EventCounts& counts) const;
 
 		MemoryInfo memoryInfo() const;
+		// whether any of its memory is locked, or that can't be found out
+		bool hasLockedMemory() const;
 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
+		/**
+		 * Opens the file or shared memory object that has the identity `device` and `inode` (in the form of MemoryRegionInfo) through
+		 * a descriptor this process has open for it (`/proc/<pid>/fd`), and returns the new descriptor, or -1 if the process has none.
+		 * `size` receives the size of the object.
+		 */
+		int openMappedFile(uint64_t device, uint64_t inode, bool writable, uint64_t& size) const;
 		// counts the resident pages of the mapping that starts at `startAddress`, split into pages only this process
 		// maps and pages shared with other mappings (from `/proc/<pid>/smaps`); false if there is no such mapping
 		bool regionResidency(uintptr_t startAddress, uint64_t& privatePages, uint64_t& sharedPages) const;
@@ -713,9 +746,36 @@ namespace DarlingServer {
 		std::shared_ptr<Process> tracerProcess() const;
 		bool setTracerProcess(std::shared_ptr<Process> tracerProcess);
 		/**
+		 * `reaper` has waited for its child `nsid`, which is gone now. If another process traces the child, its wait
+		 * status is kept for that one.
+		 */
+		static void noteTraceeStatus(NSID nsid, const std::shared_ptr<Process>& reaper, int status);
+		/** The status noted for the process `nsid`, once, if `tracer` traced it. */
+		static std::optional<int> takeTraceeStatus(NSID nsid, const std::shared_ptr<Process>& tracer);
+
+		void setClassicTraced();
+		bool classicTraced() const;
+		enum class ClassicStop {
+			/** The process isn't traced the classic way: the signal is taken as usual. */
+			None,
+			/** The process is held for this signal: wait, then take classicResumeSignal(). */
+			Stopped,
+			/** The process is held for another thread's signal: wait, then try again. */
+			Busy,
+		};
+		/** Holds the process for its tracer because the calling thread is about to take `bsdSignal`. */
+		ClassicStop beginClassicStop(int bsdSignal);
+		int classicResumeSignal() const;
+		/** Returns 0, or EBUSY if the process is not stopped. */
+		int resumeClassicStop(int bsdSignal, bool detach);
+		/**
 		 * Forgets the tracer, but only if it is `tracerProcess`. Returns whether the process has no tracer afterwards.
 		 */
 		bool clearTracerProcess(std::shared_ptr<Process> tracerProcess);
+		/**
+		 * Whether signals sent to the process are reported to a debugger as exceptions.
+		 */
+		bool signalsReported() const;
 
 		// Read the current effective guest UID through the credential boundary.
 		// Returns zero or negative host errno; uid is written only on success.
@@ -989,7 +1049,7 @@ namespace DarlingServer {
 
 		uintptr_t allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite);
 		void freePages(uintptr_t address, size_t pageCount);
-		uintptr_t mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite);
+		uintptr_t mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite, bool copyOnWrite = false);
 		// keepExecutable: pages that are executable now stay executable (only as far as PROCMAP_QUERY can tell)
 		void changeProtection(uintptr_t address, size_t pageCount, int protection, bool keepExecutable = false);
 		void syncMemory(uintptr_t address, size_t size, int sync_flags);

@@ -81,7 +81,7 @@ static void dtape_semaphore_up(dtape_semaphore_t* semaphore) {
 }
 static void dtape_task_dying(dtape_task_t*) { record(TaskDying); }
 static void dtape_thread_dying(dtape_thread_t*) { record(ThreadDying); }
-static constexpr unsigned NOTE_EXIT = 1;
+static constexpr unsigned NOTE_EXIT = 1, NOTE_EXITSTATUS = 2;
 struct Log {
 	int endLog = 0;
 	Log& info() { if (failLog) throw std::bad_alloc(); return *this; }
@@ -170,6 +170,7 @@ public:
 	EternalID eternalID() const { return _eid; }
 	ID id() const { return _pid; } NSID nsid() const { return _nspid; }
 	void _closeMapsDescriptor() {} void _closeSmapsDescriptor() {}
+	int _exitWaitStatus() const { return -1; }
 	void _notifyListeningKqchannels(unsigned, int) { record(ExitNotified); if (failExit) throw 23; }
 	void notifyDead(); void _dispose(dtape_task_t*); void _releasePrimaryResources();
 	int* _discardSpawnExecOptionsLocked() { return nullptr; }
@@ -231,6 +232,7 @@ public:
 	void _setEternalID(EternalID value) { _eid = value; }
 	EternalID eternalID() const { return _eid; }
 	ID id() const { return _tid; } NSID nsid() const { return _nstid; }
+	void dropRpcRingLane() {}
 	void notifyDead(); void _dispose(dtape_thread_t*); void _scheduleRelease(); void _releasePrimaryResources();
 	struct PendingSpawnPorts { dtape_spawn_port_actions_t* actions; };
 	std::optional<PendingSpawnPorts> _spawnPorts;

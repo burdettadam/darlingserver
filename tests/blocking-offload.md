@@ -21,6 +21,8 @@ It checks that:
 - an interrupt_enter handled while the call waits for its work resumes the
   call, which goes back to waiting, and the call and then the interrupt finish
   once the work is done;
+- blocking work of another call runs while earlier blocking work can't finish
+  (with one blocking worker, as before, it waited for the earlier work).
 - each allocation in prepared admission can fail before the blocking callable
   is accepted, and an accepted operation's completion and prepared wake run
   while C++ allocation is denied;

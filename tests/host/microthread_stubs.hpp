@@ -220,6 +220,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 		std::function<void()> continuation;
 		std::deque<int> savedReplies;
 		std::shared_ptr<Call> interruptedCall;
+		uint64_t interruptedCallSinceNs = 0;
 	};
 	int _tid = 1, _nstid = 1;
 	uint64_t eternalID() const { return static_cast<uint64_t>(_tid); }
@@ -260,6 +261,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	void _releasePrimaryResources();
 	int* _takeSpawnPortsLocked() { return nullptr; }
 	static void dtape_spawn_port_actions_destroy(int*) { std::abort(); }
+	void dropRpcRingLane() {}
 	bool _s2cPin(bool); void _s2cUnpin(); void _s2cRetire(); void _s2cWakeForDeath();
 	size_t _s2cPins = 0; bool _s2cRetired = false;
 #endif
@@ -268,16 +270,17 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	std::function<void()> _continuationCallback, _currentContinuation;
 	std::function<void()> _interruptedContinuation;
 	libsimple_lock_t* _unlockMeWhenSuspending = nullptr;
-	bool _suspended = false, _running = false, _terminating = false, _dead = false;
+	bool _suspended = false, _running = false, _rerunRequested = false, _terminating = false, _dead = false;
 	bool _deathNotificationPending = false, _releaseDeferred = false, _releaseScheduled = false;
 	size_t _impersonationReservations = 0;
 	Thread* _impersonationBorrower = nullptr;
 	bool _impersonationWorkPending = false, _impersonationWakePosted = false;
 	std::shared_ptr<ImpersonationWake> _impersonationWake;
-	bool _pendingCallOverride = false, _handlingInterruptedCall = false;
+	bool _pendingCallOverride = false, _handlingInterruptedCall = false, _runPendingCallAfterOverride = false;
 	bool _didSyscallReturnDuringInterrupt = false, _interruptedForSignal = false;
 	unsigned _bsdReturnValue = 0;
 	std::shared_ptr<Call> _pendingCall, _activeCall;
+	uint64_t _activeCallSinceNs = 0;
 	std::queue<std::shared_ptr<Call>> _pendingInterrupts;
 	std::stack<InterruptContext> _interrupts;
 	std::deque<int> _pendingSavedReplies;
@@ -349,6 +352,25 @@ struct Thread: std::enable_shared_from_this<Thread> {
 #if KERNEL_ASYNC_CONTROL
 	void notifyDead();
 	void _scheduleRelease();
+#elif defined(MICROTHREAD_DEATH)
+	// thread_death_test.cpp: notifyDead() and _scheduleRelease() are the ones of src/thread.cpp
+	std::shared_ptr<Thread> _selfReference;
+	uint64_t _cancelMarkedAddress = 0;
+	void notifyDead();
+	void _scheduleRelease();
+	void _dispose() { _selfReference = nullptr; }
+	void _s2cWakeForDeath() {}
+	void _s2cRetire() {}
+	dtape_spawn_port_actions_t* _takeSpawnPortsLocked() { return nullptr; }
+	void dropRpcRingLane();
+	struct PreparedKernelWork {};
+	struct KernelAsyncRunner { std::unique_ptr<PreparedKernelWork> cleanup; };
+	std::shared_ptr<KernelAsyncRunner> _kernelAsyncRunner;
+	std::unique_ptr<PreparedKernelWork> _s2cDeathWake, _primaryRelease;
+	bool _primaryReleasePrepared = false;
+	static void postKernelCleanup(std::unique_ptr<PreparedKernelWork>) { std::abort(); }
+	void _releasePrimaryResources();
+	static void kernelAsync(std::function<void()> fn);
 #else
 	void notifyDead() { std::abort(); }
 	void _scheduleRelease() { std::abort(); }
@@ -381,15 +403,14 @@ struct Server {
 	using PreparedThread = WorkQueue<std::shared_ptr<Thread>>::PreparedItem;
 	std::shared_ptr<PreparedThread> prepareThreadWake(std::shared_ptr<Thread>);
 	void postThreadWake(const std::shared_ptr<PreparedThread>&) noexcept;
+#endif
+#if !ORDINARY_LIFETIME_SCHEDULER_CONTROL && !KERNEL_CLEANUP_CONTROL
 	std::function<void(std::shared_ptr<Thread>)> scheduler;
 	static Server& sharedInstance() { static Server server; return server; }
 	void scheduleThread(std::shared_ptr<Thread> thread) {
 		check(!!scheduler, "a thread is scheduled only where the test expects it");
 		scheduler(std::move(thread));
 	}
-#else
-	static Server& sharedInstance() { static Server server; return server; }
-	void scheduleThread(std::shared_ptr<Thread>) { std::abort(); }
 #endif
 };
 }

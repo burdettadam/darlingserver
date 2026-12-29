@@ -15,7 +15,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/exec/targets.cmake")
 
 # tests that compile the real source files unchanged
 
-# All six message contracts compile the same two implementation files with
+# All seven message contracts compile the same two implementation files with
 # identical flags and directory-level definitions. Reuse objects only in this
 # homogeneous group; each test keeps its original executable and CTest entry.
 option(DSERVER_MESSAGE_TEST_OBJECT_REUSE "Share identical native message-test objects" ON)
@@ -25,7 +25,7 @@ if (DSERVER_MESSAGE_TEST_OBJECT_REUSE)
 	target_compile_options(dserver_message_test_objects PRIVATE -pthread $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
 	set(message_test_sources $<TARGET_OBJECTS:dserver_message_test_objects>)
 endif()
-foreach(topic message_recv message_recv_reuse message_send message_send_stall message_direct_send message_credentials)
+foreach(topic message_recv message_recv_reuse message_send message_send_stall message_send_drop message_direct_send message_credentials)
 	dserver_host_test(${topic} TEMP_DIR SOURCES ${host}/${topic}_test.cpp ${message_test_sources})
 endforeach()
 unset(message_test_sources)
@@ -33,6 +33,10 @@ unset(message_test_sources)
 dserver_host_test(workqueue_inline SOURCES ${host}/workqueue_inline_test.cpp)
 dserver_host_test(workqueue_prepared SOURCES ${host}/workqueue_prepared_test.cpp)
 set_tests_properties(darlingserver_workqueue_prepared PROPERTIES TIMEOUT 15)
+
+dserver_host_test(abandoned_receives SOURCES ${host}/abandoned_receives_test.c ${gen}/abandoned_receives.inc)
+target_include_directories(dserver_abandoned_receives_test PRIVATE ${gen})
+
 dserver_host_test(stack_pool SOURCES ${host}/stack_pool_test.cpp ${root}/src/stack-pool.cpp)
 if (DSERVER_ASAN OR DSERVER_UBSAN)
 	target_compile_options(dserver_stack_pool_test PRIVATE -fsanitize=${dserver_sanitizers})
@@ -155,11 +159,19 @@ target_link_libraries(dserver_platform_identity_test PRIVATE ${OPENSSL_CRYPTO_LI
 # the IOSurface service's surfaces, holds and descriptors
 dserver_host_test(iosurface_registry SOURCES ${host}/iosurface_registry_test.cpp ${root}/src/iosurface.cpp)
 
+# NECP client evaluation against a made-up network
+dserver_host_test(necp_evaluator SOURCES ${host}/necp_evaluator_test.cpp ${root}/src/necp-evaluator.cpp)
+
 # root-mode prefix setup helpers; run as an ordinary user in a private directory
 dserver_host_test(prefix_setup TEMP_DIR SOURCES ${host}/prefix_setup_test.cpp ${root}/src/prefix-setup.cpp)
 
 # the run mode decision (root, user namespace, no privileges) and the libexec override rule
 dserver_host_test(run_mode SOURCES ${host}/run_mode_test.cpp ${root}/src/run-mode.cpp)
+
+# the job that has shared cache translations made; includes the source file
+dserver_host_test(translation_job TEMP_DIR SOURCES ${host}/translation_job_test.cpp)
+target_include_directories(dserver_translation_job_test PRIVATE ${root}/internal-include)
+set_tests_properties(darlingserver_translation_job PROPERTIES TIMEOUT 120)
 
 # tests that compile real functions cut out of a source file
 
@@ -193,6 +205,16 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/abandoned_receives.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/abandoned_receives.inc
+		${host}/extract-static.sh ${root}/duct-tape/xnu/osfmk/ipc/mach_msg.c
+		dtape_abandon_held_receive dtape_map_forget_abandoned_receives dtape_destroy_abandoned_receives
+		dtape_hold_receive dtape_take_held_receive
+	DEPENDS ${host}/extract-static.sh ${root}/duct-tape/xnu/osfmk/ipc/mach_msg.c
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/process_state.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_state.inc
@@ -204,7 +226,7 @@ add_custom_command(
 	OUTPUT ${gen}/prefix_preinit.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/prefix_preinit.inc
-		${host}/extract-static.sh ${root}/src/darlingserver.cpp wipeDir darlingPreInit
+		${host}/extract-static.sh ${root}/src/darlingserver.cpp openDirBelowWalk openDirBelow wipeDir darlingPreInit
 	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
 	VERBATIM
 )
@@ -217,10 +239,26 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/socket_path_length.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/socket_path_length.inc
+		${host}/extract-static.sh ${root}/src/server.cpp DarlingServer::checkSocketPathLength
+	DEPENDS ${host}/extract-static.sh ${root}/src/server.cpp
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/launchd_handshake.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/launchd_handshake.inc
 		${host}/extract-static.sh ${root}/src/darlingserver.cpp sendReadyByte readReadyByte
+	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/overlay_usable.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/overlay_usable.inc
+		${host}/extract-static.sh ${root}/src/darlingserver.cpp overlayIsUsable mountOverlayfs showImageDirectoriesInPrefix
 	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
 	VERBATIM
 )
@@ -238,6 +276,14 @@ add_custom_command(
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/kernel_sync.inc
 		${host}/extract-static.sh ${root}/src/thread.cpp DarlingServer::Thread::kernelSync
 	DEPENDS ${host}/extract-static.sh ${root}/src/thread.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/voucher_ledger.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/voucher_ledger.inc
+		${host}/extract-static.sh ${root}/duct-tape/src/thread.c bank_swap_thread_bank_ledger thread_replace_voucher thread_set_mach_voucher thread_set_voucher_name
+	DEPENDS ${host}/extract-static.sh ${root}/duct-tape/src/thread.c
 	VERBATIM
 )
 add_custom_command(
@@ -420,6 +466,14 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/thread_death.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "sh \"$0\" \"$1\" \"$2\" && sh \"$3\" \"$1/src/thread.cpp\" DarlingServer::Thread::resume DarlingServer::Thread::notifyDead DarlingServer::Thread::_scheduleRelease DarlingServer::Thread::_releasePrimaryResources >> \"$2\""
+		${host}/microthread-inc.sh ${root} ${gen}/thread_death.inc ${host}/extract-static.sh
+	DEPENDS ${host}/microthread-inc.sh ${host}/extract-static.sh ${root}/src/thread.cpp
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/blocking_offload.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh ${host}/blocking-offload-inc.sh ${root} ${gen}/blocking_offload.inc
@@ -457,7 +511,7 @@ add_custom_command(
 add_custom_command(
 	OUTPUT ${gen}/exception_codes.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
-	COMMAND ${host}/exception-codes-inc.sh ${root} ${gen}/exception_codes.inc
+	COMMAND ${host}/exception-codes-inc.sh ${root} ${gen}/exception_codes.inc ${CMAKE_SYSTEM_PROCESSOR}
 	DEPENDS ${host}/exception-codes-inc.sh ${root}/duct-tape/src/thread.c
 	VERBATIM
 )
@@ -540,13 +594,28 @@ set_tests_properties(darlingserver_vchroot PROPERTIES TIMEOUT 25 FAIL_REGULAR_EX
 dserver_host_test(process_state TEMP_DIR SOURCES ${host}/process_state_test.cpp ${gen}/process_state.inc)
 target_compile_definitions(dserver_process_state_test PRIVATE PROCESS_STATE_INC="${gen}/process_state.inc")
 
+add_custom_target(dserver_prefix_preinit_inc DEPENDS ${gen}/prefix_preinit.inc)
 dserver_host_test(prefix_preinit TEMP_DIR SOURCES ${host}/prefix_preinit_test.cpp ${gen}/prefix_preinit.inc)
 target_compile_definitions(dserver_prefix_preinit_test PRIVATE PREFIX_PREINIT_INC="${gen}/prefix_preinit.inc")
+add_dependencies(dserver_prefix_preinit_test dserver_prefix_preinit_inc)
+add_test(NAME darlingserver_prefix_preinit_mounts
+	COMMAND ${host}/with-temp-dir.sh $<TARGET_FILE:dserver_prefix_preinit_test> mounts)
+# 77 without unprivileged user namespaces
+set_tests_properties(darlingserver_prefix_preinit_mounts PROPERTIES SKIP_RETURN_CODE 77)
+# the same cut without SYS_openat2, so every open runs through the openat walk (no mounts run: it does not refuse them)
+dserver_host_test(prefix_preinit_walk TEMP_DIR SOURCES ${host}/prefix_preinit_test.cpp ${gen}/prefix_preinit.inc)
+target_compile_definitions(dserver_prefix_preinit_walk_test PRIVATE PREFIX_PREINIT_INC="${gen}/prefix_preinit.inc" PREFIX_PREINIT_NO_OPENAT2)
+add_dependencies(dserver_prefix_preinit_walk_test dserver_prefix_preinit_inc)
 
 dserver_host_test(launchd_handshake SOURCES ${host}/launchd_handshake_test.cpp ${gen}/launchd_handshake.inc)
 target_compile_definitions(dserver_launchd_handshake_test PRIVATE LAUNCHD_HANDSHAKE_INC="${gen}/launchd_handshake.inc")
+
+dserver_host_test(overlay_usable TEMP_DIR SOURCES ${host}/overlay_usable_test.cpp ${gen}/overlay_usable.inc ${root}/src/prefix-setup.cpp)
+target_compile_definitions(dserver_overlay_usable_test PRIVATE OVERLAY_USABLE_INC="${gen}/overlay_usable.inc")
 dserver_host_test(guest_core_limit SOURCES ${host}/guest_core_limit_test.cpp ${gen}/guest_core_limit.inc)
 target_compile_definitions(dserver_guest_core_limit_test PRIVATE GUEST_CORE_LIMIT_INC="${gen}/guest_core_limit.inc")
+dserver_host_test(socket_path_length TEMP_DIR SOURCES ${host}/socket_path_length_test.cpp ${gen}/socket_path_length.inc)
+target_compile_definitions(dserver_socket_path_length_test PRIVATE SOCKET_PATH_LENGTH_INC="${gen}/socket_path_length.inc")
 
 dserver_host_test(thread_discovery SOURCES ${host}/thread_discovery_test.cpp ${gen}/thread_discovery.inc)
 target_compile_definitions(dserver_thread_discovery_test PRIVATE THREAD_DISCOVERY_INC="${gen}/thread_discovery.inc")
@@ -580,10 +649,35 @@ target_include_directories(dserver_machport_admission_test PRIVATE ${root}/inclu
 target_compile_definitions(dserver_machport_admission_test PRIVATE
 	MACHPORT_ADMISSION_INC="${gen}/machport_admission.inc" IMPERSONATION_SCOPED=1)
 set_tests_properties(darlingserver_machport_admission PROPERTIES TIMEOUT 20)
+add_custom_command(
+	OUTPUT ${gen}/thread_id_lookup.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "grep '^#define THREAD_ID_PROBE_WINDOW ' \"$1\" > \"$0\" && \"$2\" \"$1\" readInnermostNSpid probeThreadByNSID scanThreadByNSID >> \"$0\""
+		${gen}/thread_id_lookup.inc ${root}/src/thread.cpp ${host}/extract-static.sh
+	DEPENDS ${host}/extract-static.sh ${root}/src/thread.cpp
+	VERBATIM
+)
+dserver_host_test(thread_id_lookup SOURCES ${host}/thread_id_lookup_test.cpp ${gen}/thread_id_lookup.inc)
+target_compile_definitions(dserver_thread_id_lookup_test PRIVATE THREAD_ID_LOOKUP_INC="${gen}/thread_id_lookup.inc")
+set_tests_properties(darlingserver_thread_id_lookup PROPERTIES TIMEOUT 20)
 
 dserver_host_test(kernel_sync SOURCES ${host}/kernel_sync_test.cpp ${gen}/kernel_sync.inc)
 target_compile_definitions(dserver_kernel_sync_test PRIVATE KERNEL_SYNC_INC="${gen}/kernel_sync.inc")
 set_tests_properties(darlingserver_kernel_sync PROPERTIES TIMEOUT 10)
+
+dserver_host_test(voucher_ledger SOURCES ${host}/voucher_ledger_test.cpp ${gen}/voucher_ledger.inc)
+target_include_directories(dserver_voucher_ledger_test PRIVATE ${gen})
+
+# two tests include it: without a target of its own, a parallel make runs its rule for both at the same time
+add_custom_target(dserver_monitor_registration_inc DEPENDS ${gen}/monitor_registration.inc)
+dserver_host_test(monitor_registration SOURCES ${host}/monitor_registration_test.cpp ${gen}/monitor_registration.inc ${root}/src/utility.cpp)
+add_dependencies(dserver_monitor_registration_test dserver_monitor_registration_inc)
+target_compile_definitions(dserver_monitor_registration_test PRIVATE MONITOR_REGISTRATION_INC="${gen}/monitor_registration.inc")
+if (DSERVER_ASAN OR DSERVER_UBSAN)
+	target_compile_options(dserver_monitor_registration_test PRIVATE -fsanitize=${dserver_sanitizers} -fno-sanitize-recover=undefined)
+	target_link_options(dserver_monitor_registration_test PRIVATE -fsanitize=${dserver_sanitizers})
+endif()
+set_tests_properties(darlingserver_monitor_registration PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
 dserver_host_test(microthread_migration SOURCES ${host}/microthread_migration_test.cpp ${gen}/microthread.inc)
 target_compile_options(dserver_microthread_migration_test PRIVATE -O2)
@@ -606,6 +700,10 @@ dserver_host_test(blocking_offload SOURCES ${host}/blocking_offload_test.cpp ${g
 target_compile_options(dserver_blocking_offload_test PRIVATE -O2)
 target_compile_definitions(dserver_blocking_offload_test PRIVATE MICROTHREAD_INC="${gen}/blocking_offload.inc")
 
+dserver_host_test(thread_death SOURCES ${host}/thread_death_test.cpp ${gen}/thread_death.inc)
+target_compile_options(dserver_thread_death_test PRIVATE -O2)
+target_compile_definitions(dserver_thread_death_test PRIVATE MICROTHREAD_INC="${gen}/thread_death.inc")
+
 dserver_host_test(process_maps SOURCES ${host}/process_maps_test.cpp ${gen}/process_maps.inc)
 target_include_directories(dserver_process_maps_test PRIVATE ${root}/src)
 dserver_host_test(process_region_lookup SOURCES ${host}/process_region_lookup_test.cpp
@@ -617,6 +715,7 @@ set_tests_properties(darlingserver_process_region_lookup PROPERTIES TIMEOUT 50 F
 # a kqchan's outbox is retried on a timer after ENOBUFS or ENOMEM
 dserver_host_test(kqchan_send_stall SOURCES ${host}/kqchan_send_stall_test.cpp ${gen}/monitor_registration.inc ${gen}/kqchan_send.inc
 	${root}/src/message.cpp ${root}/src/utility.cpp ${host}/log_stub.cpp)
+add_dependencies(dserver_kqchan_send_stall_test dserver_monitor_registration_inc)
 target_include_directories(dserver_kqchan_send_stall_test BEFORE PRIVATE ${host}/kqchan-stubs)
 target_compile_definitions(dserver_kqchan_send_stall_test PRIVATE
 	MONITOR_REGISTRATION_INC="${gen}/monitor_registration.inc"
@@ -633,10 +732,15 @@ target_compile_definitions(dserver_pthread_cancel_test PRIVATE
 	PTHREAD_CANCEL_FNS_INC="${gen}/pthread_cancel_fns.inc"
 )
 
-dserver_host_test(exception_codes SOURCES ${host}/exception_codes_test.c ${gen}/exception_codes.inc)
+dserver_host_test(exception_codes SOURCES ${host}/exception_codes_test.c ${gen}/exception_codes.inc ${root}/duct-tape/src/arm64-step.c)
 target_compile_options(dserver_exception_codes_test PRIVATE -std=gnu11)
 target_compile_definitions(dserver_exception_codes_test PRIVATE EXCEPTION_CODES_INC="${gen}/exception_codes.inc")
-target_include_directories(dserver_exception_codes_test PRIVATE ${root}/duct-tape/include)
+target_include_directories(dserver_exception_codes_test PRIVATE ${root}/duct-tape/include ${root}/duct-tape/internal-include)
+
+# the A64 successor-PC decoder used to single-step arm64 threads
+dserver_host_test(arm64_step SOURCES ${host}/arm64_step_test.c ${root}/duct-tape/src/arm64-step.c)
+target_compile_options(dserver_arm64_step_test PRIVATE -std=gnu11)
+target_include_directories(dserver_arm64_step_test PRIVATE ${root}/duct-tape/internal-include)
 
 # the perf events behind the x86 debug registers
 dserver_host_test(hw_breakpoints SOURCES ${host}/hw_breakpoints_test.cpp ${root}/src/hw-breakpoints.cpp)
@@ -647,7 +751,7 @@ dserver_host_test(rpc_reply_fd SOURCES ${host}/rpc_reply_fd_test.c)
 # rpc.c is included by the test rather than compiled on its own
 add_dependencies(dserver_rpc_reply_fd_test dserver_test_rpc)
 target_include_directories(dserver_rpc_reply_fd_test BEFORE PRIVATE ${gen}/rpc/include ${gen}/rpc/internal-include ${host})
-target_compile_options(dserver_rpc_reply_fd_test PRIVATE -std=gnu11 -w)
+target_compile_options(dserver_rpc_reply_fd_test PRIVATE -std=gnu11 -w -Werror=int-conversion)
 target_compile_definitions(dserver_rpc_reply_fd_test PRIVATE RPC_GENERATED_SOURCE="${gen}/rpc/src/rpc.c")
 set_tests_properties(darlingserver_rpc_reply_fd PROPERTIES TIMEOUT 20)
 
@@ -1196,3 +1300,7 @@ set_tests_properties(darlingserver_legacy_supervisor darlingserver_enroll_launch
 
 add_test(NAME darlingserver_protected_legacy_config
 	COMMAND python3 "${host}/protected-legacy-config.py" "${CMAKE_COMMAND}")
+dserver_host_test(rpc_ring SOURCES ${host}/rpc_ring_test.c ${root}/rpc/rpc-ring-memory.c)
+target_compile_options(dserver_rpc_ring_test PRIVATE -std=gnu11)
+# the two processes wait for each other with sched_yield(), which takes a long time per turn on a busy machine
+set_tests_properties(darlingserver_rpc_ring PROPERTIES TIMEOUT 300)
