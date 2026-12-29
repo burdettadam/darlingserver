@@ -5,6 +5,7 @@
 #include <darlingserver/metadata-parser.hpp>
 #include <darlingserver/sealed-payload.hpp>
 #include <darlingserver/startup-composefs-selection.hpp>
+#include "initial_image.h"
 #include <systemd/sd-daemon.h>
 #include <systemd/sd-event.h>
 #include <memory>
@@ -129,10 +130,8 @@ int prepareInitialImage(const ProtectedGenerationSelection& selected, FD& output
 	auto entry = std::find_if(manifest.entries.begin(), manifest.entries.end(), initial);
 	auto payload = std::find_if(files.begin(), files.end(), initial);
 	if (entry == manifest.entries.end() || payload == files.end()) return -ENODATA;
-	// Match SupervisorInitialImage::pin and MLDR_INITIAL_IMAGE_MAX.
-	constexpr uint64_t maxInitialImage = 64ULL * 1024 * 1024;
 	if (payload->size <= 32) return -EINVAL;
-	if (payload->size > maxInitialImage) return -EFBIG;
+	if (payload->size > MLDR_INITIAL_IMAGE_MAX) return -EFBIG;
 	if (entry->kind != Declaration::Kind::File || entry->uid || entry->gid || entry->mode != 0755) return -EPERM;
 	FD file;
 	struct stat info{};
@@ -144,10 +143,11 @@ int prepareInitialImage(const ProtectedGenerationSelection& selected, FD& output
 	ReadableObject source;
 	if (int error = ReadableObject::pin(file.fd(), source)) return error;
 	ReadableObject sealed;
-	if (int error = SealedPayload::capture(source, payload->size, payload->digest, maxInitialImage, sealed))
+	if (int error = SealedPayload::capture(source, payload->size, payload->digest, MLDR_INITIAL_IMAGE_MAX, sealed))
 		return error;
 	FD retained(fcntl(sealed.descriptor(), F_DUPFD_CLOEXEC, 3));
 	if (retained.fd() < 0) return -errno;
+	if (int error = mldr_initial_image_validate(retained.fd())) return error;
 	output = std::move(retained);
 	return 0;
 }
