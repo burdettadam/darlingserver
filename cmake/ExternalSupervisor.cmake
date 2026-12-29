@@ -7,6 +7,34 @@ target_include_directories(dserver_external_supervisor PUBLIC
 target_compile_features(dserver_external_supervisor PUBLIC cxx_std_17)
 
 option(DSERVER_BUILD_SUPERVISOR_SERVICE "Build the independent systemd enrollment listener" OFF)
+option(DSERVER_BUILD_ORDINARY_WORKER "Install the unprivileged foreground worker with a non-set-ID CLI" OFF)
+if(DSERVER_BUILD_SUPERVISOR_SERVICE OR DSERVER_BUILD_ORDINARY_WORKER)
+	find_path(DSERVER_SYSTEMD_INCLUDE_DIR systemd/sd-event.h)
+	find_library(DSERVER_SYSTEMD_LIBRARY systemd)
+	if(NOT DSERVER_SYSTEMD_INCLUDE_DIR OR NOT DSERVER_SYSTEMD_LIBRARY)
+		message(FATAL_ERROR "Native supervisor targets require libsystemd development files")
+	endif()
+endif()
+if(DSERVER_BUILD_ORDINARY_WORKER)
+	if(DSERVER_BUILD_SUPERVISOR_SERVICE OR DARLING_COMPOSEFS_INSTALLATION_ROOT OR DARLING_LEGACY_GENERATION_ROOT)
+		message(FATAL_ERROR "The ordinary worker needs an independent NonRoot installation")
+	endif()
+	if(NOT CMAKE_INSTALL_PREFIX STREQUAL "/usr" OR NOT CMAKE_INSTALL_FULL_BINDIR STREQUAL "/usr/bin")
+		message(FATAL_ERROR "The ordinary worker requires /usr/bin/darling. Stage with DESTDIR.")
+	endif()
+	# Install the ordinary main process only. No worker unit or policy is
+	# enabled. A protected CLI still refuses foreground launches.
+	add_executable(darling-ordinary-worker ${CMAKE_CURRENT_LIST_DIR}/../src/ordinary-worker.cpp)
+	target_include_directories(darling-ordinary-worker PRIVATE ${DSERVER_SYSTEMD_INCLUDE_DIR})
+	target_link_libraries(darling-ordinary-worker PRIVATE dserver_external_supervisor ${DSERVER_SYSTEMD_LIBRARY})
+	install(CODE [[
+		if(NOT CMAKE_INSTALL_PREFIX STREQUAL "/usr")
+			message(FATAL_ERROR "The ordinary worker requires an install prefix of /usr")
+		endif()
+	]] COMPONENT darling-ordinary-worker)
+	install(TARGETS darling-ordinary-worker RUNTIME DESTINATION libexec COMPONENT darling-ordinary-worker)
+endif()
+
 if(DSERVER_BUILD_SUPERVISOR_SERVICE)
 	# The integrated server compiles its loader path into darling-config.h.
 	# An install-time --prefix cannot relocate that executable reference.
@@ -15,11 +43,6 @@ if(DSERVER_BUILD_SUPERVISOR_SERVICE)
 	endif()
 	if(NOT DARLING_COMPOSEFS_INSTALLATION_ROOT STREQUAL "/var/lib/darling/composefs")
 		message(FATAL_ERROR "The supervisor unit requires the fixed /var/lib/darling/composefs installation")
-	endif()
-	find_path(DSERVER_SYSTEMD_INCLUDE_DIR systemd/sd-event.h)
-	find_library(DSERVER_SYSTEMD_LIBRARY systemd)
-	if(NOT DSERVER_SYSTEMD_INCLUDE_DIR OR NOT DSERVER_SYSTEMD_LIBRARY)
-		message(FATAL_ERROR "The supervisor service requires libsystemd development files")
 	endif()
 	find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
 	# Use the native loader's descriptor contract in both the integrated

@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include <darlingserver/utility.hpp>
+#include <cerrno>
+#include <fcntl.h>
+#include <initializer_list>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <utility>
+
+namespace DarlingServer::SupervisorRecord {
+// Only literal components or hex encoded digest bytes, never supplied paths.
+enum class RecordUse { Read, Executable, Caller, Loader };
+inline int openRecord(std::initializer_list<const char*> parents, const char* leaf, FD& file, struct stat& record,
+	RecordUse use = RecordUse::Read) {
+	FD directory(open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
+	if (directory.fd() < 0) return -errno;
+	for (const char* name : parents) {
+		FD next(openat(directory.fd(), name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+		if (next.fd() < 0) return -errno;
+		struct stat info{};
+		if (fstat(next.fd(), &info)) return -errno;
+		if (info.st_uid || (info.st_mode & 0022)) return -EPERM;
+		directory = std::move(next);
+	}
+	// Neither executable handed to a child needs supervisor read access
+	// in that child. Check CLI readability separately on its exact pin.
+	const bool pin = use == RecordUse::Caller || use == RecordUse::Loader;
+	const int access = pin ? O_PATH : O_RDONLY | O_NONBLOCK | O_NOCTTY;
+	FD input(openat(directory.fd(), leaf, access | O_NOFOLLOW | O_CLOEXEC));
+	if (input.fd() < 0) return -errno;
+	struct stat info{};
+	if (fstat(input.fd(), &info)) return -errno;
+	if (!S_ISREG(info.st_mode) || info.st_uid || (info.st_mode & 0022)) return -EPERM;
+	if (use != RecordUse::Read && (!(info.st_mode & S_IXUSR) || !info.st_size)) return -ENOEXEC;
+	if (use == RecordUse::Caller) {
+#if defined(SYS_faccessat2) && defined(AT_EMPTY_PATH)
+		if (syscall(SYS_faccessat2, input.fd(), "", R_OK, AT_EMPTY_PATH | AT_EACCESS)) return -errno;
+#else
+		return -ENOSYS;
+#endif
+	}
+	file = std::move(input);
+	record = info;
+	return 0;
+}
+
+inline int pinCaller(FD& file, struct stat& info) {
+	return openRecord({"usr", "bin"}, "darling", file, info, RecordUse::Caller);
+}
+}

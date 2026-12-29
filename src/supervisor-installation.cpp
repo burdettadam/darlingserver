@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/supervisor-installation.hpp>
+#include <darlingserver/supervisor-record.hpp>
 #include <darlingserver/composefs-image.hpp>
 #include <darlingserver/metadata-parser.hpp>
 #include <darlingserver/sealed-payload.hpp>
@@ -11,51 +12,16 @@
 #include <sys/syscall.h>
 
 using namespace DarlingServer;
+using namespace DarlingServer::SupervisorRecord;
 
 namespace {
-// Only literal components or hex encoded digest bytes, never supplied paths.
-enum class RecordUse { Read, Executable, Caller, Loader };
-int openRecord(std::initializer_list<const char*> parents, const char* leaf, FD& file, struct stat& record,
-	RecordUse use = RecordUse::Read) {
-	FD directory(open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
-	if (directory.fd() < 0) return -errno;
-	for (const char* name : parents) {
-		FD next(openat(directory.fd(), name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-		if (next.fd() < 0) return -errno;
-		struct stat info{};
-		if (fstat(next.fd(), &info)) return -errno;
-		if (info.st_uid || (info.st_mode & 0022)) return -EPERM;
-		directory = std::move(next);
-	}
-	// Neither executable handed to a child needs supervisor read access
-	// in that child. Check CLI readability separately on its exact pin.
-	const bool pin = use == RecordUse::Caller || use == RecordUse::Loader;
-	const int access = pin ? O_PATH : O_RDONLY | O_NONBLOCK | O_NOCTTY;
-	FD input(openat(directory.fd(), leaf, access | O_NOFOLLOW | O_CLOEXEC));
-	if (input.fd() < 0) return -errno;
-	struct stat info{};
-	if (fstat(input.fd(), &info)) return -errno;
-	if (!S_ISREG(info.st_mode) || info.st_uid || (info.st_mode & 0022)) return -EPERM;
-	if (use != RecordUse::Read && (!(info.st_mode & S_IXUSR) || !info.st_size)) return -ENOEXEC;
-	if (use == RecordUse::Caller) {
-#if defined(SYS_faccessat2) && defined(AT_EMPTY_PATH)
-		if (syscall(SYS_faccessat2, input.fd(), "", R_OK, AT_EMPTY_PATH | AT_EACCESS)) return -errno;
-#else
-		return -ENOSYS;
-#endif
-	}
-	file = std::move(input);
-	record = info;
-	return 0;
-}
-
 // Keep independent reference files for the lifetime of the listener. The
 // client never chooses the images used for live executable comparisons.
 // A pin identifies a file, not the process executing it.
 int loadExecutables(FD& caller, FD& server, FD& loader) {
 	struct stat cli{}, daemon{}, mldr{};
 	constexpr auto executable = RecordUse::Executable;
-	if (int error = openRecord({"usr", "bin"}, "darling", caller, cli, RecordUse::Caller)) return error;
+	if (int error = pinCaller(caller, cli)) return error;
 	if (int error = openRecord({"usr", "bin"}, "darlingserver", server, daemon, executable)) return error;
 	// Match Config::defaultMldrPath() for the installed server. The binfmt
 	// copy in bin/mldr has the same bytes but a different executable inode.
