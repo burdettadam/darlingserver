@@ -80,6 +80,7 @@ static int ledger_entry_add(ledger_template_t template, const char* name, const 
 }
 static void ledger_template_complete(ledger_template_t template) { (void)template; }
 static void* ledger_instantiate(ledger_template_t template, unsigned int flags) { (void)template; (void)flags; return &ledger; }
+static void ledger_dereference(void* value) { if (value != &ledger) abort(); }
 extern task_t kernel_task;
 static task_t current_task(void) { return kernel_task; }
 #define P_LP64 4
@@ -87,6 +88,10 @@ static task_t current_task(void) { return kernel_task; }
 #define LEDGER_NULL NULL
 static void lck_mtx_init(pthread_mutex_t* mutex, void* group, void* attributes) {
 	(void)group; (void)attributes; fixture_mutex_init(mutex);
+}
+static void lck_mtx_destroy(pthread_mutex_t* mutex, void* group) {
+	(void)group;
+	if (pthread_mutex_destroy(mutex) != 0) abort();
 }
 static void os_ref_init(unsigned int* count, void* group) { (void)group; *count = 1; }
 static void queue_init(unsigned int* queue) { *queue = 0; }
@@ -96,6 +101,11 @@ static struct fixture_map* dtape_vm_map_create(dtape_task_t* task) {
 	if (!map) abort();
 	return map;
 }
+static bool dtape_vm_map_inherit_shared_entries(struct fixture_map* child, struct fixture_map* parent) {
+	// Fixture maps have no shared entries to copy.
+	return child && parent && child != parent;
+}
+static void dtape_vm_map_destroy(struct fixture_map* map) { free(map); }
 static void ipc_task_init(task_t task, task_t parent) {
 	task->ipc_initialized = true;
 	if (parent) {
@@ -382,8 +392,8 @@ static void run_case(void (*test)(void), const char* name) {
 	for (size_t index = 0; index < allocation_count; ++index) {
 		dtape_task_t* task = allocations[index];
 		if (!task) continue;
-		if (pthread_mutex_destroy(&task->xnu_task.lock) != 0) abort();
-		free(task->xnu_task.map);
+		lck_mtx_destroy(&task->xnu_task.lock, LCK_GRP_NULL);
+		dtape_vm_map_destroy(task->xnu_task.map);
 		free(task);
 	}
 	for (size_t i = 0; i < native_allocation_count; ++i) free(native_allocations[i]);

@@ -27,12 +27,15 @@
 #include <sys/wait.h>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <unistd.h>
 #include <vector>
 
 namespace DarlingServer {
 class Process {
 public:
+	using NSID = pid_t;
+	NSID _nspid = 1;
 	using ExecAttemptID = uint64_t;
 	struct ExecStartup {
 		std::optional<ExecAdmission> admission;
@@ -1131,6 +1134,7 @@ static void admissionControls() {
 	{
 		auto tracer = std::make_shared<Process>();
 		Process native;
+		native._nspid = 2;
 		native._execPublication = std::make_shared<const ExecPublication>();
 		check(!native.setTracerProcess(tracer), "protected native replacement blocks attach");
 		native._execPublication.reset();
