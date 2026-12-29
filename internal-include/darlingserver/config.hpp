@@ -21,8 +21,16 @@ namespace DarlingServer {
 			return libexecPathStorage();
 		};
 
-		inline void setLibexecPath(std::string path) {
+		// Package layout selects the ordinary loader only. It does not establish
+		// a source-bound loader for managed execution.
+		inline std::string& packagedMldrPath() {
+			static std::string path;
+			return path;
+		};
+
+		inline void setLibexecPath(std::string path, std::string loader = {}) {
 			libexecPathStorage() = std::move(path);
+			packagedMldrPath() = std::move(loader);
 		};
 
 		// Optional source-bound native loader supplied by trusted startup
@@ -44,6 +52,7 @@ namespace DarlingServer {
 
 		inline std::string defaultMldrPath() {
 			if (hasMldrPathOverride()) return mldrPathOverrideStorage();
+			if (!packagedMldrPath().empty()) return packagedMldrPath();
 			return libexecPath() + "/usr/libexec/darling/mldr";
 		};
 

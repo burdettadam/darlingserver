@@ -283,6 +283,15 @@ target_link_libraries(darlingserver_dc_codesign PUBLIC
 	${LIBXML2_LIBRARY}
 )
 
+option(DSERVER_ANDROID_APP "Run the ordinary server and mldr from the APK native library directory" OFF)
+if (DSERVER_ANDROID_APP)
+	if (NOT DSERVER_BIONIC OR NOT DARLING_COMPOSEFS_INSTALLATION_ROOT STREQUAL "" OR
+			NOT DARLING_LEGACY_GENERATION_ROOT STREQUAL "" OR DSERVER_BUILD_SUPERVISOR_SERVICE)
+		message(FATAL_ERROR "The APK layout requires an ordinary Bionic installation")
+	endif()
+	target_compile_definitions(darlingserver PRIVATE DSERVER_ANDROID_APP=1)
+endif()
+
 if (DSERVER_BIONIC)
 	# The server uses libucontext directly. Named POSIX semaphores belong
 	# to the loader and are not a dependency of this executable.

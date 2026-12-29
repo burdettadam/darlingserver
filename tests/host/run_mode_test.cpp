@@ -5,6 +5,7 @@
 // is needed for those; run as root, it also checks a container-like namespace that maps many ids.
 #include <darlingserver/run-mode.hpp>
 #include <darling-config.h>
+#include <darlingserver/config.hpp>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -261,7 +262,29 @@ static void testDetect() {
 	}
 }
 
+static void testPackagedLoader() {
+	constexpr auto exe = "/data/app/~~random/org.darling-abc/lib/arm64/libdarlingserver.so";
+	CHECK(packagedLoader(Mode::NonRoot, exe) == "/data/app/~~random/org.darling-abc/lib/arm64/libmldr.so",
+		"the package loader is a sibling of the running executable");
+	namespace Config = DarlingServer::Config;
+	auto loader = packagedLoader(Mode::NonRoot, exe);
+	Config::setLibexecPath("/image", loader);
+	CHECK(!Config::hasMldrPathOverride() && Config::defaultMldrPath() == loader &&
+		Config::libexecPath() == "/image", "ordinary package layout is independent of managed startup");
+	Config::setMldrPath("/managed");
+	CHECK(Config::defaultMldrPath() == "/managed", "a source-bound loader takes precedence");
+	Config::setMldrPath({});
+	Config::setLibexecPath(LIBEXEC_PATH);
+	CHECK(Config::defaultMldrPath() == std::string(LIBEXEC_PATH) + "/usr/libexec/darling/mldr", "reset ordinary layout");
+	CHECK(packagedLoader(Mode::Root, exe).empty(), "no packaged root mode");
+	CHECK(packagedLoader(Mode::Rootless, exe).empty(), "no packaged namespace mode");
+	CHECK(packagedLoader(Mode::NonRoot, "relative/libdarlingserver.so").empty(), "reject relative paths");
+	CHECK(packagedLoader(Mode::NonRoot, "/app/libdarlingserver.so (deleted)").empty(), "no stale executable");
+	CHECK(packagedLoader(Mode::NonRoot, "/app/darlingserver").empty(), "no fallback for other layouts");
+}
+
 int main() {
+	testPackagedLoader();
 	testNamespaceMap();
 	testSingleIdMap();
 	testClassify();

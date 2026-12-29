@@ -86,6 +86,10 @@ namespace DarlingServer::RunMode {
 	// as privileged, so that a failure can only lead to the stricter behaviour.
 	Mode detect(uid_t uid, gid_t gid);
 
+	// APK executables are extracted together in the app's native library directory.
+	// The server path must come from /proc/self/exe, never argv or the guest image.
+	std::string packagedLoader(Mode mode, std::string_view executable);
+
 	// The libexec directory (the read-only system image the prefix is assembled on) to use. The
 	// override, from the DARLING_LIBEXEC_PATH environment variable, is honoured only for the
 	// unprivileged modes and only if it is an absolute path without control characters or "." and

@@ -150,6 +150,15 @@ Mode detect(uid_t uid, gid_t gid) {
 	return classify(facts);
 }
 
+std::string packagedLoader(Mode mode, std::string_view executable) {
+	constexpr std::string_view server = "/libdarlingserver.so";
+	if (mode != Mode::NonRoot || executable.size() <= server.size() ||
+		executable.size() >= PATH_MAX || executable.front() != '/' ||
+		executable.substr(executable.size() - server.size()) != server)
+		return {};
+	return std::string(executable.substr(0, executable.size() - server.size())) + "/libmldr.so";
+}
+
 bool resolveLibexecPath(Mode mode, const char* override, std::string& path, std::string& error) {
 	path = LIBEXEC_PATH;
 	if (mode == Mode::Root || !override || !override[0]) {

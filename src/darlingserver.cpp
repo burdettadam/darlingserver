@@ -1474,7 +1474,15 @@ int main(int argc, char** argv) {
 			fprintf(stderr, "darlingserver: %s\n", libexecError.c_str());
 			exit(1);
 		}
-		DarlingServer::Config::setLibexecPath(libexec);
+		std::string loader;
+#ifdef DSERVER_ANDROID_APP
+		char executable[PATH_MAX];
+		ssize_t size = readlink("/proc/self/exe", executable, sizeof(executable));
+		if (size <= 0 || size >= static_cast<ssize_t>(sizeof(executable))) exit(EX_OSERR);
+		loader = DarlingServer::RunMode::packagedLoader(runMode, std::string_view(executable, size));
+		if (loader.empty() || access(loader.c_str(), X_OK) != 0) exit(EX_OSERR);
+#endif
+		DarlingServer::Config::setLibexecPath(std::move(libexec), std::move(loader));
 		unsetenv("DARLING_LIBEXEC_PATH");
 	}
 
