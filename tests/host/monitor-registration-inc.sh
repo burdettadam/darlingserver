@@ -14,6 +14,10 @@ else
 fi
 sh "$here/extract-static.sh" "$source" \
 	DarlingServer::Server::addMonitor DarlingServer::Server::removeMonitor >> "$output"
+# The kqchan fixture also runs against revisions predating explicit retirement.
+if grep -q '^void DarlingServer::Server::retireMonitor(' "$source"; then
+	sh "$here/extract-static.sh" "$source" DarlingServer::Server::retireMonitor >> "$output"
+fi
 
 # The constructor has a multiline initializer and an empty body. Suppress its
 # existing initializer-order/enum warnings only while compiling that constructor.
@@ -27,4 +31,4 @@ awk '
 	END { exit complete ? 0 : 1 }
 ' "$source" >> "$output"
 printf '%s\n' '#pragma GCC diagnostic pop' >> "$output"
-sh "$here/extract-static.sh" "$source" DarlingServer::Monitor::fd >> "$output"
+sh "$here/extract-static.sh" "$source" DarlingServer::Monitor::enable DarlingServer::Monitor::disable DarlingServer::Monitor::fd >> "$output"

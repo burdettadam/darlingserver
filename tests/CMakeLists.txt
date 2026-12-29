@@ -1238,9 +1238,9 @@ add_test(NAME darlingserver_exec_attempts
 set_tests_properties(darlingserver_exec_attempts PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL")
 
 # Actual monitor registration/retirement with native epoll and allocation failures.
-add_test(NAME darlingserver_monitor_registration
+add_test(NAME darlingserver_monitor_registration_standalone
 	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-monitor-registration.sh" "${CMAKE_CXX_COMPILER}")
-set_tests_properties(darlingserver_monitor_registration PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+set_tests_properties(darlingserver_monitor_registration_standalone PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
 # Bounded generated transport controls. This does not execute a Darwin guest.
 add_test(NAME darlingserver_readonly_filesystem_protocol

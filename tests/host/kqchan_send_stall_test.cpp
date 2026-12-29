@@ -69,6 +69,7 @@ public:
 
 	void addMonitor(std::shared_ptr<Monitor>);
 	void removeMonitor(std::shared_ptr<Monitor>);
+	void retireMonitor(std::shared_ptr<Monitor>) noexcept;
 
 	size_t monitorCount() {
 		std::scoped_lock lock(_monitorsLock);
