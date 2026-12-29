@@ -284,11 +284,16 @@ target_link_libraries(darlingserver_dc_codesign PUBLIC
 )
 
 if (DSERVER_BIONIC)
-	# Bionic has no usable ucontext functions or POSIX semaphores of its own on
-	# these hosts; they come from libucontext and android-posix-semaphore.
+	# The server uses libucontext directly. Named POSIX semaphores belong
+	# to the loader and are not a dependency of this executable.
 	find_library(LIBUCONTEXT ucontext REQUIRED)
-	find_library(LIBSEMAPHORE android-posix-semaphore REQUIRED)
-	target_link_libraries(darlingserver PRIVATE ${LIBUCONTEXT} ${LIBSEMAPHORE})
+	target_link_libraries(darlingserver PRIVATE ${LIBUCONTEXT})
+
+	# Static util-linux archives do not carry libmount's link dependencies.
+	if (LIBMOUNT_LIBRARY MATCHES "[.]a$")
+		find_library(LIBBLKID_LIBRARY NAMES blkid REQUIRED)
+		target_link_libraries(darlingserver PRIVATE ${LIBBLKID_LIBRARY})
+	endif()
 endif()
 
 target_compile_options(darlingserver PRIVATE
