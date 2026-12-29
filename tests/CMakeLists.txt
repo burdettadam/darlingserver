@@ -1186,6 +1186,11 @@ set_tests_properties(darlingserver_exec_retirement PROPERTIES TIMEOUT 10)
 
 dserver_host_test(legacy_supervisor SOURCES ${host}/legacy_supervisor_test.cpp)
 target_link_libraries(dserver_legacy_supervisor_test PRIVATE dserver_external_supervisor)
+if(TARGET darling-exec-supervisor)
+	target_compile_definitions(dserver_legacy_supervisor_test PRIVATE DSERVER_TEST_SUPERVISOR_EVENT=1)
+	target_include_directories(dserver_legacy_supervisor_test PRIVATE ${DSERVER_SYSTEMD_INCLUDE_DIR})
+	target_link_libraries(dserver_legacy_supervisor_test PRIVATE ${DSERVER_SYSTEMD_LIBRARY})
+endif()
 add_test(NAME darlingserver_enroll_launch COMMAND dserver_legacy_supervisor_test --enroll)
 set_tests_properties(darlingserver_legacy_supervisor darlingserver_enroll_launch PROPERTIES TIMEOUT 15)
 

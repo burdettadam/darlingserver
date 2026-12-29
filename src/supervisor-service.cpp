@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/supervisor-endpoint.hpp>
-#include <darlingserver/external-supervisor.hpp>
+#include <darlingserver/supervisor-event.hpp>
 #include <darlingserver/composefs-image.hpp>
 #include <darlingserver/metadata-parser.hpp>
 #include <darlingserver/sealed-payload.hpp>
@@ -187,15 +187,6 @@ int loadSelection(StartupComposefsSelection& selection, FD& image) {
 	return measured == selection.imageVerityDigest ? 0 : -ESTALE;
 }
 
-// Only the service owns the listening socket. A connection cannot establish
-// a launch record. Close unsolicited requests without receiving any rights.
-int unregistered(sd_event_source* source, int listener, uint32_t events, void* userdata) {
-	auto& owner = *static_cast<ExternalSupervisor::LaunchAuthority*>(userdata);
-	int result = events & (EPOLLERR | EPOLLHUP) ? -EPIPE : owner.rejectUnregistered(listener);
-	if (!result || result == -EAGAIN || result == -EINTR) return 0;
-	return sd_event_exit(sd_event_source_get_event(source), 1);
-}
-
 int serve() {
 	if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return -EPERM;
 	// The unit assigns a single non-root supplementary group. Never take
@@ -233,7 +224,7 @@ int serve() {
 	// the event loop so no registered source outlives its native owner.
 	result = sd_event_set_signal_exit(event, 1);
 	if (result < 0) return result;
-	result = sd_event_add_io(event, nullptr, owner.listener(), EPOLLIN, unregistered, &owner);
+	result = SupervisorEvent::watchListener(event, owner);
 	if (result < 0) return result;
 	result = sd_notify(1, "READY=1");
 	if (result <= 0) return -ENOTCONN;

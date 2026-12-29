@@ -416,6 +416,18 @@ int ExternalSupervisor::LaunchAuthority::retainCallerPin(pid_t pid, FD& lifetime
 	return 0;
 }
 
+int ExternalSupervisor::LaunchAuthority::copyCallerLifetime(FD& output) const {
+	if (output.fd() >= 0) return -EBUSY;
+	if (!_caller) return -ENODATA;
+	int copy;
+	do {
+		copy = fcntl(_caller->lifetime.fd(), F_DUPFD_CLOEXEC, 3);
+	} while (copy < 0 && errno == EINTR);
+	if (copy < 0) return -errno;
+	output = FD(copy);
+	return 0;
+}
+
 int ExternalSupervisor::LaunchAuthority::rejectUnregistered(int fd) const {
 	if (_processes || _enrolling) return -EBUSY;
 	if (fd < 0 || fd != listener()) return -EBADF;

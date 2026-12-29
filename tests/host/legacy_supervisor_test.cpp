@@ -11,6 +11,9 @@
 #include <sys/syscall.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
+#ifdef DSERVER_TEST_SUPERVISOR_EVENT
+#include <darlingserver/supervisor-event.hpp>
+#endif
 
 using namespace DarlingServer;
 
@@ -165,6 +168,27 @@ int main(int argc, char** argv) {
 		ExternalSupervisor::LaunchAuthority stopped(std::move(listener));
 		check(!stopped.begin({{1}, getuid(), getgid(), image(), image(), {}, {}}));
 		check(!stopped.retainCaller(caller, pin(caller)));
+#ifdef DSERVER_TEST_SUPERVISOR_EVENT
+		sigset_t signals;
+		sigemptyset(&signals);
+		sigaddset(&signals, SIGCHLD);
+		check(!sigprocmask(SIG_BLOCK, &signals, nullptr));
+		sd_event* event = nullptr;
+		sd_event_source* watch = nullptr;
+		check(sd_event_new(&event) >= 0);
+		auto callerExited = [](sd_event_source* source, const siginfo_t* info, void* data) {
+			check(info->si_pid == *static_cast<pid_t*>(data));
+			check(info->si_code == CLD_EXITED && !info->si_status);
+			return sd_event_exit(sd_event_source_get_event(source), 0);
+		};
+		check(!SupervisorEvent::watchCaller(event, stopped, watch, callerExited, &caller));
+		check(SupervisorEvent::watchCaller(event, stopped, watch, callerExited, &caller) == -EBUSY);
+		int watchedPin = sd_event_source_get_child_pidfd(watch);
+		check(watchedPin >= 3 && fcntl(watchedPin, F_GETFD) == FD_CLOEXEC);
+		watch = sd_event_source_unref(watch);
+		check(fcntl(watchedPin, F_GETFD) == -1 && errno == EBADF);
+		check(!SupervisorEvent::watchCaller(event, stopped, watch, callerExited, &caller));
+#endif
 		check(!stopped.bind(processes()));
 		check(stopped.enroll(session) == -EBUSY && stopped);
 		session.reset();
@@ -187,7 +211,16 @@ int main(int argc, char** argv) {
 		check(!stopped.rejectUnregistered(next));
 		check(!unlinkat(directory.fd(), SupervisorEndpoint::socketName, 0) && !rmdir(path));
 		close(release[1]);
+#ifdef DSERVER_TEST_SUPERVISOR_EVENT
+		// Enrollment has consumed the record. The independent watch still
+		// owns the original child handle and reaps exactly once.
+		check(sd_event_loop(event) == 0);
+		check(waitpid(caller, nullptr, WNOHANG) == -1 && errno == ECHILD);
+		sd_event_source_unref(watch);
+		sd_event_unref(event);
+#else
 		reap(caller);
+#endif
 		reap(record.server);
 		return 0;
 	}

@@ -94,6 +94,9 @@ public:
 		// The native owner retains its own child before accepting the two
 		// descendant pins. This alone never authorizes enrollment.
 		int retainCaller(pid_t pid, FD lifetime);
+		// An event source outlives the consumed launch record. Duplicate
+		// the retained handle, never reopen a caller by numeric PID.
+		int copyCallerLifetime(FD& output) const;
 		int bind(ProcessPins processes) {
 			if (!_inputs || _processes) return -EALREADY;
 			if (!_caller) return -ENODATA;
