@@ -2,6 +2,7 @@
 // Test-only adapter for an ordinary, non-set-ID CLI in the isolated VM.
 #include <darlingserver/supervisor-channel.hpp>
 #include <darlingserver/native-pidfd.hpp>
+#include <darlingserver/supervisor-installation.hpp>
 #include <memory>
 #include "refusal.h"
 
@@ -27,12 +28,16 @@ extern "C" int check_peer_refusals(int channel) {
 	if (peer.uid != 1000 || peer.gid != 1000) return -EPERM;
 	FD pin;
 	if (int error = SupervisorTransport::pinExpectedChannelPeer(channel, peer, pin)) return error;
+	if (int error = SupervisorTransport::channelShutdownStatus(channel)) return error;
+	std::unique_ptr<const SupervisorInstallation> installation;
+	if (int error = SupervisorInstallation::load(installation)) return error;
 	const auto live = [&]() {
 		if (int error = SupervisorTransport::channelShutdownStatus(channel)) return error;
 		NativePidfd::Info current{};
 		if (int error = NativePidfd::readInfo(pin.fd(), NativePidfd::pidMask | NativePidfd::credsMask, current))
 			return error;
 		if (int error = NativePidfd::checkOrdinaryIds(current, peer.pid, peer.uid, peer.gid)) return error;
+		if (!installation->selection.matchesLauncher(current.ruid, current.rgid)) return -EPERM;
 		return processLifetimeStatus(pin.fd());
 	};
 	if (int error = live()) return error;

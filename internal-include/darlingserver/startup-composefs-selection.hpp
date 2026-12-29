@@ -20,6 +20,13 @@ struct StartupComposefsSelection {
 	Filesystem::Records::VolumeId volume{};
 	uid_t launcherUid = 0;
 	gid_t launcherGid = 0;
+	static constexpr bool validInvokingIds(uid_t uid, gid_t gid) noexcept {
+		return uid && gid && uid != static_cast<uid_t>(-1) && gid != static_cast<gid_t>(-1);
+	}
+	// Compare independently observed IDs. A match is not a launch grant.
+	bool matchesLauncher(uid_t uid, gid_t gid) const noexcept {
+		return validInvokingIds(uid, gid) && uid == launcherUid && gid == launcherGid;
+	}
 	// Format 1 supplies no reporting policy. Format 2 supplies all four
 	// explicitly authored reporting fields; no device is allocated here.
 	std::optional<Filesystem::ReadonlyGuestReportingSelection> reporting;

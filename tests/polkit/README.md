@@ -42,8 +42,17 @@ observers, test interactive authentication or qualify an installed launch.
 
 The optional `peer.cpp` adapter uses the same refusal parser with a Linux
 process handle. Build it as C++17 with the native supervisor include
-directories and link the VM driver to dserver_external_supervisor and
-libsystemd. Keep the same two policy actions and start polkitd.
+directories and link the VM driver to dserver_external_supervisor,
+dserver_supervisor_installation, OpenSSL Crypto and libsystemd.
+Keep the same two policy actions and start polkitd.
+
+Use a separate disposable image without the production supervisor binary.
+Run the test driver under the unit name darling-exec-supervisor.service
+so the fixed systemd credential path matches. Keep the unit's LoadCredential
+and sandbox settings. Use a oneshot driver with a private test socket and
+omit RuntimeDirectory. Stage the verified read-only ComposeFS installation,
+the CLI, server, loader and selected initial image at their installed paths.
+The installation must select UID and GID 1000 with guest activation disabled.
 
 Use a private AF_UNIX SOCK_SEQPACKET listener in the isolated VM. The
 controlled non-set-ID client must independently check that real, effective
@@ -61,5 +70,6 @@ describe the connector at connection time. They cannot establish the real
 IDs of a set-ID client or ownership of a later launch.
 The adapter compares the pinned process's current real, effective, saved
 and filesystem IDs with the ordinary fixture's expected IDs around each
-policy call. Missing or inconsistent evidence fails the control. These
+policy call and checks the observed real IDs against the verified installation.
+Missing or inconsistent evidence fails the control. These
 snapshots cannot establish uninterrupted identity between observations.

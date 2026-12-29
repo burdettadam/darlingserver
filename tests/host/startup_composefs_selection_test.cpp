@@ -67,6 +67,9 @@ int main() {
 		selected.generation.manifestDigest[0] == 0x22 && selected.imageVerityDigest[0] == 0x33 &&
 		selected.volume[0] == 0x44 && selected.helperDigest[0] == 0x55 && selected.launcherUid == 1000 && selected.launcherGid == 1001 && !selected.reporting,
 		"complete authored record retains policy, image, volume, helper and allowed launcher identity");
+	check(selected.matchesLauncher(1000, 1001) && !selected.matchesLauncher(1001, 1001) &&
+		!selected.matchesLauncher(1000, 1000) && !StartupComposefsSelection{}.matchesLauncher(0, 0),
+		"require both independent launcher IDs to match a nonempty selection");
 	check(StartupComposefsSelection::parse(" \n\t" + record() + "\r\n", selected) == 0,
 		"bounded JSON whitespace and final newline are accepted");
 	for (const auto& mutation : {

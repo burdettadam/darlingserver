@@ -694,7 +694,7 @@ int StartupComposefsRequest::installedSelection(const char* path, uid_t launcher
 		StartupComposefsSelection authored;
 		error = StartupComposefsSelection::readInstalled(input.descriptor.fd(), input.observed, authored);
 		if (error) return error;
-		if (authored.launcherUid != launcherUid || authored.launcherGid != launcherGid) return -EPERM;
+		if (!authored.matchesLauncher(launcherUid, launcherGid)) return -EPERM;
 		candidate->selected.generation = std::move(authored.generation);
 		candidate->selected.imageVerityDigest = authored.imageVerityDigest;
 		candidate->selected.volume = authored.volume;

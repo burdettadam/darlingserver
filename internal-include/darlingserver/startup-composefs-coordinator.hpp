@@ -2,6 +2,7 @@
 #define _DARLINGSERVER_STARTUP_COMPOSEFS_COORDINATOR_HPP_
 
 #include <darlingserver/startup-composefs-generation.hpp>
+#include <darlingserver/startup-composefs-selection.hpp>
 #include <darlingserver/native-pipe.hpp>
 #include <darlingserver/retained-image-memory.hpp>
 #include <array>
@@ -42,7 +43,7 @@ public:
 
 	// A necessary precondition only. The installed record must still match.
 	static constexpr bool validInvokingIds(uid_t uid, gid_t gid) noexcept {
-		return uid && gid && uid != static_cast<uid_t>(-1) && gid != static_cast<gid_t>(-1);
+		return StartupComposefsSelection::validInvokingIds(uid, gid);
 	}
 
 	// Read required selection.json in the configured installation, with the
