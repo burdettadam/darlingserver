@@ -153,8 +153,10 @@ inline int sendSupervisorPacket3(int socket, const void* body, size_t size,
 	return sendSupervisorPacketN<3>(socket, body, size, descriptors, count);
 }
 
-inline int validateCaptureChannel(int channel, const struct ucred& supervisor) {
-	if (channel < 0 || supervisor.pid <= 0) return -EINVAL;
+// Connection-time credentials describe the socket peer only. They cannot
+// identify the original invoking user or replace per-packet credentials.
+inline int readChannelPeer(int channel, struct ucred& output) {
+	if (channel < 0) return -EINVAL;
 	int type = 0, domain = 0;
 	socklen_t size = sizeof(type);
 	if (getsockopt(channel, SOL_SOCKET, SO_TYPE, &type, &size) < 0) return -errno;
@@ -165,7 +167,16 @@ inline int validateCaptureChannel(int channel, const struct ucred& supervisor) {
 	struct ucred peer{};
 	size = sizeof(peer);
 	if (getsockopt(channel, SOL_SOCKET, SO_PEERCRED, &peer, &size) < 0) return -errno;
-	if (size != sizeof(peer) || peer.pid != supervisor.pid ||
+	if (size != sizeof(peer) || peer.pid <= 0) return -EPERM;
+	output = peer;
+	return 0;
+}
+
+inline int validateCaptureChannel(int channel, const struct ucred& supervisor) {
+	if (supervisor.pid <= 0) return -EINVAL;
+	struct ucred peer{};
+	if (int error = readChannelPeer(channel, peer)) return error;
+	if (peer.pid != supervisor.pid ||
 		peer.uid != supervisor.uid || peer.gid != supervisor.gid) return -EPERM;
 	return 0;
 }

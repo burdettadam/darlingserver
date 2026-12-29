@@ -3,6 +3,7 @@
 #include <darlingserver/native-private-fd.hpp>
 #include <darlingserver/native-beneath.hpp>
 #include <darlingserver/native-work.hpp>
+#include <darlingserver/supervisor-packet.hpp>
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
@@ -96,9 +97,8 @@ inline int connectNative(pid_t child, NativeConnection& output) {
 	if (!S_ISSOCK(info.st_mode) || info.st_uid || (info.st_mode & 0002)) return -EPERM;
 	if (int error = connectPinned(node, candidate.control)) return error;
 	auto& peer = candidate.peer;
-	socklen_t size = sizeof(peer);
-	if (getsockopt(candidate.control.fd(), SOL_SOCKET, SO_PEERCRED, &peer, &size)) return -errno;
-	if (size != sizeof(peer) || peer.pid <= 0 || peer.uid || peer.gid ||
+	if (int error = readChannelPeer(candidate.control.fd(), peer)) return error;
+	if (peer.uid || peer.gid ||
 		peer.pid == child || peer.pid == getpid()) return -EPERM;
 	output = std::move(candidate);
 	return 0;

@@ -36,6 +36,11 @@ inline int pinChannelPeer(int channel, FD& output) {
 #endif
 }
 
+inline int pinExpectedChannelPeer(int channel, const ucred& expected, FD& output) {
+	if (int error = validateCaptureChannel(channel, expected)) return error;
+	return pinChannelPeer(channel, output);
+}
+
 inline int supervisorStatus(int lifetime) noexcept {
 	const int error = processLifetimeStatus(lifetime, MissingLifetime::InvalidDescriptor);
 	return error == -ESRCH ? -EPIPE : error;
@@ -64,8 +69,7 @@ inline int channelPairStatus(int initial, int replacement,
 	// SO_COOKIE identifies a socket across dup and SCM_RIGHTS.
 	uint64_t sockets[3]{};
 	for (unsigned i = 0; i < count; ++i) {
-		if (int error = validateCaptureChannel(endpoints[i], supervisor)) return error;
-		if (int error = pinChannelPeer(endpoints[i], peers[i])) return error;
+		if (int error = pinExpectedChannelPeer(endpoints[i], supervisor, peers[i])) return error;
 		socklen_t length = sizeof(sockets[i]);
 		if (getsockopt(endpoints[i], SOL_SOCKET, SO_COOKIE, &sockets[i], &length)) return -errno;
 		if (length != sizeof(sockets[i])) return -EPROTO;
