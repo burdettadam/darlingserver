@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/filesystem-writer-channel.hpp>
 #include <darlingserver/startup-record-writer.hpp>
-#include <darlingserver/startup-writable-roots.hpp>
+#include <darlingserver/startup-writable-session.hpp>
 #include <darlingserver/filesystem-authority.hpp>
 #include <darlingserver/filesystem-path-resolver.hpp>
 #include <cerrno>
@@ -103,14 +103,26 @@ static void checkMountedWriter(const std::string& parent, FilesystemAuthority wr
 	require(!lower.close(), "mounted base closes after context release");
 }
 
+static ComponentVolume writableVolume() {
+	ComponentVolume volume{};
+	volume.volume[0]=0x41; volume.generation[0]=0x42;
+	volume.writableFileNumbers=true;
+	int32_t device=0x12345678;
+	require(!FilesystemAuthority::validateReadonlyGuestDevice(device),"fixture device does not collide with native mounts");
+	volume.writableReporting=GuestReportingSelection{device,{GuestStatSource::BackingObservation,0,0}};
+	return volume;
+}
+static StartupWritableSession::Seed writableSeed() {
+	return {{"",{Kind::Directory,0,0,0755,1}},
+		{"file",{Kind::Regular,0,0,0644,1}},{"alias",{Kind::Regular,0,0,0644,1}}};
+}
 static void joinAuthority(const std::string& parent, const WriterIdentity& id, bool fresh,
-	std::unique_ptr<WriterChannel> channel, std::shared_ptr<const StartupWritableRoots> privateRoots = {}) {
+	std::unique_ptr<WriterChannel> channel, StartupWritableSession* startup = nullptr) {
 	FD data,stage;
 	WritableObjectPins pins;
-	if (privateRoots) {
+	if (startup) {
 		require(open((parent+"/private-data/data").c_str(),O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)<0 && errno==EACCES,
 			"ordinary native identity cannot traverse protected data parent by pathname");
-		require(!privateRoots->pin({"","file","alias"},pins),"root-captured private siblings supply exact pinned inventory");
 	} else {
 		data=FD(open((parent+"/authority-root").c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
 		stage=FD(open((parent+"/authority-stage").c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
@@ -122,17 +134,11 @@ static void joinAuthority(const std::string& parent, const WriterIdentity& id, b
 			pins.emplace(name,std::move(object));
 		}
 	}
-	ComponentVolume volume{};
-	volume.volume[0]=0x41; volume.generation[0]=0x42;
-	volume.writableFileNumbers=true;
-	int32_t device=0x12345678;
-	require(!FilesystemAuthority::validateReadonlyGuestDevice(device),"fixture device does not collide with native mounts");
-	volume.writableReporting=GuestReportingSelection{device,{GuestStatSource::BackingObservation,0,0}};
-	std::vector<ExplicitSeed> declarations={{"",{Kind::Directory,0,0,0755,1}},
-		{"file",{Kind::Regular,0,0,0644,1}},{"alias",{Kind::Regular,0,0,0644,1}}};
+	auto volume=writableVolume();
+	auto declarations=writableSeed();
 	FilesystemAuthority authority;
-	int err=privateRoots ?
-		FilesystemAuthority::joinStartupWritable(privateRoots,std::move(channel),volume,fresh?&declarations:nullptr,pins,authority) :
+	int err=startup ?
+		authority.joinStartupWritable(std::move(*startup)) :
 		fresh?FilesystemAuthority::seedProtectedWritable(data.fd(),stage.fd(),std::move(channel),volume,declarations,pins,authority):
 		FilesystemAuthority::resumeProtectedWritable(data.fd(),stage.fd(),std::move(channel),volume,pins,authority);
 	require(!err,"validated writable authority joins authenticated record backend",err);
@@ -144,7 +150,7 @@ static void joinAuthority(const std::string& parent, const WriterIdentity& id, b
 	require(!authority.status(file,first) && !authority.status(alias,second) &&
 		first.key==second.key && first.logicalLinks==2 && first.writableFileNumber==second.writableFileNumber &&
 		first.metadata.uid==(fresh?0u:501u),"exact hard-link ownership is shared and resumed");
-	if (privateRoots) {
+	if (startup) {
 		checkMountedWriter(parent, authority, fresh);
 	} else if (fresh) {
 		require(authority.chown(file,ordinary,501,501)==-EPERM,"ordinary guest ownership change refuses before storage publication");
@@ -153,7 +159,7 @@ static void joinAuthority(const std::string& parent, const WriterIdentity& id, b
 			"all aliases observe the one published guest ownership record");
 	}
 	struct stat native{};
-	if (!privateRoots) require(!fstatat(data.fd(),"alias",&native,AT_SYMLINK_NOFOLLOW) && native.st_uid==id.guestUid,
+	if (!startup) require(!fstatat(data.fd(),"alias",&native,AT_SYMLINK_NOFOLLOW) && native.st_uid==id.guestUid,
 		"recorded ownership never changes native backing owner");
 	rootRef.reset(); file.reset(); alias.reset();
 	err=authority.close();
@@ -235,24 +241,21 @@ static void nativeStartupSession(const std::string& parent, const WriterIdentity
 		FD inherited(open("/dev/null", O_RDONLY | O_CLOEXEC));
 		FD high(fcntl(inherited.fd(), F_DUPFD_CLOEXEC, 100));
 		require(high.fd() >= 100, "startup parent owns unrelated high descriptor");
-		std::shared_ptr<const StartupWritableRoots> roots;
-		int err=StartupWritableRoots::capture((parent+"/private-data").c_str(),id.guestUid,id.guestGid,roots);
-		require(!err && roots,"native root startup captures inaccessible data and staging siblings",err);
-		StartupRecordWriter startup;
-		err = StartupRecordWriter::launch(parent.c_str(), "bootstrap-store",
-			id.writerUid,id.writerGid,id.guestUid,id.guestGid,fresh,startup);
-		require(!err && startup.pending(), "actual root startup launched isolated writer", err);
-		require(StartupRecordWriter::launch(parent.c_str(), "bootstrap-store",
-			id.writerUid,id.writerGid,id.guestUid,id.guestGid,fresh,startup) == -EBUSY,
-			"startup cannot replace a pending writer");
+		StartupWritableSession startup;
+		auto prepare = [&] {
+			StartupWritableSession::Plan plan{writableVolume(), writableSeed()};
+			if (!fresh) plan.inventory = StartupWritableSession::Resume{"","file","alias"};
+			return startup.prepare((parent+"/private-data").c_str(),parent.c_str(),"bootstrap-store",
+				id.writerUid,id.writerGid,id.guestUid,id.guestGid,std::move(plan));
+		};
+		int err = prepare();
+		require(!err && startup.pending(), "root captured private siblings and launched isolated writer",err);
+		require(prepare() == -EBUSY, "startup cannot replace a pending writer");
 		require(fcntl(high.fd(), F_GETFD) >= 0, "writer isolation never closes parent descriptor");
 		drop(id.guestUid,id.guestGid);
-		std::unique_ptr<WriterChannel> channel;
-		err = startup.take(channel);
-		require(!err && channel && !startup.pending(), "same permanently dropped parent consumes startup writer",err);
-		std::unique_ptr<WriterChannel> repeated;
-		require(startup.take(repeated) == -ENOENT && !repeated, "startup writer handoff is single-use");
-		joinAuthority(parent,id,fresh,std::move(channel),std::move(roots));
+		joinAuthority(parent,id,fresh,{},&startup);
+		FilesystemAuthority repeated;
+		require(!startup.pending() && repeated.joinStartupWritable(std::move(startup)) == -ENOENT, "startup join is single-use");
 		int status=0;
 		require(waitpid(-1,&status,0)>0 && WIFEXITED(status) && WEXITSTATUS(status)==0,
 			"startup writer exits with its clean authority",status);
@@ -271,12 +274,18 @@ static void nativeStartupRefusals(const std::string& parent, const WriterIdentit
 	require(StartupRecordWriter::launch(parent.c_str(),"missing-store",
 		id.writerUid,id.writerGid,id.guestUid,id.guestGid,true,startup)<0 && !startup.pending(),
 		"native startup fails closed when writer store cannot be opened");
-	int err=StartupRecordWriter::launch(parent.c_str(),"bootstrap-refusal",
-		id.writerUid,id.writerGid,id.guestUid,id.guestGid,true,startup);
-	require(!err && startup.pending(),"native startup prepares a writer before drop",err);
-	std::unique_ptr<WriterChannel> channel;
-	require(startup.take(channel)==-EPERM && !channel && !startup.pending(),
-		"root parent cannot adopt writer before permanent ordinary drop");
+	StartupWritableSession session;
+	require(session.prepare((parent+"/private-data").c_str(),parent.c_str(),"bootstrap-refusal",
+		id.writerUid,id.writerGid,id.guestUid,id.guestGid,{writableVolume(),StartupWritableSession::Resume{}})==-EINVAL
+		&& !session.pending(), "empty resume inventory cannot start a writer");
+	int err=session.prepare((parent+"/private-data").c_str(),parent.c_str(),"bootstrap-refusal",
+		id.writerUid,id.writerGid,id.guestUid,id.guestGid,{writableVolume(),writableSeed()});
+	require(!err && session.pending(),"native startup prepares a writer before drop",err);
+	FilesystemAuthority rejectedAuthority;
+	require(rejectedAuthority.joinStartupWritable(std::move(session))==-EPERM && !session.pending() &&
+		rejectedAuthority.state()==ComponentState::Closed &&
+		rejectedAuthority.joinStartupWritable(std::move(session))==-ENOENT,
+		"root parent cannot adopt or retry writer before permanent ordinary drop");
 	int status=0;
 	require(waitpid(-1,&status,0)>0 && WIFEXITED(status) && WEXITSTATUS(status)==0,
 		"refused adoption retires writer without mutation",status);
