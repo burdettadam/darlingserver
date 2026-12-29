@@ -11,6 +11,20 @@ int PathContext::create(FilesystemAuthority authority, PathContext& output) {
 	output = std::move(candidate); return 0;
 }
 
+int PathContext::startupStatus() const {
+	// Each status call takes just its own volume lock. Do not cache the
+	// result across child readiness or subsequent process attachments.
+	auto check = [](FilesystemAuthority authority, const RecordedReference& root) {
+		RecordedStatus status;
+		if (int error = authority.status(root, status)) return error;
+		return status.metadata.kind == Records::Kind::Directory ? 0 : -ESTALE;
+	};
+	if (int error = check(_authority, _root)) return error;
+	for (auto mount = _mounts.get(); mount; mount = mount->next.get())
+		if (int error = check(mount->authority, mount->root)) return error;
+	return 0;
+}
+
 const PathContext::Mount* PathContext::mountedAt(const RecordedReference& directory) const noexcept {
 	for (auto m = _mounts.get(); m; m = m->next.get())
 		if (m->covered.sameObject(directory)) return m;

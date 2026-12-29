@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/filesystem-writer-channel.hpp>
-#include <darlingserver/process-lifetime.hpp>
+#include <darlingserver/supervisor-channel.hpp>
 #include <darlingserver/protected-installation.hpp>
 #include <array>
 #include <cerrno>
@@ -187,11 +187,18 @@ int WriterChannel::adopt(FD endpoint, FD peerLifetime, const WriterPeer& peer, W
 	candidate._peerLifetime = std::move(peerLifetime);
 	output = std::move(candidate); return 0;
 }
+// Check the original peer without sending a record operation or consuming
+// a response. A disconnected writer cannot support a cached ownership read.
+int WriterChannel::status() const {
+	if (_self != getpid() || _socket.fd() < 0) return -EPERM;
+	if (int error = confined()) return error;
+	if (int error = processLifetimeStatus(_peerLifetime.fd())) return error;
+	return SupervisorTransport::channelShutdownStatus(_socket.fd());
+}
 int WriterChannel::exchange(uint32_t operation, const Snapshot* input, Snapshot* output) {
 	_renamed = false;
-	if (_self != getpid() || _socket.fd() < 0) return -EPERM;
 	auto retire = [&](int error) { _socket = FD(); return error; };
-	if (int error = confined()) return retire(error);
+	if (int error = status()) return retire(error);
 	if (_serial == std::numeric_limits<uint64_t>::max()) return retire(-EOVERFLOW);
 	Frame request; request.operation = operation; request.serial = ++_serial;
 	FD body;

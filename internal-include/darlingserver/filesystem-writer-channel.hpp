@@ -36,6 +36,7 @@ public:
 	// readiness checks; no guest-facing request can set it.
 	static int serve(FD endpoint, FD peerLifetime, const WriterPeer& peer, ProtectedWriterStore& store,
 		bool fresh, FD* startupReady = nullptr);
+	int status() const override;
 	int read(Snapshot& output) override;
 	int publish(const Snapshot& snapshot) override;
 	bool publicationRenamed() const noexcept override { return _renamed; }

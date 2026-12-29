@@ -64,7 +64,7 @@ static void waitChild(pid_t pid, int expected) {
 }
 // A real protected writer is mounted on an empty read-only fixture.
 // Reopen both stores in the next server, then check the same routes again.
-static void checkMountedWriter(const std::string& parent, FilesystemAuthority writer, bool fresh) {
+static void checkMountedWriter(const std::string& parent, FilesystemAuthority writer, bool fresh, int disconnect) {
 	auto openDirectory = [&](const char* name) {
 		return FD(open((parent + name).c_str(), O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC));
 	};
@@ -83,6 +83,20 @@ static void checkMountedWriter(const std::string& parent, FilesystemAuthority wr
 		RecordedReference point, held;
 		require(!PathContext::create(lower, context) && !lower.lookup(context.root(), "private", ordinary, point)
 			&& !context.withWritableMount(point, writer, context), "mount protected writer at retained image directory");
+		require(!context.startupStatus(), "mounted writer ready before child release");
+		if (disconnect >= 0) {
+			require(!shutdown(disconnect, SHUT_RDWR), "disconnect isolated record writer");
+			error = context.startupStatus();
+			require((error == -EPIPE || error == -ESRCH) && writer.state() == ComponentState::Poisoned &&
+				context.startupStatus() == -EUCLEAN, "lost writer prevents startup with cached ownership", error);
+			RecordedStatus base;
+			require(!lower.status(context.root(), base) && base.metadata.kind == Kind::Directory,
+				"writer loss leaves the separate image authority valid");
+			context = {};
+			point.reset();
+			require(!lower.close(), "independent image closes after writer loss");
+			return;
+		}
 		PathResolver resolver(context);
 		constexpr auto follow = PathFinalSymlink::Follow;
 		require(!resolver.open("/private/alias", ordinary, DataAccess::Read, follow, held),
@@ -117,7 +131,7 @@ static StartupWritableSession::Seed writableSeed() {
 		{"file",{Kind::Regular,0,0,0644,1}},{"alias",{Kind::Regular,0,0,0644,1}}};
 }
 static void joinAuthority(const std::string& parent, const WriterIdentity& id, bool fresh,
-	std::unique_ptr<WriterChannel> channel, StartupWritableSession* startup = nullptr) {
+	std::unique_ptr<WriterChannel> channel, StartupWritableSession* startup = nullptr, int disconnect = -1) {
 	FD data,stage;
 	WritableObjectPins pins;
 	if (startup) {
@@ -150,8 +164,9 @@ static void joinAuthority(const std::string& parent, const WriterIdentity& id, b
 	require(!authority.status(file,first) && !authority.status(alias,second) &&
 		first.key==second.key && first.logicalLinks==2 && first.writableFileNumber==second.writableFileNumber &&
 		first.metadata.uid==(fresh?0u:501u),"exact hard-link ownership is shared and resumed");
-	if (startup) {
-		checkMountedWriter(parent, authority, fresh);
+	if (startup || disconnect >= 0) {
+		checkMountedWriter(parent, authority, fresh, disconnect);
+		if (disconnect >= 0) return;
 	} else if (fresh) {
 		require(authority.chown(file,ordinary,501,501)==-EPERM,"ordinary guest ownership change refuses before storage publication");
 		require(!authority.chown(file,root,501,501),"authorized record chown uses protected backend");
@@ -165,7 +180,7 @@ static void joinAuthority(const std::string& parent, const WriterIdentity& id, b
 	err=authority.close();
 	require(!err && authority.closeStatus()==CloseStatus::Confirmed,"protected backend commits clean orderly authority close",err);
 }
-static void session(const std::string& parent, const WriterIdentity& id, bool fresh, bool authorityMode=false) {
+static void session(const std::string& parent, const WriterIdentity& id, bool fresh, bool authorityMode=false, bool disconnect=false) {
 	FD authority, writer;
 	require(WriterChannel::pair(authority,writer)==0, "private credential-enabled socketpair");
 	int sockets[2]; require(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets)==0, "private bootstrap socketpair");
@@ -181,7 +196,12 @@ static void session(const std::string& parent, const WriterIdentity& id, bool fr
 		require(err!=0,"wrong native PID cannot adopt retained writer pidfd",err);
 		err = WriterChannel::adopt(std::move(authority),std::move(writerLife),{writerPid,id.writerUid,id.writerGid},*channel);
 		require(!err,"authority adopts exact root-pinned writer",err);
-		if (authorityMode) { inherited=FD(); joinAuthority(parent,id,fresh,std::move(channel)); _exit(0); }
+		if (authorityMode) {
+			if (!disconnect) inherited=FD();
+			else require(inherited.fd() >= 0, "retain local shutdown endpoint");
+			joinAuthority(parent,id,fresh,std::move(channel),nullptr,inherited.fd());
+			_exit(0);
+		}
 		Snapshot s;
 		err=channel->read(s);
 		require(fresh ? err==-ENOENT : !err && s.sequence==1 && s.records.front().metadata.uid==0,
@@ -307,6 +327,8 @@ int main(int argc, char** argv) {
 	nativeStartupRefusals(argv[1],id);
 	nativeStartupSession(argv[1],id,true);
 	nativeStartupSession(argv[1],id,false);
+	// Only after both clean restarts, interrupt the disposable authority store.
+	session(argv[1],id,false,true,true);
 	// Validate final persistent value through a new independently confined
 	// writer, not by reading the private record bytes as native root.
 	pid_t child=fork(); require(child>=0,"fork verification writer");

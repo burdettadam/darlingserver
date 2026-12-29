@@ -134,11 +134,7 @@ int StartupFilesystem::status() const {
 		const Filesystem::ProtectedGeneration* captured = nullptr;
 		return _protectedGeneration.get(captured);
 	}
-	auto authority = _composefsAuthority;
-	Filesystem::RecordedStatus root;
-	int error = authority.status(_composefsContext.root(), root);
-	if (error) return error;
-	return root.metadata.kind == Filesystem::Records::Kind::Directory ? 0 : -ESTALE;
+	return _composefsContext.startupStatus();
 }
 
 int StartupFilesystem::selectForProcess(Filesystem::PathContext& output) const {

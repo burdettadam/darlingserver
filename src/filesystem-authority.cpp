@@ -222,6 +222,9 @@ struct AuthorityState : std::enable_shared_from_this<AuthorityState> {
 	FD rootDirectory, stagingDirectory;
 	std::function<int(int,int)> privateRootProof;
 	int checkPrivateRoots() const {
+		if (protectedWriter) {
+			if (int error = protectedWriter->status()) return error;
+		}
 		return privateRootProof ? privateRootProof(rootDirectory.fd(), stagingDirectory.fd()) : 0;
 	}
 	uint64_t mountId = 0;

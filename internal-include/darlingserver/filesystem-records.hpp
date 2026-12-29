@@ -114,6 +114,7 @@ public:
 class Backend {
 public:
 	virtual ~Backend() = default;
+	virtual int status() const = 0;
 	virtual int read(Snapshot&) = 0;
 	virtual int publish(const Snapshot&) = 0;
 	virtual int fault(FaultPoint) const noexcept = 0;
@@ -148,6 +149,7 @@ public:
 	Store(const Store&) = delete;
 	Store& operator=(const Store&) = delete;
 	static int openAt(int borrowedDirectory, bool fresh, std::shared_ptr<Faults> faults, Store& output);
+	int status() const override { return directoryStatus(); }
 	int read(Snapshot& output) override;
 	int publish(const Snapshot& snapshot) override;
 	int fault(FaultPoint point) const noexcept override;

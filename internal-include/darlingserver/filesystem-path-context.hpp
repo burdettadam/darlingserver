@@ -24,6 +24,8 @@ class PathContext {
 	friend class ProcessState;
 public:
 	PathContext() = default;
+	// Revalidate every retained authority before publishing the startup view.
+	int startupStatus() const;
 	static int create(FilesystemAuthority authority, PathContext& output);
 	int withWritableMount(const RecordedReference& covered, FilesystemAuthority writable, PathContext& output) const;
 	FilesystemAuthority authorityFor(const RecordedReference& object) const noexcept;
