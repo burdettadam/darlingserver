@@ -29,17 +29,22 @@ if(DSERVER_BUILD_SUPERVISOR_SERVICE)
 	if(NOT CMAKE_C_COMPILER_LOADED)
 		enable_language(C)
 	endif()
-	add_executable(darling-exec-supervisor ${CMAKE_CURRENT_LIST_DIR}/../src/supervisor-service.cpp
+	# Installation verification has no event loop, socket or launch policy.
+	add_library(dserver_supervisor_installation OBJECT
+		${CMAKE_CURRENT_LIST_DIR}/../src/supervisor-installation.cpp
 		"${DSERVER_MLDR_SOURCE_DIR}/initial_image.c"
 		${CMAKE_CURRENT_LIST_DIR}/../src/filesystem-object.cpp
 		${CMAKE_CURRENT_LIST_DIR}/../src/readable-object.cpp
 		${CMAKE_CURRENT_LIST_DIR}/../src/startup-composefs-selection.cpp)
-	if(NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
-		target_include_directories(darling-exec-supervisor PRIVATE ${OPENSSL_INCLUDE_DIR})
-	endif()
-	target_include_directories(darling-exec-supervisor PRIVATE ${DSERVER_SYSTEMD_INCLUDE_DIR}
-		"${DSERVER_MLDR_SOURCE_DIR}")
-	target_link_libraries(darling-exec-supervisor PRIVATE dserver_external_supervisor ${DSERVER_SYSTEMD_LIBRARY} ${OPENSSL_CRYPTO_LIBRARY})
+	target_compile_features(dserver_supervisor_installation PRIVATE cxx_std_17)
+	target_include_directories(dserver_supervisor_installation PRIVATE
+		${CMAKE_CURRENT_LIST_DIR}/../internal-include ${CMAKE_CURRENT_LIST_DIR}/../include
+		"${CMAKE_CURRENT_BINARY_DIR}/internal-include" "${DSERVER_MLDR_SOURCE_DIR}")
+	target_link_libraries(dserver_supervisor_installation PUBLIC OpenSSL::Crypto)
+	add_executable(darling-exec-supervisor ${CMAKE_CURRENT_LIST_DIR}/../src/supervisor-service.cpp)
+	target_include_directories(darling-exec-supervisor PRIVATE ${DSERVER_SYSTEMD_INCLUDE_DIR})
+	target_link_libraries(darling-exec-supervisor PRIVATE dserver_supervisor_installation
+		dserver_external_supervisor ${DSERVER_SYSTEMD_LIBRARY})
 
 	# The unit and the listener both use fixed native /usr paths. Stage with
 	# DESTDIR so the installed paths still match. Installation never starts it.
