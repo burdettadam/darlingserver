@@ -337,9 +337,16 @@ int ExternalSupervisor::LaunchAuthority::begin(SupervisorTransport::RequestLifet
 		: requester.status();
 	if (error) return error;
 	Attempt inputs;
-	const auto deadline = NativeWorkContext::Clock::now() + SupervisorTransport::timeout;
+	// An empty nonblocking read must not renew the request's budget.
+	const auto deadline = requester.retainedAt() + SupervisorTransport::timeout;
 	inputs.deadline = limit < deadline ? limit : deadline;
 	if (NativeWorkContext::Clock::now() >= inputs.deadline) return -ETIMEDOUT;
+	if (_selection->initialImage) {
+		// The start request travels on the independent ordinary channel.
+		// The enrollment listener never accepts a command or selects a peer.
+		if (int result = requester.receiveOrdinaryMarker(SupervisorTransport::RequestLifetime::startMarker))
+			return result;
+	}
 	if (int result = copyLaunchDescriptor(_selection->caller, inputs.callerImage)) return result;
 	if (int result = copyLaunchDescriptor(_selection->server, inputs.serverImage)) return result;
 	if (_selection->loader.fd() >= 0 || _selection->initialImage)

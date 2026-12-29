@@ -62,6 +62,21 @@ clean shutdown and fresh startup. A test wrapper, a previously running prefix or
 policy response cannot establish this result. Restricted execution and
 unchanged sudo authentication require separate guest qualification.
 
+### Ordinary request evidence
+
+For an initial-image launch, retain one ordinary requester per dedicated
+connection. Enable SO_PASSCRED before listening. Keep the same retained
+request across nonblocking reads so the original deadline and single-use
+state survive. The connector must send one byte (\`S\`) with no descriptors.
+The receiver compares the kernel sender with the pinned connector and
+checks its ordinary IDs before and after receipt. Discard the connection
+after a terminal error or a completed attempt. Never retain it again for
+another start. The private policy fixture uses a different marker (\`R\`).
+
+This check establishes who sent the request. It cannot grant host approval
+or replace the independent installation and lifecycle checks. The installed
+service exposes no ordinary start endpoint yet.
+
 ## Local SOCK_SEQPACKET protocol
 
 1. The launcher sends one native-endian 40-byte Enrollment packet containing

@@ -3,11 +3,12 @@
 #include <darlingserver/native-work.hpp>
 #include <darlingserver/native-pidfd.hpp>
 #include <darlingserver/supervisor-channel.hpp>
+#include <atomic>
 #include <memory>
 
 namespace DarlingServer::SupervisorTransport {
 
-// Cancellation evidence only. Neither a live connection nor a live peer
+// A lifetime pin alone is cancellation evidence. Neither a connection nor a live peer
 // establishes request authorship, installation ownership or authorization.
 class RequestLifetime {
 public:
@@ -17,6 +18,11 @@ private:
 		FD channel, peer;
 		ucred expected;
 		Check check;
+		const NativeWorkContext::Clock::time_point retained = NativeWorkContext::Clock::now();
+		mutable std::atomic_flag consumed = ATOMIC_FLAG_INIT;
+
+		Pins(FD socket, FD process, ucred sender, Check mode)
+			: channel(std::move(socket)), peer(std::move(process)), expected(sender), check(mode) {}
 
 		int live() const noexcept {
 			if (int error = channelShutdownStatus(channel.fd())) return error;
@@ -44,14 +50,18 @@ public:
 		if (socket.fd() < 0) return -errno;
 		FD process;
 		if (int error = pinExpectedChannelPeer(socket.fd(), expected, process)) return error;
-		Pins candidate{std::move(socket), std::move(process), expected, check};
-		if (int error = candidate.status()) return error;
 		try {
-			pins = std::make_shared<Pins>(std::move(candidate));
+			auto candidate = std::make_shared<Pins>(std::move(socket), std::move(process), expected, check);
+			if (int error = candidate->status()) return error;
+			pins = std::move(candidate);
 		} catch (const std::bad_alloc&) {
 			return -ENOMEM;
 		}
 		return 0;
+	}
+
+	NativeWorkContext::Clock::time_point retainedAt() const noexcept {
+		return pins ? pins->retained : NativeWorkContext::Clock::time_point{};
 	}
 
 	int channel() const noexcept { return pins ? pins->channel.fd() : -1; }
@@ -67,6 +77,25 @@ public:
 		if (!pins) return -ENODATA;
 		if (pins->check != Check::OrdinaryIds ||
 			pins->expected.uid != uid || pins->expected.gid != gid) return -EPERM;
+		return pins->status();
+	}
+
+	// One dedicated connector per request. Match the message author to the
+	// live ordinary peer, including after receiving the packet. A marker
+	// conveys intent only, never a command, an image, credentials or a grant.
+	static constexpr char startMarker = 'S';
+	int receiveOrdinaryMarker(char expected) const {
+		if (!pins) return -ENODATA;
+		if (pins->check != Check::OrdinaryIds) return -EPERM;
+		if (int error = pins->status()) return error;
+		if (pins->consumed.test_and_set()) return -EALREADY;
+		char marker = 0;
+		std::array<FD, 1> none;
+		const int result = receiveSupervisorPacketN(channel(), pins->expected, &marker, sizeof(marker), 0, none);
+		// Only a non-consuming read may be retried on this retained request.
+		if (result == -EAGAIN || result == -EINTR) pins->consumed.clear();
+		if (result) return result;
+		if (marker != expected) return -EPROTO;
 		return pins->status();
 	}
 
