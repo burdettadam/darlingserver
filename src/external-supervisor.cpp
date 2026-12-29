@@ -465,6 +465,9 @@ int ExternalSupervisor::LaunchAuthority::enroll(
 		session.reset();
 		return error;
 	}
+	// Only unsuccessful attempts are retryable. An established session
+	// retires its endpoint so even a new connection is refused.
+	_listener = {};
 	return 0;
 } catch (const std::bad_alloc&) {
 	// The deadline context can throw while being copied or checked, even

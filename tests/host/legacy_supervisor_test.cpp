@@ -150,7 +150,8 @@ int main(int argc, char** argv) {
 		check(!pending.enroll(session));
 		check(session && !pending);
 		check(pending.enroll(session) == -EBUSY);
-		check(!pending.hasInputs() && pending.listener() == watched && pending.bind(processes()) == -EALREADY);
+		check(!pending.hasInputs() && pending.listener() == -1 && pending.bind(processes()) == -EALREADY);
+		check(issue() == -EBADF);
 		auto receive = [](int fd, char expected) {
 			pollfd event{fd, POLLIN, 0};
 			char byte;
@@ -158,11 +159,16 @@ int main(int argc, char** argv) {
 		};
 		receive(session->initial(), 'i');
 		receive(session->replacement(), 'r');
-		check(!issue());
-		check(!pending.retainCaller(caller, pin(caller)));
-		check(!pending.bind(processes()));
-		check(pending.enroll(session) == -EBUSY && pending);
+		check(!unlinkat(directory.fd(), SupervisorEndpoint::socketName, 0));
+		check(!SupervisorEndpoint::listenAt(directory.fd(), getgid(), listener));
+		const int next = listener.fd();
+		ExternalSupervisor::LaunchAuthority stopped(std::move(listener));
+		check(!stopped.begin({{1}, getuid(), getgid(), image(), image(), {}, {}}));
+		check(!stopped.retainCaller(caller, pin(caller)));
+		check(!stopped.bind(processes()));
+		check(stopped.enroll(session) == -EBUSY && stopped);
 		session.reset();
+		check(pending.enroll(session) == -EALREADY);
 		// The CLI stays alive while the waiting child exits without a new
 		// connection. Its pidfd must interrupt the otherwise idle listener.
 		auto exitPin = pin(record.child);
@@ -170,15 +176,15 @@ int main(int argc, char** argv) {
 		pollfd exited{exitPin.fd(), POLLIN, 0};
 		check(poll(&exited, 1, 2000) == 1 && (exited.revents & POLLIN));
 		auto limit = NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(1));
-		check(pending.enroll(session, limit) == -ESRCH);
-		check(pending.enroll(session) == -EALREADY);
-		check(!pending && !session);
-		check(!pending.hasInputs() && pending.listener() == watched);
+		check(stopped.enroll(session, limit) == -ESRCH);
+		check(stopped.enroll(session) == -EALREADY);
+		check(!stopped && !session);
+		check(!stopped.hasInputs() && stopped.listener() == next);
 		FD node(openat(directory.fd(), SupervisorEndpoint::socketName, O_PATH | O_NOFOLLOW | O_CLOEXEC));
 		FD unsolicited;
 		check(!SupervisorEndpoint::connectPinned(node.fd(), unsolicited));
-		check(pending.rejectUnregistered(node.fd()) == -EBADF);
-		check(!pending.rejectUnregistered(watched));
+		check(stopped.rejectUnregistered(node.fd()) == -EBADF);
+		check(!stopped.rejectUnregistered(next));
 		check(!unlinkat(directory.fd(), SupervisorEndpoint::socketName, 0) && !rmdir(path));
 		close(release[1]);
 		reap(caller);
