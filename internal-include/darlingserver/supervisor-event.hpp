@@ -11,14 +11,39 @@ class ListenerWatch final {
 	ExternalSupervisor::LaunchAuthority& owner;
 	sd_event_source* source = nullptr;
 
-	static int reject(sd_event_source* source, int listener, uint32_t events, void* userdata) {
-		auto& launch = *static_cast<ExternalSupervisor::LaunchAuthority*>(userdata);
-		int result = events & (EPOLLERR | EPOLLHUP) ? -EPIPE : launch.rejectUnregistered(listener);
+	// Only the service can supply a destination. A readable socket never
+	// creates a launch record or supplies its process pins.
+	std::optional<ExternalSupervisor>& destination;
+	std::optional<int> completed;
+
+	static int dispatch(sd_event_source* source, int listener, uint32_t events, void* userdata) {
+		auto& watch = *static_cast<ListenerWatch*>(userdata);
+		auto* event = sd_event_source_get_event(source);
+		if (events & (EPOLLERR | EPOLLHUP) || listener != watch.owner.listener())
+			return sd_event_exit(event, 1);
+		if (watch.owner) {
+			// A bound record still needs the ordinary enrollment checks.
+			// Success retires source. Never use it after this call.
+			if (watch.completed || watch.destination) return sd_event_exit(event, 1);
+			watch.completed = watch.enroll(watch.destination);
+			// A failure before consuming the record cannot be retried
+			// by redispatching the same readable socket.
+			return watch.owner ? sd_event_exit(event, 1) : 0;
+		}
+		int result = watch.owner.rejectUnregistered(listener);
 		if (!result || result == -EAGAIN || result == -EINTR) return 0;
-		return sd_event_exit(sd_event_source_get_event(source), 1);
+		return sd_event_exit(event, 1);
 	}
 public:
-	explicit ListenerWatch(ExternalSupervisor::LaunchAuthority& launch) : owner(launch) {}
+	ListenerWatch(ExternalSupervisor::LaunchAuthority& launch, std::optional<ExternalSupervisor>& session)
+		: owner(launch), destination(session) {}
+
+	// The event owner must collect a failed attempt before binding a retry.
+	std::optional<int> takeResult() {
+		auto result = completed;
+		completed.reset();
+		return result;
+	}
 	ListenerWatch(const ListenerWatch&) = delete;
 	ListenerWatch& operator=(const ListenerWatch&) = delete;
 	~ListenerWatch() { sd_event_source_disable_unref(source); }
@@ -27,12 +52,13 @@ public:
 		if (source) return -EBUSY;
 		if (!event) return -EINVAL;
 		if (owner.listener() < 0) return -EBADF;
-		return sd_event_add_io(event, &source, owner.listener(), EPOLLIN, reject, &owner);
+		return sd_event_add_io(event, &source, owner.listener(), EPOLLIN, dispatch, this);
 	}
 
 	// A previously bound launch is the only consumer during enrollment.
 	// Remove the socket from polling before the owner can close it.
 	int enroll(std::optional<ExternalSupervisor>& session, const NativeWorkContext& context = {}) {
+		if (completed || &destination != &session) return -EBUSY;
 		if (!source) return -ENODATA;
 		if (session) return -EBUSY;
 		if (!owner) return -ENODATA;

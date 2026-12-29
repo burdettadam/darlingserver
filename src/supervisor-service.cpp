@@ -38,8 +38,9 @@ int serve() {
 	// the event loop so no registered source outlives its native owner.
 	result = sd_event_set_signal_exit(event, 1);
 	if (result < 0) return result;
-	SupervisorEvent::ListenerWatch refusals(owner);
-	result = refusals.attach(event);
+	std::optional<ExternalSupervisor> session;
+	SupervisorEvent::ListenerWatch enrollment(owner, session);
+	result = enrollment.attach(event);
 	if (result < 0) return result;
 	result = sd_notify(1, "READY=1");
 	if (result <= 0) return -ENOTCONN;

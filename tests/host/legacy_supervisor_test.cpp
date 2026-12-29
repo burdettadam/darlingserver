@@ -109,7 +109,7 @@ int main(int argc, char** argv) {
 #ifdef DSERVER_TEST_SUPERVISOR_EVENT
 		sd_event* event = nullptr;
 		check(sd_event_new(&event) >= 0);
-		SupervisorEvent::ListenerWatch enrollment(pending);
+		SupervisorEvent::ListenerWatch enrollment(pending, session);
 		check(!enrollment.attach(event));
 		check(enrollment.attach(event) == -EBUSY);
 		check(enrollment.enroll(session) == -ENODATA);
@@ -163,7 +163,11 @@ int main(int argc, char** argv) {
 		check(!pending.bind(processes()));
 		check(!shutdown(client.fd(), SHUT_WR));
 		// No per-call context: the launch itself must retain cancellation.
-		check(enrollment.enroll(session) == -ECANCELED);
+		check(!enrollment.takeResult());
+		check(sd_event_run(event, 1000000) > 0);
+		check(enrollment.enroll(session) == -EBUSY);
+		check(enrollment.takeResult() == -ECANCELED);
+		check(!enrollment.takeResult());
 		check(!session && !pending && !pending.hasInputs() && pending.listener() == watched);
 		check(pending.enroll(session) == -EALREADY);
 #endif
@@ -205,9 +209,15 @@ int main(int argc, char** argv) {
 		check(!pending.bind(processes()) && pending);
 		check(pending.bind(processes(true)) == -EALREADY);
 		check(pending.rejectUnregistered(pending.listener()) == -EBUSY);
-		check(!enrollment.enroll(session));
 #ifdef DSERVER_TEST_SUPERVISOR_EVENT
+		std::optional<ExternalSupervisor> other;
+		check(enrollment.enroll(other) == -EBUSY && !other && pending);
+		check(sd_event_run(event, 1000000) > 0);
+		check(enrollment.takeResult() == 0);
+		check(!enrollment.takeResult());
 		check(enrollment.attach(event) == -EBADF);
+#else
+		check(!enrollment.enroll(session));
 #endif
 		check(session && !pending);
 		check(pending.enroll(session) == -EBUSY);
@@ -232,7 +242,7 @@ int main(int argc, char** argv) {
 		sigaddset(&signals, SIGCHLD);
 		check(!sigprocmask(SIG_BLOCK, &signals, nullptr));
 		sd_event_source* watch = nullptr;
-		SupervisorEvent::ListenerWatch retry(stopped);
+		SupervisorEvent::ListenerWatch retry(stopped, session);
 		check(!retry.attach(event));
 		auto callerExited = [](sd_event_source* source, const siginfo_t* info, void* data) {
 			check(info->si_pid == *static_cast<pid_t*>(data));
@@ -277,6 +287,7 @@ int main(int argc, char** argv) {
 		check(sd_event_run(event, 1000000) > 0);
 		char byte;
 		check(recv(peer.fd(), &byte, 1, MSG_DONTWAIT) == 0);
+		check(!retry.takeResult() && !session);
 #endif
 		check(!unlinkat(directory.fd(), SupervisorEndpoint::socketName, 0) && !rmdir(path));
 		close(release[1]);
