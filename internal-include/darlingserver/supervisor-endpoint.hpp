@@ -49,7 +49,12 @@ inline int listenerStatus(int listener) {
 	return 0;
 }
 
+enum class Purpose { Enrollment, Start };
 inline constexpr char socketName[] = "exec-supervisor.sock";
+
+inline constexpr const char* nameFor(Purpose purpose) {
+	return purpose == Purpose::Start ? "start.sock" : socketName;
+}
 
 // Both peers resolve the same fixed native path. /run may be a mount.
 inline int runtimeDirectory(FD& output) {
@@ -83,13 +88,21 @@ struct NativeConnection {
 	struct ucred peer{};
 };
 
-inline int connectNative(pid_t child, NativeConnection& output) {
+inline int connectEndpoint(Purpose purpose, pid_t child, NativeConnection& output) {
 	if (output.node.fd() >= 0 || output.control.fd() >= 0) return -EBUSY;
-	if (child <= 0 || child == getpid()) return -EINVAL;
+	if (purpose == Purpose::Enrollment && (child <= 0 || child == getpid())) return -EINVAL;
 	FD parent;
 	if (int error = runtimeDirectory(parent)) return error;
-	int node = NativePath::beneath(parent.fd(), socketName, O_PATH, false);
-	if (node < 0) return node;
+	// Ordinary systemd sessions can filter openat2. As in runtimeDirectory,
+	// the start leaf is one fixed component and fstat rejects link inodes.
+	int node;
+	if (purpose == Purpose::Start) {
+		node = openat(parent.fd(), nameFor(purpose), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+		if (node < 0) return -errno;
+	} else {
+		node = NativePath::beneath(parent.fd(), socketName, O_PATH, false);
+		if (node < 0) return node;
+	}
 	NativeConnection candidate;
 	candidate.node = FD(node);
 	struct stat info{};
@@ -104,6 +117,14 @@ inline int connectNative(pid_t child, NativeConnection& output) {
 	return 0;
 }
 
+inline int connectNative(pid_t child, NativeConnection& output) {
+	return connectEndpoint(Purpose::Enrollment, child, output);
+}
+
+inline int connectStart(NativeConnection& output) {
+	return connectEndpoint(Purpose::Start, 0, output);
+}
+
 // Readiness alone conveys no identity. The service must still supply an
 // independent launch record to acceptEnrollment.
 int listenNative(gid_t group, FD& output);
@@ -112,7 +133,7 @@ int waitPending(int listener, int callerPin, NativeWorkContext::Clock::time_poin
 
 // The service supplies its pinned native runtime directory and the group
 // allowed to connect. Never replace an existing node or change process umask.
-inline int listenAt(int directory, gid_t group, FD& output) {
+inline int listenAt(int directory, gid_t group, FD& output, Purpose purpose = Purpose::Enrollment) {
 	if (output.fd() >= 0) return -EBUSY;
 	if (group == static_cast<gid_t>(-1)) return -EINVAL;
 	struct stat info{};
@@ -123,7 +144,7 @@ inline int listenAt(int directory, gid_t group, FD& output) {
 	sockaddr_un address{};
 	address.sun_family = AF_UNIX;
 	int length = std::snprintf(address.sun_path, sizeof(address.sun_path),
-		"/proc/self/fd/%d/%s", directory, socketName);
+		"/proc/self/fd/%d/%s", directory, nameFor(purpose));
 	if (length <= 0 || static_cast<size_t>(length) >= sizeof(address.sun_path)) return -EOVERFLOW;
 	FD listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
 	if (listener.fd() < 0) return -errno;
@@ -134,7 +155,7 @@ inline int listenAt(int directory, gid_t group, FD& output) {
 	// access private until the owner and group have been established.
 	if (fchmod(listener.fd(), 0600)) return -errno;
 	if (bind(listener.fd(), reinterpret_cast<const sockaddr*>(&address), sizeof(address))) return -errno;
-	FD node(openat(directory, socketName, O_PATH | O_NOFOLLOW | O_CLOEXEC));
+	FD node(openat(directory, nameFor(purpose), O_PATH | O_NOFOLLOW | O_CLOEXEC));
 	if (node.fd() < 0) return -errno;
 	if (fstat(node.fd(), &info)) return -errno;
 	if (!S_ISSOCK(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 0077)) return -EPERM;

@@ -87,3 +87,13 @@ and filesystem IDs with the ordinary fixture's expected IDs around each
 policy call and checks the observed real IDs against the verified installation.
 Missing or inconsistent evidence fails the control. These
 snapshots cannot establish uninterrupted identity between observations.
+
+For the unwrapped non-set-ID launcher, run the start check after the
+observer checks that require an absent runtime directory. In the same
+test unit that holds the installation credential, use a root-owned
+runtime directory and `SupervisorEndpoint::listenAt` with `Purpose::Start`.
+Pass the readable connection to `check_start_refusals`. This requires
+the real start marker and the same two policy refusals as the wrapped
+control. A join-only shell followed by an ordinary cold shell must
+produce exactly one connection, two failing exits and no prefix.
+The installed service has no start listener or launch grant yet.

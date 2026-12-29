@@ -8,13 +8,13 @@
 using namespace DarlingServer;
 
 // Zero means that both refusals were observed. There is no launch path.
-extern "C" int check_peer_refusals(int channel) {
+static int checkRefusals(int channel, char marker) {
 	ucred peer{};
 	if (int error = readChannelPeer(channel, peer)) return error;
 	if (peer.uid != 1000 || peer.gid != 1000) return -EPERM;
 	SupervisorTransport::RequestLifetime request;
 	if (int error = request.retain(channel, peer, SupervisorTransport::RequestLifetime::Check::OrdinaryIds)) return error;
-	if (int error = request.receiveOrdinaryMarker('R')) return error;
+	if (int error = request.receiveOrdinaryMarker(marker)) return error;
 	std::unique_ptr<const SupervisorSelection> installation;
 	if (int error = loadSupervisorInstallation(installation)) return error;
 	// Both the verified selection and the pinned connector IDs are immutable.
@@ -36,4 +36,12 @@ extern "C" int check_peer_refusals(int channel) {
 	if (int error = check("org.darlinghq.fixture.no", DENIED)) return error;
 	if (int error = check("org.darlinghq.fixture.auth_admin", CHALLENGE)) return error;
 	return request.status();
+}
+
+extern "C" int check_peer_refusals(int channel) {
+	return checkRefusals(channel, 'R');
+}
+
+extern "C" int check_start_refusals(int channel) {
+	return checkRefusals(channel, SupervisorTransport::RequestLifetime::startMarker);
 }
