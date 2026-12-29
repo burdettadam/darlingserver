@@ -318,8 +318,16 @@ int ExternalSupervisor::sendReply(int fd, const NativeWorkContext& budget, Valid
 	}
 }
 
+static int copyLaunchDescriptor(const FD& source, FD& target) {
+	int fd;
+	do { fd = fcntl(source.fd(), F_DUPFD_CLOEXEC, 3); } while (fd < 0 && errno == EINTR);
+	if (fd < 0) return -errno;
+	target = FD(fd);
+	return 0;
+}
+
 int ExternalSupervisor::LaunchAuthority::begin(SupervisorTransport::RequestLifetime requester) {
-	if (_inputs || _enrolling) return -EBUSY;
+	if (_attempt || _busy) return -EBUSY;
 	if (!_listener) return -EBADF;
 	if (!_selection) return -ENODATA;
 	const auto& selected = _selection->selection;
@@ -327,73 +335,67 @@ int ExternalSupervisor::LaunchAuthority::begin(SupervisorTransport::RequestLifet
 		? requester.checkOrdinary(selected.launcherUid, selected.launcherGid)
 		: requester.status();
 	if (error) return error;
-	LaunchInputs inputs;
-	auto copy = [](const FD& source, FD& target) {
-		int fd;
-		do { fd = fcntl(source.fd(), F_DUPFD_CLOEXEC, 3); } while (fd < 0 && errno == EINTR);
-		if (fd < 0) return -errno;
-		target = FD(fd);
-		return 0;
-	};
-	if (int result = copy(_selection->caller, inputs.callerImage)) return result;
-	if (int result = copy(_selection->server, inputs.serverImage)) return result;
+	Attempt inputs;
+	if (int result = copyLaunchDescriptor(_selection->caller, inputs.callerImage)) return result;
+	if (int result = copyLaunchDescriptor(_selection->server, inputs.serverImage)) return result;
 	if (_selection->loader.fd() >= 0 || _selection->initialImage)
-		if (int result = copy(_selection->loader, inputs.initialLoader)) return result;
+		if (int result = copyLaunchDescriptor(_selection->loader, inputs.initialLoader)) return result;
 	if (_selection->initialImage)
-		if (int result = copy(*_selection->initialImage, inputs.verifiedInitialImage.emplace())) return result;
+		if (int result = copyLaunchDescriptor(*_selection->initialImage, inputs.verifiedInitialImage.emplace())) return result;
 	if (int result = requester.status()) return result;
 	inputs.requester = std::move(requester);
-	_inputs.emplace(std::move(inputs));
+	_attempt.emplace(std::move(inputs));
 	return 0;
 }
 
 pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	NativeExecGenerationObserver::CaptureIdentity identity, int (*validate)(int),
 	FD& delivery, bool escrowStandardPlans, const NativeWorkContext& context, CallerWatch* watch) {
-	if (!_inputs || _caller || _memory) return -EALREADY;
-	if (delivery.fd() >= 0) return -EBUSY;
-	if (!_inputs->verifiedInitialImage) return -ENODATA;
+	if (!_attempt || _attempt->caller || _attempt->memory) return -EALREADY;
+	if (_busy || delivery.fd() >= 0) return -EBUSY;
+	if (!_attempt->verifiedInitialImage) return -ENODATA;
 	if (!_selection->selection.matchesLauncher(identity.uid, identity.gid)) return -ESTALE;
+	Operation creation(_busy);
 	// A failing predicate must not unwind past a gated child.
 	// Do not copy the request into the child. Its reset() drops our pins.
 	const auto checkpoint = [this, &context]() noexcept {
 		try {
 			if (int error = serviceStatus(context.checkpoint())) return error;
-			return _inputs && !_inputs->requester.status() ? 0 : -ECANCELED;
+			return _attempt && !_attempt->requester.status() ? 0 : -ECANCELED;
 		}
 		catch (const std::bad_alloc&) { return -ENOMEM; }
 		catch (...) { return -EIO; }
 	};
 	if (int error = checkpoint()) return error;
-	auto& image = *_inputs->verifiedInitialImage;
-	FD copy(fcntl(image.fd(), F_DUPFD_CLOEXEC, 3));
-	if (copy.fd() < 0) return -errno;
+	auto& image = *_attempt->verifiedInitialImage;
+	FD copy;
+	if (int error = copyLaunchDescriptor(image, copy)) return error;
 	std::optional<MemoryLaunch> candidate(MemoryLaunch{std::move(identity),
 		std::move(image), validate, escrowStandardPlans});
 	if (int error = prepareMemoryLaunch(candidate)) {
 		image = std::move(candidate->verifiedInitialImage);
 		return error;
 	}
-	_memory = std::move(candidate);
-	_inputs->verifiedInitialImage.reset();
+	_attempt->memory = std::move(candidate);
+	_attempt->verifiedInitialImage.reset();
 
 	// Keep the caller behind a private gate until the owner has verified
 	// the direct child. No listener, process ID or client input releases it.
 	int ends[2];
 	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends)) {
 		const int error = -errno;
-		reset();
+		_attempt.reset();
 		return error;
 	}
 	FD reader(ends[0]), writer(ends[1]);
 	int pin = -1;
 	const pid_t child = NativeChild::create(NativeChild::PidNamespace::Inherit, pin);
-	if (child < 0) { reset(); return child; }
+	if (child < 0) { _attempt.reset(); return child; }
 	if (!child) {
 		writer = {};
 		_listener = {};
 		_selection.reset();
-		reset();
+		_attempt.reset();
 		char ready;
 		ssize_t count;
 		do { count = recv(reader.fd(), &ready, 1, 0); } while (count < 0 && errno == EINTR);
@@ -423,18 +425,19 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	// until the bounded wait completes, including after a failed release.
 	if (attached) watch->rollback();
 	writer = {};
-	NativeChild::killAndReap(child, _caller ? _caller->lifetime.fd() : lifetime.fd());
-	reset();
+	NativeChild::killAndReap(child, _attempt->caller ? _attempt->caller->lifetime.fd() : lifetime.fd());
+	_attempt.reset();
 	return error;
 }
 
 int ExternalSupervisor::LaunchAuthority::retainCaller(pid_t pid, FD lifetime) {
+	if (_busy) return -EBUSY;
 	return retainCallerPin(pid, lifetime);
 }
 
 int ExternalSupervisor::LaunchAuthority::retainCallerPin(pid_t pid, FD& lifetime) {
-	if (!_inputs || _caller) return -EALREADY;
-	if (_inputs->verifiedInitialImage) return -ENODATA;
+	if (!_attempt || _attempt->caller) return -EALREADY;
+	if (_attempt->verifiedInitialImage) return -ENODATA;
 	if (pid <= 1 || pid == getpid()) return -EINVAL;
 	if (int error = moveAboveStdio(lifetime)) return error;
 	int flags = fcntl(lifetime.fd(), F_GETFD);
@@ -452,24 +455,18 @@ int ExternalSupervisor::LaunchAuthority::retainCallerPin(pid_t pid, FD& lifetime
 	int observed;
 	if (int error = ExecNativeObservers::lifetimePid(lifetime.fd(), observed, getpid())) return error;
 	if (observed != pid) return -ESTALE;
-	_caller.emplace(LaunchCaller{pid, std::move(lifetime), std::move(_inputs->callerImage)});
+	_attempt->caller.emplace(LaunchCaller{pid, std::move(lifetime), std::move(_attempt->callerImage)});
 	return 0;
 }
 
 int ExternalSupervisor::LaunchAuthority::copyCallerLifetime(FD& output) const {
 	if (output.fd() >= 0) return -EBUSY;
-	if (!_caller) return -ENODATA;
-	int copy;
-	do {
-		copy = fcntl(_caller->lifetime.fd(), F_DUPFD_CLOEXEC, 3);
-	} while (copy < 0 && errno == EINTR);
-	if (copy < 0) return -errno;
-	output = FD(copy);
-	return 0;
+	if (!_attempt || !_attempt->caller) return -ENODATA;
+	return copyLaunchDescriptor(_attempt->caller->lifetime, output);
 }
 
 int ExternalSupervisor::LaunchAuthority::rejectUnregistered(int fd) const {
-	if (_processes || _enrolling) return -EBUSY;
+	if (*this || _busy) return -EBUSY;
 	if (fd < 0 || fd != listener()) return -EBADF;
 	FD control;
 	return SupervisorEndpoint::acceptReady(fd, control);
@@ -478,19 +475,14 @@ int ExternalSupervisor::LaunchAuthority::rejectUnregistered(int fd) const {
 int ExternalSupervisor::LaunchAuthority::enroll(
 	std::optional<ExternalSupervisor>& session, const NativeWorkContext& context) try {
 	if (session) return -EBUSY;
-	if (!_inputs) return -EALREADY;
-	if (!_processes) return -ENODATA;
-	// Cancellation callbacks must not rearm or drain this listener mid-attempt.
-	struct Enrollment {
-		bool& active;
-		explicit Enrollment(bool& flag) : active(flag) { active = true; }
-		~Enrollment() { active = false; }
-	} enrollment(_enrolling);
-	auto record = std::move(*_inputs);
-	auto memory = std::move(_memory);
-	auto caller = std::move(*_caller);
-	auto pins = std::move(*_processes);
-	reset();
+	if (!_attempt) return -EALREADY;
+	if (_busy) return -EBUSY;
+	if (!_attempt->processes) return -ENODATA;
+	Operation enrollment(_busy);
+	auto record = std::move(*_attempt);
+	_attempt.reset();
+	auto& caller = *record.caller;
+	auto& pins = *record.processes;
 	const int listener = _listener.fd();
 	const auto deadline = NativeWorkContext::Clock::now() + SupervisorTransport::timeout;
 	const auto budget = record.requester.context(context.withDeadline(deadline));
@@ -513,7 +505,7 @@ int ExternalSupervisor::LaunchAuthority::enroll(
 	if (int error = prepareLaunch(selected.generation.manifestDigest, caller.pid, caller.lifetime.fd(),
 		caller.image.fd(), {pins.launcher, selected.launcherUid, selected.launcherGid}, std::move(pins.launcherPin), pins.child,
 		std::move(pins.childPin), std::move(record.serverImage), session,
-		std::move(record.initialLoader), std::move(memory))) return error;
+		std::move(record.initialLoader), std::move(record.memory))) return error;
 	if (int error = session->acceptEnrollment(listener, budget)) {
 		session.reset();
 		return error;

@@ -55,29 +55,35 @@ public:
 		// Retry consumes only per-attempt duplicates. No requester can
 		// replace the installation selected when the owner was constructed.
 		std::unique_ptr<const SupervisorSelection> _selection;
-		struct LaunchInputs {
+		struct Attempt {
 			FD callerImage, serverImage, initialLoader;
 			std::optional<FD> verifiedInitialImage;
 			SupervisorTransport::RequestLifetime requester;
+			std::optional<MemoryLaunch> memory;
+			std::optional<LaunchCaller> caller;
+			std::optional<ProcessPins> processes;
 		};
 		// The event loop watches this descriptor across single-use records.
 		FD _listener;
-		bool _enrolling = false;
-		std::optional<LaunchInputs> _inputs;
-		std::optional<MemoryLaunch> _memory;
-		std::optional<LaunchCaller> _caller;
-		std::optional<ProcessPins> _processes;
+		// Callbacks may inspect the child pin but cannot advance the attempt.
+		bool _busy = false;
+		struct Operation {
+			bool& busy;
+			explicit Operation(bool& flag) : busy(flag) { busy = true; }
+			~Operation() { busy = false; }
+		};
+		// A retry keeps the listener and selection, never part of a prior launch.
+		std::optional<Attempt> _attempt;
 		int retainCallerPin(pid_t pid, FD& lifetime);
 	public:
 		LaunchAuthority(FD listener, std::unique_ptr<const SupervisorSelection> selection)
 			: _selection(std::move(selection)), _listener(std::move(listener)) {}
 		LaunchAuthority(const LaunchAuthority&) = delete;
 		LaunchAuthority& operator=(const LaunchAuthority&) = delete;
-		explicit operator bool() const { return _processes.has_value(); }
+		explicit operator bool() const { return _attempt && _attempt->processes.has_value(); }
 		int listener() const { return _listener.fd(); }
-		bool hasInputs() const { return _inputs.has_value(); }
+		bool hasInputs() const { return _attempt.has_value(); }
 		int begin(SupervisorTransport::RequestLifetime requester);
-		void reset() { _processes.reset(); _caller.reset(); _memory.reset(); _inputs.reset(); }
 		// The parent may register a reaper while the child is still gated.
 		// Do not dispatch until createCaller returns. A failed attach must
 		// leave no source. Rollback detaches without reaping the child.
@@ -102,9 +108,10 @@ public:
 		// the retained handle, never reopen a caller by numeric PID.
 		int copyCallerLifetime(FD& output) const;
 		int bind(ProcessPins processes) {
-			if (!_inputs || _processes) return -EALREADY;
-			if (!_caller) return -ENODATA;
-			_processes.emplace(std::move(processes));
+			if (_busy) return -EBUSY;
+			if (!_attempt || _attempt->processes) return -EALREADY;
+			if (!_attempt->caller) return -ENODATA;
+			_attempt->processes.emplace(std::move(processes));
 			return 0;
 		}
 		int rejectUnregistered(int fd) const;
