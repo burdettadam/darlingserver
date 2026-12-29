@@ -6,7 +6,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <darlingserver/exec-native-observers.hpp>
-#include <darlingserver/native-child.hpp>
+#include <darlingserver/native-child-gate.hpp>
 #include <darlingserver/native-private-fd.hpp>
 #include <darlingserver/native-standard-inspection.hpp>
 #include <darlingserver/native-standard-metadata.hpp>
@@ -415,18 +415,11 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 
 	// Keep the caller behind a private gate until the owner has verified
 	// the direct child. No listener, process ID or client input releases it.
-	int ends[2];
-	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends)) {
-		const int error = -errno;
-		_attempt.reset();
-		return error;
-	}
-	FD reader(ends[0]), writer(ends[1]);
-	int pin = -1;
-	const pid_t child = NativeChild::create(NativeChild::PidNamespace::Inherit, pin);
+	NativeChild::Gate gate;
+	FD lifetime;
+	const pid_t child = gate.create(lifetime);
 	if (child < 0) { _attempt.reset(); return child; }
 	if (!child) {
-		writer = {};
 		_listener = {};
 		_selection.reset();
 		// NativeChild uses a private descriptor table. Move this child's
@@ -434,35 +427,22 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 		CallerDelivery prepared{std::move(_attempt->callerImage),
 			std::move(_attempt->memory->verifiedInitialImage)};
 		_attempt.reset();
-		char ready;
-		ssize_t count;
-		do { count = recv(reader.fd(), &ready, 1, 0); } while (count < 0 && errno == EINTR);
-		if (count != 1 || ready != '.') _exit(125);
+		gate.awaitRelease();
 		delivery = std::move(prepared);
 		return 0;
 	}
-	reader = {};
-	FD lifetime(pin);
 	int error = retainCallerPin(child, lifetime);
 	if (!error && watch) {
 		error = watch->attach(*this);
 		if (error > 0) error = -EPROTO;
 	}
 	const bool attached = watch && !error;
-	while (!error) {
-		// The release byte commits the handoff. Recheck the original
-		// deadline and cancellation state on every interrupted send.
-		error = checkpoint();
-		if (error) break;
-		const ssize_t count = send(writer.fd(), ".", 1, MSG_NOSIGNAL);
-		if (count == 1) return child;
-		if (count < 0 && errno == EINTR) continue;
-		error = count < 0 ? -errno : -EPIPE;
-	}
+	if (!error) error = gate.release(checkpoint);
+	if (!error) return child;
 	// EOF alone cannot retire a stopped child. Keep the creation pin
 	// until the bounded wait completes, including after a failed release.
 	if (attached) watch->rollback();
-	writer = {};
+	gate.close();
 	NativeChild::killAndReap(child, _attempt->caller ? _attempt->caller->lifetime.fd() : lifetime.fd());
 	_attempt.reset();
 	return error;
@@ -476,23 +456,7 @@ int ExternalSupervisor::LaunchAuthority::retainCaller(pid_t pid, FD lifetime) {
 int ExternalSupervisor::LaunchAuthority::retainCallerPin(pid_t pid, FD& lifetime) {
 	if (!_attempt || _attempt->caller) return -EALREADY;
 	if (_attempt->verifiedInitialImage) return -ENODATA;
-	if (pid <= 1 || pid == getpid()) return -EINVAL;
-	if (int error = moveAboveStdio(lifetime)) return error;
-	int flags = fcntl(lifetime.fd(), F_GETFD);
-	if (flags < 0) return -errno;
-	if (!(flags & FD_CLOEXEC)) return -EINVAL;
-	// Require a direct, live child even when PIDFD_GET_INFO is unavailable.
-	// WNOWAIT leaves exit collection to the native launch owner.
-	siginfo_t status{};
-	int result;
-	do {
-		result = waitid(P_PIDFD, lifetime.fd(), &status, WEXITED | WNOHANG | WNOWAIT);
-	} while (result < 0 && errno == EINTR);
-	if (result < 0) return -errno;
-	if (status.si_pid) return -ESRCH;
-	int observed;
-	if (int error = ExecNativeObservers::lifetimePid(lifetime.fd(), observed, getpid())) return error;
-	if (observed != pid) return -ESTALE;
+	if (int error = NativeChild::verifyDirect(pid, lifetime)) return error;
 	_attempt->caller.emplace(LaunchCaller{pid, std::move(lifetime), std::move(_attempt->callerImage)});
 	return 0;
 }
