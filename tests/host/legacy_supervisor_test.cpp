@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
 			do {
 				const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(end - Clock::now());
 				check(remaining.count() > 0 && sd_event_run(event, remaining.count()) > 0);
-			} while (bound);
+			} while (bound.hasInputs());
 		};
 		check(enrollment.attach(event) == -EBUSY);
 		check(enrollment.enroll(session) == -ENODATA);
@@ -293,6 +293,20 @@ int main(int argc, char** argv) {
 		check(stopped && !session && !retry.takeResult());
 		check(!shutdown(client.fd(), SHUT_WR));
 		waitStopped(-ECANCELED);
+		// The request can disappear before either the caller or its children
+		// exist. No connection on the enrollment socket is needed to retry.
+		check(stopped.begin(request(client), Clock::now()) == -ETIMEDOUT);
+		check(!stopped.hasInputs());
+		check(!stopped.begin(request(client)));
+		check(!shutdown(client.fd(), SHUT_WR));
+		waitStopped(-ECANCELED);
+		check(!stopped.begin(request(client), Clock::now() + std::chrono::milliseconds(60)));
+		check(!stopped.retainCaller(caller, pin(caller)));
+		waitStopped(-ETIMEDOUT);
+		check(!stopped.begin(request(client), Clock::now() + std::chrono::milliseconds(60)));
+		check(!stopped.retainCaller(caller, pin(caller)));
+		check(!stopped.bind(processes()));
+		waitStopped(-ETIMEDOUT);
 		check(!stopped.begin(request(client)));
 		check(!stopped.retainCaller(caller, pin(caller)));
 		check(!stopped.bind(processes(), Clock::now() + std::chrono::milliseconds(60)));

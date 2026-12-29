@@ -326,7 +326,8 @@ static int copyLaunchDescriptor(const FD& source, FD& target) {
 	return 0;
 }
 
-int ExternalSupervisor::LaunchAuthority::begin(SupervisorTransport::RequestLifetime requester) {
+int ExternalSupervisor::LaunchAuthority::begin(SupervisorTransport::RequestLifetime requester,
+	NativeWorkContext::Clock::time_point limit) {
 	if (_attempt || _busy) return -EBUSY;
 	if (!_listener) return -EBADF;
 	if (!_selection) return -ENODATA;
@@ -336,6 +337,9 @@ int ExternalSupervisor::LaunchAuthority::begin(SupervisorTransport::RequestLifet
 		: requester.status();
 	if (error) return error;
 	Attempt inputs;
+	const auto deadline = NativeWorkContext::Clock::now() + SupervisorTransport::timeout;
+	inputs.deadline = limit < deadline ? limit : deadline;
+	if (NativeWorkContext::Clock::now() >= inputs.deadline) return -ETIMEDOUT;
 	if (int result = copyLaunchDescriptor(_selection->caller, inputs.callerImage)) return result;
 	if (int result = copyLaunchDescriptor(_selection->server, inputs.serverImage)) return result;
 	if (_selection->loader.fd() >= 0 || _selection->initialImage)
@@ -361,7 +365,8 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	const auto checkpoint = [this, &context]() noexcept {
 		try {
 			if (int error = serviceStatus(context.checkpoint())) return error;
-			return _attempt && !_attempt->requester.status() ? 0 : -ECANCELED;
+			if (!_attempt || _attempt->requester.status()) return -ECANCELED;
+			return NativeWorkContext::Clock::now() >= _attempt->deadline ? -ETIMEDOUT : 0;
 		}
 		catch (const std::bad_alloc&) { return -ENOMEM; }
 		catch (...) { return -EIO; }
@@ -469,22 +474,22 @@ int ExternalSupervisor::LaunchAuthority::bind(ProcessPins processes, NativeWorkC
 	if (_busy) return -EBUSY;
 	if (!_attempt || _attempt->processes) return -EALREADY;
 	if (!_attempt->caller) return -ENODATA;
-	const auto deadline = NativeWorkContext::Clock::now() + SupervisorTransport::timeout;
-	_attempt->deadline = limit < deadline ? limit : deadline;
+	if (limit < _attempt->deadline) _attempt->deadline = limit;
 	_attempt->processes.emplace(std::move(processes));
 	return 0;
 }
 
 int ExternalSupervisor::LaunchAuthority::retireIfStopped() {
 	if (_busy) return -EBUSY;
-	if (!*this) return -ENODATA;
-	const auto& pins = *_attempt->processes;
+	if (!_attempt) return -ENODATA;
 	int result = 0;
 	if (_attempt->requester.status()) result = -ECANCELED;
 	else if (NativeWorkContext::Clock::now() >= _attempt->deadline) result = -ETIMEDOUT;
-	else {
+	else if (_attempt->caller)
 		result = processLifetimeStatus(_attempt->caller->lifetime.fd(), MissingLifetime::InvalidDescriptor);
-		if (!result) result = processLifetimeStatus(pins.childPin.fd(), MissingLifetime::InvalidDescriptor);
+	if (!result && _attempt->processes) {
+		const auto& pins = *_attempt->processes;
+		result = processLifetimeStatus(pins.childPin.fd(), MissingLifetime::InvalidDescriptor);
 		if (!result) {
 			result = processLifetimeStatus(pins.launcherPin.fd(), MissingLifetime::InvalidDescriptor);
 			if (result == -ESRCH) result = -EPIPE;

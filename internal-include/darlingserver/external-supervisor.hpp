@@ -84,7 +84,10 @@ public:
 		explicit operator bool() const { return _attempt && _attempt->processes.has_value(); }
 		int listener() const { return _listener.fd(); }
 		bool hasInputs() const { return _attempt.has_value(); }
-		int begin(SupervisorTransport::RequestLifetime requester);
+		// Start the enrollment budget when the request is retained. Waiting for
+		// the caller or descendant pins must not extend it.
+		int begin(SupervisorTransport::RequestLifetime requester,
+			NativeWorkContext::Clock::time_point limit = NativeWorkContext::Clock::time_point::max());
 		// The parent may register a reaper while the child is still gated.
 		// Do not dispatch until createCaller returns. A failed attach must
 		// leave no source. Rollback detaches without reaping the child.
@@ -114,7 +117,7 @@ public:
 		// A terminal observation consumes the record without accepting a peer.
 		int retireIfStopped();
 		int pollTimeoutMilliseconds() const {
-			return *this ? NativeWorkContext{}.withDeadline(_attempt->deadline).pollTimeoutMilliseconds() : 0;
+			return hasInputs() ? NativeWorkContext{}.withDeadline(_attempt->deadline).pollTimeoutMilliseconds() : 0;
 		}
 		int rejectUnregistered(int fd) const;
 		int enroll(std::optional<ExternalSupervisor>& session, const NativeWorkContext& context = {});

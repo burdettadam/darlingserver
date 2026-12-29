@@ -22,10 +22,10 @@ class ListenerWatch final {
 	static int tick(sd_event_source* timer, uint64_t, void* userdata) {
 		auto& watch = *static_cast<ListenerWatch*>(userdata);
 		auto* event = sd_event_source_get_event(timer);
-		if (!watch.owner) return 0;
+		if (!watch.owner.hasInputs()) return 0;
 		if (watch.completed || watch.destination) return sd_event_exit(event, 1);
 		if (int error = watch.owner.retireIfStopped()) {
-			if (watch.owner) return sd_event_exit(event, 1);
+			if (watch.owner.hasInputs()) return sd_event_exit(event, 1);
 			watch.completed = error;
 		}
 		return 0;
@@ -33,7 +33,7 @@ class ListenerWatch final {
 
 	static int prepare(sd_event_source* source, void* userdata) {
 		auto& watch = *static_cast<ListenerWatch*>(userdata);
-		if (!watch.owner) return 0;
+		if (!watch.owner.hasInputs()) return 0;
 		auto* event = sd_event_source_get_event(source);
 		const uint64_t interval = watch.owner.pollTimeoutMilliseconds() * 1000ULL;
 		if (!watch.timer) {
