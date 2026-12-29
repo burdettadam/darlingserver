@@ -5,27 +5,31 @@
 #include <cstdint>
 #include <linux/magic.h>
 #include <sys/ioctl.h>
+#include <sys/types.h>
 #include <sys/vfs.h>
 #if __has_include(<sys/pidfd.h>)
 #include <sys/pidfd.h>
 #endif
 
 namespace DarlingServer::NativePidfd {
-#if defined(PIDFD_GET_INFO) && defined(PIDFD_INFO_PID)
+#if defined(PIDFD_GET_INFO) && defined(PIDFD_INFO_PID) && defined(PIDFD_INFO_CREDS)
 using Info = struct pidfd_info;
 constexpr auto getInfo = PIDFD_GET_INFO;
 constexpr auto pidMask = PIDFD_INFO_PID;
+constexpr auto credsMask = PIDFD_INFO_CREDS;
 #else
 // Linux PIDFD_INFO_SIZE_VER0 for hosts with older libc headers. The kernel
 // accepts the original 64-byte request even when newer fields are available.
 struct Info {
 	uint64_t mask, cgroupid;
 	uint32_t pid, tgid, ppid;
-	unsigned char reserved[36];
+	uint32_t ruid, rgid, euid, egid, suid, sgid, fsuid, fsgid;
+	unsigned char reserved[4];
 };
 static_assert(sizeof(Info) == 64);
 constexpr auto getInfo = _IOWR(0xff, 11, Info);
 constexpr uint64_t pidMask = 1;
+constexpr uint64_t credsMask = 1 << 1;
 #endif
 
 inline int processId(const Info& info, int& pid, int expectedParent = 0) noexcept {
@@ -37,9 +41,21 @@ inline int processId(const Info& info, int& pid, int expectedParent = 0) noexcep
 	return 0;
 }
 
+// A point-in-time consistency check for an ordinary non-set-ID process.
+// This does not prove who sent a request or authorize a launch.
+inline int checkOrdinaryIds(const Info& info, int expectedPid, uid_t uid, gid_t gid) noexcept {
+	int pid;
+	if (int error = processId(info, pid)) return error;
+	if (pid != expectedPid) return -ESTALE;
+	if (!(info.mask & credsMask)) return -EPROTO;
+	if (!uid || !gid || uid == static_cast<uid_t>(-1) || gid == static_cast<gid_t>(-1)) return -EINVAL;
+	if (info.ruid != uid || info.euid != uid || info.suid != uid || info.fsuid != uid ||
+		info.rgid != gid || info.egid != gid || info.sgid != gid || info.fsgid != gid) return -EPERM;
+	return 0;
+}
+
 // Never issue an ioctl on an arbitrary incoming SCM_RIGHTS descriptor.
-// Only pre-pidfs kernels and unsupported pidfs commands use fdinfo.
-inline int query(int fd, int& pid, int expectedParent = 0) noexcept {
+inline int readInfo(int fd, uint64_t mask, Info& output) noexcept {
 	struct statfs fs{};
 	if (fstatfs(fd, &fs)) return -errno;
 	if (fs.f_type == ANON_INODE_FS_MAGIC) return -ENOTTY;
@@ -50,10 +66,17 @@ inline int query(int fd, int& pid, int expectedParent = 0) noexcept {
 #endif
 	if (fs.f_type != pidfs) return -ESTALE;
 	Info info{};
-	info.mask = pidMask;
+	info.mask = mask;
 	int result;
 	do { result = ioctl(fd, getInfo, &info); } while (result < 0 && errno == EINTR);
 	if (result < 0) return -errno;
+	output = info;
+	return 0;
+}
+
+inline int query(int fd, int& pid, int expectedParent = 0) noexcept {
+	Info info{};
+	if (int error = readInfo(fd, pidMask, info)) return error;
 	return processId(info, pid, expectedParent);
 }
 }

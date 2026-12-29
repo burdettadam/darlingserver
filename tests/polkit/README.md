@@ -54,7 +54,12 @@ write side while staying alive. After POLLRDHUP require -EPIPE from a
 second call before closing the socket. Keep the client and observer bounded
 by the VM driver's deadline.
 
-This variant requires SO_PEERPIDFD and polkit support for a unix-process
+This variant requires SO_PEERPIDFD, PIDFD_GET_INFO with PIDFD_INFO_CREDS,
+and polkit support for a unix-process
 subject with a pidfd. It never substitutes a numeric PID. Socket credentials
 describe the connector at connection time. They cannot establish the real
 IDs of a set-ID client or ownership of a later launch.
+The adapter compares the pinned process's current real, effective, saved
+and filesystem IDs with the ordinary fixture's expected IDs around each
+policy call. Missing or inconsistent evidence fails the control. These
+snapshots cannot establish uninterrupted identity between observations.

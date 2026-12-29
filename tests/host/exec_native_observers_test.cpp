@@ -29,6 +29,20 @@ static void records() {
 	info.ppid = 19;
 	check(NativePidfd::processId(info, pid, 20) == -ESTALE && pid == -1);
 	check(!NativePidfd::processId(info, pid, 19) && pid == 42);
+	auto consistent = [&] { return NativePidfd::checkOrdinaryIds(info, 42, 1000, 1001); };
+	check(consistent() == -EPROTO);
+	info.mask |= NativePidfd::credsMask;
+	info.ruid = info.euid = info.suid = info.fsuid = 1000;
+	info.rgid = info.egid = info.sgid = info.fsgid = 1001;
+	check(!consistent());
+	check(NativePidfd::checkOrdinaryIds(info, 43, 1000, 1001) == -ESTALE);
+	for (auto* id : {&info.ruid, &info.euid, &info.suid, &info.fsuid,
+		&info.rgid, &info.egid, &info.sgid, &info.fsgid}) {
+		const auto saved = *id;
+		*id = 0;
+		check(consistent() == -EPERM);
+		*id = saved;
+	}
 	using namespace ExecNativeObservers;
 	check(procNamespace("NSpid:\t42\n", 42) == 0);
 	check(procNamespace("NSpid:\t42\t42\n", 42) == -ESTALE);
