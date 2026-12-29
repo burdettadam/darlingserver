@@ -5,6 +5,7 @@
 #include <darlingserver/exec-native-observers.hpp>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <poll.h>
 #include <darlingserver/supervisor-transport.hpp>
 #include <sys/syscall.h>
@@ -105,6 +106,21 @@ int main(int argc, char** argv) {
 			NativeWorkContext([] { return true; })) == -ECANCELED);
 		check(!session && !cancelled);
 		check(cancelled.enroll(session) == -EALREADY);
+		// Interrupt after preparation but before accept. The real connection
+		// must still be pending for the fresh launch below.
+		for (int expected : {-ENOMEM, -EIO}) {
+			auto failed = issue();
+			check(!failed.retainCaller(caller, pin(caller)));
+			check(!failed.bind(processes()));
+			NativeWorkContext interrupted([&session, expected] {
+				if (!session) return false;
+				if (expected == -ENOMEM) throw std::bad_alloc{};
+				throw expected;
+			});
+			check(failed.enroll(session, interrupted) == expected);
+			check(!session && !failed && failed.listener() == -1);
+			check(failed.enroll(session) == -EALREADY);
+		}
 		auto wrong = issue();
 		check(!wrong.retainCaller(caller, pin(caller)));
 		check(!wrong.bind(processes(true)));

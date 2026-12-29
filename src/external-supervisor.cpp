@@ -423,7 +423,7 @@ int ExternalSupervisor::LaunchAuthority::rejectUnregistered(int fd) const {
 }
 
 int ExternalSupervisor::LaunchAuthority::enroll(
-	std::optional<ExternalSupervisor>& session, const NativeWorkContext& context) {
+	std::optional<ExternalSupervisor>& session, const NativeWorkContext& context) try {
 	if (session) return -EBUSY;
 	if (!_inputs) return -EALREADY;
 	if (!_processes) return -ENODATA;
@@ -459,6 +459,14 @@ int ExternalSupervisor::LaunchAuthority::enroll(
 		return error;
 	}
 	return 0;
+} catch (const std::bad_alloc&) {
+	// The deadline context can throw while being copied or checked, even
+	// after prepareLaunch has constructed the provisional session.
+	session.reset();
+	return -ENOMEM;
+} catch (...) {
+	session.reset();
+	return -EIO;
 }
 
 int ExternalSupervisor::acceptEnrollment(int listener, const NativeWorkContext& context) {
