@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Test-only adapter for an ordinary, non-set-ID CLI in the isolated VM.
-#include <darlingserver/supervisor-channel.hpp>
+#include <darlingserver/supervisor-request-lifetime.hpp>
 #include <darlingserver/native-pidfd.hpp>
 #include <darlingserver/supervisor-installation.hpp>
 #include <memory>
@@ -36,20 +36,19 @@ extern "C" int check_peer_refusals(int channel) {
 	ucred peer{};
 	if (int error = readChannelPeer(channel, peer)) return error;
 	if (peer.uid != 1000 || peer.gid != 1000) return -EPERM;
-	FD pin;
-	if (int error = SupervisorTransport::pinExpectedChannelPeer(channel, peer, pin)) return error;
-	if (int error = SupervisorTransport::channelShutdownStatus(channel)) return error;
-	if (int error = receiveRefusalProbe(channel, peer)) return error;
+	SupervisorTransport::RequestLifetime request;
+	if (int error = request.retain(channel, peer)) return error;
+	if (int error = receiveRefusalProbe(request.channel(), peer)) return error;
 	std::unique_ptr<const SupervisorInstallation> installation;
 	if (int error = SupervisorInstallation::load(installation)) return error;
 	const auto live = [&]() {
-		if (int error = SupervisorTransport::channelShutdownStatus(channel)) return error;
+		if (int error = request.status()) return error;
 		NativePidfd::Info current{};
-		if (int error = NativePidfd::readInfo(pin.fd(), NativePidfd::pidMask | NativePidfd::credsMask, current))
+		if (int error = NativePidfd::readInfo(request.process(), NativePidfd::pidMask | NativePidfd::credsMask, current))
 			return error;
 		if (int error = NativePidfd::checkOrdinaryIds(current, peer.pid, peer.uid, peer.gid)) return error;
 		if (!installation->selection.matchesLauncher(current.ruid, current.rgid)) return -EPERM;
-		return processLifetimeStatus(pin.fd());
+		return request.status();
 	};
 	if (int error = live()) return error;
 	sd_bus* connection = nullptr;
@@ -58,8 +57,8 @@ extern "C" int check_peer_refusals(int channel) {
 	std::unique_ptr<sd_bus, decltype(&sd_bus_unref)> bus(connection, sd_bus_unref);
 	if (int error = sd_bus_set_method_call_timeout(bus.get(), 3000000); error < 0) return error;
 	if (int error = live()) return error;
-	if (check(bus.get(), pin.fd(), "org.darlinghq.fixture.no") != DENIED) return -EPROTO;
+	if (check(bus.get(), request.process(), "org.darlinghq.fixture.no") != DENIED) return -EPROTO;
 	if (int error = live()) return error;
-	if (check(bus.get(), pin.fd(), "org.darlinghq.fixture.auth_admin") != CHALLENGE) return -EPROTO;
+	if (check(bus.get(), request.process(), "org.darlinghq.fixture.auth_admin") != CHALLENGE) return -EPROTO;
 	return live();
 }

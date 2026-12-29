@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #ifdef DSERVER_TEST_SUPERVISOR_EVENT
 #include <darlingserver/supervisor-event.hpp>
+#include <darlingserver/supervisor-request-lifetime.hpp>
 #endif
 
 using namespace DarlingServer;
@@ -125,6 +126,31 @@ int main(int argc, char** argv) {
 		})) == -ECANCELED);
 		check(!session && !pending);
 		check(pending.enroll(session) == -EALREADY);
+#ifdef DSERVER_TEST_SUPERVISOR_EVENT
+		// The request connection is independent of the queued server connection.
+		// Keep the requester alive, but close its write side after the callback
+		// has returned and the original socket descriptor has been released.
+		int pair[2];
+		check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+		FD client(pair[0]);
+		auto request = [&] {
+			FD accepted(pair[1]);
+			SupervisorTransport::RequestLifetime lifetime;
+			check(lifetime.context().checkpoint().stop == NativeWorkStop::Cancelled);
+			ucred peer{getpid(), geteuid(), getegid()};
+			check(!lifetime.retain(accepted.fd(), peer));
+			check(lifetime.retain(accepted.fd(), peer) == -EBUSY);
+			return lifetime.context();
+		}();
+		check(request.checkpoint().succeeded());
+		check(!issue());
+		check(!pending.retainCaller(caller, pin(caller)));
+		check(!pending.bind(processes()));
+		check(!shutdown(client.fd(), SHUT_WR));
+		check(enrollment.enroll(session, request) == -ECANCELED);
+		check(!session && !pending && !pending.hasInputs() && pending.listener() == watched);
+		check(pending.enroll(session) == -EALREADY);
+#endif
 		// Interrupt after preparation but before accept. The real connection
 		// must still be pending for the fresh launch below.
 		for (int expected : {-ENOMEM, -EIO}) {
