@@ -91,41 +91,45 @@ int main(int argc, char** argv) {
 	auto callerPin = pin(caller), cli = image();
 	std::optional<ExternalSupervisor> session;
 	if (listener) {
+		const int watched = listener.fd();
+		ExternalSupervisor::LaunchAuthority pending(std::move(listener));
 		auto issue = [&] {
-			return ExternalSupervisor::LaunchAuthority({FD(fcntl(listener.fd(), F_DUPFD_CLOEXEC, 3)),
-				{1}, getuid(), getgid(), image(), image(), {}, {}});
+			return pending.begin({{1}, getuid(), getgid(), image(), image(), {}, {}});
 		};
 		auto processes = [&](bool wrongChild = false) {
 			return ExternalSupervisor::ProcessPins{record.server, record.child,
 				pin(record.server), pin(wrongChild ? record.server : record.child)};
 		};
-		auto cancelled = issue();
-		check(!cancelled.retainCaller(caller, pin(caller)));
-		check(!cancelled.bind(processes()));
-		check(cancelled.enroll(session,
-			NativeWorkContext([] { return true; })) == -ECANCELED);
-		check(!session && !cancelled);
-		check(cancelled.enroll(session) == -EALREADY);
+		check(!issue());
+		check(!pending.retainCaller(caller, pin(caller)));
+		check(!pending.bind(processes()));
+		check(pending.enroll(session, NativeWorkContext([&] {
+			check(issue() == -EBUSY && pending.rejectUnregistered(watched) == -EBUSY);
+			return true;
+		})) == -ECANCELED);
+		check(!session && !pending);
+		check(pending.enroll(session) == -EALREADY);
 		// Interrupt after preparation but before accept. The real connection
 		// must still be pending for the fresh launch below.
 		for (int expected : {-ENOMEM, -EIO}) {
-			auto failed = issue();
-			check(!failed.retainCaller(caller, pin(caller)));
-			check(!failed.bind(processes()));
+			check(!issue());
+			check(!pending.retainCaller(caller, pin(caller)));
+			check(!pending.bind(processes()));
 			NativeWorkContext interrupted([&session, expected] {
 				if (!session) return false;
 				if (expected == -ENOMEM) throw std::bad_alloc{};
 				throw expected;
 			});
-			check(failed.enroll(session, interrupted) == expected);
-			check(!session && !failed && failed.listener() == -1);
-			check(failed.enroll(session) == -EALREADY);
+			check(pending.enroll(session, interrupted) == expected);
+			check(!session && !pending && !pending.hasInputs() && pending.listener() == watched);
+			check(pending.enroll(session) == -EALREADY);
 		}
-		auto wrong = issue();
-		check(!wrong.retainCaller(caller, pin(caller)));
-		check(!wrong.bind(processes(true)));
-		check(wrong.enroll(session) == -ESTALE && !wrong && !session);
-		auto pending = issue();
+		check(!issue());
+		check(!pending.retainCaller(caller, pin(caller)));
+		check(!pending.bind(processes(true)));
+		check(pending.enroll(session) == -ESTALE && !pending && !session);
+		check(!issue());
+		check(issue() == -EBUSY);
 		check(!pending && pending.enroll(session) == -ENODATA && !session);
 		check(pending.bind(processes()) == -ENODATA);
 		auto exitedCaller = fork();
@@ -145,7 +149,8 @@ int main(int argc, char** argv) {
 		check(pending.rejectUnregistered(pending.listener()) == -EBUSY);
 		check(!pending.enroll(session));
 		check(session && !pending);
-		check(pending.listener() == -1 && pending.bind(processes()) == -EALREADY);
+		check(pending.enroll(session) == -EBUSY);
+		check(!pending.hasInputs() && pending.listener() == watched && pending.bind(processes()) == -EALREADY);
 		auto receive = [](int fd, char expected) {
 			pollfd event{fd, POLLIN, 0};
 			char byte;
@@ -153,12 +158,11 @@ int main(int argc, char** argv) {
 		};
 		receive(session->initial(), 'i');
 		receive(session->replacement(), 'r');
-		auto stopped = issue();
-		check(!stopped.retainCaller(caller, pin(caller)));
-		check(!stopped.bind(processes()));
-		check(stopped.enroll(session) == -EBUSY && stopped);
+		check(!issue());
+		check(!pending.retainCaller(caller, pin(caller)));
+		check(!pending.bind(processes()));
+		check(pending.enroll(session) == -EBUSY && pending);
 		session.reset();
-		check(pending.enroll(session) == -EALREADY);
 		// The CLI stays alive while the waiting child exits without a new
 		// connection. Its pidfd must interrupt the otherwise idle listener.
 		auto exitPin = pin(record.child);
@@ -166,9 +170,15 @@ int main(int argc, char** argv) {
 		pollfd exited{exitPin.fd(), POLLIN, 0};
 		check(poll(&exited, 1, 2000) == 1 && (exited.revents & POLLIN));
 		auto limit = NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(1));
-		check(stopped.enroll(session, limit) == -ESRCH);
-		check(!stopped && !session);
-		listener = {};
+		check(pending.enroll(session, limit) == -ESRCH);
+		check(pending.enroll(session) == -EALREADY);
+		check(!pending && !session);
+		check(!pending.hasInputs() && pending.listener() == watched);
+		FD node(openat(directory.fd(), SupervisorEndpoint::socketName, O_PATH | O_NOFOLLOW | O_CLOEXEC));
+		FD unsolicited;
+		check(!SupervisorEndpoint::connectPinned(node.fd(), unsolicited));
+		check(pending.rejectUnregistered(node.fd()) == -EBADF);
+		check(!pending.rejectUnregistered(watched));
 		check(!unlinkat(directory.fd(), SupervisorEndpoint::socketName, 0) && !rmdir(path));
 		close(release[1]);
 		reap(caller);

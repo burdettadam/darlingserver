@@ -44,7 +44,6 @@ public:
 	// Owned by the independent service. All pins and the verified selection
 	// must come from its launch transaction, never from enrollment traffic.
 	struct LaunchInputs {
-		FD listener;
 		decltype(SupervisorEnrollment::manifest) verifiedManifest;
 		uid_t uid;
 		gid_t gid;
@@ -62,17 +61,27 @@ public:
 	// Single worker, dedicated listener. Once bound, every enrollment attempt
 	// except a busy output consumes the record, including cancellation.
 	class LaunchAuthority final {
+		// The event loop watches this descriptor across single-use records.
+		FD _listener;
+		bool _enrolling = false;
 		std::optional<LaunchInputs> _inputs;
 		std::optional<MemoryLaunch> _memory;
 		std::optional<LaunchCaller> _caller;
 		std::optional<ProcessPins> _processes;
 		int retainCallerPin(pid_t pid, FD& lifetime);
 	public:
-		explicit LaunchAuthority(LaunchInputs inputs) : _inputs(std::move(inputs)) {}
+		explicit LaunchAuthority(FD listener) : _listener(std::move(listener)) {}
 		LaunchAuthority(const LaunchAuthority&) = delete;
 		LaunchAuthority& operator=(const LaunchAuthority&) = delete;
 		explicit operator bool() const { return _processes.has_value(); }
-		int listener() const { return _inputs ? _inputs->listener.fd() : -1; }
+		int listener() const { return _listener.fd(); }
+		bool hasInputs() const { return _inputs.has_value(); }
+		int begin(LaunchInputs inputs) {
+			if (_inputs || _enrolling) return -EBUSY;
+			if (!_listener) return -EBADF;
+			_inputs.emplace(std::move(inputs));
+			return 0;
+		}
 		void reset() { _processes.reset(); _caller.reset(); _memory.reset(); _inputs.reset(); }
 		// Single-threaded owner only. Return a retained child PID to the
 		// supervisor, zero and a private image alias to the child, or -errno.

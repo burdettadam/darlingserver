@@ -358,6 +358,7 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	if (child < 0) { reset(); return child; }
 	if (!child) {
 		writer = {};
+		_listener = {};
 		reset();
 		char ready;
 		ssize_t count;
@@ -416,7 +417,7 @@ int ExternalSupervisor::LaunchAuthority::retainCallerPin(pid_t pid, FD& lifetime
 }
 
 int ExternalSupervisor::LaunchAuthority::rejectUnregistered(int fd) const {
-	if (_processes) return -EBUSY;
+	if (_processes || _enrolling) return -EBUSY;
 	if (fd < 0 || fd != listener()) return -EBADF;
 	FD control;
 	return SupervisorEndpoint::acceptReady(fd, control);
@@ -427,12 +428,18 @@ int ExternalSupervisor::LaunchAuthority::enroll(
 	if (session) return -EBUSY;
 	if (!_inputs) return -EALREADY;
 	if (!_processes) return -ENODATA;
+	// Cancellation callbacks must not rearm or drain this listener mid-attempt.
+	struct Enrollment {
+		bool& active;
+		explicit Enrollment(bool& flag) : active(flag) { active = true; }
+		~Enrollment() { active = false; }
+	} enrollment(_enrolling);
 	auto record = std::move(*_inputs);
 	auto memory = std::move(_memory);
 	auto caller = std::move(*_caller);
 	auto pins = std::move(*_processes);
 	reset();
-	const int listener = record.listener.fd();
+	const int listener = _listener.fd();
 	const auto deadline = NativeWorkContext::Clock::now() + SupervisorTransport::timeout;
 	const auto budget = context.withDeadline(deadline);
 	if (int error = serviceStatus(budget.checkpoint())) return error;

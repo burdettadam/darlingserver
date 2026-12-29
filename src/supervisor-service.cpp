@@ -221,9 +221,10 @@ int serve() {
 	if (int error = SupervisorEndpoint::listenNative(group, listener)) return error;
 	// Installation selection supplies fixed expectations only. The socket
 	// callback cannot register processes or replace these references.
-	ExternalSupervisor::LaunchAuthority owner({std::move(listener), selection.generation.manifestDigest,
+	ExternalSupervisor::LaunchAuthority owner(std::move(listener));
+	if (int error = owner.begin({selection.generation.manifestDigest,
 		selection.launcherUid, selection.launcherGid, std::move(executables.caller),
-		std::move(executables.server), std::move(executables.loader), std::move(initialImage)});
+		std::move(executables.server), std::move(executables.loader), std::move(initialImage)})) return error;
 	sd_event* event = nullptr;
 	int result = sd_event_new(&event);
 	if (result < 0) return result;
