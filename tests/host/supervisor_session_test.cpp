@@ -284,18 +284,6 @@ static void launcher(int fixture, const ucred& supervisor, Case scenario, int is
 	}
 }
 
-struct IssueRecord final : ExternalSupervisor::IssuedStandards {
-	Protocol::Binding expected{};
-	NativeStandardSnapshot snapshot;
-	bool consumed = false;
-	int take(const Protocol::Binding& admit, NativeStandardSnapshot& output) noexcept override {
-		check(!consumed && Protocol::sameBinding(admit, expected));
-		consumed = true;
-		output = std::move(snapshot);
-		return 0;
-	}
-};
-
 static void run(Case scenario) {
 	int link[2];
 	pair(link);
@@ -322,13 +310,17 @@ static void run(Case scenario) {
 	ExternalSupervisor service(sender, {4, child, {0x49}}, pin(server), pin(child),
 		FD(open("/proc/self/exe", O_PATH | O_CLOEXEC)));
 	const auto admit = binding(child, dserver_exec_startup_admit);
-	IssueRecord record;
-	record.expected = admit;
+	ExternalSupervisor::IssuedStandards record;
+	NativeStandardSnapshot issuedSlots;
+	int lastSlot = -1;
 	if (repairing(scenario)) {
 		for (unsigned i = 0; i < 3; ++i) {
 			if (i == 2 && scenario == Case::MissingIssue) continue;
-			check(!record.snapshot.record(i, FD(fcntl(issued.fd(), F_DUPFD_CLOEXEC, 3))));
+			check(!issuedSlots.record(i, FD(fcntl(issued.fd(), F_DUPFD_CLOEXEC, 3))));
 		}
+		lastSlot = issuedSlots.slots[2].fd();
+		check(!record.retain(admit, std::move(issuedSlots)));
+		check(record.retain(admit, {}) == -EALREADY);
 	}
 	check(service.respondStandards(admit, Mode::PreserveExisting) == -ENOTCONN);
 	ready(control.fd());
@@ -360,10 +352,13 @@ static void run(Case scenario) {
 		context = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::milliseconds(350));
 	if (repairing(scenario) || scenario == Case::MissingAuthority) mode = Mode::RepairClosed;
 	int result = service.respondStandards(expected, mode, context, repairing(scenario) ? &record : nullptr);
-	check(record.consumed == (repairing(scenario) && scenario != Case::RepairCancel));
+	check(record.taken() == (repairing(scenario) && scenario != Case::RepairCancel));
 	if (scenario == Case::RepairCancel) {
-		check(record.snapshot.slots[2].fd() >= 3 && service.replacement() < 0);
-		record.snapshot = {};
+		check(record.pending() && lastSlot >= 3 && fcntl(lastSlot, F_GETFD) >= 0 && service.replacement() < 0);
+		record.discard();
+		check(fcntl(lastSlot, F_GETFD) < 0 && errno == EBADF);
+		NativeStandardSnapshot replay;
+		check(record.take(admit, replay) == -EALREADY);
 	}
 	if (scenario == Case::Normal) {
 		check(!result);

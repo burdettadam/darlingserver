@@ -232,10 +232,49 @@ public:
 	// Never populate this from the child, its Confirm packet or a new sample.
 	// The owner must discard pending rights on terminal return, including
 	// cancellation before take(). Only retry while the session remains open.
-	struct IssuedStandards {
-		virtual ~IssuedStandards() = default;
-		virtual int take(const SupervisorStandardProtocol::Binding& admit,
-			NativeStandardSnapshot& issued) noexcept = 0;
+	class IssuedStandards final {
+		using Protocol = SupervisorStandardProtocol;
+		Protocol::Binding _expected{};
+		NativeStandardSnapshot _descriptions;
+		enum class State { Empty, Pending, Taken, Discarded };
+		State _state = State::Empty;
+	public:
+		IssuedStandards() = default;
+		IssuedStandards(const IssuedStandards&) = delete;
+		IssuedStandards& operator=(const IssuedStandards&) = delete;
+		// Retain the producer's descriptions once. This record neither
+		// opens replacements nor selects which sources are authorized.
+		int retain(const Protocol::Binding& admit, NativeStandardSnapshot&& issued) noexcept {
+			if (_state != State::Empty) return -EALREADY;
+			if (!Protocol::validBinding(admit) || admit.phase != dserver_exec_startup_admit)
+				return -EINVAL;
+			_expected = admit;
+			_descriptions = std::move(issued);
+			_state = State::Pending;
+			return 0;
+		}
+		int take(const Protocol::Binding& admit, NativeStandardSnapshot& output) noexcept {
+			if (_state == State::Empty) {
+				discard();
+				return -ENODATA;
+			}
+			if (!pending()) return -EALREADY;
+			if (!Protocol::sameBinding(admit, _expected)) {
+				discard();
+				return -ESTALE;
+			}
+			_state = State::Taken;
+			output = std::move(_descriptions);
+			return 0;
+		}
+		bool pending() const noexcept { return _state == State::Pending; }
+		bool taken() const noexcept { return _state == State::Taken; }
+		void discard() noexcept {
+			if (_state == State::Empty || pending()) {
+				_descriptions = {};
+				_state = State::Discarded;
+			}
+		}
 	};
 	int respondStandards(SupervisorStandardProtocol::Binding admit, StandardMode mode,
 		const NativeWorkContext& context = {}, IssuedStandards* authority = nullptr);
