@@ -52,8 +52,8 @@ public:
 		// An installed snapshot requires a complete memory launch. Only
 		// enrollment-only owners may omit it.
 		std::optional<FD> verifiedInitialImage;
-		// Cancellation only. Never use the request channel as an enrollment
-		// channel or as the source of the selected identity.
+		// Cancellation and consistency only. The selected identity must be
+		// independent of both the request and the enrollment channel.
 		SupervisorTransport::RequestLifetime requester;
 	};
 	// Only process lifetimes are learned after launch. This is a native
@@ -83,7 +83,10 @@ public:
 		int begin(LaunchInputs inputs) {
 			if (_inputs || _enrolling) return -EBUSY;
 			if (!_listener) return -EBADF;
-			if (int error = inputs.requester.status()) return error;
+			const int error = inputs.verifiedInitialImage
+				? inputs.requester.checkOrdinary(inputs.uid, inputs.gid)
+				: inputs.requester.status();
+			if (error) return error;
 			_inputs.emplace(std::move(inputs));
 			return 0;
 		}

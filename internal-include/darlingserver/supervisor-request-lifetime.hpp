@@ -61,6 +61,15 @@ public:
 		return pins ? pins->status() : -ENODATA;
 	}
 
+	// Compare against independently selected IDs. A lifetime-only pin cannot
+	// establish this match. Neither the match nor the channel grants a launch.
+	int checkOrdinary(uid_t uid, gid_t gid) const noexcept {
+		if (!pins) return -ENODATA;
+		if (pins->check != Check::OrdinaryIds ||
+			pins->expected.uid != uid || pins->expected.gid != gid) return -EPERM;
+		return pins->status();
+	}
+
 	// Copies of the context must survive the original callback and descriptor
 	// reuse. Only inspect the retained handles at synchronous work checkpoints.
 	NativeWorkContext context(const NativeWorkContext& parent = {}) const {
