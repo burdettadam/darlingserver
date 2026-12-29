@@ -50,7 +50,7 @@ class StartWatch final {
 				sd_bus_message_exit_container(message) >= 0 && !allowed &&
 				!self.request.checkOrdinary(self.selected->launcherUid, self.selected->launcherGid) &&
 				Clock::now() < self.request.retainedAt() + SupervisorPolicy::window) {
-			const char refusal = 'D';
+			const char refusal = challenge ? Request::startChallenge : Request::startDenied;
 			(void)send(self.request.channel(), &refusal, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
 		}
 		self.finish();
