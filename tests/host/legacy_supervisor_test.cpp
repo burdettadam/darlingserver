@@ -112,6 +112,7 @@ int main(int argc, char** argv) {
 		SupervisorEvent::ListenerWatch enrollment(pending, session);
 		check(!enrollment.attach(event));
 		using Clock = NativeWorkContext::Clock;
+		using Outcome = SupervisorEvent::ListenerWatch::Outcome;
 		auto drive = [&](const ExternalSupervisor::LaunchAuthority& bound) {
 			const auto end = Clock::now() + std::chrono::seconds(2);
 			do {
@@ -226,8 +227,8 @@ int main(int argc, char** argv) {
 #ifdef DSERVER_TEST_SUPERVISOR_EVENT
 		std::optional<ExternalSupervisor> other;
 		check(enrollment.enroll(other) == -EBUSY && !other && pending);
-		drive(pending);
-		check(enrollment.takeResult() == 0);
+		const auto handoff = enrollment.run(Clock::now() + std::chrono::seconds(2));
+		check(handoff.outcome == Outcome::Enrolled && !handoff.status);
 		check(!enrollment.takeResult());
 		check(enrollment.attach(event) == -EBADF);
 #else
@@ -280,11 +281,16 @@ int main(int argc, char** argv) {
 		// actual service event loop until the attempt is consumed.
 		auto waitStopped = [&](int expected) {
 			drive(stopped);
-			check(!stopped.hasInputs() && !session && stopped.listener() == next);
 			check(retry.enroll(session) == -EBUSY);
-			check(retry.takeResult() == expected && !retry.takeResult());
+			const auto failure = retry.run(Clock::now() + std::chrono::seconds(2));
+			check(failure.outcome == Outcome::Failed && failure.status == expected);
+			check(!stopped.hasInputs() && !session && stopped.listener() == next);
+			check(!retry.takeResult());
 			check(sd_event_run(event, 0) == 0);
 		};
+		const auto expired = retry.run(Clock::now());
+		check(expired.outcome == Outcome::WaitExpired && expired.status == -ETIMEDOUT);
+		check(stopped && !session && !retry.takeResult());
 		check(!shutdown(client.fd(), SHUT_WR));
 		waitStopped(-ECANCELED);
 		check(!stopped.begin(request(client)));
@@ -328,7 +334,9 @@ int main(int argc, char** argv) {
 #ifdef DSERVER_TEST_SUPERVISOR_EVENT
 		// Enrollment has consumed the record. The independent watch still
 		// owns the original child handle and reaps exactly once.
-		check(sd_event_loop(event) == 0);
+		const auto shutdown = retry.run(Clock::now() + std::chrono::seconds(2));
+		check(shutdown.outcome == Outcome::Stopped && !shutdown.status);
+		check(sd_event_get_state(event) == SD_EVENT_FINISHED);
 		check(waitpid(caller, nullptr, WNOHANG) == -1 && errno == ECHILD);
 		sd_event_source_unref(watch);
 		sd_event_unref(event);

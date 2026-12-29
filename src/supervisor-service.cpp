@@ -44,7 +44,12 @@ int serve() {
 	if (result < 0) return result;
 	result = sd_notify(1, "READY=1");
 	if (result <= 0) return -ENOTCONN;
-	return sd_event_loop(event);
+	const auto handoff = enrollment.run();
+	if (handoff.outcome != SupervisorEvent::ListenerWatch::Outcome::Enrolled)
+		return handoff.status;
+	// Enrollment alone never authorizes an initial image or a reply.
+	// No installed launch producer currently supplies the startup gate.
+	return -EPERM;
 }
 }
 
