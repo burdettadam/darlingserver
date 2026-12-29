@@ -15,13 +15,14 @@ inline int enableStartupCredentials(int socket) noexcept {
 	return setsockopt(socket, SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)) < 0 ? -errno : 0;
 }
 
-// The child sends one byte after checking its permanent ID drop, then blocks
-// for the server. Compare IDs in the receiving server's namespaces. This
-// authenticates that message only. Parentage and lifetime still require the
-// direct-child check and owned pidfd in StartupComposefsChild.
-inline int receiveStartupReadiness(int socket, const struct ucred& expected) noexcept {
+// Accept exactly one fixed message from the expected process. This
+// authenticates the message only, never its parentage or lifetime.
+template<size_t N>
+inline int receiveStartupMessage(int socket, const struct ucred& expected,
+		const char (&token)[N]) noexcept {
+	static_assert(N > 1);
 	if (expected.pid <= 0) return -EINVAL;
-	char marker[2]{};
+	char marker[N]{};
 	struct iovec payload{marker, sizeof(marker)};
 	alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(sizeof(struct ucred))]{};
 	struct msghdr message{};
@@ -57,12 +58,20 @@ inline int receiveStartupReadiness(int socket, const struct ucred& expected) noe
 		}
 	}
 	if (!received) return -ECONNRESET;
-	if (received != 1 || marker[0] != '.' || !credentials || unexpected ||
+	if (received != static_cast<ssize_t>(N - 1) || std::memcmp(marker, token, N - 1) || !credentials || unexpected ||
 		(message.msg_flags & (MSG_CTRUNC | MSG_TRUNC))) return -EPROTO;
 	if (sender.pid != expected.pid || sender.uid != expected.uid || sender.gid != expected.gid) return -EPERM;
 	// Restore the socket's original framing before any optional stream handoff.
 	const int disabled = 0;
 	return setsockopt(socket, SOL_SOCKET, SO_PASSCRED, &disabled, sizeof(disabled)) < 0 ? -errno : 0;
+}
+
+// The child sends one byte after checking its permanent ID drop, then blocks
+// for the server. Compare IDs in the receiving server's namespaces. This
+// authenticates that message only. Parentage and lifetime still require the
+// direct-child check and owned pidfd in StartupComposefsChild.
+inline int receiveStartupReadiness(int socket, const struct ucred& expected) noexcept {
+	return receiveStartupMessage(socket, expected, ".");
 }
 }
 

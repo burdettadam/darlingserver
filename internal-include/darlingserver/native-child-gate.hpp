@@ -29,6 +29,10 @@ inline int verifyDirect(pid_t pid, FD& lifetime) {
 	return 0;
 }
 
+// Verify the ordinary CLI after exec, while it is still a direct child.
+// Readiness alone is not an image check or a source of identity.
+int verifyOrdinaryImage(pid_t pid, FD& lifetime, int executable, uid_t uid, gid_t gid);
+
 // Single-threaded native parent. The owner retains the creation pidfd
 // through release or rollback, and is responsible for reaping either way.
 class Gate final {
