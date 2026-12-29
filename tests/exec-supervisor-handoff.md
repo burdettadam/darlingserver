@@ -23,6 +23,45 @@ process and both returned channels must identify the same live supervisor
 with native UID and GID zero. An independent socket activator with a different
 PID does not meet this requirement.
 
+## Ordinary startup contract for review
+
+The proposed host action covers one ordinary start of the selected
+installation for the invoking user. It grants no guest command, account
+transition, prefix ownership change or permission to run sudo. Keep the
+guest command and its arguments on the existing shellspawn path. The
+ComposeFS selection must still have `guest_activation` set to false.
+
+The installed service currently has neither a start action nor a worker
+for registered sessions. Its enrollment socket
+is dedicated to the server protocol below. Never treat a connection there
+as a start request. The [polkit controls](polkit/README.md) exercise only
+refusal. They deliberately fail on an affirmative response.
+
+| Boundary | Evidence required before proceeding | Failure handling |
+| --- | --- | --- |
+| Original request | Independently established real invoking IDs, original live process and connection, and the selected installation and owner | Reject missing or inconsistent evidence before preparing a prefix |
+| Host decision | A fresh polkit decision for that request alone, with no retained authorization | Refuse denial, unresolved challenge, unavailable authority, timeout or disconnect |
+| Process creation | The supervisor owns the direct child and retains its kernel lifetime handle. Observer exclusion applies from creation | Retire the attempt on any missing evidence. Never adopt an externally created caller |
+| Enrollment | The same installation, expected executables and live process chain match the single launch record | Consume the attempt on failure. Require fresh evidence on retry |
+
+The request and the child are distinct processes. A socket peer identifies
+the connector. Its credentials cannot by themselves establish the real
+invoking IDs of a set-ID client. A systemd unit's account, logind membership
+or the installation's launcher IDs cannot substitute for the original
+request. A polkit result does not change the service child's real IDs.
+The installed unit must retain its sandbox and ownership restrictions.
+
+Acceptance requires the installed CLI to start a stopped prefix through
+the service, reach launchd and shellspawn, and return zero from
+`darling shell /usr/bin/true`. Check real and effective IDs separately with
+`darling shell /usr/bin/id` against the expected ordinary account. Verify
+installed supplementary groups independently of directory membership.
+Reject unsolicited or repeated enrollment without publishing a new PID
+or readiness. Release all resources for the refused attempt and verify
+clean shutdown and fresh startup. A test wrapper, a previously running prefix or an isolated
+policy response cannot establish this result. Restricted execution and
+unchanged sudo authentication require separate guest qualification.
+
 ## Local SOCK_SEQPACKET protocol
 
 1. The launcher sends one native-endian 40-byte Enrollment packet containing
@@ -213,8 +252,9 @@ thread count stays constant. The child must remain single-threaded for
 these observations. A supervised credential commit also retains the exact
 confirmation owner through unlocked verification and the task lock.
 
-The service owner still has to install the listener, establish image
-authority independently, and supply the memory capture responder. These
+The installed service opens the listener and pins the selected images.
+It still needs an independently authorized launch before it can use the
+memory capture responder for an installed session. These
 checks cannot prove absence of previously acquired observer handles or
 continuous descriptor stability. Production restricted activation stays
 disabled pending that evidence and guest acceptance.
