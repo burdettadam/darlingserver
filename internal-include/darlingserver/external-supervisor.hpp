@@ -88,6 +88,18 @@ public:
 		explicit operator bool() const { return _attempt && _attempt->processes.has_value(); }
 		int listener() const { return _listener.fd(); }
 		bool hasInputs() const { return _attempt.has_value(); }
+		// A job driver can keep watching the original requester after
+		// policy processing. Never reconstruct its pins from a PID or
+		// accept another marker. Observation does not authorize dispatch.
+		int observePrepared(Request& peer) const {
+			if (_busy || peer.channel() >= 0) return -EBUSY;
+			if (!_attempt || !_attempt->verifiedInitialImage || _attempt->caller ||
+					_attempt->memory || _attempt->processes) return -ENODATA;
+			if (int error = _attempt->requester.status()) return error;
+			if (Clock::now() >= _attempt->deadline) return -ETIMEDOUT;
+			peer = _attempt->requester;
+			return 0;
+		}
 		// Only a prepared initial launch with no child can be withdrawn
 		// here. Launched callers must go through their existing reaper.
 		int withdrawPrepared() {

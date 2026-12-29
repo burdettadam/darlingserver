@@ -65,7 +65,23 @@ public:
 	int attach(sd_event* loop, const Request& request, Clock::duration budget,
 			Receive readMarker, Cancel retire, void* owner) {
 		if (active()) return -EBUSY;
-		if (!loop || !readMarker || !retire || request.channel() < 0) return -EINVAL;
+		if (!readMarker) return -EINVAL;
+		return install(loop, request, budget, readMarker, retire, owner);
+	}
+
+	// Transfer cancellation monitoring after the policy event loop has
+	// consumed the sole marker. The job budget still starts at retention.
+	int follow(sd_event* loop, const Request& request, uid_t uid, gid_t gid,
+			Clock::duration budget, Cancel retire, void* owner) {
+		if (active()) return -EBUSY;
+		if (!request.acceptedOrdinary(uid, gid)) return -EPERM;
+		return install(loop, request, budget, nullptr, retire, owner);
+	}
+
+private:
+	int install(sd_event* loop, const Request& request, Clock::duration budget,
+			Receive readMarker, Cancel retire, void* owner) {
+		if (!loop || !retire || request.channel() < 0) return -EINVAL;
 		deadline = request.retainedAt() + budget;
 		auto left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - Clock::now()).count();
 		if (left <= 0) return -ETIMEDOUT;
