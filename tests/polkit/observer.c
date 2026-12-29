@@ -1,38 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Isolated VM only. No launcher, enrollment, authentication agent or grant.
-#include <systemd/sd-bus.h>
-#include <errno.h>
-#include <unistd.h>
+#include "refusal.h"
 
 #define FIXTURE "org.darlinghq.Fixture"
-#define AUTHORITY "org.freedesktop.PolicyKit1"
-
-enum result { DENIED, CHALLENGE, UNAVAILABLE };
 
 static int check(sd_bus *bus, const char *sender, const char *action) {
 	sd_bus_message *reply = NULL;
 	sd_bus_error error = SD_BUS_ERROR_NULL;
 	// No caller-provided details, interaction flag or retained authorization.
-	int status = sd_bus_call_method(bus, AUTHORITY, "/org/freedesktop/PolicyKit1/Authority",
-		AUTHORITY ".Authority", "CheckAuthorization", &error, &reply,
+	int status = sd_bus_call_method(bus, CHECK_AUTHORITY, &error, &reply,
 		"(sa{sv})sa{ss}us", "system-bus-name", 1, "name", "s", sender,
 		action, 0, 0U, "");
-	if (status < 0) {
-		// The isolated image deliberately omits D-Bus activation of polkitd.
-		int missing = sd_bus_error_has_name(&error, SD_BUS_ERROR_SERVICE_UNKNOWN);
-		sd_bus_error_free(&error);
-		return missing ? UNAVAILABLE : status;
-	}
-
-	int allowed = 1, challenge = 0;
-	int valid = sd_bus_message_has_signature(reply, "(bba{ss})") > 0 &&
-		sd_bus_message_enter_container(reply, 'r', "bba{ss}") > 0 &&
-		sd_bus_message_read(reply, "bb", &allowed, &challenge) > 0 &&
-		sd_bus_message_skip(reply, "a{ss}") > 0 &&
-		sd_bus_message_exit_container(reply) >= 0;
-	sd_bus_message_unref(reply);
-	if (!valid || allowed) return -EPROTO;
-	return challenge ? CHALLENGE : DENIED;
+	return refusal_result(status, reply, &error);
 }
 
 static int observe(sd_bus_message *message, void *data, sd_bus_error *error) {

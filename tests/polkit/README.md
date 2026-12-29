@@ -37,3 +37,24 @@ response or any other error fails the test. No outcome authorizes work.
 The client checks IDs and the missing runtime directory at the boundaries.
 This does not establish a relationship to a supervisor child, exclude
 observers, test interactive authentication or qualify an installed launch.
+
+## Ordinary socket peer
+
+The optional `peer.cpp` adapter uses the same refusal parser with a Linux
+process handle. Build it as C++17 with the native supervisor include
+directories and link the VM driver to dserver_external_supervisor and
+libsystemd. Keep the same two policy actions and start polkitd.
+
+Use a private AF_UNIX SOCK_SEQPACKET listener in the isolated VM. The
+controlled non-set-ID client must independently check that real, effective
+and saved user and group IDs are all 1000 and keep its connection open.
+Pass the accepted socket to `extern "C" int check_peer_refusals(int)`.
+Require zero for the two expected refusals. Then have the client close its
+write side while staying alive. After POLLRDHUP require -EPIPE from a
+second call before closing the socket. Keep the client and observer bounded
+by the VM driver's deadline.
+
+This variant requires SO_PEERPIDFD and polkit support for a unix-process
+subject with a pidfd. It never substitutes a numeric PID. Socket credentials
+describe the connector at connection time. They cannot establish the real
+IDs of a set-ID client or ownership of a later launch.
