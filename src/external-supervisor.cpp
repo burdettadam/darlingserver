@@ -320,11 +320,18 @@ int ExternalSupervisor::sendReply(int fd, const NativeWorkContext& budget, Valid
 
 pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	NativeExecGenerationObserver::CaptureIdentity identity, int (*validate)(int),
-	FD& delivery, bool escrowStandardPlans) {
+	FD& delivery, bool escrowStandardPlans, const NativeWorkContext& context) {
 	if (!_inputs || _caller || _memory) return -EALREADY;
 	if (delivery.fd() >= 0) return -EBUSY;
 	if (!_inputs->verifiedInitialImage) return -ENODATA;
 	if (identity.uid != _inputs->uid || identity.gid != _inputs->gid) return -ESTALE;
+	// A failing predicate must not unwind past a gated child.
+	const auto checkpoint = [&context]() noexcept {
+		try { return serviceStatus(context.checkpoint()); }
+		catch (const std::bad_alloc&) { return -ENOMEM; }
+		catch (...) { return -EIO; }
+	};
+	if (int error = checkpoint()) return error;
 	auto& image = *_inputs->verifiedInitialImage;
 	FD copy(fcntl(image.fd(), F_DUPFD_CLOEXEC, 3));
 	if (copy.fd() < 0) return -errno;
@@ -362,10 +369,14 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	reader = {};
 	FD lifetime(pin);
 	int error = retainCallerPin(child, lifetime);
-	if (!error) {
-		ssize_t count;
-		do { count = send(writer.fd(), ".", 1, MSG_NOSIGNAL); } while (count < 0 && errno == EINTR);
+	while (!error) {
+		// The release byte commits the handoff. Recheck the original
+		// deadline and cancellation state on every interrupted send.
+		error = checkpoint();
+		if (error) break;
+		const ssize_t count = send(writer.fd(), ".", 1, MSG_NOSIGNAL);
 		if (count == 1) return child;
+		if (count < 0 && errno == EINTR) continue;
 		error = count < 0 ? -errno : -EPIPE;
 	}
 	// EOF alone cannot retire a stopped child. Keep the creation pin

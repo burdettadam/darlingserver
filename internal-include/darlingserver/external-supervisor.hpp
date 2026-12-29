@@ -77,8 +77,11 @@ public:
 		// Single-threaded owner only. Return a retained child PID to the
 		// supervisor, zero and a private image alias to the child, or -errno.
 		// The supervisor remains responsible for reaping a successful child.
+		// Cancellation before preparation leaves the selection available.
+		// Once cloned, cancellation retires the child and consumes the record.
 		pid_t createCaller(NativeExecGenerationObserver::CaptureIdentity identity,
-			int (*validate)(int), FD& delivery, bool escrowStandardPlans = false);
+			int (*validate)(int), FD& delivery, bool escrowStandardPlans = false,
+			const NativeWorkContext& context = {});
 		// The native owner retains its own child before accepting the two
 		// descendant pins. This alone never authorizes enrollment.
 		int retainCaller(pid_t pid, FD lifetime);
