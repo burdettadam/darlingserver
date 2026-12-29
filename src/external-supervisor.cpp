@@ -465,6 +465,35 @@ int ExternalSupervisor::LaunchAuthority::copyCallerLifetime(FD& output) const {
 	return copyLaunchDescriptor(_attempt->caller->lifetime, output);
 }
 
+int ExternalSupervisor::LaunchAuthority::bind(ProcessPins processes, NativeWorkContext::Clock::time_point limit) {
+	if (_busy) return -EBUSY;
+	if (!_attempt || _attempt->processes) return -EALREADY;
+	if (!_attempt->caller) return -ENODATA;
+	const auto deadline = NativeWorkContext::Clock::now() + SupervisorTransport::timeout;
+	_attempt->deadline = limit < deadline ? limit : deadline;
+	_attempt->processes.emplace(std::move(processes));
+	return 0;
+}
+
+int ExternalSupervisor::LaunchAuthority::retireIfStopped() {
+	if (_busy) return -EBUSY;
+	if (!*this) return -ENODATA;
+	const auto& pins = *_attempt->processes;
+	int result = 0;
+	if (_attempt->requester.status()) result = -ECANCELED;
+	else if (NativeWorkContext::Clock::now() >= _attempt->deadline) result = -ETIMEDOUT;
+	else {
+		result = processLifetimeStatus(_attempt->caller->lifetime.fd(), MissingLifetime::InvalidDescriptor);
+		if (!result) result = processLifetimeStatus(pins.childPin.fd(), MissingLifetime::InvalidDescriptor);
+		if (!result) {
+			result = processLifetimeStatus(pins.launcherPin.fd(), MissingLifetime::InvalidDescriptor);
+			if (result == -ESRCH) result = -EPIPE;
+		}
+	}
+	if (result) _attempt.reset();
+	return result;
+}
+
 int ExternalSupervisor::LaunchAuthority::rejectUnregistered(int fd) const {
 	if (*this || _busy) return -EBUSY;
 	if (fd < 0 || fd != listener()) return -EBADF;
@@ -484,7 +513,7 @@ int ExternalSupervisor::LaunchAuthority::enroll(
 	auto& caller = *record.caller;
 	auto& pins = *record.processes;
 	const int listener = _listener.fd();
-	const auto deadline = NativeWorkContext::Clock::now() + SupervisorTransport::timeout;
+	const auto deadline = record.deadline;
 	const auto budget = record.requester.context(context.withDeadline(deadline));
 	if (int error = serviceStatus(budget.checkpoint())) return error;
 	// Reject stale or transposed pins before waiting. Defer the full image,

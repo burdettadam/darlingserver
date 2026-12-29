@@ -62,6 +62,7 @@ public:
 			std::optional<MemoryLaunch> memory;
 			std::optional<LaunchCaller> caller;
 			std::optional<ProcessPins> processes;
+			NativeWorkContext::Clock::time_point deadline;
 		};
 		// The event loop watches this descriptor across single-use records.
 		FD _listener;
@@ -107,12 +108,13 @@ public:
 		// An event source outlives the consumed launch record. Duplicate
 		// the retained handle, never reopen a caller by numeric PID.
 		int copyCallerLifetime(FD& output) const;
-		int bind(ProcessPins processes) {
-			if (_busy) return -EBUSY;
-			if (!_attempt || _attempt->processes) return -EALREADY;
-			if (!_attempt->caller) return -ENODATA;
-			_attempt->processes.emplace(std::move(processes));
-			return 0;
+		int bind(ProcessPins processes, NativeWorkContext::Clock::time_point limit =
+			NativeWorkContext::Clock::time_point::max());
+		// A quiet listener can still lose the requester or a process pin.
+		// A terminal observation consumes the record without accepting a peer.
+		int retireIfStopped();
+		int pollTimeoutMilliseconds() const {
+			return *this ? NativeWorkContext{}.withDeadline(_attempt->deadline).pollTimeoutMilliseconds() : 0;
 		}
 		int rejectUnregistered(int fd) const;
 		int enroll(std::optional<ExternalSupervisor>& session, const NativeWorkContext& context = {});

@@ -10,11 +10,46 @@ namespace DarlingServer::SupervisorEvent {
 class ListenerWatch final {
 	ExternalSupervisor::LaunchAuthority& owner;
 	sd_event_source* source = nullptr;
+	sd_event_source* timer = nullptr;
 
 	// Only the service can supply a destination. A readable socket never
 	// creates a launch record or supplies its process pins.
 	std::optional<ExternalSupervisor>& destination;
 	std::optional<int> completed;
+
+	// Use the same observation interval as the native transport, but
+	// never wait on a silent peer inside an event callback.
+	static int tick(sd_event_source* timer, uint64_t, void* userdata) {
+		auto& watch = *static_cast<ListenerWatch*>(userdata);
+		auto* event = sd_event_source_get_event(timer);
+		if (!watch.owner) return 0;
+		if (watch.completed || watch.destination) return sd_event_exit(event, 1);
+		if (int error = watch.owner.retireIfStopped()) {
+			if (watch.owner) return sd_event_exit(event, 1);
+			watch.completed = error;
+		}
+		return 0;
+	}
+
+	static int prepare(sd_event_source* source, void* userdata) {
+		auto& watch = *static_cast<ListenerWatch*>(userdata);
+		if (!watch.owner) return 0;
+		auto* event = sd_event_source_get_event(source);
+		const uint64_t interval = watch.owner.pollTimeoutMilliseconds() * 1000ULL;
+		if (!watch.timer) {
+			if (sd_event_add_time_relative(event, &watch.timer, CLOCK_MONOTONIC,
+					interval, 1000, tick, &watch) < 0) return sd_event_exit(event, 1);
+			return 0;
+		}
+		// Unrelated activity must not postpone an already armed check.
+		int state;
+		if (sd_event_source_get_enabled(watch.timer, &state) < 0) return sd_event_exit(event, 1);
+		if (state == SD_EVENT_OFF &&
+			(sd_event_source_set_time_relative(watch.timer, interval) < 0 ||
+			 sd_event_source_set_enabled(watch.timer, SD_EVENT_ONESHOT) < 0))
+			return sd_event_exit(event, 1);
+		return 0;
+	}
 
 	static int dispatch(sd_event_source* source, int listener, uint32_t events, void* userdata) {
 		auto& watch = *static_cast<ListenerWatch*>(userdata);
@@ -46,13 +81,20 @@ public:
 	}
 	ListenerWatch(const ListenerWatch&) = delete;
 	ListenerWatch& operator=(const ListenerWatch&) = delete;
-	~ListenerWatch() { sd_event_source_disable_unref(source); }
+	~ListenerWatch() {
+		sd_event_source_disable_unref(timer);
+		sd_event_source_disable_unref(source);
+	}
 
 	int attach(sd_event* event) {
 		if (source) return -EBUSY;
 		if (!event) return -EINVAL;
 		if (owner.listener() < 0) return -EBADF;
-		return sd_event_add_io(event, &source, owner.listener(), EPOLLIN, dispatch, this);
+		int result = sd_event_add_io(event, &source, owner.listener(), EPOLLIN, dispatch, this);
+		if (result < 0) return result;
+		result = sd_event_source_set_prepare(source, prepare);
+		if (result < 0) source = sd_event_source_disable_unref(source);
+		return result;
 	}
 
 	// A previously bound launch is the only consumer during enrollment.
@@ -64,6 +106,7 @@ public:
 		if (!owner) return -ENODATA;
 		int result = sd_event_source_set_enabled(source, SD_EVENT_OFF);
 		if (result < 0) return result;
+		timer = sd_event_source_disable_unref(timer);
 		result = owner.enroll(session, context);
 		if (!result) {
 			source = sd_event_source_unref(source);

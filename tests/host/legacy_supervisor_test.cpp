@@ -111,6 +111,14 @@ int main(int argc, char** argv) {
 		check(sd_event_new(&event) >= 0);
 		SupervisorEvent::ListenerWatch enrollment(pending, session);
 		check(!enrollment.attach(event));
+		using Clock = NativeWorkContext::Clock;
+		auto drive = [&](const ExternalSupervisor::LaunchAuthority& bound) {
+			const auto end = Clock::now() + std::chrono::seconds(2);
+			do {
+				const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(end - Clock::now());
+				check(remaining.count() > 0 && sd_event_run(event, remaining.count()) > 0);
+			} while (bound);
+		};
 		check(enrollment.attach(event) == -EBUSY);
 		check(enrollment.enroll(session) == -ENODATA);
 #else
@@ -164,13 +172,19 @@ int main(int argc, char** argv) {
 		check(!shutdown(client.fd(), SHUT_WR));
 		// No per-call context: the launch itself must retain cancellation.
 		check(!enrollment.takeResult());
-		check(sd_event_run(event, 1000000) > 0);
+		drive(pending);
 		check(enrollment.enroll(session) == -EBUSY);
 		check(enrollment.takeResult() == -ECANCELED);
 		check(!enrollment.takeResult());
 		check(!session && !pending && !pending.hasInputs() && pending.listener() == watched);
 		check(pending.enroll(session) == -EALREADY);
 #endif
+		// A socket already waiting in the backlog cannot renew the budget.
+		check(!issue());
+		check(!pending.retainCaller(caller, pin(caller)));
+		check(!pending.bind(processes(), NativeWorkContext::Clock::now()));
+		check(enrollment.enroll(session) == -ETIMEDOUT);
+		check(!session && !pending.hasInputs() && pending.listener() == watched);
 		// Interrupt after preparation but before accept. The real connection
 		// must still be pending for the fresh launch below.
 		for (int expected : {-ENOMEM, -EIO}) {
@@ -212,7 +226,7 @@ int main(int argc, char** argv) {
 #ifdef DSERVER_TEST_SUPERVISOR_EVENT
 		std::optional<ExternalSupervisor> other;
 		check(enrollment.enroll(other) == -EBUSY && !other && pending);
-		check(sd_event_run(event, 1000000) > 0);
+		drive(pending);
 		check(enrollment.takeResult() == 0);
 		check(!enrollment.takeResult());
 		check(enrollment.attach(event) == -EBADF);
@@ -261,16 +275,36 @@ int main(int argc, char** argv) {
 		check(stopped.enroll(session) == -EBUSY && stopped);
 		session.reset();
 		check(pending.enroll(session) == -EALREADY);
+#ifdef DSERVER_TEST_SUPERVISOR_EVENT
+		// No connector is queued on the replacement listener. Drive the
+		// actual service event loop until the attempt is consumed.
+		auto waitStopped = [&](int expected) {
+			drive(stopped);
+			check(!stopped.hasInputs() && !session && stopped.listener() == next);
+			check(retry.enroll(session) == -EBUSY);
+			check(retry.takeResult() == expected && !retry.takeResult());
+			check(sd_event_run(event, 0) == 0);
+		};
+		check(!shutdown(client.fd(), SHUT_WR));
+		waitStopped(-ECANCELED);
+		check(!stopped.begin(request(client)));
+		check(!stopped.retainCaller(caller, pin(caller)));
+		check(!stopped.bind(processes(), Clock::now() + std::chrono::milliseconds(60)));
+		waitStopped(-ETIMEDOUT);
+		check(!stopped.begin(request(client)));
+		check(!stopped.retainCaller(caller, pin(caller)));
+		check(!stopped.bind(processes()));
+#endif
 		// The CLI stays alive while the waiting child exits without a new
 		// connection. Its pidfd must interrupt the otherwise idle listener.
 		auto exitPin = pin(record.child);
 		close(stop[1]);
 		pollfd exited{exitPin.fd(), POLLIN, 0};
 		check(poll(&exited, 1, 2000) == 1 && (exited.revents & POLLIN));
-		auto limit = NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(1));
 #ifdef DSERVER_TEST_SUPERVISOR_EVENT
-		check(retry.enroll(session, limit) == -ESRCH);
+		waitStopped(-ESRCH);
 #else
+		auto limit = NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(1));
 		check(stopped.enroll(session, limit) == -ESRCH);
 #endif
 		check(stopped.enroll(session) == -EALREADY);
