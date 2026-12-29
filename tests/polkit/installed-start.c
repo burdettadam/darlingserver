@@ -78,6 +78,16 @@ int main(int argc, char** argv) {
 		close(fd);
 		return 0;
 	}
+	// Only the independent preparation observer verifies the outcome.
+	// A client must never see a positive reply or receive any rights.
+	if (!strcmp(argv[1], "prepare")) {
+		for (int i = 0; i < 2; ++i) {
+			int fd = request('S');
+			if (recv(fd, &c, 1, 0) != 0) return 25;
+			close(fd);
+		}
+		return 0;
+	}
 	if (strcmp(argv[1], "retry")) return 2;
 	int fd = request('R');
 	if (recv(fd, &c, 1, 0) != 0) return 18;

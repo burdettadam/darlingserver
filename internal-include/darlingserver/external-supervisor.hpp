@@ -88,6 +88,16 @@ public:
 		explicit operator bool() const { return _attempt && _attempt->processes.has_value(); }
 		int listener() const { return _listener.fd(); }
 		bool hasInputs() const { return _attempt.has_value(); }
+		// Only a prepared initial launch with no child can be withdrawn
+		// here. Launched callers must go through their existing reaper.
+		int withdrawPrepared() {
+			if (_busy) return -EBUSY;
+			if (!_attempt) return -ENODATA;
+			if (!_attempt->verifiedInitialImage || _attempt->caller ||
+					_attempt->memory || _attempt->processes) return -EBUSY;
+			_attempt.reset();
+			return 0;
+		}
 		// A single packet, bound to this installation and requester. This
 		// records intent only. No attempt exists while policy is pending.
 		class StartIntent final {

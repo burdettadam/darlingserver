@@ -374,7 +374,7 @@ int ExternalSupervisor::LaunchAuthority::prepareInputs(Request requester, Clock:
 		if (int result = copyLaunchDescriptor(_selection->loader, inputs.initialLoader)) return result;
 	if (_selection->initialImage)
 		if (int result = copyLaunchDescriptor(*_selection->initialImage, inputs.verifiedInitialImage.emplace())) return result;
-	if (int result = requester.status()) return result;
+	if (int result = checkRequest(requester, deadline)) return result;
 	inputs.requester = std::move(requester);
 	_attempt.emplace(std::move(inputs));
 	return 0;

@@ -2,7 +2,6 @@
 #include <darlingserver/supervisor-endpoint.hpp>
 #include <darlingserver/supervisor-event.hpp>
 #include <darlingserver/supervisor-installation.hpp>
-#include <darlingserver/supervisor-start.hpp>
 #include <systemd/sd-daemon.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -48,12 +47,19 @@ int serve() {
 	if (result < 0) return result;
 	result = sd_notify(1, "READY=1");
 	if (result <= 0) return -ENOTCONN;
-	const auto handoff = enrollment.run();
-	if (handoff.outcome != SupervisorEvent::ListenerWatch::Outcome::Enrolled)
-		return handoff.status;
-	// Enrollment alone never authorizes an initial image or a reply.
-	// No installed launch producer currently supplies the startup gate.
-	return -EPERM;
+	for (;;) {
+		const auto handoff = enrollment.run(NativeWorkContext::Clock::time_point::max(), &start);
+		using Outcome = SupervisorEvent::ListenerWatch::Outcome;
+		if (handoff.outcome == Outcome::Prepared) {
+			// The installed unit cannot establish the ordinary caller yet.
+			// Release only this unlaunched attempt, without a success reply.
+			if (int error = owner.withdrawPrepared()) return error;
+			continue;
+		}
+		if (handoff.outcome != Outcome::Enrolled) return handoff.status;
+		// Enrollment alone never authorizes an initial image or a reply.
+		return -EPERM;
+	}
 }
 }
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-#include <darlingserver/external-supervisor.hpp>
+#include <darlingserver/supervisor-start.hpp>
 #include <systemd/sd-event.h>
 #include <sys/wait.h>
 
@@ -99,7 +99,7 @@ public:
 
 	// WaitExpired ends only the caller's wait. The launch keeps its own
 	// deadline and the owner may continue driving the same attempt.
-	enum class Outcome { Stopped, WaitExpired, Failed, Enrolled };
+	enum class Outcome { Stopped, WaitExpired, Failed, Prepared, Enrolled };
 	struct Result {
 		Outcome outcome;
 		int status;
@@ -107,7 +107,8 @@ public:
 
 	// Drive the owning thread, never a nested callback. A service stop
 	// (even with exit code zero) must not release a waiting startup gate.
-	Result run(NativeWorkContext::Clock::time_point end = NativeWorkContext::Clock::time_point::max()) {
+	Result run(NativeWorkContext::Clock::time_point end = NativeWorkContext::Clock::time_point::max(),
+			StartWatch* start = nullptr) {
 		using Clock = NativeWorkContext::Clock;
 		if (!source) return {Outcome::Failed, -ENODATA};
 		// The loop belongs to the caller. Successful enrollment drops source.
@@ -131,6 +132,8 @@ public:
 				}
 				return {Outcome::Enrolled, 0};
 			}
+			// Never fork or duplicate launch inputs inside an sd-bus callback.
+			if (start && start->prepare(owner)) return {Outcome::Prepared, 0};
 			uint64_t wait = UINT64_MAX;
 			if (end != Clock::time_point::max()) {
 				const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(end - Clock::now());

@@ -10,6 +10,13 @@ using Reply = std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)>;
 
 inline constexpr auto window = std::chrono::seconds(3);
 
+// Keep the reply alive until the owning thread has rechecked cancellation.
+// Neither a method error nor an affirmative answer dispatches work here.
+inline int receive(sd_bus_message* message, void* data, sd_bus_error*) {
+	static_cast<Reply*>(data)->reset(sd_bus_message_ref(message));
+	return 1;
+}
+
 // Shared by the event loop and the dedicated worker. A single pinned
 // process is the subject. No client-supplied policy action or details.
 inline int submit(sd_bus* bus, const SupervisorTransport::RequestLifetime& request,
@@ -50,10 +57,6 @@ inline int query(sd_bus* bus, const SupervisorTransport::RequestLifetime& reques
 	if (int error = checkpoint()) return error;
 
 	Reply reply(nullptr, sd_bus_message_unref);
-	auto receive = [](sd_bus_message* message, void* data, sd_bus_error*) {
-		static_cast<Reply*>(data)->reset(sd_bus_message_ref(message));
-		return 1;
-	};
 	sd_bus_slot* pending = nullptr;
 	int status = submit(bus, request, selected, action, receive, &reply, &pending);
 	if (status < 0) return status;

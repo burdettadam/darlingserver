@@ -112,3 +112,19 @@ with the same supervisor PID. Stopping the service must remove both sockets.
 The noninteractive action is fixed by the service. A verified refusal
 returns a single \`D\`. Other outcomes close the channel without granting a
 launch. The fixture policy belongs only in the test image.
+
+## Prepared request observer
+
+Use a separate disposable VM with no production service running. Link
+`prepared.cpp` against the same installation objects, external supervisor
+library, libcrypto and libsystemd as the service. Keep the unit name
+(the credential directory depends on it), hardening, runtime directory and
+selection. Use only the observer as ExecStart and set RemainAfterExit=yes.
+The observer cannot launch a child or enroll a session.
+
+In this observer-only image the fixture policy must return an affirmative
+decision for the ordinary test user. After readiness run `installed-start
+prepare` as UID/GID 1000. Require a normal zero exit from both processes,
+then stop the unit and check that /run/darling is absent. Only the observer
+can verify both preparations and one-shot withdrawals. Client EOF alone
+does not establish success. Never use this policy with the installed service.
