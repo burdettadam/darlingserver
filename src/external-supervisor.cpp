@@ -382,9 +382,9 @@ int ExternalSupervisor::LaunchAuthority::prepareInputs(Request requester, Clock:
 
 pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	NativeExecGenerationObserver::CaptureIdentity identity, int (*validate)(int),
-	FD& delivery, bool escrowStandardPlans, const NativeWorkContext& context, CallerWatch* watch) {
+	CallerDelivery& delivery, bool escrowStandardPlans, const NativeWorkContext& context, CallerWatch* watch) {
 	if (!_attempt || _attempt->caller || _attempt->memory) return -EALREADY;
-	if (_busy || delivery.fd() >= 0) return -EBUSY;
+	if (_busy || delivery) return -EBUSY;
 	if (!_attempt->verifiedInitialImage) return -ENODATA;
 	if (!_selection->selection.matchesLauncher(identity.uid, identity.gid)) return -ESTALE;
 	Operation creation(_busy);
@@ -401,8 +401,9 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	};
 	if (int error = checkpoint()) return error;
 	auto& image = *_attempt->verifiedInitialImage;
-	FD copy;
-	if (int error = copyLaunchDescriptor(image, copy)) return error;
+	const int flags = fcntl(_attempt->callerImage.fd(), F_GETFL);
+	if (flags < 0) return -errno;
+	if (!(flags & O_PATH)) return -EINVAL;
 	std::optional<MemoryLaunch> candidate(MemoryLaunch{std::move(identity),
 		std::move(image), validate, escrowStandardPlans});
 	if (int error = prepareMemoryLaunch(candidate)) {
@@ -428,12 +429,16 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 		writer = {};
 		_listener = {};
 		_selection.reset();
+		// NativeChild uses a private descriptor table. Move this child's
+		// copies out before closing all remaining per-attempt resources.
+		CallerDelivery prepared{std::move(_attempt->callerImage),
+			std::move(_attempt->memory->verifiedInitialImage)};
 		_attempt.reset();
 		char ready;
 		ssize_t count;
 		do { count = recv(reader.fd(), &ready, 1, 0); } while (count < 0 && errno == EINTR);
 		if (count != 1 || ready != '.') _exit(125);
-		delivery = std::move(copy);
+		delivery = std::move(prepared);
 		return 0;
 	}
 	reader = {};

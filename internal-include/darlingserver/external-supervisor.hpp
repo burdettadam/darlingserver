@@ -121,13 +121,20 @@ public:
 		protected:
 			~CallerWatch() = default;
 		};
+		// Only the gated child receives these two close-on-exec handles.
+		// The native CLI is an O_PATH pin for execveat, never a readable
+		// supervisor descriptor. The guest image has a separate lifetime.
+		struct CallerDelivery {
+			FD executable, initialImage;
+			explicit operator bool() const { return executable.fd() >= 0 || initialImage.fd() >= 0; }
+		};
 		// Single-threaded owner only. Return a retained child PID to the
-		// supervisor, zero and a private image alias to the child, or -errno.
+		// supervisor, zero with both handles to the child, or -errno.
 		// The supervisor remains responsible for reaping a successful child.
 		// Cancellation before preparation leaves the selection available.
 		// Once cloned, cancellation retires the child and consumes the record.
 		pid_t createCaller(NativeExecGenerationObserver::CaptureIdentity identity,
-			int (*validate)(int), FD& delivery, bool escrowStandardPlans = false,
+			int (*validate)(int), CallerDelivery& delivery, bool escrowStandardPlans = false,
 			const NativeWorkContext& context = {}, CallerWatch* watch = nullptr);
 		// The native owner retains its own child before accepting the two
 		// descendant pins. This alone never authorizes enrollment.
