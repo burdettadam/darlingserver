@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/inotify.h>
 #include <string>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -516,6 +517,13 @@ static void testCopiedLinks() {
 	writeFile("links/upper/a", "old", 0600, 1000);
 	CHECK(link(at("links/upper/a").c_str(), at("links/upper/b").c_str()) == 0,
 		"prepare an older installed link pair");
+	// Two names for the symlink itself model a read-only bind of the lower.
+	makeLink("a", "links/lower/alias", 2000);
+	CHECK(link(at("links/lower/alias").c_str(), at("links/upper/alias").c_str()) == 0,
+		"share a symbolic link between the source and destination");
+	int events = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	CHECK(events >= 0 && inotify_add_watch(events, at("links/lower/alias").c_str(), IN_DONT_FOLLOW | IN_ATTRIB) >= 0,
+		"watch the shared link itself for metadata writes");
 	int lower = openDir("links/lower"), upper = openDir("links/upper");
 	CHECK(copyTree(lower, upper, false), "copy installed links without owners");
 	struct stat a, b, c;
@@ -525,6 +533,10 @@ static void testCopiedLinks() {
 	CHECK(readFile("links/upper/b") == "installed", "older linked copies receive the new payload");
 	writeFile("links/upper/sub/c", "updated", 0644, 4000);
 	CHECK(copyTree(lower, upper, false), "repeat the copy with edited links");
+	struct inotify_event event;
+	CHECK(read(events, &event, sizeof(event)) == -1 && errno == EAGAIN,
+		"copying a shared symlink leaves the source metadata untouched");
+	close(events);
 	CHECK(readFile("links/upper/a") == "updated" && readFile("links/upper/b") == "updated",
 		"changes through a nested name survive and reach the other names");
 	CHECK(readFile("links/lower/a") == "installed" && readFile("links/upper/local") == "mine" &&

@@ -335,6 +335,12 @@ bool setLinkAttributes(int upperFd, const char* name, const struct stat& from, c
 		skipped(path, "it changed while being updated");
 		return true;
 	}
+	// A read-only bind can expose the installed link itself in the prefix.
+	// Refreshing its timestamps would write to the source, even if unchanged.
+	if (!keepOwners && st.st_dev == from.st_dev && st.st_ino == from.st_ino &&
+			compareTimespec(st.st_mtim, from.st_mtim) == 0) {
+		return true;
+	}
 	if (keepOwners && fchownat(link.get(), "", from.st_uid, from.st_gid, AT_EMPTY_PATH) != 0) {
 		return failed("set the owner of", path);
 	}
