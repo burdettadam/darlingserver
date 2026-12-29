@@ -59,9 +59,7 @@ public:
 	// A bus reply can be dispatched before a queued cancellation event.
 	// Check the original pins and reject extra input at publication too.
 	bool live(uid_t uid, gid_t gid) const {
-		pollfd input{peer.channel(), POLLIN | POLLRDHUP, 0};
-		return !peer.checkOrdinary(uid, gid) && poll(&input, 1, 0) == 0 &&
-			Clock::now() < deadline;
+		return peer.acceptedOrdinary(uid, gid) && Clock::now() < deadline;
 	}
 
 	int attach(sd_event* loop, const Request& request, Clock::duration budget,

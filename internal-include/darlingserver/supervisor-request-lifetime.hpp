@@ -19,7 +19,8 @@ private:
 		ucred expected;
 		Check check;
 		const NativeWorkContext::Clock::time_point retained = NativeWorkContext::Clock::now();
-		mutable std::atomic_flag consumed = ATOMIC_FLAG_INIT;
+		enum class Marker { Waiting, Consumed, Accepted };
+		mutable std::atomic<Marker> marker{Marker::Waiting};
 
 		Pins(FD socket, FD process, ucred sender, Check mode)
 			: channel(std::move(socket)), peer(std::move(process)), expected(sender), check(mode) {}
@@ -37,7 +38,15 @@ private:
 				return error;
 			if (int error = NativePidfd::checkOrdinaryIds(current, expected.pid, expected.uid, expected.gid))
 				return error;
-			return live();
+			if (int error = live()) return error;
+			// Once the sole marker is accepted, extra input cancels the
+			// request even while synchronous launch work owns the event loop.
+			if (marker.load() != Marker::Accepted) return 0;
+			pollfd input{channel.fd(), POLLIN | POLLRDHUP, 0};
+			int ready;
+			do { ready = poll(&input, 1, 0); } while (ready < 0 && errno == EINTR);
+			if (ready < 0) return -errno;
+			return ready ? -EPROTO : 0;
 		}
 	};
 	std::shared_ptr<const Pins> pins;
@@ -80,6 +89,10 @@ public:
 		return pins->status();
 	}
 
+	bool acceptedOrdinary(uid_t uid, gid_t gid) const noexcept {
+		return pins && pins->marker.load() == Pins::Marker::Accepted && !checkOrdinary(uid, gid);
+	}
+
 	// One dedicated connector per request. Match the message author to the
 	// live ordinary peer, including after receiving the packet. A marker
 	// conveys intent only, never a command, an image, credentials or a grant.
@@ -91,14 +104,16 @@ public:
 		if (!pins) return -ENODATA;
 		if (pins->check != Check::OrdinaryIds) return -EPERM;
 		if (int error = pins->status()) return error;
-		if (pins->consumed.test_and_set()) return -EALREADY;
+		auto waiting = Pins::Marker::Waiting;
+		if (!pins->marker.compare_exchange_strong(waiting, Pins::Marker::Consumed)) return -EALREADY;
 		char marker = 0;
 		std::array<FD, 1> none;
 		const int result = receiveSupervisorPacketN(channel(), pins->expected, &marker, sizeof(marker), 0, none);
 		// Only a non-consuming read may be retried on this retained request.
-		if (result == -EAGAIN || result == -EINTR) pins->consumed.clear();
+		if (result == -EAGAIN || result == -EINTR) pins->marker.store(Pins::Marker::Waiting);
 		if (result) return result;
 		if (marker != expected) return -EPROTO;
+		pins->marker.store(Pins::Marker::Accepted);
 		return pins->status();
 	}
 
