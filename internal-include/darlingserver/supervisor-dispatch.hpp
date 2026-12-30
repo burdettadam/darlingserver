@@ -146,11 +146,13 @@ public:
 		if (launch.withdrawPrepared() || !waitPacket(limit) || !identify() || !live() || !quiet() ||
 				Clock::now() >= limit || sendSupervisorPacket(connection.fd(), "G", 1, nullptr, 0)) return false;
 		char ready;
-		std::array<FD, 1> none;
+		std::array<FD, 2> reported;
 		sd_id128_t current{};
-		return waitPacket(request.retainedAt() + Request::workerBudget) && !receiveSupervisorPacketN(connection.fd(), sender, &ready, 1, 0, none) &&
+		return waitPacket(request.retainedAt() + Request::workerBudget) &&
+			!receiveSupervisorPacketN(connection.fd(), sender, &ready, 1, 2, reported) &&
 			ready == 'R' && observe(current, true) &&
-			!owner.readyChain(unit.get(), sender.pid, current, sender.uid, sender.gid) && live() && quiet() &&
+			!owner.readyChain(unit.get(), sender.pid, current, sender.uid, sender.gid, reported) &&
+			live() && quiet() &&
 			!sendSupervisorPacket(request.channel(), &Request::workerReady, 1, nullptr, 0);
 	}
 };

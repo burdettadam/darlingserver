@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <darlingserver/exec-native-observers.hpp>
 #include <darlingserver/native-pidfd.hpp>
+#include <array>
 #include <darlingserver/native-startup-children.hpp>
 #include <darlingserver/process-lifetime.hpp>
 #include <systemd/sd-id128.h>
@@ -74,7 +76,8 @@ public:
 
 	// Ordinary readiness only. Observe both descendants independently
 	// from the worker's report. No image or enrollment authority follows.
-	int readyChain(const char* unit, uint32_t main, sd_id128_t current, uid_t uid, gid_t gid) const {
+	int readyChain(const char* unit, uint32_t main, sd_id128_t current, uid_t uid, gid_t gid,
+			const std::array<FD, 2>& reported) const {
 		if (int error = ready(unit, main, current, uid, gid)) return error;
 		FD cliPin, serverPin;
 		pid_t cli, server;
@@ -82,6 +85,10 @@ public:
 		if (int error = member(unit, cliPin.fd(), pid, cli, uid, gid)) return error;
 		if (int error = NativeProc::openChild(cli, server, serverPin)) return error;
 		if (int error = member(unit, serverPin.fd(), cli, server, uid, gid)) return error;
+		// Worker descriptors are comparisons only. Never discover the
+		// process tree or select a cancellation target from them.
+		if (int error = ExecNativeObservers::matchProcessPins(cliPin.fd(), reported[0].fd(), cli)) return error;
+		if (int error = ExecNativeObservers::matchProcessPins(serverPin.fd(), reported[1].fd(), server)) return error;
 		pid_t child;
 		if (int error = NativeProc::readChildren(cli, child)) return error;
 		if (child != server) return -ESTALE;

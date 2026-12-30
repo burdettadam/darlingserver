@@ -40,6 +40,7 @@ class OrdinaryServer {
 	pid_t pid = -1;
 public:
 	int verify(pid_t cli, int executable, uid_t uid, gid_t gid);
+	int pin() const { return lifetime.fd(); }
 };
 
 // Single-threaded native parent. The owner retains the creation pidfd

@@ -3,6 +3,7 @@
 #include <darlingserver/native-child-gate.hpp>
 #include <darlingserver/startup-readiness.hpp>
 #include <darlingserver/supervisor-record.hpp>
+#include <darlingserver/supervisor-packet.hpp>
 #include <systemd/sd-daemon.h>
 #include <sys/prctl.h>
 #include <sys/un.h>
@@ -61,8 +62,10 @@ struct Readiness {
 		socket = {};
 		if (control < 0) return sd_notify(1, "READY=1") > 0;
 		if (sd_notify(0, "READY=1") <= 0 || sd_notify_barrier(1, 2000000) <= 0) return false;
-		return matches() &&
-			send(control, "R", 1, MSG_NOSIGNAL | MSG_DONTWAIT) == 1;
+		if (!matches()) return false;
+		// Report only the lifetimes checked on both sides of the barrier.
+		const int pins[] = {lifetime.fd(), server.pin()};
+		return !sendSupervisorPacket(control, "R", 1, pins, 2);
 	}
 };
 
