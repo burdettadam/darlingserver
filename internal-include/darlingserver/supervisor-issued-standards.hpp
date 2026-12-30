@@ -55,6 +55,13 @@ struct SupervisorIssuedStandards {
         held.format = htole32(9);
         return 0;
     }
+    static int publication(const SupervisorStandardProtocol::Binding& admit,
+            Frame& published, Frame& accepted) noexcept {
+        if (int error = completion(admit, published, accepted)) return error;
+        published.format = htole32(10);
+        accepted.format = htole32(11);
+        return 0;
+    }
     static bool valid(const Frame& frame) noexcept {
         const SupervisorStandardProtocol::Binding admit{3,
             static_cast<int32_t>(le32toh(static_cast<uint32_t>(frame.nativeProcess))),

@@ -357,7 +357,7 @@ public:
 		const SupervisorStandardProtocol::Binding& admit, const IssuedStandards& authority) const;
 	// After the loader resumes from Confirm, only that exact continuation
 	// may reach the completion stop. Authenticate the server on the
-	// replacement channel. The caller retains the stop through publication.
+	// replacement channel. Return the stop only after publication.
 	int holdRepairForCompletion(NativeExecGenerationObserver& observer,
 		const SupervisorStandardProtocol::Binding& admit, IssuedStandards& authority,
 		NativeExecGenerationObserver::Generation& completion, const NativeWorkContext& context = {});

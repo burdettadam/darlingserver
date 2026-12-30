@@ -156,7 +156,7 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 		bool attempted = false, accepted = false;
 		SupervisorStandardObservation::Binding binding{};
 		std::weak_ptr<const ExecStandardPlan> plan;
-		bool completionRequested = false;
+		enum class Stop { Ready, Held, Spent } stop = Stop::Ready;
 	} _issuedPhase;
 	ReplacementImageMemoryCapture(pid_t process, FD channel, const struct ucred& supervisor,
 		bool observeStandardDescriptors = false, bool disposeStandardDescriptors = false,
@@ -187,12 +187,21 @@ public:
 		const std::shared_ptr<const ExecStandardPlan>& plan, const std::array<FD, 3>& descriptors,
 		const Filesystem::ExecStandardDescriptors* bound = nullptr,
 		const std::shared_ptr<const NativeNull>& startupNull = {});
+private:
+	template<class, class, class> friend class ExecTransaction;
+	// A failed callback must wake the waiting service even if a receipt
+	// still owns this capture. Only the final acknowledgement disarms it.
+	struct RepairScope {
+		FD channel;
+		~RepairScope() { if (channel.fd() >= 0) shutdown(channel.fd(), SHUT_RDWR); }
+	};
 	// Blocking lane only. Request the one post-Confirm stop for this exact
 	// escrow. A successful response is not permission to publish credentials.
-	NativeWorkOutcome requestRepairStop(const NativeWorkContext& context,
+	NativeWorkOutcome exchangeRepairStop(RepairScope& scope, bool published, const NativeWorkContext& context,
 		const SupervisorStandardObservation::Binding& selected,
 		const std::shared_ptr<const RetainedImageMemory>& image, const std::shared_ptr<FD>& lifetime,
 		const std::shared_ptr<const ExecStandardPlan>& plan);
+public:
 	// Blocking-lane only. A local preflight refusal sends nothing; uncertain
 	// exchanges retire this shared channel for memory and metadata operations.
 	int observeStandards(const SupervisorStandardObservation::Binding& selected,

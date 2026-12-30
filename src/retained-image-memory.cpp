@@ -444,7 +444,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::escrowStandards(const NativeWor
 		return refuse({error});
 	_issuedPhase.attempted = true;
 	_issuedPhase.accepted = false;
-	_issuedPhase.completionRequested = false;
+	_issuedPhase.stop = IssuedPhase::Stop::Ready;
 	_issuedPhase.binding = selected;
 	_issuedPhase.plan = plan;
 	SupervisorTransport::Reply reply;
@@ -462,7 +462,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::escrowStandards(const NativeWor
 	return {};
 }
 
-NativeWorkOutcome ReplacementImageMemoryCapture::requestRepairStop(const NativeWorkContext& context,
+NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope& scope, bool published, const NativeWorkContext& context,
 	const SupervisorStandardObservation::Binding& selected,
 	const std::shared_ptr<const RetainedImageMemory>& image, const std::shared_ptr<FD>& lifetime,
 	const std::shared_ptr<const ExecStandardPlan>& plan) {
@@ -485,18 +485,30 @@ NativeWorkOutcome ReplacementImageMemoryCapture::requestRepairStop(const NativeW
 		!self || !image || !admit || !confirm || !lifetime || !admit->matches(self, image, selected) ||
 		!confirm->matches(self, image, binding) || !plan->matches(plan->standards(), admit, lifetime))
 		return {-ESTALE};
-	if (_issuedPhase.completionRequested) return {-EALREADY};
+	if (_issuedPhase.stop != (published ? IssuedPhase::Stop::Held : IssuedPhase::Stop::Ready))
+		return {-EALREADY};
 	SupervisorIssuedStandards::Frame request{}, expected{}, response{};
-	if (int error = SupervisorIssuedStandards::completion(selected, request, expected)) return {error};
+	if (int error = published ? SupervisorIssuedStandards::publication(selected, request, expected) :
+		SupervisorIssuedStandards::completion(selected, request, expected)) return {error};
 	if (int error = image->supervisorStatus()) return {error};
 	if (int error = processLifetimeStatus(lifetime->fd(), MissingLifetime::InvalidDescriptor)) return {error};
-	_issuedPhase.completionRequested = true;
+	if (published != (scope.channel.fd() >= 0)) return {-ESTALE};
+	if (!published) {
+		int descriptor = fcntl(_channel.fd(), F_DUPFD_CLOEXEC, 3);
+		if (descriptor < 0) return {-errno};
+		scope.channel = FD(descriptor);
+	}
+	_issuedPhase.stop = IssuedPhase::Stop::Spent;
 	SupervisorTransport::Reply reply;
 	bool started = false;
 	auto outcome = SupervisorTransport::exchange(budget, _channel.fd(), _supervisor,
 		&request, sizeof(request), &response, sizeof(response), 0, lifetime->fd(), reply, started);
 	if (outcome.succeeded() && std::memcmp(&response, &expected, sizeof(response))) outcome = {-ESTALE};
 	if (outcome.succeeded()) outcome = budget.checkpoint();
+	if (outcome.succeeded()) {
+		if (published) scope.channel = FD();
+		else _issuedPhase.stop = IssuedPhase::Stop::Held;
+	}
 	if (!outcome.succeeded()) {
 		_capture.channelError = retiredTransportStatus(outcome);
 		_channel = FD();

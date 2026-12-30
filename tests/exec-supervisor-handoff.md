@@ -339,8 +339,18 @@ on the same replacement channel. It stops the exact continuation, checks
 the retained descriptions, and replies while stopped (format 9). The server
 requires the current image, both observations and the same escrowed repair
 plan. Neither message carries rights or authorizes credential publication.
-The service must retain the stop and live session through a separate commit
-and publication decision. That decision is not wired to ExecComplete yet.
+The service retains the stop until the same server confirms publication
+(format 10). It rechecks the held generation and descriptors before its
+final acknowledgement (format 11). ExecTransaction::withRepairStop sends
+that notice only after the transaction finishes. An abandoned exchange
+shuts down the channel and the service retires the target. A lost final
+acknowledgement after publication is terminal, never a reason to reapply.
+The production ExecComplete worker and restricted admission remain unwired.
+
+The closed-slot fixture runs the actual DTAPE credential implementation with
+a pthread task container and modeled policy. It checks effective and saved
+IDs, token notification, unchanged host IDs, refusal and lost acknowledgement.
+This does not establish live guest execution or production authorization.
 
 The native `repair-issued` case models the guest table. The `repair-pipes`
 case exercises service issuance and real redirected I/O with a transport

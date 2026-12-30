@@ -3,6 +3,7 @@
 #include <darlingserver/exec-activation.hpp>
 #include <darlingserver/exec-credential-commit.hpp>
 #include <darlingserver/exec-publication.hpp>
+#include <darlingserver/native-work.hpp>
 #include <memory>
 
 namespace DarlingServer {
@@ -92,6 +93,22 @@ public:
 		if (!_supervisor && _plan) error = _plan->verifySourceFlags();
 		_verified = !error;
 		return error;
+	}
+
+	// Blocking lane, outside Process and task locks. The callback revalidates
+	// the exact attempt under the Process lock, commits, then publishes outside
+	// the locks. No success notice is possible for an unfinished transaction.
+	template<class Capture, class Binding, class Image, class Lifetime, class CommitAndPublish>
+	NativeWorkOutcome withRepairStop(const NativeWorkContext& context, Capture& capture,
+		const Binding& admit, const Image& image, const Lifetime& lifetime, CommitAndPublish publish) {
+		if (_route != Route::Selected || !_supervisor || !_plan || !_confirmation ||
+			!_credentials.ready() || needsVerification()) return {-ESTALE};
+		typename Capture::RepairScope scope;
+		auto held = capture.exchangeRepairStop(scope, false, context, admit, image, lifetime, _plan);
+		if (!held.succeeded()) return held;
+		if (int error = publish()) return {error};
+		if (!_credentials.finished()) return {-EPROTO};
+		return capture.exchangeRepairStop(scope, true, context, admit, image, lifetime, _plan);
 	}
 
 	bool needsVerification() const noexcept { return (_session || _plan || _supervisor) && !_verified; }

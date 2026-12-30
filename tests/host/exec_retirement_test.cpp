@@ -13,8 +13,6 @@
 #include <cstdlib>
 #define REQUIRE(expr) do { if (!(expr)) std::abort(); } while (0)
 namespace DarlingServer {
-enum class NativeWorkStop { None, TimedOut };
-struct NativeWorkOutcome { int error; NativeWorkStop stop; };
 struct Lock {
 	bool held = false;
 	void lock() { REQUIRE(!held); held = true; }

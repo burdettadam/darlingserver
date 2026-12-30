@@ -1064,11 +1064,14 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 	const int channel = _replacement.fd();
 	SupervisorIssuedStandards::Frame expected{}, response{}, request{};
 	if (int error = SupervisorIssuedStandards::completion(admit, expected, response)) return refuse(error);
-	if (int error = awaitInput(channel, budget, [&] {
-		FD first, second;
-		return receiveSupervisorPacket(channel, _launcher, &request, sizeof(request), 0, first, second);
-	})) return refuse(error);
-	if (std::memcmp(&request, &expected, sizeof(request))) return refuse(-ESTALE);
+	auto receive = [&]() -> int {
+		if (int error = awaitInput(channel, budget, [&] {
+			FD first, second;
+			return receiveSupervisorPacket(channel, _launcher, &request, sizeof(request), 0, first, second);
+		})) return error;
+		return std::memcmp(&request, &expected, sizeof(request)) ? -ESTALE : 0;
+	};
+	if (int error = receive()) return refuse(error);
 	try {
 		ExecNativeObservers::Detail::LauncherThreads threads;
 		auto connected = [&]() -> int {
@@ -1082,10 +1085,18 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 		if (int error = serviceStatus(observer.hold(budget, *authority._confirmed, _initialLoader.fd(), held)))
 			return refuse(error);
 		authority._completion = held;
-		if (int error = sendReply(channel, budget, [&]() -> int {
-			if (int status = connected()) return status;
-			return verifyHeldRepair(observer, admit, authority);
-		}, [&] { return sendSupervisorPacket(channel, &response, sizeof(response)); })) return refuse(error);
+		auto acknowledge = [&] {
+			return sendReply(channel, budget, [&]() -> int {
+				if (int status = connected()) return status;
+				return verifyHeldRepair(observer, admit, authority);
+			}, [&] { return sendSupervisorPacket(channel, &response, sizeof(response)); });
+		};
+		if (int error = acknowledge()) return refuse(error);
+		// Keep ownership of this stop until the same server confirms token
+		// publication. A timeout, wrong tuple or disconnect retires the target.
+		if (int error = SupervisorIssuedStandards::publication(admit, expected, response)) return refuse(error);
+		if (int error = receive()) return refuse(error);
+		if (int error = acknowledge()) return refuse(error);
 		completion = held;
 	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }
 	return 0;
