@@ -667,6 +667,33 @@ pid_t ExternalSupervisor::LaunchAuthority::CallerDelivery::precloneServer(Server
 	return pid;
 }
 
+[[noreturn]] void ExternalSupervisor::LaunchAuthority::CallerDelivery::execWaitingOwner(
+		uid_t uid, gid_t gid, int stateDirectory, pid_t serverPid, ServerStart start) && noexcept {
+	// Keep the creation handle for rollback. The ordinary exec path consumes
+	// its arguments and checks all IDs, groups, capabilities and namespace
+	// again after the permanent drop. No fallback or retry after either call.
+	FD copy;
+	if (!NativeChild::verifyDirect(serverPid, start.pin) && start.readiness && start.release &&
+			!child.channel && server.channel && profile && profile->uid == uid && profile->gid == gid &&
+			StartupComposefsSelection::validInvokingIds(uid, gid) &&
+			prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1 &&
+			!copyLaunchDescriptor(start.pin, copy) &&
+			!setresgid(gid, gid, gid) && !setresuid(uid, uid, uid)) {
+		std::move(*this).execOrdinaryOwner(stateDirectory, std::move(copy),
+			std::move(start.readiness), std::move(start.release));
+	}
+
+	// The waiting child may still have the setup identity. Withdraw by
+	// closing the sole writer, without requiring permission to signal it.
+	start.release = {};
+	if (!start.pin || serverPid <= 1) _exit(EX_OSERR);
+	siginfo_t status{};
+	NativeChild::reapBounded(serverPid, start.pin.fd(), status);
+	if (status.si_pid == serverPid && status.si_code == CLD_EXITED && status.si_status == 125)
+		_exit(126);
+	_exit(EX_OSERR);
+}
+
 int ExternalSupervisor::LaunchAuthority::CallerDelivery::execOrdinaryOwner(int stateDirectory, FD serverPin, FD readiness, FD release) && try {
 	CallerDelivery launch = std::move(*this);
 	if (!launch.profile || !launch.executable || !launch.initialImage) return -ENODATA;

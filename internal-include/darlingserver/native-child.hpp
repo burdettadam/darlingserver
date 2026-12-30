@@ -55,6 +55,23 @@ inline int checkWaitingChild(pid_t process, int pidfd) noexcept {
 	return info.si_pid ? -ECHILD : 0;
 }
 
+inline void reapBounded(pid_t process, int pidfd, siginfo_t& info) noexcept {
+	int64_t start = milliseconds();
+	if (start < 0) _exit(EX_OSERR);
+	for (;;) {
+		int error = waitStartupChild(process, pidfd, info, 0);
+		if (error == -ECHILD || (!error && info.si_pid)) return;
+		if (error && error != -EINTR) _exit(EX_OSERR);
+		int64_t now = milliseconds();
+		if (now < 0 || now - start >= 5000) _exit(EX_OSERR);
+		if (error == -EINTR) continue;
+		struct pollfd wait{pidfd, POLLIN, 0};
+		int ready = poll(pidfd < 0 ? nullptr : &wait, pidfd < 0 ? 0 : 1,
+			pidfd < 0 ? 10 : static_cast<int>(5000 - (now - start)));
+		if (ready < 0 && errno != EINTR) _exit(EX_OSERR);
+	}
+}
+
 inline void killAndReap(pid_t process, int pidfd) noexcept {
 	if (process <= 0) return;
 #if defined(SYS_pidfd_send_signal)
@@ -67,20 +84,7 @@ inline void killAndReap(pid_t process, int pidfd) noexcept {
 		fprintf(stderr, "Cannot retire protected startup process: %s\n", strerror(errno));
 		_exit(EX_OSERR);
 	}
-	int64_t start = milliseconds();
-	if (start < 0) _exit(EX_OSERR);
-	for (;;) {
-		siginfo_t info{};
-		int error = waitStartupChild(process, pidfd, info, 0);
-		if (error == -ECHILD || (!error && info.si_pid)) return;
-		if (error && error != -EINTR) _exit(EX_OSERR);
-		int64_t now = milliseconds();
-		if (now < 0 || now - start >= 5000) _exit(EX_OSERR);
-		if (error == -EINTR) continue;
-		struct pollfd wait{pidfd, POLLIN, 0};
-		int ready = poll(pidfd < 0 ? nullptr : &wait, pidfd < 0 ? 0 : 1,
-			pidfd < 0 ? 10 : static_cast<int>(5000 - (now - start)));
-		if (ready < 0 && errno != EINTR) _exit(EX_OSERR);
-	}
+	siginfo_t info{};
+	reapBounded(process, pidfd, info);
 }
 }

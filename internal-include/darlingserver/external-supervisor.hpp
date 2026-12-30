@@ -186,6 +186,11 @@ public:
 			// endpoint before reaping, even after dropping IDs.
 			struct ServerStart { FD pin, readiness, release; };
 			pid_t precloneServer(ServerStart& start);
+			// Single-threaded setup only. The service manager supplies the
+			// account and has already initialized supplementary groups.
+			// Neither the installation nor the request may select native IDs.
+			[[noreturn]] void execWaitingOwner(uid_t uid, gid_t gid, int stateDirectory,
+				pid_t serverPid, ServerStart start) && noexcept;
 			// Single-use after the host establishes the selected ordinary IDs.
 			// Does not set credentials, install a guest image or grant enrollment.
 			// A pre-cloned direct child keeps its birth pidfd and readiness

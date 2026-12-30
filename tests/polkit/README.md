@@ -137,6 +137,19 @@ and reap the child. The client receives only the pending marker on the third
 request, with no descriptors. This does not qualify guest credentials.
 Never use this policy with the installed service.
 
+## Waiting CLI after the native identity drop
+
+Run `wait-owner.cpp` as root only in a fresh disposable VM without a
+listener, policy override or running supervisor. Link the external
+supervisor and utility objects. Install the supervised CLI at
+`/usr/bin/darling` and provide an empty mode 0700 directory at
+`/var/lib/ordinary-worker` owned by ordinary (UID and GID 1000, only group
+1000). Require exit zero. The first attempt supplies an invalid state
+directory and checks gate withdrawal and reaping. The second executes the
+installed CLI, verifies kernel sender credentials and checks child exit.
+The fixture uses an inert image descriptor and a readiness byte from a
+test child. It cannot establish guest startup or credential activation.
+
 ## Ordinary CLI at the exec stop
 
 Use the disposable preparation VM and its isolated policy. Replace the
