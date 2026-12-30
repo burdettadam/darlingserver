@@ -2,6 +2,7 @@
 #include <darlingserver/startup-record-writer.hpp>
 #include <darlingserver/process-lifetime.hpp>
 #include <darlingserver/native-child-gate.hpp>
+#include <darlingserver/native-startup-children.hpp>
 #include <cerrno>
 #include <climits>
 #include <fcntl.h>
@@ -146,6 +147,25 @@ int StartupRecordWriter::launch(const char* parent, const std::string& leaf,
 	output._authorityGid = authorityGid;
 	return 0;
 }
+// Local consistency before enrollment, never a substitute for the
+// supervisor's own policy and independently authenticated birth handles.
+int StartupRecordWriter::verifyStartupChildren(pid_t init, int initPin) const {
+	if (!pending() || _authority != getpid() || geteuid() != _authorityUid ||
+			getegid() != _authorityGid) return -EPERM;
+	if (init <= 1 || init == _writer.pid) return -EINVAL;
+	auto verify = [&]() {
+		if (int error = ExecNativeObservers::inspectNamespaceInit(initPin, init)) return error;
+		if (int error = ExecNativeObservers::inspect(_writerLifetime.fd(), _writer.pid, _authority)) return error;
+		return NativePidfd::checkDirectIdentity(_writerLifetime.fd(), _authority,
+			_writer.pid, _writer.uid, _writer.gid);
+	};
+	if (int error = verify()) return error;
+	pid_t observed;
+	if (int error = NativeProc::readChildren(_authority, observed, _writer.pid)) return error;
+	if (observed != init) return -ESTALE;
+	return verify();
+}
+
 int StartupRecordWriter::retain(Reaper& output) const {
 	if (!pending() || _authority != getpid()) return -EPERM;
 	if (output._child.fd() >= 0) return -EBUSY;

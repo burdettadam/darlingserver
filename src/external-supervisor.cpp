@@ -3,7 +3,7 @@
 #include <darlingserver/startup-readiness.hpp>
 #include <algorithm>
 #include <cstdio>
-#include <charconv>
+#include <darlingserver/native-startup-children.hpp>
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -163,24 +163,8 @@ int checkImages(int image, std::initializer_list<pid_t> processes) {
 
 // Linux lists direct children per thread. Only use this on the waiting
 // single-threaded launch path. Recheck both edges after pinning the tasks.
-int soleChild(pid_t parent, pid_t& child) {
-	char path[80], buffer[64];
-	int size = std::snprintf(path, sizeof(path), "/proc/%d/task/%d/children", parent, parent);
-	if (size <= 0 || static_cast<size_t>(size) >= sizeof(path)) return -EOVERFLOW;
-	std::string_view record;
-	if (int error = NativeProc::readRecord(path, buffer, sizeof(buffer), record)) return error;
-	if (record.empty()) return -ECHILD;
-	pid_t candidate;
-	auto result = std::from_chars(record.data(), record.data() + record.size(), candidate);
-	if (result.ec != std::errc{} || candidate <= 1) return -EPROTO;
-	record.remove_prefix(result.ptr - record.data());
-	if (record.find_first_not_of(" ") != record.npos) return -EPROTO;
-	child = candidate;
-	return 0;
-}
-
 int pinChild(pid_t parent, pid_t& child, FD& pin) {
-	if (int error = soleChild(parent, child)) return error;
+	if (int error = NativeProc::readChildren(parent, child)) return error;
 	pin = FD(syscall(SYS_pidfd_open, child, 0));
 	if (pin.fd() < 0) return -errno;
 	if (int error = moveAboveStdio(pin)) return error;
@@ -206,8 +190,8 @@ int SupervisorDescendants::observe(int callerPin, pid_t caller, int callerImage,
 	if (int error = pinChild(observed.server, observed.child, observed.childPin)) return error;
 	if (int error = checkImages(serverImage, {observed.server, observed.child})) return error;
 	pid_t server, child;
-	if (int error = soleChild(caller, server)) return error;
-	if (int error = soleChild(observed.server, child)) return error;
+	if (int error = NativeProc::readChildren(caller, server)) return error;
+	if (int error = NativeProc::readChildren(observed.server, child)) return error;
 	if (server != observed.server || child != observed.child) return -ESTALE;
 	if (int error = checkImages(callerImage, {caller})) return error;
 	if (int error = ExecNativeObservers::inspectLaunch(observed.serverPin.fd(), server,

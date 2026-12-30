@@ -24,6 +24,7 @@ public:
 	public:
 		int waitForClose();
 	};
+	int verifyStartupChildren(pid_t init, int initPin) const;
 	int retain(Reaper& output) const;
 	StartupRecordWriter() = default;
 	StartupRecordWriter(const StartupRecordWriter&) = delete;

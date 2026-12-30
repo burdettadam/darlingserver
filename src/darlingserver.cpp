@@ -1965,7 +1965,10 @@ int main(int argc, char** argv) {
 #if DARLING_COMPOSEFS_EXEC_SUPERVISOR
 		if (composefsSelected && !generationError) {
 			generationStage = "supervisor enrollment";
-			generationError = protectedStartupChild.prepareExecutionSupervisor(preparedComposefsGeneration);
+			if (DarlingServer::InstalledWritable::selected)
+				generationError = protectedStartupChild.verifyWritableStartup(writableSession);
+			if (!generationError)
+				generationError = protectedStartupChild.prepareExecutionSupervisor(preparedComposefsGeneration);
 		}
 #endif
 		if (DarlingServer::ProtectedLegacy::enrollSupervisor && !generationError) {

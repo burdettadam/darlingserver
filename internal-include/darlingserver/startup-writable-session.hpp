@@ -48,6 +48,7 @@ public:
 	int prepareInstalled(const char* installation, uid_t launcherUid, gid_t launcherGid,
 		const std::vector<gid_t>& groups, const Host& host, StartupComposefsRequest& request);
 
+	int verifyStartupChildren(pid_t init, int initPin) const { return _writer.verifyStartupChildren(init, initPin); }
 	int retainWriter(Records::StartupRecordWriter::Reaper& output) const { return _writer.retain(output); }
 	bool pending() const noexcept { return _writer.pending(); }
 

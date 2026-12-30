@@ -136,3 +136,8 @@ int StartupWritableSession::prepareInstalled(const char* installation, uid_t lau
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 }
+
+int DarlingServer::StartupComposefsChild::verifyWritableStartup(
+		const Filesystem::StartupWritableSession& session) const {
+	return session.verifyStartupChildren(_process, _pidfd);
+}
