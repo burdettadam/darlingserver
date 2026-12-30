@@ -93,7 +93,7 @@ class StartWatch final {
 		return 0;
 	}
 public:
-	void setDispatched(bool active) { dispatched = active; }
+	bool probe();
 	explicit StartWatch(ExternalSupervisor::LaunchAuthority& owner)
 		: owner(owner), intent(owner), selected(intent.selection()) {}
 	StartWatch(const StartWatch&) = delete;

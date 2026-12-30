@@ -23,7 +23,7 @@ int serve(bool ordinaryProbe) {
 		using Outcome = SupervisorEvent::ListenerWatch::Outcome;
 		if (handoff.outcome == Outcome::Prepared) {
 			// The optional ordinary check never establishes protected enrollment.
-			if (ordinaryProbe) (void)intake.probe(event, *owner);
+			if (ordinaryProbe) (void)intake.probe();
 			if (owner->hasInputs()) {
 				if (int error = owner->withdrawPrepared()) return error;
 			}

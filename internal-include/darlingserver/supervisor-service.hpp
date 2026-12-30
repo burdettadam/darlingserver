@@ -57,14 +57,7 @@ public:
 
 	// Only a completed policy handoff can expose a prepared request.
 	// Other connectors are refused until its worker connection closes.
-	bool probe(sd_event* loop, Authority& owner) {
-		Authority::StartIntent intent(owner);
-		if (!intent.selection()) return false;
-		start.setDispatched(true);
-		bool result = Dispatch(loop, *intent.selection()).run(owner);
-		start.setDispatched(false);
-		return result;
-	}
+	bool probe() { return start.probe(); }
 
 	SupervisorEvent::ListenerWatch::Result next(Clock::time_point until = Clock::time_point::max()) {
 		auto result = enrollment.run(until, &start);
