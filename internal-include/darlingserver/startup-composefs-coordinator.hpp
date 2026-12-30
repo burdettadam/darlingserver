@@ -11,6 +11,7 @@
 #include <sys/types.h>
 
 namespace DarlingServer {
+namespace Filesystem { class StartupWritableSession; }
 class NativeNull;
 class StartupProtectedGeneration;
 
@@ -20,6 +21,14 @@ class StartupProtectedGeneration;
 // Root protection alone is not selection authority. This is internal startup
 // state, not IPC or a guest-facing API.
 class StartupComposefsRequest {
+	friend class Filesystem::StartupWritableSession;
+	struct Inventory {
+		Filesystem::DeclarationGeneration expected, selector{};
+		std::string bytes;
+		int32_t imageDevice = 0;
+	};
+	static int selectInstalled(const char*, uid_t, gid_t, const std::vector<gid_t>&,
+		StartupComposefsRequest&, Inventory*);
 	struct Contents;
 	std::unique_ptr<Contents> _contents;
 	friend class StartupComposefsCoordinator;

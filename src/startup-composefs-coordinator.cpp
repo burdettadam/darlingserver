@@ -698,6 +698,11 @@ int StartupComposefsRequest::protectedInstallation(const char* path,
 
 int StartupComposefsRequest::installedSelection(const char* path, uid_t launcherUid, gid_t launcherGid,
 	const std::vector<gid_t>& launcherGroups, StartupComposefsRequest& output) {
+	return selectInstalled(path, launcherUid, launcherGid, launcherGroups, output, nullptr);
+}
+
+int StartupComposefsRequest::selectInstalled(const char* path, uid_t launcherUid, gid_t launcherGid,
+	const std::vector<gid_t>& launcherGroups, StartupComposefsRequest& output, Inventory* inventory) {
 	if (output) return -EBUSY;
 	if (!absoluteInstallationPath(path) || !validInvokingIds(launcherUid, launcherGid) || launcherGroups.size() > 65536 ||
 		!std::is_sorted(launcherGroups.begin(), launcherGroups.end()) ||
@@ -723,6 +728,28 @@ int StartupComposefsRequest::installedSelection(const char* path, uid_t launcher
 		candidate->helperDigest = authored.helperDigest;
 		candidate->reporting = authored.reporting;
 		candidate->selectedFromInstallation = true;
+		if (inventory) {
+			if (!authored.reporting) return -ENODATA;
+			inventory->imageDevice = authored.reporting->device;
+			// Bind to every selector byte, including launcher and reporting
+			// fields outside the image key. Finish with input before addNode
+			// can relocate the vector. Both pins survive through helper exit.
+			std::string bytes(input.observed.st_size, '\0');
+			if ((error = readAt(input.descriptor.fd(), bytes.data(), bytes.size(), 0))) return error;
+			if ((error = Filesystem::MetadataParsing::digest(bytes, inventory->selector))) return error;
+			size_t plan;
+			error = addNode(candidate->nodes, candidate->installationNode, "writable.json", false, true, plan);
+			if (error) return error;
+			const auto& node = candidate->nodes[plan];
+			const auto& info = node.observed;
+			if (info.st_nlink != 1 || (info.st_mode & 07777) != 0600) return -EPERM;
+			if (info.st_size <= 0 || info.st_size > static_cast<off_t>(Filesystem::Records::maxBytes)) return -E2BIG;
+			inventory->bytes.resize(info.st_size);
+			if ((error = readAt(node.descriptor.fd(), inventory->bytes.data(), inventory->bytes.size(), 0))) return error;
+			Filesystem::DeclarationGeneration actual{};
+			if ((error = Filesystem::MetadataParsing::digest(inventory->bytes, actual))) return error;
+			if (actual != inventory->expected) return -ESTALE;
+		}
 		if (!validSelection(candidate->selected)) return -EINVAL;
 		error = candidate->complete(); if (error) return error;
 		output._contents = std::move(candidate); return 0;

@@ -3,8 +3,10 @@
 #include <darlingserver/startup-record-writer.hpp>
 #include <darlingserver/startup-writable-roots.hpp>
 #include <darlingserver/filesystem-path-context.hpp>
+#include <darlingserver/guest-metadata.hpp>
 #include <variant>
 
+namespace DarlingServer { class StartupComposefsRequest; }
 namespace DarlingServer::Filesystem {
 
 // Single-threaded native startup parent only, after cloning the waiting guest.
@@ -29,6 +31,20 @@ private:
 	Records::StartupRecordWriter _writer;
 	std::optional<Plan> _plan;
 public:
+	// Only the trusted native caller supplies this binding. The expected
+	// digest must be pinned independently of the installation directory.
+	struct Host {
+		DeclarationGeneration inventoryDigest;
+		OperationCredentials search;
+		const char* privateParent;
+		const char* storeParent;
+		std::string store;
+		uid_t writerUid;
+		gid_t writerGid;
+	};
+	int prepareInstalled(const char* installation, uid_t launcherUid, gid_t launcherGid,
+		const std::vector<gid_t>& groups, const Host& host, StartupComposefsRequest& request);
+
 	bool pending() const noexcept { return _writer.pending(); }
 
 	int prepare(const char* privateParent, const char* storeParent, const std::string& store,
