@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <darlingserver/startup-writer-ids.hpp>
 #include <darlingserver/filesystem-protected-writer.hpp>
 #include <darlingserver/protected-installation.hpp>
 #include <cerrno>
@@ -11,10 +12,7 @@
 namespace DarlingServer::Filesystem::Records {
 namespace {
 int writerStatus(const WriterIdentity& identity) {
-	if (!identity.writerUid || !identity.writerGid || !identity.guestUid || !identity.guestGid ||
-		identity.writerUid == static_cast<uid_t>(-1) || identity.guestUid == static_cast<uid_t>(-1) ||
-		identity.writerGid == static_cast<gid_t>(-1) || identity.guestGid == static_cast<gid_t>(-1) ||
-		identity.writerUid == identity.guestUid || identity.writerGid == identity.guestGid ||
+	if (!StartupWriterIds{identity.writerUid, identity.writerGid}.separateFrom(identity.guestUid, identity.guestGid) ||
 		geteuid() != identity.writerUid || getegid() != identity.writerGid) return -EPERM;
 	// ProtectedInstallation checks full real/effective/saved and filesystem
 	// IDs, empty capability sets and identity-mapped native namespaces.

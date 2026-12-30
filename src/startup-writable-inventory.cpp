@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <darlingserver/startup-writer-ids.hpp>
 #include <darlingserver/startup-writable-session.hpp>
 #include <darlingserver/startup-composefs-coordinator.hpp>
 #include <darlingserver/metadata-parser.hpp>
@@ -118,6 +119,8 @@ public:
 int StartupWritableSession::prepareInstalled(const char* installation, uid_t launcherUid, gid_t launcherGid,
 		const std::vector<gid_t>& groups, const Host& host, StartupComposefsRequest& request) {
 	if (request || pending()) return -EBUSY;
+	const StartupWriterIds writer{host.writerUid, host.writerGid};
+	if (!writer.separateFrom(launcherUid, launcherGid) || writer.inGroups(groups)) return -EINVAL;
 	if (host.inventoryDigest == DeclarationGeneration{} || host.search.realUid == UINT32_MAX ||
 			host.search.realGid == UINT32_MAX) return -EINVAL;
 	try {

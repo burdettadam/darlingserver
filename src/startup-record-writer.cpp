@@ -19,11 +19,6 @@ namespace DarlingServer::Filesystem::Records {
 namespace {
 constexpr int startupTimeoutMs = 15000;
 
-int validateIds(uid_t w, gid_t wg, uid_t a, gid_t ag) {
-	return w && wg && a && ag && w != a && wg != ag &&
-		w != static_cast<uid_t>(-1) && a != static_cast<uid_t>(-1) &&
-		wg != static_cast<gid_t>(-1) && ag != static_cast<gid_t>(-1) ? 0 : -EINVAL;
-}
 int pinLifetime(pid_t pid, FD& output) {
 #if defined(SYS_pidfd_open)
 	FD fd(syscall(SYS_pidfd_open, pid, 0));
@@ -90,7 +85,7 @@ int StartupRecordWriter::launch(const char* parent, const std::string& leaf,
 	bool fresh, StartupRecordWriter& output) {
 	if (output.pending()) return -EBUSY;
 	if (geteuid() != 0) return -EPERM;
-	if (int error = validateIds(writerUid, writerGid, authorityUid, authorityGid)) return error;
+	if (!StartupWriterIds{writerUid, writerGid}.separateFrom(authorityUid, authorityGid)) return -EINVAL;
 	if (!parent || *parent != '/' || !validName(leaf)) return -EINVAL;
 	WriterIdentity id{writerUid, writerGid, authorityUid, authorityGid};
 	if (int error = identity(id)) return error;

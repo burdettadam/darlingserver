@@ -406,9 +406,11 @@ int ExternalSupervisor::LaunchAuthority::prepareInputs(Request requester, Clock:
 // Compare the independent launch profile with Linux's connection-time
 // supplementary groups. No group from the socket is installed or added to
 // the profile. The live requester and its primary IDs are checked separately.
-static int matchConnectorGroups(int channel, const std::vector<uint32_t>& expected) try {
+static int matchConnectorGroups(int channel, const std::vector<uint32_t>& expected,
+		const std::optional<StartupWriterIds>& writer) try {
 #ifdef SO_PEERGROUPS
 	if (expected.size() > StartupComposefsSelection::maxGroups) return -E2BIG;
+	if (writer && writer->inGroups(expected)) return -EINVAL;
 	std::vector<gid_t> observed(expected.empty() ? 1 : expected.size());
 	socklen_t bytes = observed.size() * sizeof(gid_t);
 	if (getsockopt(channel, SOL_SOCKET, SO_PEERGROUPS, observed.data(), &bytes))
@@ -424,7 +426,7 @@ static int matchConnectorGroups(int channel, const std::vector<uint32_t>& expect
 int ExternalSupervisor::LaunchAuthority::checkPreparedGroups(const std::vector<gid_t>& expected) const {
 	Request peer;
 	if (int error = observePrepared(peer)) return error;
-	return matchConnectorGroups(peer.channel(), expected);
+	return matchConnectorGroups(peer.channel(), expected, _selection->writer);
 }
 
 pid_t ExternalSupervisor::LaunchAuthority::createCaller(
@@ -447,7 +449,7 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 		catch (...) { return -EIO; }
 	};
 	if (int error = checkpoint()) return error;
-	if (int error = matchConnectorGroups(_attempt->requester.channel(), identity.groups)) return error;
+	if (int error = matchConnectorGroups(_attempt->requester.channel(), identity.groups, _selection->writer)) return error;
 	BirthReport serverReport, childReport;
 	FD serverInput, childInput;
 	auto link = [](BirthReport& report, FD& input) {

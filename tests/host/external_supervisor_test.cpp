@@ -370,6 +370,10 @@ static void observeDescendants() {
 		return SupervisorDescendants::observe(caller.fd(), getpid(), cli, server, result);
 	};
 	check(observe(image.fd(), image.fd()) == -ECHILD);
+	const StartupWriterIds writer{60000, 60000};
+	check(writer.separateFrom(1000, 1000) && !writer.inGroups({}) && !writer.inGroups({1000, 4243}));
+	check(!writer.separateFrom(60000, 1000) && !writer.separateFrom(1000, 60000));
+	check(writer.inGroups({1000, 60000, 61000}));
 	NativeChild::OrdinaryServer ordinary;
 	check(ordinary.verify(getpid(), image.fd(), getuid(), getgid()) == -ECHILD);
 	int ready[2], stop[2];

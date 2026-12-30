@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <darlingserver/startup-writer-ids.hpp>
 #include <darlingserver/exec-native-observers.hpp>
 #include <darlingserver/native-startup-children.hpp>
 #include <darlingserver/supervisor-packet.hpp>
 #include <optional>
 
 namespace DarlingServer {
-// The service selects the expected identities before creating a caller.
-// Neither the enrollment request nor the birth report carries these IDs.
-struct StartupWriterIds { uid_t uid; gid_t gid; };
-
 struct StartupWriterPin {
 	StartupWriterIds ids;
 	FD lifetime;
@@ -20,7 +17,7 @@ struct StartupWriterPin {
 	static int check(ucred server, pid_t init, int initPin, StartupWriterIds ids,
 			pid_t writer, int writerPin) {
 		if (init <= 1 || writer <= 1 || init == writer || server.pid <= 1 ||
-				!server.uid || !server.gid || server.uid == ids.uid || server.gid == ids.gid)
+				!ids.separateFrom(server.uid, server.gid))
 			return -EINVAL;
 		auto verify = [&]() {
 			if (int error = ExecNativeObservers::inspectNamespaceInit(initPin, init, server.pid)) return error;
