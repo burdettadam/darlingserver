@@ -19,9 +19,22 @@ inline bool exited(pid_t child, int pin) {
 	return !result && status.si_pid == child && status.si_code == CLD_EXITED && !status.si_status;
 }
 
+// An interrupted wait must not restart the startup or shutdown budget.
+inline int waitForEvent(pollfd* events, nfds_t count, int timeoutMs) {
+	const auto start = NativeChild::milliseconds();
+	if (start < 0) return -1;
+	for (;;) {
+		const auto now = NativeChild::milliseconds();
+		if (now < start || now - start >= timeoutMs) return -1;
+		int result = poll(events, count, timeoutMs - (now - start));
+		if (result >= 0 || errno != EINTR) return result;
+	}
+}
+
 // The manager accepts readiness only from its main process. Give the
 // foreground CLI its own Linux autobound address, never the manager's.
 struct Readiness {
+	NativeChild::OrdinaryServer server;
 	FD socket;
 	char address[sizeof("NOTIFY_SOCKET=@") + sizeof(sockaddr_un::sun_path)] = "NOTIFY_SOCKET=@";
 
@@ -42,15 +55,7 @@ struct Readiness {
 	bool publish(pid_t child, FD& lifetime, int executable, int serverImage, int loader, int control) {
 		pollfd wait[] = {{socket.fd(), POLLIN, 0}, {lifetime.fd(), POLLIN, 0},
 			{control, POLLIN | POLLRDHUP, 0}};
-		const auto start = NativeChild::milliseconds();
-		if (start < 0) return false;
-		int count;
-		do {
-			const auto now = NativeChild::milliseconds();
-			if (now < start || now - start >= 150000) return false;
-			count = poll(wait, 3, 150000 - (now - start));
-		} while (count < 0 && errno == EINTR);
-		NativeChild::OrdinaryServer server;
+		const int count = waitForEvent(wait, 3, 150000);
 		auto matches = [&] {
 			return !NativeChild::verifyOrdinaryImage(child, lifetime, executable, getuid(), getgid()) &&
 				!server.verify(child, serverImage, getuid(), getgid()) &&
@@ -67,6 +72,24 @@ struct Readiness {
 		// Report only the lifetimes checked on both sides of the barrier.
 		const int pins[] = {lifetime.fd(), server.pin()};
 		return !sendSupervisorPacket(control, "R", 1, pins, 2);
+	}
+
+	// Keep the verified pidfds for this invocation. A stopped server can
+	// no longer relay init loss to the CLI. Let normal shutdown propagate
+	// the server status, then retire only our own child if it is stuck.
+	int supervise(pid_t child, int lifetime, int control) const {
+		pollfd wait[] = {{control, POLLIN | POLLRDHUP, 0}, {lifetime, POLLIN, 0},
+			{server.pin(), POLLIN, 0}, {server.initPin(), POLLIN, 0}};
+		int count;
+		do { count = poll(wait, 4, -1); } while (count < 0 && errno == EINTR);
+		if (count > 0 && !wait[0].revents && !wait[1].revents) {
+			// The descendant pins stay readable once terminal. Watch only
+			// the CLI and its control connection during the drain.
+			count = waitForEvent(wait, 2, 5000);
+		}
+		if (count > 0 && (wait[1].revents & POLLIN)) return exited(child, lifetime) ? 0 : 7;
+		NativeChild::killAndReap(child, lifetime);
+		return count > 0 && (wait[0].revents & (POLLRDHUP | POLLHUP)) ? 0 : 7;
 	}
 };
 
@@ -112,17 +135,8 @@ int run(char* const arguments[], Check check, int control = -1) {
 		if (control >= 0 && poll(&stop, 1, 0) != 0) return -ECANCELED;
 		return NativeChild::verifyDirect(child, lifetime);
 	});
-	if (!error && readiness.publish(child, lifetime, executable.fd(), server.fd(), loader.fd(), control)) {
-		if (control < 0) return exited(child, lifetime.fd()) ? 0 : 7;
-		// The connection owns this invocation only. A disconnect never
-		// targets another unit, even if the manager has started a retry.
-		pollfd wait[] = {{control, POLLIN | POLLRDHUP, 0}, {lifetime.fd(), POLLIN, 0}};
-		int count;
-		do { count = poll(wait, 2, -1); } while (count < 0 && errno == EINTR);
-		if (count > 0 && wait[1].revents) return exited(child, lifetime.fd()) ? 0 : 7;
-		NativeChild::killAndReap(child, lifetime.fd());
-		return count > 0 && (wait[0].revents & (POLLRDHUP | POLLHUP)) ? 0 : 7;
-	}
+	if (!error && readiness.publish(child, lifetime, executable.fd(), server.fd(), loader.fd(), control))
+		return readiness.supervise(child, lifetime.fd(), control);
 	gate.close();
 	NativeChild::killAndReap(child, lifetime.fd());
 	return error ? 5 : 6;

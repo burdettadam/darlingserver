@@ -48,6 +48,7 @@ public:
 	}
 	int verifyRuntime(int loader, uid_t uid, gid_t gid);
 	int pin() const { return server.lifetime.fd(); }
+	int initPin() const { return init.lifetime.fd(); }
 };
 
 // Single-threaded native parent. The owner retains the creation pidfd
