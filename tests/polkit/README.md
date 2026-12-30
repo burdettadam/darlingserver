@@ -117,14 +117,20 @@ launch. The fixture policy belongs only in the test image.
 
 Use a separate disposable VM with no production service running. Link
 `prepared.cpp` against the same installation objects, external supervisor
-library, libcrypto and libsystemd as the service. Keep the unit name
+library, libcrypto and libsystemd as the service. Include the mldr headers
+and link its initial_image and image_protection objects. Keep the unit name
 (the credential directory depends on it), hardening, runtime directory and
 selection. Use only the observer as ExecStart and set RemainAfterExit=yes.
-The observer cannot launch a child or enroll a session.
+The observer creates one gated child that exits without executing a program
+or reporting any descendants. Keep the service capability set empty.
 
 In this observer-only image the fixture policy must return an affirmative
 decision for the ordinary test user. After readiness run `installed-start
 prepare` as UID/GID 1000. Require a normal zero exit from both processes,
-then stop the unit and check that /run/darling is absent. Only the observer
-can verify both preparations and one-shot withdrawals. Client EOF alone
-does not establish success. Never use this policy with the installed service.
+then stop the unit and check that /run/darling is absent. The observer
+checks two one-shot withdrawals followed by a third approved request. The
+child verifies the pinned CLI and sealed image, then checks that the launch guard
+rejects the inherited service identity. The parent must reject enrollment
+and reap the child. The client receives only the pending marker on the third
+request, with no descriptors. This does not qualify guest credentials.
+Never use this policy with the installed service.

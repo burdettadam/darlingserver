@@ -86,6 +86,13 @@ int main(int argc, char** argv) {
 			if (recv(fd, &c, 1, 0) != 0) return 25;
 			close(fd);
 		}
+		int fd = request('S');
+		struct iovec iov = {&c, 1};
+		struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
+		if (recvmsg(fd, &msg, 0) != 1 || c != 'E' ||
+				(msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC))) return 26;
+		if (recvmsg(fd, &msg, 0) || (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC))) return 27;
+		close(fd);
 		return 0;
 	}
 	if (strcmp(argv[1], "retry")) return 2;
