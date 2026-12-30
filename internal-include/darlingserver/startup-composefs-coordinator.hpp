@@ -124,6 +124,7 @@ public:
 	// Connect only to the fixed protected native endpoint after dropping
 	// native IDs. Missing or invalid supervision retires the waiting child.
 	int verifyWritableStartup(const Filesystem::StartupWritableSession& session) const;
+	// A supplied birth report belongs to this attempt, including on failure.
 	int prepareExecutionSupervisor(const StartupComposefsGeneration& generation,
 		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly, bool escrowStandardPlans = false,
 		StartupBirthReport* report = nullptr, const Filesystem::StartupWritableSession* writable = nullptr);

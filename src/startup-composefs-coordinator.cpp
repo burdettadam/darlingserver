@@ -839,11 +839,15 @@ int StartupComposefsChild::prepareNullDevice() {
 int StartupComposefsChild::prepareExecutionSupervisor(const StartupComposefsGeneration& generation,
 	SupervisorMemoryMode mode, bool escrowStandardPlans,
 	StartupBirthReport* report, const Filesystem::StartupWritableSession* writable) {
+	// The authority consumes both birth endpoints even on a partial transfer.
+	// Retire our end on early refusal too, including a failed peer check.
+	StartupBirthReport attempt;
+	if (report) attempt = std::move(*report);
 	if (_pidfd < 0) return -ENOENT;
 	const Filesystem::ComposefsGeneration* image = nullptr;
 	int error = generation.get(image);
 	if (error || !image) { retire(); return error ? error : -ENODATA; }
-	return enrollSupervisor(image->manifestDigest(), mode, escrowStandardPlans, report, writable);
+	return enrollSupervisor(image->manifestDigest(), mode, escrowStandardPlans, report ? &attempt : nullptr, writable);
 }
 
 int StartupComposefsChild::prepareExecutionSupervisor(const StartupProtectedGeneration& generation,

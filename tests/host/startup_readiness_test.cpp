@@ -2,6 +2,7 @@
 #include <darlingserver/startup-composefs-coordinator.hpp>
 #include <darlingserver/startup-protected-generation.hpp>
 #include <darlingserver/startup-readiness.hpp>
+#include <darlingserver/startup-birth-report.hpp>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -91,9 +92,20 @@ static void guardedChild(ChildCase scenario) {
 	int status;
 	if (scenario == ChildCase::MissingSupervisorAuthority || scenario == ChildCase::MissingLegacyAuthority) {
 		check(guard.prepareNullDevice() == 0, "pin startup null device before enrollment");
-		int error = scenario == ChildCase::MissingLegacyAuthority ?
-			guard.prepareExecutionSupervisor(StartupProtectedGeneration{}) :
-			guard.prepareExecutionSupervisor(StartupComposefsGeneration{});
+		int error;
+		if (scenario == ChildCase::MissingLegacyAuthority) {
+			error = guard.prepareExecutionSupervisor(StartupProtectedGeneration{});
+		} else {
+			int reports[2];
+			check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, reports) == 0, "create birth endpoints");
+			FD receiver(reports[0]);
+			StartupBirthReport report{FD(reports[1])};
+			error = guard.prepareExecutionSupervisor(StartupComposefsGeneration{},
+				SupervisorMemoryMode::WriteOnly, false, &report);
+			char byte;
+			check(!report.channel && recv(receiver.fd(), &byte, 1, MSG_DONTWAIT) == 0,
+				"early refusal consumes the report and closes the sender");
+		}
 		check(error == -ENODATA && !guard,
 			"refuse supervisor enrollment without a selected image");
 		check(guard.allowReady() == -ENOENT, "refused enrollment cannot release the startup child");
