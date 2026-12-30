@@ -54,6 +54,14 @@ public:
 	}
 	int retainWriter(Records::StartupRecordWriter::Reaper& output) const { return _writer.retain(output); }
 	bool pending() const noexcept { return _writer.pending(); }
+	int cancelPending() {
+		const int result = _writer.cancelPending();
+		if (!_writer.pending()) {
+			_plan.reset();
+			_roots.reset();
+		}
+		return result;
+	}
 
 	int prepare(const char* privateParent, const char* storeParent, const std::string& store,
 			uid_t writerUid, gid_t writerGid, uid_t serverUid, gid_t serverGid, Plan plan);

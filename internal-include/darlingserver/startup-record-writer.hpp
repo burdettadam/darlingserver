@@ -37,6 +37,8 @@ public:
 	// Same parent after its irreversible native drop, NNP and nondumpability.
 	// Failure retires the candidate; no ordinary record-store fallback.
 	int take(std::unique_ptr<WriterChannel>& output);
+	// Before channel handoff, only the original launch owner can reap.
+	int cancelPending();
 	void retire() noexcept;
 	bool pending() const noexcept { return _authority > 0; }
 };

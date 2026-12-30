@@ -1985,6 +1985,9 @@ int main(int argc, char** argv) {
 	}
 	if (generationError) {
 		protectedStartupChild.retire();
+		// exit() skips local destructors. Drain any unclaimed writer
+		// before reporting the original startup failure.
+		if (writableSession.pending()) (void)writableSession.cancelPending();
 		fprintf(stderr, "Cannot prepare protected generation for server startup (%s): %s\n", generationStage, strerror(-generationError));
 		exit(1);
 	}

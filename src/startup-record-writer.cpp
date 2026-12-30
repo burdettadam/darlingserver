@@ -209,6 +209,17 @@ int StartupRecordWriter::take(std::unique_ptr<WriterChannel>& output) {
 	retire();
 	return error;
 }
+int StartupRecordWriter::cancelPending() {
+	if (!pending()) return -ENOENT;
+	if (_authority != getpid()) return -EPERM;
+	// Startup may have failed before the permanent ID drop. Close the
+	// private channel and wait on the creation pin without reopening it.
+	Reaper reaper;
+	reaper._child = std::move(_writerLifetime);
+	retire();
+	return reaper.waitForClose();
+}
+
 void StartupRecordWriter::retire() noexcept {
 	_endpoint = FD(); _writerLifetime = FD();
 	_authority = -1; _authorityUid = 0; _authorityGid = 0; _writer = {};
