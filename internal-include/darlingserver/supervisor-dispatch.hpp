@@ -150,7 +150,7 @@ public:
 		sd_id128_t current{};
 		return waitPacket(request.retainedAt() + Request::workerBudget) && !receiveSupervisorPacketN(connection.fd(), sender, &ready, 1, 0, none) &&
 			ready == 'R' && observe(current, true) &&
-			!owner.ready(unit.get(), sender.pid, current, sender.uid, sender.gid) && live() && quiet() &&
+			!owner.readyChain(unit.get(), sender.pid, current, sender.uid, sender.gid) && live() && quiet() &&
 			!sendSupervisorPacket(request.channel(), &Request::workerReady, 1, nullptr, 0);
 	}
 };

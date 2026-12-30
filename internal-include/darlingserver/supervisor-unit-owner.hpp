@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/native-pidfd.hpp>
-#include <darlingserver/native-private-fd.hpp>
+#include <darlingserver/native-startup-children.hpp>
 #include <darlingserver/process-lifetime.hpp>
 #include <systemd/sd-id128.h>
 #include <systemd/sd-login.h>
@@ -20,6 +20,16 @@ class SupervisorUnitOwner final {
 	FD process;
 	pid_t pid = -1;
 	sd_id128_t invocation{};
+
+	static int member(const char* unit, int pin, pid_t parent, pid_t child, uid_t uid, gid_t gid) {
+		char* observed = nullptr;
+		const int result = sd_pidfd_get_unit(pin, &observed);
+		if (result < 0) return result;
+		std::unique_ptr<char, decltype(&std::free)> name(observed, std::free);
+		if (!name || strcmp(name.get(), unit)) return -ESTALE;
+		if (int error = NativePidfd::checkDirectIdentity(pin, parent, child, uid, gid)) return error;
+		return processLifetimeStatus(pin);
+	}
 public:
 	SupervisorUnitOwner() = default;
 	SupervisorUnitOwner(const SupervisorUnitOwner&) = delete;
@@ -59,18 +69,27 @@ public:
 		if (process.fd() < 0) return -ENODATA;
 		if (!unit || !*unit) return -EINVAL;
 		if (main != static_cast<uint32_t>(pid) || !sd_id128_equal(invocation, current)) return -ESTALE;
-		char* observed = nullptr;
-		const int result = sd_pidfd_get_unit(process.fd(), &observed);
-		if (result < 0) return result;
-		std::unique_ptr<char, decltype(&std::free)> name(observed, std::free);
-		if (!name || strcmp(name.get(), unit)) return -ESTALE;
-		NativePidfd::Info info{};
-		int child;
-		if (int error = NativePidfd::readInfo(process.fd(),
-				NativePidfd::pidMask | NativePidfd::credsMask, info)) return error;
-		if (int error = NativePidfd::processId(info, child, 1)) return error;
-		if (int error = NativePidfd::checkOrdinaryIds(info, pid, uid, gid)) return error;
-		return processLifetimeStatus(process.fd());
+		return member(unit, process.fd(), 1, pid, uid, gid);
+	}
+
+	// Ordinary readiness only. Observe both descendants independently
+	// from the worker's report. No image or enrollment authority follows.
+	int readyChain(const char* unit, uint32_t main, sd_id128_t current, uid_t uid, gid_t gid) const {
+		if (int error = ready(unit, main, current, uid, gid)) return error;
+		FD cliPin, serverPin;
+		pid_t cli, server;
+		if (int error = NativeProc::openChild(pid, cli, cliPin)) return error;
+		if (int error = member(unit, cliPin.fd(), pid, cli, uid, gid)) return error;
+		if (int error = NativeProc::openChild(cli, server, serverPin)) return error;
+		if (int error = member(unit, serverPin.fd(), cli, server, uid, gid)) return error;
+		pid_t child;
+		if (int error = NativeProc::readChildren(cli, child)) return error;
+		if (child != server) return -ESTALE;
+		if (int error = NativeProc::readChildren(pid, child)) return error;
+		if (child != cli) return -ESTALE;
+		if (int error = ready(unit, main, current, uid, gid)) return error;
+		if (int error = member(unit, cliPin.fd(), pid, cli, uid, gid)) return error;
+		return member(unit, serverPin.fd(), cli, server, uid, gid);
 	}
 
 	// A completed stop job alone does not retire an observed process.

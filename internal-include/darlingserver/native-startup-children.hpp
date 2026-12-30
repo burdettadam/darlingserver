@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/native-proc-record.hpp>
+#include <darlingserver/native-private-fd.hpp>
+#include <sys/syscall.h>
 #include <charconv>
 #include <cstdio>
 
@@ -30,5 +32,15 @@ inline int readChildren(pid_t parent, pid_t& child, pid_t sibling = -1) noexcept
 	if (found < 0 || (sibling != -1 && !sawSibling)) return -ECHILD;
 	child = found;
 	return 0;
+}
+
+// Linux lists direct children per thread. Only use this on the waiting
+// single-threaded launch path. Recheck both edges after pinning the tasks.
+inline int openChild(pid_t parent, pid_t& child, FD& pin, pid_t sibling = -1) {
+	if (pin.fd() >= 0) return -EBUSY;
+	if (int error = NativeProc::readChildren(parent, child, sibling)) return error;
+	pin = FD(syscall(SYS_pidfd_open, child, 0));
+	if (pin.fd() < 0) return -errno;
+	return moveAboveStdio(pin);
 }
 }
