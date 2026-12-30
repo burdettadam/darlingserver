@@ -32,7 +32,7 @@
 #include <linux/magic.h>
 #include <darlingserver/native-beneath.hpp>
 #include <new>
-#include <openssl/evp.h>
+#include <darlingserver/file-digest.hpp>
 #include <poll.h>
 #include <signal.h>
 #include <string>
@@ -281,18 +281,8 @@ int helperDigestMatches(int fd, const Filesystem::DeclarationGeneration& expecte
 	struct stat before{}, after{};
 	if (fstat(fd, &before) < 0) return -errno;
 	if (!S_ISREG(before.st_mode) || before.st_size <= 0 || before.st_size > helperSizeLimit) return -ENOEXEC;
-	std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-	if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1) return -EIO;
-	char bytes[65536];
-	for (off_t offset = 0; offset < before.st_size;) {
-		size_t wanted = std::min<off_t>(sizeof(bytes), before.st_size - offset);
-		int error = readAt(fd, bytes, wanted, offset);
-		if (error) return error == -ENOEXEC ? -ESTALE : error;
-		if (EVP_DigestUpdate(digest.get(), bytes, wanted) != 1) return -EIO;
-		offset += wanted;
-	}
-	Filesystem::DeclarationGeneration actual{}; unsigned length = 0;
-	if (EVP_DigestFinal_ex(digest.get(), actual.data(), &length) != 1 || length != actual.size()) return -EIO;
+	Filesystem::DeclarationGeneration actual{};
+	if (int error = Filesystem::fileDigest<65536>(fd, before.st_size, actual)) return error;
 	if (fstat(fd, &after) < 0) return -errno;
 	if (!sameObject(before, after) || before.st_size != after.st_size || before.st_mode != after.st_mode ||
 		before.st_mtim.tv_sec != after.st_mtim.tv_sec || before.st_mtim.tv_nsec != after.st_mtim.tv_nsec ||

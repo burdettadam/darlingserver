@@ -157,6 +157,12 @@ int main() {
 		helperDigestMatches(file.fd(), digest) == 0, "held-descriptor hash matches published SHA-256 abc vector");
 	check(pwrite(file.fd(), "abd", 3, 0) == 3 && helperDigestMatches(file.fd(), digest) == -ESTALE,
 		"different helper bytes cannot satisfy authored helper identity");
+	check(ftruncate(file.fd(), 0) == 0 && ftruncate(file.fd(), 65537) == 0 &&
+		Filesystem::MetadataParsing::decodeDigest("3266304f31be278d06c3bd3eb9aa3e00c59bedec0a890de466568b0b90b0e01f", digest) &&
+		helperDigestMatches(file.fd(), digest) == 0 && lseek(file.fd(), 0, SEEK_CUR) == 3,
+		"hash a full helper block and final byte without moving the file offset");
+	check(pwrite(file.fd(), "x", 1, 65536) == 1 && helperDigestMatches(file.fd(), digest) == -ESTALE,
+		"the final partial block is part of the helper identity");
 	check(unlink(name) == 0 && !captures, "local controls retire input and never manufacture captured authority");
 	printf("%u installed selection checks passed\n", checks);
 }
