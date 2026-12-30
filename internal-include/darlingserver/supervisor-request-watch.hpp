@@ -67,9 +67,12 @@ public:
 
 	// A bus reply can be dispatched before a queued cancellation event.
 	// Check the original pins and reject extra input at publication too.
-	bool live(uid_t uid, gid_t gid) const {
-		return peer.acceptedOrdinary(uid, gid) && Clock::now() < deadline;
+	int status(uid_t uid, gid_t gid) const {
+		if (!peer.acceptedOrdinary(uid, gid)) return -ECANCELED;
+		return Clock::now() < deadline ? 0 : -ETIMEDOUT;
 	}
+
+	bool live(uid_t uid, gid_t gid) const { return status(uid, gid) == 0; }
 
 	int attach(sd_event* loop, const Request& request, Clock::duration budget,
 			Receive readMarker, Cancel retire, void* owner) {

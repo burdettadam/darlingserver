@@ -104,6 +104,13 @@ protected:
 		std::optional<SupervisorEvent::StartWatch::DispatchScope> scope;
 		SupervisorEvent::RuntimeCaller watch;
 		enum class State { Fresh, Waiting, Enrolled, Done } state = State::Fresh;
+
+		void abandon() {
+			runtime.running = false;
+			state = State::Done;
+			watch.cancel();
+			runtime.intake->retireCaller();
+		}
 	public:
 		explicit DirectCaller(RuntimeIntake& service) : runtime(service), watch(service.loop.get()) {
 			if (service.running && service.owner->hasInputs())
@@ -112,8 +119,7 @@ protected:
 		~DirectCaller() {
 			// Only the successful claimant may withdraw an unused request.
 			if (*this && state == State::Fresh) runtime.withdrawAttempt(-ECANCELED);
-			// The watch reaps an abandoned caller. Never reuse its attempt.
-			if (state == State::Waiting) runtime.running = false;
+			if (state == State::Waiting || state == State::Enrolled) abandon();
 		}
 		explicit operator bool() const { return scope && *scope; }
 
@@ -129,11 +135,8 @@ protected:
 		int enroll() {
 			if (state != State::Waiting) return -ENODATA;
 			runtime.running = false;
-			state = State::Done;
-			int error = runtime.intake->enrollCaller();
-			if (error) {
-				watch.cancel();
-				if (runtime.owner->hasInputs()) runtime.owner->retireIfStopped();
+			if (int error = runtime.intake->enrollCaller()) {
+				abandon();
 				return error;
 			}
 			state = State::Enrolled;
@@ -144,8 +147,10 @@ protected:
 			// This drains a bounded startup attempt only. Enrollment does
 			// not extend the request into a long-lived guest session.
 			if (state == State::Enrolled) {
+				int error = watch.wait(status);
 				state = State::Done;
-				return watch.wait(status);
+				runtime.intake->retireCaller();
+				return error;
 			}
 			if (state != State::Waiting) return -ENODATA;
 			state = State::Done;
@@ -159,8 +164,8 @@ protected:
 				runtime.running = false;
 				return error ? error : -EPROTO;
 			}
-			// RequestWatch cancels the same way for disconnect and expiry.
-			// Only the authority can confirm expiry with the requester live.
+			// Preserve expiry already observed by the listener before a
+			// later requester disconnect reached the caller watch.
 			if (error == -ECANCELED && retired == -ETIMEDOUT) return retired;
 			if (error) return error;
 			if (retired != -ESRCH) return retired;

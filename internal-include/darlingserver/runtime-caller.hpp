@@ -72,17 +72,18 @@ public:
 		retire(0);
 	}
 
-	// Drain an unenrolled caller. A clean event-loop stop is still shutdown,
+	// Drain a bounded startup caller. A clean event-loop stop is still shutdown,
 	// never evidence that the caller exited successfully.
 	int wait(siginfo_t& status) {
 		if (!source) return -ENODATA;
 		for (;;) {
 			if (auto stop = ListenerWatch::terminal(loop))
 				return retire(stop->status < 0 ? stop->status : -ESHUTDOWN);
-			if (cancelled) return retire(-ECANCELED);
-			if (result) {
-				// A child exit can dispatch before a queued disconnect or timer.
-				if (!requester.live(uid, gid)) return retire(-ECANCELED);
+			if (cancelled || result) {
+				// Enrollment consumes the launch record. The watch retains
+				// the original requester and deadline even after that point.
+				if (int error = requester.status(uid, gid)) return retire(error);
+				if (cancelled) return retire(-ECANCELED);
 				if (result->si_pid != child) return retire(-EPROTO);
 				status = *result;
 				return retire(0);

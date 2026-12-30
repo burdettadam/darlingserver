@@ -83,6 +83,13 @@ public:
 		return result.outcome == SupervisorEvent::ListenerWatch::Outcome::Enrolled ? 0 : -ESHUTDOWN;
 	}
 
+	// A bounded startup owns its session until the caller has been
+	// reaped. Release the session channels and pins before leaving scope.
+	void retireCaller() {
+		session.reset();
+		if (authority.hasInputs()) authority.retireIfStopped();
+	}
+
 	// The listener timer may have retired an unenrolled attempt while the
 	// child watch drove the same loop. Consume its result exactly once.
 	int collectCaller() {
