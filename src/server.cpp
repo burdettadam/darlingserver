@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <algorithm>
 #include <darlingserver/server.hpp>
+#include <darlingserver/startup-writable-session.hpp>
 #include <sys/socket.h>
 #include <stdexcept>
 #include <errno.h>
@@ -676,13 +677,22 @@ void DarlingServer::checkSocketPathLength(const std::string& path) {
 
 DarlingServer::Server::Server(std::string prefix, Filesystem::StartupDirectories startupDirectories,
 	StartupProtectedGeneration&& protectedGeneration, StartupComposefsGeneration&& composefsGeneration,
-	const StartupComposefsChild* startupChild):
+	const StartupComposefsChild* startupChild, Filesystem::StartupWritableSession* writable):
 	_prefix(prefix),
 	// Bind the selected private policy/object view before WorkQueue starts
 	// threads or this constructor opens a client socket. Legacy declarations
 	// are loaded only when no selected image was supplied.
-	_startupFilesystem(std::move(startupDirectories), std::move(protectedGeneration),
-		std::move(composefsGeneration), DARLING_GUEST_METADATA_PATH, startupChild),
+	_startupFilesystem([&] {
+		std::unique_ptr<const Filesystem::PathContext::Installation> mount;
+		if (writable) {
+			if (!composefsGeneration || protectedGeneration || !startupChild)
+				throw std::system_error(EINVAL, std::generic_category(), "Invalid writable startup selection");
+			if (int error = writable->finish(mount))
+				throw std::system_error(-error, std::generic_category(), "Cannot join startup writer");
+		}
+		return StartupFilesystem(std::move(startupDirectories), std::move(protectedGeneration),
+			std::move(composefsGeneration), DARLING_GUEST_METADATA_PATH, startupChild, mount.get());
+	}()),
 	_socketPath(_prefix + "/.darlingserver.sock"),
 	_alivePath(_prefix + "/.darlingserver.alive"),
 	_inbox(DSERVER_RPC_CALL_MAX_LENGTH, DSERVER_RPC_CALL_MAX_FD_COUNT),

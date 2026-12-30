@@ -11,6 +11,21 @@ int PathContext::create(FilesystemAuthority authority, PathContext& output) {
 	output = std::move(candidate); return 0;
 }
 
+int PathContext::createInstalled(FilesystemAuthority image, const Installation& selection, PathContext& output) {
+	if (selection.components.empty()) return -EINVAL;
+	// Take one volume lock at a time. Then walk the actual backing through
+	// normal search checks and compare the complete opaque identities.
+	Records::Key covered, data;
+	if (int error = image.startupKey(selection.components, selection.image.volume,
+			selection.image.generation, covered)) return error;
+	if (int error = selection.data.startupKey({}, selection.writable.volume,
+			selection.writable.generation, data)) return error;
+	try {
+		return createMounted(image, {selection.components, selection.search,
+			std::move(covered), std::move(data), selection.data}, output);
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
+
 int PathContext::createMounted(FilesystemAuthority image, const StartupMount& mount, PathContext& output) {
 	if (mount.components.empty()) return -EINVAL;
 	PathContext candidate;
@@ -19,8 +34,7 @@ int PathContext::createMounted(FilesystemAuthority image, const StartupMount& mo
 	// previously mounted volume may redirect the installation binding.
 	RecordedReference point = candidate.root();
 	for (const auto& name : mount.components) {
-		if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos ||
-			name.find('\0') != std::string::npos) return -EINVAL;
+		if (!Records::validName(name)) return -EINVAL;
 		RecordedReference next;
 		if (int error = image.lookup(point, name, mount.search, next)) return error;
 		point = std::move(next);

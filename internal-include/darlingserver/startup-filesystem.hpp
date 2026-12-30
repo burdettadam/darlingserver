@@ -75,7 +75,7 @@ public:
 		StartupComposefsGeneration&& composefsGeneration,
 		const char* legacyCatalogDirectory,
 		const StartupComposefsChild* startupChild = nullptr,
-		const Filesystem::PathContext::StartupMount* mount = nullptr);
+		const Filesystem::PathContext::Installation* mount = nullptr);
 	StartupFilesystem(const StartupFilesystem&) = delete;
 	StartupFilesystem& operator=(const StartupFilesystem&) = delete;
 	StartupFilesystem(StartupFilesystem&& other) noexcept;

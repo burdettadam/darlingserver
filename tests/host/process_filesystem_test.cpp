@@ -189,7 +189,7 @@ void closeHandle(Process& process, const std::shared_ptr<Thread>& thread, const 
 
 void nativePathNamespace(const std::string& base, ComponentVolume config) {
 	Fixture fixture(base, "native-path-namespace");
-	PathContext::StartupMount mount{};
+	PathContext::Installation mount{};
 	try {
 		StartupFilesystem invalid({}, {}, {}, nullptr, nullptr, &mount);
 		check(false, "legacy startup must refuse a writable installation binding");

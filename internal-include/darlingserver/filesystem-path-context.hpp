@@ -35,6 +35,19 @@ public:
 		Records::Key covered, dataRoot;
 		FilesystemAuthority data;
 	};
+	// Native startup selects both identity domains before looking up any
+	// object. No live stat or requester-supplied key selects either side.
+	struct Installation {
+		struct Domain {
+			Records::VolumeId volume;
+			Records::GenerationId generation;
+		};
+		std::vector<std::string> components;
+		OperationCredentials search;
+		Domain image, writable;
+		FilesystemAuthority data;
+	};
+	static int createInstalled(FilesystemAuthority image, const Installation& installation, PathContext& output);
 	static int createMounted(FilesystemAuthority image, const StartupMount& mount, PathContext& output);
 	int withWritableMount(const RecordedReference& covered, FilesystemAuthority writable, PathContext& output) const;
 	FilesystemAuthority authorityFor(const RecordedReference& object) const noexcept;

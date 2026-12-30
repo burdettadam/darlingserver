@@ -98,7 +98,8 @@ namespace DarlingServer {
 	public:
 		Server(std::string prefix, Filesystem::StartupDirectories startupDirectories,
 			StartupProtectedGeneration&& protectedGeneration = {}, StartupComposefsGeneration&& composefsGeneration = {},
-			const StartupComposefsChild* startupChild = nullptr);
+			const StartupComposefsChild* startupChild = nullptr,
+			Filesystem::StartupWritableSession* writable = nullptr);
 		~Server();
 
 		Server(const Server&) = delete;

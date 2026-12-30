@@ -22,6 +22,16 @@ int StartupWritableSession::prepare(const char* privateParent, const char* store
 	if (pending()) return -EBUSY;
 	if (plan.volume.readOnly || !plan.volume.writableReporting || plan.inventory.valueless_by_exception())
 		return -EINVAL;
+	if (plan.destination) {
+		const auto& target = *plan.destination;
+		if (target.components.empty() || target.components.size() > Records::maxDepth ||
+				target.image.volume == plan.volume.volume || target.image.volume == Records::VolumeId{} ||
+				target.image.generation == Records::GenerationId{} ||
+				!target.search.realUid || target.search.realUid != target.search.effectiveUid ||
+				!target.search.realGid || target.search.realGid != target.search.effectiveGid) return -EINVAL;
+		for (const auto& component : target.components)
+			if (!Records::validName(component)) return -EINVAL;
+	}
 	const auto count = std::visit([](const auto& entries) { return entries.size(); }, plan.inventory);
 	if (!count || count > Records::maxEdges + 1) return -EINVAL;
 	std::shared_ptr<const StartupWritableRoots> roots;
@@ -35,8 +45,26 @@ int StartupWritableSession::prepare(const char* privateParent, const char* store
 	return 0;
 }
 
+int StartupWritableSession::finish(std::unique_ptr<const PathContext::Installation>& output) {
+	if (output) return -EBUSY;
+	if (!pending() || !_plan || !_plan->destination) return -ENOENT;
+	std::unique_ptr<PathContext::Installation> mount(new (std::nothrow) PathContext::Installation{});
+	if (!mount) return -ENOMEM;
+	auto& target = *_plan->destination;
+	mount->components = std::move(target.components);
+	mount->search = std::move(target.search);
+	mount->image = target.image;
+	mount->writable = {_plan->volume.volume, _plan->volume.generation};
+	_plan->destination.reset();
+	if (int error = mount->data.joinStartupWritable(std::move(*this))) return error;
+	output = std::move(mount);
+	return 0;
+}
+
 int FilesystemAuthority::joinStartupWritable(StartupWritableSession&& session) {
 	if (!session.pending()) return -ENOENT;
+	// A selected mount must carry its original destination through finish().
+	if (session._plan->destination) return -EBUSY;
 	auto roots = std::move(session._roots);
 	auto plan = std::move(*session._plan);
 	session._plan.reset();

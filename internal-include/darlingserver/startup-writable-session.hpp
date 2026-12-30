@@ -2,6 +2,7 @@
 #pragma once
 #include <darlingserver/startup-record-writer.hpp>
 #include <darlingserver/startup-writable-roots.hpp>
+#include <darlingserver/filesystem-path-context.hpp>
 #include <variant>
 
 namespace DarlingServer::Filesystem {
@@ -13,9 +14,15 @@ class StartupWritableSession final {
 public:
 	using Seed = std::vector<ExplicitSeed>;
 	using Resume = std::vector<std::string>;
+	struct Destination {
+		PathContext::Installation::Domain image;
+		std::vector<std::string> components;
+		OperationCredentials search;
+	};
 	struct Plan {
 		ComponentVolume volume;
 		std::variant<Seed, Resume> inventory;
+		std::optional<Destination> destination = std::nullopt;
 	};
 private:
 	std::shared_ptr<const StartupWritableRoots> _roots;
@@ -27,6 +34,9 @@ public:
 	int prepare(const char* privateParent, const char* storeParent, const std::string& store,
 			uid_t writerUid, gid_t writerGid, uid_t serverUid, gid_t serverGid, Plan plan);
 
+	// Only the parent that prepared the writer may finish after its drop.
+	// There are no post-drop path, identity or volume parameters.
+	int finish(std::unique_ptr<const PathContext::Installation>& output);
 	friend class FilesystemAuthority;
 };
 }

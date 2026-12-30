@@ -27,7 +27,7 @@ StartupFilesystem::StartupFilesystem(Filesystem::StartupDirectories directories,
 	StartupProtectedGeneration&& protectedGeneration,
 	StartupComposefsGeneration&& composefsGeneration,
 	const char* legacyCatalogDirectory, const StartupComposefsChild* startupChild,
-	const Filesystem::PathContext::StartupMount* mount):
+	const Filesystem::PathContext::Installation* mount):
 	_directories(std::move(directories)) {
 	if ((protectedGeneration && composefsGeneration) || (mount && !composefsGeneration))
 		throw std::system_error(EINVAL, std::generic_category(), "Conflicting startup filesystem inputs");
@@ -67,7 +67,7 @@ StartupFilesystem::StartupFilesystem(Filesystem::StartupDirectories directories,
 		// same immutable object/permission core used by path operations.
 		error = std::move(composefsGeneration).consumeForInvestigation(_composefsAuthority);
 		if (!error) error = mount ?
-			Filesystem::PathContext::createMounted(_composefsAuthority, *mount, _composefsContext) :
+			Filesystem::PathContext::createInstalled(_composefsAuthority, *mount, _composefsContext) :
 			Filesystem::PathContext::create(_composefsAuthority, _composefsContext);
 		if (error) throw std::system_error(-error, std::generic_category(),
 			"Cannot bind selected filesystem before server startup");

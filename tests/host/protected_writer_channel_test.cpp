@@ -64,7 +64,9 @@ static void waitChild(pid_t pid, int expected) {
 }
 // A real protected writer is mounted on an empty read-only fixture.
 // Reopen both stores in the next server, then check the same routes again.
-static void checkMountedWriter(const std::string& parent, FilesystemAuthority writer, bool fresh, int disconnect) {
+static ComponentVolume writableVolume();
+static void checkMountedWriter(const std::string& parent, FilesystemAuthority writer, bool fresh, int disconnect,
+		const PathContext::Installation* installed) {
 	auto openDirectory = [&](const char* name) {
 		return FD(open((parent + name).c_str(), O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC));
 	};
@@ -98,7 +100,23 @@ static void checkMountedWriter(const std::string& parent, FilesystemAuthority wr
 				!PathResolver(context).resolve("/private", ordinary, {}, original) && original.object.sameObject(point),
 				"reject stale data without replacing image context");
 			mount.dataRoot = rootStatus.key;
-			require(!PathContext::createMounted(lower, mount, context), "mount protected writer at retained image directory");
+			const auto volume = writableVolume();
+			PathContext::Installation selection{{"private"}, ordinary, {image.volume, image.generation},
+				{volume.volume, volume.generation}, writer};
+			selection.image.generation[0] ^= 1;
+			require(PathContext::createInstalled(lower, selection, context) == -ESTALE, "reject wrong image inventory");
+			selection.image.generation = image.generation;
+			if (disconnect >= 0) {
+				require(PathContext::createInstalled(lower, selection, context) == -EPERM,
+					"direct writer lacks native startup root proof");
+				require(!PathContext::createMounted(lower, mount, context), "mount retained disconnect fixture");
+			} else {
+				selection.writable.volume[0] ^= 1;
+				require(PathContext::createInstalled(lower, selection, context) == -ESTALE, "reject wrong data inventory");
+				selection.writable.volume = volume.volume;
+				require(installed && !PathContext::createInstalled(lower, *installed, context),
+					"mount protected writer at retained image directory");
+			}
 		}
 		require(!context.startupStatus(), "mounted writer ready before child release");
 		if (disconnect >= 0) {
@@ -168,11 +186,20 @@ static void joinAuthority(const std::string& parent, const WriterIdentity& id, b
 	auto volume=writableVolume();
 	auto declarations=writableSeed();
 	FilesystemAuthority authority;
+	std::unique_ptr<const PathContext::Installation> installed;
+	if (startup) require(authority.joinStartupWritable(std::move(*startup)) == -EBUSY && startup->pending(),
+		"a selected mount cannot be detached from its destination");
 	int err=startup ?
-		authority.joinStartupWritable(std::move(*startup)) :
+		startup->finish(installed) :
 		fresh?FilesystemAuthority::seedProtectedWritable(data.fd(),stage.fd(),std::move(channel),volume,declarations,pins,authority):
 		FilesystemAuthority::resumeProtectedWritable(data.fd(),stage.fd(),std::move(channel),volume,pins,authority);
 	require(!err,"validated writable authority joins authenticated record backend",err);
+	if (startup) {
+		require(installed && !startup->pending() && startup->finish(installed) == -EBUSY &&
+			installed->search.realUid == 501 && installed->components == std::vector<std::string>{"private"},
+			"retain original search identity and destination across drop");
+		authority = installed->data;
+	}
 	OperationCredentials root{0,0,0,0,{},0022}, ordinary{501,501,501,501,{},0022};
 	RecordedReference rootRef,file,alias;
 	require(!authority.root(rootRef) && !authority.lookup(rootRef,"file",ordinary,file) &&
@@ -182,7 +209,7 @@ static void joinAuthority(const std::string& parent, const WriterIdentity& id, b
 		first.key==second.key && first.logicalLinks==2 && first.writableFileNumber==second.writableFileNumber &&
 		first.metadata.uid==(fresh?0u:501u),"exact hard-link ownership is shared and resumed");
 	if (startup || disconnect >= 0) {
-		checkMountedWriter(parent, authority, fresh, disconnect);
+		checkMountedWriter(parent, authority, fresh, disconnect, installed.get());
 		if (disconnect >= 0) return;
 	} else if (fresh) {
 		require(authority.chown(file,ordinary,501,501)==-EPERM,"ordinary guest ownership change refuses before storage publication");
@@ -281,6 +308,10 @@ static void nativeStartupSession(const std::string& parent, const WriterIdentity
 		StartupWritableSession startup;
 		auto prepare = [&] {
 			StartupWritableSession::Plan plan{writableVolume(), writableSeed()};
+			StartupWritableSession::Destination target{{}, {"private"}, {501,501,501,501,{},0022}};
+			target.image.volume[0] = 0x71;
+			target.image.generation[0] = 0x72;
+			plan.destination = std::move(target);
 			if (!fresh) plan.inventory = StartupWritableSession::Resume{"","file","alias"};
 			return startup.prepare((parent+"/private-data").c_str(),parent.c_str(),"bootstrap-store",
 				id.writerUid,id.writerGid,id.guestUid,id.guestGid,std::move(plan));

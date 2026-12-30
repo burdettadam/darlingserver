@@ -785,6 +785,30 @@ bool FilesystemAuthority::owns(const RecordedReference& object) const noexcept {
 	return object._reference && object._reference->owner == _state;
 }
 
+int FilesystemAuthority::startupKey(const std::vector<std::string>& components,
+	const VolumeId& volume, const GenerationId& generation, Key& output) const {
+	if (!_state) return -EBADF;
+	if (components.size() > maxDepth) return -ENAMETOOLONG;
+	return _state->perform([&] {
+		const bool data = components.empty();
+		if (data && (!_state->protectedWriter || !_state->privateRootProof)) return -EPERM;
+		auto& inventory = _state->snapshot;
+		if (inventory.readOnly == data || inventory.volume != volume || inventory.generation != generation)
+			return -ESTALE;
+		const Key* key = &inventory.root;
+		for (const auto& name : components) {
+			if (!validName(name)) return -EINVAL;
+			const auto* child = edge(inventory, *key, name);
+			if (!child) return -ENOENT;
+			const auto* entry = record(inventory, child->target);
+			if (!entry || entry->metadata.kind != Kind::Directory) return -ENOTDIR;
+			key = &entry->key;
+		}
+		output = *key;
+		return 0;
+	});
+}
+
 int FilesystemAuthority::validateMountPoint(const RecordedReference& covered, const FilesystemAuthority& writable) {
 	if (!_state || !writable._state) return -EBADF;
 	// A retained root keeps the writer alive. Never nest the two volume locks.

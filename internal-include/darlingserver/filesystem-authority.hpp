@@ -181,6 +181,9 @@ public:
 class FilesystemAuthority {
 	friend class PathContext;
 	std::shared_ptr<AuthorityState> _state;
+	// Resolve installer expectations against the already admitted record graph.
+	int startupKey(const std::vector<std::string>& components, const Records::VolumeId& volume,
+		const Records::GenerationId& generation, Records::Key& output) const;
 	int validateMountPoint(const RecordedReference& covered, const FilesystemAuthority& writable);
 	static int constructDevelopmentBound(int root, int stage, int store, const ComponentVolume& volume,
 		bool fresh, const std::vector<ExplicitSeed>& seeds, const Records::DevelopmentGenerationDigest& binding,
