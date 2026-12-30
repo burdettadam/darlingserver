@@ -74,15 +74,35 @@ public:
 		return member(unit, process.fd(), 1, pid, uid, gid);
 	}
 
+	// Pin the sole child of the single-threaded owner. The manager's
+	// invocation and the selected account must still match at completion.
+	// A pidfd proves a lifetime, never image continuity or enrollment.
+	template<class Observe>
+	int pinChild(const char* unit, uint32_t main, sd_id128_t current, uid_t uid, gid_t gid,
+			FD& output, Observe observe) const {
+		if (output) return -EBUSY;
+		if (int error = ready(unit, main, current, uid, gid)) return error;
+		FD pin;
+		pid_t child, again;
+		if (int error = NativeProc::openChild(pid, child, pin)) return error;
+		if (int error = member(unit, pin.fd(), pid, child, uid, gid)) return error;
+		if (int error = NativeProc::readChildren(pid, again)) return error;
+		if (again != child || !observe(current)) return -ESTALE;
+		if (int error = ready(unit, main, current, uid, gid)) return error;
+		if (int error = member(unit, pin.fd(), pid, child, uid, gid)) return error;
+		output = std::move(pin);
+		return 0;
+	}
+
 	// Ordinary readiness only. Observe both descendants independently
 	// from the worker's report. No image or enrollment authority follows.
+	template<class Observe>
 	int readyChain(const char* unit, uint32_t main, sd_id128_t current, uid_t uid, gid_t gid,
-			const std::array<FD, 2>& reported) const {
-		if (int error = ready(unit, main, current, uid, gid)) return error;
+			const std::array<FD, 2>& reported, Observe observe) const {
 		FD cliPin, serverPin;
 		pid_t cli, server;
-		if (int error = NativeProc::openChild(pid, cli, cliPin)) return error;
-		if (int error = member(unit, cliPin.fd(), pid, cli, uid, gid)) return error;
+		if (int error = pinChild(unit, main, current, uid, gid, cliPin, observe)) return error;
+		if (int error = NativePidfd::query(cliPin.fd(), cli, pid)) return error;
 		if (int error = NativeProc::openChild(cli, server, serverPin)) return error;
 		if (int error = member(unit, serverPin.fd(), cli, server, uid, gid)) return error;
 		// Worker descriptors are comparisons only. Never discover the
@@ -93,7 +113,7 @@ public:
 		if (int error = NativeProc::readChildren(cli, child)) return error;
 		if (child != server) return -ESTALE;
 		if (int error = NativeProc::readChildren(pid, child)) return error;
-		if (child != cli) return -ESTALE;
+		if (child != cli || !observe(current)) return -ESTALE;
 		if (int error = ready(unit, main, current, uid, gid)) return error;
 		if (int error = member(unit, cliPin.fd(), pid, cli, uid, gid)) return error;
 		return member(unit, serverPin.fd(), cli, server, uid, gid);

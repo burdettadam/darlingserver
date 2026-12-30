@@ -55,13 +55,14 @@ class Dispatch final {
 		return false;
 	}
 
-	bool observe(sd_id128_t& id, bool active) {
+public:
+	static bool observeMain(sd_bus* client, const char* object, pid_t expected, sd_id128_t& id, bool active) {
 		uint32_t main = 0;
-		if (sd_bus_get_property_trivial(bus.get(), manager, path.get(),
+		if (sd_bus_get_property_trivial(client, manager, object,
 				"org.freedesktop.systemd1.Service", "MainPID", nullptr, 'u', &main) < 0 ||
-				main != static_cast<uint32_t>(sender.pid)) return false;
+				main != static_cast<uint32_t>(expected)) return false;
 		sd_bus_message* raw = nullptr;
-		if (sd_bus_get_property(bus.get(), manager, path.get(), interface,
+		if (sd_bus_get_property(client, manager, object, interface,
 				"InvocationID", nullptr, &raw, "ay") < 0) return false;
 		std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply(raw, sd_bus_message_unref);
 		const void* bytes;
@@ -69,10 +70,15 @@ class Dispatch final {
 		if (sd_bus_message_read_array(raw, 'y', &bytes, &size) <= 0 || size != sizeof(id)) return false;
 		memcpy(&id, bytes, size);
 		char* state = nullptr;
-		if (sd_bus_get_property_string(bus.get(), manager, path.get(), interface,
+		if (sd_bus_get_property_string(client, manager, object, interface,
 				"ActiveState", nullptr, &state) < 0) return false;
 		Text value(state, free);
 		return value && !strcmp(state, active ? "active" : "activating");
+	}
+
+private:
+	bool observe(sd_id128_t& id, bool active) {
+		return observeMain(bus.get(), path.get(), sender.pid, id, active);
 	}
 
 	bool identify() {
@@ -151,7 +157,8 @@ public:
 		return waitPacket(request.retainedAt() + Request::workerBudget) &&
 			!receiveSupervisorPacketN(connection.fd(), sender, &ready, 1, 2, reported) &&
 			ready == 'R' && observe(current, true) &&
-			!owner.readyChain(unit.get(), sender.pid, current, sender.uid, sender.gid, reported) &&
+			!owner.readyChain(unit.get(), sender.pid, current, sender.uid, sender.gid, reported,
+				[&](sd_id128_t& id) { return observe(id, true); }) &&
 			live() && quiet() &&
 			!sendSupervisorPacket(request.channel(), &Request::workerReady, 1, nullptr, 0);
 	}
