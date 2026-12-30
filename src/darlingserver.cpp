@@ -156,8 +156,13 @@ void setupUserHome(const char* prefix, uid_t originalUID)
 	const char* login = NULL;
 	struct passwd* pw = getpwuid(originalUID);
 
-	if (pw != NULL)
+	if (pw != NULL) {
 		login = pw->pw_name;
+		// The supervised launcher passes a minimal environment. Use the
+		// invoking account, never the setup process's home, when HOME is absent.
+		if (!home && pw->pw_dir && pw->pw_dir[0] == '/')
+			home = pw->pw_dir;
+	}
 
 	if (!login)
 		login = getlogin();
@@ -1494,6 +1499,8 @@ int main(int argc, char** argv) {
 		if (channel == pipefd || birth.inherit(DarlingServer::FD(channel))) exit(EX_OSERR);
 	}
 
+	if (DarlingServer::InstalledWritable::observed && !birth.channel) exit(EX_OSERR);
+
 	// A supervised start keeps the launcher waiting through enrollment.
 	// Validate the inherited writer before setup can reuse a closed slot.
 	if (enrollmentRequired) {
@@ -1971,7 +1978,9 @@ int main(int argc, char** argv) {
 				generationError = protectedStartupChild.verifyWritableStartup(writableSession);
 			if (!generationError)
 				generationError = protectedStartupChild.prepareExecutionSupervisor(preparedComposefsGeneration,
-					DarlingServer::SupervisorMemoryMode::WriteOnly, false, birth.channel ? &birth : nullptr,
+					DarlingServer::InstalledWritable::observed ? DarlingServer::SupervisorMemoryMode::IndependentReadWrite :
+						DarlingServer::SupervisorMemoryMode::WriteOnly,
+					DarlingServer::InstalledWritable::observed, birth.channel ? &birth : nullptr,
 					DarlingServer::InstalledWritable::selected ? &writableSession : nullptr);
 		}
 #endif

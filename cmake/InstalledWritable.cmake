@@ -6,6 +6,11 @@ foreach(field INVENTORY_SHA256 PRIVATE_PARENT STORE_PARENT STORE WRITER_UID WRIT
         set(DARLING_INSTALLED_WRITABLE 1)
     endif()
 endforeach()
+option(DARLING_COMPOSEFS_OBSERVED_STARTUP
+    "Require service-observed loader startup with paired memory and standard plan escrow" OFF)
+if(DARLING_COMPOSEFS_OBSERVED_STARTUP AND NOT DARLING_INSTALLED_WRITABLE)
+    message(FATAL_ERROR "Observed startup requires supervised writable installation pins")
+endif()
 if(DARLING_INSTALLED_WRITABLE)
     if(NOT DARLING_COMPOSEFS_EXEC_SUPERVISOR OR DARLING_COMPOSEFS_INSTALLATION_ROOT STREQUAL "")
         message(FATAL_ERROR "Writable startup requires supervised Composefs")

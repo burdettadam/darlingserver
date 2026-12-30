@@ -3,6 +3,9 @@
 #include <darlingserver/startup-composefs-coordinator.hpp>
 
 namespace DarlingServer::InstalledWritable {
+#cmakedefine01 DARLING_COMPOSEFS_OBSERVED_STARTUP
+inline constexpr bool observed = DARLING_COMPOSEFS_OBSERVED_STARTUP;
+#undef DARLING_COMPOSEFS_OBSERVED_STARTUP
 inline constexpr bool selected = @DARLING_INSTALLED_WRITABLE@;
 inline int prepare(const char* root, uid_t launcherUid, gid_t launcherGid,
     const std::vector<gid_t>& groups, StartupComposefsRequest& request,
