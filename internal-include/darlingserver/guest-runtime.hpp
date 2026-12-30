@@ -178,6 +178,14 @@ protected:
 			return watch.workContext(NativeWorkContext(Intake::stopping));
 		}
 
+		int bootstrapOrdinary(SupervisorCaptureBinding& replacement) {
+			auto* session = observedSession();
+			if (!session) return -ENOTCONN;
+			if (int error = session->bootstrapOrdinary(*observer, replacement, workContext()))
+				return abandon(error);
+			return 0;
+		}
+
 		int wait(siginfo_t& status) {
 			// This drains a bounded startup attempt only. Enrollment does
 			// not extend the request into a long-lived guest session.

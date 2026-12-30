@@ -175,7 +175,11 @@ public:
 			std::optional<NativeExecGenerationObserver::CaptureIdentity> profile = std::nullopt;
 			// Single-use after the host establishes the selected ordinary IDs.
 			// Does not set credentials, install a guest image or grant enrollment.
-			int execOrdinaryOwner(int stateDirectory) &&;
+			// A pre-cloned direct child keeps its birth pidfd and readiness
+			// reader across the ordinary CLI exec. Its own report channel
+			// must already have been transferred to that child.
+			int execOrdinaryOwner(int stateDirectory, FD serverPin = {}, FD readiness = {},
+				FD release = {}) &&;
 			int recoverReports(FD first, FD second);
 			explicit operator bool() const { return executable.fd() >= 0 || initialImage.fd() >= 0 ||
 				server.channel.fd() >= 0 || child.channel.fd() >= 0; }
@@ -391,6 +395,11 @@ public:
 		NativeExecGenerationObserver::Generation& lastResumed, SupervisorStandardProtocol::Binding admit,
 		StandardMode mode, const NativeWorkContext& context = {}, IssuedStandards* authority = nullptr,
 		NativeExecGenerationObserver::Generation* heldConfirmation = nullptr);
+	// Drive the installed loader through its first ordinary replacement.
+	// Success is a confirmed descriptor handoff, never credential authority
+	// or proof that the replacement has completed guest initialization.
+	int bootstrapOrdinary(NativeExecGenerationObserver& observer,
+		SupervisorCaptureBinding& replacement, const NativeWorkContext& context);
 	int initial() const { return _initial.fd(); }
 	int replacement() const { return _replacement.fd(); }
 private:

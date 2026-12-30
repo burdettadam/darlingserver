@@ -96,6 +96,27 @@ public:
 		}
 	}
 
+	// Move the only release endpoint across an ordinary owner exec. A
+	// failed handoff closes it, so the setup child exits before any work.
+	FD takeWriter() {
+		if (attempted) return {};
+		attempted = true;
+		return std::move(writer);
+	}
+	int inheritWriter(FD endpoint) {
+		if (attempted || reader || writer || endpoint.fd() < 3) return -EINVAL;
+		int type = 0;
+		socklen_t size = sizeof(type);
+		if (getsockopt(endpoint.fd(), SOL_SOCKET, SO_TYPE, &type, &size)) return -errno;
+		if (size != sizeof(type) || type != SOCK_STREAM) return -EPROTOTYPE;
+		ucred peer{};
+		size = sizeof(peer);
+		if (getsockopt(endpoint.fd(), SOL_SOCKET, SO_PEERCRED, &peer, &size)) return -errno;
+		if (size != sizeof(peer) || peer.pid != getpid() || peer.uid || peer.gid) return -EPERM;
+		if (fcntl(endpoint.fd(), F_SETFD, FD_CLOEXEC)) return -errno;
+		writer = std::move(endpoint);
+		return 0;
+	}
 	void close() { writer = {}; }
 };
 }

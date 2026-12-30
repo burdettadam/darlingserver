@@ -586,7 +586,7 @@ int ExternalSupervisor::LaunchAuthority::copyCallerLifetime(FD& output) const {
 	return copyLaunchDescriptor(_attempt->caller->lifetime, output);
 }
 
-int ExternalSupervisor::LaunchAuthority::CallerDelivery::execOrdinaryOwner(int stateDirectory) && try {
+int ExternalSupervisor::LaunchAuthority::CallerDelivery::execOrdinaryOwner(int stateDirectory, FD serverPin, FD readiness, FD release) && try {
 	CallerDelivery launch = std::move(*this);
 	if (!launch.profile || !launch.executable || !launch.initialImage) return -ENODATA;
 	const auto& expected = *launch.profile;
@@ -608,20 +608,33 @@ int ExternalSupervisor::LaunchAuthority::CallerDelivery::execOrdinaryOwner(int s
 	if (fchdir(stateDirectory)) return -errno;
 	std::string state;
 	if (!SupervisorRecord::ordinaryDirectory(state)) return -EPERM;
-	// Carry only the report endpoints into the native owner. The service
-	// retains the selected image independently for the enrollment check.
+	const bool waiting = bool(serverPin);
+	if (waiting != bool(readiness) || waiting != bool(release) || waiting == bool(launch.child.channel)) return -EINVAL;
+	// Never pass setup descriptors or the initial guest image to the CLI.
 	if (syscall(SYS_close_range, 3U, ~0U, CLOSE_RANGE_CLOEXEC)) return -errno;
 	FD first, second;
 	if (int error = launch.server.passToExec(service, first)) return error;
-	if (int error = launch.child.passToExec(service, second)) return error;
-	if (int error = SupervisorTransport::channelPairStatus(first.fd(), second.fd(), {service, 0, 0}))
-		return error;
+	if (waiting) {
+		pid_t child;
+		if (serverPin.fd() < 3 || readiness.fd() < 3 || release.fd() < 3) return -EINVAL;
+		if (int error = NativePidfd::query(serverPin.fd(), child, getpid())) return error;
+		if (int error = NativeChild::verifyDirect(child, serverPin)) return error;
+		second = FD(fcntl(serverPin.fd(), F_DUPFD, 3));
+		if (!second) return -errno;
+	} else {
+		if (int error = launch.child.passToExec(service, second)) return error;
+		if (int error = SupervisorTransport::channelPairStatus(first.fd(), second.fd(), {service, 0, 0}))
+			return error;
+	}
 	auto a = std::to_string(first.fd()), b = std::to_string(second.fd());
+	auto c = std::to_string(readiness.fd()), gate = std::to_string(release.fd());
 	std::string directory = "STATE_DIRECTORY=" + state;
-	char name[] = "darling", mode[] = "--supervised-start";
-	char* arguments[]{name, mode, a.data(), b.data(), nullptr};
+	char name[] = "darling", mode[] = "--supervised-start", wait[] = "--supervised-wait";
+	char* arguments[]{name, waiting ? wait : mode, a.data(), b.data(), waiting ? c.data() : nullptr,
+		waiting ? gate.data() : nullptr, nullptr};
 	char* environment[]{directory.data(), nullptr};
 	if (getppid() != service) return -ESTALE;
+	if (waiting && (fcntl(readiness.fd(), F_SETFD, 0) || fcntl(release.fd(), F_SETFD, 0))) return -errno;
 	execveat(launch.executable.fd(), "", arguments, environment, AT_EMPTY_PATH);
 	return -errno;
 } catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -1211,6 +1224,47 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 int ExternalSupervisor::respondStandards(const Protocol::Binding admit, StandardMode mode,
 	const NativeWorkContext& context, IssuedStandards* authority) {
 	return respondStandardsOwned(admit, mode, context, authority, nullptr, nullptr);
+}
+
+int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer,
+	SupervisorCaptureBinding& replacement, const NativeWorkContext& context) {
+	if (!observer.ownerThread()) return -EPERM;
+	if (!_memoryObserverSession || observer._session != _memoryObserverSession) return -ESTALE;
+	if (_initialIdentity || _nativeMemoryEvent || _last.imageSequence) return -EALREADY;
+	if (!_memoryLaunch || !_memoryLaunch->escrowStandardPlans) return -EOPNOTSUPP;
+
+	auto refuse = [&](int error) { observer.beginRetirement(); return retire(error); };
+	try {
+		const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
+		using Generation = NativeExecGenerationObserver::Generation;
+		auto capture = [&](bool initial, SupervisorCaptureBinding& binding, Generation& held) -> int {
+			Generation image;
+			if (int error = waitLoaderExec(observer, image, budget)) return error;
+			if (int error = serviceStatus(budget.checkpoint())) return error;
+			if (int error = observer.resume(image)) return error;
+			if (int error = holdForMemoryRequest(observer, image, held, budget)) return error;
+			if (int error = respondMemory(initial, observer, held, binding, budget)) return error;
+			if (int error = serviceStatus(budget.checkpoint())) return error;
+			return observer.resume(held);
+		};
+		Generation first, resumed;
+		SupervisorCaptureBinding initial, next;
+		if (int error = capture(true, initial, first)) return refuse(error);
+		if (int error = capture(false, next, resumed)) return refuse(error);
+		// respondMemory authenticated both requests. Derive the attempt
+		// from the replacement, never from a client-supplied slot report.
+		const Protocol::Binding admit{3, _expected.nativeProcess, initial.processIdentity,
+			next.imageSequence, next.imageSequence, dserver_exec_startup_admit, 0};
+		// Only readiness is retryable here. Once Admit has been consumed,
+		// never repeat the exchange, even on a transient transport error.
+		if (int error = awaitInput(_replacement.fd(), budget, [] { return 0; })) return refuse(error);
+		if (int error = respondStandardsWithObserver(observer, resumed, admit,
+				StandardMode::PreserveExisting, budget)) return refuse(error);
+		if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
+		if (int error = writerStatus()) return refuse(error);
+		replacement = next;
+		return 0;
+	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }
 }
 
 int ExternalSupervisor::respondStandardsWithObserver(NativeExecGenerationObserver& observer,
