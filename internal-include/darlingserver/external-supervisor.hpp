@@ -146,6 +146,10 @@ public:
 		};
 		struct BirthReport {
 			FD channel;
+			// The trusted native owner supplies the service PID. These sockets
+			// carry lifetime evidence only, never a guest launch permission.
+			int passToExec(pid_t service, FD& output) const;
+			int recover(FD input, pid_t service);
 			int send(pid_t child, int pin) &&;
 		};
 		// Only the gated child receives these close-on-exec handles.
@@ -154,6 +158,7 @@ public:
 		struct CallerDelivery {
 			FD executable, initialImage;
 			BirthReport server, child;
+			int recoverReports(FD first, FD second);
 			explicit operator bool() const { return executable.fd() >= 0 || initialImage.fd() >= 0 ||
 				server.channel.fd() >= 0 || child.channel.fd() >= 0; }
 		};
