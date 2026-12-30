@@ -183,6 +183,14 @@ private:
         return _held && _stopped && generation._session == _session &&
             generation._event == _event && generation._hold == _holdVersion;
     }
+    int resumedStatus(const Generation& resumed) const noexcept {
+        if (!ownerThread()) return -EPERM;
+        if (!_attached || _retired) return -EPIPE;
+        if (_held) return -EBUSY;
+        if (!resumed._event || resumed._session != _session || resumed._event != _event ||
+                resumed._hold != _lastResumed) return -ESTALE;
+        return 0;
+    }
     int captureIdentityStatus(int directory, char* buffer, size_t capacity) const {
         std::string_view record;
         if (int error = NativeProc::readRecord("status", buffer, capacity, record, directory)) return error;
@@ -331,11 +339,7 @@ public:
     // worker must keep this stop held throughout any later reviewed capture.
     NativeWorkOutcome hold(const NativeWorkContext& context, const Generation& resumed,
             int expectedImage, Generation& output) {
-        if (!ownerThread()) return {-EPERM};
-        if (!_attached || _retired) return {-EPIPE};
-        if (_held) return {-EBUSY};
-        if (!resumed._event || resumed._session != _session || resumed._event != _event ||
-                resumed._hold != _lastResumed) return {-ESTALE};
+        if (int error = resumedStatus(resumed)) return {error};
         const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
         if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
         if (int error = processLifetimeStatus(_parent.fd())) return fail({error});

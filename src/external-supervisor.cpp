@@ -1020,6 +1020,55 @@ int ExternalSupervisor::receiveInitialRequest(SupervisorCaptureBinding& output,
 	return 0;
 }
 
+int ExternalSupervisor::waitLoaderExec(NativeExecGenerationObserver& observer,
+	NativeExecGenerationObserver::Generation& output, const NativeWorkContext& context) {
+	return holdLoader(observer, nullptr, output, context);
+}
+
+int ExternalSupervisor::holdForMemoryRequest(NativeExecGenerationObserver& observer,
+	const NativeExecGenerationObserver::Generation& resumed,
+	NativeExecGenerationObserver::Generation& output, const NativeWorkContext& context) {
+	return holdLoader(observer, &resumed, output, context);
+}
+
+int ExternalSupervisor::holdLoader(NativeExecGenerationObserver& observer,
+	const NativeExecGenerationObserver::Generation* resumed,
+	NativeExecGenerationObserver::Generation& output, const NativeWorkContext& context) {
+	if (!_memoryLaunch || !_memoryLaunch->escrowStandardPlans) return -EOPNOTSUPP;
+	if (!observer.ownerThread()) return -EPERM;
+	if (!_memoryObserverSession || observer._session != _memoryObserverSession) return -ESTALE;
+	if (awaitingObserver() || _replacement.fd() < 0) return -ENOTCONN;
+	if (resumed) {
+		if (resumed == &output) return -EINVAL;
+		if (observer._event <= _nativeMemoryEvent) return -ESTALE;
+		if (int error = observer.resumedStatus(*resumed)) return error;
+	} else if (observer._event != _nativeMemoryEvent || observer._held) return -EALREADY;
+
+	auto refuse = [&](int error) { observer.beginRetirement(); return retire(error); };
+	try {
+		const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
+		if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
+		if (int error = memorySourceStatus()) return refuse(error);
+		const int channel = _initialIdentity ? _replacement.fd() : _initial.fd();
+		// Leave the packet for respondMemory. Readiness alone never
+		// establishes its sender, requested access or image identity.
+		if (resumed) {
+			if (int error = awaitInput(channel, budget, [] { return 0; })) return refuse(error);
+		}
+		NativeExecGenerationObserver::Generation held;
+		const auto result = resumed ? observer.hold(budget, *resumed, _initialLoader.fd(), held) :
+			observer.waitExec(budget, _initialLoader.fd(), held);
+		if (int error = serviceStatus(result)) return refuse(error);
+		if (int error = observer.validateHeldForLaunch(held, memoryBinding())) return refuse(error);
+		if (int error = writerStatus()) return refuse(error);
+		if (int error = SupervisorTransport::channelShutdownStatus(channel,
+			_initialIdentity ? -1 : _replacement.fd())) return refuse(error);
+		if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
+		output = held;
+		return 0;
+	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }
+}
+
 int ExternalSupervisor::respondInitialMemory(NativeExecGenerationObserver& observer,
 	const NativeExecGenerationObserver::Generation& held, SupervisorCaptureBinding& output,
 	const NativeWorkContext& context) {

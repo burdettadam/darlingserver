@@ -234,6 +234,9 @@ private:
 	static int prepareMemoryLaunch(std::optional<MemoryLaunch>& launch);
 	int memorySourceStatus() const;
 	NativeExecGenerationObserver::LaunchBinding memoryBinding() const;
+	int holdLoader(NativeExecGenerationObserver& observer,
+		const NativeExecGenerationObserver::Generation* resumed,
+		NativeExecGenerationObserver::Generation& output, const NativeWorkContext& context);
 	int respondMemory(bool initial, NativeExecGenerationObserver& observer,
 		const NativeExecGenerationObserver::Generation& held, SupervisorCaptureBinding& output,
 		const NativeWorkContext& context);
@@ -290,6 +293,13 @@ public:
 	// Failure after seize retains the existing explicit drain/worker-exit duty.
 	int prepareMemoryObserver(std::unique_ptr<NativeExecGenerationObserver>& output,
 		const NativeWorkContext& context = {});
+	// Stop at the measured loader, then reacquire the same generation
+	// when the server requests memory. Only the owner decides to resume.
+	int waitLoaderExec(NativeExecGenerationObserver& observer,
+		NativeExecGenerationObserver::Generation& output, const NativeWorkContext& context);
+	int holdForMemoryRequest(NativeExecGenerationObserver& observer,
+		const NativeExecGenerationObserver::Generation& resumed,
+		NativeExecGenerationObserver::Generation& output, const NativeWorkContext& context);
 	// These operations keep the exact native reservation held through sending.
 	// They never resume, select an image, or activate guest credentials.
 	int respondInitialMemory(NativeExecGenerationObserver& observer,
