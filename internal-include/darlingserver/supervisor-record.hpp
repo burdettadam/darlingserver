@@ -17,8 +17,7 @@
 namespace DarlingServer::SupervisorRecord {
 // Only literal components or hex encoded digest bytes, never supplied paths.
 enum class RecordUse { Read, Executable, Caller, Loader };
-inline int openRecord(std::initializer_list<const char*> parents, const char* leaf, FD& file, struct stat& record,
-	RecordUse use = RecordUse::Read) {
+inline int openParents(std::initializer_list<const char*> parents, FD& output) {
 	FD directory(open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
 	if (directory.fd() < 0) return -errno;
 	for (const char* name : parents) {
@@ -29,6 +28,14 @@ inline int openRecord(std::initializer_list<const char*> parents, const char* le
 		if (info.st_uid || (info.st_mode & 0022)) return -EPERM;
 		directory = std::move(next);
 	}
+	output = std::move(directory);
+	return 0;
+}
+
+inline int openRecord(std::initializer_list<const char*> parents, const char* leaf, FD& file, struct stat& record,
+	RecordUse use = RecordUse::Read) {
+	FD directory;
+	if (int error = openParents(parents, directory)) return error;
 	// Launch children need only O_PATH pins. Preserve the independent
 	// readability check for the installed CLI and server.
 	const bool pin = use == RecordUse::Caller || use == RecordUse::Loader;

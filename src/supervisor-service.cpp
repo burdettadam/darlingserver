@@ -3,7 +3,15 @@
 
 using DarlingServer::SupervisorService::GuestRuntime;
 
+#ifdef DSERVER_OBSERVED_STARTUP
+namespace DarlingServer::SupervisorService { int observeStartup(const char* account); }
+#endif
+
 int main(int argc, char** argv) {
+#ifdef DSERVER_OBSERVED_STARTUP
+	if (argc == 3 && !strcmp(argv[1], "--observe-start"))
+		return DarlingServer::SupervisorService::observeStartup(argv[2]) == 0 ? 0 : 1;
+#endif
 	const bool probe = argc == 2 && !strcmp(argv[1], "--ordinary-probe");
 	if (!probe && argc != 1) return 1;
 	GuestRuntime runtime(probe ? GuestRuntime::Mode::OrdinaryProbe : GuestRuntime::Mode::Refuse);

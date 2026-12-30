@@ -79,6 +79,11 @@ if(DSERVER_BUILD_SUPERVISOR_SERVICE)
 	target_link_libraries(dserver_supervisor_installation PUBLIC OpenSSL::Crypto)
 	add_executable(darling-exec-supervisor ${CMAKE_CURRENT_LIST_DIR}/../src/supervisor-service.cpp)
 	target_include_directories(darling-exec-supervisor PRIVATE ${DSERVER_SYSTEMD_INCLUDE_DIR})
+	if(DARLING_COMPOSEFS_OBSERVED_STARTUP AND DSERVER_COMPOSEFS_PREFLIGHT_LIBRARY)
+		target_sources(darling-exec-supervisor PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../src/observed-startup.cpp)
+		target_include_directories(darling-exec-supervisor PRIVATE "${DSERVER_MLDR_SOURCE_DIR}")
+		target_compile_definitions(darling-exec-supervisor PRIVATE DSERVER_OBSERVED_STARTUP=1)
+	endif()
 	target_link_libraries(darling-exec-supervisor PRIVATE dserver_supervisor_installation
 		dserver_external_supervisor ${DSERVER_SYSTEMD_LIBRARY})
 

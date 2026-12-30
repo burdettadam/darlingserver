@@ -39,11 +39,17 @@ public:
 	int start(gid_t& group) { return start(group, SupervisorPolicy::Interaction::None); }
 
 protected:
-	int start(gid_t& group, SupervisorPolicy::Interaction mode) {
+	struct ManagedAccount { uid_t uid; gid_t gid; };
+	int start(gid_t& group, SupervisorPolicy::Interaction mode,
+			std::optional<ManagedAccount> account = std::nullopt) {
 		if (owner) return -EBUSY;
 		if (int error = openInstallation(owner, group)) return error;
 		const auto* selected = owner->initialSelection();
 		if (!selected) return -ENODATA;
+		// Validate the independently configured account before binding the
+		// start endpoint or announcing readiness to the service manager.
+		if (account && (group != account->gid || !selected->matchesLauncher(account->uid, account->gid)))
+			return -EPERM;
 		if (int error = resolveLauncherGroups(*selected, expectedGroups)) return error;
 		sd_event* event = nullptr;
 		int result = sd_event_new(&event);

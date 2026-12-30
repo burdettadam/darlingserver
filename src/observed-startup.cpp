@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include <darlingserver/guest-runtime.hpp>
+#include <darlingserver/supervisor-record.hpp>
+#include <darlingserver/native-beneath.hpp>
+#include "initial_image.h"
+#include <linux/close_range.h>
+#include <sys/mount.h>
+
+namespace DarlingServer::SupervisorService {
+namespace {
+// The manager names the native account independently of the installation.
+// Neither the requesting connection nor the guest supplies a state path.
+class ObservedStartup final : public RuntimeIntake {
+	uid_t uid;
+	gid_t gid;
+	FD state;
+
+	int openState(FD& output) const {
+		FD parent;
+		if (int error = SupervisorRecord::openParents({"var", "lib"}, parent)) return error;
+		int fd = NativePath::beneath(parent.fd(), "darling-owner", O_PATH | O_DIRECTORY);
+		if (fd < 0) return fd;
+		FD opened(fd);
+		struct stat info{};
+		if (fstat(opened.fd(), &info)) return -errno;
+		if (info.st_uid != uid || info.st_gid != gid || (info.st_mode & 07777) != 0700) return -EPERM;
+		output = std::move(opened);
+		return 0;
+	}
+
+	int checkState() const {
+		// The CLI uses a directory descriptor but the server takes a path.
+		// Reopen beneath the same protected hierarchy after the release gate.
+		FD current;
+		if (int error = openState(current)) return error;
+		struct stat original{}, observed{};
+		if (fstat(state.fd(), &original) || fstat(current.fd(), &observed)) return -errno;
+		return original.st_dev == observed.st_dev && original.st_ino == observed.st_ino ? 0 : -ESTALE;
+	}
+
+	// The single-use caller has already passed the policy and creation gates.
+	// Its parent retains both process observations. Only the two designated
+	// descriptors survive exec in the server, never the caller's image or CLI.
+	[[noreturn]] void launch(const char* account, pid_t service, Authority::CallerDelivery delivery) {
+		if (initgroups(account, gid) || checkState()) _exit(125);
+		Authority::CallerDelivery::ServerStart start;
+		pid_t server = delivery.precloneServer(start);
+		if (server < 0) _exit(125);
+		if (server) std::move(delivery).execWaitingOwner(uid, gid, state.fd(), server, std::move(start));
+
+		if (checkState() || syscall(SYS_close_range, 3U, ~0U, CLOSE_RANGE_CLOEXEC)) _exit(125);
+		FD report;
+		if (delivery.child.passToExec(service, report) || fcntl(start.readiness.fd(), F_SETFD, 0)) _exit(125);
+		auto user = std::to_string(uid), group = std::to_string(gid);
+		auto ready = std::to_string(start.readiness.fd()), channel = std::to_string(report.fd());
+		char name[] = "/usr/bin/darlingserver", prefix[] = "/var/lib/darling-owner/prefix";
+		char noRepair[] = "0", path[] = "PATH=/usr/bin:/bin";
+		char* args[]{name, prefix, user.data(), group.data(), ready.data(), noRepair, channel.data(), nullptr};
+		char* env[]{path, nullptr};
+		execveat(delivery.serverExecutable.fd(), "", args, env, AT_EMPTY_PATH);
+		_exit(126);
+	}
+
+public:
+	int run(const char* account) {
+		if (!account || !*account || getuid() || geteuid() || getgid() || getegid() ||
+				prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return -EPERM;
+		auto* entry = getpwnam(account);
+		if (!entry || !entry->pw_name || strcmp(entry->pw_name, account) ||
+				!StartupComposefsSelection::validInvokingIds(entry->pw_uid, entry->pw_gid)) return -EINVAL;
+		uid = entry->pw_uid;
+		gid = entry->pw_gid;
+		if (prctl(PR_SET_CHILD_SUBREAPER, 1) || prctl(PR_SET_DUMPABLE, 0) ||
+				unshare(CLONE_NEWNS) || mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr)) return -errno;
+		if (int error = openState(state)) return error;
+		gid_t group;
+		if (int error = start(group, SupervisorPolicy::Interaction::UserRequested, ManagedAccount{uid, gid}))
+			return error;
+		if (auto result = prepare(Clock::now() + SupervisorPolicy::authenticationWindow + SupervisorTransport::timeout))
+			return result->status ? result->status : -ECANCELED;
+
+		const pid_t service = getpid();
+		Authority::CallerDelivery delivery;
+		{
+			DirectCaller attempt(*this, DirectCaller::Profile::Observed);
+			if (!attempt) return -EBUSY;
+			pid_t caller = attempt.create(mldr_initial_image_validate, delivery);
+			if (caller < 0) return caller;
+			if (caller) {
+				pid_t server = -1, child = -1;
+				if (int error = attempt.enroll(server, child)) return error;
+				SupervisorCaptureBinding binding;
+				if (int error = attempt.bootstrapOrdinary(binding)) return error;
+				if (server <= 1 || child <= 1 || !binding.replacementFor(child, binding.processIdentity))
+					return -ESTALE;
+				// The observation ends here. No command success or credential grant.
+				return 0;
+			}
+		}
+		launch(account, service, std::move(delivery));
+	}
+};
+}
+
+int observeStartup(const char* account) {
+	return ObservedStartup{}.run(account);
+}
+}
