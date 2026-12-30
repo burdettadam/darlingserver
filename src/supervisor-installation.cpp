@@ -20,9 +20,8 @@ namespace {
 // A pin identifies a file, not the process executing it.
 int loadExecutables(FD& caller, FD& server, FD& loader) {
 	struct stat cli{}, daemon{}, mldr{};
-	constexpr auto executable = RecordUse::Executable;
 	if (int error = pinCaller(caller, cli)) return error;
-	if (int error = openRecord({"usr", "bin"}, "darlingserver", server, daemon, executable)) return error;
+	if (int error = pinServer(server, daemon)) return error;
 	// Match Config::defaultMldrPath() for the installed server. The binfmt
 	// copy in bin/mldr has the same bytes but a different executable inode.
 	if (int error = openRecord({"usr", "libexec", "darling", "usr", "libexec", "darling"},

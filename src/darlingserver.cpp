@@ -74,6 +74,7 @@
 #include <darlingserver/protected-legacy.hpp>
 #include <darlingserver/installed-writable.hpp>
 #include <darlingserver/startup-birth-report.hpp>
+#include <darlingserver/native-inherited-fds.hpp>
 #include <darlingserver/legacy-lower-projection.hpp>
 #include <darlingserver/system-config.hpp>
 #include <darlingserver/translation-job.hpp>
@@ -694,21 +695,7 @@ static void regain_privileges() {
 // Keep only readiness and, for an installed supervised launch, its
 // validated private report socket. Neither may survive another exec.
 static void closeInheritedFds(int keep, int report) {
-#ifdef SYS_close_range
-	unsigned int first = 3;
-	bool closed = true;
-	if (report < keep) std::swap(report, keep);
-	for (int retained : {keep, report}) {
-		if (retained < 3) continue;
-		unsigned int next = static_cast<unsigned int>(retained);
-		if (first < next && syscall(SYS_close_range, first, next - 1, 0)) {
-			closed = false;
-			break;
-		}
-		first = next + 1;
-	}
-	if (closed && syscall(SYS_close_range, first, ~0U, 0) == 0) return;
-#endif
+	if (DarlingServer::closeInheritedRanges(keep, report)) return;
 	// kernels before 5.9
 	std::vector<int> fds;
 	DIR* dir = opendir("/proc/self/fd");

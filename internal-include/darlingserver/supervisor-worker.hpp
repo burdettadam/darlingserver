@@ -63,20 +63,7 @@ struct Readiness {
 // PID 1 supplies the ordinary account and private state directory. Neither
 // identifies a policy subject or authorizes access to protected resources.
 inline bool ordinaryState(std::string& directory) {
-	if (getppid() != 1 || prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return false;
-	uid_t real, effective, saved;
-	gid_t group, primary, previous;
-	if (getresuid(&real, &effective, &saved) || !real || real != effective || real != saved ||
-		getresgid(&group, &primary, &previous) || !group || group != primary || group != previous)
-		return false;
-	const char* state = getenv("STATE_DIRECTORY");
-	char cwd[PATH_MAX];
-	struct stat info{};
-	if (!state || !getcwd(cwd, sizeof(cwd)) || strcmp(cwd, state) ||
-		strncmp(cwd, "/var/lib/", 9) || strchr(cwd, ':') || stat(".", &info) ||
-		info.st_uid != real || info.st_gid != group || (info.st_mode & 07777) != 0700) return false;
-	directory = cwd;
-	return true;
+	return getppid() == 1 && SupervisorRecord::ordinaryState(directory);
 }
 
 // Only the native entry point selects a fixed foreground program. There is

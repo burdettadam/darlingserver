@@ -20,6 +20,7 @@
 // defined next to the functions in darlingserver.cpp
 static mode_t userUmask = 022;
 
+#include "../../internal-include/darlingserver/native-inherited-fds.hpp"
 #include PROCESS_STATE_INC
 
 static int fails;

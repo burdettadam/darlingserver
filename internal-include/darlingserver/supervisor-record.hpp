@@ -2,6 +2,11 @@
 #pragma once
 #include <darlingserver/utility.hpp>
 #include <cerrno>
+#include <climits>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <sys/prctl.h>
 #include <fcntl.h>
 #include <initializer_list>
 #include <sys/stat.h>
@@ -44,6 +49,29 @@ inline int openRecord(std::initializer_list<const char*> parents, const char* le
 	file = std::move(input);
 	record = info;
 	return 0;
+}
+
+inline int pinServer(FD& file, struct stat& info) {
+	return openRecord({"usr", "bin"}, "darlingserver", file, info, RecordUse::Executable);
+}
+
+// The caller separately authenticates its parent. This only verifies
+// the unprivileged native identity and the manager-owned state contract.
+inline bool ordinaryState(std::string& directory) {
+	if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return false;
+	uid_t real, effective, saved;
+	gid_t group, primary, previous;
+	if (getresuid(&real, &effective, &saved) || !real || real != effective || real != saved ||
+		getresgid(&group, &primary, &previous) || !group || group != primary || group != previous)
+		return false;
+	const char* state = getenv("STATE_DIRECTORY");
+	char cwd[PATH_MAX];
+	struct stat info{};
+	if (!state || !getcwd(cwd, sizeof(cwd)) || strcmp(cwd, state) ||
+		strncmp(cwd, "/var/lib/", 9) || strchr(cwd, ':') || stat(".", &info) ||
+		info.st_uid != real || info.st_gid != group || (info.st_mode & 07777) != 0700) return false;
+	directory = cwd;
+	return true;
 }
 
 inline int pinCaller(FD& file, struct stat& info) {
