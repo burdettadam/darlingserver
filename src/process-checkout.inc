@@ -35,9 +35,6 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 	}
 	if (!prepared || !prepared->image || !prepared->executable ||
 		prepared->image != prepared->executable->source()) return -ESTALE;
-	const auto& metadata = prepared->executable->metadata();
-	const auto policy = ExecImageAuthority::credentialPolicy(prepared->executable->policy(), metadata);
-	if (!policy) return -EOPNOTSUPP;
 	int error = Filesystem::ReadableObject::pin(imageFD, presented);
 	if (error) return error;
 	if ((error = prepared->image->verifyPinned(presented))) return error;
@@ -67,32 +64,21 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 		// This admission does not wait with resource owners on a discardable
 		// stack. A busy credential snapshot leaves the preparation unconsumed.
 		ExecCredentialBackend backend(_dtapeTask);
-		if (!backend) return -EAGAIN;
-		dtape_credentials_t ids{};
-		bool publish = false;
-		const auto status = dtape_task_credentials_locked(_dtapeTask, dserver_credential_get, 0, 0, &ids, &publish);
-		const auto& admitted = prepared->credentials;
-		if (status != dtape_credential_success) error = -EINVAL;
-		else if (ids.real_uid != admitted.realUid || ids.effective_uid != admitted.effectiveUid ||
-			ids.real_gid != admitted.realGid || ids.effective_gid != admitted.effectiveGid ||
-			_groups != admitted.supplementaryGroups) error = -ESTALE;
-		else {
-			dtape_exec_credential_plan_t plan{};
-			error = backend.prepare(metadata, *policy, plan);
-			// Never publish a restricted attempt before native retirement and
-			// standard-slot authority are available.
-			if (!error && !(error = ExecAdmission::ordinaryExecutableStatus(
-				prepared->executable->policy(), metadata, plan))) {
-				prepared->credentialPlan = plan;
-				prepared->attempt = next;
-				_pendingExecAttempts.swap(candidate);
-				_lastExecAttempt = next;
-				retiredDomain = std::move(_blockingImageDomain);
-				_blockingImageDomain = std::move(nextDomain);
-				_pendingSelectedExec = std::move(_preparedExec);
-				retiredDomain->requestCancellation(BlockingCancellationReason::AdmissionRetired);
-				attempt = next;
-			}
+		dtape_exec_credential_plan_t plan{};
+		error = ExecImageAuthority::planForImage(backend, *prepared->executable, prepared->credentials, _groups, plan);
+		// Never publish a restricted attempt before native retirement and
+		// standard-slot authority are available.
+		if (!error && !(error = ExecAdmission::ordinaryExecutableStatus(
+			prepared->executable->policy(), prepared->executable->metadata(), plan))) {
+			prepared->credentialPlan = plan;
+			prepared->attempt = next;
+			_pendingExecAttempts.swap(candidate);
+			_lastExecAttempt = next;
+			retiredDomain = std::move(_blockingImageDomain);
+			_blockingImageDomain = std::move(nextDomain);
+			_pendingSelectedExec = std::move(_preparedExec);
+			retiredDomain->requestCancellation(BlockingCancellationReason::AdmissionRetired);
+			attempt = next;
 		}
 	}
 	return error;
