@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include <darlingserver/supervisor-service.hpp>
+
+namespace DarlingServer::SupervisorService {
+// One Linux service instance per selected installation. A restart must
+// reopen the installation and bind fresh listeners. Never carry an attempt
+// across instances or let a client choose a dispatch mode.
+class GuestRuntime final {
+public:
+	enum class Mode { Refuse, OrdinaryProbe };
+	enum class Outcome { Stopped, Failed, Withdrawn, Unconfirmed, OrdinaryReady };
+	struct Result {
+		Outcome outcome;
+		int status;
+	};
+
+private:
+	const Mode mode;
+	std::optional<Authority> owner;
+	std::unique_ptr<sd_event, decltype(&sd_event_unref)> loop{nullptr, sd_event_unref};
+	// Detach both watches before closing their event loop or authority.
+	std::optional<Intake> intake;
+	bool running = false;
+
+	Result finish(Outcome outcome, int status) {
+		running = false;
+		return {outcome, status};
+	}
+
+public:
+	explicit GuestRuntime(Mode selected) : mode(selected) {}
+	GuestRuntime(const GuestRuntime&) = delete;
+	GuestRuntime& operator=(const GuestRuntime&) = delete;
+
+	int start(gid_t& group) {
+		if (owner) return -EBUSY;
+		if (int error = openInstallation(owner, group)) return error;
+		sd_event* event = nullptr;
+		int result = sd_event_new(&event);
+		if (result < 0) return result;
+		loop.reset(event);
+		result = sd_event_set_signal_exit(event, 1);
+		if (result < 0) return result;
+		intake.emplace(*owner);
+		if (int error = intake->attach(event, group)) return error;
+		running = true;
+		return 0;
+	}
+
+	Result next(Clock::time_point until = Clock::time_point::max()) {
+		if (!running) return {Outcome::Failed, -ENODATA};
+		using Input = SupervisorEvent::ListenerWatch::Outcome;
+		const auto handoff = intake->next(until);
+		if (handoff.outcome == Input::Stopped)
+			return finish(Outcome::Stopped, handoff.status);
+		if (handoff.outcome != Input::Prepared || handoff.status)
+			return finish(Outcome::Failed, handoff.status ? handoff.status : -EPROTO);
+		if (*owner || !owner->hasInputs()) return finish(Outcome::Failed, -EPROTO);
+
+		// A disappearing requester ends this attempt, not the service.
+		if (int error = owner->retireIfStopped()) {
+			if (owner->hasInputs()) return finish(Outcome::Failed, error);
+			return {Outcome::Withdrawn, error};
+		}
+		const bool ready = mode == Mode::OrdinaryProbe && intake->probe();
+		// Distinguish a worker that took the request from refusal before
+		// transfer. Fallback cleanup must never count as a completed handoff.
+		const bool retained = owner->hasInputs();
+		if (retained) {
+			if (int error = owner->withdrawPrepared()) return finish(Outcome::Failed, error);
+			if (ready) return finish(Outcome::Failed, -EPROTO);
+		}
+		// Dispatch also drives the event loop. A stop there is terminal even
+		// when the event exit code is zero and the worker has disconnected.
+		if (auto stopped = SupervisorEvent::ListenerWatch::terminal(loop.get()))
+			return finish(stopped->outcome == Input::Stopped ? Outcome::Stopped : Outcome::Failed, stopped->status);
+		if (retained) return {Outcome::Withdrawn, 0};
+		return {ready ? Outcome::OrdinaryReady : Outcome::Unconfirmed, 0};
+	}
+
+	int serve() {
+		for (;;) {
+			const auto result = next();
+			if (result.outcome == Outcome::Stopped || result.outcome == Outcome::Failed)
+				return result.status;
+		}
+	}
+};
+}

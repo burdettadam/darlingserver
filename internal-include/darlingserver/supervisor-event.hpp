@@ -105,6 +105,16 @@ public:
 		int status;
 	};
 
+	static std::optional<Result> terminal(sd_event* event) {
+		int code;
+		const int result = sd_event_get_exit_code(event, &code);
+		if (result == -ENODATA) return std::nullopt;
+		if (result < 0) return Result{Outcome::Failed, result};
+		if (sd_event_get_state(event) != SD_EVENT_FINISHED)
+			code = sd_event_loop(event);
+		return Result{Outcome::Stopped, code};
+	}
+
 	// Drive the owning thread, never a nested callback. A service stop
 	// (even with exit code zero) must not release a waiting startup gate.
 	Result run(NativeWorkContext::Clock::time_point end = NativeWorkContext::Clock::time_point::max(),
@@ -114,14 +124,7 @@ public:
 		// The loop belongs to the caller. Successful enrollment drops source.
 		auto* event = sd_event_source_get_event(source);
 		for (;;) {
-			int code;
-			int result = sd_event_get_exit_code(event, &code);
-			if (result >= 0) {
-				if (sd_event_get_state(event) != SD_EVENT_FINISHED)
-					code = sd_event_loop(event);
-				return {Outcome::Stopped, code};
-			}
-			if (result != -ENODATA) return {Outcome::Failed, result};
+			if (auto stopped = terminal(event)) return *stopped;
 			if (auto status = takeResult()) {
 				if (*status) return {Outcome::Failed, *status};
 				const int error = !destination || owner.hasInputs() || owner.listener() >= 0 || source
@@ -140,7 +143,7 @@ public:
 				if (remaining.count() <= 0) return {Outcome::WaitExpired, -ETIMEDOUT};
 				wait = remaining.count();
 			}
-			result = sd_event_run(event, wait);
+			const int result = sd_event_run(event, wait);
 			if (result < 0) return {Outcome::Failed, result};
 		}
 	}
