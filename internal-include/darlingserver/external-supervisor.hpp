@@ -5,6 +5,7 @@
 #include <darlingserver/capture-policy.hpp>
 #include <optional>
 #include <darlingserver/native-standard-snapshot.hpp>
+#include <darlingserver/native-pipe.hpp>
 #include <darlingserver/supervisor-packet.hpp>
 #include <darlingserver/supervisor-request-lifetime.hpp>
 #include <darlingserver/supervisor-installation.hpp>
@@ -293,7 +294,7 @@ public:
 	// The launch record selects this mode before the first request. An
 	// observation never retains endpoints beyond its reply. Preservation
 	// pairs Admit and Confirm on one bounded service worker.
-	enum class StandardMode { ObserveOnly, PreserveExisting, RepairClosed, IssueAllClosed };
+	enum class StandardMode { ObserveOnly, PreserveExisting, RepairClosed, IssueStartupStreams };
 	// Service-owned, nonblocking lookup of the exact issued descriptions.
 	// Never populate this from the child, its Confirm packet or a new sample.
 	// The owner must discard pending rights on terminal return, including
@@ -302,12 +303,16 @@ public:
 		friend class ExternalSupervisor;
 		std::optional<NativeExecGenerationObserver::Generation> _confirmed;
 		using Protocol = SupervisorStandardProtocol;
+		// Copied from the trusted launch record. A child cannot supply
+		// pipe identities or choose which slots may use them.
+		const std::array<std::shared_ptr<NativePipe>, 3> _pipes{};
 		Protocol::Binding _expected{};
 		NativeStandardSnapshot _descriptions;
 		enum class State { Empty, Pending, Taken, Discarded };
 		State _state = State::Empty;
 	public:
 		IssuedStandards() = default;
+		explicit IssuedStandards(const std::array<std::shared_ptr<NativePipe>, 3>& pipes): _pipes(pipes) {}
 		IssuedStandards(const IssuedStandards&) = delete;
 		IssuedStandards& operator=(const IssuedStandards&) = delete;
 		// Retain the producer's descriptions once. This record neither

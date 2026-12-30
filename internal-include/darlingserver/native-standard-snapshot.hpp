@@ -57,6 +57,30 @@ struct NativeStandardSnapshot {
 		return 0;
 	}
 
+	// Each replacement must be independent of every inherited description.
+	// Redirected streams keep exactly their original alias relationships.
+	int verifyPrivateLayout(const Slots& replacements) const noexcept {
+		for (size_t i = 0; i < slots.size(); ++i) {
+			if (replacements[i].fd() < 3) return -EPROTO;
+			for (const auto& original : slots) {
+				if (original.fd() < 0) continue;
+				int alias = dserver_native_standard_verify_alias(original.fd(), replacements[i].fd());
+				if (!alias) return -ESTALE;
+				if (alias != -ESTALE) return alias;
+			}
+			for (size_t j = 0; j < i; ++j) {
+				int before = -ESTALE;
+				if (slots[i].fd() >= 0 && slots[j].fd() >= 0)
+					before = dserver_native_standard_verify_alias(slots[i].fd(), slots[j].fd());
+				if (before && before != -ESTALE) return before;
+				int after = dserver_native_standard_verify_alias(replacements[i].fd(), replacements[j].fd());
+				if (after && after != -ESTALE) return after;
+				if (before != after) return -ESTALE;
+			}
+		}
+		return 0;
+	}
+
 	int verifyFlags() const noexcept {
 		for (size_t i = 0; i < slots.size(); ++i) {
 			if (slots[i].fd() < 0) continue;

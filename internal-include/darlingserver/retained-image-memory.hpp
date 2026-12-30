@@ -89,7 +89,7 @@ private:
 		int channel, const struct ucred& supervisor,
 		const SupervisorStandardObservation::Binding& selected, int lifetimeDescriptor,
 		SupervisorStandardObservation::Slots& output, bool& exchangeStarted, FD& supervisorLifetime,
-		std::array<FD, 3>* closedSources = nullptr);
+		std::array<FD, 3>* startupSources = nullptr);
 
 public:
 	~RetainedImageMemory() = default;
@@ -192,7 +192,7 @@ public:
 	NativeWorkOutcome observeStandards(const NativeWorkContext& context,
 		const SupervisorStandardObservation::Binding& selected,
 		const std::shared_ptr<const RetainedImageMemory>& image, int lifetimeDescriptor,
-		std::shared_ptr<const SupervisorStandardObservation>& output, bool closedIssue = false);
+		std::shared_ptr<const SupervisorStandardObservation>& output, bool startupIssue = false);
 	ReplacementImageMemoryCapture(const ReplacementImageMemoryCapture&) = delete;
 	ReplacementImageMemoryCapture& operator=(const ReplacementImageMemoryCapture&) = delete;
 };

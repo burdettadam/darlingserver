@@ -324,13 +324,17 @@ for that attempt and keep the Confirm stop. It checks the received descriptions
 against those aliases and the inherited table on each ACK attempt and again
 before resume. The received rights never supply authority.
 
-For an entirely closed table, the service can select `IssueAllClosed` with
-escrow and a held Confirm. The service verifies three closed slots while
-stopped and sends three independently opened null descriptions on Admit.
-The server expects them only on restricted, all-closed escrow Admit. It checks
-its own startup null pin, flags, distinct descriptions and guest inheritance
-before returning aliases through format 7. A mismatched profile fails closed.
+With escrow and a held Confirm the service can select `IssueStartupStreams`.
+Every open slot must match an independently pinned startup pipe and its direction.
+The service issues fresh descriptions, preserves shared stdout/stderr and
+uses the fixed null device only for ungranted, closed slots. Restricted escrow
+expects three rights at Admit. The server checks the incoming set against its
+own Bind table, pipe grants and startup null pin. Both sides verify that the
+replacement set preserves the original alias relationships without aliasing
+any inherited description.
 
-The native `repair-issued` case models the guest table. Other repair controls
-pre-share descriptions. Open streams still require independent issuance and
-observer exclusion must hold through credential commit.
+The native `repair-issued` case models the guest table. The `repair-pipes`
+case exercises service issuance and real redirected I/O with a transport
+fixture. The capture-receipt test separately covers the server plan. Production
+must still bind both processes to the same trusted startup pipe grants and
+maintain observer exclusion through credential commit.

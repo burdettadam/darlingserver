@@ -75,6 +75,11 @@ public:
 		return 0;
 	}
 
+	// Reopening an anonymous pipe through procfs can add Linux O_LARGEFILE.
+	static bool sameEndpointFlags(int original, int issued) noexcept {
+		return issued == original || issued == (original | 0100000);
+	}
+
 	bool matches(dev_t device, ino_t inode) const noexcept {
 		return device == _device && inode == _inode;
 	}

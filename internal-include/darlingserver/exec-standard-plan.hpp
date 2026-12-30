@@ -61,15 +61,22 @@ private:
 		if (mode == Mode::PreserveExisting && nullDevice) return -EINVAL;
 		if (!standards || !supervisor || !lifetime || (mode == Mode::RepairClosed && !nullDevice))
 			return -EPROTO;
-		const bool issuedClosed = supervisor->_closedSources[0].fd() >= 0;
-		if (issuedClosed && (mode != Mode::RepairClosed || supervisor->slots() != SupervisorStandardObservation::Slots{}))
-			return -ESTALE;
+		const bool serviceIssued = supervisor->_startupSources[0].fd() >= 0;
+		if (serviceIssued && mode != Mode::RepairClosed) return -ESTALE;
+		auto copyIssue = [&](size_t index) -> int {
+			const int fd = supervisor->_startupSources[index].fd();
+			if (fd < 3) return -ESTALE;
+			int copy;
+			do { copy = fcntl(fd, F_DUPFD_CLOEXEC, 3); } while (copy < 0 && errno == EINTR);
+			if (copy < 0) return -errno;
+			sources[index] = FD(copy);
+			return 0;
+		};
 		uint32_t repairMask = 0;
 		std::array<Filesystem::ExecStandardDescriptors::NativeObservation, 3> repairs{};
 		NativeStandardSnapshot originals;
 		for (size_t index = 0; mode == Mode::RepairClosed && index < sources.size(); ++index) {
 			if (sources[index].fd() >= 0) {
-				if (issuedClosed) return -ESTALE;
 				// Only use the immutable Bind owner to create new stream endpoints.
 				if (!bound || !bound->captured()) return -ESTALE;
 				const auto& slot = bound->slots()[index];
@@ -79,6 +86,19 @@ private:
 				if (fstat(fd, &info)) return -errno;
 				if (!slot.native.open || slot.native.device != info.st_dev || slot.native.inode != info.st_ino ||
 					slot.native.statusFlags != flags) return -ESTALE;
+				if (serviceIssued) {
+					if (slot.kind != Filesystem::ExecStandardDescriptors::Kind::NativePipe ||
+						!slot.nativePipe || !S_ISFIFO(info.st_mode) || !slot.nativePipe->matches(info.st_dev, info.st_ino) ||
+						(flags & O_ACCMODE) != (index == 0 ? O_RDONLY : O_WRONLY) ||
+						slot.access != (index == 0 ? NativePipe::readAccess : NativePipe::writeAccess)) return -ESTALE;
+					if (int error = copyIssue(index)) return error;
+					NativeStandardMetadata issued{};
+					if (int error = NativeStandardMetadata::read(sources[index].fd(), 0, issued)) return error;
+					if (!S_ISFIFO(issued.mode) || !slot.nativePipe->matches(issued.device, issued.inode) ||
+						!NativePipe::sameEndpointFlags(flags, issued.statusFlags)) return -ESTALE;
+					repairs[index].statusFlags = issued.statusFlags;
+					continue;
+				}
 				// Keep aliases inside the new table (e.g. stderr redirected
 				// to stdout) while separating them from the inherited set.
 				for (size_t prior = 0; prior < index; ++prior) {
@@ -108,24 +128,13 @@ private:
 				} else return -EOPNOTSUPP; // Never split a seekable shared offset.
 				const int issued = NativeStandardSnapshot::readFlags(sources[index].fd());
 				if (issued < 0) return issued;
-				// On Linux opening pipefs via proc sets the kernel O_LARGEFILE
-				// bit, which pipe2 omits. All other bits must match exactly.
-				if (issued != flags && !(S_ISFIFO(info.st_mode) && issued == (flags | 0100000))) return -ESTALE;
+				if (S_ISFIFO(info.st_mode) ? !NativePipe::sameEndpointFlags(flags, issued) : issued != flags)
+					return -ESTALE;
 				repairs[index].statusFlags = issued;
 				continue;
 			}
-			if (issuedClosed) {
-				const int fd = supervisor->_closedSources[index].fd();
-				if (fd < 3) return -ESTALE;
-				for (size_t prior = 0; prior < index; ++prior) {
-					int alias = dserver_native_standard_verify_alias(sources[prior].fd(), fd);
-					if (!alias) return -ESTALE;
-					if (alias != -ESTALE) return alias;
-				}
-				int copy;
-				do { copy = fcntl(fd, F_DUPFD_CLOEXEC, 3); } while (copy < 0 && errno == EINTR);
-				if (copy < 0) return -errno;
-				sources[index] = FD(copy);
+			if (serviceIssued) {
+				if (int error = copyIssue(index)) return error;
 			} else if (int error = nullDevice->duplicate(sources[index])) return error;
 			struct stat metadata{};
 			int result;
@@ -147,6 +156,9 @@ private:
 			repaired.mode = metadata.st_mode;
 			repaired.specialDevice = metadata.st_rdev;
 			repairMask |= UINT32_C(1) << index;
+		}
+		if (serviceIssued) {
+			if (int error = originals.verifyPrivateLayout(sources)) return error;
 		}
 		try {
 			auto candidate = std::shared_ptr<const ExecStandardPlan>(new ExecStandardPlan(

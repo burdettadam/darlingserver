@@ -47,13 +47,13 @@ private:
 	const std::shared_ptr<ReplacementImageMemoryCapture> _capture;
 	const std::shared_ptr<const RetainedImageMemory> _image;
 	const FD _supervisorLifetime;
-	const std::array<FD, 3> _closedSources;
+	const std::array<FD, 3> _startupSources;
 	SupervisorStandardObservation(const Binding& binding, Slots slots,
 		std::shared_ptr<ReplacementImageMemoryCapture> capture,
 		std::shared_ptr<const RetainedImageMemory> image, FD supervisorLifetime,
-		std::array<FD, 3> closedSources = {}):
+		std::array<FD, 3> startupSources = {}):
 		_binding(binding), _slots(std::move(slots)), _capture(std::move(capture)), _image(std::move(image)),
-		_supervisorLifetime(std::move(supervisorLifetime)), _closedSources(std::move(closedSources)) {}
+		_supervisorLifetime(std::move(supervisorLifetime)), _startupSources(std::move(startupSources)) {}
 };
 }
 #endif

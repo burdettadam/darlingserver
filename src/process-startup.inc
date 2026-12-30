@@ -343,11 +343,10 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 				work->supervisorStandards = work->expectedSupervisorStandards;
 			} else {
 				NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
-				const bool closedIssue = work->restricted && phase == dserver_exec_startup_admit &&
-					work->capture->standardPlanEscrowEnabled() &&
-					Filesystem::ExecStandardDescriptors::matchesSupervisor(work->standardObservation, {});
+				const bool startupIssue = work->restricted && phase == dserver_exec_startup_admit &&
+					work->capture->standardPlanEscrowEnabled();
 				const auto outcome = work->capture->observeStandards(context, work->supervisorBinding,
-					work->imageMemory, work->lifetime->fd(), work->supervisorStandards, closedIssue);
+					work->imageMemory, work->lifetime->fd(), work->supervisorStandards, startupIssue);
 				work->error = Process::_nativeWorkStatus(outcome, publicationStatus());
 				if (work->error) return;
 			}

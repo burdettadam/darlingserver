@@ -1076,15 +1076,15 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 		return retire(error);
 	};
 	if (_replacement.fd() < 0) return owned ? refuse(-ENOTCONN) : -ENOTCONN;
-	const bool issueClosed = mode == StandardMode::IssueAllClosed;
-	const bool repair = issueClosed || mode == StandardMode::RepairClosed;
+	const bool issueStreams = mode == StandardMode::IssueStartupStreams;
+	const bool repair = issueStreams || mode == StandardMode::RepairClosed;
 	const bool escrow = _memoryLaunch && _memoryLaunch->escrowStandardPlans;
 	if (escrow && (!owned || (mode != StandardMode::PreserveExisting && !(repair && heldConfirmation))))
 		return refuse(-EOPNOTSUPP);
 	if (!repair && mode != StandardMode::ObserveOnly && mode != StandardMode::PreserveExisting)
 		return refuse(-EOPNOTSUPP);
 	if (repair != bool(authority)) return refuse(-EINVAL);
-	if (issueClosed && (!escrow || authority->_state != IssuedStandards::State::Empty))
+	if (issueStreams && (!escrow || authority->_state != IssuedStandards::State::Empty))
 		return refuse(-EOPNOTSUPP);
 	if (!Protocol::validBinding(admit)) return refuse(-EINVAL);
 	if (admit.phase != dserver_exec_startup_admit) return refuse(-EPROTO);
@@ -1136,21 +1136,45 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 			} else if (repair) {
 				for (auto flags : sample.descriptions.descriptorFlags) if (flags) return -EOPNOTSUPP;
 			}
-			// No inherited stream can be replaced by this service profile.
+			// Only independently pinned pipes may survive an open slot.
 			// Create the descriptions once, while the original Admit is held.
-			const bool issuing = issueClosed && !previous;
+			const bool issuing = issueStreams && !previous;
 			std::array<int, 3> rights{};
 			if (issuing) {
-				if (sample.slots != Protocol::Slots{}) return -EOPNOTSUPP;
 				std::shared_ptr<const NativeNull> device;
 				if (int error = NativeNull::capture(device)) return error;
 				NativeStandardSnapshot fresh;
 				for (size_t i = 0; i < rights.size(); ++i) {
 					FD endpoint;
-					if (int error = device->duplicate(endpoint)) return error;
+					const auto& grant = authority->_pipes[i];
+					const auto& slot = sample.slots[i];
+					if (!slot.present) {
+						if (grant) return -ESTALE;
+						if (int error = device->duplicate(endpoint)) return error;
+					} else {
+						if (!grant || !S_ISFIFO(slot.mode) || !grant->matches(slot.device, slot.inode))
+							return -EOPNOTSUPP;
+						const int flags = sample.descriptions.flags[i];
+						if ((flags & O_ACCMODE) != (i == 0 ? O_RDONLY : O_WRONLY)) return -EPERM;
+						// Preserve redirection only for two authorized writers
+						// that actually shared an open description at Admit.
+						if (i == 2 && grant == authority->_pipes[1]) {
+							int alias = dserver_native_standard_verify_alias(sample.descriptions.slots[1].fd(),
+								sample.descriptions.slots[2].fd());
+							if (!alias) {
+								if (int error = copyLaunchDescriptor(fresh.slots[1], endpoint)) return error;
+							} else if (alias != -ESTALE) return alias;
+						}
+						if (!endpoint) {
+							if (int error = grant->privateEndpoint(flags, endpoint)) return error;
+						}
+					}
 					if (int error = fresh.record(i, std::move(endpoint))) return error;
+					if (slot.present && !NativePipe::sameEndpointFlags(sample.descriptions.flags[i], fresh.flags[i]))
+						return -ESTALE;
 					rights[i] = fresh.slots[i].fd();
 				}
+				if (int error = sample.descriptions.verifyPrivateLayout(fresh.slots)) return error;
 				if (int error = authority->retain(admit, std::move(fresh))) return error;
 				createdIssue = true;
 			}

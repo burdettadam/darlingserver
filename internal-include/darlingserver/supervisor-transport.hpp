@@ -40,23 +40,23 @@ inline NativeWorkOutcome waitCapture(const NativeWorkContext& context, int chann
 struct Reply {
 	FD peer;
 	FD first, second;
-	std::array<FD, 3> closed{};
+	std::array<FD, 3> streams{};
 };
-enum class ReplyKind { ExistingProtocol, IndependentMemoryPair, IssuedStandards, ClosedStandards };
+enum class ReplyKind { ExistingProtocol, IndependentMemoryPair, IssuedStandards, StartupStandards };
 inline NativeWorkOutcome exchange(const NativeWorkContext& context,
 	int channel, const struct ucred& supervisor,
 	const void* request, size_t requestSize, void* response, size_t responseSize,
 	unsigned expectedDescriptors, int lifetimeDescriptor, Reply& output, bool& exchangeStarted,
 	ReplyKind kind = ReplyKind::ExistingProtocol, const int* issued = nullptr, unsigned issuedCount = 0) {
 	exchangeStarted = false;
-	const bool closed = kind == ReplyKind::ClosedStandards;
+	const bool streams = kind == ReplyKind::StartupStandards;
 	if (!request || !response || !requestSize || !responseSize ||
 		requestSize > SupervisorStandardProtocol::requestSize ||
-		responseSize > SupervisorStandardProtocol::responseSize || (!closed && expectedDescriptors > 2) ||
-		(closed && (expectedDescriptors != 3 || lifetimeDescriptor < 0 ||
+		responseSize > SupervisorStandardProtocol::responseSize || (!streams && expectedDescriptors > 2) ||
+		(streams && (expectedDescriptors != 3 || lifetimeDescriptor < 0 ||
 			requestSize != SupervisorStandardProtocol::requestSize || responseSize != SupervisorStandardProtocol::responseSize)) ||
 		(expectedDescriptors == 2 && lifetimeDescriptor < 0) ||
-		(!closed && kind != ReplyKind::ExistingProtocol && kind != ReplyKind::IndependentMemoryPair && kind != ReplyKind::IssuedStandards) ||
+		(!streams && kind != ReplyKind::ExistingProtocol && kind != ReplyKind::IndependentMemoryPair && kind != ReplyKind::IssuedStandards) ||
 		(kind == ReplyKind::IndependentMemoryPair && expectedDescriptors != 2) ||
 		(kind != ReplyKind::IssuedStandards && (issued || issuedCount)) ||
 		(kind == ReplyKind::IssuedStandards && (expectedDescriptors || issuedCount > 3 ||
@@ -92,8 +92,8 @@ inline NativeWorkOutcome exchange(const NativeWorkContext& context,
 		if (auto outcome = waitCapture(context, channel, lifetimeDescriptor, peer.fd(), POLLIN); !outcome.succeeded())
 			return outcome;
 		if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
-		int error = closed ?
-			receiveSupervisorPacket3(channel, supervisor, response, responseSize, 3, received.closed) :
+		int error = streams ?
+			receiveSupervisorPacket3(channel, supervisor, response, responseSize, 3, received.streams) :
 			receiveSupervisorPacket(channel, supervisor, response, responseSize,
 				expectedDescriptors, received.first, received.second);
 		if (error == -EINTR || error == -EAGAIN || error == -EWOULDBLOCK) continue;
