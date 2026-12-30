@@ -53,6 +53,23 @@ public:
 	}
 
 protected:
+	// The service supplies the expected identity, never the connecting
+	// process. Keep the NSS snapshot intact for subsequent attempts.
+	pid_t createPreparedCaller(int (*validate)(int), Authority::CallerDelivery& delivery,
+			Authority::CallerWatch& watch) try {
+		if (!running || !owner || !owner->hasInputs()) return -ENODATA;
+		const auto* selected = owner->initialSelection();
+		if (!selected) return -ENODATA;
+		// An absent optional procRoot selects the ambient view. Do not
+		// fall back to it on failure to pin the service's own mount.
+		FD root(open("/proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+		if (!root) return -errno;
+		FD user(openat(root.fd(), "self/ns/user", O_RDONLY | O_CLOEXEC));
+		if (!user) return -errno;
+		return owner->createCaller({selected->launcherUid, selected->launcherGid,
+			expectedGroups, std::move(user), std::move(root)}, validate, delivery, false, {}, &watch);
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
+
 	// Only an empty result hands a checked, still-owned attempt to the driver.
 	std::optional<Result> prepare(Clock::time_point until) {
 		if (!running) return Result{Outcome::Failed, -ENODATA};
