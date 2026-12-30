@@ -86,6 +86,7 @@ struct StartupPipePeers {
 class StartupComposefsChild {
 	pid_t _process = -1;
 	int _readiness = -1;
+	FD _releaseControl;
 	int _pidfd = -1;
 	std::shared_ptr<const std::array<std::shared_ptr<NativePipe>, 3>> _pipeStreams;
 	std::shared_ptr<const NativeNull> _nullDevice;

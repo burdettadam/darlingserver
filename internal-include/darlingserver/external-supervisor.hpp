@@ -207,6 +207,7 @@ public:
 		int enroll(std::optional<ExternalSupervisor>& session, const NativeWorkContext& context = {});
 	};
 private:
+	bool _requireChildRelease = false;
 	std::optional<LaunchCaller> _caller;
 	std::optional<StartupWriterPin> _writer;
 	int writerFd() const { return _writer ? _writer->lifetime.fd() : -1; }

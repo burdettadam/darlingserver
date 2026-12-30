@@ -90,7 +90,14 @@ service exposes no ordinary start endpoint yet.
    initial and replacement order. It retains their peers for subsequent
    capture and standard descriptor requests. The launcher verifies sender
    credentials, endpoint identity and child lifetime before publishing either.
-   The enrollment connection closes after this exchange.
+   Ordinary enrollments close the control connection here.
+4. For a service-created caller with verified birth reports, the server
+   keeps the connection until it sends the child gate byte. It then sends
+   a single `R` byte without descriptors on that connection. The supervisor
+   checks the sender, process lifetimes and capture channels within the
+   original enrollment deadline. Missing or invalid confirmation fails
+   enrollment. This confirms gate transmission only. Guest execution and
+   authentication require separate evidence.
 
 The [standalone enrollment tests](exec/README.md) exercise the exchange
 with an unprivileged peer. They do not install a service or qualify native observer exclusion.

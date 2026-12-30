@@ -806,6 +806,7 @@ int StartupComposefsChild::adopt(pid_t process, int readiness, StartupComposefsC
 }
 
 void StartupComposefsChild::retire() noexcept {
+	_releaseControl = {};
 	_legacyEnrollment.reset();
 	_pipeStreams = {};
 	_nullDevice = {};
@@ -883,7 +884,10 @@ int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGenerat
 	if (int error = SupervisorTransport::enroll(connection.control.fd(), peer,
 		{4, _process, manifest}, _pidfd, initial, replacement)) return refuse(error);
 	if (int error = prepareImageMemory(std::move(initial), peer, mode)) return error;
-	return prepareReplacementImageMemory(std::move(replacement), peer, true, true, escrowStandardPlans);
+	if (int error = prepareReplacementImageMemory(std::move(replacement), peer, true, true, escrowStandardPlans))
+		return error;
+	if (report) _releaseControl = std::move(connection.control);
+	return 0;
 }
 
 int StartupComposefsChild::prepareImageMemory(FD channel, const struct ucred& supervisor, SupervisorMemoryMode mode) {
@@ -1035,10 +1039,20 @@ int StartupComposefsChild::allowReady() {
 			_imageMemoryCapture->_channel.fd(), _replacementImageMemoryCapture->_channel.fd(),
 			_imageMemoryCapture->_supervisor)) { retire(); return error; }
 	}
+	if (_releaseControl) {
+		if (int error = SupervisorTransport::channelShutdownStatus(_releaseControl.fd())) { retire(); return error; }
+	}
 	if (int error = ExecNativeObservers::inspect(_pidfd)) { retire(); return error; }
 	ssize_t sent;
 	do { sent = send(_readiness, ".", 1, MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
 	if (sent != 1) { int error = sent < 0 ? -errno : -EIO; retire(); return error; }
+	if (_releaseControl) {
+		int error;
+		do { error = sendSupervisorPacket(_releaseControl.fd(), &supervisorChildReleased, sizeof(supervisorChildReleased)); }
+		while (error == -EINTR);
+		if (error) { retire(); return error; }
+		_releaseControl = {};
+	}
 	_legacyEnrollment.reset();
 	_pipeStreams = {};
 	_nullDevice = {};

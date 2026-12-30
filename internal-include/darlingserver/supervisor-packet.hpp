@@ -10,6 +10,10 @@
 #include <utility>
 
 namespace DarlingServer {
+// Reported launches finish on the same control socket. This confirms only
+// transmission of the child gate byte, never exec or a credential decision.
+inline constexpr uint8_t supervisorChildReleased = 'R';
+
 struct SupervisorEnrollment {
 	uint32_t format = 4;
 	int32_t nativeProcess = -1;

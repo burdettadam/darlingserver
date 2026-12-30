@@ -729,10 +729,13 @@ int ExternalSupervisor::LaunchAuthority::enroll(
 		pins.childPin.fd(), pins.launcherPin.fd(), record.writer ? record.writer->lifetime.fd() : -1))
 		return error;
 	const auto& selected = _selection->selection;
+	// Only a reported launch can bind a service-created caller.
+	const bool reported = record.memory.has_value();
 	if (int error = prepareLaunch(selected.generation.manifestDigest, caller.pid, caller.lifetime.fd(),
 		caller.image.fd(), {pins.launcher, selected.launcherUid, selected.launcherGid}, std::move(pins.launcherPin), pins.child,
 		std::move(pins.childPin), std::move(record.serverImage), session,
 		std::move(record.initialLoader), std::move(record.memory), std::move(record.writer))) return error;
+	session->_requireChildRelease = reported;
 	if (int error = session->acceptEnrollment(listener, budget)) {
 		session.reset();
 		return error;
@@ -816,6 +819,23 @@ int ExternalSupervisor::enrollOnce(FD connection, const NativeWorkContext& conte
 	}, [&] {
 		return sendSupervisorPacket(socket, &request, sizeof(request), channels, 2);
 	})) return error;
+	if (_requireChildRelease) {
+		// Drop our copies so peer shutdown remains visible during release.
+		remote[0] = {};
+		remote[1] = {};
+		uint8_t marker = 0;
+		if (int error = awaitInput(socket, budget, [&] {
+			FD first, second;
+			return receiveSupervisorPacket(socket, _launcher, &marker, sizeof(marker), 0, first, second);
+		})) return error;
+		if (marker != supervisorChildReleased) return -EPROTO;
+		if (int error = serviceStatus(budget.checkpoint())) return error;
+		if (int error = processLifetimeStatus(callerFd())) return error;
+		if (int error = processLifetimeStatus(_parent.fd())) return error;
+		if (int error = processLifetimeStatus(_child.fd())) return error;
+		if (int error = writerStatus()) return error;
+		if (int error = SupervisorTransport::channelShutdownStatus(local[0].fd(), local[1].fd())) return error;
+	}
 	_initial = std::move(local[0]);
 	_replacement = std::move(local[1]);
 	return 0;
