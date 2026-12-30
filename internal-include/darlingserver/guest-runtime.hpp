@@ -2,6 +2,7 @@
 #pragma once
 #include <darlingserver/supervisor-service.hpp>
 #include <darlingserver/supervisor-account.hpp>
+#include <darlingserver/runtime-caller.hpp>
 
 namespace DarlingServer::SupervisorService {
 // One Linux service instance per selected installation. A restart must
@@ -70,7 +71,6 @@ private:
 		return error;
 	}
 
-protected:
 	// The service supplies the expected identity, never the connecting
 	// process. Keep the NSS snapshot intact for subsequent attempts.
 	pid_t createPreparedCaller(int (*validate)(int), Authority::CallerDelivery& delivery,
@@ -95,6 +95,54 @@ protected:
 		if (!pid && sigprocmask(SIG_SETMASK, &callerMask, nullptr)) _exit(126);
 		return pid < 0 ? withdrawAttempt(pid) : pid;
 	} catch (const std::bad_alloc&) { return withdrawAttempt(-ENOMEM); }
+
+protected:
+	// Keep intake exclusive until both the direct child and its launch
+	// record are retired. A child exit alone never implies guest readiness.
+	class DirectCaller final {
+		RuntimeIntake& runtime;
+		std::optional<SupervisorEvent::StartWatch::DispatchScope> scope;
+		SupervisorEvent::RuntimeCaller watch;
+		enum class State { Fresh, Waiting, Done } state = State::Fresh;
+	public:
+		explicit DirectCaller(RuntimeIntake& service) : runtime(service), watch(service.loop.get()) {
+			if (service.running && service.owner->hasInputs())
+				service.intake->claimCaller(scope);
+		}
+		~DirectCaller() {
+			// Only the successful claimant may withdraw an unused request.
+			if (*this && state == State::Fresh) runtime.withdrawAttempt(-ECANCELED);
+			// The watch reaps an abandoned caller. Never reuse its attempt.
+			if (state == State::Waiting) runtime.running = false;
+		}
+		explicit operator bool() const { return scope && *scope; }
+
+		pid_t create(int (*validate)(int), Authority::CallerDelivery& delivery) {
+			if (!*this || state != State::Fresh) return -EBUSY;
+			pid_t pid = runtime.createPreparedCaller(validate, delivery, watch);
+			state = pid > 0 ? State::Waiting : State::Done;
+			return pid;
+		}
+
+		int wait(siginfo_t& status) {
+			if (state != State::Waiting) return -ENODATA;
+			state = State::Done;
+			siginfo_t child{};
+			int error = watch.wait(child);
+			// The listener timer may win the race with the child or
+			// requester callback. Drain its completion before any retry.
+			int retired = runtime.intake->collectCaller();
+			if (runtime.owner->hasInputs() || !retired ||
+					SupervisorEvent::ListenerWatch::terminal(runtime.loop.get())) {
+				runtime.running = false;
+				return error ? error : -EPROTO;
+			}
+			if (error) return error;
+			if (retired != -ESRCH) return retired;
+			status = child;
+			return 0;
+		}
+	};
 
 	// Only an empty result hands a checked, still-owned attempt to the driver.
 	std::optional<Result> prepare(Clock::time_point until) {

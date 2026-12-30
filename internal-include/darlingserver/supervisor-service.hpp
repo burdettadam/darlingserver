@@ -60,8 +60,8 @@ public:
 	// Other connectors are refused until its worker connection closes.
 	bool probe() { return start.probe(); }
 
-	SupervisorEvent::StartWatch::DispatchScope claimCaller() {
-		return SupervisorEvent::StartWatch::DispatchScope(start);
+	void claimCaller(std::optional<SupervisorEvent::StartWatch::DispatchScope>& scope) {
+		scope.emplace(start);
 	}
 
 	// The listener timer may have retired an unenrolled attempt while the
