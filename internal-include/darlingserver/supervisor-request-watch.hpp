@@ -19,8 +19,17 @@ class RequestWatch final {
 	Cancel cancel = nullptr;
 	void* data = nullptr;
 
-	static int expired(sd_event_source*, uint64_t, void* data) {
+	auto remainingUsec() const {
+		return std::chrono::ceil<std::chrono::microseconds>(deadline - Clock::now()).count();
+	}
+
+	static int expired(sd_event_source* source, uint64_t, void* data) {
 		auto& self = *static_cast<RequestWatch*>(data);
+		// sd-event may base a relative timer on the previous loop timestamp.
+		// A wakeup before the retained deadline must not retire a live caller.
+		const auto left = self.remainingUsec();
+		if (left > 0 && sd_event_source_set_time_relative(source, left) >= 0 &&
+				sd_event_source_set_enabled(source, SD_EVENT_ONESHOT) >= 0) return 0;
 		self.cancel(self.data);
 		return 0;
 	}
@@ -83,7 +92,7 @@ private:
 			Receive readMarker, Cancel retire, void* owner) {
 		if (!loop || !retire || request.channel() < 0) return -EINVAL;
 		deadline = request.retainedAt() + budget;
-		auto left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - Clock::now()).count();
+		const auto left = remainingUsec();
 		if (left <= 0) return -ETIMEDOUT;
 		peer = request;
 		receive = readMarker;

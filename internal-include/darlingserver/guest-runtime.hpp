@@ -137,6 +137,9 @@ protected:
 				runtime.running = false;
 				return error ? error : -EPROTO;
 			}
+			// RequestWatch cancels the same way for disconnect and expiry.
+			// Only the authority can confirm expiry with the requester live.
+			if (error == -ECANCELED && retired == -ETIMEDOUT) return retired;
 			if (error) return error;
 			if (retired != -ESRCH) return retired;
 			status = child;
