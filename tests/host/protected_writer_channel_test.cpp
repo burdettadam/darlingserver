@@ -81,8 +81,25 @@ static void checkMountedWriter(const std::string& parent, FilesystemAuthority wr
 		PathContext context;
 		OperationCredentials ordinary{501,501,501,501,{},0022}, admin{0,0,0,0,{},0022};
 		RecordedReference point, held;
-		require(!PathContext::create(lower, context) && !lower.lookup(context.root(), "private", ordinary, point)
-			&& !context.withWritableMount(point, writer, context), "mount protected writer at retained image directory");
+		{
+			RecordedReference data;
+			RecordedStatus covered{}, rootStatus{};
+			require(!PathContext::create(lower, context) && !lower.lookup(context.root(), "private", ordinary, point)
+				&& !lower.status(point, covered) && !writer.root(data) && !writer.status(data, rootStatus),
+				"retain both installation identities");
+			PathContext::StartupMount mount{{"private"}, ordinary, covered.key, rootStatus.key, writer};
+			mount.covered.generation[0] ^= 1;
+			require(PathContext::createMounted(lower, mount, context) == -ESTALE && !context.startupStatus(),
+				"reject stale image before attaching data");
+			mount.covered = covered.key;
+			mount.dataRoot.generation[0] ^= 1;
+			PathSelection original;
+			require(PathContext::createMounted(lower, mount, context) == -ESTALE &&
+				!PathResolver(context).resolve("/private", ordinary, {}, original) && original.object.sameObject(point),
+				"reject stale data without replacing image context");
+			mount.dataRoot = rootStatus.key;
+			require(!PathContext::createMounted(lower, mount, context), "mount protected writer at retained image directory");
+		}
 		require(!context.startupStatus(), "mounted writer ready before child release");
 		if (disconnect >= 0) {
 			require(!shutdown(disconnect, SHUT_RDWR), "disconnect isolated record writer");

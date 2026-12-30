@@ -189,6 +189,13 @@ void closeHandle(Process& process, const std::shared_ptr<Thread>& thread, const 
 
 void nativePathNamespace(const std::string& base, ComponentVolume config) {
 	Fixture fixture(base, "native-path-namespace");
+	PathContext::StartupMount mount{};
+	try {
+		StartupFilesystem invalid({}, {}, {}, nullptr, nullptr, &mount);
+		check(false, "legacy startup must refuse a writable installation binding");
+	} catch (const std::system_error& error) {
+		check(error.code().value() == EINVAL, "reject mixed startup sources before filesystem assembly");
+	}
 	StartupFilesystem legacy({}, {}, {}, nullptr);
 	check(legacy.source() == StartupFilesystem::Source::Legacy, "real startup constructor positively selects Legacy namespace");
 	Task task; Process process(&task.value); auto thread = process.addThread();

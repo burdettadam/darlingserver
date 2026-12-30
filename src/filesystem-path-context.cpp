@@ -11,6 +11,33 @@ int PathContext::create(FilesystemAuthority authority, PathContext& output) {
 	output = std::move(candidate); return 0;
 }
 
+int PathContext::createMounted(FilesystemAuthority image, const StartupMount& mount, PathContext& output) {
+	if (mount.components.empty()) return -EINVAL;
+	PathContext candidate;
+	if (int error = create(image, candidate)) return error;
+	// Walk only the selected image. No symlinks, cwd, native fallback or
+	// previously mounted volume may redirect the installation binding.
+	RecordedReference point = candidate.root();
+	for (const auto& name : mount.components) {
+		if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos ||
+			name.find('\0') != std::string::npos) return -EINVAL;
+		RecordedReference next;
+		if (int error = image.lookup(point, name, mount.search, next)) return error;
+		point = std::move(next);
+	}
+	RecordedStatus covered{};
+	if (int error = image.status(point, covered)) return error;
+	if (covered.key != mount.covered) return -ESTALE;
+	if (int error = candidate.withWritableMount(point, mount.data, candidate)) return error;
+	RecordedStatus root{};
+	auto data = mount.data;
+	if (int error = data.status(candidate._mounts->root, root)) return error;
+	if (root.key != mount.dataRoot) return -ESTALE;
+	if (int error = candidate.startupStatus()) return error;
+	output = std::move(candidate);
+	return 0;
+}
+
 int PathContext::startupStatus() const {
 	// Each status call takes just its own volume lock. Do not cache the
 	// result across child readiness or subsequent process attachments.

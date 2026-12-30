@@ -27,6 +27,15 @@ public:
 	// Revalidate every retained authority before publishing the startup view.
 	int startupStatus() const;
 	static int create(FilesystemAuthority authority, PathContext& output);
+	// Supplied only by native installation assembly. Both keys must come
+	// from the selected inventories, never from a guest pathname or stat.
+	struct StartupMount {
+		std::vector<std::string> components;
+		OperationCredentials search;
+		Records::Key covered, dataRoot;
+		FilesystemAuthority data;
+	};
+	static int createMounted(FilesystemAuthority image, const StartupMount& mount, PathContext& output);
 	int withWritableMount(const RecordedReference& covered, FilesystemAuthority writable, PathContext& output) const;
 	FilesystemAuthority authorityFor(const RecordedReference& object) const noexcept;
 	int withCurrentDirectory(const RecordedReference& directory,
