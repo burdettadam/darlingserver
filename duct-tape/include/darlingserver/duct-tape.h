@@ -58,6 +58,9 @@ typedef void (*dtape_kqchan_mach_port_notification_callback_f)(void* context);
  * construction is private to initialization; its tagged Process attaches below.
  */
 dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* context, dserver_rpc_architecture_t architecture);
+// The server verifies the enrolled process and ordinary invoking IDs before construction.
+dtape_task_t* dtape_task_create_invoking(uint32_t nsid, void* context,
+	dserver_rpc_architecture_t architecture, uint32_t uid, uint32_t gid);
 // Exact same-Process replacement candidate; excludes inherited exception
 // observers before IPC enablement, with credentials still unchanged.
 dtape_task_t* dtape_task_create_restricted_exec(dtape_task_t* parent_task, uint32_t nsid, void* context, dserver_rpc_architecture_t architecture);

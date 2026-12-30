@@ -69,6 +69,7 @@ dtape_task_t* dtape_task_for_proc(struct proc* proc);
 void dtape_task_init(void);
 // Initialize unpublished guest state. A missing parent does not imply kernel role.
 void dtape_task_initialize_credentials(dtape_task_t* task, dtape_task_t* parent);
+void dtape_task_initialize_guest_ids(dtape_task_t* task, const dtape_credentials_t* ids);
 // Restricted to the explicit internal kernel-construction path.
 void dtape_task_initialize_kernel_credentials(dtape_task_t* task);
 

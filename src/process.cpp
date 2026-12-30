@@ -35,6 +35,10 @@
 #include <darlingserver/iosurface.hpp>
 #include <darlingserver/readable-object.hpp>
 #include <darlingserver/retained-image-memory.hpp>
+#ifdef DSERVER_OBSERVED_USER_COMMAND
+#include <darlingserver/exec-native-observers.hpp>
+#include <darlingserver/startup-composefs-selection.hpp>
+#endif
 #include <darlingserver/supervisor-standard-observation.hpp>
 #include <darlingserver/exec-standard-plan.hpp>
 #include <darlingserver/exec-startup.h>
@@ -278,7 +282,27 @@ void DarlingServer::Process::_initialize(bool forkChild, NSID forkParentNSID) {
 
 	// PendingRegistration already owns this callback context and its cleanup
 	// dispatch. A failed constructor can no longer leave a dangling raw this.
-	_dtapeTask = dtape_task_create(parentTask.get(), _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
+#ifdef DSERVER_OBSERVED_USER_COMMAND
+	const auto& startup = Server::sharedInstance().startupFilesystem();
+	if (!parentTask || _pid == startup._initialProcess) {
+		// Only the enrolled loader may create the first guest task. Resolve
+		// identity from the permanently dropped server, never the RPC body.
+		auto resources = std::atomic_load(&startup._initialResources);
+		const uid_t uid = getuid();
+		const gid_t gid = getgid();
+		if (parentTask || forkChild || !_execPidfd || !startup._writable || !resources ||
+			!resources->initial || !resources->replacement || !resources->replacement->holdsCompletion() ||
+			!StartupComposefsSelection::validInvokingIds(uid, gid) || startup.status() ||
+			startup.initialProcessStatus(_pid) ||
+			ExecNativeObservers::matchProcessPins(startup._initialProcessFD.fd(), _execPidfd->fd(), _pid))
+			throw std::system_error(EPERM, std::generic_category(), "Invalid command registration");
+		_dtapeTask = dtape_task_create_invoking(_nspid, this,
+			static_cast<dserver_rpc_architecture_t>(_architecture), uid, gid);
+	} else
+#endif
+	{
+		_dtapeTask = dtape_task_create(parentTask.get(), _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
+	}
 	if (!_dtapeTask) {
 		throw std::system_error(ENOMEM, std::generic_category(), "Failed to create process task");
 	}

@@ -258,7 +258,7 @@ task_t kernel_task = NULL;
 // Kernel role is selected only by the internal initialization call below, never
 // by a request's PID, parent pointer or effective credentials.
 static dtape_task_t* dtape_task_create_internal(dtape_task_t* parent_task, uint32_t nsid,
-	void* context, dserver_rpc_architecture_t architecture, bool is_kernel, bool restricted_exec);
+	void* context, dserver_rpc_architecture_t architecture, bool is_kernel, bool restricted_exec, const dtape_credentials_t* invoking);
 
 static uint64_t dtape_next_uniqueid = 1;
 static int dtape_next_pidversion;
@@ -307,7 +307,7 @@ void dtape_task_init(void) {
 	#error Unknown architecture
 #endif
 
-	if (!dtape_task_create_internal(NULL, 0, NULL, arch, true, false)) {
+	if (!dtape_task_create_internal(NULL, 0, NULL, arch, true, false, NULL)) {
 		panic("Failed to create kernel task");
 	}
 };
@@ -322,8 +322,15 @@ uint64_t dtape_current_task_ns_to_mach_units(uint64_t ns) {
 }
 
 dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* context, dserver_rpc_architecture_t architecture) {
-	return dtape_task_create_internal(parent_task, nsid, context, architecture, false, false);
+	return dtape_task_create_internal(parent_task, nsid, context, architecture, false, false, NULL);
 };
+
+dtape_task_t* dtape_task_create_invoking(uint32_t nsid, void* context,
+	dserver_rpc_architecture_t architecture, uint32_t uid, uint32_t gid) {
+	if (!context || !nsid || !uid || !gid || uid == UINT32_MAX || gid == UINT32_MAX) return NULL;
+	const dtape_credentials_t ids = { uid, uid, uid, gid, gid, gid };
+	return dtape_task_create_internal(NULL, nsid, context, architecture, false, false, &ids);
+}
 
 // A privileged replacement candidate is a new task of the exact same
 // Process, not a fork or a separate public task constructor. No credential
@@ -333,7 +340,7 @@ dtape_task_t* dtape_task_create_restricted_exec(dtape_task_t* parent_task, uint3
 	if (!parent_task || !context || !nsid || parent_task->context != context ||
 		!parent_task->bsd_proc || parent_task->bsd_proc->p_pid != nsid ||
 		&parent_task->xnu_task == kernel_task) return NULL;
-	return dtape_task_create_internal(parent_task, nsid, context, architecture, false, true);
+	return dtape_task_create_internal(parent_task, nsid, context, architecture, false, true, NULL);
 };
 
 // ipc_task_init copies every inherited exception action. A new unpublished
@@ -365,7 +372,7 @@ dtape_task_t* dtape_task_attach_kernel_context(void* context) {
 };
 
 static dtape_task_t* dtape_task_create_internal(dtape_task_t* parent_task, uint32_t nsid,
-	void* context, dserver_rpc_architecture_t architecture, bool is_kernel, bool restricted_exec) {
+	void* context, dserver_rpc_architecture_t architecture, bool is_kernel, bool restricted_exec, const dtape_credentials_t* invoking) {
 	dtape_task_t* task = malloc(sizeof(dtape_task_t));
 	if (!task) {
 		return NULL;
@@ -494,6 +501,8 @@ static dtape_task_t* dtape_task_create_internal(dtape_task_t* parent_task, uint3
 
 	if (is_kernel) {
 		dtape_task_initialize_kernel_credentials(task);
+	} else if (invoking) {
+		dtape_task_initialize_guest_ids(task, invoking);
 	} else {
 		dtape_task_initialize_credentials(task, parent_task);
 	}

@@ -70,6 +70,17 @@ dtape_credential_status_t dtape_task_credentials(dtape_task_t* task, uint32_t op
 	return status;
 }
 
+// Parentless guest only, before IPC or proc publication. Installing the
+// initial identity is not a set-ID transition and must not taint the image.
+void dtape_task_initialize_guest_ids(dtape_task_t* task, const dtape_credentials_t* ids) {
+	task->credentials = *ids;
+	task->credentials_tainted = false;
+	task->xnu_task.sec_token = KERNEL_SECURITY_TOKEN;
+	task->xnu_task.audit_token = KERNEL_AUDIT_TOKEN;
+	update_token_ids(task);
+	task->xnu_task.audit_token.val[5] = task->saved_pid;
+}
+
 void dtape_task_initialize_credentials(dtape_task_t* task, dtape_task_t* parent) {
 	// The new task is not published yet. Inherit one coherent parent snapshot,
 	// including audit fields that do not represent the real or effective IDs.
@@ -81,10 +92,8 @@ void dtape_task_initialize_credentials(dtape_task_t* task, dtape_task_t* parent)
 		task->xnu_task.audit_token = parent->xnu_task.audit_token;
 		task_unlock(&parent->xnu_task);
 	} else {
-		task->credentials = (dtape_credentials_t){0};
-		task->credentials_tainted = false;
-		task->xnu_task.sec_token = KERNEL_SECURITY_TOKEN;
-		task->xnu_task.audit_token = KERNEL_AUDIT_TOKEN;
+		dtape_task_initialize_guest_ids(task, &(dtape_credentials_t){0});
+		return;
 	}
 	// This entry point always initializes a guest, including a parentless root
 	// task or a child copied from the kernel. Neither PID nor parent selects role.

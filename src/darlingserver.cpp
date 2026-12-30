@@ -1467,6 +1467,9 @@ int main(int argc, char** argv) {
 	// Rootless; given wrongly, they lead to Root, which needs root ids and drops to them.
 	runMode = DarlingServer::RunMode::detect(originalUID, originalGID);
 	const bool composefsSelected = DARLING_COMPOSEFS_INSTALLATION_ROOT[0] != '\0';
+#ifdef DSERVER_OBSERVED_USER_COMMAND
+	if (!composefsSelected || getenv("DSERVER_INIT")) return EX_CONFIG;
+#endif
 	const bool protectedStartup = composefsSelected || DarlingServer::ProtectedLegacy::selected;
 	const bool enrollmentRequired = (composefsSelected && DARLING_COMPOSEFS_EXEC_SUPERVISOR) ||
 		DarlingServer::ProtectedLegacy::enrollSupervisor;
@@ -2014,6 +2017,11 @@ int main(int argc, char** argv) {
 		perma_drop_privileges(originalUID, originalGID);
 		prctl(PR_SET_DUMPABLE, 1UL, 0UL, 0UL, 0UL);
 	}
+#ifdef DSERVER_OBSERVED_USER_COMMAND
+	// Installed selection already matched the invoking account. Do not
+	// construct a command server with any different real, effective or saved ID.
+	if (!generationError && !dropTookEffect(originalUID, originalGID)) generationError = -EPERM;
+#endif
 	if (generationError) {
 		protectedStartupChild.retire();
 		// exit() skips local destructors. Drain any unclaimed writer

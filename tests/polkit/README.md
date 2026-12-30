@@ -289,3 +289,18 @@ This focused policy leaves other host operations broadly permitted. It
 cannot prove exclusive access to the supervisor role, immutable host policy,
 or retirement of earlier observers. Never use a matching label as a
 credential grant. Neither case qualifies sudo or guest authentication.
+
+### Direct guest command identity
+
+For a fixed user command, configure the observed writable installation with
+`-DDSERVER_OBSERVED_USER_COMMAND=ON -DDARLINGSERVER_INIT_PROCESS=/usr/bin/id`.
+Leave this option off for normal launchd startup. The server rejects
+`DSERVER_INIT` overrides in command mode. The initial vchroot task requires
+the enrolled native process and held completion. Before guest IPC opens,
+DTAPE initializes real, effective and saved IDs from the ordinary account
+verified during installation selection and permanent native credential drop.
+Host supplementary groups are not imported. Descendants inherit guest state.
+
+Run the task construction test for the initial IDs and token publication.
+For the live case require the same supervised successful exit and drain as
+above. An ordinary exit alone cannot verify a subsequent set-ID transition.

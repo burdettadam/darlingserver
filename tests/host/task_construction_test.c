@@ -291,6 +291,21 @@ static void test_guest_after_kernel(void) {
 		"all guest creations preserve the distinguished kernel object and owning reference");
 }
 
+static void test_invoking_guest(void) {
+	dtape_task_init();
+	const dserver_rpc_architecture_t arch = native_architecture();
+	const dtape_credentials_t expected = { 501, 501, 501, 20, 20, 20 };
+	CHECK(!dtape_task_create_invoking(1, &other_context, arch, 0, 20) &&
+		!dtape_task_create_invoking(1, &other_context, arch, 501, 0) &&
+		!dtape_task_create_invoking(1, &other_context, arch, UINT32_MAX, 20) &&
+		!dtape_task_create_invoking(1, &other_context, arch, 501, UINT32_MAX),
+		"an ordinary guest requires non-root, assigned IDs");
+	dtape_task_t* guest = dtape_task_create_invoking(1, &other_context, arch, 501, 20);
+	CHECK(guest && dtape_credentials_equal(&guest->credentials, &expected) &&
+		!guest->credentials_tainted && guest_tokens_match(guest) && enabled_with_final_tokens(guest),
+		"all invoking IDs and both tokens are final before guest IPC is enabled");
+}
+
 static void test_parent_and_replacement(void) {
 	dtape_task_init();
 	dtape_task_t* kernel = attach_context(&kernel_context);
@@ -409,6 +424,7 @@ int main(void) {
 	run_case(test_guest_before_kernel, "guest before kernel");
 	run_case(test_guest_before_attachment, "guest before attachment");
 	run_case(test_guest_after_kernel, "guest after kernel");
+	run_case(test_invoking_guest, "invoking guest");
 	run_case(test_parent_and_replacement, "parent and replacement");
 #if TASK_CONSTRUCTION_RESTRICTED_EXEC
 	run_case(test_restricted_candidate, "restricted candidate");
