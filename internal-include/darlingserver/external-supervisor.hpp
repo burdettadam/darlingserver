@@ -42,7 +42,8 @@ public:
 		// It validates shape only. The launch owner selects authorized bytes
 		// before launch and delivers an alias of this same snapshot to mldr.
 		int (*validateInitialImage)(int) = nullptr;
-		// Immutable launch selection. Initially ordinary preservation only.
+		// Immutable launch selection. Repair additionally requires a
+		// separately retained issue and ownership of the Confirm stop.
 		bool escrowStandardPlans = false;
 	};
 	// Only process lifetimes are learned after launch. This is a native

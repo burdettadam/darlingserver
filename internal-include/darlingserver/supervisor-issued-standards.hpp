@@ -23,12 +23,27 @@ struct SupervisorIssuedStandards {
             uint32_t mask, Frame& output) noexcept {
         if (!SupervisorStandardProtocol::validBinding(admit) ||
                 admit.phase != dserver_exec_startup_admit || (mask & ~uint32_t(7))) return -EINVAL;
-        // Restricted repair requires its separate source-authorization review.
+        // The ordinary format must never select repair.
         if (kind != dserver_exec_standard_plan_preserve) return -EOPNOTSUPP;
         output = {htole32(6), static_cast<int32_t>(htole32(static_cast<uint32_t>(admit.nativeProcess))),
             htole64(admit.processIdentity), htole64(admit.imageSequence), htole64(admit.attempt),
             htole32(kind), htole32(mask)};
         return 0;
+    }
+    // The service must independently select this exchange and already own
+    // all three issued descriptions. It cannot infer either from a frame.
+    static int encodeRepair(const SupervisorStandardProtocol::Binding& admit, Frame& output) noexcept {
+        if (!SupervisorStandardProtocol::validBinding(admit) ||
+                admit.phase != dserver_exec_startup_admit) return -EINVAL;
+        output = {htole32(7), static_cast<int32_t>(htole32(static_cast<uint32_t>(admit.nativeProcess))),
+            htole64(admit.processIdentity), htole64(admit.imageSequence), htole64(admit.attempt),
+            htole32(dserver_exec_standard_plan_repair), htole32(7)};
+        return 0;
+    }
+    static int validateRepair(const Frame& frame, const SupervisorStandardProtocol::Binding& admit) noexcept {
+        Frame expected{};
+        if (int error = encodeRepair(admit, expected)) return error;
+        return std::memcmp(&frame, &expected, sizeof(frame)) ? -ESTALE : 0;
     }
     static bool valid(const Frame& frame) noexcept {
         const SupervisorStandardProtocol::Binding admit{3,

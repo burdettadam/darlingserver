@@ -378,7 +378,8 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 				if (!work->error && work->capture->standardPlanEscrowEnabled()) {
 					NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
 					const auto outcome = work->capture->escrowStandards(context, work->supervisorBinding,
-						work->imageMemory, work->lifetime, work->plan, work->replyPlanDescriptors);
+						work->imageMemory, work->lifetime, work->plan, work->replyPlanDescriptors,
+						work->restricted ? work->expected->standardDescriptors.get() : nullptr, work->startupNull);
 					work->error = Process::_nativeWorkStatus(outcome, publicationStatus());
 				}
 			} else if (work->confirmation) {

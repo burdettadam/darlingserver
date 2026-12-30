@@ -368,7 +368,8 @@ NativeWorkOutcome ReplacementImageMemoryCapture::observeStandards(const NativeWo
 NativeWorkOutcome ReplacementImageMemoryCapture::escrowStandards(const NativeWorkContext& context,
 	const SupervisorStandardObservation::Binding& selected,
 	const std::shared_ptr<const RetainedImageMemory>& image, const std::shared_ptr<FD>& lifetime,
-	const std::shared_ptr<const ExecStandardPlan>& plan, const std::array<FD, 3>& descriptors) {
+	const std::shared_ptr<const ExecStandardPlan>& plan, const std::array<FD, 3>& descriptors,
+	const Filesystem::ExecStandardDescriptors* bound, const std::shared_ptr<const NativeNull>& startupNull) {
 	const auto budget = context.withDeadline(Clock::now() + captureTimeout);
 	std::unique_lock lock(_mutex, std::defer_lock);
 	if (auto outcome = budget.lock(lock); !outcome.succeeded()) return outcome;
@@ -388,12 +389,15 @@ NativeWorkOutcome ReplacementImageMemoryCapture::escrowStandards(const NativeWor
 		_channel = FD();
 		return error;
 	};
-	// Only the ordinary producer is enabled. Receiving escrow is never an
-	// authorization to construct a restricted plan or activate credentials.
-	if (!plan || plan->mode() != ExecStandardPlan::Mode::PreserveExisting) return refuse({-EOPNOTSUPP});
-	// The first plan is still unclassified on this blocking lane. Its final
-	// status() remains mandatory after Process captures/classifies the table
-	// under its locks. Bind issuance to the accepted Admit and exact lifetime.
+	// An ordinary plan may still await classification. Repair must already
+	// match the predecessor and startup resource before sending any rights.
+	if (!plan) return refuse({-EOPNOTSUPP});
+	const bool repair = plan->mode() == ExecStandardPlan::Mode::RepairClosed;
+	if (repair) {
+		if (!bound || !startupNull) return refuse({-EOPNOTSUPP});
+		if (int error = plan->repairStatus(*bound, startupNull)) return refuse({error});
+	} else if (plan->mode() != ExecStandardPlan::Mode::PreserveExisting || bound || startupNull)
+		return refuse({-EOPNOTSUPP});
 	if (!lifetime || !plan->matches(plan->standards(), admit, lifetime)) return refuse({-ESTALE});
 	if (int error = plan->verifyAliases(descriptors)) return refuse({error});
 	if (int error = current->supervisorStatus()) return refuse({error});
@@ -423,7 +427,8 @@ NativeWorkOutcome ReplacementImageMemoryCapture::escrowStandards(const NativeWor
 		compact[count++] = descriptor;
 	}
 	SupervisorIssuedStandards::Frame request{}, response{};
-	if (int error = SupervisorIssuedStandards::encode(selected, dserver_exec_standard_plan_preserve, mask, request))
+	if (int error = repair ? SupervisorIssuedStandards::encodeRepair(selected, request) :
+		SupervisorIssuedStandards::encode(selected, dserver_exec_standard_plan_preserve, mask, request))
 		return refuse({error});
 	_issuedPhase.attempted = true;
 	_issuedPhase.accepted = false;
@@ -435,7 +440,8 @@ NativeWorkOutcome ReplacementImageMemoryCapture::escrowStandards(const NativeWor
 		&request, sizeof(request), &response, sizeof(response), 0, lifetime->fd(), reply, started,
 		SupervisorTransport::ReplyKind::IssuedStandards, compact.data(), count);
 	if (!outcome.succeeded()) return refuse(outcome);
-	if (int error = SupervisorIssuedStandards::validate(response, selected, dserver_exec_standard_plan_preserve, mask))
+	if (int error = repair ? SupervisorIssuedStandards::validateRepair(response, selected) :
+		SupervisorIssuedStandards::validate(response, selected, dserver_exec_standard_plan_preserve, mask))
 		return refuse({error});
 	if (int error = plan->verifyAliases(descriptors)) return refuse({error});
 	if (auto stop = budget.checkpoint(); !stop.succeeded()) return refuse(stop);

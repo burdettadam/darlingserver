@@ -121,6 +121,12 @@ static void issuedStandardsPackets() {
     Issued::Frame frame{}, ack{};
     check(Issued::encode(admit, dserver_exec_standard_plan_repair, 7, frame) == -EOPNOTSUPP);
     check(Issued::encode(admit, dserver_exec_standard_plan_preserve, 8, frame) == -EINVAL);
+    check(!Issued::encodeRepair(admit, frame) && !Issued::validateRepair(frame, admit));
+    check(Issued::validate(frame, admit, dserver_exec_standard_plan_preserve, 7) == -ESTALE);
+    frame.openMask = htole32(3);
+    check(Issued::validateRepair(frame, admit) == -ESTALE);
+    check(!Issued::encode(admit, dserver_exec_standard_plan_preserve, 7, frame));
+    check(Issued::validateRepair(frame, admit) == -ESTALE);
     int pair[2], enable = 1;
     check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
     FD client(pair[0]), server(pair[1]), inert(open("/dev/null", O_RDWR | O_CLOEXEC));

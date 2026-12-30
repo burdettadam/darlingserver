@@ -4,6 +4,7 @@
 #include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/supervisor-transport.hpp>
 #include <darlingserver/exec-standard-plan.hpp>
+#include <darlingserver/filesystem-process-state.hpp>
 #include <cstdlib>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -18,6 +19,11 @@ static FD pin(pid_t pid) {
 	check(result.fd() >= 0);
 	return result;
 }
+
+class NativeNullFixture {
+public:
+	static int capture(std::shared_ptr<const NativeNull>& output) { return NativeNull::capture(output); }
+};
 
 class Process {
 	using Binding = SupervisorCaptureBinding;
@@ -63,6 +69,44 @@ public:
 		std::shared_ptr<const SupervisorStandardObservation> observation;
 		check(owner->observeStandards({}, admit, image, lifetime->fd(), observation).succeeded());
 		observer.join();
+		if (scenario == 3) {
+			// The observer returned three closed slots. Supply the matching
+			// guest classifications, then use the real plan and sender.
+			auto session = std::make_shared<Filesystem::ProcessState>();
+			session->attachment = 1;
+			auto table = std::make_shared<Filesystem::ExecStandardDescriptors>();
+			table->_session = session;
+			table->_process = admit.processIdentity;
+			table->_attachment = session->attachment;
+			table->_image = admit.imageSequence;
+			table->_attempt = admit.attempt;
+			auto bound = *table;
+			--bound._image;
+			std::shared_ptr<const NativeNull> nullDevice;
+			check(!NativeNullFixture::capture(nullDevice));
+			std::shared_ptr<const ExecStandardPlan> repair;
+			check(!ExecStandardPlan::prepare(ExecStandardPlan::Mode::RepairClosed, table,
+				observation, lifetime, nullDevice, {}, repair, &bound));
+			std::array<FD, 3> copies;
+			check(!repair->issueRepair(bound, nullDevice, copies));
+			std::thread receiver([&] {
+				pollfd wait{service.fd(), POLLIN, 0}; check(poll(&wait, 1, 2000) == 1);
+				SupervisorIssuedStandards::Frame request{};
+				std::array<FD, 3> received;
+				check(!receiveSupervisorPacket3(service.fd(), peer, &request, sizeof(request), 3, received));
+				check(!SupervisorIssuedStandards::validateRepair(request, admit));
+				check(!repair->verifyAliases(received));
+				check(!sendSupervisorPacket(service.fd(), &request, sizeof(request)));
+			});
+			auto issue = [&] {
+				return owner->escrowStandards({}, admit, image, lifetime, repair, copies, &bound, nullDevice);
+			};
+			check(issue().succeeded());
+			receiver.join();
+			char byte;
+			check(issue().succeeded() && recv(service.fd(), &byte, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+			return;
+		}
 		auto standards = std::make_shared<const Filesystem::ExecStandardDescriptors>();
 		auto prepare = [&] {
 			std::shared_ptr<const ExecStandardPlan> result;
@@ -244,7 +288,7 @@ public:
 int main() {
 	using namespace DarlingServer;
 	alarm(10);
-	for (unsigned scenario = 0; scenario < 3; ++scenario) Process::issuedStandards(scenario);
+	for (unsigned scenario = 0; scenario < 4; ++scenario) Process::issuedStandards(scenario);
 	Process::forkChannels();
 	Process::exercise<InitialImageMemoryCapture>({1, getpid(), 17, 0});
 	Process::exercise<ReplacementImageMemoryCapture>({2, getpid(), 17, 2});

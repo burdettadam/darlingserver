@@ -286,11 +286,15 @@ public:
 
 	// Issue only from the classified admission and its original startup
 	// resources. A supervisor sample cannot supply missing guest provenance.
-	int issueRepair(const Filesystem::ExecStandardDescriptors& bound,
-		const std::shared_ptr<const NativeNull>& startupNull, std::array<FD, 3>& output) const noexcept {
+	int repairStatus(const Filesystem::ExecStandardDescriptors& bound,
+		const std::shared_ptr<const NativeNull>& startupNull) const noexcept {
 		if (int error = authorityStatus(true, startupNull)) return error;
 		if (int error = status()) return error;
-		if (!_standards->inheritsFrom(bound, *_supervisor)) return -ESTALE;
+		return _standards->inheritsFrom(bound, *_supervisor) ? 0 : -ESTALE;
+	}
+	int issueRepair(const Filesystem::ExecStandardDescriptors& bound,
+		const std::shared_ptr<const NativeNull>& startupNull, std::array<FD, 3>& output) const noexcept {
+		if (int error = repairStatus(bound, startupNull)) return error;
 		return duplicateSources(output);
 	}
 

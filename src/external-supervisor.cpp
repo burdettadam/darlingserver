@@ -1075,7 +1075,8 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 	if (_replacement.fd() < 0) return owned ? refuse(-ENOTCONN) : -ENOTCONN;
 	const bool repair = mode == StandardMode::RepairClosed;
 	const bool escrow = _memoryLaunch && _memoryLaunch->escrowStandardPlans;
-	if (escrow && (!owned || mode != StandardMode::PreserveExisting)) return refuse(-EOPNOTSUPP);
+	if (escrow && (!owned || (mode != StandardMode::PreserveExisting && !(repair && heldConfirmation))))
+		return refuse(-EOPNOTSUPP);
 	if (!repair && mode != StandardMode::ObserveOnly && mode != StandardMode::PreserveExisting)
 		return refuse(-EOPNOTSUPP);
 	if (repair != bool(authority)) return refuse(-EINVAL);
@@ -1171,20 +1172,30 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 		if (int error = respond(admit, admitted, nullptr)) return refuse(error);
 		if (escrow) {
 			uint32_t mask = 0;
-			for (size_t i = 0; i < admitted.slots.size(); ++i)
-				if (admitted.slots[i].present) mask |= uint32_t(1) << i;
+			if (repair) {
+				// The one-shot local issue is the only authority. Never adopt
+				// incoming rights as the expected set, even on a retry.
+				if (int error = authority->take(admit, issued)) return refuse(error);
+				mask = 7;
+			} else {
+				for (size_t i = 0; i < admitted.slots.size(); ++i)
+					if (admitted.slots[i].present) mask |= uint32_t(1) << i;
+			}
 			SupervisorIssuedStandards::Frame request{};
 			std::array<FD, 3> rights;
 			if (int error = awaitInput(channel, budget, [&] {
 				return receiveSupervisorPacket3(channel, _launcher, &request, sizeof(request),
 					SupervisorIssuedStandards::count(mask), rights);
 			})) return refuse(error);
-			if (int error = SupervisorIssuedStandards::validate(request, admit,
-				dserver_exec_standard_plan_preserve, mask)) return refuse(error);
+			if (int error = repair ? SupervisorIssuedStandards::validateRepair(request, admit) :
+				SupervisorIssuedStandards::validate(request, admit, dserver_exec_standard_plan_preserve, mask))
+				return refuse(error);
+			StandardSample received;
+			auto& incoming = repair ? received.descriptions : issued;
 			unsigned index = 0;
 			for (size_t slot = 0; slot < rights.size(); ++slot) {
 				if (!(mask & (uint32_t(1) << slot))) continue;
-				if (int error = issued.record(slot, std::move(rights[index++]))) return refuse(error);
+				if (int error = incoming.record(slot, std::move(rights[index++]))) return refuse(error);
 			}
 			NativeExecGenerationObserver::Generation held;
 			if (int error = serviceStatus(observer->hold(budget, *lastResumed, _initialLoader.fd(), held)))
@@ -1195,12 +1206,16 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 				StandardSample current;
 				if (int error = current.inspectHeld(*observer, held, memoryBinding())) return error;
 				if (int error = admitted.compare(current)) return error;
-				if (int error = current.descriptions.compare(issued)) return error;
+				if (int error = repair ? current.verifyRepair(issued, received) :
+					current.descriptions.compare(issued)) return error;
 				return SupervisorTransport::channelShutdownStatus(channel);
 			};
 			if (int error = sendReply(channel, budget, validateIssue, [&] {
 				return sendSupervisorPacket(channel, &request, sizeof(request));
 			})) return refuse(error);
+			if (repair) {
+				if (int error = validateIssue()) return refuse(error);
+			}
 			if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
 			if (int error = observer->resume(held)) return refuse(error);
 			*lastResumed = held;
@@ -1212,7 +1227,7 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 				return receiveRequest(channel, _launcher, confirm);
 			})) return refuse(error);
 			if (int error = parentStatus()) return refuse(error);
-			if (repair) {
+			if (repair && !escrow) {
 				if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
 				if (int error = authority->take(admit, issued)) return refuse(error);
 			}

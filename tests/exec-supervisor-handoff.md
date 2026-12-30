@@ -314,3 +314,15 @@ the explicit three-right helpers share the same ancillary-data cleanup.
 
 This ordinary transport establishes issued-description identity. It does not
 authorize a privileged source, reset observers, or enable restricted admission.
+
+## Repair verification
+
+Format 7 uses the same tuple with repair kind and three rights. Process checks
+the classified table against Bind and the startup null owner before sending.
+The supervisor must select repair independently, retain its own issued aliases
+for that attempt and keep the Confirm stop. It checks the received descriptions
+against those aliases and the inherited table on each ACK attempt and again
+before resume. The received rights never supply authority.
+
+The native fixture pre-shares the issued descriptions. Production still needs
+an independent source for those aliases and observer exclusion through commit.

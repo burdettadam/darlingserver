@@ -19,6 +19,8 @@
 namespace DarlingServer {
 class Process;
 class ExecStandardPlan;
+class NativeNull;
+namespace Filesystem { class ExecStandardDescriptors; }
 class RetainedImageMemoryFixture;
 class StartupComposefsChild;
 class InitialImageMemoryCapture;
@@ -178,7 +180,9 @@ public:
 	NativeWorkOutcome escrowStandards(const NativeWorkContext& context,
 		const SupervisorStandardObservation::Binding& selected,
 		const std::shared_ptr<const RetainedImageMemory>& image, const std::shared_ptr<FD>& lifetime,
-		const std::shared_ptr<const ExecStandardPlan>& plan, const std::array<FD, 3>& descriptors);
+		const std::shared_ptr<const ExecStandardPlan>& plan, const std::array<FD, 3>& descriptors,
+		const Filesystem::ExecStandardDescriptors* bound = nullptr,
+		const std::shared_ptr<const NativeNull>& startupNull = {});
 	// Blocking-lane only. A local preflight refusal sends nothing; uncertain
 	// exchanges retire this shared channel for memory and metadata operations.
 	int observeStandards(const SupervisorStandardObservation::Binding& selected,
