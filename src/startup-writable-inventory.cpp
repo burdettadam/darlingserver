@@ -31,6 +31,10 @@ class InventoryReader final : private MetadataParsing::Reader {
 	}
 
 	bool inventory(Session::Plan& plan, bool fresh) {
+		if (!fresh && word("\"committed\"")) {
+			plan.inventory.emplace<Session::Committed>();
+			return true;
+		}
 		if (!take('[')) return false;
 		if (!fresh) plan.inventory.emplace<Session::Resume>();
 		size_t count = 0;
@@ -84,6 +88,7 @@ public:
 		volume.writableReporting = GuestReportingSelection{static_cast<int32_t>(device),
 			{GuestStatSource::BackingObservation, flags, generation}};
 
+		if (std::holds_alternative<Session::Committed>(plan.inventory)) return 0;
 		// Require the full tree, including its declared root, in parent-first
 		// order. Convert to writer-relative names only after checking the prefix.
 		std::set<std::string> names;

@@ -108,13 +108,25 @@ int StartupWritableRoots::pin(const std::vector<std::string>& paths, WritableObj
 		WritableObjectPins candidate;
 		for (const auto& path: paths) {
 			if (path.size()>Records::maxRelativePathBytes || (!path.empty() && path.front()=='/')) return -EINVAL;
+			if (!candidate.emplace(path,nullptr).second) return -EINVAL;
+		}
+		if (!candidate.count("")) return -ENODATA;
+		// The ordered inventory always visits a parent before its children.
+		// Open one component per retained directory. A valid 4096-byte
+		// relative path plus its terminator cannot fit in one openat2 call.
+		for (auto& [path, pin] : candidate) {
 			FD fd;
 			if (path.empty()) fd=FD(fcntl(_data.descriptor(),F_DUPFD_CLOEXEC,3));
 			else {
 #if defined(SYS_openat2)
 				open_how how{}; how.flags=O_PATH|O_NOFOLLOW|O_CLOEXEC;
 				how.resolve=RESOLVE_BENEATH|RESOLVE_NO_MAGICLINKS|RESOLVE_NO_SYMLINKS|RESOLVE_NO_XDEV;
-				fd=FD(syscall(SYS_openat2,_data.descriptor(),path.c_str(),&how,sizeof(how)));
+				const auto slash = path.rfind('/');
+				const auto name = path.substr(slash == std::string::npos ? 0 : slash + 1);
+				if (!Records::validName(name)) return -EINVAL;
+				auto parent = candidate.find(slash == std::string::npos ? "" : path.substr(0,slash));
+				if (parent == candidate.end() || !parent->second) return -ENODATA;
+				fd=FD(syscall(SYS_openat2,parent->second->descriptor(),name.c_str(),&how,sizeof(how)));
 #else
 				return -ENOTSUP;
 #endif
@@ -122,9 +134,8 @@ int StartupWritableRoots::pin(const std::vector<std::string>& paths, WritableObj
 			if (fd.fd()<0) return -errno;
 			auto object=std::make_shared<Object>();
 			if (int error=Object::pin(fd.fd(),*object)) return error;
-			if (!candidate.emplace(path,std::move(object)).second) return -EINVAL;
+			pin=std::move(object);
 		}
-		if (!candidate.count("")) return -ENODATA;
 		if (int error=status(_data.descriptor(),_stage.descriptor())) return error;
 		output=std::move(candidate);
 		return 0;

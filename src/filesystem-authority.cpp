@@ -514,10 +514,16 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 	const DevelopmentGenerationDigest* binding = nullptr,
 	std::function<int(std::vector<Key>&, std::vector<std::shared_ptr<const Object>>&)> captureImagePins = {}, std::function<int()> revalidate = {},
 	const WritableObjectPins* writablePins = nullptr, std::unique_ptr<Backend> writer = {},
-	std::function<int(int,int)> privateRootProof = {}) {
+	std::function<int(int,int)> privateRootProof = {},
+	std::function<int(const Snapshot&, WritableObjectPins&)> capturePins = {}) {
 	try {
 		if (!validNativeHandleProfile(configuration.handleProfile) ||
 			(configuration.readOnly && configuration.writableFileNumbers)) return -EINVAL;
+		WritableObjectPins startupPins;
+		if (capturePins) {
+			if (!privateRootProof || writablePins) return -EINVAL;
+			writablePins = &startupPins;
+		}
 		if (writablePins && !configuration.writableReporting) return -EINVAL;
 		if (privateRootProof && !writer) return -EINVAL;
 		if (writer && (store != -1 || faults || binding || configuration.readOnly ||
@@ -559,6 +565,12 @@ int construct(int root, int stage, int store, const ComponentVolume& configurati
 				if (!state->snapshot.developmentGeneration || *state->snapshot.developmentGeneration != *binding) return -ESTALE;
 			} else if (state->snapshot.developmentGeneration) return -EOPNOTSUPP;
 			if (state->snapshot.sequence == std::numeric_limits<uint64_t>::max()) return -EOVERFLOW;
+		}
+		// Capture from the same checked snapshot that will be compared
+		// against the independent backing scan. Never reread the writer.
+		if (capturePins) {
+			error = capturePins(state->snapshot, startupPins);
+			if (error) return error;
 		}
 		std::vector<Key> expectedKeys;
 		if (captureImagePins) {
@@ -743,13 +755,14 @@ int FilesystemAuthority::resumeProtectedBackend(int root, int stage, std::unique
 	return error;
 }
 int FilesystemAuthority::joinStartupBackend(int data, int stage, std::unique_ptr<Records::Backend> writer,
-	const ComponentVolume& volume, const std::vector<ExplicitSeed>* seed, const WritableObjectPins& pins,
+	const ComponentVolume& volume, const std::vector<ExplicitSeed>* seed,
+	std::function<int(const Records::Snapshot&, WritableObjectPins&)> capturePins,
 	std::function<int(int,int)> rootProof, FilesystemAuthority& output) {
-	if (!writer || !rootProof) return -EINVAL;
+	if (!writer || !rootProof || !capturePins) return -EINVAL;
 	if (output._state && output._state->phase != ComponentState::Closed) return -EBUSY;
 	std::shared_ptr<AuthorityState> state;
 	int error = construct(data, stage, -1, volume, seed != nullptr, seed, {}, state,
-		nullptr, {}, {}, &pins, std::move(writer), std::move(rootProof));
+		nullptr, {}, {}, nullptr, std::move(writer), std::move(rootProof), std::move(capturePins));
 	if (!error) output._state = std::move(state);
 	return error;
 }

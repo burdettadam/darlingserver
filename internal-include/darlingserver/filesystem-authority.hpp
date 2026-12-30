@@ -222,7 +222,8 @@ class FilesystemAuthority {
 	static int resumeProtectedBackend(int root, int stage, std::unique_ptr<Records::Backend> writer,
 		const ComponentVolume& volume, const WritableObjectPins& pins, FilesystemAuthority& output);
 	static int joinStartupBackend(int data, int stage, std::unique_ptr<Records::Backend> writer,
-		const ComponentVolume& volume, const std::vector<ExplicitSeed>* seed, const WritableObjectPins& pins,
+		const ComponentVolume& volume, const std::vector<ExplicitSeed>* seed,
+		std::function<int(const Records::Snapshot&, WritableObjectPins&)> capturePins,
 		std::function<int(int,int)> rootProof, FilesystemAuthority& output);
 public:
 	FilesystemAuthority() = default;

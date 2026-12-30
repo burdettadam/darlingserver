@@ -16,6 +16,9 @@ class StartupWritableSession final {
 public:
 	using Seed = std::vector<ExplicitSeed>;
 	using Resume = std::vector<std::string>;
+	// Explicitly selected by the trusted inventory, never a fallback for a
+	// stale list. Recover all names from the writer's clean snapshot.
+	struct Committed {};
 	struct Destination {
 		PathContext::Installation::Domain image;
 		std::vector<std::string> components;
@@ -23,7 +26,7 @@ public:
 	};
 	struct Plan {
 		ComponentVolume volume;
-		std::variant<Seed, Resume> inventory;
+		std::variant<Seed, Resume, Committed> inventory;
 		std::optional<Destination> destination = std::nullopt;
 	};
 private:

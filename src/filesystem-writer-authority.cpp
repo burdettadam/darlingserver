@@ -2,6 +2,7 @@
 #include <darlingserver/filesystem-authority.hpp>
 #include <darlingserver/filesystem-writer-channel.hpp>
 #include <darlingserver/startup-writable-session.hpp>
+#include <algorithm>
 #include <new>
 
 namespace DarlingServer::Filesystem {
@@ -32,8 +33,13 @@ int StartupWritableSession::prepare(const char* privateParent, const char* store
 		for (const auto& component : target.components)
 			if (!Records::validName(component)) return -EINVAL;
 	}
-	const auto count = std::visit([](const auto& entries) { return entries.size(); }, plan.inventory);
-	if (!count || count > Records::maxEdges + 1) return -EINVAL;
+	if (std::holds_alternative<Committed>(plan.inventory)) {
+		if (!plan.destination) return -EINVAL;
+	} else {
+		const auto* seed = std::get_if<Seed>(&plan.inventory);
+		const auto count = seed ? seed->size() : std::get<Resume>(plan.inventory).size();
+		if (!count || count > Records::maxEdges + 1) return -EINVAL;
+	}
 	std::shared_ptr<const StartupWritableRoots> roots;
 	if (int error = StartupWritableRoots::capture(privateParent, serverUid, serverGid, roots))
 		return error;
@@ -61,6 +67,27 @@ int StartupWritableSession::finish(std::unique_ptr<const PathContext::Installati
 	return 0;
 }
 
+// Writer decoding already checked link counts, directory topology, sorted
+// edges and path bounds. Traverse that same snapshot, retaining every alias.
+static int committedPaths(const Records::Snapshot& snapshot, StartupWritableSession::Resume& names) {
+	if (!snapshot.clean || snapshot.readOnly) return -EUCLEAN;
+	const auto& edges = snapshot.edges;
+	std::vector<const Records::Key*> queue{&snapshot.root};
+	names.reserve(edges.size() + 1);
+	names.emplace_back();
+	for (size_t i = 0; i < queue.size(); ++i) {
+		const auto& parent = *queue[i];
+		auto it = std::lower_bound(edges.begin(), edges.end(), parent,
+			[](const auto& edge, const auto& key) { return edge.parent < key; });
+		for (; it != edges.end() && it->parent == parent; ++it) {
+			if (queue.size() > edges.size()) return -EUCLEAN;
+			names.push_back(i ? names[i] + "/" + it->name : it->name);
+			queue.push_back(&it->target);
+		}
+	}
+	return names.size() == edges.size() + 1 ? 0 : -EUCLEAN;
+}
+
 int FilesystemAuthority::joinStartupWritable(StartupWritableSession&& session) {
 	if (!session.pending()) return -ENOENT;
 	// A selected mount must carry its original destination through finish().
@@ -76,14 +103,19 @@ int FilesystemAuthority::joinStartupWritable(StartupWritableSession&& session) {
 		if (seed) {
 			names.reserve(seed->size());
 			for (const auto& entry : *seed) names.push_back(entry.path);
-		} else {
-			names = std::move(std::get<StartupWritableSession::Resume>(plan.inventory));
+		} else if (auto* resume = std::get_if<StartupWritableSession::Resume>(&plan.inventory)) {
+			names = std::move(*resume);
 		}
-		WritableObjectPins pins;
-		if (int error = roots->pin(names, pins)) return error;
+		const bool committed = std::holds_alternative<StartupWritableSession::Committed>(plan.inventory);
+		auto capture = [&](const Records::Snapshot& snapshot, WritableObjectPins& pins) {
+			if (committed) {
+				if (int error = committedPaths(snapshot, names)) return error;
+			}
+			return roots->pin(names, pins);
+		};
 		auto check = [roots](int data, int stage) { return roots->status(data, stage); };
 		return joinStartupBackend(roots->_data.descriptor(), roots->_stage.descriptor(),
-			std::move(writer), plan.volume, seed, pins, std::move(check), *this);
+			std::move(writer), plan.volume, seed, capture, std::move(check), *this);
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 }
