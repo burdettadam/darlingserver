@@ -298,6 +298,8 @@ public:
 	// The owner must discard pending rights on terminal return, including
 	// cancellation before take(). Only retry while the session remains open.
 	class IssuedStandards final {
+		friend class ExternalSupervisor;
+		std::optional<NativeExecGenerationObserver::Generation> _confirmed;
 		using Protocol = SupervisorStandardProtocol;
 		Protocol::Binding _expected{};
 		NativeStandardSnapshot _descriptions;
@@ -335,12 +337,17 @@ public:
 		bool pending() const noexcept { return _state == State::Pending; }
 		bool taken() const noexcept { return _state == State::Taken; }
 		void discard() noexcept {
-			if (_state == State::Empty || pending()) {
+			if (_state == State::Empty || pending() || _confirmed) {
+				_confirmed.reset();
 				_descriptions = {};
 				_state = State::Discarded;
 			}
 		}
 	};
+	// Recheck the issued descriptions while the original Confirm stop is
+	// still held. This neither approves the sources nor grants activation.
+	int verifyHeldRepair(const NativeExecGenerationObserver& observer,
+		const SupervisorStandardProtocol::Binding& admit, const IssuedStandards& authority) const;
 	int respondStandards(SupervisorStandardProtocol::Binding admit, StandardMode mode,
 		const NativeWorkContext& context = {}, IssuedStandards* authority = nullptr);
 	// The sole observer worker drives separate holds around Admit and Confirm.

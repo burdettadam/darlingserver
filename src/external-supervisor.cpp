@@ -1031,6 +1031,20 @@ int ExternalSupervisor::respondMemory(bool initial, NativeExecGenerationObserver
 	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }
 }
 
+int ExternalSupervisor::verifyHeldRepair(const NativeExecGenerationObserver& observer,
+	const Protocol::Binding& admit, const IssuedStandards& authority) const {
+	if (!observer.ownerThread()) return -EPERM;
+	if (!_memoryLaunch || _replacement.fd() < 0 || !_memoryObserverSession ||
+		_memoryObserverSession != observer._session || !authority._confirmed ||
+		!Protocol::sameBinding(admit, _last) || !Protocol::sameBinding(admit, authority._expected))
+		return -ESTALE;
+	if (int error = memorySourceStatus()) return error;
+	NativeStandardSnapshot current;
+	if (int error = NativeStandardInspection::sampleHeld(observer, *authority._confirmed,
+			memoryBinding(), current)) return error;
+	return authority._descriptions.compare(current);
+}
+
 int ExternalSupervisor::respondStandards(const Protocol::Binding admit, StandardMode mode,
 	const NativeWorkContext& context, IssuedStandards* authority) {
 	return respondStandardsOwned(admit, mode, context, authority, nullptr, nullptr);
@@ -1138,6 +1152,12 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 			}
 			if (owned) {
 				if (heldConfirmation && binding.phase == dserver_exec_startup_confirm) {
+					// Preserve the exact issue, not a fresh sample of the installed
+					// table. take() remains spent even after the caller discards it.
+					if (repair) {
+						authority->_descriptions = std::move(issued);
+						authority->_confirmed = held;
+					}
 					*heldConfirmation = held;
 					return 0;
 				}
