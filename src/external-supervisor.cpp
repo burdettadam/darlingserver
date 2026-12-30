@@ -182,13 +182,38 @@ int ExternalSupervisor::prepareMemoryObserver(std::unique_ptr<NativeExecGenerati
 // capture only the launcher must still match. These are rejection checks
 // only. A pidfd continues to refer to a task across exec.
 namespace {
-int checkImages(int image, std::initializer_list<pid_t> processes, int root = AT_FDCWD) {
+using LaunchProfile = NativeExecGenerationObserver::CaptureIdentity;
+
+int checkOrdinaryProfile(int task, const LaunchProfile& expected) try {
+	if (int error = NativeProcessIdentity::matchUserNamespace(task, expected.userNamespace.fd()))
+		return error;
+	constexpr auto capacity = NativeProcessIdentity::statusCapacity;
+	std::unique_ptr<char[]> buffer(new char[capacity]);
+	std::string_view status;
+	if (int error = NativeProc::readRecord("status", buffer.get(), capacity, status, task)) return error;
+	if (int error = NativeProcessIdentity::credentials(status, expected.uid, expected.gid, expected.groups))
+		return error;
+	return 0;
+} catch (const std::bad_alloc&) { return -ENOMEM; }
+
+// Only the service-selected launch profile supplies the expected credentials.
+// Recheck the caller after exec and both waiting descendants before enrollment.
+// These observations do not establish uninterrupted observer exclusion.
+const LaunchProfile* enrollmentProfile(const std::optional<ExternalSupervisor::MemoryLaunch>& launch) {
+	return launch && launch->deliverInitialImage ? &launch->identity : nullptr;
+}
+
+int checkImages(int image, std::initializer_list<pid_t> processes, int root = AT_FDCWD,
+		const LaunchProfile* expected = nullptr) {
 	if (root != AT_FDCWD)
 		if (int error = NativeExecGenerationObserver::validateProcRoot(root)) return error;
 	for (pid_t pid : processes) {
 		FD task;
 		if (int error = NativeProc::openTask(pid, root, task)) return error;
 		if (int error = NativeProc::matchExecutable(image, task.fd())) return error;
+		if (expected) {
+			if (int error = checkOrdinaryProfile(task.fd(), *expected)) return error;
+		}
 	}
 	return 0;
 }
@@ -290,7 +315,8 @@ int ExternalSupervisor::checkCaller() const {
 	if (!_caller) return 0;
 	if (int error = ExecNativeObservers::inspectLaunch(callerFd(), _caller->pid, _parent.fd(), _launcher.pid))
 		return error;
-	if (int error = checkImages(_caller->image.fd(), {_caller->pid}, selectedImageRoot(_memoryLaunch))) return error;
+	if (int error = checkImages(_caller->image.fd(), {_caller->pid}, selectedImageRoot(_memoryLaunch),
+			enrollmentProfile(_memoryLaunch))) return error;
 	return processLifetimeStatus(callerFd());
 }
 
@@ -299,7 +325,8 @@ int ExternalSupervisor::checkServerImages() const {
 		if (int error = _writer->verify(_launcher, _expected.nativeProcess, _child.fd())) return error;
 		if (int error = checkImages(_serverImage.fd(), {_writer->pid}, selectedImageRoot(_memoryLaunch))) return error;
 	}
-	return checkImages(_serverImage.fd(), {_launcher.pid, _expected.nativeProcess}, selectedImageRoot(_memoryLaunch));
+	return checkImages(_serverImage.fd(), {_launcher.pid, _expected.nativeProcess}, selectedImageRoot(_memoryLaunch),
+			enrollmentProfile(_memoryLaunch));
 }
 
 // Only the original writer lifetime matters after enrollment. The startup
@@ -598,14 +625,7 @@ int ExternalSupervisor::LaunchAuthority::CallerDelivery::execOrdinaryOwner(int s
 	if (service <= 1 || prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return -EPERM;
 	FD self(open("/proc/self", O_PATH | O_DIRECTORY | O_CLOEXEC));
 	if (!self) return -errno;
-	if (int error = NativeProcessIdentity::matchUserNamespace(self.fd(), expected.userNamespace.fd()))
-		return error;
-	constexpr auto capacity = NativeProcessIdentity::statusCapacity;
-	std::unique_ptr<char[]> buffer(new char[capacity]);
-	std::string_view status;
-	if (int error = NativeProc::readRecord("status", buffer.get(), capacity, status, self.fd())) return error;
-	if (int error = NativeProcessIdentity::credentials(status, expected.uid, expected.gid, expected.groups))
-		return error;
+	if (int error = checkOrdinaryProfile(self.fd(), expected)) return error;
 	struct stat cli{};
 	if (fstat(launch.executable.fd(), &cli)) return -errno;
 	if (cli.st_mode & (S_ISUID | S_ISGID)) return -EPERM;
