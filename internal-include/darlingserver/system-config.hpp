@@ -34,6 +34,7 @@ namespace DarlingServer {
 	private:
 		mutable std::mutex _mutex;
 		dserver_system_config_t _config;
+		bool _requireSigning = false;
 
 	public:
 		/**
@@ -45,6 +46,9 @@ namespace DarlingServer {
 		SystemConfig& operator=(const SystemConfig&) = delete;
 
 		static SystemConfig& sharedInstance();
+
+		// Native startup only, before any guest configuration is published.
+		int requireSigningAtStartup();
 
 		/**
 		 * Checks a pushed configuration without applying it.

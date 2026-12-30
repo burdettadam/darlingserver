@@ -73,6 +73,7 @@
 #include <darlingserver/native-data-volume.hpp>
 #include <darlingserver/protected-legacy.hpp>
 #include <darlingserver/installed-writable.hpp>
+#include <darlingserver/supervisor-record.hpp>
 #include <darlingserver/startup-birth-report.hpp>
 #include <darlingserver/native-inherited-fds.hpp>
 #include <darlingserver/legacy-lower-projection.hpp>
@@ -2023,6 +2024,19 @@ int main(int argc, char** argv) {
 	// our IDs no longer change, so the credentials sent with every message can be cached
 	DarlingServer::Server* server = nullptr;
 	try {
+		if (DarlingServer::InstalledWritable::observed) {
+			// Require the installed loader selected by the service. The
+			// service independently checks the live executable at each stop.
+			DarlingServer::FD loader;
+			struct stat installed{}, configured{};
+			auto path = DarlingServer::Config::defaultMldrPath();
+			if (DarlingServer::SupervisorRecord::pinInstalledLoader(loader, installed) ||
+					lstat(path.c_str(), &configured) || installed.st_dev != configured.st_dev ||
+					installed.st_ino != configured.st_ino ||
+					DarlingServer::SystemConfig::sharedInstance().requireSigningAtStartup())
+				throw std::runtime_error("Cannot establish observed loader policy");
+			DarlingServer::Config::setMldrPath(std::move(path));
+		}
 		DarlingServer::Message::initializeServerCredentials();
 		server = new DarlingServer::Server(prefix, std::move(startupDirectories),
 			std::move(preparedGeneration), std::move(preparedComposefsGeneration),

@@ -61,6 +61,14 @@ DarlingServer::SystemConfig& DarlingServer::SystemConfig::sharedInstance() {
 	return instance;
 };
 
+int DarlingServer::SystemConfig::requireSigningAtStartup() {
+	std::unique_lock lock(_mutex);
+	if (_config.generation) return -EBUSY;
+	_requireSigning = true;
+	_config.code_signing_policy = dserver_code_signing_policy_enforce;
+	return 0;
+}
+
 int DarlingServer::SystemConfig::validate(const dserver_system_config_t& pushed) {
 	if (pushed.version != DSERVER_SYSTEM_CONFIG_VERSION || pushed.size != sizeof(dserver_system_config_t)) {
 		return -EINVAL;
@@ -157,6 +165,14 @@ int DarlingServer::SystemConfig::apply(const dserver_system_config_t& pushed, bo
 	}
 
 	std::unique_lock lock(_mutex);
+
+	// The native minimum survives a daemon update, including one that
+	// omits signing entirely. Only a guest push advances the generation.
+	if (_requireSigning) {
+		if ((pushed.present & DSERVER_SYSTEM_CONFIG_HAS_CODE_SIGNING_POLICY) &&
+				next.code_signing_policy != dserver_code_signing_policy_enforce) return -EPERM;
+		next.code_signing_policy = dserver_code_signing_policy_enforce;
+	}
 
 	if (_config.generation > 0) {
 		// as on macOS, where the SIP configuration can only be relaxed from recoveryOS,
