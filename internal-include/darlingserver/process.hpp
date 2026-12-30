@@ -404,6 +404,7 @@ namespace DarlingServer {
 		int _captureExecStandardDescriptorsLocked(const Filesystem::ExecStandardDescriptors::Observation& observation,
 			ExecAttemptID attempt, Filesystem::ExecStandardDescriptors& output) const noexcept;
 		uint64_t _lastFilesystemAttachment = 0;
+		bool _usesStartupFilesystemLocked(const StartupFilesystem& startup) const noexcept;
 		int _attachStartupFilesystem(std::shared_ptr<Thread> thread, const StartupFilesystem& startup);
 		const Filesystem::PathContext& _filesystemContextLocked(const std::shared_ptr<Thread>& caller) const;
 		// Inert preparation only. No Process receives these channels, and

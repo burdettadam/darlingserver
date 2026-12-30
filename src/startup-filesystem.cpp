@@ -66,11 +66,14 @@ StartupFilesystem::StartupFilesystem(Filesystem::StartupDirectories directories,
 		// and confinement, retains the one root capability and supplies the
 		// same immutable object/permission core used by path operations.
 		error = std::move(composefsGeneration).consumeForInvestigation(_composefsAuthority);
+		Filesystem::PathContext context;
 		if (!error) error = mount ?
-			Filesystem::PathContext::createInstalled(_composefsAuthority, *mount, _composefsContext) :
-			Filesystem::PathContext::create(_composefsAuthority, _composefsContext);
+			Filesystem::PathContext::createInstalled(_composefsAuthority, *mount, context) :
+			Filesystem::PathContext::create(_composefsAuthority, context);
 		if (error) throw std::system_error(-error, std::generic_category(),
 			"Cannot bind selected filesystem before server startup");
+		_composefsContext = std::make_shared<const Filesystem::PathContext>(std::move(context));
+		if (mount) _writable = mount->data;
 		_identity = std::make_shared<const StartupFilesystemIdentity>();
 		_source = Source::Composefs;
 	} else {
@@ -87,6 +90,7 @@ StartupFilesystem::StartupFilesystem(StartupFilesystem&& other) noexcept:
 	_legacyDeclarations(std::move(other._legacyDeclarations)),
 	_composefsAuthority(std::move(other._composefsAuthority)),
 	_composefsContext(std::move(other._composefsContext)),
+	_writable(std::move(other._writable)),
 	_identity(std::move(other._identity)),
 	_initialProcess(std::exchange(other._initialProcess, -1)),
 	_initialProcessFD(std::move(other._initialProcessFD)),
@@ -100,6 +104,7 @@ StartupFilesystem& StartupFilesystem::operator=(StartupFilesystem&& other) noexc
 		_legacyDeclarations = std::move(other._legacyDeclarations);
 		_composefsAuthority = std::move(other._composefsAuthority);
 		_composefsContext = std::move(other._composefsContext);
+		_writable = std::move(other._writable);
 		_identity = std::move(other._identity);
 		_initialProcess = std::exchange(other._initialProcess, -1);
 		_initialProcessFD = std::move(other._initialProcessFD);
@@ -137,15 +142,30 @@ int StartupFilesystem::status() const {
 		const Filesystem::ProtectedGeneration* captured = nullptr;
 		return _protectedGeneration.get(captured);
 	}
-	return _composefsContext.startupStatus();
+	auto context = std::atomic_load(&_composefsContext);
+	return context ? context->startupStatus() : -ESHUTDOWN;
 }
 
 int StartupFilesystem::selectForProcess(Filesystem::PathContext& output) const {
 	if (_source != Source::Composefs) return -ENOENT;
-	int error = status();
-	if (error) return error;
-	output = _composefsContext;
+	auto context = std::atomic_load(&_composefsContext);
+	if (!context) return -ESHUTDOWN;
+	if (int error = context->startupStatus()) return error;
+	output = *context;
 	return 0;
+}
+
+// Only the designated server reaper calls this after successful init exit.
+// Stop new context acquisition before releasing our mount reference. Existing
+// copies and open handles keep the authority busy and prevent a clean commit.
+int StartupFilesystem::closeWritable() {
+	if (!_writable || _source != Source::Composefs) return -ENOENT;
+	if (std::atomic_load(&_initialResources)) return -EBUSY;
+	if (processLifetimeStatus(_initialProcessFD.fd(), MissingLifetime::InvalidDescriptor) != -ESRCH)
+		return -EBUSY;
+	std::atomic_store(&_composefsContext, std::shared_ptr<const Filesystem::PathContext>{});
+	if (int error = _writable->close()) return error;
+	return _writable->closeStatus() == Filesystem::CloseStatus::Confirmed ? 0 : -EIO;
 }
 
 int StartupFilesystem::initialProcessStatus(pid_t nativeProcess) const {

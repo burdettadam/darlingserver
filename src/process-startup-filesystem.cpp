@@ -8,6 +8,10 @@
 
 using namespace DarlingServer::Filesystem;
 
+bool DarlingServer::Process::_usesStartupFilesystemLocked(const StartupFilesystem& startup) const noexcept {
+	return _developmentFilesystem && ExecRouting::sameIdentity(_developmentFilesystem->startupIdentity, startup._identity);
+}
+
 int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thread,
 	const StartupFilesystem& startup) {
 	if (!thread) return -ESRCH;
@@ -27,7 +31,7 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 		if (!_filesystemThreadMatchesLocked(thread, threadIdentity)) return -ESRCH;
 		selected = _developmentFilesystem;
 		if (selected) {
-			if (!ExecRouting::sameIdentity(selected->startupIdentity, startup._identity)) return -EBUSY;
+			if (!_usesStartupFilesystemLocked(startup)) return -EBUSY;
 		} else {
 			// The current native fork protocol does not carry the captured
 			// filesystem table. A child or already-replaced image cannot gain

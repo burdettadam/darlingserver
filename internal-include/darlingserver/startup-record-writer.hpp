@@ -16,6 +16,15 @@ class StartupRecordWriter {
 	uid_t _authorityUid = 0;
 	gid_t _authorityGid = 0;
 public:
+	// The channel owns its original lifetime pin. Keep an independent
+	// close-on-exec reference for orderly server shutdown, never a PID lookup.
+	class Reaper {
+		friend class StartupRecordWriter;
+		FD _child;
+	public:
+		int waitForClose();
+	};
+	int retain(Reaper& output) const;
 	StartupRecordWriter() = default;
 	StartupRecordWriter(const StartupRecordWriter&) = delete;
 	StartupRecordWriter& operator=(const StartupRecordWriter&) = delete;

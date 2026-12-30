@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <darlingserver/server.hpp>
 #include <darlingserver/startup-writable-session.hpp>
+#include <poll.h>
 #include <sys/socket.h>
 #include <stdexcept>
 #include <errno.h>
@@ -687,6 +688,8 @@ DarlingServer::Server::Server(std::string prefix, Filesystem::StartupDirectories
 		if (writable) {
 			if (!composefsGeneration || protectedGeneration || !startupChild)
 				throw std::system_error(EINVAL, std::generic_category(), "Invalid writable startup selection");
+			if (int error = writable->retainWriter(_writerReaper))
+				throw std::system_error(-error, std::generic_category(), "Cannot retain startup writer");
 			if (int error = writable->finish(mount))
 				throw std::system_error(-error, std::generic_category(), "Cannot join startup writer");
 		}
@@ -953,6 +956,8 @@ void DarlingServer::Server::_dumpState() {
 };
 
 void DarlingServer::Server::start(AttachedInitReaper reaper) {
+	if (_startupFilesystem._writable && reaper != AttachedInitReaper::Server)
+		throw std::system_error(EINVAL, std::generic_category(), "Writable startup requires the server init reaper");
 	{
 		const char* spin = getenv("DSERVER_SPIN_US");
 		unsigned long us = DSERVER_SPIN_US_DEFAULT;
@@ -1120,6 +1125,11 @@ void DarlingServer::Server::start(AttachedInitReaper reaper) {
 					} while (result < 0 && errno == EINTR);
 					if (pending || result < 0 || info.si_pid != _startupFilesystem._initialProcess)
 						_exit(EX_OSERR);
+					if (info.si_code == CLD_EXITED && !info.si_status && _startupFilesystem._writable) {
+						try {
+							if (_closeWritable()) _exit(EX_OSERR);
+						} catch (...) { _exit(EX_OSERR); }
+					}
 					_exit(info.si_code == CLD_EXITED ? info.si_status : EXIT_FAILURE);
 				}
 			} else if (event->data.ptr == &_timerFD) {
@@ -1194,6 +1204,26 @@ void DarlingServer::Server::start(AttachedInitReaper reaper) {
 	// shouldn't ever be reached (exiting the main loop would be an error), but just in case
 	dtape_deinit();
 };
+
+int DarlingServer::Server::_closeWritable() {
+	// The init event can precede individual process events in this epoll
+	// batch. Retire only attached processes whose own pinned lifetime ended.
+	for (const auto& process : processRegistry().copyEntries()) {
+		{
+			std::shared_lock lock(process->_rwlock);
+			if (!process->_usesStartupFilesystemLocked(_startupFilesystem)) continue;
+			if (!process->_pidfd) return -EBADF;
+			pollfd pin{process->_pidfd->fd(), POLLIN, 0};
+			int ready;
+			do { ready = poll(&pin, 1, 0); } while (ready < 0 && errno == EINTR);
+			if (ready < 0) return -errno;
+			if (ready != 1 || !(pin.revents & (POLLIN | POLLHUP))) return -EBUSY;
+		}
+		process->notifyDead();
+	}
+	if (int error = _startupFilesystem.closeWritable()) return error;
+	return _writerReaper.waitForClose();
+}
 
 void DarlingServer::Server::monitorInitProcess(pid_t pid, int launcherPipe) {
 	int pidfd = syscall(SYS_pidfd_open, pid, 0);

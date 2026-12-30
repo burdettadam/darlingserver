@@ -34,6 +34,7 @@
 #include <darlingserver/startup-directories.hpp>
 #include <darlingserver/guest-metadata.hpp>
 #include <darlingserver/startup-filesystem.hpp>
+#include <darlingserver/startup-record-writer.hpp>
 
 namespace DarlingServer {
 	// throws when a socket at this path cannot be bound, because it does not fit in sockaddr_un::sun_path
@@ -46,7 +47,9 @@ namespace DarlingServer {
 	private:
 		int _listenerSocket;
 		std::string _prefix;
+		Filesystem::Records::StartupRecordWriter::Reaper _writerReaper;
 		StartupFilesystem _startupFilesystem;
+		int _closeWritable();
 		std::string _socketPath;
 		// The clients' watch on the server's life: a FIFO nothing is ever written to, which the server holds open.
 		// A client asks for a SIGKILL from its end, and the kernel sends it when the server's end closes.

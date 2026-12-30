@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/startup-record-writer.hpp>
 #include <darlingserver/process-lifetime.hpp>
+#include <darlingserver/native-child.hpp>
 #include <cerrno>
 #include <climits>
 #include <fcntl.h>
@@ -152,6 +153,40 @@ int StartupRecordWriter::launch(const char* parent, const std::string& leaf,
 	output._authorityGid = authorityGid;
 	return 0;
 }
+int StartupRecordWriter::retain(Reaper& output) const {
+	if (!pending() || _authority != getpid()) return -EPERM;
+	if (output._child.fd() >= 0) return -EBUSY;
+	int duplicate = fcntl(_writerLifetime.fd(), F_DUPFD_CLOEXEC, 3);
+	if (duplicate < 0) return -errno;
+	output._child = FD(duplicate);
+	return 0;
+}
+
+int StartupRecordWriter::Reaper::waitForClose() {
+	if (_child.fd() < 0) return -ENOENT;
+	pollfd child{_child.fd(), POLLIN, 0};
+	const auto start = NativeChild::milliseconds();
+	if (start < 0) return -errno;
+	siginfo_t info{};
+	for (;;) {
+		const auto now = NativeChild::milliseconds();
+		if (now < 0) return -errno;
+		const auto remaining = startupTimeoutMs - (now - start);
+		if (remaining <= 0) return -ETIMEDOUT;
+		int ready = poll(&child, 1, static_cast<int>(remaining));
+		if (ready < 0) {
+			if (errno == EINTR) continue;
+			return -errno;
+		}
+		if (!ready) return -ETIMEDOUT;
+		if (!(child.revents & POLLIN)) return -ECHILD;
+		if (waitid(P_PIDFD, _child.fd(), &info, WEXITED | WNOHANG) == 0) break;
+		if (errno != EINTR) return -errno;
+	}
+	_child = FD();
+	return info.si_pid > 0 && info.si_code == CLD_EXITED && info.si_status == 0 ? 0 : -EIO;
+}
+
 int StartupRecordWriter::take(std::unique_ptr<WriterChannel>& output) {
 	if (output) return -EBUSY;
 	if (!pending()) return -ENOENT;

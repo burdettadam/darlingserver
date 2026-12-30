@@ -6,15 +6,9 @@
 #include <darlingserver/metadata-parser.hpp>
 #include <grp.h>
 #include <sys/prctl.h>
-#include <sys/wait.h>
 
 using namespace DarlingServer;
 using namespace DarlingServer::Filesystem;
-
-static int reapWriter() {
-	int result = 0;
-	return waitpid(-1, &result, 0) > 0 && WIFEXITED(result) && !WEXITSTATUS(result) ? 0 : 12;
-}
 
 int main(int argc, char** argv) {
 	if (argc != 3 || getuid() || prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) return 1;
@@ -43,6 +37,11 @@ int main(int argc, char** argv) {
 	if (setgroups(0, nullptr) || setresgid(1000,1000,1000) || setresuid(1000,1000,1000) ||
 			prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) return 9;
 	std::unique_ptr<const PathContext::Installation> mount;
+	Records::StartupRecordWriter::Reaper writer;
+	if (session.retainWriter(writer) || session.retainWriter(writer) != -EBUSY) return 12;
+	auto reapWriter = [&] {
+		return !writer.waitForClose() && writer.waitForClose() == -ENOENT ? 0 : 12;
+	};
 	error = session.finish(mount);
 	if (mode == "incomplete") return error == -ENODATA && !mount && !session.pending() ? reapWriter() : 14;
 	if (error) return -error;

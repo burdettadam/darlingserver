@@ -38,7 +38,9 @@ private:
 	Filesystem::StartupDirectories _directories;
 	Filesystem::InstallationDeclarations _legacyDeclarations;
 	Filesystem::FilesystemAuthority _composefsAuthority;
-	Filesystem::PathContext _composefsContext;
+	std::shared_ptr<const Filesystem::PathContext> _composefsContext;
+	std::optional<Filesystem::FilesystemAuthority> _writable;
+	int closeWritable();
 	std::shared_ptr<const StartupFilesystemIdentity> _identity;
 	pid_t _initialProcess = -1;
 	FD _initialProcessFD;
