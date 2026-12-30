@@ -14,6 +14,7 @@
 #include <darlingserver/supervisor-memory-protocol.hpp>
 
 namespace DarlingServer {
+namespace SupervisorEvent { class StartWatch; }
 // A point-in-time observation for comparing with independent launch records.
 // Never derive authorization, credentials or a manifest from this snapshot.
 struct SupervisorDescendants {
@@ -139,6 +140,10 @@ public:
 			LaunchAuthority& owner;
 			Request retained;
 			Clock::time_point deadline{};
+			friend class SupervisorEvent::StartWatch;
+			// Only the live policy reply for this retained intent can start
+			// an installed observed launch. No caller-supplied authorization bit.
+			int beginAuthorized(Clock::time_point dispatchLimit);
 		public:
 			explicit StartIntent(LaunchAuthority& authority) : owner(authority) {}
 			StartIntent(const StartIntent&) = delete;
@@ -149,9 +154,9 @@ public:
 			}
 			const Request& request() const { return retained; }
 			void discard() { retained = {}; }
-			// The trusted launch producer consumes this once, after its
-			// independent checks. Revalidate the original pins and budget.
-			int begin(Clock::time_point dispatchLimit = Clock::time_point::max());
+			// Direct, independent producers cannot consume an installed
+			// observed request. They retain their original enrollment deadline.
+			int begin();
 		};
 		// Start the enrollment budget when the request is retained. Waiting for
 		// the caller or descendant pins must not extend it.

@@ -56,7 +56,7 @@ class StartWatch final {
 				const char refusal = challenge ? Request::startChallenge : Request::startDenied;
 				(void)send(intent.request().channel(), &refusal, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
 			} else if (!challenge) {
-				prepared = intent.begin(intent.request().retainedAt() + SupervisorPolicy::window) == 0;
+				prepared = intent.beginAuthorized(intent.request().retainedAt() + SupervisorPolicy::window) == 0;
 			}
 		}
 		finish();

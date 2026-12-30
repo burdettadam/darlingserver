@@ -417,7 +417,7 @@ static int copyLaunchDescriptor(const FD& source, FD& target) {
 int ExternalSupervisor::LaunchAuthority::checkRequest(const Request& requester, Clock::time_point deadline) const {
 	if (_attempt || _busy) return -EBUSY;
 	if (_listener.fd() < 0) return -EBADF;
-	if (!_selection) return -ENODATA;
+	if (!_selection || (_selection->deliverInitialImage && !_selection->initialImage)) return -ENODATA;
 	const auto& selected = _selection->selection;
 	const int error = _selection->initialImage
 		? requester.checkOrdinary(selected.launcherUid, selected.launcherGid)
@@ -437,7 +437,16 @@ int ExternalSupervisor::LaunchAuthority::StartIntent::receive(const Request& req
 	return 0;
 }
 
-int ExternalSupervisor::LaunchAuthority::StartIntent::begin(Clock::time_point dispatchLimit) {
+int ExternalSupervisor::LaunchAuthority::StartIntent::begin() {
+	if (retained.channel() < 0) return -ENODATA;
+	if (owner._selection && owner._selection->deliverInitialImage) {
+		discard();
+		return -EPERM;
+	}
+	return beginAuthorized(Clock::time_point::max());
+}
+
+int ExternalSupervisor::LaunchAuthority::StartIntent::beginAuthorized(Clock::time_point dispatchLimit) {
 	if (retained.channel() < 0) return -ENODATA;
 	return owner.prepareInputs(std::move(retained), deadline, dispatchLimit);
 }
