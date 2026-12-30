@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/supervisor-service.hpp>
+#include <darlingserver/supervisor-account.hpp>
 
 namespace DarlingServer::SupervisorService {
 // One Linux service instance per selected installation. A restart must
@@ -18,6 +19,7 @@ public:
 private:
 	const Mode mode;
 	std::optional<Authority> owner;
+	std::vector<gid_t> expectedGroups;
 	std::unique_ptr<sd_event, decltype(&sd_event_unref)> loop{nullptr, sd_event_unref};
 	// Detach both watches before closing their event loop or authority.
 	std::optional<Intake> intake;
@@ -36,6 +38,9 @@ public:
 	int start(gid_t& group) {
 		if (owner) return -EBUSY;
 		if (int error = openInstallation(owner, group)) return error;
+		const auto* selected = owner->initialSelection();
+		if (!selected) return -ENODATA;
+		if (int error = resolveLauncherGroups(*selected, expectedGroups)) return error;
 		sd_event* event = nullptr;
 		int result = sd_event_new(&event);
 		if (result < 0) return result;
@@ -62,6 +67,10 @@ public:
 		if (int error = owner->retireIfStopped()) {
 			if (owner->hasInputs()) return finish(Outcome::Failed, error);
 			return {Outcome::Withdrawn, error};
+		}
+		if (int mismatch = owner->checkPreparedGroups(expectedGroups)) {
+			if (int error = owner->withdrawPrepared()) return finish(Outcome::Failed, error);
+			return {Outcome::Withdrawn, mismatch};
 		}
 		const bool ready = mode == Mode::OrdinaryProbe && intake->probe();
 		// Distinguish a worker that took the request from refusal before

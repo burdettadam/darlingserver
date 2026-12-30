@@ -708,10 +708,7 @@ int StartupComposefsRequest::installedSelection(const char* path, uid_t launcher
 int StartupComposefsRequest::selectInstalled(const char* path, uid_t launcherUid, gid_t launcherGid,
 	const std::vector<gid_t>& launcherGroups, StartupComposefsRequest& output, Inventory* inventory) {
 	if (output) return -EBUSY;
-	if (!absoluteInstallationPath(path) || !validInvokingIds(launcherUid, launcherGid) || launcherGroups.size() > 65536 ||
-		!std::is_sorted(launcherGroups.begin(), launcherGroups.end()) ||
-		std::adjacent_find(launcherGroups.begin(), launcherGroups.end()) != launcherGroups.end() ||
-		std::find(launcherGroups.begin(), launcherGroups.end(), static_cast<gid_t>(-1)) != launcherGroups.end()) return -EINVAL;
+	if (!absoluteInstallationPath(path) || !validInvokingIds(launcherUid, launcherGid) || !StartupComposefsSelection::validGroups(launcherGroups)) return -EINVAL;
 	try {
 		auto candidate = std::make_unique<Contents>();
 		int error = candidate->openRoot(path); if (error) return error;

@@ -399,7 +399,7 @@ int ExternalSupervisor::LaunchAuthority::prepareInputs(Request requester, Clock:
 // the profile. The live requester and its primary IDs are checked separately.
 static int matchConnectorGroups(int channel, const std::vector<uint32_t>& expected) try {
 #ifdef SO_PEERGROUPS
-	if (expected.size() > 65536) return -E2BIG;
+	if (expected.size() > StartupComposefsSelection::maxGroups) return -E2BIG;
 	std::vector<gid_t> observed(expected.empty() ? 1 : expected.size());
 	socklen_t bytes = observed.size() * sizeof(gid_t);
 	if (getsockopt(channel, SOL_SOCKET, SO_PEERGROUPS, observed.data(), &bytes))
@@ -411,6 +411,12 @@ static int matchConnectorGroups(int channel, const std::vector<uint32_t>& expect
 	return -EOPNOTSUPP;
 #endif
 } catch (const std::bad_alloc&) { return -ENOMEM; }
+
+int ExternalSupervisor::LaunchAuthority::checkPreparedGroups(const std::vector<gid_t>& expected) const {
+	Request peer;
+	if (int error = observePrepared(peer)) return error;
+	return matchConnectorGroups(peer.channel(), expected);
+}
 
 pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	NativeExecGenerationObserver::CaptureIdentity identity, int (*validate)(int),

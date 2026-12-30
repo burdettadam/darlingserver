@@ -92,6 +92,10 @@ public:
 		explicit operator bool() const { return _attempt && _attempt->processes.has_value(); }
 		int listener() const { return _listener.fd(); }
 		bool hasInputs() const { return _attempt.has_value(); }
+		const StartupComposefsSelection* initialSelection() const {
+			return _selection && _selection->initialImage ? &_selection->selection : nullptr;
+		}
+		int checkPreparedGroups(const std::vector<gid_t>& expected) const;
 		// A job driver can keep watching the original requester after
 		// policy processing. Never reconstruct its pins from a PID or
 		// accept another marker. Observation does not authorize dispatch.
@@ -126,7 +130,7 @@ public:
 			StartIntent& operator=(const StartIntent&) = delete;
 			int receive(const Request& requester, Clock::time_point limit = Clock::time_point::max());
 			const StartupComposefsSelection* selection() const {
-				return owner._selection && owner._selection->initialImage ? &owner._selection->selection : nullptr;
+				return owner.initialSelection();
 			}
 			const Request& request() const { return retained; }
 			void discard() { retained = {}; }

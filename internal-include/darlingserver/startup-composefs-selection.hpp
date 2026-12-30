@@ -3,6 +3,8 @@
 
 #include <darlingserver/image-generation.hpp>
 #include <darlingserver/readonly-guest-stat-policy.hpp>
+#include <algorithm>
+#include <vector>
 #include <string>
 #include <string_view>
 #include <optional>
@@ -22,6 +24,12 @@ struct StartupComposefsSelection {
 	gid_t launcherGid = 0;
 	static constexpr bool validInvokingIds(uid_t uid, gid_t gid) noexcept {
 		return uid && gid && uid != static_cast<uid_t>(-1) && gid != static_cast<gid_t>(-1);
+	}
+	static constexpr int maxGroups = 65536;
+	static bool validGroups(const std::vector<gid_t>& groups) noexcept {
+		return groups.size() <= maxGroups && std::is_sorted(groups.begin(), groups.end()) &&
+			std::adjacent_find(groups.begin(), groups.end()) == groups.end() &&
+			std::find(groups.begin(), groups.end(), static_cast<gid_t>(-1)) == groups.end();
 	}
 	// Compare independently observed IDs. A match is not a launch grant.
 	bool matchesLauncher(uid_t uid, gid_t gid) const noexcept {
