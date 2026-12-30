@@ -93,6 +93,21 @@ class StartWatch final {
 		return 0;
 	}
 public:
+	// The event loop can run while a driver waits for its direct child.
+	// Refuse overlapping starts until that driver has collected the result.
+	class DispatchScope final {
+		StartWatch* held = nullptr;
+	public:
+		explicit DispatchScope(StartWatch& start) {
+			if (!start.incoming || start.dispatched || start.watch.active() || !start.selected) return;
+			start.dispatched = true;
+			held = &start;
+		}
+		DispatchScope(const DispatchScope&) = delete;
+		DispatchScope& operator=(const DispatchScope&) = delete;
+		~DispatchScope() { if (held) held->dispatched = false; }
+		explicit operator bool() const { return held != nullptr; }
+	};
 	bool probe();
 	explicit StartWatch(ExternalSupervisor::LaunchAuthority& owner)
 		: owner(owner), intent(owner), selected(intent.selection()) {}

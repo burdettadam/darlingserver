@@ -159,15 +159,10 @@ public:
 namespace DarlingServer::SupervisorEvent {
 inline bool StartWatch::probe() {
 	// Dispatch only on the loop and authority that received the request.
-	if (!incoming || dispatched || watch.active() || !selected)
-		return false;
+	DispatchScope scope(*this);
+	if (!scope) return false;
 	auto* loop = sd_event_source_get_event(incoming);
 	if (!loop) return false;
-	struct Reset {
-		bool& active;
-		~Reset() { active = false; }
-	} reset{dispatched};
-	dispatched = true;
 	return SupervisorService::Dispatch(loop, *selected).run(owner);
 }
 }

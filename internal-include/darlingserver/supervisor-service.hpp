@@ -41,11 +41,12 @@ inline int openInstallation(std::optional<Authority>& owner, gid_t& group) {
 // Keep the watches scoped to intake. On handoff the authority retains
 // the request and installation independently of both event sources.
 class Intake final {
+	Authority& authority;
 	std::optional<ExternalSupervisor> session;
 	SupervisorEvent::ListenerWatch enrollment;
 	SupervisorEvent::StartWatch start;
 public:
-	explicit Intake(Authority& owner) : enrollment(owner, session), start(owner) {}
+	explicit Intake(Authority& owner) : authority(owner), enrollment(owner, session), start(owner) {}
 
 	int attach(sd_event* event, gid_t group) {
 		int result = enrollment.attach(event);
@@ -58,6 +59,19 @@ public:
 	// Only a completed policy handoff can expose a prepared request.
 	// Other connectors are refused until its worker connection closes.
 	bool probe() { return start.probe(); }
+
+	SupervisorEvent::StartWatch::DispatchScope claimCaller() {
+		return SupervisorEvent::StartWatch::DispatchScope(start);
+	}
+
+	// The listener timer may have retired an unenrolled attempt while the
+	// child watch drove the same loop. Consume its result exactly once.
+	int collectCaller() {
+		if (session || authority) return -EBUSY;
+		if (auto result = enrollment.takeResult())
+			return !*result || authority.hasInputs() ? -EPROTO : *result;
+		return authority.retireIfStopped();
+	}
 
 	SupervisorEvent::ListenerWatch::Result next(Clock::time_point until = Clock::time_point::max()) {
 		auto result = enrollment.run(until, &start);

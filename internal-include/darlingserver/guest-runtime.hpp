@@ -7,17 +7,17 @@ namespace DarlingServer::SupervisorService {
 // One Linux service instance per selected installation. A restart must
 // reopen the installation and bind fresh listeners. Never carry an attempt
 // across instances or let a client choose a dispatch mode.
-class GuestRuntime final {
+class RuntimeIntake {
 public:
-	enum class Mode { Refuse, OrdinaryProbe };
 	enum class Outcome { Stopped, Failed, Withdrawn, Unconfirmed, OrdinaryReady };
 	struct Result {
 		Outcome outcome;
 		int status;
 	};
 
-private:
-	const Mode mode;
+protected:
+	RuntimeIntake() = default;
+	~RuntimeIntake() = default;
 	std::optional<Authority> owner;
 	std::vector<gid_t> expectedGroups;
 	std::unique_ptr<sd_event, decltype(&sd_event_unref)> loop{nullptr, sd_event_unref};
@@ -31,9 +31,8 @@ private:
 	}
 
 public:
-	explicit GuestRuntime(Mode selected) : mode(selected) {}
-	GuestRuntime(const GuestRuntime&) = delete;
-	GuestRuntime& operator=(const GuestRuntime&) = delete;
+	RuntimeIntake(const RuntimeIntake&) = delete;
+	RuntimeIntake& operator=(const RuntimeIntake&) = delete;
 
 	int start(gid_t& group) {
 		if (owner) return -EBUSY;
@@ -53,8 +52,10 @@ public:
 		return 0;
 	}
 
-	Result next(Clock::time_point until = Clock::time_point::max()) {
-		if (!running) return {Outcome::Failed, -ENODATA};
+protected:
+	// Only an empty result hands a checked, still-owned attempt to the driver.
+	std::optional<Result> prepare(Clock::time_point until) {
+		if (!running) return Result{Outcome::Failed, -ENODATA};
 		using Input = SupervisorEvent::ListenerWatch::Outcome;
 		const auto handoff = intake->next(until);
 		if (handoff.outcome == Input::Stopped)
@@ -66,12 +67,27 @@ public:
 		// A disappearing requester ends this attempt, not the service.
 		if (int error = owner->retireIfStopped()) {
 			if (owner->hasInputs()) return finish(Outcome::Failed, error);
-			return {Outcome::Withdrawn, error};
+			return Result{Outcome::Withdrawn, error};
 		}
 		if (int mismatch = owner->checkPreparedGroups(expectedGroups)) {
 			if (int error = owner->withdrawPrepared()) return finish(Outcome::Failed, error);
-			return {Outcome::Withdrawn, mismatch};
+			return Result{Outcome::Withdrawn, mismatch};
 		}
+		return std::nullopt;
+	}
+};
+
+class GuestRuntime final : public RuntimeIntake {
+public:
+	enum class Mode { Refuse, OrdinaryProbe };
+private:
+	const Mode mode;
+public:
+	explicit GuestRuntime(Mode selected) : mode(selected) {}
+
+	Result next(Clock::time_point until = Clock::time_point::max()) {
+		if (auto result = prepare(until)) return *result;
+		using Input = SupervisorEvent::ListenerWatch::Outcome;
 		const bool ready = mode == Mode::OrdinaryProbe && intake->probe();
 		// Distinguish a worker that took the request from refusal before
 		// transfer. Fallback cleanup must never count as a completed handoff.
