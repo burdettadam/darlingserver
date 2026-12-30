@@ -64,6 +64,18 @@ if(DSERVER_BUILD_SUPERVISOR_SERVICE)
 	target_include_directories(dserver_supervisor_installation PRIVATE
 		${CMAKE_CURRENT_LIST_DIR}/../internal-include ${CMAKE_CURRENT_LIST_DIR}/../include
 		"${CMAKE_CURRENT_BINARY_DIR}/internal-include" "${DSERVER_MLDR_SOURCE_DIR}")
+	set(DSERVER_COMPOSEFS_PREFLIGHT_LIBRARY "" CACHE FILEPATH
+		"Optional pinned Composefs static library for read-only supervisor startup verification")
+	if(DSERVER_COMPOSEFS_PREFLIGHT_LIBRARY)
+		if(NOT IS_ABSOLUTE "${DSERVER_COMPOSEFS_PREFLIGHT_LIBRARY}" OR
+				NOT EXISTS "${DSERVER_COMPOSEFS_PREFLIGHT_LIBRARY}" OR
+				NOT DSERVER_COMPOSEFS_PREFLIGHT_LIBRARY MATCHES "[.]a$")
+			message(FATAL_ERROR "Expected an absolute path to the Composefs preflight archive")
+		endif()
+		target_compile_definitions(dserver_supervisor_installation PRIVATE DSERVER_COMPOSEFS_PREFLIGHT=1)
+		target_link_options(dserver_supervisor_installation INTERFACE "LINKER:--gc-sections")
+		target_link_libraries(dserver_supervisor_installation PUBLIC "${DSERVER_COMPOSEFS_PREFLIGHT_LIBRARY}" ${CMAKE_DL_LIBS})
+	endif()
 	target_link_libraries(dserver_supervisor_installation PUBLIC OpenSSL::Crypto)
 	add_executable(darling-exec-supervisor ${CMAKE_CURRENT_LIST_DIR}/../src/supervisor-service.cpp)
 	target_include_directories(darling-exec-supervisor PRIVATE ${DSERVER_SYSTEMD_INCLUDE_DIR})

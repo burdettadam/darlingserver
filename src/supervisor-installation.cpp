@@ -6,6 +6,7 @@
 #include <darlingserver/file-digest.hpp>
 #include <darlingserver/sealed-payload.hpp>
 #include "initial_image.h"
+#include <chrono>
 #include <fcntl.h>
 #include <map>
 #include <set>
@@ -149,6 +150,55 @@ int prepareInitialImage(const ProtectedGenerationSelection& selected, int loader
 }
 
 namespace {
+int openMeasuredObject(const Filesystem::DeclarationGeneration& expected, FD& object, struct stat& info) {
+	const auto digest = StartupComposefsSelection::imageDigestText(expected);
+	const auto prefix = digest.substr(0, 2);
+	if (int error = openRecord({"var", "lib", "darling", "composefs", "repo", "objects", prefix.c_str()},
+		digest.c_str() + 2, object, info)) return error;
+	Filesystem::DeclarationGeneration measured{};
+	if (int error = Filesystem::ComposefsImage::measure(object.fd(), info, measured)) return error;
+	return measured == expected ? 0 : -ESTALE;
+}
+
+#ifdef DSERVER_COMPOSEFS_PREFLIGHT
+extern "C" int darling_composefs_objects(int, unsigned char (*)[64], size_t);
+
+// Read only objects referenced by the measured image. Linux verifies each
+// page against fs-verity. Retain no object handles or authorization decisions.
+int verifyBackingObjects(int image) {
+	using Limits = Filesystem::InstallationDeclarations;
+	using Clock = std::chrono::steady_clock;
+	const auto deadline = Clock::now() + std::chrono::seconds(60);
+	auto slots = std::make_unique<unsigned char[][64]>(Limits::maxEntries);
+	int count = darling_composefs_objects(image, slots.get(), Limits::maxEntries);
+	if (count < 0) return count;
+	if (static_cast<size_t>(count) > Limits::maxEntries) return -E2BIG;
+	uint64_t remaining = 16 * Limits::maxPayloadBytes;
+	char buffer[65536];
+	for (int i = 0; i < count; ++i) {
+		if (Clock::now() >= deadline) return -ETIMEDOUT;
+		Filesystem::DeclarationGeneration expected{};
+		if (!Filesystem::MetadataParsing::decodeDigest(
+				{reinterpret_cast<const char*>(slots[i]), 64}, expected)) return -EINVAL;
+		FD object;
+		struct stat info{};
+		if (int error = openMeasuredObject(expected, object, info)) return error;
+		if (info.st_size < 0 || static_cast<uint64_t>(info.st_size) > std::min(remaining, Limits::maxPayloadBytes))
+			return -E2BIG;
+		remaining -= info.st_size;
+		for (off_t offset = 0; offset < info.st_size;) {
+			if (Clock::now() >= deadline) return -ETIMEDOUT;
+			ssize_t n = pread(object.fd(), buffer, std::min<off_t>(sizeof(buffer), info.st_size - offset), offset);
+			if (n < 0 && errno == EINTR) continue;
+			if (n < 0) return -errno;
+			if (!n) return -ESTALE;
+			offset += n;
+		}
+	}
+	return Clock::now() < deadline ? 0 : -ETIMEDOUT;
+}
+#endif
+
 // Configuration and image identity alone cannot authorize a launch or
 // replace installedSelection's checks of the complete installation.
 int loadSelection(StartupComposefsSelection& selection, FD& image) {
@@ -172,13 +222,7 @@ int loadSelection(StartupComposefsSelection& selection, FD& image) {
 		installed, info)) return error;
 	if (int error = StartupComposefsSelection::readInstalled(installed.fd(), info, selection,
 		std::string_view(buffer, used))) return error;
-	const auto digest = StartupComposefsSelection::imageDigestText(selection.imageVerityDigest);
-	const auto prefix = digest.substr(0, 2);
-	if (int error = openRecord({"var", "lib", "darling", "composefs", "repo", "objects", prefix.c_str()},
-		digest.c_str() + 2, image, info)) return error;
-	Filesystem::DeclarationGeneration measured{};
-	if (int error = Filesystem::ComposefsImage::measure(image.fd(), info, measured)) return error;
-	return measured == selection.imageVerityDigest ? 0 : -ESTALE;
+	return openMeasuredObject(selection.imageVerityDigest, image, info);
 }
 
 }
@@ -196,6 +240,9 @@ int DarlingServer::loadSupervisorInstallation(std::unique_ptr<const SupervisorSe
 	if (int error = Filesystem::prepareInitialImage(candidate->selection.generation, candidate->loader.fd(),
 		candidate->initialImage.emplace()))
 		return error;
+#ifdef DSERVER_COMPOSEFS_PREFLIGHT
+	if (int error = verifyBackingObjects(candidate->image.fd())) return error;
+#endif
 	output = std::move(candidate);
 	return 0;
 }
