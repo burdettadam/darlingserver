@@ -100,6 +100,8 @@ public:
 	// Negative replies only. Neither marker authorizes launch or a retry.
 	static constexpr char startDenied = 'D';
 	static constexpr char startChallenge = 'C';
+	// Direct enrollment remains bounded by the original transport timeout.
+	static constexpr char enrollmentPending = 'E';
 	// A pending ordinary probe extends the wait, never the policy window.
 	// Its completion conveys no guest session or authority to run a command.
 	static constexpr char workerPending = 'W';

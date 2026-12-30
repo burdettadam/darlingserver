@@ -56,7 +56,7 @@ class StartWatch final {
 				const char refusal = challenge ? Request::startChallenge : Request::startDenied;
 				(void)send(intent.request().channel(), &refusal, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
 			} else if (!challenge) {
-				prepared = intent.begin() == 0;
+				prepared = intent.begin(intent.request().retainedAt() + SupervisorPolicy::window) == 0;
 			}
 		}
 		finish();
@@ -65,7 +65,7 @@ class StartWatch final {
 
 	static int receive(const Request& request, void* data) {
 		auto& self = *static_cast<StartWatch*>(data);
-		if (int result = self.intent.receive(request, request.retainedAt() + SupervisorPolicy::window)) return result;
+		if (int result = self.intent.receive(request)) return result;
 		if (!self.watch.live(self.selected->launcherUid, self.selected->launcherGid) ||
 				sd_bus_open_system(&self.bus) < 0 ||
 				sd_bus_attach_event(self.bus, sd_event_source_get_event(self.incoming), 0) < 0 ||

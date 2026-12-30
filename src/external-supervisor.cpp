@@ -372,9 +372,9 @@ int ExternalSupervisor::LaunchAuthority::StartIntent::receive(const Request& req
 	return 0;
 }
 
-int ExternalSupervisor::LaunchAuthority::StartIntent::begin() {
+int ExternalSupervisor::LaunchAuthority::StartIntent::begin(Clock::time_point dispatchLimit) {
 	if (retained.channel() < 0) return -ENODATA;
-	return owner.prepareInputs(std::move(retained), deadline);
+	return owner.prepareInputs(std::move(retained), deadline, dispatchLimit);
 }
 
 int ExternalSupervisor::LaunchAuthority::begin(Request requester, Clock::time_point limit) {
@@ -387,10 +387,13 @@ int ExternalSupervisor::LaunchAuthority::begin(Request requester, Clock::time_po
 	return prepareInputs(std::move(requester), limit < end ? limit : end);
 }
 
-int ExternalSupervisor::LaunchAuthority::prepareInputs(Request requester, Clock::time_point deadline) {
+int ExternalSupervisor::LaunchAuthority::prepareInputs(Request requester, Clock::time_point enrollmentDeadline,
+	Clock::time_point dispatchLimit) {
+	const auto deadline = std::min(enrollmentDeadline, dispatchLimit);
 	if (int error = checkRequest(requester, deadline)) return error;
 	Attempt inputs;
 	inputs.deadline = deadline;
+	inputs.enrollmentDeadline = enrollmentDeadline;
 	if (int result = copyLaunchDescriptor(_selection->caller, inputs.callerImage)) return result;
 	if (int result = copyLaunchDescriptor(_selection->server, inputs.serverImage)) return result;
 	if (_selection->loader.fd() >= 0 || _selection->initialImage)
@@ -503,8 +506,20 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 		if (error > 0) error = -EPROTO;
 	}
 	const bool attached = watch && !error;
+	// The policy window covers the entire gated dispatch. A pending
+	// notice carries no rights and never establishes guest readiness.
+	const bool notify = attached && _attempt->deadline < _attempt->enrollmentDeadline;
+	if (notify) {
+		error = checkpoint();
+		if (!error) error = sendSupervisorPacket(_attempt->requester.channel(), &Request::enrollmentPending, 1);
+	}
 	if (!error) error = gate.release(checkpoint);
-	if (!error) return child;
+	if (!error) {
+		// Both limits were fixed at request retention. Never start a new
+		// budget here, even when policy work consumed most of the window.
+		if (notify) _attempt->deadline = _attempt->enrollmentDeadline;
+		return child;
+	}
 	// EOF alone cannot retire a stopped child. Keep the creation pin
 	// until the bounded wait completes, including after a failed release.
 	if (attached) watch->rollback();

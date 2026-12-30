@@ -66,7 +66,7 @@ public:
 			std::optional<LaunchCaller> caller;
 			std::optional<ProcessPins> processes;
 			std::optional<StartupWriterPin> writer;
-			NativeWorkContext::Clock::time_point deadline;
+			NativeWorkContext::Clock::time_point deadline, enrollmentDeadline;
 		};
 		// The event loop watches this descriptor across single-use records.
 		FD _listener;
@@ -83,7 +83,7 @@ public:
 		using Request = SupervisorTransport::RequestLifetime;
 		using Clock = NativeWorkContext::Clock;
 		int checkRequest(const Request& requester, Clock::time_point deadline) const;
-		int prepareInputs(Request requester, Clock::time_point deadline);
+		int prepareInputs(Request requester, Clock::time_point deadline, Clock::time_point dispatchLimit = Clock::time_point::max());
 	public:
 		LaunchAuthority(FD listener, std::unique_ptr<const SupervisorSelection> selection)
 			: _selection(std::move(selection)), _listener(std::move(listener)) {}
@@ -117,7 +117,7 @@ public:
 			if (int error = _attempt->requester.status()) return error;
 			if (Clock::now() >= _attempt->deadline) return -ETIMEDOUT;
 			peer = _attempt->requester;
-			deadline = _attempt->deadline;
+			deadline = _attempt->enrollmentDeadline;
 			return 0;
 		}
 		// Only a prepared initial launch with no child can be withdrawn
@@ -148,7 +148,7 @@ public:
 			void discard() { retained = {}; }
 			// The trusted launch producer consumes this once, after its
 			// independent checks. Revalidate the original pins and budget.
-			int begin();
+			int begin(Clock::time_point dispatchLimit = Clock::time_point::max());
 		};
 		// Start the enrollment budget when the request is retained. Waiting for
 		// the caller or descendant pins must not extend it.
