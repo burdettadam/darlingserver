@@ -89,7 +89,7 @@ int prepareInitialImage(const ProtectedGenerationSelection& selected, FD& output
 		"payloads.manifest", envelope.payloads, bytes)) return error;
 	Hash declarations{};
 	std::vector<InstallationDeclarations::PayloadDigest> files;
-	if (int error = InstallationDeclarations::parsePayloadManifest(bytes, declarations, files)) return error;
+	if (int error = readPayloadManifest(bytes, declarations, files)) return error;
 	if (declarations != envelope.declarations) return -ESTALE;
 	auto initial = [](const auto& entry) { return entry.path == "usr/libexec/darling/vchroot"; };
 	auto entry = std::find_if(manifest.entries.begin(), manifest.entries.end(), initial);

@@ -1,5 +1,5 @@
 // Pure installation declaration and payload schema validation.
-// Included by guest-metadata.cpp inside DarlingServer::Filesystem.
+// Shared by the filesystem and the standalone supervisor verifier.
 namespace {
 using Declaration = GuestMetadataDeclaration;
 using MetadataParsing::decodeDigest;
@@ -98,67 +98,17 @@ public:
 	}
 };
 
-}
-
-int InstallationDeclarations::parse(std::string_view bytes, std::string& component, std::vector<Declaration>& output) {
-	if (bytes.size() > maxBytes) return -E2BIG;
-	try {
-		std::string name;
-		std::vector<Declaration> entries;
-		int error = Parser(bytes).parse(name, entries);
-		if (error < 0) return error;
-		component = std::move(name);
-		output = std::move(entries);
-		return 0;
-	} catch (const std::bad_alloc&) { return -ENOMEM; }
-}
-
-int InstallationDeclarations::parseManifest(std::string_view bytes, std::vector<CatalogDigest>& output) {
-	constexpr std::string_view header = "darling-guest-metadata-generation 1\n";
-	if (bytes.size() > maxManifestBytes) return -E2BIG;
-	if (bytes.substr(0, header.size()) != header) return -EINVAL;
-	try {
-		std::vector<CatalogDigest> entries;
-		for (size_t at = header.size(); at < bytes.size();) {
-			if (entries.size() == maxCatalogs) return -E2BIG;
-			size_t end = bytes.find('\n', at);
-			if (end == std::string_view::npos) return -EINVAL;
-			auto line = bytes.substr(at, end - at);
-			if (line.size() < 71 || line[64] != ' ') return -EINVAL;
-			CatalogDigest entry;
-			for (size_t index = 0; index < entry.digest.size(); ++index) {
-				unsigned value = 0;
-				for (unsigned half = 0; half < 2; ++half) {
-					char c = line[index * 2 + half];
-					if (c >= '0' && c <= '9') value = value * 16 + (c - '0');
-					else if (c >= 'a' && c <= 'f') value = value * 16 + (c - 'a') + 10;
-					else return -EINVAL;
-				}
-				entry.digest[index] = value;
-			}
-			entry.filename = std::string(line.substr(65));
-			if (entry.filename.size() <= 5 || entry.filename.compare(entry.filename.size() - 5, 5, ".json") ||
-				!componentValid(entry.filename.substr(0, entry.filename.size() - 5))) return -EINVAL;
-			if (!entries.empty() && !(entries.back().filename < entry.filename)) return -EINVAL;
-			entries.push_back(std::move(entry));
-			at = end + 1;
-		}
-		if (entries.empty()) return -EINVAL;
-		output = std::move(entries);
-		return 0;
-	} catch (const std::bad_alloc&) { return -ENOMEM; }
-}
-
-int InstallationDeclarations::parsePayloadManifest(std::string_view bytes, DeclarationGeneration& declarations,
-	std::vector<PayloadDigest>& output) {
-	if (bytes.size() > maxPayloadManifestBytes) return -E2BIG;
+int readPayloadManifest(std::string_view bytes, DeclarationGeneration& declarations,
+	std::vector<InstallationDeclarations::PayloadDigest>& output) {
+	if (bytes.size() > InstallationDeclarations::maxPayloadManifestBytes) return -E2BIG;
 	try {
 		DeclarationGeneration generation{};
-		std::vector<PayloadDigest> entries;
+		std::vector<InstallationDeclarations::PayloadDigest> entries;
 		int error = Parser(bytes).parsePayload(generation, entries);
 		if (error < 0) return error;
 		declarations = generation;
 		output = std::move(entries);
 		return 0;
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
+}
 }
