@@ -9,18 +9,35 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <sched.h>
+#include <linux/sched.h>
 #include <signal.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 namespace DarlingServer::NativeChild {
 enum class PidNamespace { Inherit, New };
+enum class SignalHandlers { Inherit, Clear };
 
 // Single-threaded native startup only. Raw clone does not run atfork
 // handlers. The parent owns both reaping and the kernel-issued handle.
 // A handle establishes lifetime, never authorization for enrollment.
-inline pid_t create(PidNamespace scope, int& pin) noexcept {
+inline pid_t create(PidNamespace scope, int& pin, SignalHandlers handlers = SignalHandlers::Inherit) noexcept {
 	pin = -1;
+	if (handlers == SignalHandlers::Clear) {
+#if defined(SYS_clone3) && defined(CLONE_CLEAR_SIGHAND) && defined(CLONE_PIDFD)
+		// No inherited caught handler may run before the child's first
+		// role transition. Never retry this request with legacy clone.
+		struct clone_args args{};
+		args.flags = CLONE_PIDFD | CLONE_CLEAR_SIGHAND | (scope == PidNamespace::New ? CLONE_NEWPID : 0);
+		args.pidfd = reinterpret_cast<uintptr_t>(&pin);
+		args.exit_signal = SIGCHLD;
+		const pid_t pid = syscall(SYS_clone3, &args, sizeof(args));
+		return pid < 0 ? -errno : pid;
+#else
+		return -ENOSYS;
+#endif
+	}
+	if (handlers != SignalHandlers::Inherit) return -EINVAL;
 #if defined(SYS_clone) && defined(CLONE_PIDFD)
 	const int flags = CLONE_PIDFD | SIGCHLD | (scope == PidNamespace::New ? CLONE_NEWPID : 0);
 	const pid_t pid = syscall(SYS_clone, flags, nullptr, &pin, nullptr, 0);

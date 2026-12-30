@@ -605,13 +605,28 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	// the direct child. No listener, process ID or client input releases it.
 	NativeChild::Gate gate;
 	FD lifetime;
+#ifdef DSERVER_OBSERVED_APPARMOR
+	// Prepare the cancellation predicate before a live child needs reaping.
+	NativeWorkContext ready;
+	int waitError = 0;
+	try {
+		ready = NativeWorkContext([&]() noexcept {
+			waitError = checkpoint();
+			return waitError != 0;
+		})
+			.withDeadline(_attempt->deadline);
+	} catch (const std::bad_alloc&) { _attempt.reset(); return -ENOMEM; }
+	if (prctl(PR_GET_DUMPABLE) != 0) { _attempt.reset(); return -EPERM; }
+	const pid_t child = gate.create(lifetime, NativeChild::SignalHandlers::Clear);
+#else
 	const pid_t child = gate.create(lifetime);
+#endif
 	if (child < 0) { _attempt.reset(); return child; }
 	if (!child) {
 #ifdef DSERVER_OBSERVED_APPARMOR
 		// Drop the supervisor-only role before caller setup or NSS. The
 		// server and its loader must be born under the runtime restrictions.
-		if (ObservedAppArmor::stackRole(false)) _exit(125);
+		if (prctl(PR_GET_DUMPABLE) != 0 || ObservedAppArmor::stackRole(false)) _exit(125);
 #endif
 		_listener = {};
 		_selection.reset();
@@ -622,11 +637,29 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 			std::move(serverReport), std::move(childReport),
 			std::move(_attempt->memory->identity)};
 		_attempt.reset();
+#ifdef DSERVER_OBSERVED_APPARMOR
+		gate.announceReady();
+#endif
 		gate.awaitRelease();
 		delivery = std::move(prepared);
 		return 0;
 	}
 	int error = retainCallerPin(child, lifetime);
+#ifdef DSERVER_OBSERVED_APPARMOR
+	auto checkCaller = [&]() noexcept -> int {
+		if (int status = ObservedAppArmor::checkRole(child, ObservedAppArmor::runtimeLabel)) return status;
+		if (int status = ExecNativeObservers::inspect(_attempt->caller->lifetime.fd(), child, getpid())) return status;
+		return checkpoint();
+	};
+	if (!error) error = gate.awaitReady([&](int fd) {
+		const auto outcome = SupervisorTransport::waitCapture(ready, fd,
+			_attempt->caller->lifetime.fd(), -1, POLLIN);
+		return waitError ? waitError : serviceStatus(outcome);
+	});
+	if (!error) error = checkCaller();
+#else
+	const auto& checkCaller = checkpoint;
+#endif
 	if (!error && watch) {
 		error = watch->attach(*this);
 		if (error > 0) error = -EPROTO;
@@ -639,7 +672,7 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 		error = checkpoint();
 		if (!error) error = sendSupervisorPacket(_attempt->requester.channel(), &Request::enrollmentPending, 1);
 	}
-	if (!error) error = gate.release(checkpoint);
+	if (!error) error = gate.release(checkCaller);
 	if (!error) {
 		// Both limits were fixed at request retention. Never start a new
 		// budget here, even when policy work consumed most of the window.

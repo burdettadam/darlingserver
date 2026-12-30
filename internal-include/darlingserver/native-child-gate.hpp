@@ -57,14 +57,14 @@ class Gate final {
 	FD reader, writer;
 	bool attempted = false;
 public:
-	pid_t create(FD& lifetime) {
+	pid_t create(FD& lifetime, SignalHandlers handlers = SignalHandlers::Inherit) {
 		if (attempted || reader.fd() >= 0 || writer.fd() >= 0 || lifetime.fd() >= 0) return -EBUSY;
 		int ends[2];
 		if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends)) return -errno;
 		reader = FD(ends[0]);
 		writer = FD(ends[1]);
 		int pin = -1;
-		const pid_t child = NativeChild::create(PidNamespace::Inherit, pin);
+		const pid_t child = NativeChild::create(PidNamespace::Inherit, pin, handlers);
 		if (!child) writer = {};
 		else {
 			reader = {};
@@ -72,6 +72,27 @@ public:
 			else writer = {};
 		}
 		return child;
+	}
+
+	// Optional reverse direction on the private gate. Readiness only
+	// synchronizes inspection. It never proves the child's role.
+	void announceReady() {
+		ssize_t count;
+		do { count = send(reader.fd(), "R", 1, MSG_NOSIGNAL); } while (count < 0 && errno == EINTR);
+		if (count != 1) _exit(125);
+	}
+
+	template<class Wait>
+	int awaitReady(Wait wait) {
+		if (attempted || writer.fd() < 0) return -EBADF;
+		for (;;) {
+			if (int error = wait(writer.fd())) return error;
+			char marker;
+			const auto count = recv(writer.fd(), &marker, 1, MSG_DONTWAIT);
+			if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+			if (count < 0) return -errno;
+			return count == 1 && marker == 'R' ? 0 : -EPROTO;
+		}
 	}
 
 	void awaitRelease() {

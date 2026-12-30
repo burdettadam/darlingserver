@@ -77,12 +77,13 @@ public:
 #ifdef DSERVER_OBSERVED_APPARMOR
 		if (int error = ObservedAppArmor::checkRole(getpid(), ObservedAppArmor::supervisorLabel)) return error;
 #endif
+		if (prctl(PR_SET_DUMPABLE, 0)) return -errno;
 		auto* entry = getpwnam(account);
 		if (!entry || !entry->pw_name || strcmp(entry->pw_name, account) ||
 				!StartupComposefsSelection::validInvokingIds(entry->pw_uid, entry->pw_gid)) return -EINVAL;
 		uid = entry->pw_uid;
 		gid = entry->pw_gid;
-		if (prctl(PR_SET_CHILD_SUBREAPER, 1) || prctl(PR_SET_DUMPABLE, 0) ||
+		if (prctl(PR_SET_CHILD_SUBREAPER, 1) ||
 				unshare(CLONE_NEWNS) || mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr)) return -errno;
 		if (int error = openState(state)) return error;
 		gid_t group;

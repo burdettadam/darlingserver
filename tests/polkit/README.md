@@ -264,6 +264,13 @@ the setting at its policy checkpoints and never changes it. In a separate
 VM with default scope 0 or 1, expect refusal before prefix creation, no
 ownership records and an empty service cgroup.
 
+The qualification caller requires Linux `clone3` with `CLONE_PIDFD` and
+`CLONE_CLEAR_SIGHAND`. An unsupported or filtered call fails closed. The
+caller inherits the supervisor label until it stacks the runtime role.
+It cannot run a caught signal handler inherited from the supervisor.
+The parent waits on the private gate under the original deadline and
+checks the caller's role and creation pidfd before release.
+
 The direct caller stacks the runtime role before group lookup and server
 creation. The server and loader inherit it. The CLI adds the client role
 before dropping IDs. The runtime role denies tracing but preserves the
