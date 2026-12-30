@@ -14,6 +14,8 @@
 #include <vector>
 
 namespace DarlingServer::NativeProcessIdentity {
+// Allow the complete supplementary group list and room to observe EOF.
+inline constexpr size_t statusCapacity = 1024 * 1024 + 1;
 // Shared with protected startup. Inputs are independent launch selections,
 // never values adopted from the observed process or an incoming request.
 inline int statusNumbers(std::string_view text, std::vector<uint64_t>& output, int base) {

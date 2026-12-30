@@ -154,6 +154,10 @@ public:
 		struct CallerDelivery {
 			FD executable, initialImage;
 			BirthReport server, child;
+			std::optional<NativeExecGenerationObserver::CaptureIdentity> profile = std::nullopt;
+			// Single-use after the host establishes the selected ordinary IDs.
+			// Does not set credentials, install a guest image or grant enrollment.
+			int execOrdinaryOwner(int stateDirectory) &&;
 			int recoverReports(FD first, FD second);
 			explicit operator bool() const { return executable.fd() >= 0 || initialImage.fd() >= 0 ||
 				server.channel.fd() >= 0 || child.channel.fd() >= 0; }

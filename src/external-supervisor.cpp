@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/external-supervisor.hpp>
 #include <darlingserver/startup-readiness.hpp>
+#include <darlingserver/supervisor-record.hpp>
+#include <linux/close_range.h>
 #include <algorithm>
 #include <cstdio>
 #include <darlingserver/native-startup-children.hpp>
@@ -471,7 +473,8 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 		// NativeChild uses a private descriptor table. Move this child's
 		// copies out before closing all remaining per-attempt resources.
 		CallerDelivery prepared{std::move(_attempt->callerImage),
-			std::move(_attempt->memory->verifiedInitialImage), std::move(serverReport), std::move(childReport)};
+			std::move(_attempt->memory->verifiedInitialImage), std::move(serverReport), std::move(childReport),
+			std::move(_attempt->memory->identity)};
 		_attempt.reset();
 		gate.awaitRelease();
 		delivery = std::move(prepared);
@@ -512,6 +515,46 @@ int ExternalSupervisor::LaunchAuthority::copyCallerLifetime(FD& output) const {
 	if (!_attempt || !_attempt->caller) return -ENODATA;
 	return copyLaunchDescriptor(_attempt->caller->lifetime, output);
 }
+
+int ExternalSupervisor::LaunchAuthority::CallerDelivery::execOrdinaryOwner(int stateDirectory) && try {
+	CallerDelivery launch = std::move(*this);
+	if (!launch.profile || !launch.executable || !launch.initialImage) return -ENODATA;
+	const auto& expected = *launch.profile;
+	const pid_t service = getppid();
+	if (service <= 1 || prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return -EPERM;
+	FD self(open("/proc/self", O_PATH | O_DIRECTORY | O_CLOEXEC));
+	if (!self) return -errno;
+	if (int error = NativeProcessIdentity::matchUserNamespace(self.fd(), expected.userNamespace.fd()))
+		return error;
+	constexpr auto capacity = NativeProcessIdentity::statusCapacity;
+	std::unique_ptr<char[]> buffer(new char[capacity]);
+	std::string_view status;
+	if (int error = NativeProc::readRecord("status", buffer.get(), capacity, status, self.fd())) return error;
+	if (int error = NativeProcessIdentity::credentials(status, expected.uid, expected.gid, expected.groups))
+		return error;
+	struct stat cli{};
+	if (fstat(launch.executable.fd(), &cli)) return -errno;
+	if (cli.st_mode & (S_ISUID | S_ISGID)) return -EPERM;
+	if (fchdir(stateDirectory)) return -errno;
+	std::string state;
+	if (!SupervisorRecord::ordinaryDirectory(state)) return -EPERM;
+	// Carry only the report endpoints into the native owner. The service
+	// retains the selected image independently for the enrollment check.
+	if (syscall(SYS_close_range, 3U, ~0U, CLOSE_RANGE_CLOEXEC)) return -errno;
+	FD first, second;
+	if (int error = launch.server.passToExec(service, first)) return error;
+	if (int error = launch.child.passToExec(service, second)) return error;
+	if (int error = SupervisorTransport::channelPairStatus(first.fd(), second.fd(), {service, 0, 0}))
+		return error;
+	auto a = std::to_string(first.fd()), b = std::to_string(second.fd());
+	std::string directory = "STATE_DIRECTORY=" + state;
+	char name[] = "darling", mode[] = "--supervised-start";
+	char* arguments[]{name, mode, a.data(), b.data(), nullptr};
+	char* environment[]{directory.data(), nullptr};
+	if (getppid() != service) return -ESTALE;
+	execveat(launch.executable.fd(), "", arguments, environment, AT_EMPTY_PATH);
+	return -errno;
+} catch (const std::bad_alloc&) { return -ENOMEM; }
 
 // Only the directly launched CLI receives both channels. Check both
 // against its live parent and reject aliases before publishing either.

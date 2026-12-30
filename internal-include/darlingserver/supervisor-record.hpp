@@ -57,21 +57,25 @@ inline int pinServer(FD& file, struct stat& info) {
 
 // The caller separately authenticates its parent. This only verifies
 // the unprivileged native identity and the manager-owned state contract.
-inline bool ordinaryState(std::string& directory) {
+inline bool ordinaryDirectory(std::string& directory) {
 	if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return false;
 	uid_t real, effective, saved;
 	gid_t group, primary, previous;
 	if (getresuid(&real, &effective, &saved) || !real || real != effective || real != saved ||
 		getresgid(&group, &primary, &previous) || !group || group != primary || group != previous)
 		return false;
-	const char* state = getenv("STATE_DIRECTORY");
 	char cwd[PATH_MAX];
 	struct stat info{};
-	if (!state || !getcwd(cwd, sizeof(cwd)) || strcmp(cwd, state) ||
+	if (!getcwd(cwd, sizeof(cwd)) ||
 		strncmp(cwd, "/var/lib/", 9) || strchr(cwd, ':') || stat(".", &info) ||
 		info.st_uid != real || info.st_gid != group || (info.st_mode & 07777) != 0700) return false;
 	directory = cwd;
 	return true;
+}
+
+inline bool ordinaryState(std::string& directory) {
+	const char* state = getenv("STATE_DIRECTORY");
+	return state && ordinaryDirectory(directory) && directory == state;
 }
 
 inline int pinCaller(FD& file, struct stat& info) {

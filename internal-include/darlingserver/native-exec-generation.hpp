@@ -399,7 +399,7 @@ public:
             const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(5));
             auto profileStatus = [&]() {
                 if (!_captureIdentity) return imageStatus(expectedImage);
-                constexpr size_t capacity = 1024 * 1024 + 1;
+                constexpr size_t capacity = NativeProcessIdentity::statusCapacity;
                 std::unique_ptr<char[]> buffer(new char[capacity]);
                 FD directory;
                 return captureDirectory(expectedImage, buffer.get(), capacity, directory);
@@ -499,7 +499,7 @@ public:
         try {
             if (auto error = context.checkpoint(); !error.succeeded()) return fail(error);
             if (_captureIdentity) {
-                constexpr size_t capacity = 1024 * 1024 + 1;
+                constexpr size_t capacity = NativeProcessIdentity::statusCapacity;
                 std::unique_ptr<char[]> buffer(new char[capacity]);
                 FD directory;
                 if (int error = captureDirectory(expectedImage, buffer.get(), capacity, directory)) return fail({error});
@@ -534,7 +534,7 @@ public:
             if (int error = matchProcRoots(recorded.procRoot.fd(), selected.procRoot.fd())) return error;
         }
         try {
-            constexpr size_t capacity = 1024 * 1024 + 1;
+            constexpr size_t capacity = NativeProcessIdentity::statusCapacity;
             std::unique_ptr<char[]> buffer(new char[capacity]);
             FD directory;
             return captureDirectory(launch.loader, buffer.get(), capacity, directory);
@@ -564,7 +564,7 @@ public:
             const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
             if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
             if (int error = NativeImageMemory::nonforcingPolicy()) return fail({error});
-            constexpr size_t capacity = 1024 * 1024 + 1;
+            constexpr size_t capacity = NativeProcessIdentity::statusCapacity;
             std::unique_ptr<char[]> buffer(new char[capacity]);
             FD directory;
             if (int error = captureDirectory(expectedImage, buffer.get(), capacity, directory)) return fail({error});
