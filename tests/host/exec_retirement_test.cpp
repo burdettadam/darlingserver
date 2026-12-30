@@ -59,11 +59,13 @@ struct Domain : BlockingCancellationDomain {
 	int cancellations = 0;
 	void requestCancellation(BlockingCancellationReason) { ++cancellations; }
 };
+static std::function<void()> duringVerification;
 struct ExecStandardPlan {
 	Lock* owner;
 	int error = 0;
 	int verifySourceFlags() const {
 		REQUIRE(!owner->held);
+		if (duringVerification) duringVerification();
 		return error;
 	}
 };
@@ -308,6 +310,15 @@ static void publicationExclusion() {
 	REQUIRE(!p.task.applied && !p.task.publications && !p.retired && !p.notifications);
 	REQUIRE(p._execReplacementReady && p._activeSelectedExec == prepared && !domain->cancellations);
 	prepared->standardConfirmation = std::make_shared<ExecStandardConfirmation>();
+	// A replacement task can have identical credentials. The verification
+	// belongs to the original task even across an unlocked source check.
+	Task replacement{&p._rwlock};
+	duringVerification = [&] { p._dtapeTask = &replacement; };
+	REQUIRE(p.completeExecReplacement(7, 3) == -ESTALE);
+	duringVerification = {};
+	REQUIRE(!replacement.applied && !replacement.publications && !replacement.refs);
+	REQUIRE(!p.task.refs && !p.task.applied && !p.notifications && !p.retired);
+	p._dtapeTask = &p.task;
 	p.task.busy = true;
 	REQUIRE(p.completeExecReplacement(7, 3) == -EAGAIN);
 	REQUIRE(domain->tryEnroll() == BlockingWorkAdmission::Accepted);

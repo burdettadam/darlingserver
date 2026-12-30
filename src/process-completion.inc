@@ -21,8 +21,10 @@
 int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt) {
 	std::unique_ptr<Filesystem::ProcessState::RetiredEntries> retiredFilesystem;
 	ExecTransaction<Filesystem::ProcessState, PreparedExec, ExecStandardPlan> transaction;
+	// Keep the task alive across unlocked verification and lock retries.
+	// Matching credentials cannot identify the task that was admitted.
+	std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)> task(nullptr, dtape_task_release);
 	for (;;) {
-		std::unique_ptr<dtape_task_t, decltype(&dtape_task_release)> task(nullptr, dtape_task_release);
 		std::shared_ptr<const Filesystem::ReadableObject> retiredImage;
 		std::shared_ptr<PreparedExec> retiredSelected;
 		{
@@ -44,6 +46,11 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 			if (selected) {
 				if (int error = _execCompletionStatusLocked(attempt)) return error;
 			}
+			if (task && task.get() != _dtapeTask) return -ESTALE;
+			if (!task) {
+				dtape_task_retain(_dtapeTask);
+				task.reset(_dtapeTask);
+			}
 			if (transaction.needsVerification()) {
 				const bool retireFilesystem = bool(_developmentFilesystem);
 				lock.unlock();
@@ -54,8 +61,6 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 				if (int error = transaction.verifySources()) return error;
 				continue; // Revalidate the exact attempt after preparation.
 			}
-			dtape_task_retain(_dtapeTask);
-			task.reset(_dtapeTask);
 			const int error = transaction.commit(task.get(), [&] {
 				return _execCompletionStatusLocked(attempt);
 			}, [&] {

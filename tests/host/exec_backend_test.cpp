@@ -5,6 +5,7 @@
 #include <optional>
 #include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 using namespace DarlingServer;
 const security_token_t KERNEL_SECURITY_TOKEN = {{0, 1}};
 const audit_token_t KERNEL_AUDIT_TOKEN = {{0}};
@@ -17,8 +18,12 @@ extern "C" void dtape_sq_task_tokens_changed(dtape_task_t* task) {
 }
 static void check(bool ok) { if (!ok) std::abort(); }
 
-int main() {
-	struct Metadata { uint32_t uid, gid, mode; };
+struct Metadata { uint32_t uid, gid, mode; };
+
+static void checkTransition(Metadata executable, uint32_t effectiveUid, uint32_t effectiveGid) {
+	notifications = 0;
+	const auto hostUid = geteuid();
+	const auto hostGid = getegid();
 	struct Selection { std::optional<dtape_exec_credential_plan_t> credentialPlan; };
 	dtape_task_t task{};
 	check(pthread_mutex_init(&task.xnu_task.lock, nullptr) == 0);
@@ -63,7 +68,7 @@ int main() {
 	auto session = std::make_shared<int>(1);
 	{
 		ExecCredentialBackend backend(&task);
-		check(backend.prepare(Metadata{31,41,06755}, dtape_exec_credential_policy_trusted_set_id,
+		check(backend.prepare(executable, dtape_exec_credential_policy_trusted_set_id,
 			prepared->credentialPlan.emplace()) == 0);
 	}
 	ExecTransaction<int, Prepared, Plan> tx;
@@ -129,13 +134,22 @@ int main() {
 	refuseChangedOwner(prepared->blockingDomain, std::make_shared<BlockingCancellationDomain>());
 	check(tx.commit(&task, [] { return 0; }, [] {}) == 0 && tx.needsPublication());
 	check(task.credentials.real_uid == 11 && task.credentials.real_gid == 21 &&
-		task.credentials.effective_uid == 31 && task.credentials.saved_uid == 31 &&
-		task.credentials.effective_gid == 41 && task.credentials.saved_gid == 41 && task.credentials_tainted);
-	check(task.xnu_task.sec_token.val[0] == 31 && task.xnu_task.sec_token.val[1] == 41 &&
+		task.credentials.effective_uid == effectiveUid && task.credentials.saved_uid == effectiveUid &&
+		task.credentials.effective_gid == effectiveGid && task.credentials.saved_gid == effectiveGid && task.credentials_tainted);
+	check(task.xnu_task.sec_token.val[0] == effectiveUid && task.xnu_task.sec_token.val[1] == effectiveGid &&
+		task.xnu_task.audit_token.val[1] == effectiveUid && task.xnu_task.audit_token.val[2] == effectiveGid &&
 		task.xnu_task.audit_token.val[3] == 11 && task.xnu_task.audit_token.val[4] == 21);
 	expected = &task;
 	check(tx.publishCredentials(&task) == 0 && notifications == 1);
 	check(tx.publishCredentials(&task) == -ESTALE && notifications == 1);
 	tx.finishPublication();
+	check(geteuid() == hostUid && getegid() == hostGid);
+	expected = nullptr;
 	check(pthread_mutex_destroy(&task.xnu_task.lock) == 0);
+}
+
+int main() {
+	checkTransition({31,41,06755}, 31, 41);
+	// A setuid-only guest image leaves both group IDs with the caller.
+	checkTransition({0,0,04755}, 0, 22);
 }
