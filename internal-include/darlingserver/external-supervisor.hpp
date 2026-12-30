@@ -293,7 +293,7 @@ public:
 	// The launch record selects this mode before the first request. An
 	// observation never retains endpoints beyond its reply. Preservation
 	// pairs Admit and Confirm on one bounded service worker.
-	enum class StandardMode { ObserveOnly, PreserveExisting, RepairClosed };
+	enum class StandardMode { ObserveOnly, PreserveExisting, RepairClosed, IssueAllClosed };
 	// Service-owned, nonblocking lookup of the exact issued descriptions.
 	// Never populate this from the child, its Confirm packet or a new sample.
 	// The owner must discard pending rights on terminal return, including

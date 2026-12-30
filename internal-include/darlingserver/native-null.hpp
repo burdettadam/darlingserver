@@ -22,6 +22,7 @@ class NativeNullFixture;
 // descriptor pins the node for independent per-slot open descriptions.
 class NativeNull final {
 	friend class StartupComposefsChild;
+	friend class ExternalSupervisor;
 	friend class NativeNullFixture;
 	FD _descriptor;
 	const dev_t _device;
@@ -93,6 +94,17 @@ public:
 			return -ESTALE;
 		output = std::move(source);
 		return 0;
+	}
+
+	// A closed standard slot gets the startup access and status flags.
+	// The issuer and recipient may have distinct pins on the same node.
+	int verifyIssuedFlags(int flags) const noexcept {
+		int expected;
+		do { expected = fcntl(_descriptor.fd(), F_GETFL); } while (expected < 0 && errno == EINTR);
+		if (expected < 0) return -errno;
+		// The startup pin opens /dev/null with O_NOFOLLOW. The issued
+		// description follows the pinned procfs link and lacks only this bit.
+		return flags == (expected & ~O_NOFOLLOW) ? 0 : -ESTALE;
 	}
 
 	// This establishes the same pinned null-device node and issued access.

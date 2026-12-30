@@ -61,13 +61,16 @@ private:
 		if (mode == Mode::PreserveExisting && nullDevice) return -EINVAL;
 		if (!standards || !supervisor || !lifetime || (mode == Mode::RepairClosed && !nullDevice))
 			return -EPROTO;
+		const bool issuedClosed = supervisor->_closedSources[0].fd() >= 0;
+		if (issuedClosed && (mode != Mode::RepairClosed || supervisor->slots() != SupervisorStandardObservation::Slots{}))
+			return -ESTALE;
 		uint32_t repairMask = 0;
 		std::array<Filesystem::ExecStandardDescriptors::NativeObservation, 3> repairs{};
 		NativeStandardSnapshot originals;
 		for (size_t index = 0; mode == Mode::RepairClosed && index < sources.size(); ++index) {
 			if (sources[index].fd() >= 0) {
-				// Admit classification happens after this blocking work. Only
-				// use the immutable Bind owner to create new stream endpoints.
+				if (issuedClosed) return -ESTALE;
+				// Only use the immutable Bind owner to create new stream endpoints.
 				if (!bound || !bound->captured()) return -ESTALE;
 				const auto& slot = bound->slots()[index];
 				if (int error = originals.record(index, std::move(sources[index]))) return error;
@@ -111,7 +114,19 @@ private:
 				repairs[index].statusFlags = issued;
 				continue;
 			}
-			if (int error = nullDevice->duplicate(sources[index])) return error;
+			if (issuedClosed) {
+				const int fd = supervisor->_closedSources[index].fd();
+				if (fd < 3) return -ESTALE;
+				for (size_t prior = 0; prior < index; ++prior) {
+					int alias = dserver_native_standard_verify_alias(sources[prior].fd(), fd);
+					if (!alias) return -ESTALE;
+					if (alias != -ESTALE) return alias;
+				}
+				int copy;
+				do { copy = fcntl(fd, F_DUPFD_CLOEXEC, 3); } while (copy < 0 && errno == EINTR);
+				if (copy < 0) return -errno;
+				sources[index] = FD(copy);
+			} else if (int error = nullDevice->duplicate(sources[index])) return error;
 			struct stat metadata{};
 			int result;
 			do { result = fstat(sources[index].fd(), &metadata); } while (result < 0 && errno == EINTR);
@@ -120,6 +135,7 @@ private:
 			if (result < 0) return result;
 			if (!nullDevice->matches(metadata.st_dev, metadata.st_ino, metadata.st_mode,
 				metadata.st_rdev, result)) return -ESTALE;
+			if (int error = nullDevice->verifyIssuedFlags(result)) return error;
 			auto& repaired = repairs[index];
 			repaired.open = true;
 			// The private reply reference has CLOEXEC; installation into the

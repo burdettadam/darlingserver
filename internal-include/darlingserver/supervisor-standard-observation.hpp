@@ -24,6 +24,7 @@ class ReplacementImageMemoryCapture;
 // observer reset, or a credential transition.
 class SupervisorStandardObservation final {
 	friend class ReplacementImageMemoryCapture;
+	friend class ExecStandardPlan;
 public:
 	using Binding = SupervisorStandardProtocol::Binding;
 	using Slot = SupervisorStandardProtocol::Slot;
@@ -46,11 +47,13 @@ private:
 	const std::shared_ptr<ReplacementImageMemoryCapture> _capture;
 	const std::shared_ptr<const RetainedImageMemory> _image;
 	const FD _supervisorLifetime;
+	const std::array<FD, 3> _closedSources;
 	SupervisorStandardObservation(const Binding& binding, Slots slots,
 		std::shared_ptr<ReplacementImageMemoryCapture> capture,
-		std::shared_ptr<const RetainedImageMemory> image, FD supervisorLifetime):
+		std::shared_ptr<const RetainedImageMemory> image, FD supervisorLifetime,
+		std::array<FD, 3> closedSources = {}):
 		_binding(binding), _slots(std::move(slots)), _capture(std::move(capture)), _image(std::move(image)),
-		_supervisorLifetime(std::move(supervisorLifetime)) {}
+		_supervisorLifetime(std::move(supervisorLifetime)), _closedSources(std::move(closedSources)) {}
 };
 }
 #endif

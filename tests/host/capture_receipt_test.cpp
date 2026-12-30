@@ -58,18 +58,35 @@ public:
 		auto lifetime = std::make_shared<FD>(pin(getpid()));
 		using Protocol = SupervisorStandardProtocol;
 		const Protocol::Binding admit{3, getpid(), 17, 2, 2, dserver_exec_startup_admit, 0};
+		const bool closedIssue = scenario >= 4;
+		std::shared_ptr<const NativeNull> startup;
+		std::array<FD, 3> originals;
+		if (closedIssue) {
+			check(!NativeNullFixture::capture(startup));
+			for (auto& slot : originals) check(!startup->duplicate(slot));
+			if (scenario == 6) check(!fcntl(originals[2].fd(), F_SETFL, O_NONBLOCK));
+		}
 		std::thread observer([&] {
 			pollfd wait{service.fd(), POLLIN, 0}; check(poll(&wait, 1, 2000) == 1);
 			Protocol::Request request{}, expected{}; Protocol::Response response{}; FD first, second;
 			check(!receiveSupervisorPacket(service.fd(), peer, &request, sizeof(request), 0, first, second));
 			check(!Protocol::encode(admit, expected) && !memcmp(&request, &expected, sizeof(request)));
 			check(!Protocol::encodeResponse(admit, {}, response));
-			check(!sendSupervisorPacket(service.fd(), &response, sizeof(response)));
+			if (closedIssue) {
+				const int rights[] = {originals[0].fd(), originals[1].fd(), originals[scenario == 5 ? 1 : 2].fd()};
+				check(!sendSupervisorPacket3(service.fd(), &response, sizeof(response), rights, 3));
+			} else check(!sendSupervisorPacket(service.fd(), &response, sizeof(response)));
 		});
 		std::shared_ptr<const SupervisorStandardObservation> observation;
-		check(owner->observeStandards({}, admit, image, lifetime->fd(), observation).succeeded());
+		check(owner->observeStandards({}, admit, image, lifetime->fd(), observation, closedIssue).succeeded());
 		observer.join();
-		if (scenario == 3) {
+		if (closedIssue) {
+			std::shared_ptr<const SupervisorStandardObservation> repeat;
+			check(owner->observeStandards({}, admit, image, lifetime->fd(), repeat).error == -ESTALE);
+			check(owner->observeStandards({}, admit, image, lifetime->fd(), repeat, true).succeeded() &&
+				repeat == observation);
+		}
+		if (scenario >= 3) {
 			// The observer returned three closed slots. Supply the matching
 			// guest classifications, then use the real plan and sender.
 			auto session = std::make_shared<Filesystem::ProcessState>();
@@ -85,8 +102,13 @@ public:
 			std::shared_ptr<const NativeNull> nullDevice;
 			check(!NativeNullFixture::capture(nullDevice));
 			std::shared_ptr<const ExecStandardPlan> repair;
-			check(!ExecStandardPlan::prepare(ExecStandardPlan::Mode::RepairClosed, table,
-				observation, lifetime, nullDevice, {}, repair, &bound));
+			int prepared = ExecStandardPlan::prepare(ExecStandardPlan::Mode::RepairClosed, table,
+				observation, lifetime, nullDevice, {}, repair, &bound);
+			if (scenario == 5 || scenario == 6) {
+				check(prepared == -ESTALE && !repair);
+				return;
+			}
+			check(!prepared);
 			std::array<FD, 3> copies;
 			check(!repair->issueRepair(bound, nullDevice, copies));
 			std::thread receiver([&] {
@@ -96,6 +118,7 @@ public:
 				check(!receiveSupervisorPacket3(service.fd(), peer, &request, sizeof(request), 3, received));
 				check(!SupervisorIssuedStandards::validateRepair(request, admit));
 				check(!repair->verifyAliases(received));
+				if (closedIssue) check(!NativeStandardSnapshot::compareAliases(originals, received));
 				check(!sendSupervisorPacket(service.fd(), &request, sizeof(request)));
 			});
 			auto issue = [&] {
@@ -288,7 +311,7 @@ public:
 int main() {
 	using namespace DarlingServer;
 	alarm(10);
-	for (unsigned scenario = 0; scenario < 4; ++scenario) Process::issuedStandards(scenario);
+	for (unsigned scenario = 0; scenario < 7; ++scenario) Process::issuedStandards(scenario);
 	Process::forkChannels();
 	Process::exercise<InitialImageMemoryCapture>({1, getpid(), 17, 0});
 	Process::exercise<ReplacementImageMemoryCapture>({2, getpid(), 17, 2});

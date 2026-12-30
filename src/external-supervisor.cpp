@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/external-supervisor.hpp>
+#include <darlingserver/native-null.hpp>
 #include <darlingserver/startup-readiness.hpp>
 #include <darlingserver/supervisor-record.hpp>
 #include <linux/close_range.h>
@@ -1068,18 +1069,23 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 	if (owned && (!_memoryLaunch || !_memoryObserverSession || _memoryObserverSession != observer->_session))
 		return retire(-ESTALE);
 	if (!owned && _memoryLaunch) return retire(-EOPNOTSUPP);
+	bool createdIssue = false;
 	auto refuse = [&](int error) {
+		if (createdIssue) authority->discard();
 		if (owned) observer->beginRetirement();
 		return retire(error);
 	};
 	if (_replacement.fd() < 0) return owned ? refuse(-ENOTCONN) : -ENOTCONN;
-	const bool repair = mode == StandardMode::RepairClosed;
+	const bool issueClosed = mode == StandardMode::IssueAllClosed;
+	const bool repair = issueClosed || mode == StandardMode::RepairClosed;
 	const bool escrow = _memoryLaunch && _memoryLaunch->escrowStandardPlans;
 	if (escrow && (!owned || (mode != StandardMode::PreserveExisting && !(repair && heldConfirmation))))
 		return refuse(-EOPNOTSUPP);
 	if (!repair && mode != StandardMode::ObserveOnly && mode != StandardMode::PreserveExisting)
 		return refuse(-EOPNOTSUPP);
 	if (repair != bool(authority)) return refuse(-EINVAL);
+	if (issueClosed && (!escrow || authority->_state != IssuedStandards::State::Empty))
+		return refuse(-EOPNOTSUPP);
 	if (!Protocol::validBinding(admit)) return refuse(-EINVAL);
 	if (admit.phase != dserver_exec_startup_admit) return refuse(-EPROTO);
 	if (admit.nativeProcess != _expected.nativeProcess || admit.imageSequence <= _last.imageSequence ||
@@ -1130,15 +1136,37 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 			} else if (repair) {
 				for (auto flags : sample.descriptions.descriptorFlags) if (flags) return -EOPNOTSUPP;
 			}
+			// No inherited stream can be replaced by this service profile.
+			// Create the descriptions once, while the original Admit is held.
+			const bool issuing = issueClosed && !previous;
+			std::array<int, 3> rights{};
+			if (issuing) {
+				if (sample.slots != Protocol::Slots{}) return -EOPNOTSUPP;
+				std::shared_ptr<const NativeNull> device;
+				if (int error = NativeNull::capture(device)) return error;
+				NativeStandardSnapshot fresh;
+				for (size_t i = 0; i < rights.size(); ++i) {
+					FD endpoint;
+					if (int error = device->duplicate(endpoint)) return error;
+					if (int error = fresh.record(i, std::move(endpoint))) return error;
+					rights[i] = fresh.slots[i].fd();
+				}
+				if (int error = authority->retain(admit, std::move(fresh))) return error;
+				createdIssue = true;
+			}
 			Protocol::Response response{};
 			if (int error = Protocol::encodeResponse(binding, sample.slots, response)) return error;
 			if (int error = sendReply(channel, budget, [&] {
 				StandardSample last;
 				if (int error = inspect(last)) return error;
 				if (int error = sample.compare(last)) return error;
+				if (issuing) if (int error = authority->_descriptions.verifyFlags()) return error;
 				if (int error = parentStatus()) return error;
 				return SupervisorTransport::channelShutdownStatus(channel);
-			}, [&] { return sendSupervisorPacket(channel, &response, sizeof(response)); })) return error;
+			}, [&] {
+				return issuing ? sendSupervisorPacket3(channel, &response, sizeof(response), rights.data(), rights.size()) :
+					sendSupervisorPacket(channel, &response, sizeof(response));
+			})) return error;
 			if (repair && previous) {
 				// Confirm reports a sample. It is not an activation decision.
 				// A private description can still change through a retained

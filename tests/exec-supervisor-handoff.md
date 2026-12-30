@@ -324,5 +324,13 @@ for that attempt and keep the Confirm stop. It checks the received descriptions
 against those aliases and the inherited table on each ACK attempt and again
 before resume. The received rights never supply authority.
 
-The native fixture pre-shares the issued descriptions. Production still needs
-an independent source for those aliases and observer exclusion through commit.
+For an entirely closed table, the service can select `IssueAllClosed` with
+escrow and a held Confirm. The service verifies three closed slots while
+stopped and sends three independently opened null descriptions on Admit.
+The server expects them only on restricted, all-closed escrow Admit. It checks
+its own startup null pin, flags, distinct descriptions and guest inheritance
+before returning aliases through format 7. A mismatched profile fails closed.
+
+The native `repair-issued` case models the guest table. Other repair controls
+pre-share descriptions. Open streams still require independent issuance and
+observer exclusion must hold through credential commit.
