@@ -13,6 +13,9 @@ public:
 	class Gate final {
 		friend class ExecActivation;
 		mutable std::atomic<State> _state{State::Idle};
+	public:
+		const bool requiresRepairStop;
+		explicit Gate(bool supervised = false) : requiresRepairStop(supervised) {}
 	};
 private:
 	std::shared_ptr<const Gate> _gate;

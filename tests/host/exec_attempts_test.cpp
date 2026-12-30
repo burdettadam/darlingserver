@@ -264,6 +264,11 @@ struct Process;
 // boundary explicit when compiling the production replacement body here.
 struct ExecSupervisor {
     ExecActivation::Gate gate;
+    static int bindEscrow(const std::shared_ptr<FD>&, pid_t, uint64_t, uint64_t,
+            const std::shared_ptr<class ReplacementImageMemoryCapture>&,
+            const std::shared_ptr<FD>&, std::shared_ptr<const ExecSupervisor>&) {
+        std::abort(); // This ordinary fixture has no escrow authority.
+    }
     static inline int failure = 0;
     static int capture(const std::shared_ptr<FD>&, pid_t, uint64_t, uint64_t,
             std::shared_ptr<const ExecSupervisor>& output) {
@@ -294,6 +299,7 @@ public:
 };
 class ReplacementImageMemoryCapture {
 public:
+    bool standardPlanEscrowEnabled() const noexcept { return false; }
     const SupervisorMemoryMode _mode = SupervisorMemoryMode::WriteOnly;
     static inline thread_local unsigned calls = 0;
     static inline thread_local std::function<NativeWorkOutcome(const NativeWorkContext&)> duringCapture;

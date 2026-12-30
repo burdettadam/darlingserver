@@ -3,6 +3,8 @@
 #include <darlingserver/utility.hpp>
 #include <darlingserver/exec-activation.hpp>
 #include <darlingserver/native-standard-inspection.hpp>
+#include <darlingserver/retained-image-memory.hpp>
+#include <darlingserver/exec-startup.h>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -17,9 +19,34 @@ class ExecSupervisor final {
 	const pid_t _nativeProcess;
 	const uint64_t _identity, _attempt;
 	NativeStandardSnapshot _original;
+	const std::shared_ptr<ReplacementImageMemoryCapture> _escrow;
+	// The monitor may use a lifetime pipe instead of the exec pidfd.
+	const std::shared_ptr<FD> _lifetime;
 
-	ExecSupervisor(std::shared_ptr<FD> process, pid_t nativeProcess, uint64_t identity, uint64_t attempt):
-		_process(std::move(process)), _nativeProcess(nativeProcess), _identity(identity), _attempt(attempt) {}
+	ExecSupervisor(std::shared_ptr<FD> process, pid_t nativeProcess, uint64_t identity, uint64_t attempt,
+		std::shared_ptr<ReplacementImageMemoryCapture> escrow = {}, std::shared_ptr<FD> lifetime = {}):
+		_process(std::move(process)), _nativeProcess(nativeProcess), _identity(identity), _attempt(attempt),
+		_escrow(std::move(escrow)), _lifetime(std::move(lifetime)), gate(bool(_escrow)) {}
+
+	friend class Process;
+	// Reserve an identity, not a descriptor observation. Only the service
+	// holding the native generation can inspect this child's live table.
+	static int bindEscrow(const std::shared_ptr<FD>& process, pid_t nativeProcess, uint64_t identity,
+		uint64_t attempt, const std::shared_ptr<ReplacementImageMemoryCapture>& escrow, const std::shared_ptr<FD>& lifetime,
+		std::shared_ptr<const ExecSupervisor>& output) {
+		if (output) return -EBUSY;
+		if (!process || nativeProcess <= 0 || !identity || !attempt) return -EINVAL;
+		if (!escrow || !escrow->standardPlanEscrowEnabled() || !escrow->standardObservationEnabled() ||
+			!escrow->standardDispositionEnabled()) return -EOPNOTSUPP;
+		if (!lifetime || processLifetimeStatus(lifetime->fd())) return -ESRCH;
+		int pid;
+		if (int error = ExecNativeObservers::lifetimePid(process->fd(), pid)) return error;
+		if (pid != nativeProcess) return -ESTALE;
+		try {
+			output.reset(new ExecSupervisor(process, nativeProcess, identity, attempt, escrow, lifetime));
+			return 0;
+		} catch (const std::bad_alloc&) { return -ENOMEM; }
+	}
 
 public:
 	ExecActivation::Gate gate;
@@ -43,10 +70,33 @@ public:
 			processLifetimeStatus(_process->fd()) == 0;
 	}
 
+	bool matchesEscrow(const ReplacementImageMemoryCapture& capture,
+		const SupervisorStandardProtocol::Binding& binding, const std::shared_ptr<FD>& lifetime) const noexcept {
+		return _escrow.get() == &capture && binding.nativeProcess == _nativeProcess &&
+			binding.imageSequence == _attempt && matches(_process, binding.processIdentity, binding.attempt) &&
+			lifetime && _lifetime == lifetime && !_lifetime.owner_before(lifetime) &&
+			!lifetime.owner_before(_lifetime) && !processLifetimeStatus(lifetime->fd());
+	}
+
+	// No open alias can be accepted from the caller on this route.
+	// The independently held Admit sample must also show all slots closed.
+	int beforeEscrowIssue(const ReplacementImageMemoryCapture& capture,
+		const SupervisorStandardProtocol::Binding& binding, const std::shared_ptr<FD>& lifetime,
+		const std::shared_ptr<const RetainedImageMemory>& image,
+		const std::shared_ptr<const SupervisorStandardObservation>& observation,
+		const std::array<FD, 3>& received) const noexcept {
+		if (!matchesEscrow(capture, binding, lifetime) || !observation ||
+			binding.phase != dserver_exec_startup_admit || !observation->matches(_escrow, image, binding)) return -ESTALE;
+		if (observation->slots() != SupervisorStandardProtocol::Slots{}) return -EOPNOTSUPP;
+		for (const auto& slot : received) if (slot.fd() >= 0) return -ESTALE;
+		return 0;
+	}
+
 	// Recheck access after the loader's protection step and before any
 	// private rights are issued. Never fall back to the RPC slot labels
 	// when the supervisor lacks permission to inspect the protected child.
 	int beforeIssue(const std::array<FD,3>& received) const noexcept {
+		if (_escrow) return -EOPNOTSUPP;
 		NativeStandardSnapshot current;
 		if (int error = NativeStandardInspection::sample(_process->fd(), current, _nativeProcess)) return error;
 		if (int error = _original.compare(current)) return error;
@@ -59,6 +109,7 @@ public:
 	template<class Plan>
 	int verify(const ExecActivation& activation, const std::shared_ptr<const Plan>& plan) const noexcept {
 		if (!activation.owns(gate)) return -ESTALE;
+		if (_escrow) return -EOPNOTSUPP;
 		NativeStandardSnapshot current;
 		if (int error = NativeStandardInspection::sample(_process->fd(), current, _nativeProcess)) return error;
 		if (plan) return plan->verifyHandoff(_original, current);

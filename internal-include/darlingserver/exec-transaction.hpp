@@ -5,8 +5,10 @@
 #include <darlingserver/exec-publication.hpp>
 #include <darlingserver/native-work.hpp>
 #include <memory>
+#include <type_traits>
 
 namespace DarlingServer {
+class ReplacementImageMemoryCapture;
 // One completion call. Keep the initial route and its owners across every
 // unlocked allocation. Only an ordinary transaction can wait for a task lock.
 template<class Session, class Selection, class Plan>
@@ -22,7 +24,7 @@ class ExecTransaction final {
 	decltype(Selection::executable) _executable;
 	decltype(Selection::image) _image;
 	std::shared_ptr<const ExecPublication> _publication;
-	bool _verified = false;
+	bool _verified = false, _holdingRepair = false;
 	ExecCredentialCommit _credentials;
 	std::shared_ptr<const BlockingCancellationDomain> _imageLifetime;
 	ExecActivation _activation;
@@ -89,8 +91,13 @@ public:
 
 	int verifySources() {
 		if (_route == Route::Unbound || !_credentials.ready() || (!_session && !_plan && !_supervisor)) return -ESTALE;
-		int error = _supervisor ? _supervisor->verify(_activation, _plan) : 0;
-		if (!_supervisor && _plan) error = _plan->verifySourceFlags();
+		// An escrow launch can check its sources here, but only the
+		// authenticated service stop verifies the live installed aliases.
+		int error = 0;
+		if (_supervisor && !_supervisor->gate.requiresRepairStop)
+			error = _supervisor->verify(_activation, _plan);
+		else if (_plan) error = _plan->verifySourceFlags();
+		else if (_supervisor) return -ESTALE;
 		_verified = !error;
 		return error;
 	}
@@ -103,12 +110,19 @@ public:
 		const Binding& admit, const Image& image, const Lifetime& lifetime, CommitAndPublish publish) {
 		if (_route != Route::Selected || !_supervisor || !_plan || !_confirmation ||
 			!_credentials.ready() || needsVerification()) return {-ESTALE};
+		static_assert(std::is_same_v<Capture, ReplacementImageMemoryCapture>);
+		if (_holdingRepair || !_supervisor->matchesEscrow(capture, admit, lifetime) ||
+			!sameOwner(_confirmation->plan, _plan) || !sameOwner(_confirmation->lifetime, lifetime)) return {-ESTALE};
 		typename Capture::RepairScope scope;
-		auto held = capture.exchangeRepairStop(scope, false, context, admit, image, lifetime, _plan);
+		auto held = capture.exchangeRepairStop(scope, false, context, admit, image, lifetime, _plan, _confirmation->supervisor);
 		if (!held.succeeded()) return held;
-		if (int error = publish()) return {error};
+		{
+			struct Reset { bool& held; ~Reset() { held = false; } } reset{_holdingRepair};
+			_holdingRepair = true;
+			if (int error = publish()) return {error};
+		}
 		if (!_credentials.finished()) return {-EPROTO};
-		return capture.exchangeRepairStop(scope, true, context, admit, image, lifetime, _plan);
+		return capture.exchangeRepairStop(scope, true, context, admit, image, lifetime, _plan, _confirmation->supervisor);
 	}
 
 	bool needsVerification() const noexcept { return (_session || _plan || _supervisor) && !_verified; }
@@ -125,6 +139,7 @@ public:
 		if (_route == Route::Unbound || !_credentials.ready() || needsVerification()) return -ESTALE;
 		if (_route == Route::Ordinary) return _credentials.ordinary(task, retire);
 		if (!hasVerifiedOwners()) return -ESTALE;
+		if (_supervisor && _supervisor->gate.requiresRepairStop && !_holdingRepair) return -EPERM;
 		return _credentials.selected(task, _credentialPlan, [&] {
 			if (int error = validate()) return error;
 			if ((_publication || _supervisor) && (!_plan || !_confirmation || !_supervisor))

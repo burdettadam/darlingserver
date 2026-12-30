@@ -135,7 +135,10 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	// Inspect only the kernel handle pinned by this Process at registration.
 	if (publication || (selection && selection->credentialPlan &&
 		selection->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id)) {
-		if (int error = ExecSupervisor::capture(_execPidfd, id(), processIdentity, attempt, observation)) return error;
+		if (selection && memoryCapture && memoryCapture->standardPlanEscrowEnabled()) {
+			if (int error = ExecSupervisor::bindEscrow(_execPidfd, id(), processIdentity, attempt,
+				memoryCapture, memoryLifetime, observation)) return error;
+		} else if (int error = ExecSupervisor::capture(_execPidfd, id(), processIdentity, attempt, observation)) return error;
 	}
 
 	// Acquire the two locks together; other thread operations can consult

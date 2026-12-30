@@ -465,7 +465,8 @@ NativeWorkOutcome ReplacementImageMemoryCapture::escrowStandards(const NativeWor
 NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope& scope, bool published, const NativeWorkContext& context,
 	const SupervisorStandardObservation::Binding& selected,
 	const std::shared_ptr<const RetainedImageMemory>& image, const std::shared_ptr<FD>& lifetime,
-	const std::shared_ptr<const ExecStandardPlan>& plan) {
+	const std::shared_ptr<const ExecStandardPlan>& plan,
+	const std::shared_ptr<const SupervisorStandardObservation>& receipt) {
 	const auto budget = context.withDeadline(Clock::now() + captureTimeout);
 	std::unique_lock lock(_mutex, std::defer_lock);
 	if (auto outcome = budget.lock(lock); !outcome.succeeded()) return outcome;
@@ -483,6 +484,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope&
 		!SupervisorStandardObservation::sameBinding(selected, _issuedPhase.binding) ||
 		!issued || issued != plan || issued.owner_before(plan) || plan.owner_before(issued) ||
 		!self || !image || !admit || !confirm || !lifetime || !admit->matches(self, image, selected) ||
+		confirm != receipt || confirm.owner_before(receipt) || receipt.owner_before(confirm) ||
 		!confirm->matches(self, image, binding) || !plan->matches(plan->standards(), admit, lifetime))
 		return {-ESTALE};
 	if (_issuedPhase.stop != (published ? IssuedPhase::Stop::Held : IssuedPhase::Stop::Ready))

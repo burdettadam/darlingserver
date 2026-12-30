@@ -200,7 +200,8 @@ private:
 	NativeWorkOutcome exchangeRepairStop(RepairScope& scope, bool published, const NativeWorkContext& context,
 		const SupervisorStandardObservation::Binding& selected,
 		const std::shared_ptr<const RetainedImageMemory>& image, const std::shared_ptr<FD>& lifetime,
-		const std::shared_ptr<const ExecStandardPlan>& plan);
+		const std::shared_ptr<const ExecStandardPlan>& plan,
+		const std::shared_ptr<const SupervisorStandardObservation>& receipt);
 public:
 	// Blocking-lane only. A local preflight refusal sends nothing; uncertain
 	// exchanges retire this shared channel for memory and metadata operations.

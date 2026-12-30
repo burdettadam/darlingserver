@@ -312,7 +312,7 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 			};
 			if ((work->error = publicationStatus())) return;
 			if (work->restricted && phase == dserver_exec_startup_admit &&
-				(work->error = work->inspector->beforeIssue(work->standardInputs))) return;
+				!work->inspector->gate.requiresRepairStop && (work->error = work->inspector->beforeIssue(work->standardInputs))) return;
 			work->error = Filesystem::ExecStandardDescriptors::observe(work->standardInputs,
 				work->standardFlags, work->standardObservation);
 			if (work->error || (work->error = publicationStatus())) return;
@@ -356,6 +356,9 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 				work->error = -ESTALE;
 				return;
 			}
+			if (work->restricted && phase == dserver_exec_startup_admit && work->inspector->gate.requiresRepairStop &&
+				(work->error = work->inspector->beforeEscrowIssue(*work->capture, work->supervisorBinding,
+					work->lifetime, work->imageMemory, work->supervisorStandards, work->standardInputs))) return;
 			if (!Filesystem::ExecStandardDescriptors::matchesSupervisor(work->standardObservation,
 					work->supervisorStandards->slots())) {
 				work->error = -ESTALE;
