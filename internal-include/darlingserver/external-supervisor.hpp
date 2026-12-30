@@ -268,6 +268,7 @@ public:
 	int status() const;
 	// Post-launch monitoring only. Never use this to admit a transaction.
 	int runtimeStatus() const;
+	bool awaitingObserver() const noexcept { return _releaseControl.fd() >= 0; }
 	// Serialized by the service. A dedicated listener and an already accepted
 	// connection share one enrollment implementation and bounded wait.
 	int acceptEnrollment(int listener, const NativeWorkContext& context = {});

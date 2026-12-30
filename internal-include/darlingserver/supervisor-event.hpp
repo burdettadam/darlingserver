@@ -153,7 +153,9 @@ public:
 	// Bind the two private birth reports before dispatching the listener.
 	// A queued connection alone must never select a launch. The authority
 	// retains its original request deadline across both operations.
-	Result enrollReported(pid_t& server, pid_t& init) {
+	Result enrollReported(pid_t& server, pid_t& init,
+			std::unique_ptr<NativeExecGenerationObserver>* observer = nullptr) {
+		if (observer && *observer) return {Outcome::Failed, -EBUSY};
 		if (&server == &init) return {Outcome::Failed, -EINVAL};
 		if (completed || destination || owner) return {Outcome::Failed, -EBUSY};
 		if (!source) return {Outcome::Failed, -ENODATA};
@@ -165,6 +167,21 @@ public:
 		if (result.outcome != Outcome::Enrolled) {
 			destination.reset();
 			return result;
+		}
+		// An escrow session cannot leave the event owner with a pending
+		// gate. Attach only after run() checked the unobserved launch.
+		if (destination->awaitingObserver() != (observer != nullptr)) {
+			destination.reset();
+			return {Outcome::Failed, -EPROTO};
+		}
+		if (observer) {
+			if (int error = destination->prepareMemoryObserver(*observer, service)) {
+				// Cleanup has its own deadline. An undrained observer stays
+				// with the worker, which must exit instead of serving a retry.
+				if (*observer && (*observer)->retire().succeeded()) observer->reset();
+				destination.reset();
+				return {Outcome::Failed, error};
+			}
 		}
 		server = launcher;
 		init = child;

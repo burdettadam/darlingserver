@@ -76,9 +76,9 @@ public:
 
 	// Keep the enrolled session local. This does not release an image,
 	// issue credentials or publish a reply to the requester.
-	int enrollCaller() {
+	int enrollCaller(std::unique_ptr<NativeExecGenerationObserver>* observer = nullptr) {
 		pid_t server, init;
-		auto result = enrollment.enrollReported(server, init);
+		auto result = enrollment.enrollReported(server, init, observer);
 		if (result.status < 0) return result.status;
 		return result.outcome == SupervisorEvent::ListenerWatch::Outcome::Enrolled ? 0 : -ESHUTDOWN;
 	}

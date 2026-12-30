@@ -19,6 +19,13 @@
 #include <darlingserver/supervisor-transport.hpp>
 
 namespace DarlingServer {
+namespace {
+int serviceStatus(NativeWorkOutcome result) {
+	if (result.stop == NativeWorkStop::Cancelled) return -ECANCELED;
+	if (result.stop == NativeWorkStop::TimedOut) return -ETIMEDOUT;
+	return result.error;
+}
+}
 static int selectedImageRoot(const std::optional<ExternalSupervisor::MemoryLaunch>& launch) noexcept {
 	return launch && launch->identity.procRoot.fd() >= 0 ? launch->identity.procRoot.fd() : AT_FDCWD;
 }
@@ -134,6 +141,10 @@ int ExternalSupervisor::prepareMemoryObserver(std::unique_ptr<NativeExecGenerati
 	if (int error = status()) return retire(error);
 	if (int error = memorySourceStatus()) return retire(error);
 	try {
+		if (awaitingObserver()) {
+			const auto budget = _releaseRequester.context(context.withDeadline(_releaseDeadline));
+			if (int error = serviceStatus(budget.checkpoint())) return retire(error);
+		}
 		const auto& selected = _memoryLaunch->identity;
 		FD parent(fcntl(_parent.fd(), F_DUPFD_CLOEXEC, 3));
 		if (parent.fd() < 0) return retire(-errno);
@@ -161,6 +172,9 @@ int ExternalSupervisor::prepareMemoryObserver(std::unique_ptr<NativeExecGenerati
 	} catch (const std::bad_alloc&) {
 		if (output) output->beginRetirement();
 		return retire(-ENOMEM);
+	} catch (...) {
+		if (output) output->beginRetirement();
+		return retire(-EIO);
 	}
 }
 
@@ -307,6 +321,7 @@ int ExternalSupervisor::status() const {
 }
 
 int ExternalSupervisor::runtimeStatus() const {
+	if (awaitingObserver()) return -EAGAIN;
 	if (_replacement.fd() < 0) return -ENOTCONN;
 	if (int error = SupervisorTransport::channelShutdownStatus(_replacement.fd())) return error;
 	if (int error = writerStatus()) return error;
@@ -315,12 +330,6 @@ int ExternalSupervisor::runtimeStatus() const {
 }
 
 namespace {
-int serviceStatus(NativeWorkOutcome result) {
-	if (result.stop == NativeWorkStop::Cancelled) return -ECANCELED;
-	if (result.stop == NativeWorkStop::TimedOut) return -ETIMEDOUT;
-	return result.error;
-}
-
 bool wouldRetry(int error) {
 	return error == -EINTR || error == -EAGAIN || error == -EWOULDBLOCK;
 }
