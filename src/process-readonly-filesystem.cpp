@@ -520,13 +520,9 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 	ProcessOperation operation; FD unused;
 	int error = _selectReadonlyFilesystemPathQuery(thread, path, nullptr, unused, operation, false);
 	if (error) return error;
-	{
-		std::shared_lock lock(_rwlock);
-		if (_architecture != Architecture::x86_64) return -EOPNOTSUPP;
-		if (thread->id() != id() || thread->nsid() != nsid()) return -EOPNOTSUPP;
-	}
 	struct Preparation {
 		ProcessOperation operation;
+		std::shared_ptr<ReplacementImageMemoryCapture> supervisor;
 		std::string path;
 		std::shared_ptr<const ExecutableImage> image;
 		int error = 0;
@@ -544,6 +540,21 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 	// Copying and hashing a bounded image may block. The selected operation
 	// retains its immutable authority and credentials without a Process lock.
 	auto work = std::make_shared<Preparation>();
+	{
+		std::shared_lock lock(_rwlock);
+		if (_architecture != Architecture::x86_64) return -EOPNOTSUPP;
+		if (thread->id() != id() || thread->nsid() != nsid()) return -EOPNOTSUPP;
+		// Only a selected, immutable startup session with the independently
+		// enrolled escrow can stage a restricted candidate. Checkout still
+		// requires its own admission. Staging cannot issue credentials.
+		if (operation.session && ExecStandardDescriptors::sameOwner(operation.session, _developmentFilesystem) &&
+			operation.session->startupIdentity && operation.session->startupNull &&
+			_csState.code_signing_policy == dserver_code_signing_policy_enforce &&
+			_replacementImageMemoryCapture && _replacementImageMemoryCapture->standardObservationEnabled() &&
+			_replacementImageMemoryCapture->standardDispositionEnabled() &&
+			_replacementImageMemoryCapture->standardPlanEscrowEnabled())
+			work->supervisor = _replacementImageMemoryCapture;
+	}
 	work->operation = std::move(operation);
 	work->path = std::move(path);
 	operation = ProcessOperation{};
@@ -570,8 +581,12 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 			const auto resolved = PathResolver(work->operation.context).resolve(context, work->path,
 				work->operation.credentials, {}, selected);
 			if ((work->error = Process::_nativeWorkStatus(resolved, status()))) return;
-			const auto outcome = work->operation.session->authority.prepareExecutableImage(context, selected.object,
-				work->operation.credentials, DSERVER_READONLY_FILESYSTEM_EXEC_IMAGE_LIMIT, work->image);
+			auto& authority = work->operation.session->authority;
+			const auto outcome = work->supervisor ?
+				authority.prepareSupervisedExecutableImage(context, selected.object, work->operation.credentials,
+					DSERVER_READONLY_FILESYSTEM_EXEC_IMAGE_LIMIT, work->image) :
+				authority.prepareExecutableImage(context, selected.object, work->operation.credentials,
+					DSERVER_READONLY_FILESYSTEM_EXEC_IMAGE_LIMIT, work->image);
 			work->error = Process::_nativeWorkStatus(outcome, status());
 		} catch (const std::bad_alloc&) { work->error = -ENOMEM; }
 		catch (const std::system_error& error) { work->error = error.code().value() > 0 ? -error.code().value() : -EIO; }
@@ -607,6 +622,10 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 		std::shared_lock threadLock(result->operation.thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
 		if ((error = _readonlyFilesystemPublicationStatusLocked(result->operation))) return error;
 		if (completed.cancellationRequested() && (completed.cancellationReasons() & retiredCallerReasons)) return -ESRCH;
+		if (result->supervisor && (_csState.code_signing_policy != dserver_code_signing_policy_enforce ||
+			!ExecStandardDescriptors::sameOwner(result->supervisor, _replacementImageMemoryCapture) ||
+			!ExecStandardDescriptors::sameOwner(admitted->session, _developmentFilesystem) ||
+			!admitted->session->startupIdentity || !admitted->session->startupNull)) return -ESTALE;
 		// Keep one Process-issued source, not a cache of arbitrary incoming
 		// descriptors. Replaced preparation owners retire after unlocking.
 		_preparedExec.swap(admitted);

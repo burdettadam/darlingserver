@@ -1235,6 +1235,12 @@ NativeWorkOutcome FilesystemAuthority::prepareExecutableImage(const NativeWorkCo
 		ExecutablePrivilegePolicy::OrdinaryOnly, output);
 }
 
+NativeWorkOutcome FilesystemAuthority::prepareSupervisedExecutableImage(const NativeWorkContext& work,
+	const RecordedReference& object, const OperationCredentials& credentials,
+	uint64_t maximumSize, std::shared_ptr<const ExecutableImage>& output) {
+	return prepareExecutableImageImpl(work, object, credentials, maximumSize, std::nullopt, output);
+}
+
 NativeWorkOutcome FilesystemAuthority::prepareRestrictedExecutableCandidate(const NativeWorkContext& work,
 	const RecordedReference& object, const OperationCredentials& credentials,
 	uint64_t maximumSize, std::shared_ptr<const ExecutableImage>& output) {
@@ -1244,7 +1250,7 @@ NativeWorkOutcome FilesystemAuthority::prepareRestrictedExecutableCandidate(cons
 
 NativeWorkOutcome FilesystemAuthority::prepareExecutableImageImpl(const NativeWorkContext& work,
 	const RecordedReference& object, const OperationCredentials& credentials,
-	uint64_t maximumSize, ExecutablePrivilegePolicy policy, std::shared_ptr<const ExecutableImage>& output) {
+	uint64_t maximumSize, std::optional<ExecutablePrivilegePolicy> required, std::shared_ptr<const ExecutableImage>& output) {
 	if (!_state) return {-EBADF};
 	return _state->perform(work, [&]() -> NativeWorkOutcome {
 		if (!maximumSize) return {-EINVAL};
@@ -1255,6 +1261,8 @@ NativeWorkOutcome FilesystemAuthority::prepareExecutableImageImpl(const NativeWo
 		std::shared_ptr<Node> node;
 		int error = _state->reference(object, node); if (error) return {error};
 		const auto& metadata = record(_state->snapshot, node->key)->metadata;
+		const auto policy = required.value_or((metadata.mode & 06000) ?
+			ExecutablePrivilegePolicy::RestrictedCandidate : ExecutablePrivilegePolicy::OrdinaryOnly);
 		error = executablePreparationPolicy(metadata, credentials, policy); if (error) return {error};
 		ImmutablePayload expected;
 		error = _state->immutablePayload(node->key, expected); if (error) return {error};

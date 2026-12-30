@@ -201,7 +201,7 @@ class FilesystemAuthority {
 		std::function<int()> confinement, FilesystemAuthority& output,
 		std::optional<ReadonlyGuestReportingSelection> reporting = std::nullopt);
 	NativeWorkOutcome prepareExecutableImageImpl(const NativeWorkContext& work, const RecordedReference& object,
-		const OperationCredentials& credentials, uint64_t maximumSize, ExecutablePrivilegePolicy policy,
+		const OperationCredentials& credentials, uint64_t maximumSize, std::optional<ExecutablePrivilegePolicy> required,
 		std::shared_ptr<const ExecutableImage>& output);
 	int createImpl(const RecordedReference& directory, const std::string& name,
 		const OperationCredentials& credentials, Records::Kind kind, uint16_t mode,
@@ -353,6 +353,10 @@ public:
 	// rules. Its stop outcome is internal; the Process adapter chooses its
 	// existing admission/publication status rather than a cancellation errno.
 	NativeWorkOutcome prepareExecutableImage(const NativeWorkContext& work, const RecordedReference& object,
+		const OperationCredentials& credentials, uint64_t maximumSize, std::shared_ptr<const ExecutableImage>& output);
+	// The supervised caller may stage either class. Select it only from
+	// the immutable record pinned with the payload, never from RPC input.
+	NativeWorkOutcome prepareSupervisedExecutableImage(const NativeWorkContext& work, const RecordedReference& object,
 		const OperationCredentials& credentials, uint64_t maximumSize, std::shared_ptr<const ExecutableImage>& output);
 	// Internal staging only: require the same authenticated immutable source,
 	// recorded set-ID bits, read/execute permission and sealed expected bytes.

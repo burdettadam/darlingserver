@@ -309,6 +309,9 @@ int main(int argc, char** argv) {
             authority.state() == ComponentState::ActiveDevelopment,
             "retired authority pathname stages preserve outputs without poisoning the authority");
         std::shared_ptr<const ExecutableImage> prepared;
+        const auto supervised = authority.prepareSupervisedExecutableImage({}, program, user, 64, prepared);
+        check(supervised.error == -EOPNOTSUPP && !prepared && authority.state() == ComponentState::ActiveDevelopment,
+            "supervised classification cannot admit a development record");
         const auto denied = authority.prepareRestrictedExecutableCandidate(NativeWorkContext(), program, user, 64, prepared);
         check(denied.error == -EOPNOTSUPP && !prepared && authority.state() == ComponentState::ActiveDevelopment,
             "development set-ID record cannot manufacture a restricted image or poison state");
