@@ -1345,7 +1345,9 @@ int ExternalSupervisor::respondStandards(const Protocol::Binding admit, Standard
 }
 
 int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer,
-	SupervisorCaptureBinding& replacement, const NativeWorkContext& context) {
+	SupervisorCaptureBinding& replacement, const NativeWorkContext& context, OrdinaryCompletion completion) {
+	if (completion != OrdinaryCompletion::Confirm && completion != OrdinaryCompletion::SuccessfulExit)
+		return -EINVAL;
 	if (!observer.ownerThread()) return -EPERM;
 	if (!_memoryObserverSession || observer._session != _memoryObserverSession) return -ESTALE;
 	if (_initialIdentity || _nativeMemoryEvent || _last.imageSequence) return -EALREADY;
@@ -1380,6 +1382,14 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 				StandardMode::PreserveExisting, budget)) return refuse(error);
 		if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
 		if (int error = writerStatus()) return refuse(error);
+		if (completion == OrdinaryCompletion::SuccessfulExit) {
+			// Confirm updated resumed to the last authenticated hold. Consume
+			// the actual kernel exit before teardown can kill the child.
+			int status = 0;
+			if (int error = serviceStatus(observer.waitExit(budget, resumed, status))) return refuse(error);
+			if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return refuse(-ECHILD);
+			if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
+		}
 		replacement = next;
 		return 0;
 	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }

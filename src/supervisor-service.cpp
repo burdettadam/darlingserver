@@ -4,13 +4,19 @@
 using DarlingServer::SupervisorService::GuestRuntime;
 
 #ifdef DSERVER_OBSERVED_STARTUP
-namespace DarlingServer::SupervisorService { int observeStartup(const char* account); }
+namespace DarlingServer::SupervisorService {
+int observeStartup(const char* account, ExternalSupervisor::OrdinaryCompletion completion);
+}
 #endif
 
 int main(int argc, char** argv) {
 #ifdef DSERVER_OBSERVED_STARTUP
-	if (argc == 3 && !strcmp(argv[1], "--observe-start"))
-		return DarlingServer::SupervisorService::observeStartup(argv[2]) == 0 ? 0 : 1;
+	if (argc == 3) {
+		using Completion = DarlingServer::ExternalSupervisor::OrdinaryCompletion;
+		using DarlingServer::SupervisorService::observeStartup;
+		if (!strcmp(argv[1], "--observe-start")) return observeStartup(argv[2], Completion::Confirm) ? 1 : 0;
+		if (!strcmp(argv[1], "--observe-exit")) return observeStartup(argv[2], Completion::SuccessfulExit) ? 1 : 0;
+	}
 #endif
 	const bool probe = argc == 2 && !strcmp(argv[1], "--ordinary-probe");
 	if (!probe && argc != 1) return 1;

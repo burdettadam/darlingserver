@@ -62,7 +62,7 @@ class ObservedStartup final : public RuntimeIntake {
 	}
 
 public:
-	int run(const char* account) {
+	int run(const char* account, ExternalSupervisor::OrdinaryCompletion completion) {
 		if (!account || !*account || getuid() || geteuid() || getgid() || getegid() ||
 				prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return -EPERM;
 		auto* entry = getpwnam(account);
@@ -90,10 +90,10 @@ public:
 				pid_t server = -1, child = -1;
 				if (int error = attempt.enroll(server, child)) return error;
 				SupervisorCaptureBinding binding;
-				if (int error = attempt.bootstrapOrdinary(binding)) return error;
+				if (int error = attempt.bootstrapOrdinary(binding, completion)) return error;
 				if (server <= 1 || child <= 1 || !binding.replacementFor(child, binding.processIdentity))
 					return -ESTALE;
-				// The observation ends here. No command success or credential grant.
+				// The result belongs to the manager. Never acknowledge a client command.
 				return 0;
 			}
 		}
@@ -102,7 +102,7 @@ public:
 };
 }
 
-int observeStartup(const char* account) {
-	return ObservedStartup{}.run(account);
+int observeStartup(const char* account, ExternalSupervisor::OrdinaryCompletion completion) {
+	return ObservedStartup{}.run(account, completion);
 }
 }

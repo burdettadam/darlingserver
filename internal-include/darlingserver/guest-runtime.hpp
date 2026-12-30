@@ -187,10 +187,11 @@ protected:
 			return watch.workContext(NativeWorkContext(Intake::stopping));
 		}
 
-		int bootstrapOrdinary(SupervisorCaptureBinding& replacement) {
+		int bootstrapOrdinary(SupervisorCaptureBinding& replacement,
+				ExternalSupervisor::OrdinaryCompletion completion = ExternalSupervisor::OrdinaryCompletion::Confirm) {
 			auto* session = observedSession();
 			if (!session) return -ENOTCONN;
-			if (int error = session->bootstrapOrdinary(*observer, replacement, workContext()))
+			if (int error = session->bootstrapOrdinary(*observer, replacement, workContext(), completion))
 				return abandon(error);
 			return 0;
 		}

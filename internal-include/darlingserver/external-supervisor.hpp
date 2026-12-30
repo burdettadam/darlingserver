@@ -415,11 +415,12 @@ public:
 		NativeExecGenerationObserver::Generation& lastResumed, SupervisorStandardProtocol::Binding admit,
 		StandardMode mode, const NativeWorkContext& context = {}, IssuedStandards* authority = nullptr,
 		NativeExecGenerationObserver::Generation* heldConfirmation = nullptr);
-	// Drive the installed loader through its first ordinary replacement.
-	// Success is a confirmed descriptor handoff, never credential authority
-	// or proof that the replacement has completed guest initialization.
+	// Confirm establishes only descriptor handoff. A one-shot installed
+	// program must additionally terminate successfully in that same generation.
+	enum class OrdinaryCompletion { Confirm, SuccessfulExit };
 	int bootstrapOrdinary(NativeExecGenerationObserver& observer,
-		SupervisorCaptureBinding& replacement, const NativeWorkContext& context);
+		SupervisorCaptureBinding& replacement, const NativeWorkContext& context,
+		OrdinaryCompletion completion = OrdinaryCompletion::Confirm);
 	int initial() const { return _initial.fd(); }
 	int replacement() const { return _replacement.fd(); }
 private:
