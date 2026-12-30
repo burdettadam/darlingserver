@@ -10,7 +10,7 @@ using Reply = std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)>;
 
 inline constexpr auto window = std::chrono::seconds(3);
 enum class Interaction { None, UserRequested };
-inline constexpr auto authenticationWindow = std::chrono::seconds(60);
+inline constexpr auto authenticationWindow = SupervisorTransport::RequestLifetime::authenticationWindow;
 // A dedicated bus connection carries exactly one check.
 inline constexpr char cancellationId[] = "darling-start";
 

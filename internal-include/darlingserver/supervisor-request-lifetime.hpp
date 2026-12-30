@@ -100,6 +100,7 @@ public:
 	// Explicit user action on a separate connection. Never retry a
 	// challenge automatically or carry an authorization across requests.
 	static constexpr char interactiveStart = 'I';
+	static constexpr auto authenticationWindow = std::chrono::seconds(60);
 	// Negative replies only. Neither marker authorizes launch or a retry.
 	static constexpr char startDenied = 'D';
 	static constexpr char startChallenge = 'C';
