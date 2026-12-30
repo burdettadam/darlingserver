@@ -1,3 +1,7 @@
+# Share the native loader descriptor contract with installed startup.
+set(DSERVER_MLDR_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../../startup/mldr"
+	CACHE PATH "Darling native mldr source directory")
+
 # Linked by the independent launch service, never by the guest loader.
 add_library(dserver_external_supervisor STATIC EXCLUDE_FROM_ALL
 	${CMAKE_CURRENT_LIST_DIR}/../src/external-supervisor.cpp
@@ -46,10 +50,6 @@ if(DSERVER_BUILD_SUPERVISOR_SERVICE)
 		message(FATAL_ERROR "The supervisor unit requires the fixed /var/lib/darling/composefs installation")
 	endif()
 	find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
-	# Use the native loader's descriptor contract in both the integrated
-	# build and standalone service builds against a pinned Darling checkout.
-	set(DSERVER_MLDR_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../../startup/mldr"
-		CACHE PATH "Darling native mldr source directory")
 	if(NOT CMAKE_C_COMPILER_LOADED)
 		enable_language(C)
 	endif()

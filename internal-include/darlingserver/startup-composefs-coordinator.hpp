@@ -151,7 +151,9 @@ public:
 	// remap all three endpoints collision-safely, and acknowledge installation.
 	// A failure shuts down the handoff and is terminal for this startup child.
 	static int receivePipeStreams(int readinessFd);
-	int allowReady();
+	// Receive the service-selected image instead of a bare release byte.
+	static int receiveInitialImage(int readinessFd, FD& output);
+	int allowReady(bool requireImage = false);
 	void retire() noexcept;
 	explicit operator bool() const noexcept { return _pidfd >= 0; }
 };

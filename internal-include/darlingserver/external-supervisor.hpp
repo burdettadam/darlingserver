@@ -46,6 +46,7 @@ public:
 		// Immutable launch selection. Repair additionally requires a
 		// separately retained issue and ownership of the Confirm stop.
 		bool escrowStandardPlans = false;
+		bool deliverInitialImage = false;
 	};
 	// Only process lifetimes are learned after launch. This is a native
 	// ownership transfer, never a request format or a source of credentials.

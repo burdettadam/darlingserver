@@ -14,6 +14,7 @@ namespace DarlingServer {
 // transmission of the child gate byte, never exec or a credential decision.
 inline constexpr uint8_t supervisorChildReleased = 'R';
 inline constexpr uint8_t supervisorChildWaiting = 'W';
+inline constexpr uint8_t supervisorChildWaitingForImage = 'I';
 inline constexpr uint8_t supervisorObserverAttached = 'A';
 // Reply only. A launcher cannot select this profile in the request.
 inline constexpr uint32_t supervisorEscrowReply = 5;

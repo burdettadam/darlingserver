@@ -73,6 +73,9 @@
 #include <darlingserver/native-data-volume.hpp>
 #include <darlingserver/protected-legacy.hpp>
 #include <darlingserver/installed-writable.hpp>
+#ifdef DSERVER_OBSERVED_INITIAL_IMAGE
+#include <supervisor-initial-image.hpp>
+#endif
 #include <darlingserver/supervisor-record.hpp>
 #include <darlingserver/startup-birth-report.hpp>
 #include <darlingserver/native-inherited-fds.hpp>
@@ -512,7 +515,7 @@ static void leaveEvidence(const char* prefix) {
 #endif
 }
 
-void spawnLaunchd(const char* prefix)
+void spawnLaunchd(const char* prefix, DarlingServer::FD initialImage)
 {
 	puts("Bootstrapping the container with launchd...");
 
@@ -548,6 +551,11 @@ void spawnLaunchd(const char* prefix)
 	detachStdio();
 	std::string mldrPath = DarlingServer::Config::defaultMldrPath();
 	std::string vchrootArg0 = "mldr!" + libexec + "/usr/libexec/darling/vchroot";
+#ifdef DSERVER_OBSERVED_INITIAL_IMAGE
+	// Only the service snapshot crosses the loader exec. Reject an
+	// inherited carrier or invalid seal rather than reopening by path.
+	if (DarlingServer::SupervisorInitialImage::exportForLoader(initialImage.fd())) _exit(EX_OSERR);
+#endif
 	execl(mldrPath.c_str(), vchrootArg0.c_str(), "vchroot", prefix, initPath, NULL);
 
 	fprintf(stderr, "Failed to exec launchd: %s\n", strerror(errno));
@@ -1868,7 +1876,10 @@ int main(int argc, char** argv) {
 		}
 
 		// wait for the parent to give us the green light; without it, the server is not there
-		if (!readReadyByte(childWaitFDs[0])) {
+		DarlingServer::FD initialImage;
+		if (DarlingServer::InstalledWritable::observed ?
+				DarlingServer::StartupComposefsChild::receiveInitialImage(childWaitFDs[0], initialImage) != 0 :
+				!readReadyByte(childWaitFDs[0])) {
 			fprintf(stderr, "darlingserver did not start; not starting launchd\n");
 			exit(1);
 		}
@@ -1881,7 +1892,7 @@ int main(int argc, char** argv) {
 			fprintf(stderr, "Warning: cannot make launchd a subreaper: %s\n", strerror(errno));
 		}
 
-		spawnLaunchd(prefix);
+		spawnLaunchd(prefix, std::move(initialImage));
 		__builtin_unreachable();
 	}
 
@@ -2089,7 +2100,7 @@ int main(int argc, char** argv) {
 
 	// tell the child to go ahead; the socket has been created
 	if (protectedStartup) {
-		int readyError = server->startupFilesystem().releaseChild(protectedStartupChild);
+		int readyError = server->startupFilesystem().releaseChild(protectedStartupChild, DarlingServer::InstalledWritable::observed);
 		if (readyError) {
 			protectedStartupChild.retire();
 			fprintf(stderr, "Cannot release protected startup child: %s\n", strerror(-readyError));

@@ -204,7 +204,7 @@ int StartupFilesystem::legacyCheckinStatus(pid_t nativeProcess, int registration
 
 // The guard still owns reaping. Its original pidfd and the retained duplicate
 // must name a live child before the one-shot readiness byte can be sent.
-int StartupFilesystem::releaseChild(StartupComposefsChild& child) const {
+int StartupFilesystem::releaseChild(StartupComposefsChild& child, bool requireImage) const {
 	if (!child || _initialProcess <= 0 || child._process != _initialProcess) return -ESTALE;
 	int error = processLifetimeStatus(_initialProcessFD.fd());
 	auto resources = std::atomic_load(&_initialResources);
@@ -230,5 +230,5 @@ int StartupFilesystem::releaseChild(StartupComposefsChild& child) const {
 		child.retire();
 		return error;
 	}
-	return child.allowReady();
+	return child.allowReady(requireImage);
 }

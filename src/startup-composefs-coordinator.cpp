@@ -968,12 +968,20 @@ int StartupComposefsChild::preparePipeStreams(StartupPipePeers& output) {
 	return 0;
 }
 
-int StartupComposefsChild::receivePipeStreams(int readiness) {
+// Private readiness socket, distinct from the authenticated service connection.
+// Own every installed right before checking the marker or descriptor count.
+static int receiveStartupRights(int readiness, char expected, size_t rights,
+		std::array<FD, 4>& incoming, int64_t* streamDeadline) {
 	auto refuse = [&](int error) { if (readiness >= 0) shutdown(readiness, SHUT_RDWR); return error; };
 	if (int error = streamSocket(readiness); error) return refuse(error);
-	int64_t start = milliseconds();
-	if (start < 0) return refuse(-errno);
-	const int64_t deadline = start + pipeHandoffMilliseconds;
+	// The final image replaces the original blocking readiness byte.
+	// The owner bounds the entire startup, including generation preparation.
+	// Only the separate pipe handshake starts a local transfer clock.
+	if (streamDeadline) {
+		const auto start = milliseconds();
+		if (start < 0) return refuse(-errno);
+		*streamDeadline = start + pipeHandoffMilliseconds;
+	}
 	char marker = 0;
 	struct iovec bytes{&marker, sizeof(marker)};
 	alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(3 * sizeof(int))]{};
@@ -982,16 +990,17 @@ int StartupComposefsChild::receivePipeStreams(int readiness) {
 	message.msg_control = control;
 	ssize_t received;
 	for (;;) {
-		if (int error = waitStream(readiness, POLLIN, deadline); error) return refuse(error);
+		if (streamDeadline) {
+			if (int error = waitStream(readiness, POLLIN, *streamDeadline)) return refuse(error);
+		}
 		message.msg_controllen = sizeof(control); message.msg_flags = 0;
-		received = recvmsg(readiness, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
-		if (received < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+		received = recvmsg(readiness, &message, MSG_CMSG_CLOEXEC | (streamDeadline ? MSG_DONTWAIT : 0));
+		if (received < 0 && (errno == EINTR || (streamDeadline && (errno == EAGAIN || errno == EWOULDBLOCK)))) continue;
 		break;
 	}
 	if (received < 0) return refuse(-errno);
 	// Alignment padding can hold one extra int. Own every delivered right
 	// before rejecting an invalid shape; the kernel closes truncated excess.
-	std::array<FD, 4> incoming;
 	size_t count = 0, headers = 0;
 	bool malformed = false;
 	for (auto header = CMSG_FIRSTHDR(&message); header; header = CMSG_NXTHDR(&message, header)) {
@@ -1007,8 +1016,25 @@ int StartupComposefsChild::receivePipeStreams(int readiness) {
 			else { close(descriptor); malformed = true; }
 		}
 	}
-	if (received != 1 || marker != 'P' || malformed || headers != 1 || count != 3 ||
+	if (received != 1 || marker != expected || malformed || headers != 1 || count != rights ||
 		(message.msg_flags & (MSG_CTRUNC | MSG_TRUNC))) return refuse(-EPROTO);
+	return 0;
+}
+
+int StartupComposefsChild::receiveInitialImage(int readiness, FD& output) {
+	if (output) return -EBUSY;
+	std::array<FD, 4> incoming;
+	if (int error = receiveStartupRights(readiness, 'I', 1, incoming, nullptr)) return error;
+	if (int error = moveAboveStdio(incoming[0])) return error;
+	output = std::move(incoming[0]);
+	return 0;
+}
+
+int StartupComposefsChild::receivePipeStreams(int readiness) {
+	std::array<FD, 4> incoming;
+	int64_t deadline;
+	if (int error = receiveStartupRights(readiness, 'P', 3, incoming, &deadline)) return error;
+	auto refuse = [&](int error) { shutdown(readiness, SHUT_RDWR); return error; };
 	auto validate = [](int descriptor, unsigned index, void*) -> int {
 		struct stat observed{};
 		int flags;
@@ -1028,7 +1054,7 @@ int StartupComposefsChild::receivePipeStreams(int readiness) {
 	return 0;
 }
 
-int StartupComposefsChild::allowReady() {
+int StartupComposefsChild::allowReady(bool requireImage) {
 	if (_pidfd < 0) return -ENOENT;
 	if (int error = startupRecipientStatus(_pidfd)) { retire(); return error; }
 	// Recheck the original peer pair after Server construction, before
@@ -1043,16 +1069,21 @@ int StartupComposefsChild::allowReady() {
 		if (int error = SupervisorTransport::channelShutdownStatus(_releaseControl.fd())) { retire(); return error; }
 	}
 	if (int error = ExecNativeObservers::inspect(_pidfd)) { retire(); return error; }
+	FD initialImage;
 	if (_releaseControl && _replacementImageMemoryCapture &&
 		_replacementImageMemoryCapture->standardPlanEscrowEnabled()) {
 		if (int error = SupervisorTransport::awaitObserver(_releaseControl.fd(),
-				_imageMemoryCapture->_supervisor, _pidfd)) { retire(); return error; }
+				_imageMemoryCapture->_supervisor, _pidfd, requireImage ? &initialImage : nullptr)) { retire(); return error; }
 		if (int error = SupervisorTransport::channelShutdownStatus(_imageMemoryCapture->_channel.fd(),
 				_replacementImageMemoryCapture->_channel.fd())) { retire(); return error; }
 	}
-	ssize_t sent;
-	do { sent = send(_readiness, ".", 1, MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
-	if (sent != 1) { int error = sent < 0 ? -errno : -EIO; retire(); return error; }
+	if (requireImage && !initialImage) { retire(); return -ENODATA; }
+	const int descriptor = initialImage.fd();
+	const char marker = requireImage ? 'I' : '.';
+	int release;
+	do { release = sendSupervisorPacket(_readiness, &marker, 1, &descriptor, requireImage ? 1 : 0); }
+	while (release == -EINTR);
+	if (release) { retire(); return release; }
 	if (_releaseControl) {
 		int error;
 		do { error = sendSupervisorPacket(_releaseControl.fd(), &supervisorChildReleased, sizeof(supervisorChildReleased)); }

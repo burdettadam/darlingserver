@@ -15,6 +15,8 @@ struct SupervisorSelection final {
 	// Absent only for enrollment without an initial capture.
 	std::optional<FD> initialImage;
 	std::optional<StartupWriterIds> writer = std::nullopt;
+	// Only installed observed startup requires an image at final release.
+	bool deliverInitialImage = false;
 };
 
 // The installed service obtains its immutable selection only through this

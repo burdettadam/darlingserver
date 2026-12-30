@@ -11,6 +11,11 @@ option(DARLING_COMPOSEFS_OBSERVED_STARTUP
 if(DARLING_COMPOSEFS_OBSERVED_STARTUP AND NOT DARLING_INSTALLED_WRITABLE)
     message(FATAL_ERROR "Observed startup requires supervised writable installation pins")
 endif()
+if(DARLING_COMPOSEFS_OBSERVED_STARTUP AND TARGET darlingserver)
+    target_sources(darlingserver PRIVATE "${DSERVER_MLDR_SOURCE_DIR}/initial_image.c")
+    target_include_directories(darlingserver PRIVATE "${DSERVER_MLDR_SOURCE_DIR}/..")
+    target_compile_definitions(darlingserver PRIVATE DSERVER_OBSERVED_INITIAL_IMAGE=1)
+endif()
 if(DARLING_INSTALLED_WRITABLE)
     if(NOT DARLING_COMPOSEFS_EXEC_SUPERVISOR OR DARLING_COMPOSEFS_INSTALLATION_ROOT STREQUAL "")
         message(FATAL_ERROR "Writable startup requires supervised Composefs")
@@ -40,6 +45,7 @@ if(DARLING_INSTALLED_WRITABLE)
     # expose storage paths, credentials or access to the record channel.
     if(TARGET dserver_supervisor_installation)
         target_compile_definitions(dserver_supervisor_installation PRIVATE
+            DSERVER_DELIVER_INITIAL_IMAGE=$<BOOL:${DARLING_COMPOSEFS_OBSERVED_STARTUP}>
             DSERVER_WRITER_UID=${DARLING_WRITABLE_WRITER_UID}
             DSERVER_WRITER_GID=${DARLING_WRITABLE_WRITER_GID})
     endif()

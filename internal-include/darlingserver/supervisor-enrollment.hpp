@@ -28,15 +28,20 @@ inline int enroll(int control, const struct ucred& supervisor, const SupervisorE
 }
 
 // Only after the server's final untraced inspection, while the original
-// readiness gate is still closed. No descriptor transfer in this phase.
-inline int awaitObserver(int control, const ucred& supervisor, int childLifetime) {
+// readiness gate is still closed. Installed startup requires exactly one
+// image right from the pinned service. Other sessions must receive none.
+inline int awaitObserver(int control, const ucred& supervisor, int childLifetime, FD* image = nullptr) {
+	if (image && *image) return -EBUSY;
+	const uint8_t marker = image ? supervisorChildWaitingForImage : supervisorChildWaiting;
 	uint8_t response = 0;
 	Reply reply;
 	bool started = false;
 	auto outcome = exchange(NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now() + timeout),
-		control, supervisor, &supervisorChildWaiting, sizeof(supervisorChildWaiting),
-		&response, sizeof(response), 0, childLifetime, reply, started);
+		control, supervisor, &marker, sizeof(marker),
+		&response, sizeof(response), image ? 1 : 0, childLifetime, reply, started);
 	if (!outcome.succeeded()) return outcome.stop == NativeWorkStop::TimedOut ? -ETIMEDOUT : outcome.error;
-	return response == supervisorObserverAttached ? 0 : -EPROTO;
+	if (response != supervisorObserverAttached) return -EPROTO;
+	if (image) *image = std::move(reply.first);
+	return 0;
 }
 }

@@ -509,7 +509,11 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	if (flags < 0) return -errno;
 	if (!(flags & O_PATH)) return -EINVAL;
 	std::optional<MemoryLaunch> candidate(MemoryLaunch{std::move(identity),
-		std::move(image), validate, escrowStandardPlans});
+		std::move(image), validate, escrowStandardPlans, _selection->deliverInitialImage});
+	if (candidate->deliverInitialImage && (!escrowStandardPlans || !_selection->writer)) {
+		image = std::move(candidate->verifiedInitialImage);
+		return -EOPNOTSUPP;
+	}
 	if (int error = prepareMemoryLaunch(candidate)) {
 		image = std::move(candidate->verifiedInitialImage);
 		return error;
@@ -825,7 +829,10 @@ int ExternalSupervisor::releaseObservedChild(const NativeWorkContext& context) {
 		return SupervisorTransport::channelShutdownStatus(_initial.fd(), _replacement.fd());
 	};
 	if (int error = sendReply(socket, budget, live, [&] {
-		return sendSupervisorPacket(socket, &supervisorObserverAttached, sizeof(supervisorObserverAttached));
+		if (int error = memorySourceStatus()) return error;
+		const int image = _memoryLaunch->verifiedInitialImage.fd();
+		return sendSupervisorPacket(socket, &supervisorObserverAttached, sizeof(supervisorObserverAttached),
+			&image, _memoryLaunch->deliverInitialImage ? 1 : 0);
 	})) return error;
 	uint8_t marker = 0;
 	if (int error = awaitInput(socket, budget, [&] {
@@ -896,7 +903,9 @@ int ExternalSupervisor::enrollOnce(FD connection, const NativeWorkContext& conte
 			FD first, second;
 			return receiveSupervisorPacket(socket, _launcher, &marker, sizeof(marker), 0, first, second);
 		})) return error;
-		if (marker != (observedRelease ? supervisorChildWaiting : supervisorChildReleased)) return -EPROTO;
+		const uint8_t expected = !observedRelease ? supervisorChildReleased :
+			_memoryLaunch->deliverInitialImage ? supervisorChildWaitingForImage : supervisorChildWaiting;
+		if (marker != expected) return -EPROTO;
 		if (int error = serviceStatus(budget.checkpoint())) return error;
 		if (int error = processLifetimeStatus(callerFd())) return error;
 		if (int error = processLifetimeStatus(_parent.fd())) return error;

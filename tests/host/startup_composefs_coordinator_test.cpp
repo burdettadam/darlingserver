@@ -27,7 +27,7 @@ static_assert(std::is_nothrow_move_constructible_v<StartupComposefsRequest>);
 static_assert(std::is_nothrow_move_assignable_v<StartupComposefsRequest>);
 static_assert(!std::is_copy_constructible_v<StartupComposefsChild>);
 
-static pid_t waitingChild(int (&sockets)[2]) {
+static pid_t waitingChild(int (&sockets)[2], bool holdOnEOF = false) {
 	check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0, "create real startup readiness socket");
 	pid_t child = fork();
 	check(child >= 0, "fork real waiting startup child");
@@ -37,6 +37,9 @@ static pid_t waitingChild(int (&sockets)[2]) {
 		char ready = 0;
 		ssize_t received;
 		do { received = read(sockets[1], &ready, 1); } while (received < 0 && errno == EINTR);
+		// SHUT_WR delivers EOF before the parent attempts the failing send.
+		// Keep the recipient alive for pidfd checks until the owner retires it.
+		if (!received && holdOnEOF) sleep(10);
 		_exit(received == 1 && ready == '.' ? 0 : 91);
 	}
 	close(sockets[1]); sockets[1] = -1;
@@ -291,7 +294,7 @@ int main(int argc, char** argv) {
 	}
 	errno = 0; check(waitpid(waiting, &status, WNOHANG) == -1 && errno == ECHILD, "guard destructor kills and reaps an unreleased child");
 	close(sockets[0]);
-	waiting = waitingChild(sockets);
+	waiting = waitingChild(sockets, true);
 	check(StartupComposefsChild::adopt(waiting, sockets[0], child) == 0, "adopt child for readiness failure");
 	check(shutdown(sockets[0], SHUT_WR) == 0, "make final startup readiness fail without a SIGPIPE");
 	check(child.allowReady() == -EPIPE && !child, "failed readiness retires child instead of transferring ownership");
@@ -302,7 +305,7 @@ int main(int argc, char** argv) {
 	pipeStreamHandoff(true);
 	malformedStreamHandoff(2);
 	malformedStreamHandoff(4);
-	waiting = waitingChild(sockets);
+	waiting = waitingChild(sockets, true);
 	check(StartupComposefsChild::adopt(waiting, sockets[0], child) == 0, "adopt child for stream handoff failure");
 	check(shutdown(sockets[0], SHUT_WR) == 0, "close handoff transport before stream transfer");
 	StartupPipePeers untouched;
