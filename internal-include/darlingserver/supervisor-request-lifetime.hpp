@@ -100,6 +100,11 @@ public:
 	// Negative replies only. Neither marker authorizes launch or a retry.
 	static constexpr char startDenied = 'D';
 	static constexpr char startChallenge = 'C';
+	// A pending ordinary probe extends the wait, never the policy window.
+	// Its completion conveys no guest session or authority to run a command.
+	static constexpr char workerPending = 'W';
+	static constexpr char workerReady = 'O';
+	static constexpr auto workerBudget = std::chrono::seconds(180);
 	int receiveOrdinaryMarker(char expected) const {
 		if (!pins) return -ENODATA;
 		if (pins->check != Check::OrdinaryIds) return -EPERM;

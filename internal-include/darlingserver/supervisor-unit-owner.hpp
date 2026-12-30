@@ -33,6 +33,15 @@ public:
 		if (main <= 1 || main > INT_MAX) return -EINVAL;
 		FD candidate(static_cast<int>(syscall(SYS_pidfd_open, main, 0)));
 		if (candidate.fd() < 0) return -errno;
+		return pinOwned(main, std::move(candidate), observe);
+	}
+
+	// Socket activation hands the manager's connection to a worker. The
+	// kernel-supplied message pidfd pins that sender without a PID reopen.
+	template<class Observe>
+	int pinOwned(uint32_t main, FD candidate, Observe observe) {
+		if (process.fd() >= 0) return -EBUSY;
+		if (main <= 1 || main > INT_MAX) return -EINVAL;
 		if (int error = moveAboveStdio(candidate)) return error;
 		sd_id128_t current{};
 		if (!observe(current) || sd_id128_is_null(current)) return -ESTALE;

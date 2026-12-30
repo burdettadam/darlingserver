@@ -38,21 +38,25 @@ struct Readiness {
 		return true;
 	}
 
-	bool publish(pid_t child, FD& lifetime, int executable) {
-		pollfd wait[] = {{socket.fd(), POLLIN, 0}, {lifetime.fd(), POLLIN, 0}};
+	bool publish(pid_t child, FD& lifetime, int executable, int control) {
+		pollfd wait[] = {{socket.fd(), POLLIN, 0}, {lifetime.fd(), POLLIN, 0},
+			{control, POLLIN | POLLRDHUP, 0}};
 		const auto start = NativeChild::milliseconds();
 		if (start < 0) return false;
 		int count;
 		do {
 			const auto now = NativeChild::milliseconds();
 			if (now < start || now - start >= 150000) return false;
-			count = poll(wait, 2, 150000 - (now - start));
+			count = poll(wait, 3, 150000 - (now - start));
 		} while (count < 0 && errno == EINTR);
 		if (count != 1 || wait[0].revents != POLLIN ||
 			receiveStartupMessage(socket.fd(), {child, getuid(), getgid()}, "READY=1") ||
 			NativeChild::verifyOrdinaryImage(child, lifetime, executable, getuid(), getgid())) return false;
 		socket = {};
-		return sd_notify(1, "READY=1") > 0;
+		if (control < 0) return sd_notify(1, "READY=1") > 0;
+		if (sd_notify(0, "READY=1") <= 0 || sd_notify_barrier(1, 2000000) <= 0) return false;
+		return !NativeChild::verifyOrdinaryImage(child, lifetime, executable, getuid(), getgid()) &&
+			send(control, "R", 1, MSG_NOSIGNAL | MSG_DONTWAIT) == 1;
 	}
 };
 
@@ -78,7 +82,7 @@ inline bool ordinaryState(std::string& directory) {
 // Only the native entry point selects a fixed foreground program. There is
 // no request parser, credential channel or protected-mode fallback here.
 template<class Check>
-int run(char* const arguments[], Check check) {
+int run(char* const arguments[], Check check, int control = -1) {
 	std::string state;
 	if (!ordinaryState(state)) return 1;
 	FD executable;
@@ -100,9 +104,22 @@ int run(char* const arguments[], Check check) {
 	}
 	int error = NativeChild::verifyDirect(child, lifetime);
 	if (!error && !check(child, lifetime)) error = -EPROTO;
-	if (!error) error = gate.release([&] { return NativeChild::verifyDirect(child, lifetime); });
-	if (!error && readiness.publish(child, lifetime, executable.fd()))
-		return exited(child, lifetime.fd()) ? 0 : 7;
+	if (!error) error = gate.release([&] {
+		pollfd stop{control, POLLIN | POLLRDHUP, 0};
+		if (control >= 0 && poll(&stop, 1, 0) != 0) return -ECANCELED;
+		return NativeChild::verifyDirect(child, lifetime);
+	});
+	if (!error && readiness.publish(child, lifetime, executable.fd(), control)) {
+		if (control < 0) return exited(child, lifetime.fd()) ? 0 : 7;
+		// The connection owns this invocation only. A disconnect never
+		// targets another unit, even if the manager has started a retry.
+		pollfd wait[] = {{control, POLLIN | POLLRDHUP, 0}, {lifetime.fd(), POLLIN, 0}};
+		int count;
+		do { count = poll(wait, 2, -1); } while (count < 0 && errno == EINTR);
+		if (count > 0 && wait[1].revents) return exited(child, lifetime.fd()) ? 0 : 7;
+		NativeChild::killAndReap(child, lifetime.fd());
+		return count > 0 && (wait[0].revents & (POLLRDHUP | POLLHUP)) ? 0 : 7;
+	}
 	gate.close();
 	NativeChild::killAndReap(child, lifetime.fd());
 	return error ? 5 : 6;

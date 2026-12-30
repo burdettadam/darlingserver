@@ -2,6 +2,7 @@
 #pragma once
 #include <darlingserver/supervisor-endpoint.hpp>
 #include <darlingserver/supervisor-event.hpp>
+#include <darlingserver/supervisor-dispatch.hpp>
 #include <darlingserver/supervisor-installation.hpp>
 #include <systemd/sd-daemon.h>
 #include <sys/prctl.h>
@@ -52,6 +53,17 @@ public:
 		result = start.attach(event, group);
 		if (result < 0) return result;
 		return sd_notify(1, "READY=1") > 0 ? 0 : -ENOTCONN;
+	}
+
+	// Only a completed policy handoff can expose a prepared request.
+	// Other connectors are refused until its worker connection closes.
+	bool probe(sd_event* loop, Authority& owner) {
+		Authority::StartIntent intent(owner);
+		if (!intent.selection()) return false;
+		start.setDispatched(true);
+		bool result = Dispatch(loop, *intent.selection()).run(owner);
+		start.setDispatched(false);
+		return result;
 	}
 
 	SupervisorEvent::ListenerWatch::Result next(Clock::time_point until = Clock::time_point::max()) {

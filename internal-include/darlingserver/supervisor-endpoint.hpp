@@ -18,7 +18,7 @@
 namespace DarlingServer::SupervisorEndpoint {
 // Path ownership and service identity belong to the launcher. Only the pinned
 // socket inode crosses this boundary. Never reopen a path under the guest root.
-inline int connectPinned(int node, FD& output) {
+inline int connectPinned(int node, FD& output, bool identifySender = false) {
 	if (output.fd() >= 0) return -EBUSY;
 	if (node < 0) return -EBADF;
 	sockaddr_un address{};
@@ -28,6 +28,15 @@ inline int connectPinned(int node, FD& output) {
 	FD control(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
 	if (control.fd() < 0) return -errno;
 	if (int error = moveAboveStdio(control)) return error;
+	if (identifySender) {
+#if defined(SO_PASSPIDFD) && defined(SCM_PIDFD)
+		const int enabled = 1;
+		for (int option : {SO_PASSCRED, SO_PASSPIDFD})
+			if (setsockopt(control.fd(), SOL_SOCKET, option, &enabled, sizeof(enabled))) return -errno;
+#else
+		return -EOPNOTSUPP;
+#endif
+	}
 	if (connect(control.fd(), reinterpret_cast<const sockaddr*>(&address), sizeof(address))) return -errno;
 	output = std::move(control);
 	return 0;

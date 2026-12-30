@@ -13,6 +13,7 @@ class StartWatch final {
 	ExternalSupervisor::LaunchAuthority& owner;
 	SupervisorPolicy::Reply reply{nullptr, sd_bus_message_unref};
 	RequestWatch watch;
+	bool dispatched = false;
 	FD listener;
 	sd_event_source *incoming = nullptr;
 	sd_bus* bus = nullptr;
@@ -82,7 +83,7 @@ class StartWatch final {
 		int result = SupervisorEndpoint::acceptReady(fd, client);
 		if (result == -EAGAIN || result == -EINTR || result == -ECONNABORTED) return 0;
 		if (result) return sd_event_exit(loop, 1);
-		if (self.watch.active()) return 0;
+		if (self.dispatched || self.watch.active()) return 0;
 		Request request;
 		ucred peer{};
 		if (readChannelPeer(client.fd(), peer) || !self.selected->matchesLauncher(peer.uid, peer.gid) ||
@@ -92,6 +93,7 @@ class StartWatch final {
 		return 0;
 	}
 public:
+	void setDispatched(bool active) { dispatched = active; }
 	explicit StartWatch(ExternalSupervisor::LaunchAuthority& owner)
 		: owner(owner), intent(owner), selected(intent.selection()) {}
 	StartWatch(const StartWatch&) = delete;

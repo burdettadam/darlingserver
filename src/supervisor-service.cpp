@@ -4,7 +4,7 @@
 using namespace DarlingServer;
 
 namespace {
-int serve() {
+int serve(bool ordinaryProbe) {
 	std::optional<SupervisorService::Authority> owner;
 	gid_t group;
 	if (int error = SupervisorService::openInstallation(owner, group)) return error;
@@ -22,9 +22,11 @@ int serve() {
 		const auto handoff = intake.next();
 		using Outcome = SupervisorEvent::ListenerWatch::Outcome;
 		if (handoff.outcome == Outcome::Prepared) {
-			// The installed unit cannot establish the ordinary caller yet.
-			// Release only this unlaunched attempt, without a success reply.
-			if (int error = owner->withdrawPrepared()) return error;
+			// The optional ordinary check never establishes protected enrollment.
+			if (ordinaryProbe) (void)intake.probe(event, *owner);
+			if (owner->hasInputs()) {
+				if (int error = owner->withdrawPrepared()) return error;
+			}
 			continue;
 		}
 		return handoff.status;
@@ -32,6 +34,8 @@ int serve() {
 }
 }
 
-int main() {
-	return serve() == 0 ? 0 : 1;
+int main(int argc, char** argv) {
+	const bool probe = argc == 2 && !strcmp(argv[1], "--ordinary-probe");
+	if (!probe && argc != 1) return 1;
+	return serve(probe) == 0 ? 0 : 1;
 }

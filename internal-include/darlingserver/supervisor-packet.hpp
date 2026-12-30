@@ -27,11 +27,13 @@ inline bool validEnrollment(const SupervisorEnrollment& request) noexcept {
 // Called only with kernel-produced ancillary data and MSG_CMSG_CLOEXEC.
 template<size_t Capacity>
 inline int decodeSupervisorPacketN(msghdr& message, ssize_t count, size_t responseSize,
-	unsigned expectedDescriptors, const ucred& expected, std::array<FD, Capacity>& output) {
+	unsigned expectedDescriptors, const ucred& expected, std::array<FD, Capacity>& output,
+	FD* kernelSender = nullptr) {
 	static_assert(Capacity > 0 && Capacity <= 3, "bounded supervisor rights");
 	// recvmsg has installed any received rights in this process. Own and close
 	// all of them before a stop checkpoint can return from the packet exchange.
 	std::array<FD, Capacity> received;
+	FD senderPin;
 	unsigned descriptors = 0, credentials = 0, rightsRecords = 0;
 	bool shape = true;
 	struct ucred sender{};
@@ -54,8 +56,9 @@ inline int decodeSupervisorPacketN(msghdr& message, ssize_t count, size_t respon
 			// A kernel-supplied pidfd is never a protocol right.
 			int descriptor;
 			std::memcpy(&descriptor, CMSG_DATA(header), sizeof(descriptor));
-			FD discard(descriptor >= 0 ? descriptor : -1);
-			shape = false;
+			FD candidate(descriptor >= 0 ? descriptor : -1);
+			if (!kernelSender || senderPin.fd() >= 0 || descriptor < 0) shape = false;
+			else senderPin = std::move(candidate);
 #endif
 		} else if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_CREDENTIALS &&
 			header->cmsg_len == CMSG_LEN(sizeof(sender))) {
@@ -74,6 +77,12 @@ inline int decodeSupervisorPacketN(msghdr& message, ssize_t count, size_t respon
 		if (flags < 0) return -errno;
 		if (!(flags & FD_CLOEXEC)) return -EPROTO;
 		if (int error = moveAboveStdio(received[i])) return error;
+	}
+	if (kernelSender) {
+		if (kernelSender->fd() >= 0) return -EBUSY;
+		if (senderPin.fd() < 0 || expectedDescriptors) return -EPROTO;
+		if (int error = moveAboveStdio(senderPin)) return error;
+		*kernelSender = std::move(senderPin);
 	}
 	output = std::move(received);
 	return 0;
