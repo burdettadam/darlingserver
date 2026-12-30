@@ -52,6 +52,20 @@ public:
 		return 0;
 	}
 
+private:
+	// Before cloning, the authority preserves the prepared attempt for
+	// its owner. After a failed clone or gate release it already retired
+	// the attempt. Never reuse a request or clear an active caller.
+	int withdrawAttempt(int error) {
+		if (owner->hasInputs()) {
+			if (int cleanup = owner->withdrawPrepared()) {
+				running = false;
+				return cleanup;
+			}
+		}
+		return error;
+	}
+
 protected:
 	// The service supplies the expected identity, never the connecting
 	// process. Keep the NSS snapshot intact for subsequent attempts.
@@ -59,16 +73,17 @@ protected:
 			Authority::CallerWatch& watch) try {
 		if (!running || !owner || !owner->hasInputs()) return -ENODATA;
 		const auto* selected = owner->initialSelection();
-		if (!selected) return -ENODATA;
+		if (!selected) return withdrawAttempt(-ENODATA);
 		// An absent optional procRoot selects the ambient view. Do not
 		// fall back to it on failure to pin the service's own mount.
 		FD root(open("/proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-		if (!root) return -errno;
+		if (!root) return withdrawAttempt(-errno);
 		FD user(openat(root.fd(), "self/ns/user", O_RDONLY | O_CLOEXEC));
-		if (!user) return -errno;
-		return owner->createCaller({selected->launcherUid, selected->launcherGid,
+		if (!user) return withdrawAttempt(-errno);
+		const pid_t pid = owner->createCaller({selected->launcherUid, selected->launcherGid,
 			expectedGroups, std::move(user), std::move(root)}, validate, delivery, false, {}, &watch);
-	} catch (const std::bad_alloc&) { return -ENOMEM; }
+		return pid < 0 ? withdrawAttempt(pid) : pid;
+	} catch (const std::bad_alloc&) { return withdrawAttempt(-ENOMEM); }
 
 	// Only an empty result hands a checked, still-owned attempt to the driver.
 	std::optional<Result> prepare(Clock::time_point until) {
