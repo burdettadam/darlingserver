@@ -31,6 +31,13 @@ if(DARLING_INSTALLED_WRITABLE)
             message(FATAL_ERROR "Expected a nonzero writable ${field}")
         endif()
     endforeach()
+    # Share only the independent native identity with the service. Never
+    # expose storage paths, credentials or access to the record channel.
+    if(TARGET dserver_supervisor_installation)
+        target_compile_definitions(dserver_supervisor_installation PRIVATE
+            DSERVER_WRITER_UID=${DARLING_WRITABLE_WRITER_UID}
+            DSERVER_WRITER_GID=${DARLING_WRITABLE_WRITER_GID})
+    endif()
 endif()
 configure_file("${CMAKE_CURRENT_LIST_DIR}/installed-writable.hpp.in"
     "${CMAKE_CURRENT_BINARY_DIR}/internal-include/darlingserver/installed-writable.hpp" @ONLY)

@@ -3,6 +3,7 @@
 #include <darlingserver/startup-composefs-selection.hpp>
 #include <darlingserver/utility.hpp>
 #include <memory>
+#include <darlingserver/startup-birth.hpp>
 
 namespace DarlingServer {
 // Fixed launch resources. The selected IDs are expectations,
@@ -13,6 +14,7 @@ struct SupervisorSelection final {
 	FD image, caller, server, loader;
 	// Absent only for enrollment without an initial capture.
 	std::optional<FD> initialImage;
+	std::optional<StartupWriterIds> writer = std::nullopt;
 };
 
 // The installed service obtains its immutable selection only through this

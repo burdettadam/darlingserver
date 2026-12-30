@@ -2,7 +2,7 @@
 #include <darlingserver/startup-record-writer.hpp>
 #include <darlingserver/process-lifetime.hpp>
 #include <darlingserver/native-child-gate.hpp>
-#include <darlingserver/native-startup-children.hpp>
+#include <darlingserver/startup-birth.hpp>
 #include <cerrno>
 #include <climits>
 #include <fcntl.h>
@@ -152,18 +152,14 @@ int StartupRecordWriter::launch(const char* parent, const std::string& leaf,
 int StartupRecordWriter::verifyStartupChildren(pid_t init, int initPin) const {
 	if (!pending() || _authority != getpid() || geteuid() != _authorityUid ||
 			getegid() != _authorityGid) return -EPERM;
-	if (init <= 1 || init == _writer.pid) return -EINVAL;
-	auto verify = [&]() {
-		if (int error = ExecNativeObservers::inspectNamespaceInit(initPin, init)) return error;
-		if (int error = ExecNativeObservers::inspect(_writerLifetime.fd(), _writer.pid, _authority)) return error;
-		return NativePidfd::checkDirectIdentity(_writerLifetime.fd(), _authority,
-			_writer.pid, _writer.uid, _writer.gid);
-	};
-	if (int error = verify()) return error;
-	pid_t observed;
-	if (int error = NativeProc::readChildren(_authority, observed, _writer.pid)) return error;
-	if (observed != init) return -ESTALE;
-	return verify();
+	return StartupWriterPin::check({_authority, _authorityUid, _authorityGid}, init, initPin,
+		{_writer.uid, _writer.gid}, _writer.pid, _writerLifetime.fd());
+}
+
+int StartupRecordWriter::reportStartupChildren(FD channel, pid_t init, int initPin) const {
+	if (int error = verifyStartupChildren(init, initPin)) return error;
+	const int pins[]{initPin, _writerLifetime.fd()};
+	return sendSupervisorPacketN<2>(channel.fd(), &init, sizeof(init), pins, 2);
 }
 
 int StartupRecordWriter::retain(Reaper& output) const {

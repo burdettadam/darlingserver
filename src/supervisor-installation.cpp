@@ -159,6 +159,11 @@ int DarlingServer::loadSupervisorInstallation(std::unique_ptr<const SupervisorSe
 	if (output) return -EBUSY;
 	auto candidate = std::make_unique<SupervisorSelection>();
 	if (int error = loadSelection(candidate->selection, candidate->image)) return error;
+#ifdef DSERVER_WRITER_UID
+	candidate->writer = StartupWriterIds{DSERVER_WRITER_UID, DSERVER_WRITER_GID};
+	if (candidate->selection.launcherUid == candidate->writer->uid ||
+			candidate->selection.launcherGid == candidate->writer->gid) return -EINVAL;
+#endif
 	if (int error = Filesystem::prepareInitialImage(candidate->selection.generation, candidate->initialImage.emplace()))
 		return error;
 	if (int error = loadExecutables(candidate->caller, candidate->server, candidate->loader)) return error;

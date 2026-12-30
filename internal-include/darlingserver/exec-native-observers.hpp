@@ -300,9 +300,9 @@ inline int inspect(int pidfd, int expectedProcess = 0, int expectedParent = 0,
 	return Detail::inspectTask(pidfd, expectedProcess, expectedParent, ThreadPolicy::Single, nullptr, observedProcess);
 }
 
-inline int inspectNamespaceInit(int pidfd, pid_t child) noexcept {
-	if (child <= 0) return -EINVAL;
-	return Detail::inspectTask(pidfd, child, getpid(), ThreadPolicy::NamespaceInit);
+inline int inspectNamespaceInit(int pidfd, pid_t child, pid_t parent = getpid()) noexcept {
+	if (child <= 0 || parent <= 0) return -EINVAL;
+	return Detail::inspectTask(pidfd, child, parent, ThreadPolicy::NamespaceInit);
 }
 
 inline int inspectLaunch(int launcherFd, pid_t launcher, int childFd, pid_t child) noexcept {

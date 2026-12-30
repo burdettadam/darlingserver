@@ -23,7 +23,8 @@ struct SupervisorDescendants {
 	// record. Owned handles can move above stdio even on failure. This does
 	// not choose an installation, authorize a launcher or issue channels.
 	static int verifyLaunch(pid_t caller, int callerPin, int callerImage,
-		pid_t server, FD& launcherPin, pid_t child, FD& childPin, FD& serverImage);
+		pid_t server, FD& launcherPin, pid_t child, FD& childPin, FD& serverImage,
+		const StartupWriterPin* writer = nullptr);
 };
 
 // Construct only from the supervisor's independent, single-use launch record.
@@ -63,6 +64,7 @@ public:
 			std::optional<MemoryLaunch> memory;
 			std::optional<LaunchCaller> caller;
 			std::optional<ProcessPins> processes;
+			std::optional<StartupWriterPin> writer;
 			NativeWorkContext::Clock::time_point deadline;
 		};
 		// The event loop watches this descriptor across single-use records.
@@ -192,6 +194,8 @@ public:
 	};
 private:
 	std::optional<LaunchCaller> _caller;
+	std::optional<StartupWriterPin> _writer;
+	int writerFd() const { return _writer ? _writer->lifetime.fd() : -1; }
 	int callerFd() const { return _caller ? _caller->lifetime.fd() : -1; }
 	int checkCaller() const;
 	int enrollOnce(FD connection, const NativeWorkContext& context);
@@ -229,7 +233,8 @@ public:
 	static int prepareLaunch(const decltype(SupervisorEnrollment::manifest)& verifiedManifest,
 		pid_t caller, int callerPin, int callerImage, ucred launcher, FD launcherPin,
 		pid_t child, FD childPin, FD serverImage, std::optional<ExternalSupervisor>& session,
-		FD initialLoader, std::optional<MemoryLaunch> memoryLaunch = {});
+		FD initialLoader, std::optional<MemoryLaunch> memoryLaunch = {},
+		std::optional<StartupWriterPin> writer = {});
 	ExternalSupervisor(ucred launcher, SupervisorEnrollment expected, FD parent, FD child, FD serverImage,
 		std::optional<LaunchCaller> caller = std::nullopt, FD initialLoader = {},
 		std::optional<MemoryLaunch> memoryLaunch = {}):

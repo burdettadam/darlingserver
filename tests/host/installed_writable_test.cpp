@@ -5,14 +5,89 @@
 #include <darlingserver/startup-writable-session.hpp>
 #include <darlingserver/metadata-parser.hpp>
 #include <darlingserver/native-child-gate.hpp>
+#include <darlingserver/external-supervisor.hpp>
+#include <linux/capability.h>
+#include <poll.h>
 #include <grp.h>
 #include <sys/prctl.h>
 
 using namespace DarlingServer;
 using namespace DarlingServer::Filesystem;
 
+static int waitForExit(pid_t pid) {
+	int state;
+	if (waitpid(pid, &state, 0) != pid || !WIFEXITED(state)) return 26;
+	return WEXITSTATUS(state);
+}
+
+static int observeServer(pid_t caller, FD callerPin, FD channel) {
+	FD image(open("/proc/self/exe", O_PATH | O_CLOEXEC)), serverPin;
+	pid_t server = -1;
+	std::optional<StartupWriterPin> unexpected;
+	pollfd ready{channel.fd(), POLLIN, 0};
+	if (poll(&ready, 1, 5000) != 1 || receiveStartupBirth(channel.fd(), {caller,0,0},
+			nullptr, server, serverPin, unexpected)) return 31;
+	const StartupWriterIds selected{60000,60000}, wrong{60001,60000};
+	for (const StartupWriterIds* expected : std::array<const StartupWriterIds*,3>{nullptr, &wrong, &selected}) {
+		pollfd input{channel.fd(), POLLIN, 0};
+		if (poll(&input, 1, 5000) != 1) return 22;
+		pid_t init = -1;
+		FD lifetime;
+		std::optional<StartupWriterPin> writer;
+		int error = receiveStartupBirth(channel.fd(), {server,1000,1000}, expected, init, lifetime, writer);
+		if (expected != &selected) {
+			if (!error || init != -1 || lifetime.fd() >= 0 || writer) return 23;
+		} else {
+			if (error) return -error;
+			if (!writer || writer->verify({server,1000,1000}, init, lifetime.fd())) return 24;
+			auto verify = [&](const StartupWriterPin* selectedWriter) {
+				return SupervisorDescendants::verifyLaunch(caller, callerPin.fd(), image.fd(),
+					server, serverPin, init, lifetime, image, selectedWriter);
+			};
+			// Isolate the hierarchy check from service confinement. The VM
+			// fixture initially has inspection authority, the service does not.
+			if (verify(nullptr) != -EPROTO) return 32;
+			if (int result = verify(&*writer)) return -result;
+			__user_cap_header_struct header{_LINUX_CAPABILITY_VERSION_3, 0};
+			__user_cap_data_struct empty[2]{};
+			if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || syscall(SYS_capset, &header, empty)) return 33;
+			if (verify(&*writer) != -EACCES) return 34;
+		}
+	}
+	if (send(channel.fd(), ".", 1, MSG_NOSIGNAL) != 1) return 25;
+	return waitForExit(caller);
+}
+
 int main(int argc, char** argv) {
 	if (argc != 3 || getuid() || prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) return 1;
+	FD report;
+	if (std::string_view(argv[2]) == "join") {
+		int sockets[2], enable = 1;
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) ||
+				setsockopt(sockets[0], SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable))) return 27;
+		FD observer(sockets[0]);
+		report = FD(sockets[1]);
+		int callerFd;
+		pid_t caller = NativeChild::create(NativeChild::PidNamespace::Inherit, callerFd);
+		if (caller < 0) return 28;
+		if (caller) {
+			report = {};
+			return observeServer(caller, FD(callerFd), std::move(observer));
+		}
+		observer = {};
+		NativeChild::Gate startup;
+		FD serverPin;
+		pid_t server = startup.create(serverPin);
+		if (server < 0) return 35;
+		if (server) {
+			const int fd = serverPin.fd();
+			if (sendSupervisorPacketN<1>(report.fd(), &server, sizeof(server), &fd, 1) ||
+					startup.release([] { return 0; })) return 36;
+			report = {};
+			return waitForExit(server);
+		}
+		startup.awaitRelease();
+	}
 	// Clone the waiting namespace init before opening the private store.
 	// Its lifetime ends with this fixture even on a failed assertion.
 	int ends[2], pin;
@@ -21,6 +96,7 @@ int main(int argc, char** argv) {
 	pid_t init = NativeChild::create(NativeChild::PidNamespace::New, pin);
 	if (init < 0) return 16;
 	if (!init) {
+		report = {};
 		parent = {};
 		char byte;
 		if (getpid() != 1 || setgroups(0, nullptr) || setresgid(1000,1000,1000) ||
@@ -57,6 +133,14 @@ int main(int argc, char** argv) {
 			prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) return 9;
 	if (int check = session.verifyStartupChildren(init, lifetime.fd())) return -check;
 	if (!session.verifyStartupChildren(init + 1, lifetime.fd())) return 18;
+	if (report.fd() >= 0) {
+		for (int i = 0; i < 3; ++i) {
+			FD endpoint(fcntl(report.fd(), F_DUPFD_CLOEXEC, 3));
+			if (session.reportStartupChildren(std::move(endpoint), init, lifetime.fd())) return 29;
+		}
+		if (read(report.fd(), &byte, 1) != 1 || byte != '.') return 30;
+		report = {};
+	}
 	NativeChild::Gate gate;
 	FD extraPin;
 	pid_t extra = gate.create(extraPin);

@@ -49,6 +49,9 @@ public:
 		const std::vector<gid_t>& groups, const Host& host, StartupComposefsRequest& request);
 
 	int verifyStartupChildren(pid_t init, int initPin) const { return _writer.verifyStartupChildren(init, initPin); }
+	int reportStartupChildren(FD channel, pid_t init, int initPin) const {
+		return _writer.reportStartupChildren(std::move(channel), init, initPin);
+	}
 	int retainWriter(Records::StartupRecordWriter::Reaper& output) const { return _writer.retain(output); }
 	bool pending() const noexcept { return _writer.pending(); }
 

@@ -19,10 +19,10 @@ namespace DarlingServer {
 int ExternalSupervisor::prepareLaunch(const decltype(SupervisorEnrollment::manifest)& verifiedManifest,
 	pid_t caller, int callerPin, int callerImage, ucred launcher, FD launcherPin,
 	pid_t child, FD childPin, FD serverImage, std::optional<ExternalSupervisor>& session,
-	FD initialLoader, std::optional<MemoryLaunch> memoryLaunch) {
+	FD initialLoader, std::optional<MemoryLaunch> memoryLaunch, std::optional<StartupWriterPin> writer) {
 	if (session) return -EBUSY;
 	if (int error = SupervisorDescendants::verifyLaunch(caller, callerPin, callerImage,
-		launcher.pid, launcherPin, child, childPin, serverImage)) return error;
+		launcher.pid, launcherPin, child, childPin, serverImage, writer ? &*writer : nullptr)) return error;
 
 	SupervisorEnrollment expected;
 	expected.nativeProcess = child;
@@ -35,6 +35,7 @@ int ExternalSupervisor::prepareLaunch(const decltype(SupervisorEnrollment::manif
 	session.emplace(launcher, expected, std::move(launcherPin), std::move(childPin), std::move(serverImage),
 		ExternalSupervisor::LaunchCaller{caller, std::move(lifetime), std::move(image)}, std::move(initialLoader),
 		std::move(memoryLaunch));
+	session->_writer = std::move(writer);
 	// Pinning the loader can fail even after the launch record was verified.
 	// Never publish a failed session or leave the caller stuck at EBUSY.
 	if (int error = session->status()) {
@@ -68,6 +69,9 @@ int ExternalSupervisor::validateLaunch() const {
 	if (!validEnrollment(_expected) ||
 		_launcher.pid <= 0 || _launcher.pid == _expected.nativeProcess ||
 		_launcher.pid == getpid() || _expected.nativeProcess == getpid()) return -EINVAL;
+	if (_writer) {
+		if (int error = _writer->verify(_launcher, _expected.nativeProcess, _child.fd())) return error;
+	}
 	return checkCaller();
 }
 
@@ -163,8 +167,8 @@ int checkImages(int image, std::initializer_list<pid_t> processes) {
 
 // Linux lists direct children per thread. Only use this on the waiting
 // single-threaded launch path. Recheck both edges after pinning the tasks.
-int pinChild(pid_t parent, pid_t& child, FD& pin) {
-	if (int error = NativeProc::readChildren(parent, child)) return error;
+int pinChild(pid_t parent, pid_t& child, FD& pin, pid_t sibling = -1) {
+	if (int error = NativeProc::readChildren(parent, child, sibling)) return error;
 	pin = FD(syscall(SYS_pidfd_open, child, 0));
 	if (pin.fd() < 0) return -errno;
 	if (int error = moveAboveStdio(pin)) return error;
@@ -179,19 +183,20 @@ int NativeChild::verifyOrdinaryImage(pid_t pid, FD& lifetime, int executable, ui
 	return verifyDirect(pid, lifetime);
 }
 
-int SupervisorDescendants::observe(int callerPin, pid_t caller, int callerImage, int serverImage,
-	SupervisorDescendants& output) {
+static int observeChain(int callerPin, pid_t caller, int callerImage, int serverImage,
+	SupervisorDescendants& output, const StartupWriterPin* writer) {
+	const pid_t sibling = writer ? writer->pid : -1;
 	if (output.serverPin.fd() >= 0 || output.childPin.fd() >= 0) return -EBUSY;
 	if (caller <= 1) return -EINVAL;
 	if (int error = ExecNativeObservers::inspect(callerPin, caller)) return error;
 	if (int error = checkImages(callerImage, {caller})) return error;
 	SupervisorDescendants observed;
 	if (int error = pinChild(caller, observed.server, observed.serverPin)) return error;
-	if (int error = pinChild(observed.server, observed.child, observed.childPin)) return error;
+	if (int error = pinChild(observed.server, observed.child, observed.childPin, sibling)) return error;
 	if (int error = checkImages(serverImage, {observed.server, observed.child})) return error;
 	pid_t server, child;
 	if (int error = NativeProc::readChildren(caller, server)) return error;
-	if (int error = NativeProc::readChildren(observed.server, child)) return error;
+	if (int error = NativeProc::readChildren(observed.server, child, sibling)) return error;
 	if (server != observed.server || child != observed.child) return -ESTALE;
 	if (int error = checkImages(callerImage, {caller})) return error;
 	if (int error = ExecNativeObservers::inspectLaunch(observed.serverPin.fd(), server,
@@ -202,8 +207,13 @@ int SupervisorDescendants::observe(int callerPin, pid_t caller, int callerImage,
 	return 0;
 }
 
+int SupervisorDescendants::observe(int callerPin, pid_t caller, int callerImage, int serverImage,
+	SupervisorDescendants& output) {
+	return observeChain(callerPin, caller, callerImage, serverImage, output, nullptr);
+}
+
 int SupervisorDescendants::verifyLaunch(pid_t caller, int callerPin, int callerImage,
-	pid_t server, FD& launcherPin, pid_t child, FD& childPin, FD& serverImage) {
+	pid_t server, FD& launcherPin, pid_t child, FD& childPin, FD& serverImage, const StartupWriterPin* writer) {
 	if (caller <= 1 || server <= 1 || child <= 1 ||
 		caller == server || caller == child || server == child ||
 		caller == getpid() || server == getpid() || child == getpid()) return -EINVAL;
@@ -217,7 +227,12 @@ int SupervisorDescendants::verifyLaunch(pid_t caller, int callerPin, int callerI
 		return error;
 
 	SupervisorDescendants observed;
-	if (int error = SupervisorDescendants::observe(callerPin, caller, callerImage, serverImage.fd(), observed))
+	if (writer) {
+		if (int error = NativePidfd::checkDirectIdentity(writer->lifetime.fd(), server,
+				writer->pid, writer->ids.uid, writer->ids.gid)) return error;
+		if (int error = checkImages(serverImage.fd(), {writer->pid})) return error;
+	}
+	if (int error = observeChain(callerPin, caller, callerImage, serverImage.fd(), observed, writer))
 		return error;
 	if (observed.server != server || observed.child != child) return -ESTALE;
 	if (int error = ExecNativeObservers::matchProcessPins(launcherPin.fd(), observed.serverPin.fd(), server))
@@ -237,6 +252,10 @@ int ExternalSupervisor::checkCaller() const {
 }
 
 int ExternalSupervisor::checkServerImages() const {
+	if (_writer) {
+		if (int error = _writer->verify(_launcher, _expected.nativeProcess, _child.fd())) return error;
+		if (int error = checkImages(_serverImage.fd(), {_writer->pid})) return error;
+	}
 	return checkImages(_serverImage.fd(), {_launcher.pid, _expected.nativeProcess});
 }
 
@@ -276,11 +295,11 @@ int SupervisorEndpoint::listenNative(gid_t group, FD& output) {
 }
 
 int SupervisorEndpoint::waitPending(int listener, int callerPin, NativeWorkContext::Clock::time_point deadline,
-	const NativeWorkContext& context, int childPin, int launcherPin) {
+	const NativeWorkContext& context, int childPin, int launcherPin, int writerPin) {
 	if (callerPin < 0) return -EBADF;
 	if (int error = listenerStatus(listener)) return error;
 	return serviceStatus(SupervisorTransport::waitCapture(context.withDeadline(deadline),
-		listener, childPin, launcherPin, POLLIN, callerPin));
+		listener, childPin, launcherPin, POLLIN, callerPin, -1, writerPin));
 }
 
 // Readiness can lapse before a nonblocking accept or receive. Retry only
@@ -290,7 +309,7 @@ int ExternalSupervisor::awaitInput(int fd, const NativeWorkContext& budget, Read
 	if (fd < 0) return -EBADF;
 	for (;;) {
 		if (int error = serviceStatus(SupervisorTransport::waitCapture(budget, fd, _child.fd(), _parent.fd(),
-			POLLIN, callerFd(), fd == _initial.fd() ? _replacement.fd() : -1)))
+			POLLIN, callerFd(), fd == _initial.fd() ? _replacement.fd() : -1, writerFd())))
 			return error;
 		int error = read();
 		if (!wouldRetry(error)) return error;
@@ -302,7 +321,7 @@ int ExternalSupervisor::awaitInput(int fd, const NativeWorkContext& budget, Read
 template<class Validate, class Send>
 int ExternalSupervisor::sendReply(int fd, const NativeWorkContext& budget, Validate validate, Send send) const {
 	for (;;) {
-		if (int error = serviceStatus(SupervisorTransport::waitCapture(budget, fd, _child.fd(), _parent.fd(), POLLOUT, callerFd())))
+		if (int error = serviceStatus(SupervisorTransport::waitCapture(budget, fd, _child.fd(), _parent.fd(), POLLOUT, callerFd(), -1, writerFd())))
 			return error;
 		if (int error = validate()) return error;
 		if (int error = serviceStatus(budget.checkpoint())) return error;
@@ -571,24 +590,23 @@ int ExternalSupervisor::LaunchAuthority::bindReported(pid_t& launcher, pid_t& ch
 	const auto& selected = _selection->selection;
 	const auto budget = record.requester.context(context.withDeadline(record.deadline));
 	ProcessPins pins{};
-	auto receive = [&](int socket, pid_t parent, int parentPin, pid_t& pid, FD& pin) {
+	std::optional<StartupWriterPin> stagedWriter;
+	auto receive = [&](int socket, pid_t parent, int parentPin, pid_t& pid, FD& pin,
+			const StartupWriterIds* writer = nullptr) {
 		if (int error = serviceStatus(SupervisorTransport::waitCapture(
 			budget, socket, parentPin, -1, POLLIN, caller.lifetime.fd()))) return error;
-		std::array<FD, 1> handles;
 		const ucred sender{parent, selected.launcherUid, selected.launcherGid};
-		if (int error = receiveSupervisorPacketN(socket, sender, &pid, sizeof(pid), 1, handles)) return error;
-		if (pid <= 1) return -EPROTO;
-		if (int error = ExecNativeObservers::inspect(handles[0].fd(), pid, parent)) return error;
-		pin = std::move(handles[0]);
-		return 0;
+		return receiveStartupBirth(socket, sender, writer, pid, pin, stagedWriter);
 	};
 	// A partial transfer cannot be retried or combined with another launch.
 	int error = receive(serverInput.fd(), caller.pid, caller.lifetime.fd(), pins.launcher, pins.launcherPin);
-	if (!error) error = receive(childInput.fd(), pins.launcher, pins.launcherPin.fd(), pins.child, pins.childPin);
+	if (!error) error = receive(childInput.fd(), pins.launcher, pins.launcherPin.fd(), pins.child, pins.childPin,
+		_selection->writer ? &*_selection->writer : nullptr);
 	if (!error) error = serviceStatus(budget.checkpoint());
 	if (error) return error;
 	launcher = pins.launcher;
 	child = pins.child;
+	record.writer = std::move(stagedWriter);
 	record.processes.emplace(std::move(pins));
 	return 0;
 } catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -598,7 +616,7 @@ int ExternalSupervisor::LaunchAuthority::bind(ProcessPins processes, NativeWorkC
 	if (_busy) return -EBUSY;
 	if (!_attempt || _attempt->processes) return -EALREADY;
 	if (!_attempt->caller) return -ENODATA;
-	if (_attempt->memory) return -EPERM;
+	if (_attempt->memory || _selection->writer) return -EPERM;
 	if (limit < _attempt->deadline) _attempt->deadline = limit;
 	_attempt->processes.emplace(std::move(processes));
 	return 0;
@@ -612,6 +630,8 @@ int ExternalSupervisor::LaunchAuthority::retireIfStopped() {
 	else if (NativeWorkContext::Clock::now() >= _attempt->deadline) result = -ETIMEDOUT;
 	else if (_attempt->caller)
 		result = processLifetimeStatus(_attempt->caller->lifetime.fd(), MissingLifetime::InvalidDescriptor);
+	if (!result && _attempt->writer)
+		result = processLifetimeStatus(_attempt->writer->lifetime.fd(), MissingLifetime::InvalidDescriptor);
 	if (!result && _attempt->processes) {
 		const auto& pins = *_attempt->processes;
 		result = processLifetimeStatus(pins.childPin.fd(), MissingLifetime::InvalidDescriptor);
@@ -658,13 +678,13 @@ int ExternalSupervisor::LaunchAuthority::enroll(
 	if (int error = checkPin(pins.launcherPin.fd(), pins.launcher, caller.pid)) return error;
 	if (int error = checkPin(pins.childPin.fd(), pins.child, pins.launcher)) return error;
 	if (int error = SupervisorEndpoint::waitPending(listener, caller.lifetime.fd(), deadline, budget,
-		pins.childPin.fd(), pins.launcherPin.fd()))
+		pins.childPin.fd(), pins.launcherPin.fd(), record.writer ? record.writer->lifetime.fd() : -1))
 		return error;
 	const auto& selected = _selection->selection;
 	if (int error = prepareLaunch(selected.generation.manifestDigest, caller.pid, caller.lifetime.fd(),
 		caller.image.fd(), {pins.launcher, selected.launcherUid, selected.launcherGid}, std::move(pins.launcherPin), pins.child,
 		std::move(pins.childPin), std::move(record.serverImage), session,
-		std::move(record.initialLoader), std::move(record.memory))) return error;
+		std::move(record.initialLoader), std::move(record.memory), std::move(record.writer))) return error;
 	if (int error = session->acceptEnrollment(listener, budget)) {
 		session.reset();
 		return error;
@@ -700,6 +720,7 @@ int ExternalSupervisor::enroll(FD connection, const NativeWorkContext& context) 
 	_spent = true;
 	int result = enrollOnce(std::move(connection), context);
 	_caller.reset();
+	_writer.reset();
 	return result;
 }
 

@@ -8,4 +8,4 @@ cd "$(dirname "$0")/.."
     src/startup-record-writer.cpp src/startup-writable-roots.cpp src/filesystem-writer-channel.cpp \
     src/filesystem-writer-authority.cpp src/filesystem-authority.cpp src/filesystem-protected-writer.cpp \
     src/filesystem-records.cpp src/filesystem-object.cpp src/protected-installation.cpp src/utility.cpp \
-    src/readable-object.cpp -lcrypto -lmount -o "${1:?absolute output path required}"
+    src/readable-object.cpp src/external-supervisor.cpp -lcrypto -lmount -o "${1:?absolute output path required}"

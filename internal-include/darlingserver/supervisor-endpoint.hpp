@@ -138,7 +138,7 @@ inline int connectStart(NativeConnection& output) {
 // independent launch record to acceptEnrollment.
 int listenNative(gid_t group, FD& output);
 int waitPending(int listener, int callerPin, NativeWorkContext::Clock::time_point deadline,
-	const NativeWorkContext& context = {}, int childPin = -1, int launcherPin = -1);
+	const NativeWorkContext& context = {}, int childPin = -1, int launcherPin = -1, int writerPin = -1);
 
 // The service supplies its pinned native runtime directory and the group
 // allowed to connect. Never replace an existing node or change process umask.

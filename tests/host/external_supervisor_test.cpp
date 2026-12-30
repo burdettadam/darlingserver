@@ -305,6 +305,8 @@ static int listenerExchange(pid_t child) {
 		auto gone = pin(departed);
 		reap(departed);
 		check(SupervisorEndpoint::waitPending(listener.fd(), gone.fd(), until) == -ESRCH);
+		// Losing the selected writer must also take precedence over readiness.
+		check(SupervisorEndpoint::waitPending(listener.fd(), parent.fd(), until, {}, -1, -1, gone.fd()) == -ESRCH);
 		// Cancel after an interrupted accept, while the same launcher is
 		// still queued. Only a fresh session may accept its connection.
 		{
