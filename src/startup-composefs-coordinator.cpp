@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/supervisor-enrollment.hpp>
+#include <darlingserver/startup-birth-report.hpp>
+#if DARLING_COMPOSEFS_EXEC_SUPERVISOR
+#include <darlingserver/startup-writable-session.hpp>
+#endif
 #include <darlingserver/supervisor-endpoint.hpp>
 #include <darlingserver/startup-composefs-coordinator.hpp>
 #include <darlingserver/metadata-parser.hpp>
@@ -836,12 +840,13 @@ int StartupComposefsChild::prepareNullDevice() {
 }
 
 int StartupComposefsChild::prepareExecutionSupervisor(const StartupComposefsGeneration& generation,
-	SupervisorMemoryMode mode, bool escrowStandardPlans) {
+	SupervisorMemoryMode mode, bool escrowStandardPlans,
+	StartupBirthReport* report, const Filesystem::StartupWritableSession* writable) {
 	if (_pidfd < 0) return -ENOENT;
 	const Filesystem::ComposefsGeneration* image = nullptr;
 	int error = generation.get(image);
 	if (error || !image) { retire(); return error ? error : -ENODATA; }
-	return enrollSupervisor(image->manifestDigest(), mode, escrowStandardPlans);
+	return enrollSupervisor(image->manifestDigest(), mode, escrowStandardPlans, report, writable);
 }
 
 int StartupComposefsChild::prepareExecutionSupervisor(const StartupProtectedGeneration& generation,
@@ -860,7 +865,8 @@ int StartupComposefsChild::prepareExecutionSupervisor(const StartupProtectedGene
 }
 
 int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGeneration& manifest,
-	SupervisorMemoryMode mode, bool escrowStandardPlans) {
+	SupervisorMemoryMode mode, bool escrowStandardPlans,
+	StartupBirthReport* report, const Filesystem::StartupWritableSession* writable) {
 	auto refuse = [&](int error) { retire(); return error; };
 	if (mode != SupervisorMemoryMode::WriteOnly && mode != SupervisorMemoryMode::IndependentReadWrite) return refuse(-EINVAL);
 	if (escrowStandardPlans && mode != SupervisorMemoryMode::IndependentReadWrite) return refuse(-EINVAL);
@@ -871,6 +877,17 @@ int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGenerat
 	SupervisorEndpoint::NativeConnection connection;
 	if (int error = SupervisorEndpoint::connectNative(_process, connection)) return refuse(error);
 	const auto& peer = connection.peer;
+	if (report) {
+		if (int error = report->matchControl(connection.control.fd(), peer)) return refuse(error);
+		if (writable) {
+#if DARLING_COMPOSEFS_EXEC_SUPERVISOR
+			if (int error = writable->reportStartupChildren(std::move(report->channel), _process, _pidfd))
+				return refuse(error);
+#else
+			return refuse(-ENOTSUP);
+#endif
+		} else if (int error = std::move(*report).send(_process, _pidfd)) return refuse(error);
+	}
 	FD initial, replacement;
 	if (int error = SupervisorTransport::enroll(connection.control.fd(), peer,
 		{4, _process, manifest}, _pidfd, initial, replacement)) return refuse(error);

@@ -12,6 +12,7 @@
 
 namespace DarlingServer {
 namespace Filesystem { class StartupWritableSession; }
+struct StartupBirthReport;
 class NativeNull;
 class StartupProtectedGeneration;
 
@@ -95,7 +96,8 @@ class StartupComposefsChild {
 	static int legacyChannelStatus(pid_t process, InitialImageMemoryCapture& initial,
 		ReplacementImageMemoryCapture& replacement);
 	int enrollSupervisor(const Filesystem::DeclarationGeneration& manifest,
-		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly, bool escrowStandardPlans = false);
+		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly, bool escrowStandardPlans = false,
+		StartupBirthReport* report = nullptr, const Filesystem::StartupWritableSession* writable = nullptr);
 	friend class StartupComposefsCoordinator;
 	friend class StartupFilesystem;
 public:
@@ -123,7 +125,8 @@ public:
 	// native IDs. Missing or invalid supervision retires the waiting child.
 	int verifyWritableStartup(const Filesystem::StartupWritableSession& session) const;
 	int prepareExecutionSupervisor(const StartupComposefsGeneration& generation,
-		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly, bool escrowStandardPlans = false);
+		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly, bool escrowStandardPlans = false,
+		StartupBirthReport* report = nullptr, const Filesystem::StartupWritableSession* writable = nullptr);
 	int prepareExecutionSupervisor(const StartupProtectedGeneration& generation,
 		SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly, bool escrowStandardPlans = false);
 	// Configure one post-loader capture by the already trusted native startup

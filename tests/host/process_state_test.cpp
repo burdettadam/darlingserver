@@ -38,6 +38,19 @@ int main(int argc, char** argv) {
 
 	pid_t pid = fork();
 	if (pid == 0) {
+		int sockets[2], pipefd[2];
+		if (pipe(sockets) || pipe(pipefd)) _exit(2);
+		int extra = fcntl(pipefd[0], F_DUPFD, 200);
+		if (extra < 0) _exit(2);
+		sanitizeProcessState(pipefd[1], sockets[0]);
+		_exit(isOpen(pipefd[1]) && isOpen(sockets[0]) && !isOpen(pipefd[0]) &&
+			!isOpen(sockets[1]) && !isOpen(extra) ? 0 : 1);
+	}
+	int pairStatus;
+	if (pid < 0 || waitpid(pid, &pairStatus, 0) != pid || !WIFEXITED(pairStatus) ||
+			WEXITSTATUS(pairStatus)) return 1;
+	pid = fork();
+	if (pid == 0) {
 		int keep[2], extra[2];
 		if (pipe(keep) != 0 || pipe(extra) != 0 || chdir(argv[1]) != 0) {
 			_exit(2);

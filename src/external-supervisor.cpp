@@ -513,42 +513,6 @@ int ExternalSupervisor::LaunchAuthority::copyCallerLifetime(FD& output) const {
 	return copyLaunchDescriptor(_attempt->caller->lifetime, output);
 }
 
-namespace {
-int checkReportPeer(int channel, pid_t service) {
-	if (channel < 3 || service <= 1) return -EINVAL;
-	FD peer;
-	if (int error = SupervisorTransport::pinExpectedChannelPeer(channel, {service, 0, 0}, peer)) return error;
-	if (int error = SupervisorTransport::supervisorStatus(peer.fd())) return error;
-	return SupervisorTransport::channelShutdownStatus(channel);
-}
-}
-
-// Only the single-threaded pre-exec child may create a passing alias.
-// Its original endpoint stays private even if exec fails.
-int ExternalSupervisor::LaunchAuthority::BirthReport::passToExec(pid_t service, FD& output) const {
-	if (output.fd() >= 0) return -EBUSY;
-	if (int error = checkReportPeer(channel.fd(), service)) return error;
-	const int flags = fcntl(channel.fd(), F_GETFD);
-	if (flags < 0) return -errno;
-	if (!(flags & FD_CLOEXEC)) return -EINVAL;
-	int copy = fcntl(channel.fd(), F_DUPFD, 3);
-	if (copy < 0) return -errno;
-	output = FD(copy);
-	return 0;
-}
-
-int ExternalSupervisor::LaunchAuthority::BirthReport::recover(FD input, pid_t service) {
-	if (channel.fd() >= 0) return -EBUSY;
-	if (input.fd() < 3) return -EINVAL;
-	const int flags = fcntl(input.fd(), F_GETFD);
-	if (flags < 0) return -errno;
-	if (flags & FD_CLOEXEC) return -EINVAL;
-	if (fcntl(input.fd(), F_SETFD, flags | FD_CLOEXEC)) return -errno;
-	if (int error = checkReportPeer(input.fd(), service)) return error;
-	channel = std::move(input);
-	return 0;
-}
-
 // Only the directly launched CLI receives both channels. Check both
 // against its live parent and reject aliases before publishing either.
 int ExternalSupervisor::LaunchAuthority::CallerDelivery::recoverReports(FD first, FD second) {
@@ -563,15 +527,6 @@ int ExternalSupervisor::LaunchAuthority::CallerDelivery::recoverReports(FD first
 	server = std::move(launcher);
 	child = std::move(target);
 	return 0;
-}
-
-// Each direct parent sends one creation pin on its own private socket.
-// Neither the public start request nor enrollment supplies these handles.
-int ExternalSupervisor::LaunchAuthority::BirthReport::send(pid_t child, int pin) && {
-	FD endpoint(std::move(channel));
-	if (endpoint.fd() < 0) return -EBADF;
-	if (child <= 1 || pin < 0) return -EINVAL;
-	return sendSupervisorPacketN<1>(endpoint.fd(), &child, sizeof(child), &pin, 1);
 }
 
 int ExternalSupervisor::LaunchAuthority::bindReported(pid_t& launcher, pid_t& child,

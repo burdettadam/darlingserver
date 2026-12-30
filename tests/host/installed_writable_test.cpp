@@ -60,13 +60,18 @@ static int observeServer(pid_t caller, FD callerPin, FD channel) {
 
 int main(int argc, char** argv) {
 	if (argc != 3 || getuid() || prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) return 1;
-	FD report;
+	FD report, control;
+	const ucred service{getpid(), 0, 0};
 	if (std::string_view(argv[2]) == "join") {
 		int sockets[2], enable = 1;
 		if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) ||
 				setsockopt(sockets[0], SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable))) return 27;
 		FD observer(sockets[0]);
 		report = FD(sockets[1]);
+		int link[2];
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, link)) return 37;
+		FD serviceEnd(link[0]);
+		control = FD(link[1]);
 		int callerFd;
 		pid_t caller = NativeChild::create(NativeChild::PidNamespace::Inherit, callerFd);
 		if (caller < 0) return 28;
@@ -75,6 +80,7 @@ int main(int argc, char** argv) {
 			return observeServer(caller, FD(callerFd), std::move(observer));
 		}
 		observer = {};
+		serviceEnd = {};
 		NativeChild::Gate startup;
 		FD serverPin;
 		pid_t server = startup.create(serverPin);
@@ -87,6 +93,14 @@ int main(int argc, char** argv) {
 			return waitForExit(server);
 		}
 		startup.awaitRelease();
+		StartupBirthReport inherited;
+		FD saved(fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3));
+		if (!saved || dup2(report.fd(), STDIN_FILENO) < 0 ||
+				inherited.inherit(FD(fcntl(report.fd(), F_DUPFD, 3))) != -EINVAL ||
+				dup2(saved.fd(), STDIN_FILENO) < 0) return 38;
+		if (fcntl(report.fd(), F_SETFD, 0) || inherited.inherit(std::move(report)) ||
+				fcntl(inherited.channel.fd(), F_GETFD) != FD_CLOEXEC) return 39;
+		report = std::move(inherited.channel);
 	}
 	// Clone the waiting namespace init before opening the private store.
 	// Its lifetime ends with this fixture even on a failed assertion.
@@ -97,6 +111,7 @@ int main(int argc, char** argv) {
 	if (init < 0) return 16;
 	if (!init) {
 		report = {};
+		control = {};
 		parent = {};
 		char byte;
 		if (getpid() != 1 || setgroups(0, nullptr) || setresgid(1000,1000,1000) ||
@@ -134,6 +149,11 @@ int main(int argc, char** argv) {
 	if (int check = session.verifyStartupChildren(init, lifetime.fd())) return -check;
 	if (!session.verifyStartupChildren(init + 1, lifetime.fd())) return 18;
 	if (report.fd() >= 0) {
+		StartupBirthReport tested{std::move(report)};
+		if (tested.matchControl(tested.channel.fd(), service) != -EINVAL ||
+				tested.matchControl(control.fd(), {getpid(), 0, 0}) != -EPERM ||
+				tested.matchControl(control.fd(), service)) return 40;
+		report = std::move(tested.channel);
 		for (int i = 0; i < 3; ++i) {
 			FD endpoint(fcntl(report.fd(), F_DUPFD_CLOEXEC, 3));
 			if (session.reportStartupChildren(std::move(endpoint), init, lifetime.fd())) return 29;

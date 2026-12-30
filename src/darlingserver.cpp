@@ -73,6 +73,7 @@
 #include <darlingserver/native-data-volume.hpp>
 #include <darlingserver/protected-legacy.hpp>
 #include <darlingserver/installed-writable.hpp>
+#include <darlingserver/startup-birth-report.hpp>
 #include <darlingserver/legacy-lower-projection.hpp>
 #include <darlingserver/system-config.hpp>
 #include <darlingserver/translation-job.hpp>
@@ -690,16 +691,23 @@ static void regain_privileges() {
 	}
 };
 
-// Closes every descriptor from 3 up, except keep.
-static void closeInheritedFds(int keep) {
+// Keep only readiness and, for an installed supervised launch, its
+// validated private report socket. Neither may survive another exec.
+static void closeInheritedFds(int keep, int report) {
 #ifdef SYS_close_range
+	unsigned int first = 3;
 	bool closed = true;
-	if (keep > 3) {
-		closed = syscall(SYS_close_range, 3, keep - 1, 0) == 0;
+	if (report < keep) std::swap(report, keep);
+	for (int retained : {keep, report}) {
+		if (retained < 3) continue;
+		unsigned int next = static_cast<unsigned int>(retained);
+		if (first < next && syscall(SYS_close_range, first, next - 1, 0)) {
+			closed = false;
+			break;
+		}
+		first = next + 1;
 	}
-	if (closed && syscall(SYS_close_range, (keep >= 3) ? keep + 1 : 3, ~0U, 0) == 0) {
-		return;
-	}
+	if (closed && syscall(SYS_close_range, first, ~0U, 0) == 0) return;
 #endif
 	// kernels before 5.9
 	std::vector<int> fds;
@@ -711,7 +719,7 @@ static void closeInheritedFds(int keep) {
 	while (struct dirent* ent = readdir(dir)) {
 		char* end;
 		long fd = strtol(ent->d_name, &end, 10);
-		if (*end == '\0' && end != ent->d_name && fd > STDERR_FILENO && fd != keep && fd != dirfd(dir)) {
+		if (*end == '\0' && end != ent->d_name && fd > STDERR_FILENO && fd != keep && fd != report && fd != dirfd(dir)) {
 			fds.push_back(fd);
 		}
 	}
@@ -727,7 +735,7 @@ static mode_t userUmask = 022;
 // The launcher starts us as root, but with the process state the user started the launcher with.
 // Reset what could make the root part of the start-up act differently or stop half-way, or leave a
 // core file of a root process somewhere the user chose.
-static void sanitizeProcessState(int pipefd) {
+static void sanitizeProcessState(int pipefd, int report = -1) {
 	// Missing standard descriptors would be taken by the files and directories opened as root below.
 	for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++) {
 		if (fcntl(fd, F_GETFD) < 0 && errno == EBADF) {
@@ -738,8 +746,7 @@ static void sanitizeProcessState(int pipefd) {
 		}
 	}
 
-	// The pipe to the launcher is the only other descriptor meant for us.
-	closeInheritedFds(pipefd);
+	closeInheritedFds(pipefd, report);
 
 	// Ignored and blocked signals survive exec. An ignored SIGCHLD would make the waits for our own
 	// helper processes fail; others would change how a failure ends.
@@ -1493,6 +1500,13 @@ int main(int argc, char** argv) {
 	const uid_t userUID = runningAsRoot() ? originalUID : getuid();
 	const gid_t userGID = runningAsRoot() ? originalGID : getgid();
 
+	DarlingServer::StartupBirthReport birth;
+	if (composefsSelected && DARLING_COMPOSEFS_EXEC_SUPERVISOR && argc > 6) {
+		if (argc != 7) exit(EX_OSERR);
+		const int channel = parseNumericArgument("report fd", argv[6], 3, INT_MAX);
+		if (channel == pipefd || birth.inherit(DarlingServer::FD(channel))) exit(EX_OSERR);
+	}
+
 	// A supervised start keeps the launcher waiting through enrollment.
 	// Validate the inherited writer before setup can reuse a closed slot.
 	if (enrollmentRequired) {
@@ -1507,7 +1521,7 @@ int main(int argc, char** argv) {
 		close(pipefd);
 		pipefd = writer;
 	}
-	sanitizeProcessState(pipefd);
+	sanitizeProcessState(pipefd, birth.channel.fd());
 
 	// the launcher starts us with the user's supplementary groups
 	int groupCount = getgroups(0, NULL);
@@ -1790,6 +1804,7 @@ int main(int argc, char** argv) {
 		exit(1);
 	} else if (launchdGlobalPID == 0) {
 		// this is the child
+		birth.channel = {};
 		if (enrollmentRequired || !protectedStartup) close(pipefd);
 		close(childWaitFDs[1]);
 
@@ -1968,7 +1983,9 @@ int main(int argc, char** argv) {
 			if (DarlingServer::InstalledWritable::selected)
 				generationError = protectedStartupChild.verifyWritableStartup(writableSession);
 			if (!generationError)
-				generationError = protectedStartupChild.prepareExecutionSupervisor(preparedComposefsGeneration);
+				generationError = protectedStartupChild.prepareExecutionSupervisor(preparedComposefsGeneration,
+					DarlingServer::SupervisorMemoryMode::WriteOnly, false, birth.channel ? &birth : nullptr,
+					DarlingServer::InstalledWritable::selected ? &writableSession : nullptr);
 		}
 #endif
 		if (DarlingServer::ProtectedLegacy::enrollSupervisor && !generationError) {

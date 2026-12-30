@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/native-work.hpp>
+#include <darlingserver/startup-birth-report.hpp>
 #include <darlingserver/capture-policy.hpp>
 #include <optional>
 #include <darlingserver/native-standard-snapshot.hpp>
@@ -146,14 +147,7 @@ public:
 		protected:
 			~CallerWatch() = default;
 		};
-		struct BirthReport {
-			FD channel;
-			// The trusted native owner supplies the service PID. These sockets
-			// carry lifetime evidence only, never a guest launch permission.
-			int passToExec(pid_t service, FD& output) const;
-			int recover(FD input, pid_t service);
-			int send(pid_t child, int pin) &&;
-		};
+		using BirthReport = StartupBirthReport;
 		// Only the gated child receives these close-on-exec handles.
 		// The native CLI is an O_PATH pin for execveat, never a readable
 		// supervisor descriptor. The guest image has a separate lifetime.
