@@ -3,6 +3,7 @@
 #include <darlingserver/supervisor-record.hpp>
 #include <darlingserver/composefs-image.hpp>
 #include <darlingserver/metadata-parser.hpp>
+#include <darlingserver/file-digest.hpp>
 #include <darlingserver/sealed-payload.hpp>
 #include "initial_image.h"
 #include <fcntl.h>
@@ -67,9 +68,39 @@ int readSelected(std::initializer_list<const char*> parents, const char* name,
 	return digest == expected ? 0 : -ESTALE;
 }
 
+// CMake installs one loader twice. Match the server's O_PATH pin to
+// the selected build before starting a caller. Never pass the readable
+// description to a child.
+int verifyLoader(int pin, const std::vector<InstallationDeclarations::PayloadDigest>& files) {
+	auto lookup = [&](const char* path) {
+		return std::find_if(files.begin(), files.end(), [&](const auto& file) { return file.path == path; });
+	};
+	auto loader = lookup("usr/libexec/darling/mldr");
+	auto binfmt = lookup("bin/mldr");
+	if (loader == files.end() || binfmt == files.end()) return -ENODATA;
+	if (loader->size != binfmt->size || loader->digest != binfmt->digest) return -ESTALE;
+
+	FD file;
+	struct stat before{}, after{};
+	if (int error = openRecord({"usr", "libexec", "darling", "usr", "libexec", "darling"},
+		"mldr", file, before, RecordUse::Executable)) return error;
+	if (before.st_gid || (before.st_mode & 07777) != 0755) return -EPERM;
+	if (uint64_t(before.st_size) != loader->size) return -ESTALE;
+	ReadableObject source;
+	if (int error = ReadableObject::pin(file.fd(), source)) return error;
+	bool matches = false;
+	if (int error = source.matches(pin, matches)) return error;
+	if (!matches) return -ESTALE;
+	Hash actual{};
+	if (int error = fileDigest(source.descriptor(), loader->size, actual)) return error;
+	if (fstat(source.descriptor(), &after)) return -errno;
+	if (!SealedPayload::sameSealedSourceObservation(before, after)) return -ESTALE;
+	return actual == loader->digest ? 0 : -ESTALE;
+}
+
 // Retain bytes only. A matching generation does not register a process or
 // authorize execution. The server still verifies the complete installation.
-int prepareInitialImage(const ProtectedGenerationSelection& selected, FD& output) {
+int prepareInitialImage(const ProtectedGenerationSelection& selected, int loader, FD& output) {
 	const auto root = {"var", "lib", "darling", "composefs", "generation"};
 	std::string bytes;
 	if (int error = readSelected(root, "generation.json", selected.manifestDigest, bytes)) return error;
@@ -91,6 +122,7 @@ int prepareInitialImage(const ProtectedGenerationSelection& selected, FD& output
 	std::vector<InstallationDeclarations::PayloadDigest> files;
 	if (int error = readPayloadManifest(bytes, declarations, files)) return error;
 	if (declarations != envelope.declarations) return -ESTALE;
+	if (int error = verifyLoader(loader, files)) return error;
 	auto initial = [](const auto& entry) { return entry.path == "usr/libexec/darling/vchroot"; };
 	auto entry = std::find_if(manifest.entries.begin(), manifest.entries.end(), initial);
 	auto payload = std::find_if(files.begin(), files.end(), initial);
@@ -163,9 +195,10 @@ int DarlingServer::loadSupervisorInstallation(std::unique_ptr<const SupervisorSe
 	if (!candidate->writer->separateFrom(candidate->selection.launcherUid,
 			candidate->selection.launcherGid)) return -EINVAL;
 #endif
-	if (int error = Filesystem::prepareInitialImage(candidate->selection.generation, candidate->initialImage.emplace()))
-		return error;
 	if (int error = loadExecutables(candidate->caller, candidate->server, candidate->loader)) return error;
+	if (int error = Filesystem::prepareInitialImage(candidate->selection.generation, candidate->loader.fd(),
+		candidate->initialImage.emplace()))
+		return error;
 	output = std::move(candidate);
 	return 0;
 }
