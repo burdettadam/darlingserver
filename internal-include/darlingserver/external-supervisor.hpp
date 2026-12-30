@@ -108,6 +108,18 @@ public:
 			peer = _attempt->requester;
 			return 0;
 		}
+		// Only the parent attaching the gated caller watch may transfer
+		// cancellation monitoring. Preserve the original request deadline.
+		int observeCallerRequest(Request& peer, Clock::time_point& deadline) const {
+			if (!_busy || peer.channel() >= 0) return -EBUSY;
+			if (!_attempt || !_attempt->caller || !_attempt->memory || _attempt->processes)
+				return -ENODATA;
+			if (int error = _attempt->requester.status()) return error;
+			if (Clock::now() >= _attempt->deadline) return -ETIMEDOUT;
+			peer = _attempt->requester;
+			deadline = _attempt->deadline;
+			return 0;
+		}
 		// Only a prepared initial launch with no child can be withdrawn
 		// here. Launched callers must go through their existing reaper.
 		int withdrawPrepared() {
