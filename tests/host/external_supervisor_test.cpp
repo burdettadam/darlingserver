@@ -2,6 +2,7 @@
 #include <darlingserver/supervisor-endpoint.hpp>
 #include <darlingserver/supervisor-enrollment.hpp>
 #include <darlingserver/external-supervisor.hpp>
+#include <darlingserver/native-child-gate.hpp>
 #include <darlingserver/exec-native-observers.hpp>
 #include <cstdlib>
 #include <cstring>
@@ -369,6 +370,8 @@ static void observeDescendants() {
 		return SupervisorDescendants::observe(caller.fd(), getpid(), cli, server, result);
 	};
 	check(observe(image.fd(), image.fd()) == -ECHILD);
+	NativeChild::OrdinaryServer ordinary;
+	check(ordinary.verify(getpid(), image.fd(), getuid(), getgid()) == -ECHILD);
 	int ready[2], stop[2];
 	check(!pipe2(ready, O_CLOEXEC) && !pipe2(stop, O_CLOEXEC));
 	auto server = fork();
@@ -398,6 +401,7 @@ static void observeDescendants() {
 	check(sibling >= 0);
 	if (!sibling) _exit(0);
 	check(observe(image.fd(), image.fd()) == -EPROTO);
+	check(ordinary.verify(getpid(), image.fd(), getuid(), getgid()) == -EPROTO);
 	reap(sibling);
 	check(result.serverPin.fd() < 0 && result.childPin.fd() < 0);
 	check(!observe(image.fd(), image.fd()));

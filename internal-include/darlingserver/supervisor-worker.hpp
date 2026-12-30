@@ -38,7 +38,7 @@ struct Readiness {
 		return true;
 	}
 
-	bool publish(pid_t child, FD& lifetime, int executable, int control) {
+	bool publish(pid_t child, FD& lifetime, int executable, int serverImage, int control) {
 		pollfd wait[] = {{socket.fd(), POLLIN, 0}, {lifetime.fd(), POLLIN, 0},
 			{control, POLLIN | POLLRDHUP, 0}};
 		const auto start = NativeChild::milliseconds();
@@ -49,13 +49,19 @@ struct Readiness {
 			if (now < start || now - start >= 150000) return false;
 			count = poll(wait, 3, 150000 - (now - start));
 		} while (count < 0 && errno == EINTR);
+		NativeChild::OrdinaryServer server;
+		auto matches = [&] {
+			return !NativeChild::verifyOrdinaryImage(child, lifetime, executable, getuid(), getgid()) &&
+				!server.verify(child, serverImage, getuid(), getgid()) &&
+				!NativeChild::verifyDirect(child, lifetime);
+		};
 		if (count != 1 || wait[0].revents != POLLIN ||
 			receiveStartupMessage(socket.fd(), {child, getuid(), getgid()}, "READY=1") ||
-			NativeChild::verifyOrdinaryImage(child, lifetime, executable, getuid(), getgid())) return false;
+			!matches()) return false;
 		socket = {};
 		if (control < 0) return sd_notify(1, "READY=1") > 0;
 		if (sd_notify(0, "READY=1") <= 0 || sd_notify_barrier(1, 2000000) <= 0) return false;
-		return !NativeChild::verifyOrdinaryImage(child, lifetime, executable, getuid(), getgid()) &&
+		return matches() &&
 			send(control, "R", 1, MSG_NOSIGNAL | MSG_DONTWAIT) == 1;
 	}
 };
@@ -75,6 +81,9 @@ int run(char* const arguments[], Check check, int control = -1) {
 	FD executable;
 	struct stat cli{};
 	if (SupervisorRecord::pinCaller(executable, cli) || (cli.st_mode & (S_ISUID | S_ISGID))) return 2;
+	FD server;
+	struct stat image{};
+	if (SupervisorRecord::pinServer(server, image) || (image.st_mode & (S_ISUID | S_ISGID))) return 2;
 	Readiness readiness;
 	if (!readiness.open()) return 3;
 	std::string home = "HOME=" + state, prefix = "DPREFIX=" + state + "/prefix";
@@ -96,7 +105,7 @@ int run(char* const arguments[], Check check, int control = -1) {
 		if (control >= 0 && poll(&stop, 1, 0) != 0) return -ECANCELED;
 		return NativeChild::verifyDirect(child, lifetime);
 	});
-	if (!error && readiness.publish(child, lifetime, executable.fd(), control)) {
+	if (!error && readiness.publish(child, lifetime, executable.fd(), server.fd(), control)) {
 		if (control < 0) return exited(child, lifetime.fd()) ? 0 : 7;
 		// The connection owns this invocation only. A disconnect never
 		// targets another unit, even if the manager has started a retry.

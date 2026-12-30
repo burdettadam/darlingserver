@@ -33,6 +33,15 @@ inline int verifyDirect(pid_t pid, FD& lifetime) {
 // Readiness alone is not an image check or a source of identity.
 int verifyOrdinaryImage(pid_t pid, FD& lifetime, int executable, uid_t uid, gid_t gid);
 
+// Only the foreground CLI is single-threaded. Its running server can
+// already have worker threads and must retain its identity across READY.
+class OrdinaryServer {
+	FD lifetime;
+	pid_t pid = -1;
+public:
+	int verify(pid_t cli, int executable, uid_t uid, gid_t gid);
+};
+
 // Single-threaded native parent. The owner retains the creation pidfd
 // through release or rollback, and is responsible for reaping either way.
 class Gate final {

@@ -170,13 +170,30 @@ int checkImages(int image, std::initializer_list<pid_t> processes, int root = AT
 
 // Linux lists direct children per thread. Only use this on the waiting
 // single-threaded launch path. Recheck both edges after pinning the tasks.
-int pinChild(pid_t parent, pid_t& child, FD& pin, pid_t sibling = -1) {
+int openChild(pid_t parent, pid_t& child, FD& pin, pid_t sibling) {
 	if (int error = NativeProc::readChildren(parent, child, sibling)) return error;
 	pin = FD(syscall(SYS_pidfd_open, child, 0));
 	if (pin.fd() < 0) return -errno;
-	if (int error = moveAboveStdio(pin)) return error;
+	return moveAboveStdio(pin);
+}
+
+int pinChild(pid_t parent, pid_t& child, FD& pin, pid_t sibling = -1) {
+	if (int error = openChild(parent, child, pin, sibling)) return error;
 	return ExecNativeObservers::inspect(pin.fd(), child, parent);
 }
+}
+
+int NativeChild::OrdinaryServer::verify(pid_t cli, int executable, uid_t uid, gid_t gid) {
+	if (!lifetime) {
+		if (int error = openChild(cli, pid, lifetime, -1)) return error;
+	}
+	if (int error = NativePidfd::checkDirectIdentity(lifetime.fd(), cli, pid, uid, gid)) return error;
+	if (int error = checkImages(executable, {pid})) return error;
+	pid_t current;
+	if (int error = NativeProc::readChildren(cli, current)) return error;
+	if (current != pid) return -ESTALE;
+	if (int error = NativePidfd::checkDirectIdentity(lifetime.fd(), cli, pid, uid, gid)) return error;
+	return processLifetimeStatus(lifetime.fd());
 }
 
 int NativeChild::verifyOrdinaryImage(pid_t pid, FD& lifetime, int executable, uid_t uid, gid_t gid) {
