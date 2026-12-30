@@ -5,12 +5,14 @@
 #include <darlingserver/supervisor-account.hpp>
 #include <darlingserver/native-startup-children.hpp>
 #include <systemd/sd-daemon.h>
+#include <darlingserver/supervisor-channel.hpp>
+#include <darlingserver/supervisor-unit-owner.hpp>
 #include <sys/prctl.h>
 
 using namespace DarlingServer;
 using Observer = NativeExecGenerationObserver;
 
-static int exercise(int image, const sigset_t& signals, bool mismatch) {
+static int exercise(int image, const ucred& service, int channel, int peer, bool mismatch) {
 	StartupComposefsSelection selection{};
 	selection.launcherUid = 1000;
 	selection.launcherGid = 1000;
@@ -52,13 +54,31 @@ static int exercise(int image, const sigset_t& signals, bool mismatch) {
 		if (!result.succeeded() || observer->heldObservation(held) ||
 			NativeChild::verifyOrdinaryImage(child, pin, image, selection.launcherUid,
 				selection.launcherGid)) return 8;
-		// Let the independent VM checker inspect the stopped CLI.
-		int signal;
-		if (sd_notify(0, "READY=1") <= 0 || sigwait(&signals, &signal) ||
-			signal != SIGUSR1 || NativeChild::verifyOrdinaryImage(child, pin, image,
-				selection.launcherUid, selection.launcherGid)) return 9;
-		if (observer->resume(generation) || !observer->waitExit({}, generation, status).succeeded() ||
-			!WIFEXITED(status) || WEXITSTATUS(status)) return 10;
+		const pid_t self = getpid();
+		auto receive = [&](char expected) {
+			pollfd input{channel, POLLIN | POLLRDHUP, 0};
+			if (poll(&input, 1, 5000) != 1 || input.revents != POLLIN) return false;
+			char marker;
+			std::array<FD, 1> none;
+			return !SupervisorTransport::supervisorStatus(peer) &&
+				!receiveSupervisorPacketN(channel, service, &marker, 1, 0, none) &&
+				marker == expected && !SupervisorTransport::channelShutdownStatus(channel);
+		};
+		if (sendSupervisorPacket(channel, &self, sizeof(self)) || !receive('V') ||
+			sd_notify(0, "READY=1") <= 0) return 9;
+		if (!receive('C')) {
+			if (!observer->retire().succeeded() ||
+				!SupervisorTransport::channelShutdownStatus(channel)) return 10;
+		} else {
+			if (NativeChild::verifyOrdinaryImage(child, pin, image, selection.launcherUid,
+					selection.launcherGid) || SupervisorTransport::supervisorStatus(peer) ||
+				SupervisorTransport::channelShutdownStatus(channel) || observer->resume(generation) ||
+				!observer->waitExit({}, generation, status).succeeded() ||
+				!WIFEXITED(status) || WEXITSTATUS(status)) return 17;
+			if (sendSupervisorPacket(channel, "X", 1)) return 18;
+			pollfd end{channel, POLLRDHUP, 0};
+			if (poll(&end, 1, 5000) != 1 || !(end.revents & POLLRDHUP)) return 19;
+		}
 	}
 	return waitpid(child, &status, WNOHANG) == -1 && errno == ECHILD ? 0 : 11;
 }
@@ -84,16 +104,10 @@ static int inspectOwner(int image, const char* mainPid) {
 	selection.launcherGid = 1000;
 	std::vector<gid_t> groups;
 	if (SupervisorService::resolveLauncherGroups(selection, groups)) return 14;
-	std::vector<char> buffer(NativeProcessIdentity::statusCapacity);
-	std::string_view record;
-	int tracer, threads, nnp;
 	if (NativeProc::matchExecutable(image, directory.fd()) ||
 		NativeProcessIdentity::matchUserNamespace(directory.fd(), ns.fd()) ||
-		NativeProc::readRecord("status", buffer.data(), buffer.size(), record, directory.fd()) ||
-		NativeProcessIdentity::credentials(record, selection.launcherUid, selection.launcherGid, groups) ||
-		ExecNativeObservers::field(record, "TracerPid:", tracer) || tracer != owner ||
-		ExecNativeObservers::field(record, "Threads:", threads) || threads != 1 ||
-		ExecNativeObservers::field(record, "NoNewPrivs:", nnp) || nnp != 1) return 15;
+		SupervisorUnitOwner::checkStoppedChild(child.fd(), pid, owner, selection.launcherUid,
+			selection.launcherGid, groups)) return 15;
 	pid_t again;
 	if (NativeProc::readChildren(owner, again) || again != pid ||
 		NativePidfd::checkDirectIdentity(child.fd(), owner, pid, 1000, 1000) ||
@@ -103,14 +117,17 @@ static int inspectOwner(int image, const char* mainPid) {
 
 int main(int argc, char** argv) {
 	alarm(30);
-	sigset_t signals;
-	sigemptyset(&signals);
-	sigaddset(&signals, SIGUSR1);
 	FD image(open("/usr/bin/darling", O_PATH | O_NOFOLLOW | O_CLOEXEC));
 	if (getppid() != 1 || getuid() != 1000 || getgid() != 1000 || !image ||
-		prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1 || sigprocmask(SIG_BLOCK, &signals, nullptr)) return 1;
+		prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return 1;
 	if (argc == 3 && !strcmp(argv[1], "--check-owner")) return inspectOwner(image.fd(), argv[2]);
-	if (argc != 1) return 1;
-	if (int error = exercise(image.fd(), signals, true)) return error;
-	return exercise(image.fd(), signals, false);
+	if (argc != 1 || sd_listen_fds(1) != 1) return 1;
+	const int channel = SD_LISTEN_FDS_START;
+	ucred service{};
+	FD peer;
+	if (readChannelPeer(channel, service) || service.pid <= 1 || service.uid || service.gid ||
+		SupervisorTransport::prepareChannel(channel, service) ||
+		SupervisorTransport::pinExpectedChannelPeer(channel, service, peer)) return 20;
+	if (int error = exercise(image.fd(), service, channel, peer.fd(), true)) return error;
+	return exercise(image.fd(), service, channel, peer.fd(), false);
 }

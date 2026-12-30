@@ -137,23 +137,33 @@ Never use this policy with the installed service.
 
 ## Ordinary CLI at the exec stop
 
-In a disposable VM link `exec-owner.cpp` with the external supervisor,
-selection objects and libsystemd. Install it as `/fixture1290/owner`. Use
-a separate Type=notify service with the supervisor's sandbox, empty
-capability set and NoNewPrivileges. Omit LoadCredential and RuntimeDirectory.
-Select the ordinary account and primary group (both 1000), set
-RemainAfterExit=yes and use these commands.
+Use the disposable preparation VM and its isolated policy. Replace the
+preparation observer with `observed-start.cpp`, linked the same way.
+Link `exec-owner.cpp` with the external supervisor, selection objects and
+libsystemd. Install it as `/fixture1290/owner`. Use the existing ordinary
+probe socket in this VM only. Verify the unit contents before boot so
+the older probe cannot run in place of this fixture.
+
+For `darling-ordinary@.service` use Type=notify, the supervisor sandbox,
+empty capability set and NoNewPrivileges. Omit LoadCredential,
+RuntimeDirectory and RemainAfterExit from the worker. Select the ordinary
+account and primary group (both 1000) and use these commands.
 
 ```ini
 ExecStart=/fixture1290/owner
 ExecStartPost=/fixture1290/owner --check-owner ${MAINPID}
 ```
 
-The first attempt must reject a mismatched UID and reap the child.
-The second holds the installed CLI before user code runs. The post-start
-process independently checks its executable, user namespace, credentials
-and relationship to the main process. After the start job succeeds, send
-SIGUSR1 to the main process only within 30 seconds. Require a successful
-service result and zero main exit status after MainPID clears. The signal
-only continues a fixed ordinary `darling --version` invocation. No policy
-decision, guest enrollment or protected image is supplied by this check.
+Start the observer and `darling-ordinary.socket`. Run `installed-start
+observed` in the ordinary login session. Each worker rejects and reaps
+a mismatched identity before holding the CLI at exec. PID 1 starts the
+independent checker while the observer retains the requester and child.
+The first requester closes its write side after the pending marker.
+Require retirement before the second request runs the fixed ordinary
+`darling --version` command. Both client and observer must exit zero
+with no failed worker instances. Stop the socket and observer.
+
+The V, C and X packets are private to this fixture. The client receives
+only a pending marker and EOF. This checks ordinary dispatch and cancellation.
+It does not establish guest enrollment or continuous observer exclusion.
+Never install the fixture policy or worker on the production path.

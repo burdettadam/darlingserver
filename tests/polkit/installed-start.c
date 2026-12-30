@@ -56,8 +56,21 @@ static int cold_shell(int join) {
 
 int main(int argc, char** argv) {
 	if (argc != 2 || getuid() != 1000 || getgid() != 1000) return 1;
-	alarm(12);
 	char c = 0;
+	alarm(12);
+	if (!strcmp(argv[1], "observed")) {
+		for (int i = 0; i < 2; ++i) {
+			int fd = request('S');
+			struct iovec iov = {&c, 1};
+			struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
+			if (recvmsg(fd, &msg, 0) != 1 || c != 'W' ||
+				(msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC))) return 28;
+			if (!i && shutdown(fd, SHUT_WR)) return 29;
+			if (recvmsg(fd, &msg, 0) || (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC))) return 30;
+			close(fd);
+		}
+		return 0;
+	}
 	if (!strcmp(argv[1], "paused")) {
 		int error = cold_shell(1);
 		if (error) return error;

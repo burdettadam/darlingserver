@@ -7,7 +7,8 @@
 namespace DarlingServer::SupervisorService {
 // One socket-activated ordinary probe. A connected descriptor, not a
 // unit name or numeric PID, owns cancellation. Never enroll this worker.
-class Dispatch final {
+class OrdinaryActivation {
+protected:
 	using Request = SupervisorTransport::RequestLifetime;
 	using Clock = NativeWorkContext::Clock;
 	using Text = std::unique_ptr<char, decltype(&free)>;
@@ -76,7 +77,7 @@ public:
 		return value && !strcmp(state, active ? "active" : "activating");
 	}
 
-private:
+protected:
 	bool observe(sd_id128_t& id, bool active) {
 		return observeMain(bus.get(), path.get(), sender.pid, id, active);
 	}
@@ -124,13 +125,34 @@ private:
 #endif
 	}
 
-public:
-	Dispatch(sd_event* event, const StartupComposefsSelection& selected)
+	OrdinaryActivation(sd_event* event, const StartupComposefsSelection& selected)
 		: loop(event), selection(selected) {}
 
-	bool run(ExternalSupervisor::LaunchAuthority& launch) {
-		if (launch.observePrepared(request)) return false;
-		auto cancel = [](void* data) { static_cast<Dispatch*>(data)->cancelled = true; };
+	// Bind a stopped ordinary CLI to this invocation and requester across
+	// the manager's startup checks. The worker supplies neither the PID
+	// nor the pin. An observation cannot enroll the CLI or issue credentials.
+	bool stoppedCaller(const std::vector<gid_t>& groups, FD& retained, bool active) {
+		auto pending = [&] {
+			return live() && quiet() && Clock::now() < request.retainedAt() + SupervisorPolicy::window;
+		};
+		if (!unit || !bus || !path || active != bool(retained) || !pending()) return false;
+		sd_id128_t current{};
+		FD pin;
+		int pid;
+		if (!observe(current, active) ||
+				owner.pinChild(unit.get(), sender.pid, current, sender.uid, sender.gid, pin,
+					[&](sd_id128_t& fresh) { return observe(fresh, active); }) ||
+				NativePidfd::query(pin.fd(), pid, sender.pid) ||
+				(active && ExecNativeObservers::matchProcessPins(retained.fd(), pin.fd(), pid)) ||
+				SupervisorUnitOwner::checkStoppedChild(pin.fd(), pid, sender.pid,
+					sender.uid, sender.gid, groups) || !pending()) return false;
+		if (!active) retained = std::move(pin);
+		return true;
+	}
+
+	bool connectWorker(ExternalSupervisor::LaunchAuthority& launch) {
+		if (launch.initialSelection() != &selection || launch.observePrepared(request)) return false;
+		auto cancel = [](void* data) { static_cast<OrdinaryActivation*>(data)->cancelled = true; };
 		if (watch.follow(loop, request, selection.launcherUid, selection.launcherGid,
 				Request::workerBudget, cancel, this) < 0) return false;
 		FD directory(open("/run", O_DIRECTORY | O_PATH | O_CLOEXEC | O_NOFOLLOW));
@@ -144,9 +166,21 @@ public:
 				!live() || Clock::now() >= limit ||
 				SupervisorEndpoint::connectPinned(node.fd(), connection, true)) return false;
 		ucred peer{};
-		if (readChannelPeer(connection.fd(), peer) || peer.pid != 1 || peer.uid || peer.gid ||
-				!live() || Clock::now() >= limit ||
-				sendSupervisorPacket(request.channel(), &Request::workerPending, 1, nullptr, 0)) return false;
+		return !readChannelPeer(connection.fd(), peer) && peer.pid == 1 && !peer.uid && !peer.gid &&
+			live() && Clock::now() < limit;
+	}
+};
+
+class Dispatch final : private OrdinaryActivation {
+public:
+	using OrdinaryActivation::observeMain;
+	Dispatch(sd_event* event, const StartupComposefsSelection& selected)
+		: OrdinaryActivation(event, selected) {}
+
+	bool run(ExternalSupervisor::LaunchAuthority& launch) {
+		if (!connectWorker(launch)) return false;
+		const auto limit = request.retainedAt() + SupervisorPolicy::window;
+		if (sendSupervisorPacket(request.channel(), &Request::workerPending, 1, nullptr, 0)) return false;
 		// Transfer cancellation to the retained request, release the unused
 		// protected launch resources, and keep the original policy deadline.
 		if (launch.withdrawPrepared() || !waitPacket(limit) || !identify() || !live() || !quiet() ||

@@ -2,6 +2,7 @@
 #pragma once
 #include <darlingserver/exec-native-observers.hpp>
 #include <darlingserver/native-pidfd.hpp>
+#include <darlingserver/native-process-identity.hpp>
 #include <array>
 #include <darlingserver/native-startup-children.hpp>
 #include <darlingserver/process-lifetime.hpp>
@@ -93,6 +94,33 @@ public:
 		output = std::move(pin);
 		return 0;
 	}
+
+	// Check a single stopped CLI against the independently pinned owner.
+	// This is a snapshot, not a substitute for the exec observer's generation,
+	// executable and namespace checks or for restricted observer exclusion.
+	static int checkStoppedChild(int pin, pid_t child, pid_t parent, uid_t uid, gid_t gid,
+			const std::vector<gid_t>& groups) try {
+		if (int error = NativePidfd::checkDirectIdentity(pin, parent, child, uid, gid)) return error;
+		FD task;
+		if (int error = NativeProc::openTask(child, AT_FDCWD, task)) return error;
+		std::unique_ptr<char[]> buffer(new char[NativeProcessIdentity::statusCapacity]);
+		std::string_view record, state;
+		if (int error = NativeProc::readRecord("status", buffer.get(),
+				NativeProcessIdentity::statusCapacity, record, task.fd())) return error;
+		int pid, tgid, ppid, tracer, threads, nnp;
+		if (ExecNativeObservers::fieldText(record, "State:", state) ||
+				ExecNativeObservers::field(record, "Pid:", pid) ||
+				ExecNativeObservers::field(record, "Tgid:", tgid) ||
+				ExecNativeObservers::field(record, "PPid:", ppid) ||
+				ExecNativeObservers::field(record, "TracerPid:", tracer) ||
+				ExecNativeObservers::field(record, "Threads:", threads) ||
+				ExecNativeObservers::field(record, "NoNewPrivs:", nnp)) return -EPROTO;
+		if (pid != child || tgid != child || ppid != parent) return -ESTALE;
+		if (state.substr(0, 2) != "t " || tracer != parent || threads != 1 || nnp != 1) return -EPERM;
+		if (int error = NativeProcessIdentity::credentials(record, uid, gid, groups)) return error;
+		if (int error = NativePidfd::checkDirectIdentity(pin, parent, child, uid, gid)) return error;
+		return processLifetimeStatus(pin);
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
 
 	// Ordinary readiness only. Observe both descendants independently
 	// from the worker's report. No image or enrollment authority follows.
