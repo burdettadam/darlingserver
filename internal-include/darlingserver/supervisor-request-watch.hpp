@@ -68,6 +68,14 @@ public:
 		return peer.context(parent.withDeadline(deadline));
 	}
 
+	// Called only from the marker callback after successful policy
+	// submission. The existing timer rechecks this absolute deadline.
+	int awaitAuthentication(Clock::duration budget) {
+		if (!active() || !receive || Clock::now() >= deadline) return -ETIMEDOUT;
+		deadline = peer.retainedAt() + budget;
+		return 0;
+	}
+
 	bool active() const { return channel != nullptr; }
 	bool received() const { return active() && !receive; }
 

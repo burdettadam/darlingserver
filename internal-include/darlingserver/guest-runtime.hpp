@@ -36,7 +36,10 @@ public:
 	RuntimeIntake(const RuntimeIntake&) = delete;
 	RuntimeIntake& operator=(const RuntimeIntake&) = delete;
 
-	int start(gid_t& group) {
+	int start(gid_t& group) { return start(group, SupervisorPolicy::Interaction::None); }
+
+protected:
+	int start(gid_t& group, SupervisorPolicy::Interaction mode) {
 		if (owner) return -EBUSY;
 		if (int error = openInstallation(owner, group)) return error;
 		const auto* selected = owner->initialSelection();
@@ -51,7 +54,7 @@ public:
 		if (sigprocmask(SIG_BLOCK, nullptr, &callerMask)) return -errno;
 		result = sd_event_set_signal_exit(event, 1);
 		if (result < 0) return result;
-		intake.emplace(*owner);
+		intake.emplace(*owner, mode);
 		if (int error = intake->attach(event, group)) return error;
 		running = true;
 		return 0;

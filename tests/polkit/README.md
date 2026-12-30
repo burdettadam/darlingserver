@@ -153,6 +153,26 @@ and reap the child. The client receives only the pending marker on the third
 request, with no descriptors. This does not qualify guest credentials.
 Never use this policy with the installed service.
 
+## Interactive preparation in an isolated VM
+
+Use the installed start policy with no fixture policy or grant rule. Use
+the same hardened preparation observer unit with `prepared --interactive`.
+Only this observer accepts an explicit `I` request. The installed service
+still uses noninteractive `S`. Do not retry a challenge automatically.
+
+Run `installed-start interactive` in an active console login as ordinary.
+Register a stock polkit authentication agent for that process. The VM
+controller sends SIGUSR1 after registration, SIGUSR2 at the first prompt
+to close the connection, then waits for the agent to confirm cancellation.
+Retire the canceled terminal agent and register a fresh one for the
+same requester. Reuse of the canceled agent is unqualified. Send SIGUSR1
+again for a fresh prompt. Wait past the normal three-second request window
+and authenticate the disposable administrator through the agent only.
+Keep the new agent registered through the client exit. Require the client and observer to exit zero, with one
+pending marker, no rights and no remaining children or runtime sockets
+after service stop. Approval exercises gated preparation only. The
+observer never executes the server or a guest image.
+
 ## Waiting CLI after the native identity drop
 
 Run `wait-owner.cpp` as root only in a fresh disposable VM without a

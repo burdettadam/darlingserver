@@ -58,6 +58,24 @@ int main(int argc, char** argv) {
 	if (argc != 2 || getuid() != 1000 || getgid() != 1000) return 1;
 	char c = 0;
 	alarm(12);
+	if (!strcmp(argv[1], "interactive")) {
+		// A disposable VM controller signals only after agent registration,
+		// at the first prompt and after observing its cancellation. This
+		// client never receives a password or an authorization token.
+		alarm(75);
+		sigset_t signals;
+		sigemptyset(&signals);
+		sigaddset(&signals, SIGUSR1);
+		sigaddset(&signals, SIGUSR2);
+		if (sigprocmask(SIG_BLOCK, &signals, NULL)) return 28;
+		int sig;
+		if (sigwait(&signals, &sig) || sig != SIGUSR1) return 29;
+		int fd = request('I');
+		if (sigwait(&signals, &sig) || sig != SIGUSR2 ||
+				poll(&(struct pollfd){fd, POLLIN, 0}, 1, 0) != 0) return 30;
+		close(fd);
+		if (sigwait(&signals, &sig) || sig != SIGUSR1) return 31;
+	}
 	if (!strcmp(argv[1], "observed")) {
 		for (int i = 0; i < 2; ++i) {
 			int fd = request('S');
@@ -93,13 +111,14 @@ int main(int argc, char** argv) {
 	}
 	// Only the independent preparation observer verifies the outcome.
 	// A client must never see a positive reply or receive any rights.
-	if (!strcmp(argv[1], "prepare")) {
-		for (int i = 0; i < 2; ++i) {
+	const int interactive = !strcmp(argv[1], "interactive");
+	if (interactive || !strcmp(argv[1], "prepare")) {
+		for (int i = 0; !interactive && i < 2; ++i) {
 			int fd = request('S');
 			if (recv(fd, &c, 1, 0) != 0) return 25;
 			close(fd);
 		}
-		int fd = request('S');
+		int fd = request(interactive ? 'I' : 'S');
 		struct iovec iov = {&c, 1};
 		struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
 		if (recvmsg(fd, &msg, 0) != 1 || c != 'E' ||

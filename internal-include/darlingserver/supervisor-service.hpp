@@ -56,8 +56,8 @@ class Intake final {
 			sigismember(&pending, SIGINT) != 0;
 	}
 public:
-	explicit Intake(Authority& owner) : authority(owner),
-		enrollment(owner, session, NativeWorkContext(stopping)), start(owner) {}
+	explicit Intake(Authority& owner, SupervisorPolicy::Interaction mode = SupervisorPolicy::Interaction::None) : authority(owner),
+		enrollment(owner, session, NativeWorkContext(stopping)), start(owner, mode) {}
 
 	int listen(sd_event* event, gid_t group) {
 		int result = enrollment.attach(event);

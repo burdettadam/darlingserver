@@ -10,13 +10,17 @@ using namespace DarlingServer;
 
 class PreparationObserver final : public SupervisorService::RuntimeIntake {
 public:
-	int run() {
+	int run(bool interactive) {
 		gid_t group;
-		if (start(group) || group != 1000) return 1;
+		if (start(group, interactive ? SupervisorPolicy::Interaction::UserRequested :
+				SupervisorPolicy::Interaction::None) || group != 1000) return 1;
 		const auto* selected = owner->initialSelection();
 		if (!selected || !selected->matchesLauncher(1000, 1000)) return 2;
-		const auto until = NativeWorkContext::Clock::now() + std::chrono::seconds(15);
-		for (int i = 0; i < 2; ++i) {
+		const auto until = NativeWorkContext::Clock::now() + std::chrono::seconds(15) +
+			(interactive ? SupervisorPolicy::authenticationWindow : std::chrono::seconds(0));
+		// The interactive case consumes exactly one real approval. Its
+		// canceled prompt must not reach the prepared state.
+		for (int i = 0; !interactive && i < 2; ++i) {
 			if (prepare(until) || *owner || !owner->hasInputs() || owner->retireIfStopped())
 				return 7;
 			// Claim the request on the same loop as production. An unused
@@ -89,6 +93,8 @@ public:
 	}
 };
 
-int main() {
-	return PreparationObserver().run();
+int main(int argc, char** argv) {
+	const bool interactive = argc == 2 && !strcmp(argv[1], "--interactive");
+	if (!interactive && argc != 1) return 1;
+	return PreparationObserver().run(interactive);
 }

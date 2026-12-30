@@ -97,6 +97,9 @@ public:
 	// live ordinary peer, including after receiving the packet. A marker
 	// conveys intent only, never a command, an image, credentials or a grant.
 	static constexpr char startMarker = 'S';
+	// Explicit user action on a separate connection. Never retry a
+	// challenge automatically or carry an authorization across requests.
+	static constexpr char interactiveStart = 'I';
 	// Negative replies only. Neither marker authorizes launch or a retry.
 	static constexpr char startDenied = 'D';
 	static constexpr char startChallenge = 'C';

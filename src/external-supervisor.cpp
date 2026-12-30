@@ -427,12 +427,17 @@ int ExternalSupervisor::LaunchAuthority::checkRequest(const Request& requester, 
 }
 
 int ExternalSupervisor::LaunchAuthority::StartIntent::receive(const Request& requester, Clock::time_point limit) {
+	return receiveMarker(requester, limit, Request::startMarker);
+}
+
+int ExternalSupervisor::LaunchAuthority::StartIntent::receiveMarker(const Request& requester,
+		Clock::time_point limit, char marker) {
 	if (retained.channel() >= 0) return -EBUSY;
 	if (!selection()) return -ENODATA;
 	const auto end = requester.retainedAt() + SupervisorTransport::timeout;
 	deadline = limit < end ? limit : end;
 	if (int error = owner.checkRequest(requester, deadline)) return error;
-	if (int error = requester.receiveOrdinaryMarker(Request::startMarker)) return error;
+	if (int error = requester.receiveOrdinaryMarker(marker)) return error;
 	retained = requester;
 	return 0;
 }

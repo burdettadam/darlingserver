@@ -3,6 +3,7 @@
 #include <darlingserver/external-supervisor.hpp>
 #include <darlingserver/supervisor-endpoint.hpp>
 #include <darlingserver/supervisor-policy.hpp>
+#include <darlingserver/supervisor-transport.hpp>
 #include <darlingserver/supervisor-request-watch.hpp>
 
 namespace DarlingServer::SupervisorEvent {
@@ -14,6 +15,8 @@ class StartWatch final {
 	SupervisorPolicy::Reply reply{nullptr, sd_bus_message_unref};
 	RequestWatch watch;
 	bool dispatched = false;
+	const SupervisorPolicy::Interaction interaction;
+	bool interactive() const { return interaction == SupervisorPolicy::Interaction::UserRequested; }
 	FD listener;
 	sd_event_source *incoming = nullptr;
 	sd_bus* bus = nullptr;
@@ -23,8 +26,19 @@ class StartWatch final {
 
 	void finish() {
 		watch.reset();
-		reply.reset();
+		const bool cancelCheck = interactive() && pending && bus &&
+			(!reply || sd_bus_message_get_errno(reply.get()));
 		pending = sd_bus_slot_unref(pending);
+		reply.reset();
+		if (cancelCheck) {
+			// A local timeout can leave the agent waiting. Retire the reply
+			// slot first, then bound the cancellation round trip on the
+			// same dedicated connection. Closing it is the final fallback.
+			if (sd_bus_set_method_call_timeout(bus, 100000) >= 0)
+				(void)sd_bus_call_method(bus, "org.freedesktop.PolicyKit1",
+					"/org/freedesktop/PolicyKit1/Authority", "org.freedesktop.PolicyKit1.Authority",
+					"CancelCheckAuthorization", nullptr, nullptr, "s", SupervisorPolicy::cancellationId);
+		}
 		if (bus) {
 			sd_bus_detach_event(bus);
 			bus = sd_bus_close_unref(bus);
@@ -56,7 +70,14 @@ class StartWatch final {
 				const char refusal = challenge ? Request::startChallenge : Request::startDenied;
 				(void)send(intent.request().channel(), &refusal, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
 			} else if (!challenge) {
-				prepared = intent.beginAuthorized(intent.request().retainedAt() + SupervisorPolicy::window) == 0;
+				auto origin = intent.request().retainedAt();
+				if (interactive()) {
+					// Authentication can take longer than enrollment. Only
+					// this live, affirmative reply starts the dispatch budget.
+					origin = NativeWorkContext::Clock::now();
+					intent.deadline = origin + SupervisorTransport::timeout;
+				}
+				prepared = intent.beginAuthorized(origin + SupervisorPolicy::window) == 0;
 			}
 		}
 		finish();
@@ -65,14 +86,16 @@ class StartWatch final {
 
 	static int receive(const Request& request, void* data) {
 		auto& self = *static_cast<StartWatch*>(data);
-		if (int result = self.intent.receive(request)) return result;
+		const auto marker = self.interactive() ? Request::interactiveStart : Request::startMarker;
+		if (int result = self.intent.receiveMarker(request, NativeWorkContext::Clock::time_point::max(), marker))
+			return result;
 		if (!self.watch.live(self.selected->launcherUid, self.selected->launcherGid) ||
 				sd_bus_open_system(&self.bus) < 0 ||
 				sd_bus_attach_event(self.bus, sd_event_source_get_event(self.incoming), 0) < 0 ||
 				SupervisorPolicy::submit(self.bus, self.intent.request(), *self.selected,
-					"io.github.burdettadam.darling.start", SupervisorPolicy::receive, &self.reply, &self.pending) < 0)
+					"io.github.burdettadam.darling.start", SupervisorPolicy::receive, &self.reply, &self.pending, self.interaction) < 0)
 			return -EIO;
-		return 0;
+		return self.interactive() ? self.watch.awaitAuthentication(SupervisorPolicy::authenticationWindow) : 0;
 	}
 
 	static int acceptOne(sd_event_source* source, int fd, uint32_t events, void* data) {
@@ -109,8 +132,9 @@ public:
 		explicit operator bool() const { return held != nullptr; }
 	};
 	bool probe();
-	explicit StartWatch(ExternalSupervisor::LaunchAuthority& owner)
-		: owner(owner), intent(owner), selected(intent.selection()) {}
+	explicit StartWatch(ExternalSupervisor::LaunchAuthority& owner,
+			SupervisorPolicy::Interaction mode = SupervisorPolicy::Interaction::None)
+		: owner(owner), interaction(mode), intent(owner), selected(intent.selection()) {}
 	StartWatch(const StartWatch&) = delete;
 	StartWatch& operator=(const StartWatch&) = delete;
 	~StartWatch() {

@@ -9,6 +9,10 @@ namespace DarlingServer::SupervisorPolicy {
 using Reply = std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)>;
 
 inline constexpr auto window = std::chrono::seconds(3);
+enum class Interaction { None, UserRequested };
+inline constexpr auto authenticationWindow = std::chrono::seconds(60);
+// A dedicated bus connection carries exactly one check.
+inline constexpr char cancellationId[] = "darling-start";
 
 // Keep the reply alive until the owning thread has rechecked cancellation.
 // Neither a method error nor an affirmative answer dispatches work here.
@@ -21,17 +25,23 @@ inline int receive(sd_bus_message* message, void* data, sd_bus_error*) {
 // process is the subject. No client-supplied policy action or details.
 inline int submit(sd_bus* bus, const SupervisorTransport::RequestLifetime& request,
 		const StartupComposefsSelection& selected, const char* action,
-		sd_bus_message_handler_t receive, void* data, sd_bus_slot** pending) {
+		sd_bus_message_handler_t receive, void* data, sd_bus_slot** pending,
+		Interaction interaction = Interaction::None) {
 	const auto uid = selected.launcherUid;
 	if (!StartupComposefsSelection::validInvokingIds(uid, selected.launcherGid) ||
 			uid > std::numeric_limits<int32_t>::max()) return -EPERM;
 	if (int error = request.checkOrdinary(uid, selected.launcherGid)) return error;
 	if (NativeWorkContext::Clock::now() >= request.retainedAt() + window) return -ETIMEDOUT;
+	const bool interactive = interaction == Interaction::UserRequested;
+	if (interactive) {
+		const auto timeout = std::chrono::duration_cast<std::chrono::microseconds>(authenticationWindow);
+		if (int error = sd_bus_set_method_call_timeout(bus, timeout.count()); error < 0) return error;
+	}
 	return sd_bus_call_method_async(bus, pending, "org.freedesktop.PolicyKit1",
 		"/org/freedesktop/PolicyKit1/Authority", "org.freedesktop.PolicyKit1.Authority",
 		"CheckAuthorization", receive, data, "(sa{sv})sa{ss}us", "unix-process", 2,
 		"pidfd", "h", request.process(), "uid", "i", static_cast<int32_t>(uid),
-		action, 0, 0U, "");
+		action, 0, interactive ? 1U : 0U, interactive ? cancellationId : "");
 }
 
 // For a dedicated native worker bus. The caller supplies a fixed host action
