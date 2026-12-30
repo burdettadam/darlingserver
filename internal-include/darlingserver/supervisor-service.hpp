@@ -42,6 +42,7 @@ inline int openInstallation(std::optional<Authority>& owner, gid_t& group) {
 // Keep the watches scoped to intake. On handoff the authority retains
 // the request and installation independently of both event sources.
 class Intake final {
+	friend class RuntimeIntake;
 	Authority& authority;
 	std::optional<ExternalSupervisor> session;
 	SupervisorEvent::ListenerWatch enrollment;
@@ -58,11 +59,14 @@ public:
 	explicit Intake(Authority& owner) : authority(owner),
 		enrollment(owner, session, NativeWorkContext(stopping)), start(owner) {}
 
-	int attach(sd_event* event, gid_t group) {
+	int listen(sd_event* event, gid_t group) {
 		int result = enrollment.attach(event);
 		if (result < 0) return result;
-		result = start.attach(event, group);
-		if (result < 0) return result;
+		return start.attach(event, group);
+	}
+
+	int attach(sd_event* event, gid_t group) {
+		if (int error = listen(event, group)) return error;
 		return sd_notify(1, "READY=1") > 0 ? 0 : -ENOTCONN;
 	}
 
@@ -76,8 +80,7 @@ public:
 
 	// Keep the enrolled session local. This does not release an image,
 	// issue credentials or publish a reply to the requester.
-	int enrollCaller(std::unique_ptr<NativeExecGenerationObserver>* observer = nullptr) {
-		pid_t server, init;
+	int enrollCaller(pid_t& server, pid_t& init, std::unique_ptr<NativeExecGenerationObserver>* observer) {
 		auto result = enrollment.enrollReported(server, init, observer);
 		if (result.status < 0) return result.status;
 		return result.outcome == SupervisorEvent::ListenerWatch::Outcome::Enrolled ? 0 : -ESHUTDOWN;

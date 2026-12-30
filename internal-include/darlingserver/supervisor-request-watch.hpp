@@ -62,6 +62,12 @@ public:
 		peer = {};
 	}
 
+	// The event loop is idle during synchronous capture. Retain the same
+	// pins and absolute deadline independently of the event sources.
+	NativeWorkContext workContext(const NativeWorkContext& parent) const {
+		return peer.context(parent.withDeadline(deadline));
+	}
+
 	bool active() const { return channel != nullptr; }
 	bool received() const { return active() && !receive; }
 

@@ -39,6 +39,9 @@ public:
 	RuntimeCaller(const RuntimeCaller&) = delete;
 	RuntimeCaller& operator=(const RuntimeCaller&) = delete;
 	~RuntimeCaller() { cancel(); }
+	NativeWorkContext workContext(const NativeWorkContext& parent) const {
+		return requester.workContext(parent);
+	}
 	void cancel() noexcept { retire(0); }
 
 	int attach(const Authority& owner) noexcept override {

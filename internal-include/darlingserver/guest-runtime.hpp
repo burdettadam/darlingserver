@@ -74,7 +74,7 @@ private:
 	// The service supplies the expected identity, never the connecting
 	// process. Keep the NSS snapshot intact for subsequent attempts.
 	pid_t createPreparedCaller(int (*validate)(int), Authority::CallerDelivery& delivery,
-			Authority::CallerWatch& watch) try {
+			Authority::CallerWatch& watch, bool observed) try {
 		if (!running || !owner || !owner->hasInputs()) return -ENODATA;
 		const auto* selected = owner->initialSelection();
 		if (!selected) return withdrawAttempt(-ENODATA);
@@ -91,7 +91,7 @@ private:
 		sigaddset(&childSignal, SIGCHLD);
 		if (sigprocmask(SIG_BLOCK, &childSignal, nullptr)) return withdrawAttempt(-errno);
 		const pid_t pid = owner->createCaller({selected->launcherUid, selected->launcherGid,
-			expectedGroups, std::move(user), std::move(root)}, validate, delivery, false, {}, &watch);
+			expectedGroups, std::move(user), std::move(root)}, validate, delivery, observed, {}, &watch);
 		if (!pid && sigprocmask(SIG_SETMASK, &callerMask, nullptr)) _exit(126);
 		return pid < 0 ? withdrawAttempt(pid) : pid;
 	} catch (const std::bad_alloc&) { return withdrawAttempt(-ENOMEM); }
@@ -103,56 +103,98 @@ protected:
 		RuntimeIntake& runtime;
 		std::optional<SupervisorEvent::StartWatch::DispatchScope> scope;
 		SupervisorEvent::RuntimeCaller watch;
+		const bool observed;
+		std::unique_ptr<NativeExecGenerationObserver> observer;
+
+		int drain() noexcept {
+			if (!observer) return 0;
+			try {
+				const auto result = observer->retire();
+				if (!result.succeeded()) return result.error ? result.error : -ETIMEDOUT;
+				observer.reset();
+				return 0;
+			} catch (...) { return -EIO; }
+		}
 		enum class State { Fresh, Waiting, Enrolled, Done } state = State::Fresh;
 
-		void abandon() {
+		int abandon(int error) {
 			runtime.running = false;
 			state = State::Done;
+			const int cleanup = drain();
 			watch.cancel();
 			runtime.intake->retireCaller();
+			return cleanup ? cleanup : error;
 		}
 	public:
-		explicit DirectCaller(RuntimeIntake& service) : runtime(service), watch(service.loop.get()) {
+		enum class Profile { Ordinary, Observed };
+		explicit DirectCaller(RuntimeIntake& service, Profile profile = Profile::Ordinary)
+			: runtime(service), watch(service.loop.get()), observed(profile == Profile::Observed) {
 			if (service.running && service.owner->hasInputs())
 				service.intake->claimCaller(scope);
 		}
 		~DirectCaller() {
 			// Only the successful claimant may withdraw an unused request.
 			if (*this && state == State::Fresh) runtime.withdrawAttempt(-ECANCELED);
-			if (state == State::Waiting || state == State::Enrolled) abandon();
+			if (state == State::Waiting || state == State::Enrolled) abandon(-ECANCELED);
+			// An incomplete drain must end the owning worker. EXITKILL
+			// covers tasks whose creation event could not be collected.
+			if (observer) _exit(1);
 		}
 		explicit operator bool() const { return scope && *scope; }
 
 		pid_t create(int (*validate)(int), Authority::CallerDelivery& delivery) {
 			if (!*this || state != State::Fresh) return -EBUSY;
-			pid_t pid = runtime.createPreparedCaller(validate, delivery, watch);
+			pid_t pid = runtime.createPreparedCaller(validate, delivery, watch, observed);
 			state = pid > 0 ? State::Waiting : State::Done;
 			return pid;
 		}
 
 		// Enrollment consumes this service instance. Even on failure the
 		// report pair cannot be reused. The watch still owns the caller.
-		int enroll() {
+		int enroll(pid_t& server, pid_t& init) {
 			if (state != State::Waiting) return -ENODATA;
 			runtime.running = false;
-			if (int error = runtime.intake->enrollCaller()) {
-				abandon();
-				return error;
-			}
+			if (int error = runtime.intake->enrollCaller(server, init, observed ? &observer : nullptr))
+				return abandon(error);
 			state = State::Enrolled;
 			return 0;
+		}
+
+		int enroll() {
+			pid_t server, init;
+			return enroll(server, init);
+		}
+
+		// Only the thread driving this one-shot caller owns the native
+		// generation. The session and observer expire together at wait.
+		NativeExecGenerationObserver* enrolledObserver() const {
+			return state == State::Enrolled ? observer.get() : nullptr;
+		}
+		ExternalSupervisor* observedSession() const {
+			return enrolledObserver() && runtime.intake->session ? &*runtime.intake->session : nullptr;
+		}
+
+		NativeWorkContext workContext() const {
+			return watch.workContext(NativeWorkContext(Intake::stopping));
 		}
 
 		int wait(siginfo_t& status) {
 			// This drains a bounded startup attempt only. Enrollment does
 			// not extend the request into a long-lived guest session.
 			if (state == State::Enrolled) {
+				if (int error = drain()) {
+					state = State::Done;
+					watch.cancel();
+					runtime.intake->retireCaller();
+					return error;
+				}
 				int error = watch.wait(status);
 				state = State::Done;
 				runtime.intake->retireCaller();
 				return error;
 			}
 			if (state != State::Waiting) return -ENODATA;
+			if (observed) return -EBUSY;
 			state = State::Done;
 			siginfo_t child{};
 			int error = watch.wait(child);
