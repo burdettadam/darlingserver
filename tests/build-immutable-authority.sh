@@ -48,4 +48,4 @@ fi
     "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" "$work/task.o" "$work/fork-task.o" \
     "$root/src/image-generation.cpp" "$root/src/guest-metadata.cpp" "$root/src/startup-directories.cpp" \
     "$root/src/protected-installation.cpp" "$root/src/filesystem-object.cpp" "$root/src/readable-object.cpp" \
-    -lcrypto -o "$output"
+    -lcrypto -lmount -o "$output"

@@ -14,6 +14,10 @@ namespace DarlingServer::Filesystem::Records {
 
 using VolumeId = std::array<uint8_t, 16>;
 using GenerationId = std::array<uint8_t, 32>;
+struct Domain {
+	VolumeId volume;
+	GenerationId generation;
+};
 // Exact format-1 development publisher manifest bytes. Presence selects the
 // read-only published-generation record contract, not authenticated admission.
 using DevelopmentGenerationDigest = std::array<uint8_t, 32>;

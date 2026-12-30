@@ -59,6 +59,9 @@ public:
 		StartupComposefsRequest& output);
 	explicit operator bool() const noexcept;
 	bool matchesNativeIdentity(uid_t uid, gid_t gid) const noexcept;
+	// For a pre-drop mount plan only. Supplies neither a writable selection
+	// nor authorization. The image walk independently verifies this domain.
+	int installedImageDomain(Filesystem::Records::Domain& output) const;
 };
 
 // Own the already-ready, direct startup child until the server's fixed ready

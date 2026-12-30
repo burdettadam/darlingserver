@@ -1244,16 +1244,9 @@ int captureImmutableGeneration(int borrowedRoot, int borrowedImage, int borrowed
 		if (profile == ImmutableImageProfile::Erofs) {
 			std::copy(manifest.generation.begin(), manifest.generation.end(), candidate->snapshot.generation.begin());
 		} else {
-			// Fixed byte encoding: ASCII domain (without NUL), 32 publisher-ID
-			// ASCII bytes, then 32 raw manifest, 32 raw verity and 16 raw volume
-			// bytes. Equal image-local FIDs in another image or guest policy
-			// cannot acquire the same complete key by reusing publisher IDs.
-			std::string binding = "darling.composefs.key.v1:";
-			binding += manifest.generation;
-			for (const auto& digest : {expected.generation.manifestDigest, expected.imageDigest})
-				binding.append(reinterpret_cast<const char*>(digest.data()), digest.size());
-			binding.append(reinterpret_cast<const char*>(expected.volume.data()), expected.volume.size());
-			error = MetadataParsing::digest(binding, candidate->snapshot.generation); if (error) return error;
+			error = MetadataParsing::composefsKeyGeneration(manifest.generation, expected.generation.manifestDigest,
+				expected.imageDigest, expected.volume, candidate->snapshot.generation);
+			if (error) return error;
 		}
 		candidate->snapshot.sequence = 1; candidate->snapshot.readOnly = true;
 		candidate->snapshot.handleProfile = Records::NativeHandleProfile::IdentityOnly;

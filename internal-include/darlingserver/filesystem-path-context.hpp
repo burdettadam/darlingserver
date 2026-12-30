@@ -38,10 +38,7 @@ public:
 	// Native startup selects both identity domains before looking up any
 	// object. No live stat or requester-supplied key selects either side.
 	struct Installation {
-		struct Domain {
-			Records::VolumeId volume;
-			Records::GenerationId generation;
-		};
+		using Domain = Records::Domain;
 		std::vector<std::string> components;
 		OperationCredentials search;
 		Domain image, writable;

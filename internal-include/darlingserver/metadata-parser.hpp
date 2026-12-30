@@ -3,6 +3,7 @@
 
 #include <darlingserver/guest-metadata.hpp>
 #include <openssl/evp.h>
+#include <algorithm>
 #include <cerrno>
 #include <set>
 
@@ -67,6 +68,24 @@ inline int digest(std::string_view bytes, DeclarationGeneration& output) {
 		length != candidate.size()) return -EIO;
 	output = candidate;
 	return 0;
+}
+
+// Shared by the held startup selection and the independently captured image.
+// ASCII domain (no NUL), 32 publisher-ID bytes, raw policy and fs-verity
+// digests, then the raw volume ID. Preserve the original key format.
+inline int composefsKeyGeneration(std::string_view identifier, const DeclarationGeneration& manifest,
+		const DeclarationGeneration& verity, const std::array<uint8_t, 16>& volume,
+		DeclarationGeneration& output) {
+	std::array<uint8_t, 16> decoded{};
+	if (!decodeHex(identifier, decoded)) return -EINVAL;
+	constexpr std::string_view domain = "darling.composefs.key.v1:";
+	std::array<char, domain.size() + 32 + 32 + 32 + 16> bytes{};
+	auto end = std::copy(domain.begin(), domain.end(), bytes.begin());
+	end = std::copy(identifier.begin(), identifier.end(), end);
+	end = std::copy(manifest.begin(), manifest.end(), end);
+	end = std::copy(verity.begin(), verity.end(), end);
+	std::copy(volume.begin(), volume.end(), end);
+	return digest({bytes.data(), bytes.size()}, output);
 }
 
 class Reader {

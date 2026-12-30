@@ -124,7 +124,15 @@ int main() {
 	check(StartupComposefsSelection::parse(record(), selected) == 0 && !selected.reporting,
 		"format 1 stays compatible and does not invent a reporting assignment");
 	check(getuid() != 0 && getgid() != 0, "local installed-selection refusals use ordinary native identity");
+	Filesystem::Records::Domain domain{selected.volume, {}};
+	Filesystem::DeclarationGeneration expected{};
+	check(Filesystem::MetadataParsing::decodeHex("9c6797f3bc8155149994eb4c2e540a080a9e2dd2a72b3deeae4125c0b00ec7b0", expected) &&
+		!Filesystem::MetadataParsing::composefsKeyGeneration(selected.generation.identifier, selected.generation.manifestDigest,
+			selected.imageVerityDigest, selected.volume, domain.generation) && domain.generation == expected,
+		"installer and image capture retain the exact Composefs v1 key encoding");
 	StartupComposefsRequest request;
+	check(request.installedImageDomain(domain) == -EPERM && domain.generation == expected && domain.volume == selected.volume,
+		"unopened request cannot supply or overwrite a mount domain");
 	int dumpable = prctl(PR_GET_DUMPABLE);
 	check(StartupComposefsRequest::installedSelection("/unopened-installation", getuid(), getgid(), {}, request) == -EPERM &&
 		!request && prctl(PR_GET_DUMPABLE) == dumpable, "ordinary caller cannot read a protected selector or repair native confinement");

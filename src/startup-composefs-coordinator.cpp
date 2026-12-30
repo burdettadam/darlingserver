@@ -2,6 +2,7 @@
 #include <darlingserver/supervisor-enrollment.hpp>
 #include <darlingserver/supervisor-endpoint.hpp>
 #include <darlingserver/startup-composefs-coordinator.hpp>
+#include <darlingserver/metadata-parser.hpp>
 #include <darlingserver/startup-protected-generation.hpp>
 #include <darlingserver/startup-composefs-selection.hpp>
 #include <darlingserver/protected-installation.hpp>
@@ -662,6 +663,24 @@ StartupComposefsRequest& StartupComposefsRequest::operator=(StartupComposefsRequ
 StartupComposefsRequest::operator bool() const noexcept { return bool(_contents); }
 bool StartupComposefsRequest::matchesNativeIdentity(uid_t uid, gid_t gid) const noexcept {
 	return _contents && _contents->selected.finalUid == uid && _contents->selected.finalGid == gid;
+}
+
+int StartupComposefsRequest::installedImageDomain(Filesystem::Records::Domain& output) const {
+	if (!_contents || !_contents->selectedFromInstallation || _contents->process != getpid()) return -EPERM;
+	try {
+		std::array<struct stat, 3> namespaces{};
+		if (int error = rootEnvironment(&namespaces)) return error;
+		for (size_t i = 0; i < namespaces.size(); ++i)
+			if (!sameObject(namespaces[i], _contents->namespaces[i])) return -ESTALE;
+		if (int error = verifyNodes(_contents->nodes)) return error;
+		const auto& image = _contents->selected;
+		Filesystem::Records::Domain candidate{image.volume, {}};
+		if (int error = Filesystem::MetadataParsing::composefsKeyGeneration(image.generation.identifier,
+				image.generation.manifestDigest, image.imageVerityDigest, image.volume, candidate.generation))
+			return error;
+		output = candidate;
+		return 0;
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
 int StartupComposefsRequest::protectedInstallation(const char* path,

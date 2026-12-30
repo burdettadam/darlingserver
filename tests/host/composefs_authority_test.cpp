@@ -534,12 +534,21 @@ int startupOwner(int argc, char** argv) {
     require(launcherGroups == selection.finalGroups, "observed launcher groups match explicit fixture expectation");
     StartupComposefsRequest request;
     int requestError = StartupComposefsRequest::installedSelection(argv[10], uid, gid, launcherGroups, request);
+    Records::Domain imageDomain{};
+    if (!requestError) {
+        okay(request.installedImageDomain(imageDomain), "bind mount domain to installed image before drop");
+        require(imageDomain.volume != Records::VolumeId{} && imageDomain.generation != Records::GenerationId{},
+            "mount domain carries the selected volume and scoped generation");
+    }
     if (mode == "--stale-selection") {
         okay(requestError, "read protected selector before exact inode replacement control");
         const std::string record = std::string(argv[10]) + "/selection.json";
         const std::string replacement = std::string(argv[10]) + "/selection.next";
         require(rename(replacement.c_str(), record.c_str()) == 0,
             "replace selected record with an independently authored identical-byte inode");
+        Records::Domain stale{};
+        require(request.installedImageDomain(stale) == -ESTALE && stale.volume == Records::VolumeId{},
+            "replaced selector cannot supply a new mount domain");
         StartupComposefsGeneration refused;
         requestError = StartupComposefsCoordinator::prepare(std::move(request), childGuard, refused);
         require(requestError == -ESTALE && !request && !refused && !childGuard,
@@ -568,6 +577,7 @@ int startupOwner(int argc, char** argv) {
         "actual protected helper coordinator and typed capture/drop");
     require(mode != "--capture-failure" && mode != "--helper-failure" && mode != "--helper-timeout" &&
         mode != "--helper-parent-kill", "deliberate startup failure cannot publish a completed owner");
+    require(request.installedImageDomain(imageDomain) == -EPERM, "consumed request cannot reissue a mount domain");
     require(!request && startupDirectoryDescriptors(startupDirectories) == legacy,
         "coordinator consumes installation pins and preserves real startup directory references");
     require(prctl(PR_SET_PDEATHSIG, SIGKILL) == 0 && getppid() == supervisor, "ordinary startup parent lifetime");
