@@ -571,7 +571,8 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 		// NativeChild uses a private descriptor table. Move this child's
 		// copies out before closing all remaining per-attempt resources.
 		CallerDelivery prepared{std::move(_attempt->callerImage),
-			std::move(_attempt->memory->verifiedInitialImage), std::move(serverReport), std::move(childReport),
+			std::move(_attempt->memory->verifiedInitialImage), std::move(_attempt->serverImage),
+			std::move(serverReport), std::move(childReport),
 			std::move(_attempt->memory->identity)};
 		_attempt.reset();
 		gate.awaitRelease();
@@ -628,7 +629,12 @@ int ExternalSupervisor::LaunchAuthority::copyCallerLifetime(FD& output) const {
 
 pid_t ExternalSupervisor::LaunchAuthority::CallerDelivery::precloneServer(ServerStart& start) {
 	if (start.pin || start.readiness || start.release) return -EBUSY;
-	if (!profile || !executable || !initialImage || !server.channel || !child.channel) return -ENODATA;
+	if (!profile || !executable || !initialImage || !serverExecutable || !server.channel || !child.channel)
+		return -ENODATA;
+	int flags = fcntl(serverExecutable.fd(), F_GETFL);
+	if (flags < 0) return -errno;
+	if (!(flags & O_PATH)) return -EINVAL;
+	if (int error = moveAboveStdio(serverExecutable)) return error;
 	const pid_t service = getppid(), caller = getpid();
 	if (service <= 1 || getuid() || geteuid() || getgid() || getegid() ||
 			prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return -EPERM;
@@ -655,6 +661,7 @@ pid_t ExternalSupervisor::LaunchAuthority::CallerDelivery::precloneServer(Server
 		return 0;
 	}
 	child.channel = {};
+	serverExecutable = {};
 	FD release = gate.takeWriter();
 	int error = NativeChild::verifyDirect(pid, pin);
 	if (!error) error = moveAboveStdio(release);

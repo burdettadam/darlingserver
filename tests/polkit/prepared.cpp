@@ -48,13 +48,19 @@ public:
 			pid_t server = delivery.precloneServer(start);
 			if (server < 0) _exit(18);
 			if (!server) {
+				int flags = fcntl(delivery.serverExecutable.fd(), F_GETFL);
+				if (delivery.serverExecutable.fd() < 3 || flags < 0 || !(flags & O_PATH) ||
+						fcntl(delivery.serverExecutable.fd(), F_GETFD) != FD_CLOEXEC ||
+						fstat(delivery.serverExecutable.fd(), &actual) || stat("/usr/bin/darlingserver", &installed) ||
+						actual.st_dev != installed.st_dev || actual.st_ino != installed.st_ino) _exit(22);
 				if (delivery.profile || delivery.server.channel || !delivery.child.channel ||
 						delivery.executable || delivery.initialImage || start.pin || start.release ||
 						start.readiness.fd() < 3 || write(start.readiness.fd(), "R", 1) != 1) _exit(19);
 				_exit(0);
 			}
 			NativeChild::Gate gate;
-			if (delivery.child.channel || !delivery.server.channel || start.readiness.fd() < 3 ||
+			if (delivery.serverExecutable || delivery.child.channel || !delivery.server.channel ||
+					start.readiness.fd() < 3 ||
 					gate.inheritWriter(std::move(start.release)) ||
 					gate.release([&] { return NativeChild::verifyDirect(server, start.pin); })) _exit(20);
 			gate.close();

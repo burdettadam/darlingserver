@@ -98,6 +98,22 @@ control. A join-only shell followed by an ordinary cold shell must
 produce exactly one connection, two failing exits and no prefix.
 The adapter above is separate from the installed service.
 
+## Installed start policy
+
+Stage the optional `darling-exec-supervisor` component under `/usr` in a
+fresh VM. Use only its `io.github.burdettadam.darling.policy` file, with
+no fixture policy or local authorization rule. Check the installed action
+with `pkaction --action-id io.github.burdettadam.darling.start --verbose`.
+Expect denial for any and inactive sessions and `auth_admin` for an active
+session. The supervisor never requests interaction or retains a grant.
+Run `installed-start retry` from the ordinary background system service.
+Require denial and a clean service stop. This check does not exercise PAM
+in the guest.
+
+The isolated tests below use a different image. Its fixture defines the
+same action for denial and challenge checks. Omit the installed policy in
+that image so there is exactly one definition.
+
 ## Installed service refusal check
 
 Use the isolated image with the deny-only start action in the fixture policy.
@@ -130,7 +146,7 @@ prepare` as UID/GID 1000. Require a normal zero exit from both processes,
 then stop the unit and check that /run/darling is absent. The observer
 checks two one-shot withdrawals followed by a third approved request. The
 caller verifies the pinned CLI and sealed image, closes standard slots,
-and pre-clones the server child. It checks the private report split, release,
+and pre-clones the server child. It checks the private report split, pinned server inode and close-on-exec flag, release,
 readiness byte, EOF and pidfd reap before checking that the launch guard
 rejects the inherited service identity. The parent must reject enrollment
 and reap the child. The client receives only the pending marker on the third
@@ -147,7 +163,8 @@ supervisor and utility objects. Install the supervised CLI at
 1000). Require exit zero. The first attempt supplies an invalid state
 directory and checks gate withdrawal and reaping. The second executes the
 installed CLI, verifies kernel sender credentials and checks child exit.
-The fixture uses an inert image descriptor and a readiness byte from a
+Install the matching non-set-ID server at `/usr/bin/darlingserver` for
+the executable pin check. The fixture uses an inert image descriptor and a readiness byte from a
 test child. It cannot establish guest startup or credential activation.
 
 ## Ordinary CLI at the exec stop

@@ -20,7 +20,9 @@ static int reportPair(FD& input, StartupBirthReport& report) {
 static int attempt(bool cancel) {
 	Delivery delivery;
 	struct stat cli{};
-	if (SupervisorRecord::pinCaller(delivery.executable, cli)) return 2;
+	struct stat daemon{};
+	if (SupervisorRecord::pinCaller(delivery.executable, cli) ||
+			SupervisorRecord::pinServer(delivery.serverExecutable, daemon)) return 2;
 	FD state(open("/var/lib/ordinary-worker", O_DIRECTORY | O_PATH | O_NOFOLLOW | O_CLOEXEC));
 	delivery.initialImage = FD(open("/dev/null", O_RDONLY | O_CLOEXEC));
 	FD ns(open("/proc/self/ns/user", O_RDONLY | O_CLOEXEC));

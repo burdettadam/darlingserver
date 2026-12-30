@@ -29,8 +29,8 @@ inline int openRecord(std::initializer_list<const char*> parents, const char* le
 		if (info.st_uid || (info.st_mode & 0022)) return -EPERM;
 		directory = std::move(next);
 	}
-	// Neither executable handed to a child needs supervisor read access
-	// in that child. Check CLI readability separately on its exact pin.
+	// Launch children need only O_PATH pins. Preserve the independent
+	// readability check for the installed CLI and server.
 	const bool pin = use == RecordUse::Caller || use == RecordUse::Loader;
 	const int access = pin ? O_PATH : O_RDONLY | O_NONBLOCK | O_NOCTTY;
 	FD input(openat(directory.fd(), leaf, access | O_NOFOLLOW | O_CLOEXEC));
@@ -60,7 +60,8 @@ inline int pinInstalledLoader(FD& loader, struct stat& mldr) {
 }
 
 inline int pinServer(FD& file, struct stat& info) {
-	return openRecord({"usr", "bin"}, "darlingserver", file, info, RecordUse::Executable);
+	if (int error = openRecord({"usr", "bin"}, "darlingserver", file, info, RecordUse::Caller)) return error;
+	return (info.st_mode & (S_ISUID | S_ISGID)) ? -EPERM : 0;
 }
 
 // The caller separately authenticates its parent. This only verifies

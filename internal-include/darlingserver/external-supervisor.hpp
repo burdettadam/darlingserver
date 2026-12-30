@@ -176,13 +176,14 @@ public:
 		// The native CLI is an O_PATH pin for execveat, never a readable
 		// supervisor descriptor. The guest image has a separate lifetime.
 		struct CallerDelivery {
-			FD executable, initialImage;
+			FD executable, initialImage, serverExecutable;
 			BirthReport server, child;
 			std::optional<NativeExecGenerationObserver::CaptureIdentity> profile = std::nullopt;
 			// Single-threaded setup before the ordinary identity transition.
 			// Parent gets the release endpoint, creation pin and readiness reader.
 			// Only the released child returns zero with the readiness writer
-			// and init report. On failed CLI exec close the release
+			// and init report, retaining only the selected native server pin.
+			// On failed CLI exec close the release
 			// endpoint before reaping, even after dropping IDs.
 			struct ServerStart { FD pin, readiness, release; };
 			pid_t precloneServer(ServerStart& start);
@@ -200,7 +201,7 @@ public:
 				FD release = {}) &&;
 			int recoverReports(FD first, FD second);
 			explicit operator bool() const { return executable.fd() >= 0 || initialImage.fd() >= 0 ||
-				server.channel.fd() >= 0 || child.channel.fd() >= 0; }
+				serverExecutable.fd() >= 0 || server.channel.fd() >= 0 || child.channel.fd() >= 0; }
 		};
 		// Single-threaded owner only. Return a retained child PID to the
 		// supervisor, zero with the private delivery to the child, or -errno.
