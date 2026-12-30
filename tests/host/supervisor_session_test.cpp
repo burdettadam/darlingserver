@@ -16,11 +16,11 @@ using Mode = ExternalSupervisor::StandardMode;
 enum class Case {
 	Normal, WrongAttempt, WrongPhase, ExtraRight, Replay, ConfirmFirst, Exited, Retired, UnknownMode,
 	Reopen, StatusFlags, Cloexec, Close, Open, WrongConfirm, NewWorker, Cancel, Timeout, Observe,
-	Repair, Substitute, MissingIssue, MissingAuthority, RepairFlags, RepairCloexec, Inherited, RepairCancel
+	Repair, RepairDuringReply, Substitute, MissingIssue, MissingAuthority, RepairFlags, RepairCloexec, Inherited, RepairCancel
 };
 
 static bool repairing(Case scenario) {
-	return scenario == Case::Repair || scenario == Case::Substitute || scenario == Case::MissingIssue ||
+	return scenario == Case::Repair || scenario == Case::RepairDuringReply || scenario == Case::Substitute || scenario == Case::MissingIssue ||
 		scenario == Case::RepairFlags || scenario == Case::RepairCloexec || scenario == Case::Inherited ||
 		scenario == Case::RepairCancel;
 }
@@ -39,6 +39,8 @@ static void check(bool ok) { if (!ok) std::abort(); }
 
 // Only the service process injects interruptions. No packet or rights have
 // reached the peer until the real sendmsg succeeds.
+static int mutateIssued = -1;
+static unsigned sentPhases;
 static bool interruptReplies;
 static unsigned replyAttempts;
 extern "C" ssize_t __real_sendmsg(int, const msghdr*, int);
@@ -50,7 +52,12 @@ extern "C" ssize_t __wrap_sendmsg(int fd, const msghdr* message, int flags) {
 			return -1;
 		}
 	}
-	return __real_sendmsg(fd, message, flags);
+	const ssize_t count = __real_sendmsg(fd, message, flags);
+	// Change a retained alias after Confirm entered the socket but before
+	// the supervisor can complete the response or transfer its hold.
+	if (count > 0 && mutateIssued >= 0 && ++sentPhases == 2)
+		check(!fcntl(mutateIssued, F_SETFL, O_NONBLOCK));
+	return count;
 }
 static FD pin(pid_t pid) {
 	FD fd(syscall(SYS_pidfd_open, pid, 0));
@@ -231,7 +238,7 @@ static void launcher(int fixture, const ucred& supervisor, Case scenario, int is
 			check(read(wait.fd(), &byte, 1) == 0);
 		});
 	}
-	if (scenario == Case::Repair) {
+	if (scenario == Case::Repair || scenario == Case::RepairDuringReply) {
 		phase(dserver_exec_startup_confirm, 7);
 	} else if (scenario == Case::Normal) {
 		phase(dserver_exec_startup_confirm, 7);
@@ -262,7 +269,7 @@ static void launcher(int fixture, const ucred& supervisor, Case scenario, int is
 			check(write(fixture, ".", 1) == 1);
 		}
 	}
-	if (scenario != Case::Normal && scenario != Case::Observe && scenario != Case::Repair) {
+	if (scenario != Case::Normal && scenario != Case::Observe && scenario != Case::Repair && scenario != Case::RepairDuringReply) {
 		char byte;
 		int count = recv(second.fd(), &byte, 1, 0);
 		check(!count || (count < 0 && errno == ECONNRESET));
@@ -351,7 +358,12 @@ static void run(Case scenario) {
 	if (scenario == Case::Timeout)
 		context = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::milliseconds(350));
 	if (repairing(scenario) || scenario == Case::MissingAuthority) mode = Mode::RepairClosed;
+	if (scenario == Case::RepairDuringReply) mutateIssued = issued.fd();
 	int result = service.respondStandards(expected, mode, context, repairing(scenario) ? &record : nullptr);
+	if (scenario == Case::RepairDuringReply) {
+		check(sentPhases == 2);
+		mutateIssued = -1;
+	}
 	check(record.taken() == (repairing(scenario) && scenario != Case::RepairCancel));
 	if (scenario == Case::RepairCancel) {
 		check(record.pending() && lastSlot >= 3 && fcntl(lastSlot, F_GETFD) >= 0 && service.replacement() < 0);
@@ -373,7 +385,7 @@ static void run(Case scenario) {
 	} else {
 		switch (scenario) {
 			case Case::MissingAuthority: check(result == -EINVAL); break;
-			case Case::Inherited: case Case::Substitute: case Case::RepairFlags: case Case::RepairCloexec:
+			case Case::RepairDuringReply: case Case::Inherited: case Case::Substitute: case Case::RepairFlags: case Case::RepairCloexec:
 				check(result == -ESTALE); break;
 			case Case::Exited: check(result == -ESRCH); break;
 			case Case::Retired: check(result == -EPIPE && retiredStatus == -EPIPE); break;
@@ -407,5 +419,5 @@ int main(int argc, char** argv) {
 		Case::StatusFlags, Case::Cloexec, Case::Close, Case::Open, Case::WrongConfirm,
 		Case::NewWorker, Case::Cancel, Case::Timeout, Case::Observe, Case::Repair,
 		Case::Substitute, Case::MissingIssue, Case::MissingAuthority, Case::RepairFlags,
-		Case::RepairCloexec, Case::Inherited, Case::RepairCancel}) run(scenario);
+		Case::RepairCloexec, Case::Inherited, Case::RepairCancel, Case::RepairDuringReply}) run(scenario);
 }

@@ -1124,6 +1124,18 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 				if (int error = parentStatus()) return error;
 				return SupervisorTransport::channelShutdownStatus(channel);
 			}, [&] { return sendSupervisorPacket(channel, &response, sizeof(response)); })) return error;
+			if (repair && previous) {
+				// Confirm reports a sample. It is not an activation decision.
+				// A private description can still change through a retained
+				// alias during sendmsg, even with the loader stopped.
+				if (int error = serviceStatus(budget.checkpoint())) return error;
+				if (owned) {
+					StandardSample finalSlots;
+					if (int error = inspect(finalSlots)) return error;
+					if (int error = previous->verifyRepair(issued, finalSlots)) return error;
+				} else if (int error = issued.verifyFlags()) return error;
+				if (int error = serviceStatus(budget.checkpoint())) return error;
+			}
 			if (owned) {
 				if (heldConfirmation && binding.phase == dserver_exec_startup_confirm) {
 					*heldConfirmation = held;
