@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/external-supervisor.hpp>
 #include <darlingserver/startup-readiness.hpp>
+#include <algorithm>
 #include <cstdio>
 #include <charconv>
 #include <sys/syscall.h>
@@ -391,6 +392,24 @@ int ExternalSupervisor::LaunchAuthority::prepareInputs(Request requester, Clock:
 	return 0;
 }
 
+// Compare the independent launch profile with Linux's connection-time
+// supplementary groups. No group from the socket is installed or added to
+// the profile. The live requester and its primary IDs are checked separately.
+static int matchConnectorGroups(int channel, const std::vector<uint32_t>& expected) try {
+#ifdef SO_PEERGROUPS
+	if (expected.size() > 65536) return -E2BIG;
+	std::vector<gid_t> observed(expected.empty() ? 1 : expected.size());
+	socklen_t bytes = observed.size() * sizeof(gid_t);
+	if (getsockopt(channel, SOL_SOCKET, SO_PEERGROUPS, observed.data(), &bytes))
+		return errno == ERANGE ? -ESTALE : -errno;
+	if (bytes != expected.size() * sizeof(gid_t) ||
+			!std::equal(expected.begin(), expected.end(), observed.begin())) return -ESTALE;
+	return 0;
+#else
+	return -EOPNOTSUPP;
+#endif
+} catch (const std::bad_alloc&) { return -ENOMEM; }
+
 pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	NativeExecGenerationObserver::CaptureIdentity identity, int (*validate)(int),
 	CallerDelivery& delivery, bool escrowStandardPlans, const NativeWorkContext& context, CallerWatch* watch) {
@@ -411,6 +430,7 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 		catch (...) { return -EIO; }
 	};
 	if (int error = checkpoint()) return error;
+	if (int error = matchConnectorGroups(_attempt->requester.channel(), identity.groups)) return error;
 	BirthReport serverReport, childReport;
 	FD serverInput, childInput;
 	auto link = [](BirthReport& report, FD& input) {
