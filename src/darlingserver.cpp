@@ -665,6 +665,16 @@ static struct rlimit guestCoreLimit(const struct rlimit& serverLimit) {
 	return limit;
 };
 
+// Identity transitions can reset dumpability. Cover the waiting child
+// before enrollment as well as the server opening the protected inputs.
+// This check makes no claim about later execs or prior observers.
+static int protectStartupMemory() {
+	if (prctl(PR_SET_DUMPABLE, 0UL, 0UL, 0UL, 0UL) < 0) return -errno;
+	const int state = prctl(PR_GET_DUMPABLE, 0UL, 0UL, 0UL, 0UL);
+	if (state < 0) return -errno;
+	return state == 0 ? 0 : -EPERM;
+}
+
 static void perma_drop_privileges(uid_t uid, gid_t gid) {
 	if (!runningAsRoot()) {
 		return;
@@ -1794,6 +1804,7 @@ int main(int argc, char** argv) {
 	// process table.
 	DarlingServer::StartupComposefsChild protectedStartupChild;
 	if (protectedStartup) {
+		if (DarlingServer::InstalledWritable::observed && protectStartupMemory()) exit(EX_OSERR);
 		launchdGlobalPID = protectedStartupChild.cloneInit(childWaitFDs[1]);
 		if (launchdGlobalPID < 0) errno = -launchdGlobalPID;
 	} else if (runMode == DarlingServer::RunMode::Mode::NonRoot) {
@@ -1846,7 +1857,11 @@ int main(int argc, char** argv) {
 
 		// drop our privileges now
 		perma_drop_privileges(originalUID, originalGID);
-		prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+		if (DarlingServer::InstalledWritable::observed) {
+			if (protectStartupMemory()) _exit(EX_OSERR);
+		} else {
+			prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+		}
 		umask(userUmask);
 		struct rlimit launchd_core_limit = guestCoreLimit(core_limit);
 		if (setrlimit(RLIMIT_CORE, &launchd_core_limit) != 0) {
@@ -1927,13 +1942,8 @@ int main(int argc, char** argv) {
 			// The temporary ID changes above can reset dumpability. Re-establish
 			// it before opening any protected input, with the child already owned.
 			if (!generationError) generationStage = "native confinement";
-			if (!generationError && prctl(PR_SET_DUMPABLE, 0UL, 0UL, 0UL, 0UL) < 0)
-				generationError = -errno;
-			if (!generationError) {
-				int dumpable = prctl(PR_GET_DUMPABLE);
-				if (dumpable < 0) generationError = -errno;
-				else if (dumpable || !groupsAreUsers()) generationError = -EPERM;
-			}
+			if (!generationError) generationError = protectStartupMemory();
+			if (!generationError && !groupsAreUsers()) generationError = -EPERM;
 			if (!generationError) {
 				auto launcherGroups = userGroups;
 				std::sort(launcherGroups.begin(), launcherGroups.end());
