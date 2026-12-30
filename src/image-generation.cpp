@@ -1275,7 +1275,11 @@ int captureImmutableGeneration(int borrowedRoot, int borrowedImage, int borrowed
 		}
 		for (auto& entry : children) std::sort(entry.second.begin(), entry.second.end());
 		std::map<Records::Key, std::vector<std::string>> aliases;
-		std::map<Records::Key, Records::Metadata> metadata;
+		struct Entry {
+			Records::Metadata metadata;
+			uint64_t links;
+		};
+		std::map<Records::Key, Entry> entries;
 		auto capture = [&](const Declaration& declaration) -> int {
 			int flags = declaration.kind == Declaration::Kind::File ? O_RDONLY | O_NONBLOCK : O_PATH;
 			int value = procOpen(candidate->root.fd(), declaration.path.empty() ? "." : declaration.path.c_str(), flags);
@@ -1289,8 +1293,8 @@ int captureImmutableGeneration(int borrowedRoot, int borrowedImage, int borrowed
 			if (candidate->mount && mount != candidate->mount) return -EXDEV;
 			if (declaration.path.empty()) { candidate->mount = mount; candidate->snapshot.root = key; }
 			Records::Metadata guest{recordKind(declaration.kind), declaration.uid, declaration.gid, declaration.mode, 1};
-			auto previous = metadata.emplace(key, guest);
-			if (!previous.second && (!(previous.first->second == guest) || guest.kind != Records::Kind::Regular)) return -ESTALE;
+			auto previous = entries.emplace(key, Entry{guest, guest.kind == Records::Kind::Directory ? 2u : 0u});
+			if (!previous.second && (!(previous.first->second.metadata == guest) || guest.kind != Records::Kind::Regular)) return -ESTALE;
 			auto retained = candidate->objects.emplace(key, ImmutableObjectObservation{declaration.path, guest.kind, native, std::nullopt});
 			if (!retained.second && !HeldOwnership::unchanged(retained.first->second.native, native)) return -ESTALE;
 			if (!paths.emplace(declaration.path, key).second) return -EINVAL;
@@ -1331,13 +1335,14 @@ int captureImmutableGeneration(int borrowedRoot, int borrowedImage, int borrowed
 			const auto& group = declared == policy.aliasGroups.end() ? single : *declared->second;
 			if (object.second != group || candidate->objects.at(object.first).native.st_nlink != group.size()) return -ESTALE;
 		}
-		std::map<Records::Key, uint64_t> links;
-		for (const auto& entry : metadata) links.emplace(entry.first, entry.second.kind == Records::Kind::Directory ? 2 : 0);
 		for (const auto& edge : candidate->snapshot.edges) {
-			if (metadata.at(edge.target).kind == Records::Kind::Directory) ++links.at(edge.parent);
-			else ++links.at(edge.target);
+			auto& target = entries.at(edge.target);
+			if (target.metadata.kind == Records::Kind::Directory) ++entries.at(edge.parent).links;
+			else ++target.links;
 		}
-		for (const auto& entry : metadata) candidate->snapshot.records.push_back({entry.first, entry.second, links.at(entry.first)});
+		candidate->snapshot.records.reserve(entries.size());
+		for (const auto& entry : entries)
+			candidate->snapshot.records.push_back({entry.first, entry.second.metadata, entry.second.links});
 		std::sort(candidate->snapshot.edges.begin(), candidate->snapshot.edges.end());
 		error = Records::validate(candidate->snapshot); if (error) return error;
 		// Recheck only the retained policy inputs, not the publisher's old tree.

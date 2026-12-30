@@ -81,8 +81,12 @@ int validate(const Snapshot& snapshot) {
 			}))) return -EINVAL;
 		if (snapshot.writableFileNumbers && snapshot.readOnly) return -EINVAL;
 		std::set<uint64_t> numbers;
-		std::map<Key, const Record*> records;
-		std::map<Key, uint64_t> incoming, children, outgoing;
+		// Validate ordering before using the snapshot itself as the index.
+		// Keep link counts together without making copies of opaque handles.
+		struct Counts {
+			uint64_t incoming = 0, children = 0, outgoing = 0;
+		};
+		const auto& records = snapshot.records;
 		std::map<Key, const Edge*> parents;
 		const Key* previous = nullptr;
 		for (const auto& record : snapshot.records) {
@@ -97,35 +101,44 @@ int validate(const Snapshot& snapshot) {
 				(snapshot.developmentGeneration && record.metadata.contentRevision != 1) ||
 				record.metadata.uid == UINT32_MAX || record.metadata.gid == UINT32_MAX ||
 				(record.metadata.kind != Kind::Regular && record.metadata.kind != Kind::Directory && record.metadata.kind != Kind::Symlink)) return -EINVAL;
-			records.emplace(record.key, &record); incoming.emplace(record.key, 0); children.emplace(record.key, 0); outgoing.emplace(record.key, 0);
 			previous = &record.key;
 		}
-		auto root = records.find(snapshot.root);
-		if (root == records.end() || root->second->metadata.kind != Kind::Directory) return -EINVAL;
+		auto locate = [&](const Key& key) {
+			auto it = std::lower_bound(records.begin(), records.end(), key,
+				[](const Record& record, const Key& value) { return record.key < value; });
+			return it != records.end() && it->key == key ? it : records.end();
+		};
+		auto root = locate(snapshot.root);
+		if (root == records.end() || root->metadata.kind != Kind::Directory) return -EINVAL;
+		std::vector<Counts> counts(records.size());
 		const Edge* last = nullptr;
 		for (const auto& edge : snapshot.edges) {
 			if (!validName(edge.name) || (last && !(*last < edge)) || edge.target == snapshot.root) return -EINVAL;
-			auto parent = records.find(edge.parent), target = records.find(edge.target);
-			if (parent == records.end() || target == records.end() || parent->second->metadata.kind != Kind::Directory) return -EINVAL;
-			++incoming.at(edge.target); ++outgoing.at(edge.parent);
-			if (target->second->metadata.kind == Kind::Directory) {
+			auto parent = locate(edge.parent), target = locate(edge.target);
+			if (parent == records.end() || target == records.end() || parent->metadata.kind != Kind::Directory) return -EINVAL;
+			auto& source = counts[parent - records.begin()];
+			++counts[target - records.begin()].incoming;
+			++source.outgoing;
+			if (target->metadata.kind == Kind::Directory) {
 				if (!parents.emplace(edge.target, &edge).second) return -EINVAL;
-				++children.at(edge.parent);
+				++source.children;
 			}
 			last = &edge;
 		}
-		for (const auto& record : snapshot.records) {
-			uint64_t links = incoming.at(record.key);
+		for (size_t index = 0; index < records.size(); ++index) {
+			const auto& record = records[index];
+			const auto& count = counts[index];
+			uint64_t links = count.incoming;
 			if (record.metadata.kind == Kind::Directory) {
-				if (record.key == snapshot.root || links) links = 2 + children.at(record.key);
-				else if (outgoing.at(record.key)) return -EINVAL;
+				if (record.key == snapshot.root || links) links = 2 + count.children;
+				else if (count.outgoing) return -EINVAL;
 				Key cursor = record.key;
 				unsigned depth = 0;
 				while (cursor != snapshot.root && parents.count(cursor)) {
 					if (++depth > maxDepth) return -ELOOP;
 					cursor = parents.at(cursor)->parent;
 				}
-				if (incoming.at(record.key) && cursor != snapshot.root) return -EINVAL;
+				if (count.incoming && cursor != snapshot.root) return -EINVAL;
 			}
 			if (record.logicalLinks != links || ((snapshot.clean || snapshot.developmentGeneration) && !links)) return -EINVAL;
 		}
@@ -133,7 +146,7 @@ int validate(const Snapshot& snapshot) {
 		// the same accumulated-path invariant used by native admission scans.
 		for (const auto& edge : snapshot.edges) {
 			int error = boundedChildPath(snapshot.root, edge.parent, edge.name,
-				records.at(edge.target)->metadata.kind == Kind::Directory, [&](const Key& key) -> const Edge* {
+				locate(edge.target)->metadata.kind == Kind::Directory, [&](const Key& key) -> const Edge* {
 					auto found = parents.find(key); return found == parents.end() ? nullptr : found->second;
 				});
 			if (error) return error;
