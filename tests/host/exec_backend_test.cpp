@@ -58,17 +58,20 @@ static void checkTransition(Metadata executable, uint32_t effectiveUid, uint32_t
 		}
 	};
 	struct Prepared : Selection {
+		std::shared_ptr<const Metadata> executable;
+		std::shared_ptr<const int> image = std::make_shared<int>(1);
 		std::shared_ptr<BlockingCancellationDomain> blockingDomain = std::make_shared<BlockingCancellationDomain>();
 		std::shared_ptr<const Plan> standardPlan = std::make_shared<Plan>();
 		std::shared_ptr<const Confirmation> standardConfirmation = std::make_shared<Confirmation>();
 		std::shared_ptr<const Supervisor> supervisor = std::make_shared<Supervisor>();
 	};
 	auto prepared = std::make_shared<Prepared>();
+	prepared->executable = std::make_shared<const Metadata>(executable);
 	auto image = std::make_shared<BlockingCancellationDomain>();
 	auto session = std::make_shared<int>(1);
 	{
 		ExecCredentialBackend backend(&task);
-		check(backend.prepare(executable, dtape_exec_credential_policy_trusted_set_id,
+		check(backend.prepare(*prepared->executable, dtape_exec_credential_policy_trusted_set_id,
 			prepared->credentialPlan.emplace()) == 0);
 	}
 	ExecTransaction<int, Prepared, Plan> tx;
@@ -125,6 +128,12 @@ static void checkTransition(Metadata executable, uint32_t effectiveUid, uint32_t
 		check(!tx.needsPublication() && !notifications);
 		owner = original;
 	};
+	// Equal metadata and even an equal raw pointer cannot stand in for
+	// the original immutable executable and its sealed payload owner.
+	refuseChangedOwner(prepared->executable, std::make_shared<const Metadata>(executable));
+	refuseChangedOwner(prepared->executable, std::shared_ptr<const Metadata>(session, prepared->executable.get()));
+	refuseChangedOwner(prepared->image, std::make_shared<const int>(1));
+	refuseChangedOwner(prepared->image, std::shared_ptr<const int>(session, prepared->image.get()));
 	refuseChangedOwner(prepared->standardPlan, std::make_shared<Plan>());
 	refuseChangedOwner(prepared->standardConfirmation, nullptr);
 	refuseChangedOwner(prepared->standardConfirmation, std::make_shared<Confirmation>());

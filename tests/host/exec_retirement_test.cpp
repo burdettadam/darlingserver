@@ -79,6 +79,7 @@ struct PreparedExec {
 	std::shared_ptr<Domain> blockingDomain;
 	std::shared_ptr<const ExecStandardPlan> standardPlan{};
 	std::optional<int> credentialPlan{3};
+	std::shared_ptr<const int> executable{}, image{};
 	std::shared_ptr<const Supervisor> supervisor{};
 	std::shared_ptr<const ExecStandardConfirmation> standardConfirmation{};
 };

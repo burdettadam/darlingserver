@@ -18,6 +18,8 @@ class ExecTransaction final {
 	decltype(Selection::standardConfirmation) _confirmation;
 	decltype(Selection::supervisor) _supervisor;
 	decltype(Selection::credentialPlan) _credentialPlan;
+	decltype(Selection::executable) _executable;
+	decltype(Selection::image) _image;
 	std::shared_ptr<const ExecPublication> _publication;
 	bool _verified = false;
 	ExecCredentialCommit _credentials;
@@ -30,6 +32,8 @@ class ExecTransaction final {
 	}
 	bool hasVerifiedOwners() const noexcept {
 		return _selection && ExecCredentials::samePlan(_credentialPlan, _selection->credentialPlan) &&
+			sameOwner(_executable, _selection->executable) &&
+			sameOwner(_image, _selection->image) &&
 			sameOwner(_plan, _selection->standardPlan) &&
 			sameOwner(_confirmation, _selection->standardConfirmation) &&
 			sameOwner(_supervisor, _selection->supervisor) &&
@@ -63,6 +67,10 @@ public:
 			_publication = publication;
 			if (selection) {
 				// Bound under the Process lock, before any unlocked source work.
+				// The plan describes IDs and mode only. Retain the exact
+				// authority-issued image and payload through task mutation.
+				_executable = selection->executable;
+				_image = selection->image;
 				_credentialPlan = selection->credentialPlan;
 				_plan = selection->standardPlan;
 				_confirmation = selection->standardConfirmation;

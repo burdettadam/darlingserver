@@ -239,7 +239,7 @@ static void dtape_task_release(dtape_task_t* task) {
         callback();
     }
 }
-static constexpr unsigned NOTE_EXEC = 1, NOTE_EXIT = 2, NOTE_FORK = 3;
+static constexpr unsigned NOTE_EXEC = 1, NOTE_EXIT = 2, NOTE_FORK = 3, NOTE_EXITSTATUS = 4;
 struct Log {
     int endLog = 0;
     Log& info() { return *this; }
@@ -615,6 +615,8 @@ struct Process: std::enable_shared_from_this<Process> {
     int id() const { return _nspid; }
     int nsid() const { return _nspid; }
     EternalID eternalID() const { return _eid; }
+    // Synthetic tasks have no native wait status at exit.
+    int _exitWaitStatus() const { return -1; }
     void _closeMapsDescriptor() {}
     void _closeSmapsDescriptor() {}
     std::atomic<bool> _smapsStale{false};
