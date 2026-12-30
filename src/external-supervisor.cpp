@@ -397,6 +397,26 @@ int ExternalSupervisor::awaitInput(int fd, const NativeWorkContext& budget, Read
 	}
 }
 
+// Role lookups use numeric task IDs. Check both original pidfds after
+// the lookups, then the policy revision, without rearming its watch.
+// These are rejection checks, not authority to publish credentials.
+int ExternalSupervisor::observerStatus() const {
+	if (!_memoryObserverSession || !_memoryLaunch) return -ESTALE;
+#ifdef DSERVER_OBSERVED_APPARMOR
+	if (int error = ObservedAppArmor::checkRole(syscall(SYS_gettid), ObservedAppArmor::supervisorLabel)) return error;
+	if (int error = ObservedAppArmor::checkRole(_launcher.pid, ObservedAppArmor::runtimeLabel)) return error;
+	if (int error = ObservedAppArmor::checkRole(_expected.nativeProcess, ObservedAppArmor::runtimeLabel)) return error;
+#endif
+	if (int error = processLifetimeStatus(_parent.fd())) return error;
+	if (int error = processLifetimeStatus(_child.fd())) return error;
+	if (int error = writerStatus()) return error;
+#ifdef DSERVER_OBSERVED_APPARMOR
+	return ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision);
+#else
+	return 0;
+#endif
+}
+
 // SOCK_SEQPACKET sends the entire reply or none of it. Retain the original
 // evidence and rights across backpressure. Never retry a validation error.
 template<class Validate, class Send>
@@ -405,8 +425,8 @@ int ExternalSupervisor::sendReply(int fd, const NativeWorkContext& budget, Valid
 		if (int error = serviceStatus(SupervisorTransport::waitCapture(budget, fd, _child.fd(), _parent.fd(), POLLOUT, callerFd(), -1, writerFd())))
 			return error;
 		if (int error = validate()) return error;
+		if (int error = _memoryObserverSession ? observerStatus() : writerStatus()) return error;
 		if (int error = serviceStatus(budget.checkpoint())) return error;
-		if (int error = writerStatus()) return error;
 		const int error = send();
 		if (!wouldRetry(error)) return error;
 	}
@@ -1185,11 +1205,9 @@ int ExternalSupervisor::receiveInitialRequest(SupervisorCaptureBinding& output,
 // Receiving a valid request can take time. Recheck the policy after any
 // wait and descriptor work, immediately before each supervisor-owned resume.
 int ExternalSupervisor::resumeLoader(NativeExecGenerationObserver& observer,
-	const NativeExecGenerationObserver::Generation& held) const {
-#ifdef DSERVER_OBSERVED_APPARMOR
-	if (!_memoryLaunch) return -ESTALE;
-	if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision)) return error;
-#endif
+	const NativeExecGenerationObserver::Generation& held, const NativeWorkContext& budget) const {
+	if (int error = observerStatus()) return error;
+	if (int error = serviceStatus(budget.checkpoint())) return error;
 	return observer.resume(held);
 }
 
@@ -1250,12 +1268,7 @@ int ExternalSupervisor::holdLoader(NativeExecGenerationObserver& observer,
 			observer.waitExec(budget, _initialLoader.fd(), held);
 		if (int error = serviceStatus(result)) return refuse(error);
 		if (int error = observer.validateHeldForLaunch(held, memoryBinding())) return refuse(error);
-#ifdef DSERVER_OBSERVED_APPARMOR
-		if (int error = ObservedAppArmor::checkRole(_expected.nativeProcess, ObservedAppArmor::runtimeLabel))
-			return refuse(error);
-		if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision)) return refuse(error);
-#endif
-		if (int error = writerStatus()) return refuse(error);
+		if (int error = observerStatus()) return refuse(error);
 		if (int error = SupervisorTransport::channelShutdownStatus(channel,
 			_initialIdentity ? -1 : _replacement.fd())) return refuse(error);
 		if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
@@ -1427,11 +1440,11 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 				LaunchStdio::Detached : LaunchStdio::Unspecified;
 			if (int error = waitLoaderExec(observer, image, budget, stdio)) return error;
 			if (int error = serviceStatus(budget.checkpoint())) return error;
-			if (int error = resumeLoader(observer, image)) return error;
+			if (int error = resumeLoader(observer, image, budget)) return error;
 			if (int error = holdForMemoryRequest(observer, image, held, budget)) return error;
 			if (int error = respondMemory(initial, observer, held, binding, budget)) return error;
 			if (int error = serviceStatus(budget.checkpoint())) return error;
-			return resumeLoader(observer, held);
+			return resumeLoader(observer, held, budget);
 		};
 		Generation first, resumed;
 		SupervisorCaptureBinding initial, next;
@@ -1626,6 +1639,8 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 			}
 			if (owned) {
 				if (heldConfirmation && binding.phase == dserver_exec_startup_confirm) {
+					if (int error = observerStatus()) return error;
+					if (int error = serviceStatus(budget.checkpoint())) return error;
 					// Preserve the exact issue, not a fresh sample of the installed
 					// table. take() remains spent even after the caller discards it.
 					if (repair) {
@@ -1635,7 +1650,7 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 					*heldConfirmation = held;
 					return 0;
 				}
-				if (int error = resumeLoader(*observer, held)) return error;
+				if (int error = resumeLoader(*observer, held, budget)) return error;
 				*lastResumed = held;
 			}
 			return 0;
@@ -1690,7 +1705,7 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 				if (int error = validateIssue()) return refuse(error);
 			}
 			if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
-			if (int error = resumeLoader(*observer, held)) return refuse(error);
+			if (int error = resumeLoader(*observer, held, budget)) return refuse(error);
 			*lastResumed = held;
 		}
 		if (mode != StandardMode::ObserveOnly) {

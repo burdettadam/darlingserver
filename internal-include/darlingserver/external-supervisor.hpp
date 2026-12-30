@@ -265,8 +265,9 @@ private:
 	uint64_t _memorySequence = 0, _nativeMemoryEvent = 0;
 	static int prepareMemoryLaunch(std::optional<MemoryLaunch>& launch);
 	int memorySourceStatus() const;
+	int observerStatus() const;
 	int resumeLoader(NativeExecGenerationObserver& observer,
-		const NativeExecGenerationObserver::Generation& held) const;
+		const NativeExecGenerationObserver::Generation& held, const NativeWorkContext& budget) const;
 	NativeExecGenerationObserver::LaunchBinding memoryBinding() const;
 	int holdLoader(NativeExecGenerationObserver& observer,
 		const NativeExecGenerationObserver::Generation* resumed,
