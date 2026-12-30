@@ -224,6 +224,16 @@ private:
         output = std::move(directory);
         return 0;
     }
+    // A selected host profile must already match at the kernel exec stop,
+    // before publishing a generation that can be resumed. Recheck on each
+    // new hold. This observation alone does not confer guest credentials.
+    int profileStatus(int expectedImage) const try {
+        if (!_captureIdentity) return imageStatus(expectedImage);
+        constexpr size_t capacity = NativeProcessIdentity::statusCapacity;
+        std::unique_ptr<char[]> buffer(new char[capacity]);
+        FD directory;
+        return captureDirectory(expectedImage, buffer.get(), capacity, directory);
+    } catch (const std::bad_alloc&) { return -ENOMEM; }
 public:
     // Validate the service's optional procfs pin before acquiring any rights.
     static int validateProcRoot(int root) {
@@ -327,7 +337,7 @@ public:
             unsigned long former = 0;
             if (ptrace(PTRACE_GETEVENTMSG, _child.pid, nullptr, &former) < 0) return fail({-errno});
             if (former != static_cast<unsigned long>(_child.pid)) return fail({-ESTALE});
-            if (int error = imageStatus(expectedImage)) return fail({error});
+            if (int error = profileStatus(expectedImage)) return fail({error});
             if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
             if (_event == UINT64_MAX) return fail({-EOVERFLOW});
             _lastFormerThread = static_cast<pid_t>(former);
@@ -360,7 +370,7 @@ public:
         if (!_stopped || WSTOPSIG(status) != SIGTRAP || event != PTRACE_EVENT_STOP)
             return fail({-EPROTO});
         _interruptPending = false;
-        if (int error = imageStatus(expectedImage)) return fail({error});
+        if (int error = profileStatus(expectedImage)) return fail({error});
         if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
         return publishHold(output, status);
     }
@@ -395,14 +405,7 @@ public:
         _failureEvent = _event;
         try {
             const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(5));
-            auto profileStatus = [&]() {
-                if (!_captureIdentity) return imageStatus(expectedImage);
-                constexpr size_t capacity = NativeProcessIdentity::statusCapacity;
-                std::unique_ptr<char[]> buffer(new char[capacity]);
-                FD directory;
-                return captureDirectory(expectedImage, buffer.get(), capacity, directory);
-            };
-            if (int error = profileStatus()) return fail({error});
+            if (int error = profileStatus(expectedImage)) return fail({error});
             ExecFailure candidate;
             candidate.generation = _event; candidate.expectedErrno = expectedErrno; candidate.armStatus = _heldStatus;
             std::optional<uint64_t> pending;
@@ -445,7 +448,7 @@ public:
                             if (!info.exit.is_error || info.exit.rval != -expectedErrno) return fail({-EPROTO});
                             candidate.exitStatus = status; candidate.exitIndex = stops;
                             candidate.returnValue = info.exit.rval; candidate.isError = true;
-                            if (int error = profileStatus()) return fail({error});
+                            if (int error = profileStatus(expectedImage)) return fail({error});
                             if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
                             if (auto error = publishHold(heldAfter, status); !error.succeeded()) return error;
                             output = candidate; return {};
@@ -496,12 +499,7 @@ public:
                 (static_cast<unsigned>(_heldStatus) >> 16) != PTRACE_EVENT_STOP) return {-EPROTO};
         try {
             if (auto error = context.checkpoint(); !error.succeeded()) return fail(error);
-            if (_captureIdentity) {
-                constexpr size_t capacity = NativeProcessIdentity::statusCapacity;
-                std::unique_ptr<char[]> buffer(new char[capacity]);
-                FD directory;
-                if (int error = captureDirectory(expectedImage, buffer.get(), capacity, directory)) return fail({error});
-            } else if (int error = imageStatus(expectedImage)) return fail({error});
+            if (int error = profileStatus(expectedImage)) return fail({error});
             if (auto error = context.checkpoint(); !error.succeeded()) return fail(error);
             if (ptrace(PTRACE_DETACH, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
             observedWaitStatus = _heldStatus;

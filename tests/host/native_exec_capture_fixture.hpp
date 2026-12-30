@@ -7,7 +7,7 @@
 #include <cstdarg>
 #include <dirent.h>
 
-// Linker-only faults, armed exclusively around acquireMemoryPair. Production
+// Linker-only counters cover rejected exec stops and capture. Production
 // headers have no injection path and child startup/retirement stay unaffected.
 static thread_local bool captureFaultsEnabled = false;
 static thread_local unsigned captureFailAllocation = 0, captureAllocations = 0;
@@ -228,9 +228,17 @@ static int captureTests() {
     }
     for (unsigned mismatch = 1; mismatch <= 4; ++mismatch) {
         Child child("--capture-child"); auto observer = captureObserve(child, mismatch); child.go();
-        Observer::Generation held; (void)captureReady(child, *observer, executable.fd(), held);
+        Observer::Generation held;
+        Observer::HeldObservation observation{};
         Observer::MemoryPair pair;
-        assert(observer->acquireMemoryPair({}, held, executable.fd(), pair).error == (mismatch == 4 ? -ESTALE : -EPERM));
+        captureMemOpens = 0;
+        captureFaultsEnabled = true;
+        auto stopped = observer->waitExec({}, executable.fd(), held);
+        assert(stopped.error == (mismatch == 4 ? -ESTALE : -EPERM));
+        assert(observer->heldObservation(observation) == -EPIPE);
+        assert(observer->acquireMemoryPair({}, held, executable.fd(), pair).error == -EPIPE);
+        captureFaultsEnabled = false;
+        assert(captureMemOpens == 0);
         assert(pair.writer() < 0 && pair.reader() < 0 && observer->retire().succeeded());
     }
     for (unsigned cancel = 1; cancel <= 3; ++cancel) {

@@ -134,3 +134,26 @@ rejects the inherited service identity. The parent must reject enrollment
 and reap the child. The client receives only the pending marker on the third
 request, with no descriptors. This does not qualify guest credentials.
 Never use this policy with the installed service.
+
+## Ordinary CLI at the exec stop
+
+In a disposable VM link `exec-owner.cpp` with the external supervisor,
+selection objects and libsystemd. Install it as `/fixture1290/owner`. Use
+a separate Type=notify service with the supervisor's sandbox, empty
+capability set and NoNewPrivileges. Omit LoadCredential and RuntimeDirectory.
+Select the ordinary account and primary group (both 1000), set
+RemainAfterExit=yes and use these commands.
+
+```ini
+ExecStart=/fixture1290/owner
+ExecStartPost=/fixture1290/owner --check-owner ${MAINPID}
+```
+
+The first attempt must reject a mismatched UID and reap the child.
+The second holds the installed CLI before user code runs. The post-start
+process independently checks its executable, user namespace, credentials
+and relationship to the main process. After the start job succeeds, send
+SIGUSR1 to the main process only within 30 seconds. Require a successful
+service result and zero main exit status after MainPID clears. The signal
+only continues a fixed ordinary `darling --version` invocation. No policy
+decision, guest enrollment or protected image is supplied by this check.
