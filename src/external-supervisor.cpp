@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/external-supervisor.hpp>
+#include <darlingserver/startup-readiness.hpp>
 #include <cstdio>
 #include <charconv>
 #include <sys/syscall.h>
@@ -410,6 +411,19 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 		catch (...) { return -EIO; }
 	};
 	if (int error = checkpoint()) return error;
+	BirthReport serverReport, childReport;
+	FD serverInput, childInput;
+	auto link = [](BirthReport& report, FD& input) {
+		int pair[2];
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) return -errno;
+		input = FD(pair[0]);
+		report.channel = FD(pair[1]);
+		if (int error = moveAboveStdio(input)) return error;
+		if (int error = moveAboveStdio(report.channel)) return error;
+		return enableStartupCredentials(input.fd());
+	};
+	if (int error = link(serverReport, serverInput)) return error;
+	if (int error = link(childReport, childInput)) return error;
 	auto& image = *_attempt->verifiedInitialImage;
 	const int flags = fcntl(_attempt->callerImage.fd(), F_GETFL);
 	if (flags < 0) return -errno;
@@ -420,6 +434,8 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 		image = std::move(candidate->verifiedInitialImage);
 		return error;
 	}
+	_attempt->serverReport = std::move(serverInput);
+	_attempt->childReport = std::move(childInput);
 	_attempt->memory = std::move(candidate);
 	_attempt->verifiedInitialImage.reset();
 
@@ -435,7 +451,7 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 		// NativeChild uses a private descriptor table. Move this child's
 		// copies out before closing all remaining per-attempt resources.
 		CallerDelivery prepared{std::move(_attempt->callerImage),
-			std::move(_attempt->memory->verifiedInitialImage)};
+			std::move(_attempt->memory->verifiedInitialImage), std::move(serverReport), std::move(childReport)};
 		_attempt.reset();
 		gate.awaitRelease();
 		delivery = std::move(prepared);
@@ -477,10 +493,59 @@ int ExternalSupervisor::LaunchAuthority::copyCallerLifetime(FD& output) const {
 	return copyLaunchDescriptor(_attempt->caller->lifetime, output);
 }
 
+// Each direct parent sends one creation pin on its own private socket.
+// Neither the public start request nor enrollment supplies these handles.
+int ExternalSupervisor::LaunchAuthority::BirthReport::send(pid_t child, int pin) && {
+	FD endpoint(std::move(channel));
+	if (endpoint.fd() < 0) return -EBADF;
+	if (child <= 1 || pin < 0) return -EINVAL;
+	return sendSupervisorPacketN<1>(endpoint.fd(), &child, sizeof(child), &pin, 1);
+}
+
+int ExternalSupervisor::LaunchAuthority::bindReported(pid_t& launcher, pid_t& child,
+		const NativeWorkContext& context) try {
+	if (_busy) return -EBUSY;
+	if (&launcher == &child) return -EINVAL;
+	if (!_attempt || _attempt->processes) return -EALREADY;
+	if (!_attempt->caller || !_attempt->memory) return -ENODATA;
+	Operation binding(_busy);
+	auto& record = *_attempt;
+	if (!record.serverReport || !record.childReport) return -EALREADY;
+	// Consume both endpoints together, including on exception. Retain the
+	// caller pin for the owner until its reaper confirms termination.
+	FD serverInput(std::move(record.serverReport)), childInput(std::move(record.childReport));
+	const auto& caller = *record.caller;
+	const auto& selected = _selection->selection;
+	const auto budget = record.requester.context(context.withDeadline(record.deadline));
+	ProcessPins pins{};
+	auto receive = [&](int socket, pid_t parent, int parentPin, pid_t& pid, FD& pin) {
+		if (int error = serviceStatus(SupervisorTransport::waitCapture(
+			budget, socket, parentPin, -1, POLLIN, caller.lifetime.fd()))) return error;
+		std::array<FD, 1> handles;
+		const ucred sender{parent, selected.launcherUid, selected.launcherGid};
+		if (int error = receiveSupervisorPacketN(socket, sender, &pid, sizeof(pid), 1, handles)) return error;
+		if (pid <= 1) return -EPROTO;
+		if (int error = ExecNativeObservers::inspect(handles[0].fd(), pid, parent)) return error;
+		pin = std::move(handles[0]);
+		return 0;
+	};
+	// A partial transfer cannot be retried or combined with another launch.
+	int error = receive(serverInput.fd(), caller.pid, caller.lifetime.fd(), pins.launcher, pins.launcherPin);
+	if (!error) error = receive(childInput.fd(), pins.launcher, pins.launcherPin.fd(), pins.child, pins.childPin);
+	if (!error) error = serviceStatus(budget.checkpoint());
+	if (error) return error;
+	launcher = pins.launcher;
+	child = pins.child;
+	record.processes.emplace(std::move(pins));
+	return 0;
+} catch (const std::bad_alloc&) { return -ENOMEM; }
+catch (...) { return -EIO; }
+
 int ExternalSupervisor::LaunchAuthority::bind(ProcessPins processes, NativeWorkContext::Clock::time_point limit) {
 	if (_busy) return -EBUSY;
 	if (!_attempt || _attempt->processes) return -EALREADY;
 	if (!_attempt->caller) return -ENODATA;
+	if (_attempt->memory) return -EPERM;
 	if (limit < _attempt->deadline) _attempt->deadline = limit;
 	_attempt->processes.emplace(std::move(processes));
 	return 0;

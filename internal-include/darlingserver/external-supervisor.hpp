@@ -57,6 +57,7 @@ public:
 		std::unique_ptr<const SupervisorSelection> _selection;
 		struct Attempt {
 			FD callerImage, serverImage, initialLoader;
+			FD serverReport, childReport;
 			std::optional<FD> verifiedInitialImage;
 			SupervisorTransport::RequestLifetime requester;
 			std::optional<MemoryLaunch> memory;
@@ -143,15 +144,21 @@ public:
 		protected:
 			~CallerWatch() = default;
 		};
-		// Only the gated child receives these two close-on-exec handles.
+		struct BirthReport {
+			FD channel;
+			int send(pid_t child, int pin) &&;
+		};
+		// Only the gated child receives these close-on-exec handles.
 		// The native CLI is an O_PATH pin for execveat, never a readable
 		// supervisor descriptor. The guest image has a separate lifetime.
 		struct CallerDelivery {
 			FD executable, initialImage;
-			explicit operator bool() const { return executable.fd() >= 0 || initialImage.fd() >= 0; }
+			BirthReport server, child;
+			explicit operator bool() const { return executable.fd() >= 0 || initialImage.fd() >= 0 ||
+				server.channel.fd() >= 0 || child.channel.fd() >= 0; }
 		};
 		// Single-threaded owner only. Return a retained child PID to the
-		// supervisor, zero with both handles to the child, or -errno.
+		// supervisor, zero with the private delivery to the child, or -errno.
 		// The supervisor remains responsible for reaping a successful child.
 		// Cancellation before preparation leaves the selection available.
 		// Once cloned, cancellation retires the child and consumes the record.
@@ -164,6 +171,9 @@ public:
 		// An event source outlives the consumed launch record. Duplicate
 		// the retained handle, never reopen a caller by numeric PID.
 		int copyCallerLifetime(FD& output) const;
+		// Service-created callers deliver both birth pins before enrollment.
+		// On failed transfer the pre-armed caller reaper still owns cleanup.
+		int bindReported(pid_t& launcher, pid_t& child, const NativeWorkContext& context = {});
 		int bind(ProcessPins processes, NativeWorkContext::Clock::time_point limit =
 			NativeWorkContext::Clock::time_point::max());
 		// A quiet listener can still lose the requester or a process pin.
