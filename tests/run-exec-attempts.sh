@@ -68,6 +68,9 @@ if grep -q '_activeExecImage' "$process_source"; then
 fi
 if grep -q 'int DarlingServer::Process::_noteSelectedExecCheckout(' "$process_source"; then
     managed_checkout=1
+    if grep -q 'int DarlingServer::Process::_noteSelectedExecCheckout(.*bool[*] protect)' "$process_source"; then
+        checkout_disposition=1
+    fi
     sh "$root/tests/host/extract-static.sh" "$process_source" \
         DarlingServer::Process::_noteSelectedExecCheckout >> "$work/process.inc"
 fi
@@ -110,7 +113,7 @@ set -- -DEXEC_CANCEL_PROTOCOL="$cancel_protocol" -std=c++17 -g -O1 -Wall -Wextra
     -Wno-unused-function -pthread -DEXEC_PROCESS_INC=\""$work/process.inc"\" \
     -DEXEC_CHECKOUT_INC=\""$work/checkout.inc"\" -DEXEC_PROTOCOL="$protocol" \
     -DEXEC_IMAGE_PROTOCOL="$image_protocol" -DEXEC_READABLE_OBJECT="$readable_object" \
-    -DEXEC_MANAGED_CHECKOUT="$managed_checkout" -DEXEC_AUTHORITY_EXECUTABLE="$authority_executable" \
+    -DEXEC_CHECKOUT_DISPOSITION="${checkout_disposition:-0}" -DEXEC_MANAGED_CHECKOUT="$managed_checkout" -DEXEC_AUTHORITY_EXECUTABLE="$authority_executable" \
     -DEXEC_SELECTED_CHECKOUT_RENAMED="$renamed_checkout"
 # Keep historical comparisons on their original spawn interfaces.
 if [ "$source_root" = "$root" ] || grep -q 'uint64_t& generation, SpawnPorts& actions)' "$source_root/src/call.cpp"; then

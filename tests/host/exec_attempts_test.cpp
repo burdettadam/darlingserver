@@ -617,8 +617,13 @@ struct Process: std::enable_shared_from_this<Process> {
 #else
 #if EXEC_IMAGE_PROTOCOL
 #if EXEC_MANAGED_CHECKOUT
+#if EXEC_CHECKOUT_DISPOSITION
+    int noteExecCheckout(ExecAttemptID&, int = -1, Thread* = nullptr, bool* = nullptr);
+    int _noteSelectedExecCheckout(Thread*, ExecAttemptID&, int, bool*);
+#else
     int noteExecCheckout(ExecAttemptID&, int = -1, Thread* = nullptr);
     int _noteSelectedExecCheckout(Thread*, ExecAttemptID&, int);
+#endif
 	void _completeSpawnExecCheckoutLocked(ExecAttemptID) {}
 #else
     int noteExecCheckout(ExecAttemptID&, int = -1);

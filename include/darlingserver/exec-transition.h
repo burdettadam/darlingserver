@@ -33,6 +33,9 @@
 /* Selected ExecCheckin success requiring confinement before Admit. Zero
  * remains ordinary success. This is sequencing, never credential authority. */
 #define DSERVER_EXEC_CHECKIN_PROTECT 1
+/* Direct selected checkout must match the subsequent Bind disposition.
+ * This requests a protected handoff and never authorizes a transition. */
+#define DSERVER_EXEC_CHECKOUT_PROTECT 1
 #define DSERVER_EXEC_ENV_NAME "__mldr_exec"
 #define DSERVER_EXEC_ENV_PREFIX DSERVER_EXEC_ENV_NAME "="
 #define DSERVER_EXEC_TRANSITION_TEXT_SIZE 64

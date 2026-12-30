@@ -736,6 +736,19 @@ static void repairDispositionControls(Process& process, const Process::PreparedE
 }
 
 static void standardDispositionControls() {
+	const auto ordinary = dserver_exec_startup_ordinary_restore;
+	const auto restricted = dserver_exec_startup_restricted;
+	check(dserver_exec_bind_matches_checkout(0, false, ordinary) &&
+		dserver_exec_bind_matches_checkout(0, true, ordinary) &&
+		dserver_exec_bind_matches_checkout(DSERVER_EXEC_CHECKOUT_PROTECT, false, restricted),
+		"Bind matches ordinary checkout or protected direct exec");
+	check(!dserver_exec_bind_matches_checkout(0, false, restricted) &&
+		!dserver_exec_bind_matches_checkout(DSERVER_EXEC_CHECKOUT_PROTECT, true, restricted) &&
+		!dserver_exec_bind_matches_checkout(DSERVER_EXEC_CHECKOUT_PROTECT, false, ordinary) &&
+		!dserver_exec_bind_matches_checkout(-1, false, restricted) &&
+		!dserver_exec_bind_matches_checkout(2, false, restricted) &&
+		!dserver_exec_bind_matches_checkout(0, false, UINT32_MAX),
+		"Bind refuses mismatched, spawned protected, failed and unknown checkouts");
 	for (uint32_t mask = 0; mask < 8; ++mask) {
 		check(dserver_exec_standard_plan_valid(dserver_exec_startup_restricted,
 			dserver_exec_standard_plan_repair, mask, 7) &&

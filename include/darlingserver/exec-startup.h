@@ -30,6 +30,15 @@ enum dserver_exec_startup_disposition {
 	dserver_exec_startup_restricted = 2,
 };
 
+/* Only a direct selected checkout may announce protected startup. The
+ * subsequent Bind for that exact process and attempt must agree. Neither
+ * reply grants credentials or replaces the loader's protected check-in. */
+static inline bool dserver_exec_bind_matches_checkout(int checkout, bool spawn, uint32_t disposition) {
+	if (!checkout) return disposition == dserver_exec_startup_ordinary_restore;
+	return checkout == DSERVER_EXEC_CHECKOUT_PROTECT && !spawn &&
+		disposition == dserver_exec_startup_restricted;
+}
+
 /* Both plans preserve every open slot. Repair also installs the pinned null
  * resource in each closed slot. Installation and confirmation remain
  * distinct from restricted admission or evidence of native exec completion. */

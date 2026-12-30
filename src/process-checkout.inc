@@ -18,7 +18,7 @@
  */
 
 // Private Process implementation, included by process.cpp.
-int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, ExecAttemptID& attempt, int imageFD) {
+int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, ExecAttemptID& attempt, int imageFD, bool* protect) {
 	if (!selectedThread || imageFD < 0) return -EINVAL;
 	std::shared_ptr<Thread> thread;
 	std::shared_ptr<PreparedExec> prepared;
@@ -70,6 +70,10 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 		// standard-slot authority are available.
 		if (!error && !(error = ExecAdmission::ordinaryExecutableStatus(
 			prepared->executable->policy(), prepared->executable->metadata(), plan))) {
+			// Publish the disposition only from the admitted plan under the
+			// same lock as the attempt. Spawn cannot carry a protected reply.
+			const bool restricted = plan.policy == dtape_exec_credential_policy_trusted_set_id;
+			if (restricted && !protect) return -EOPNOTSUPP;
 			prepared->credentialPlan = plan;
 			prepared->attempt = next;
 			_pendingExecAttempts.swap(candidate);
@@ -79,6 +83,7 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 			_pendingSelectedExec = std::move(_preparedExec);
 			retiredDomain->requestCancellation(BlockingCancellationReason::AdmissionRetired);
 			attempt = next;
+			if (protect) *protect = restricted;
 		}
 	}
 	return error;
@@ -174,8 +179,8 @@ void DarlingServer::Process::cancelSpawnExec(uint64_t generation) {
 	}
 };
 
-int DarlingServer::Process::noteSelectedExecCheckout(ExecAttemptID& attempt, int imageFD, Thread* selectedThread) {
-	if (selectedThread) return _noteSelectedExecCheckout(selectedThread, attempt, imageFD);
+int DarlingServer::Process::noteSelectedExecCheckout(ExecAttemptID& attempt, int imageFD, Thread* selectedThread, bool* protect) {
+	if (selectedThread) return _noteSelectedExecCheckout(selectedThread, attempt, imageFD, protect);
 	if (imageFD < -1) return -EINVAL;
 	{
 		std::shared_lock lock(_rwlock);

@@ -386,7 +386,7 @@ namespace DarlingServer {
 		// already present in the existing pending/active image slots. There is
 		// no second descriptor registry or replacement pathname lookup.
 		std::shared_ptr<PreparedExec> _pendingSelectedExec, _activeSelectedExec, _publishedExec;
-		int _noteSelectedExecCheckout(Thread* thread, ExecAttemptID& attempt, int imageFD);
+		int _noteSelectedExecCheckout(Thread* thread, ExecAttemptID& attempt, int imageFD, bool* protect);
 		// Fork check-in completes before exec. The child keeps Complete until
 		// the replacement takes over, including during the predecessor's bind.
 		bool _execForkCheckinCompleteLocked() const {
@@ -679,7 +679,8 @@ namespace DarlingServer {
 			uint32_t& standardPlanKind, uint32_t& standardPlanMask, std::array<FD, 3>& standardPlanDescriptors);
 		// Record a managed checkout before replying. On failure return a negative
 		// Linux errno and leave attempt unchanged. A successful ID is Process-local.
-		int noteSelectedExecCheckout(ExecAttemptID& attempt, int imageFD = -1, Thread* selectedThread = nullptr);
+		int noteSelectedExecCheckout(ExecAttemptID& attempt, int imageFD = -1, Thread* selectedThread = nullptr,
+			bool* protect = nullptr);
 		std::optional<uint64_t> noteSpawnExecCheckout(bool managed, std::optional<SpawnExecOptions> options);
 		void noteSpawnExecFailed(uint64_t generation, bool managed);
 		void cancelSpawnExec(uint64_t generation);

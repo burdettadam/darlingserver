@@ -1424,6 +1424,7 @@ void DarlingServer::Call::SpawnPortsCancel::processCall() {
 
 void DarlingServer::Call::Checkout::processCall() {
 	int code = 0;
+	bool protect = false;
 	Process::ExecAttemptID execAttempt = 0;
 	uint64_t processIdentity = 0;
 	bool threadDied = false;
@@ -1464,7 +1465,7 @@ void DarlingServer::Call::Checkout::processCall() {
 						// then always finds it, however late the pipe's hangup is handled (Process::notifyCheckin)
 						if (replacingWithDarlingProcess) {
 							code = process->noteSelectedExecCheckout(execAttempt, _body.image_fd,
-								route == ExecRouting::Peer::Managed ? thread.get() : nullptr);
+								route == ExecRouting::Peer::Managed ? thread.get() : nullptr, &protect);
 							if (code == 0) processIdentity = process->eternalID();
 						}
 
@@ -1531,7 +1532,9 @@ void DarlingServer::Call::Checkout::processCall() {
 		return;
 	}
 
-	_sendReply(code, code == 0 ? execAttempt : 0, code == 0 ? processIdentity : 0);
+	// A failed monitor installation cancels the attempt and carries no marker.
+	_sendReply(!code && protect ? DSERVER_EXEC_CHECKOUT_PROTECT : code,
+		code == 0 ? execAttempt : 0, code == 0 ? processIdentity : 0);
 };
 
 void DarlingServer::Call::ExecCheckin::processCall() {
