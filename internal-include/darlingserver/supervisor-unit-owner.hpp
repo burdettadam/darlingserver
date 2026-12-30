@@ -147,6 +147,9 @@ public:
 		return member(unit, serverPin.fd(), cli, server, uid, gid);
 	}
 
+	// Borrow the original manager-verified handle. Do not reopen MainPID.
+	int processPin() const noexcept { return process.fd(); }
+
 	// A completed stop job alone does not retire an observed process.
 	bool drained() const {
 		if (process.fd() < 0) return true;

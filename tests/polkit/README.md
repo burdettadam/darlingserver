@@ -167,3 +167,27 @@ The V, C and X packets are private to this fixture. The client receives
 only a pending marker and EOF. This checks ordinary dispatch and cancellation.
 It does not establish guest enrollment or continuous observer exclusion.
 Never install the fixture policy or worker on the production path.
+
+## Gated CLI birth check
+
+Keep the same isolated VM and cancellation check. For a disposable supervised
+launcher build only, define `DARLING_QUALIFY_UNIT_OWNER=1` when compiling
+darling.c and launcher-supervisor.cpp, and link libsystemd. The normal
+launcher must omit this definition. Install the candidate at /usr/bin/darling.
+Verify that the worker's read-only mounts resolve the same CLI, server and
+loader as the supervisor. Remove any old /opt/ordinary source overrides in
+the test image while retaining the read-only mounts, ownership checks and
+InaccessiblePaths for /run/darling and /var/lib/darling.
+
+Append `--birth` to ExecStart in the observer and worker only. Keep
+ExecStartPost unchanged. Set StateDirectory=ordinary-worker,
+StateDirectoryMode=0700 and WorkingDirectory=/var/lib/ordinary-worker
+in the worker. Run the same `installed-start observed` check.
+
+The CLI authenticates two private report sockets against the root service.
+It waits for confirmation of the manager-owned parent and its own pinned
+identity while the observer returns wait ownership to the parent. The
+CLI reports the newly cloned child before release. The only accepted
+outcome is an authenticated abort followed by reaping and CLI exit 75.
+The worker must still exit zero. No packet releases the server gate in
+this build mode. This does not qualify a running server or guest.
