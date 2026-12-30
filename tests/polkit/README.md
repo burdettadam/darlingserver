@@ -121,15 +121,17 @@ library, libcrypto and libsystemd as the service. Include the mldr headers
 and link its initial_image and image_protection objects. Keep the unit name
 (the credential directory depends on it), hardening, runtime directory and
 selection. Use only the observer as ExecStart and set RemainAfterExit=yes.
-The observer creates one gated child that exits without executing a program
-or reporting any descendants. Keep the service capability set empty.
+The observer creates a gated caller and a gated server child. Neither
+executes a program or reports a birth. Keep the service capability set empty.
 
 In this observer-only image the fixture policy must return an affirmative
 decision for the ordinary test user. After readiness run `installed-start
 prepare` as UID/GID 1000. Require a normal zero exit from both processes,
 then stop the unit and check that /run/darling is absent. The observer
 checks two one-shot withdrawals followed by a third approved request. The
-child verifies the pinned CLI and sealed image, then checks that the launch guard
+caller verifies the pinned CLI and sealed image, closes standard slots,
+and pre-clones the server child. It checks the private report split, release,
+readiness byte, EOF and pidfd reap before checking that the launch guard
 rejects the inherited service identity. The parent must reject enrollment
 and reap the child. The client receives only the pending marker on the third
 request, with no descriptors. This does not qualify guest credentials.

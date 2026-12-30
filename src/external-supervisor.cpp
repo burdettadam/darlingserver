@@ -626,6 +626,47 @@ int ExternalSupervisor::LaunchAuthority::copyCallerLifetime(FD& output) const {
 	return copyLaunchDescriptor(_attempt->caller->lifetime, output);
 }
 
+pid_t ExternalSupervisor::LaunchAuthority::CallerDelivery::precloneServer(ServerStart& start) {
+	if (start.pin || start.readiness || start.release) return -EBUSY;
+	if (!profile || !executable || !initialImage || !server.channel || !child.channel) return -ENODATA;
+	const pid_t service = getppid(), caller = getpid();
+	if (service <= 1 || getuid() || geteuid() || getgid() || getegid() ||
+			prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return -EPERM;
+	if (int error = SupervisorTransport::channelPairStatus(server.channel.fd(), child.channel.fd(),
+			{service, 0, 0})) return error;
+	int ends[2];
+	if (pipe2(ends, O_CLOEXEC)) return -errno;
+	FD reader(ends[0]), writer(ends[1]), pin;
+	if (int error = moveAboveStdio(reader)) return error;
+	if (int error = moveAboveStdio(writer)) return error;
+	NativeChild::Gate gate;
+	const pid_t pid = gate.create(pin);
+	if (pid < 0) return pid;
+	if (!pid) {
+		reader = {};
+		server.channel = {};
+		executable = {};
+		initialImage = {};
+		profile.reset();
+		if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != caller) _exit(125);
+		gate.awaitRelease();
+		if (getppid() != caller) _exit(125);
+		start.readiness = std::move(writer);
+		return 0;
+	}
+	child.channel = {};
+	FD release = gate.takeWriter();
+	int error = NativeChild::verifyDirect(pid, pin);
+	if (!error) error = moveAboveStdio(release);
+	if (!error && getppid() != service) error = -ESTALE;
+	if (error) {
+		NativeChild::killAndReap(pid, pin.fd());
+		return error;
+	}
+	start = {std::move(pin), std::move(reader), std::move(release)};
+	return pid;
+}
+
 int ExternalSupervisor::LaunchAuthority::CallerDelivery::execOrdinaryOwner(int stateDirectory, FD serverPin, FD readiness, FD release) && try {
 	CallerDelivery launch = std::move(*this);
 	if (!launch.profile || !launch.executable || !launch.initialImage) return -ENODATA;

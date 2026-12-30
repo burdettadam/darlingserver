@@ -179,6 +179,13 @@ public:
 			FD executable, initialImage;
 			BirthReport server, child;
 			std::optional<NativeExecGenerationObserver::CaptureIdentity> profile = std::nullopt;
+			// Single-threaded setup before the ordinary identity transition.
+			// Parent gets the release endpoint, creation pin and readiness reader.
+			// Only the released child returns zero with the readiness writer
+			// and init report. On failed CLI exec close the release
+			// endpoint before reaping, even after dropping IDs.
+			struct ServerStart { FD pin, readiness, release; };
+			pid_t precloneServer(ServerStart& start);
 			// Single-use after the host establishes the selected ordinary IDs.
 			// Does not set credentials, install a guest image or grant enrollment.
 			// A pre-cloned direct child keeps its birth pidfd and readiness

@@ -3,6 +3,7 @@
 #include <sys/wait.h>
 #include <sys/prctl.h>
 #include "initial_image.h"
+#include <darlingserver/native-child-gate.hpp>
 #include <darlingserver/guest-runtime.hpp>
 
 using namespace DarlingServer;
@@ -40,6 +41,29 @@ public:
 				fstat(delivery.executable.fd(), &actual) || stat("/usr/bin/darling", &installed) ||
 				actual.st_dev != installed.st_dev || actual.st_ino != installed.st_ino ||
 				mldr_initial_image_validate(delivery.initialImage.fd())) _exit(11);
+			// Exercise the setup split with all standard slots closed.
+			// Never launch a server or authorize an image in this fixture.
+			if (syscall(SYS_close_range, 0U, 2U, 0)) _exit(17);
+			decltype(delivery)::ServerStart start;
+			pid_t server = delivery.precloneServer(start);
+			if (server < 0) _exit(18);
+			if (!server) {
+				if (delivery.profile || delivery.server.channel || !delivery.child.channel ||
+						delivery.executable || delivery.initialImage || start.pin || start.release ||
+						start.readiness.fd() < 3 || write(start.readiness.fd(), "R", 1) != 1) _exit(19);
+				_exit(0);
+			}
+			NativeChild::Gate gate;
+			if (delivery.child.channel || !delivery.server.channel || start.readiness.fd() < 3 ||
+					gate.inheritWriter(std::move(start.release)) ||
+					gate.release([&] { return NativeChild::verifyDirect(server, start.pin); })) _exit(20);
+			gate.close();
+			char result;
+			siginfo_t ended{};
+			if (read(start.readiness.fd(), &result, 1) != 1 || result != 'R' ||
+					read(start.readiness.fd(), &result, 1) ||
+					waitid(P_PIDFD, start.pin.fd(), &ended, WEXITED) || ended.si_pid != server ||
+					ended.si_code != CLD_EXITED || ended.si_status) _exit(21);
 			// The selected profile is a requirement, not an identity change.
 			// An invalid directory also prevents exec if this check regresses.
 			if (getuid() || geteuid() || getgid() || getegid() ||
