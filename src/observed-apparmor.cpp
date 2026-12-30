@@ -7,9 +7,11 @@
 #include <poll.h>
 #include <string_view>
 #include <sys/vfs.h>
+#include <sys/inotify.h>
 
 namespace DarlingServer::ObservedAppArmor {
 namespace {
+constexpr char scope[] = "/proc/sys/kernel/yama/ptrace_scope";
 constexpr char digest[] = DSERVER_OBSERVED_POLICY_SHA256;
 static_assert(sizeof(digest) == 65);
 
@@ -64,20 +66,29 @@ int verifyProfiles() noexcept {
 }
 }
 
-int policyStatus(const FD& revision) noexcept {
-	if (revision.fd() < 0) return -ENODATA;
+int policyStatus(const FD& revision, const FD& scopeChanges) noexcept {
+	if (revision.fd() < 0 || scopeChanges.fd() < 0) return -ENODATA;
 	// The VM owner selects administrator-only tracing before launch.
 	// Never change a host sysctl. A role label alone cannot exclude
 	// unrelated same-UID tasks, and scope 3 forbids our observer too.
-	if (int error = match(AT_FDCWD, "/proc/sys/kernel/yama/ptrace_scope", "2", PROC_SUPER_MAGIC)) return error;
-	pollfd watch{revision.fd(), POLLIN, 0};
-	const int result = poll(&watch, 1, 0);
+	if (int error = match(AT_FDCWD, scope, "2", PROC_SUPER_MAGIC)) return error;
+	// Never drain or rearm either watch. A queued write, watch loss or
+	// overflow invalidates the attempt even if the current value matches.
+	pollfd watches[]{{revision.fd(), POLLIN, 0}, {scopeChanges.fd(), POLLIN, 0}};
+	const int result = poll(watches, 2, 0);
 	if (result < 0) return -errno;
-	return result || watch.revents ? -ESTALE : 0;
+	return result ? -ESTALE : 0;
 }
 
-int pinPolicy(FD& output) noexcept {
-	if (output) return -EBUSY;
+int pinPolicy(FD& output, FD& scopeChanges) noexcept {
+	if (output || scopeChanges || &output == &scopeChanges) return -EBUSY;
+	// Arm before sampling. This detects VFS writes to the watched procfs
+	// inode, not changes through every possible sysctl interface.
+	FD changes(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+	if (!changes) return -errno;
+	if (int error = moveAboveStdio(changes)) return error;
+	if (inotify_add_watch(changes.fd(), scope, IN_DONT_FOLLOW | IN_MODIFY | IN_ATTRIB |
+			IN_DELETE_SELF | IN_MOVE_SELF | IN_CLOSE_WRITE) < 0) return -errno;
 	FD revision(open("/sys/kernel/security/apparmor/revision", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
 	if (!revision) return -errno;
 	if (int error = moveAboveStdio(revision)) return error;
@@ -89,7 +100,8 @@ int pinPolicy(FD& output) noexcept {
 	if (size < 0) return -errno;
 	if (size < 2 || size >= static_cast<ssize_t>(sizeof(value)) || value[size - 1] != '\n') return -EPROTO;
 	if (int error = verifyProfiles()) return error;
-	if (int error = policyStatus(revision)) return error;
+	if (int error = policyStatus(revision, changes)) return error;
+	scopeChanges = std::move(changes);
 	output = std::move(revision);
 	return 0;
 }

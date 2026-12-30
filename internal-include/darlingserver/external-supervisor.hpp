@@ -50,7 +50,7 @@ public:
 		bool escrowStandardPlans = false;
 		bool deliverInitialImage = false;
 		// The gated child closes its inherited copy with the attempt.
-		FD policyRevision{};
+		FD policyRevision{}, scopeChanges{};
 	};
 	// Only process lifetimes are learned after launch. This is a native
 	// ownership transfer, never a request format or a source of credentials.

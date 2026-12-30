@@ -8,8 +8,8 @@
 #include <unistd.h>
 
 namespace DarlingServer::ObservedAppArmor {
-int pinPolicy(FD& output) noexcept;
-int policyStatus(const FD& revision) noexcept;
+int pinPolicy(FD& output, FD& scopeChanges) noexcept;
+int policyStatus(const FD& revision, const FD& scopeChanges) noexcept;
 
 
 // These are mandatory role checks in the qualification build only. A label

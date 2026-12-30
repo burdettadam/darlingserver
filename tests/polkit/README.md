@@ -264,6 +264,14 @@ the setting at its policy checkpoints and never changes it. In a separate
 VM with default scope 0 or 1, expect refusal before prefix creation, no
 ownership records and an empty service cgroup.
 
+The service also arms inotify before sampling the scope. In a disposable
+VM with scope 2, wait for prefix creation during an authenticated launch,
+then write the same value 2 through the watched procfs mount. Require
+the supervisor to fail and the service cgroup to drain even though the
+value still reads 2. Repeat in a clean VM without the write and require
+successful exit. The watch treats a writable close or a lost watch as
+invalidation. Its coverage is limited to events on that procfs inode.
+
 The qualification caller requires Linux `clone3` with `CLONE_PIDFD` and
 `CLONE_CLEAR_SIGHAND`. An unsupported or filtered call fails closed. The
 caller inherits the supervisor label until it stacks the runtime role.

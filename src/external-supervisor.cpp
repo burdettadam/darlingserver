@@ -121,7 +121,7 @@ int ExternalSupervisor::memorySourceStatus() const {
 	if (!_memoryLaunch) return -EOPNOTSUPP;
 	if (_memoryLaunchStatus) return _memoryLaunchStatus;
 #ifdef DSERVER_OBSERVED_APPARMOR
-	if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision)) return error;
+	if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision, _memoryLaunch->scopeChanges)) return error;
 #endif
 	if (_initialLoader.fd() < 0) return -EBADF;
 	if (_memoryLaunch->identity.procRoot.fd() >= 0)
@@ -411,7 +411,7 @@ int ExternalSupervisor::observerStatus() const {
 	if (int error = processLifetimeStatus(_child.fd())) return error;
 	if (int error = writerStatus()) return error;
 #ifdef DSERVER_OBSERVED_APPARMOR
-	return ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision);
+	return ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision, _memoryLaunch->scopeChanges);
 #else
 	return 0;
 #endif
@@ -553,7 +553,7 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 			if (!_attempt || _attempt->requester.status()) return -ECANCELED;
 #ifdef DSERVER_OBSERVED_APPARMOR
 			if (_attempt->memory) {
-				if (int error = ObservedAppArmor::policyStatus(_attempt->memory->policyRevision)) return error;
+				if (int error = ObservedAppArmor::policyStatus(_attempt->memory->policyRevision, _attempt->memory->scopeChanges)) return error;
 			}
 #endif
 			return NativeWorkContext::Clock::now() >= _attempt->deadline ? -ETIMEDOUT : 0;
@@ -591,7 +591,7 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 		return error;
 	}
 #ifdef DSERVER_OBSERVED_APPARMOR
-	if (int error = ObservedAppArmor::pinPolicy(candidate->policyRevision)) {
+	if (int error = ObservedAppArmor::pinPolicy(candidate->policyRevision, candidate->scopeChanges)) {
 		image = std::move(candidate->verifiedInitialImage);
 		return error;
 	}
@@ -1025,7 +1025,7 @@ int ExternalSupervisor::releaseObservedChild(const NativeWorkContext& context) {
 		if (int error = ObservedAppArmor::checkRole(_launcher.pid, ObservedAppArmor::runtimeLabel)) return error;
 		if (int error = ObservedAppArmor::checkRole(_expected.nativeProcess, ObservedAppArmor::runtimeLabel)) return error;
 		if (int error = live()) return error;
-		if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision)) return error;
+		if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision, _memoryLaunch->scopeChanges)) return error;
 #endif
 		const int image = _memoryLaunch->verifiedInitialImage.fd();
 		const auto marker = _memoryLaunch->deliverInitialImage ? supervisorObserverHeldCompletion : supervisorObserverAttached;
@@ -1528,7 +1528,7 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 			if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
 		}
 #ifdef DSERVER_OBSERVED_APPARMOR
-		if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision)) return refuse(error);
+		if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision, _memoryLaunch->scopeChanges)) return refuse(error);
 #endif
 		replacement = next;
 		return 0;
