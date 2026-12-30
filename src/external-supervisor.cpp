@@ -125,7 +125,8 @@ NativeExecGenerationObserver::LaunchBinding ExternalSupervisor::memoryBinding() 
 		_memoryLaunch->identity, _initialLoader.fd()};
 }
 
-int ExternalSupervisor::prepareMemoryObserver(std::unique_ptr<NativeExecGenerationObserver>& output) {
+int ExternalSupervisor::prepareMemoryObserver(std::unique_ptr<NativeExecGenerationObserver>& output,
+	const NativeWorkContext& context) {
 	if (!_memoryLaunch) return -EOPNOTSUPP;
 	if (!_spent || _initial.fd() < 0 || _replacement.fd() < 0) return -ENOTCONN;
 	if (output) return -EBUSY;
@@ -150,8 +151,17 @@ int ExternalSupervisor::prepareMemoryObserver(std::unique_ptr<NativeExecGenerati
 		if (int error = NativeExecGenerationObserver::prepare(std::move(child), _expected.nativeProcess,
 			std::move(parent), _launcher.pid, output, std::move(profile))) return retire(error);
 		_memoryObserverSession = output->_session;
+		if (_releaseControl) {
+			if (int error = releaseObservedChild(context)) {
+				output->beginRetirement();
+				return retire(error);
+			}
+		}
 		return 0;
-	} catch (const std::bad_alloc&) { return retire(-ENOMEM); }
+	} catch (const std::bad_alloc&) {
+		if (output) output->beginRetirement();
+		return retire(-ENOMEM);
+	}
 }
 
 // Both tasks must match the pinned server at enrollment. At initial
@@ -737,6 +747,10 @@ int ExternalSupervisor::LaunchAuthority::enroll(
 		std::move(pins.childPin), std::move(record.serverImage), session,
 		std::move(record.initialLoader), std::move(record.memory), std::move(record.writer))) return error;
 	session->_requireChildRelease = reported;
+	if (reported && session->_memoryLaunch->escrowStandardPlans) {
+		session->_releaseRequester = record.requester;
+		session->_releaseDeadline = deadline;
+	}
 	if (int error = session->acceptEnrollment(listener, budget)) {
 		session.reset();
 		return error;
@@ -771,9 +785,38 @@ int ExternalSupervisor::enroll(FD connection, const NativeWorkContext& context) 
 	if (_spent) return -EALREADY;
 	_spent = true;
 	int result = enrollOnce(std::move(connection), context);
-	_caller.reset();
+	if (result || !_releaseControl) _caller.reset();
 	if (result) _writer.reset();
 	return result;
+}
+
+// Enrollment authenticated the waiting server. Keep the original request
+// deadline and all lifetime pins until the same peer releases the child.
+int ExternalSupervisor::releaseObservedChild(const NativeWorkContext& context) {
+	const auto budget = _releaseRequester.context(context.withDeadline(_releaseDeadline));
+	const int socket = _releaseControl.fd();
+	auto live = [&]() -> int {
+		if (int error = processLifetimeStatus(callerFd())) return error;
+		if (int error = processLifetimeStatus(_parent.fd())) return error;
+		if (int error = processLifetimeStatus(_child.fd())) return error;
+		if (int error = writerStatus()) return error;
+		return SupervisorTransport::channelShutdownStatus(_initial.fd(), _replacement.fd());
+	};
+	if (int error = sendReply(socket, budget, live, [&] {
+		return sendSupervisorPacket(socket, &supervisorObserverAttached, sizeof(supervisorObserverAttached));
+	})) return error;
+	uint8_t marker = 0;
+	if (int error = awaitInput(socket, budget, [&] {
+		FD first, second;
+		return receiveSupervisorPacket(socket, _launcher, &marker, sizeof(marker), 0, first, second);
+	})) return error;
+	if (marker != supervisorChildReleased) return -EPROTO;
+	if (int error = serviceStatus(budget.checkpoint())) return error;
+	if (int error = live()) return error;
+	_releaseControl = {};
+	_releaseRequester = {};
+	_caller.reset();
+	return 0;
 }
 
 int ExternalSupervisor::enrollOnce(FD connection, const NativeWorkContext& context) {
@@ -813,6 +856,8 @@ int ExternalSupervisor::enrollOnce(FD connection, const NativeWorkContext& conte
 		int enable = 1;
 		if (setsockopt(local[i].fd(), SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable))) return -errno;
 	}
+	const bool observedRelease = _requireChildRelease && _memoryLaunch && _memoryLaunch->escrowStandardPlans;
+	if (observedRelease) request.format = supervisorEscrowReply;
 	if (int error = sendReply(socket, budget, [&] {
 		if (int error = checkServerImages()) return error;
 		if (int error = checkCaller()) return error;
@@ -829,7 +874,7 @@ int ExternalSupervisor::enrollOnce(FD connection, const NativeWorkContext& conte
 			FD first, second;
 			return receiveSupervisorPacket(socket, _launcher, &marker, sizeof(marker), 0, first, second);
 		})) return error;
-		if (marker != supervisorChildReleased) return -EPROTO;
+		if (marker != (observedRelease ? supervisorChildWaiting : supervisorChildReleased)) return -EPROTO;
 		if (int error = serviceStatus(budget.checkpoint())) return error;
 		if (int error = processLifetimeStatus(callerFd())) return error;
 		if (int error = processLifetimeStatus(_parent.fd())) return error;
@@ -837,6 +882,7 @@ int ExternalSupervisor::enrollOnce(FD connection, const NativeWorkContext& conte
 		if (int error = writerStatus()) return error;
 		if (int error = SupervisorTransport::channelShutdownStatus(local[0].fd(), local[1].fd())) return error;
 	}
+	if (observedRelease) _releaseControl = std::move(connection);
 	_initial = std::move(local[0]);
 	_replacement = std::move(local[1]);
 	return 0;
@@ -910,6 +956,8 @@ int receiveRequest(int channel, const ucred& launcher, const Protocol::Binding& 
 }
 
 int ExternalSupervisor::retire(int error) {
+	_releaseControl = {};
+	_releaseRequester = {};
 	_caller.reset();
 	_writer.reset();
 	_spent = true;

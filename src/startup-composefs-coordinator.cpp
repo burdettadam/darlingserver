@@ -882,7 +882,7 @@ int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGenerat
 	}
 	FD initial, replacement;
 	if (int error = SupervisorTransport::enroll(connection.control.fd(), peer,
-		{4, _process, manifest}, _pidfd, initial, replacement)) return refuse(error);
+		{4, _process, manifest}, _pidfd, initial, replacement, report && escrowStandardPlans)) return refuse(error);
 	if (int error = prepareImageMemory(std::move(initial), peer, mode)) return error;
 	if (int error = prepareReplacementImageMemory(std::move(replacement), peer, true, true, escrowStandardPlans))
 		return error;
@@ -1043,6 +1043,13 @@ int StartupComposefsChild::allowReady() {
 		if (int error = SupervisorTransport::channelShutdownStatus(_releaseControl.fd())) { retire(); return error; }
 	}
 	if (int error = ExecNativeObservers::inspect(_pidfd)) { retire(); return error; }
+	if (_releaseControl && _replacementImageMemoryCapture &&
+		_replacementImageMemoryCapture->standardPlanEscrowEnabled()) {
+		if (int error = SupervisorTransport::awaitObserver(_releaseControl.fd(),
+				_imageMemoryCapture->_supervisor, _pidfd)) { retire(); return error; }
+		if (int error = SupervisorTransport::channelShutdownStatus(_imageMemoryCapture->_channel.fd(),
+				_replacementImageMemoryCapture->_channel.fd())) { retire(); return error; }
+	}
 	ssize_t sent;
 	do { sent = send(_readiness, ".", 1, MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
 	if (sent != 1) { int error = sent < 0 ? -errno : -EIO; retire(); return error; }

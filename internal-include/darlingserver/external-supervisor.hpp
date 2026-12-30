@@ -210,6 +210,10 @@ public:
 	};
 private:
 	bool _requireChildRelease = false;
+	FD _releaseControl;
+	SupervisorTransport::RequestLifetime _releaseRequester;
+	NativeWorkContext::Clock::time_point _releaseDeadline{};
+	int releaseObservedChild(const NativeWorkContext& context);
 	std::optional<LaunchCaller> _caller;
 	std::optional<StartupWriterPin> _writer;
 	int writerFd() const { return _writer ? _writer->lifetime.fd() : -1; }
@@ -280,9 +284,11 @@ public:
 	// Ordinary paired capture only. The independent launch owner supplies the
 	// complete MemoryLaunch before enrollment. After the launcher has finished
 	// enrollment and startup resource validation, the sole worker creates this
-	// observer while still holding the independent private pre-exec gate.
+	// observer. Reported escrow launches use the server's original child
+	// gate. Other launches still require an independent private pre-exec gate.
 	// Failure after seize retains the existing explicit drain/worker-exit duty.
-	int prepareMemoryObserver(std::unique_ptr<NativeExecGenerationObserver>& output);
+	int prepareMemoryObserver(std::unique_ptr<NativeExecGenerationObserver>& output,
+		const NativeWorkContext& context = {});
 	// These operations keep the exact native reservation held through sending.
 	// They never resume, select an image, or activate guest credentials.
 	int respondInitialMemory(NativeExecGenerationObserver& observer,

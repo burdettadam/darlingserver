@@ -41,8 +41,8 @@ int main() {
 	request.nativeProcess++;
 	check(enroll(-1, self) == -ESTALE, "reject mismatched lifetime before exchange");
 	request.nativeProcess = child;
-	enum Reply { Good, WrongManifest, Duplicate, Short, Extra, NotSocket, Control, ClosedInitial, ExitDuringExchange };
-	for (Reply reply : {Good, WrongManifest, Duplicate, Short, Extra, NotSocket, Control, ClosedInitial, ExitDuringExchange}) {
+	enum Reply { Good, UnexpectedEscrow, MissingEscrow, WrongManifest, Duplicate, Short, Extra, NotSocket, Control, ClosedInitial, ExitDuringExchange };
+	for (Reply reply : {Good, UnexpectedEscrow, MissingEscrow, WrongManifest, Duplicate, Short, Extra, NotSocket, Control, ClosedInitial, ExitDuringExchange}) {
 		int pair[2];
 		auto make = [&] {
 			check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), "create supervisor pair");
@@ -81,6 +81,7 @@ int main() {
 				close(gate[1]);
 				return;
 			}
+			if (reply == UnexpectedEscrow) echo.format = supervisorEscrowReply;
 			if (reply == WrongManifest) echo.manifest.back() ^= 1;
 			if (reply == ClosedInitial) check(!shutdown(watchA.fd(), SHUT_WR), "retire initial reply path");
 			int channels[] = {a.fd(), b.fd(), a.fd()};
@@ -93,7 +94,8 @@ int main() {
 			std::memcpy(CMSG_DATA(header), channels, bytes);
 			check(sendmsg(server.fd(), &packet, MSG_NOSIGNAL) == sizeof(echo), "send enrollment response");
 		});
-		const int result = enroll(client.fd(), self);
+		const int result = SupervisorTransport::enroll(client.fd(), self, request, lifetime.fd(),
+			initial, replacement, reply == MissingEscrow);
 		supervisor.join();
 		if (reply == Good) {
 			check(!result && fcntl(initial.fd(), F_GETFD) == FD_CLOEXEC &&
