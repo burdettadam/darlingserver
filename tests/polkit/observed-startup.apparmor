@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Disposable Linux VM fixture only. Never install as a production policy.
+# Exercises role transitions and observer mediation on the ordinary path.
+# Host filesystem, capability and network confinement are outside this fixture.
+abi <abi/4.0>,
+profile darling-qual-supervisor flags=(attach_disconnected,mediate_deleted) {
+  / rwk,
+  /** mrwkl,
+  /usr/libexec/darling/usr/libexec/darling/mldr ix,
+  /var/lib/darling/composefs/code/darling-composefs-mount ix,
+  dbus,
+  unix,
+  /usr/bin/{darling,darlingserver} ix,
+  change_profile -> &darling-qual-runtime,
+  change_profile -> &darling-qual-client,
+  capability,
+  network,
+  mount,
+  umount,
+  pivot_root,
+  signal,
+  ptrace (read),
+  ptrace (trace) peer=darling-qual-runtime//&darling-qual-supervisor,
+  ptrace (readby,tracedby) peer=darling-qual-supervisor,
+  ptrace (readby) peer=darling-qual-runtime,
+  ptrace (readby) peer=darling-qual-client,
+}
+profile darling-qual-runtime flags=(attach_disconnected,mediate_deleted) {
+  file,
+  unix,
+  capability,
+  network,
+  mount,
+  umount,
+  pivot_root,
+  signal,
+  ptrace (read),
+  ptrace (readby,tracedby) peer=darling-qual-supervisor,
+  ptrace (readby) peer=darling-qual-runtime//&darling-qual-supervisor,
+}
+profile darling-qual-client flags=(attach_disconnected,mediate_deleted) {
+  file,
+  unix,
+  network,
+  capability,
+  signal,
+  ptrace (read),
+  ptrace (readby) peer=darling-qual-supervisor,
+}

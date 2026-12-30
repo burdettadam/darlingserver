@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/external-supervisor.hpp>
+#ifdef DSERVER_OBSERVED_APPARMOR
+#include <darlingserver/observed-apparmor.hpp>
+#endif
 #include <darlingserver/native-null.hpp>
 #include <darlingserver/startup-readiness.hpp>
 #include <darlingserver/supervisor-record.hpp>
@@ -690,6 +693,11 @@ pid_t ExternalSupervisor::LaunchAuthority::CallerDelivery::precloneServer(Server
 			StartupComposefsSelection::validInvokingIds(uid, gid) &&
 			prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1 &&
 			!copyLaunchDescriptor(start.pin, copy) &&
+#ifdef DSERVER_OBSERVED_APPARMOR
+			// Enter the tighter client role before dropping IDs. A failed
+			// transition uses the same withdrawal and bounded reap below.
+			!ObservedAppArmor::stackRole(true) &&
+#endif
 			!setresgid(gid, gid, gid) && !setresuid(uid, uid, uid)) {
 		std::move(*this).execOrdinaryOwner(stateDirectory, std::move(copy),
 			std::move(start.readiness), std::move(start.release));
@@ -939,6 +947,13 @@ int ExternalSupervisor::releaseObservedChild(const NativeWorkContext& context) {
 	};
 	if (int error = sendReply(socket, budget, live, [&] {
 		if (int error = memorySourceStatus()) return error;
+#ifdef DSERVER_OBSERVED_APPARMOR
+		if (!_caller) return -ESTALE;
+		if (int error = ObservedAppArmor::checkRole(_caller->pid, ObservedAppArmor::clientLabel)) return error;
+		if (int error = ObservedAppArmor::checkRole(_launcher.pid, ObservedAppArmor::runtimeLabel)) return error;
+		if (int error = ObservedAppArmor::checkRole(_expected.nativeProcess, ObservedAppArmor::runtimeLabel)) return error;
+		if (int error = live()) return error;
+#endif
 		const int image = _memoryLaunch->verifiedInitialImage.fd();
 		return sendSupervisorPacket(socket, &supervisorObserverAttached, sizeof(supervisorObserverAttached),
 			&image, _memoryLaunch->deliverInitialImage ? 1 : 0);
@@ -1209,6 +1224,10 @@ int ExternalSupervisor::holdLoader(NativeExecGenerationObserver& observer,
 			observer.waitExec(budget, _initialLoader.fd(), held);
 		if (int error = serviceStatus(result)) return refuse(error);
 		if (int error = observer.validateHeldForLaunch(held, memoryBinding())) return refuse(error);
+#ifdef DSERVER_OBSERVED_APPARMOR
+		if (int error = ObservedAppArmor::checkRole(_expected.nativeProcess, ObservedAppArmor::runtimeLabel))
+			return refuse(error);
+#endif
 		if (int error = writerStatus()) return refuse(error);
 		if (int error = SupervisorTransport::channelShutdownStatus(channel,
 			_initialIdentity ? -1 : _replacement.fd())) return refuse(error);

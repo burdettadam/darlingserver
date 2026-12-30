@@ -243,3 +243,26 @@ CLI reports the newly cloned child before release. The only accepted
 outcome is an authenticated abort followed by reaping and CLI exit 75.
 The worker must still exit zero. No packet releases the server gate in
 this build mode. This does not qualify a running server or guest.
+
+### AppArmor role qualification
+
+Use only inside the disposable observed-startup VM. Build the observed
+supervisor with `DSERVER_OBSERVED_APPARMOR=ON` and libapparmor development
+files. Load `observed-startup.apparmor` in the VM before starting the unit.
+Require `AppArmorProfile=darling-qual-supervisor` and `NoNewPrivileges=yes`.
+The fixture is specific to the nested installed mldr path. It is never
+installed by the build.
+
+The supervisor stacks the client and runtime roles before their native
+execs. An exec-time secure profile transition instead sets AT_SECURE on
+the waiting CLI, which must reject privileged invocations. Verify both
+role stacks before guest release and the runtime stack on held loader
+generations. For the negative case omit the client stacking rule in a
+fresh VM. Require a failed unit, an empty service cgroup and no prefix
+or ownership records. For the positive case require the observed ordinary
+program to exit successfully and the service cgroup to drain.
+
+This focused policy leaves other host operations broadly permitted. It
+cannot prove exclusive access to the supervisor role, immutable policy,
+or retirement of earlier observers. Never use a matching label as a
+credential grant. Neither case qualifies sudo or guest authentication.

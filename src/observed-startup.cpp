@@ -5,6 +5,9 @@
 #include "initial_image.h"
 #include <linux/close_range.h>
 #include <sys/mount.h>
+#ifdef DSERVER_OBSERVED_APPARMOR
+#include <darlingserver/observed-apparmor.hpp>
+#endif
 
 namespace DarlingServer::SupervisorService {
 namespace {
@@ -46,6 +49,9 @@ class ObservedStartup final : public RuntimeIntake {
 		Authority::CallerDelivery::ServerStart start;
 		pid_t server = delivery.precloneServer(start);
 		if (server < 0) _exit(125);
+#ifdef DSERVER_OBSERVED_APPARMOR
+		if (!server && ObservedAppArmor::stackRole(false)) _exit(125);
+#endif
 		if (server) std::move(delivery).execWaitingOwner(uid, gid, state.fd(), server, std::move(start));
 
 		if (checkState() || syscall(SYS_close_range, 3U, ~0U, CLOSE_RANGE_CLOEXEC)) _exit(125);
@@ -65,6 +71,9 @@ public:
 	int run(const char* account, ExternalSupervisor::OrdinaryCompletion completion) {
 		if (!account || !*account || getuid() || geteuid() || getgid() || getegid() ||
 				prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return -EPERM;
+#ifdef DSERVER_OBSERVED_APPARMOR
+		if (int error = ObservedAppArmor::checkRole(getpid(), ObservedAppArmor::supervisorLabel)) return error;
+#endif
 		auto* entry = getpwnam(account);
 		if (!entry || !entry->pw_name || strcmp(entry->pw_name, account) ||
 				!StartupComposefsSelection::validInvokingIds(entry->pw_uid, entry->pw_gid)) return -EINVAL;
