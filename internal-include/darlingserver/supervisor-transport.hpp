@@ -51,10 +51,11 @@ inline NativeWorkOutcome exchange(const NativeWorkContext& context,
 	exchangeStarted = false;
 	const bool streams = kind == ReplyKind::StartupStandards;
 	if (!request || !response || !requestSize || !responseSize ||
-		requestSize > SupervisorStandardProtocol::requestSize ||
+		(!streams && requestSize > SupervisorStandardProtocol::requestSize) ||
 		responseSize > SupervisorStandardProtocol::responseSize || (!streams && expectedDescriptors > 2) ||
 		(streams && (expectedDescriptors != 3 || lifetimeDescriptor < 0 ||
-			requestSize != SupervisorStandardProtocol::requestSize || responseSize != SupervisorStandardProtocol::responseSize)) ||
+			(requestSize != SupervisorStandardProtocol::requestSize && requestSize != sizeof(SupervisorStandardProtocol::CommandRequest)) ||
+			responseSize != SupervisorStandardProtocol::responseSize)) ||
 		(expectedDescriptors == 2 && lifetimeDescriptor < 0) ||
 		(!streams && kind != ReplyKind::ExistingProtocol && kind != ReplyKind::IndependentMemoryPair && kind != ReplyKind::IssuedStandards) ||
 		(kind == ReplyKind::IndependentMemoryPair && expectedDescriptors != 2) ||

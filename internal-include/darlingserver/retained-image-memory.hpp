@@ -90,7 +90,7 @@ private:
 		int channel, const struct ucred& supervisor,
 		const SupervisorStandardObservation::Binding& selected, int lifetimeDescriptor,
 		SupervisorStandardObservation::Slots& output, bool& exchangeStarted, FD& supervisorLifetime,
-		std::array<FD, 3>* startupSources = nullptr);
+		std::array<FD, 3>* startupSources = nullptr, const SupervisorStandardProtocol::Command* command = nullptr);
 
 public:
 	~RetainedImageMemory() = default;
@@ -149,6 +149,7 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 		bool attempted = false;
 		SupervisorStandardObservation::Binding binding;
 		std::weak_ptr<const SupervisorStandardObservation> observation;
+		std::optional<SupervisorStandardProtocol::Command> command;
 	};
 	// Admit and Confirm each consume one exact tuple. Neither phase may
 	// resample after its receipt expires or replace the other phase's cache.
@@ -215,7 +216,8 @@ public:
 	NativeWorkOutcome observeStandards(const NativeWorkContext& context,
 		const SupervisorStandardObservation::Binding& selected,
 		const std::shared_ptr<const RetainedImageMemory>& image, int lifetimeDescriptor,
-		std::shared_ptr<const SupervisorStandardObservation>& output, bool startupIssue = false);
+		std::shared_ptr<const SupervisorStandardObservation>& output, bool startupIssue = false,
+		std::optional<SupervisorStandardProtocol::Command> command = std::nullopt);
 	ReplacementImageMemoryCapture(const ReplacementImageMemoryCapture&) = delete;
 	ReplacementImageMemoryCapture& operator=(const ReplacementImageMemoryCapture&) = delete;
 };

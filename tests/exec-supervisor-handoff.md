@@ -334,6 +334,19 @@ for that attempt and keep the Confirm stop. It checks the received descriptions
 against those aliases and the inherited table on each ACK attempt and again
 before resume. The received rights never supply authority.
 
+Ordinary Admit and all Confirm requests retain format 3. Private stream
+Admit uses format 16 for the component protocol. In the installed observed
+user-command path the service independently selects the fixed command
+from its verified generation and payload manifest. A set-ID candidate
+requires format 17, a 40-byte Admit header followed by the little-endian
+payload size, 32 digest bytes, UID, GID, mode and a zero reserved word.
+The service compares all 96 bytes against its own selection before
+issuing any rights. The response echoes the header. The server derives
+its request from the immutable selected image and checks the same fields
+on cached retries. No downgrade to the component protocol is accepted.
+This compares payload and metadata, without granting execution authority
+or asserting a unique pathname. Restricted checkout remains disabled.
+
 With escrow and a held Confirm the service can select `IssueStartupStreams`.
 Every open slot must match an independently pinned startup pipe and its direction.
 The service issues fresh descriptions, preserves shared stdout/stderr and

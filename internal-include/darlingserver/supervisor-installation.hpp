@@ -3,6 +3,7 @@
 #include <darlingserver/startup-composefs-selection.hpp>
 #include <darlingserver/utility.hpp>
 #include <memory>
+#include <darlingserver/supervisor-standard-protocol.hpp>
 #include <darlingserver/startup-birth.hpp>
 
 namespace DarlingServer {
@@ -17,6 +18,8 @@ struct SupervisorSelection final {
 	std::optional<StartupWriterIds> writer = std::nullopt;
 	// Only installed observed startup requires an image at final release.
 	bool deliverInitialImage = false;
+	// Standard stream policy only. Never a grant to change credentials.
+	std::optional<SupervisorStandardProtocol::Command> privateCommand{};
 };
 
 // The installed service obtains its immutable selection only through this

@@ -582,6 +582,7 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	if (!(flags & O_PATH)) return -EINVAL;
 	std::optional<MemoryLaunch> candidate(MemoryLaunch{std::move(identity),
 		std::move(image), validate, escrowStandardPlans, _selection->deliverInitialImage});
+	candidate->privateCommand = _selection->privateCommand;
 	if (candidate->deliverInitialImage && (!escrowStandardPlans || !_selection->writer)) {
 		image = std::move(candidate->verifiedInitialImage);
 		return -EOPNOTSUPP;
@@ -1173,10 +1174,19 @@ struct StandardSample {
 	}
 };
 
-int receiveRequest(int channel, const ucred& launcher, const Protocol::Binding& binding) {
+int receiveRequest(int channel, const ucred& launcher, const Protocol::Binding& binding, bool privateIssue = false,
+		const Protocol::Command* command = nullptr) {
 	if (int error = SupervisorTransport::channelShutdownStatus(channel)) return error;
+	if (command) {
+		Protocol::CommandRequest expected{}, packet{};
+		if (!privateIssue) return -EINVAL;
+		if (int error = Protocol::encodeCommand(binding, *command, expected)) return error;
+		FD first, second;
+		if (int error = receiveSupervisorPacket(channel, launcher, &packet, sizeof(packet), 0, first, second)) return error;
+		return std::memcmp(&packet, &expected, sizeof(packet)) ? -EPROTO : 0;
+	}
 	Protocol::Request expected{}, packet{};
-	if (int error = Protocol::encode(binding, expected)) return error;
+	if (int error = Protocol::encode(binding, expected, privateIssue)) return error;
 	FD first, second;
 	if (int error = receiveSupervisorPacket(channel, launcher, &packet, sizeof(packet),
 		0, first, second)) return error;
@@ -1501,19 +1511,26 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 		// never repeat the exchange, even on a transient transport error.
 		if (int error = awaitInput(_replacement.fd(), budget, [] { return 0; })) return refuse(error);
 		const bool hold = _memoryLaunch->deliverInitialImage;
-		IssuedStandards preserved;
+		const bool issue = _memoryLaunch->privateCommand.has_value();
+		if (issue && (!hold || !_detached || completion != OrdinaryCompletion::SuccessfulExit))
+			return refuse(-EOPNOTSUPP);
+#ifndef DSERVER_OBSERVED_APPARMOR
+		if (issue) return refuse(-EOPNOTSUPP);
+#endif
+		IssuedStandards standards;
 		Generation confirmed;
 		if (int error = respondStandardsWithObserver(observer, resumed, admit,
-				StandardMode::PreserveExisting, budget, hold ? &preserved : nullptr,
+				issue ? StandardMode::IssueStartupStreams : StandardMode::PreserveExisting,
+				budget, hold ? &standards : nullptr,
 				hold ? &confirmed : nullptr)) return refuse(error);
 		if (hold) {
 			// The loader must run to request ExecComplete. Only release the
 			// second stop after the server finishes the same DTAPE transaction.
-			if (int error = verifyHeldRepair(observer, admit, preserved)) return refuse(error);
+			if (int error = verifyHeldRepair(observer, admit, standards)) return refuse(error);
 			if (int error = resumeLoader(observer, confirmed, budget)) return refuse(error);
 			Generation completed;
-			if (int error = holdRepairForCompletion(observer, admit, preserved, completed, budget)) return refuse(error);
-			if (int error = verifyHeldRepair(observer, admit, preserved)) return refuse(error);
+			if (int error = holdRepairForCompletion(observer, admit, standards, completed, budget)) return refuse(error);
+			if (int error = verifyHeldRepair(observer, admit, standards)) return refuse(error);
 			if (int error = resumeLoader(observer, completed, budget)) return refuse(error);
 			resumed = completed;
 		}
@@ -1604,7 +1621,9 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 		// Only a premature readiness notification leaves the session retryable.
 		// After consuming Admit, even a timeout waiting for Confirm retires it.
 		const int channel = _replacement.fd();
-		if (int error = receiveRequest(channel, _launcher, admit))
+		const auto* command = _memoryLaunch && _memoryLaunch->privateCommand ? &*_memoryLaunch->privateCommand : nullptr;
+		if (command && (!issueStreams || !_detached || !heldConfirmation)) return refuse(-EPERM);
+		if (int error = receiveRequest(channel, _launcher, admit, issueStreams, command))
 			return wouldRetry(error) ? error : refuse(error);
 
 		NativeStandardSnapshot issued;
@@ -1675,7 +1694,8 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 				createdIssue = true;
 			}
 			Protocol::Response response{};
-			if (int error = Protocol::encodeResponse(binding, sample.slots, response)) return error;
+			if (int error = Protocol::encodeResponse(binding, sample.slots, response, issuing)) return error;
+			if (issuing && command) response.echo.format = htole32(17);
 			if (int error = sendReply(channel, budget, [&] {
 				StandardSample last;
 				if (int error = inspect(last)) return error;

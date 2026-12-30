@@ -15,6 +15,19 @@ int main() {
 		9,0,0,0,0,0,0,0, 3,0,0,0,0,0,0,0
 	};
 	check(!std::memcmp(wire, &request, sizeof(wire)));
+	Protocol::Request ordinary{}, issue{};
+	auto admit = binding;
+	admit.phase = dserver_exec_startup_admit;
+	check(Protocol::encode(binding, issue, true) == -EINVAL);
+	check(!Protocol::encode(admit, ordinary) && !Protocol::encode(admit, issue, true));
+	check(le32toh(ordinary.format) == 3 && le32toh(issue.format) == 16);
+	Protocol::Response issued{};
+	Protocol::Slots sample{};
+	check(!Protocol::encodeResponse(admit, sample, issued, true));
+	check(Protocol::decode(ordinary, issued, sample) == -EPROTO);
+	check(!Protocol::decode(issue, issued, sample));
+	check(!Protocol::encodeResponse(admit, sample, issued));
+	check(Protocol::decode(issue, issued, sample) == -EPROTO);
 	auto wrong = binding;
 	++wrong.attempt;
 	check(Protocol::encode(wrong, request) == -EINVAL);

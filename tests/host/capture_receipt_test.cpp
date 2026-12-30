@@ -43,7 +43,7 @@ class Process {
 	}
 
 public:
-	static void issuedStandards(unsigned scenario) {
+	static void issuedStandards(unsigned scenario, bool installed = false) {
 		int pair[2]; check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
 		const ucred peer{getpid(), getuid(), getgid()};
 		FD service(pair[1]);
@@ -59,6 +59,11 @@ public:
 		using Protocol = SupervisorStandardProtocol;
 		const Protocol::Binding admit{3, getpid(), 17, 2, 2, dserver_exec_startup_admit, 0};
 		const bool startupIssue = scenario >= 4;
+		std::optional<Protocol::Command> command;
+		if (installed) {
+			owner->_holdCompletion.store(true);
+			command = Protocol::Command{12345, {1, 2, 3}, 0, 20, 04755};
+		}
 		std::shared_ptr<const NativeNull> startup;
 		std::array<FD, 3> originals;
 		std::array<FD, 3> inherited;
@@ -101,22 +106,41 @@ public:
 		}
 		std::thread observer([&] {
 			pollfd wait{service.fd(), POLLIN, 0}; check(poll(&wait, 1, 2000) == 1);
-			Protocol::Request request{}, expected{}; Protocol::Response response{}; FD first, second;
-			check(!receiveSupervisorPacket(service.fd(), peer, &request, sizeof(request), 0, first, second));
-			check(!Protocol::encode(admit, expected) && !memcmp(&request, &expected, sizeof(request)));
-			check(!Protocol::encodeResponse(admit, slots, response));
+			Protocol::Response response{}; FD first, second;
+			check(!Protocol::encodeResponse(admit, slots, response, startupIssue));
+			if (installed) {
+				Protocol::CommandRequest request{}, expected{};
+				check(!receiveSupervisorPacket(service.fd(), peer, &request, sizeof(request), 0, first, second));
+				check(!Protocol::encodeCommand(admit, *command, expected) && !memcmp(&request, &expected, sizeof(request)));
+				check(le32toh(request.header.format) == 17 && le64toh(request.image.size) == 12345 &&
+					le32toh(request.image.gid) == 20 && le32toh(request.image.mode) == 04755);
+				response.echo = request.header;
+			} else {
+				Protocol::Request request{}, expected{};
+				check(!receiveSupervisorPacket(service.fd(), peer, &request, sizeof(request), 0, first, second));
+				check(!Protocol::encode(admit, expected, startupIssue) && !memcmp(&request, &expected, sizeof(request)));
+			}
 			if (startupIssue) {
 				const int rights[] = {originals[0].fd(), originals[1].fd(), originals[scenario == 5 ? 1 : 2].fd()};
 				check(!sendSupervisorPacket3(service.fd(), &response, sizeof(response), rights, 3));
 			} else check(!sendSupervisorPacket(service.fd(), &response, sizeof(response)));
 		});
 		std::shared_ptr<const SupervisorStandardObservation> observation;
-		check(owner->observeStandards({}, admit, image, lifetime->fd(), observation, startupIssue).succeeded());
+		check(owner->observeStandards({}, admit, image, lifetime->fd(), observation, startupIssue, command).succeeded());
 		observer.join();
 		if (startupIssue) {
 			std::shared_ptr<const SupervisorStandardObservation> repeat;
 			check(owner->observeStandards({}, admit, image, lifetime->fd(), repeat).error == -ESTALE);
-			check(owner->observeStandards({}, admit, image, lifetime->fd(), repeat, true).succeeded() &&
+			if (installed) {
+				auto stale = *command;
+				stale.digest[4] ^= 1;
+				check(owner->observeStandards({}, admit, image, lifetime->fd(), repeat, true).error == -EPROTO);
+				check(owner->observeStandards({}, admit, image, lifetime->fd(), repeat, true, stale).error == -ESTALE);
+				stale = *command;
+				stale.gid++;
+				check(owner->observeStandards({}, admit, image, lifetime->fd(), repeat, true, stale).error == -ESTALE);
+			}
+			check(owner->observeStandards({}, admit, image, lifetime->fd(), repeat, true, command).succeeded() &&
 				repeat == observation);
 		}
 		if (scenario >= 3) {
@@ -362,6 +386,7 @@ int main() {
 	using namespace DarlingServer;
 	alarm(10);
 	for (unsigned scenario = 0; scenario < 13; ++scenario) Process::issuedStandards(scenario);
+	Process::issuedStandards(9, true);
 	Process::forkChannels();
 	Process::exercise<InitialImageMemoryCapture>({1, getpid(), 17, 0});
 	Process::exercise<ReplacementImageMemoryCapture>({2, getpid(), 17, 2});

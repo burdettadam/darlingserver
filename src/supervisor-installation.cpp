@@ -98,7 +98,8 @@ int verifyLoader(int pin, const std::vector<InstallationDeclarations::PayloadDig
 
 // Retain bytes only. A matching generation does not register a process or
 // authorize execution. The server still verifies the complete installation.
-int prepareInitialImage(const ProtectedGenerationSelection& selected, int loader, FD& output) {
+int prepareInitialImage(const ProtectedGenerationSelection& selected, int loader, FD& output,
+		std::optional<SupervisorStandardProtocol::Command>& privateCommand) {
 	const auto root = {"var", "lib", "darling", "composefs", "generation"};
 	std::string bytes;
 	if (int error = readSelected(root, "generation.json", selected.manifestDigest, bytes)) return error;
@@ -121,6 +122,22 @@ int prepareInitialImage(const ProtectedGenerationSelection& selected, int loader
 	if (int error = readPayloadManifest(bytes, declarations, files)) return error;
 	if (declarations != envelope.declarations) return -ESTALE;
 	if (int error = verifyLoader(loader, files)) return error;
+	privateCommand.reset();
+#ifdef DSERVER_OBSERVED_COMMAND_PATH
+	// Resolve the fixed command in the very same generation as vchroot.
+	// The service never accepts a path or a mode from the requesting task.
+	constexpr std::string_view command = DSERVER_OBSERVED_COMMAND_PATH;
+	static_assert(command.size() > 1 && command.front() == '/');
+	auto target = [path = command.substr(1)](const auto& item) { return item.path == path; };
+	auto record = std::find_if(manifest.entries.begin(), manifest.entries.end(), target);
+	auto executable = std::find_if(files.begin(), files.end(), target);
+	if (record == manifest.entries.end() || executable == files.end() || !executable->size) return -ENODATA;
+	if (record->kind != Declaration::Kind::File || !(record->mode & 0111) ||
+			(record->mode & ~07777u) || record->uid == UINT32_MAX || record->gid == UINT32_MAX) return -EPERM;
+	if (record->mode & 06000)
+		privateCommand = SupervisorStandardProtocol::Command{executable->size, executable->digest,
+			record->uid, record->gid, record->mode};
+#endif
 	auto initial = [](const auto& entry) { return entry.path == "usr/libexec/darling/vchroot"; };
 	auto entry = std::find_if(manifest.entries.begin(), manifest.entries.end(), initial);
 	auto payload = std::find_if(files.begin(), files.end(), initial);
@@ -241,7 +258,7 @@ int DarlingServer::loadSupervisorInstallation(std::unique_ptr<const SupervisorSe
 #endif
 	if (int error = loadExecutables(candidate->caller, candidate->server, candidate->loader)) return error;
 	if (int error = Filesystem::prepareInitialImage(candidate->selection.generation, candidate->loader.fd(),
-		candidate->initialImage.emplace()))
+		candidate->initialImage.emplace(), candidate->privateCommand))
 		return error;
 #ifdef DSERVER_COMPOSEFS_PREFLIGHT
 	if (int error = verifyBackingObjects(candidate->image.fd())) return error;

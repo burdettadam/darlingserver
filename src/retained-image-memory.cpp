@@ -173,23 +173,26 @@ NativeWorkOutcome RetainedImageMemory::exchangeStandardsOnChannel(const NativeWo
 	int channel, const struct ucred& supervisor,
 	const SupervisorStandardObservation::Binding& selected, int lifetimeDescriptor,
 	SupervisorStandardObservation::Slots& output, bool& exchangeStarted, FD& supervisorLifetime,
-	std::array<FD, 3>* startupSources) {
+	std::array<FD, 3>* startupSources, const SupervisorStandardProtocol::Command* command) {
 	exchangeStarted = false;
 	if (startupSources && selected.phase != dserver_exec_startup_admit) return {-EINVAL};
 	using Protocol = SupervisorStandardProtocol;
-	Protocol::Request request{};
-	if (int error = Protocol::encode(selected, request)) return {error};
+	Protocol::CommandRequest request{};
+	if (command) {
+		if (!startupSources) return {-EINVAL};
+		if (int error = Protocol::encodeCommand(selected, *command, request)) return {error};
+	} else if (int error = Protocol::encode(selected, request.header, startupSources != nullptr)) return {error};
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	Protocol::Response response{};
 	SupervisorTransport::Reply reply;
-	if (auto outcome = SupervisorTransport::exchange(context, channel, supervisor, &request, sizeof(request),
-		&response, sizeof(response), startupSources ? 3 : 0, lifetimeDescriptor, reply, exchangeStarted,
+	if (auto outcome = SupervisorTransport::exchange(context, channel, supervisor, &request,
+		command ? sizeof(request) : sizeof(request.header), &response, sizeof(response), startupSources ? 3 : 0, lifetimeDescriptor, reply, exchangeStarted,
 		startupSources ? SupervisorTransport::ReplyKind::StartupStandards :
 			SupervisorTransport::ReplyKind::ExistingProtocol); !outcome.succeeded())
 		return outcome;
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 	Protocol::Slots candidate{};
-	if (int error = Protocol::decode(request, response, candidate)) return {error};
+	if (int error = Protocol::decode(request.header, response, candidate)) return {error};
 	if (int error = processLifetimeStatus(lifetimeDescriptor, MissingLifetime::InvalidDescriptor)) return {error};
 	if (int error = SupervisorTransport::supervisorStatus(reply.peer.fd())) return {error};
 	if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
@@ -304,7 +307,8 @@ bool ReplacementImageMemoryCapture::currentStandardImage(const SupervisorStandar
 NativeWorkOutcome ReplacementImageMemoryCapture::observeStandards(const NativeWorkContext& context,
 	const SupervisorStandardObservation::Binding& selected,
 	const std::shared_ptr<const RetainedImageMemory>& image, int lifetimeDescriptor,
-	std::shared_ptr<const SupervisorStandardObservation>& output, bool startupIssue) {
+	std::shared_ptr<const SupervisorStandardObservation>& output, bool startupIssue,
+	std::optional<SupervisorStandardProtocol::Command> command) {
 	const auto budget = context.withDeadline(Clock::now() + captureTimeout);
 	std::unique_lock lock(_mutex, std::defer_lock);
 	if (auto outcome = budget.lock(lock); !outcome.succeeded()) return outcome;
@@ -312,6 +316,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::observeStandards(const NativeWo
 	if (!SupervisorStandardProtocol::validBinding(selected)) return {-EINVAL};
 	const bool confirm = selected.phase == dserver_exec_startup_confirm;
 	if (confirm && !_standardDispositionEnabled) return {-EOPNOTSUPP};
+	if (command.has_value() != (startupIssue && holdsCompletion())) return {-EPROTO};
 	if (startupIssue && (confirm || !_standardDispositionEnabled || !_standardPlanEscrowEnabled))
 		return {-EOPNOTSUPP};
 	if (_capture.error) return {_capture.error};
@@ -343,7 +348,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::observeStandards(const NativeWo
 		if (!SupervisorStandardObservation::sameBinding(selected, phase.binding)) return {-ESTALE};
 		auto accepted = phase.observation.lock();
 		if (!accepted || !accepted->matches(self, image, selected) ||
-			accepted->hasStartupSources() != startupIssue) return {-ESTALE};
+			accepted->hasStartupSources() != startupIssue || !(phase.command == command)) return {-ESTALE};
 		if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
 		output = std::move(accepted);
 		return {};
@@ -353,12 +358,14 @@ NativeWorkOutcome ReplacementImageMemoryCapture::observeStandards(const NativeWo
 	bool exchangeStarted = false;
 	std::array<FD, 3> startupSources;
 	auto outcome = RetainedImageMemory::exchangeStandardsOnChannel(budget, _channel.fd(), _supervisor,
-		selected, lifetimeDescriptor, slots, exchangeStarted, supervisorLifetime, startupIssue ? &startupSources : nullptr);
+		selected, lifetimeDescriptor, slots, exchangeStarted, supervisorLifetime, startupIssue ? &startupSources : nullptr,
+		command ? &*command : nullptr);
 	if (!outcome.succeeded() && !exchangeStarted) return outcome;
 	// Each completed or uncertain transaction consumes this exact phase tuple.
 	// A lost receipt must never cause a fresh observation of later slot state.
 	phase.attempted = true;
 	phase.binding = selected;
+	phase.command = command;
 	phase.observation.reset();
 	if (outcome.succeeded()) {
 		try {

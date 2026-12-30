@@ -14,8 +14,13 @@ endif()
 option(DSERVER_OBSERVED_USER_COMMAND "Start a fixed ordinary user command instead of guest launchd" OFF)
 if(DSERVER_OBSERVED_USER_COMMAND)
     if(NOT DARLING_COMPOSEFS_OBSERVED_STARTUP OR NOT IS_ABSOLUTE "${DARLINGSERVER_INIT_PROCESS}" OR
-       DARLINGSERVER_INIT_PROCESS MATCHES "/launchd$")
+       NOT DARLINGSERVER_INIT_PROCESS MATCHES "^/[-A-Za-z0-9_./+]+$" OR
+       DARLINGSERVER_INIT_PROCESS MATCHES "(^|/)[.][.]?(/|$)|//|/$|/launchd$")
         message(FATAL_ERROR "User commands require observed startup and an absolute non-launchd image")
+    endif()
+    if(TARGET dserver_supervisor_installation)
+        target_compile_definitions(dserver_supervisor_installation PRIVATE
+            DSERVER_OBSERVED_COMMAND_PATH="${DARLINGSERVER_INIT_PROCESS}")
     endif()
     if(TARGET darlingserver)
         target_compile_definitions(darlingserver PRIVATE DSERVER_OBSERVED_USER_COMMAND=1)

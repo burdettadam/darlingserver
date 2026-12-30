@@ -80,6 +80,19 @@ struct SupervisorStandardProtocol {
 		uint64_t processIdentity, imageSequence, attempt;
 		uint32_t phase, reserved;
 	};
+	// Installed private issue only. Both owners independently build the
+	// complete packet. No field received from the peer selects an image.
+	struct Command {
+		uint64_t size;
+		std::array<uint8_t, 32> digest;
+		uint32_t uid, gid, mode, reserved = 0;
+		bool operator==(const Command& other) const noexcept {
+			return size == other.size && digest == other.digest && uid == other.uid &&
+				gid == other.gid && mode == other.mode && reserved == other.reserved;
+		}
+	};
+	struct CommandRequest { Request header; Command image; };
+	static_assert(sizeof(CommandRequest) == requestSize + 56);
 	struct Response {
 		Request echo;
 		Slots slots;
@@ -87,17 +100,32 @@ struct SupervisorStandardProtocol {
 	static_assert(sizeof(Request) == requestSize && sizeof(Response) == responseSize);
 	static_assert(offsetof(Response, slots) == requestSize);
 
-	static int encode(const Binding& selected, Request& out) noexcept {
-		if (!validBinding(selected)) return -EINVAL;
-		out = {htole32(selected.format), htole32(static_cast<uint32_t>(selected.nativeProcess)),
+	// The local binding remains format 3. Only an Admit expecting a
+	// complete private issue uses the distinct request and echo on the wire.
+	static int encode(const Binding& selected, Request& out, bool privateIssue = false) noexcept {
+		if (!validBinding(selected) || (privateIssue && selected.phase != dserver_exec_startup_admit)) return -EINVAL;
+		out = {htole32(privateIssue ? 16u : selected.format), htole32(static_cast<uint32_t>(selected.nativeProcess)),
 			htole64(selected.processIdentity), htole64(selected.imageSequence), htole64(selected.attempt),
 			htole32(selected.phase), htole32(selected.reserved)};
 		return 0;
 	}
 
-	static int encodeResponse(const Binding& expected, const Slots& slots, Response& out) noexcept {
+	static int encodeCommand(const Binding& selected, const Command& command, CommandRequest& out) noexcept {
+		if (!command.size || command.digest == std::array<uint8_t, 32>{} || command.reserved ||
+			command.uid == UINT32_MAX || command.gid == UINT32_MAX || (command.mode & ~07777u) ||
+			!(command.mode & 06000) || !(command.mode & 0111)) return -EINVAL;
+		CommandRequest candidate{};
+		if (int error = encode(selected, candidate.header, true)) return error;
+		candidate.header.format = htole32(17);
+		candidate.image = {htole64(command.size), command.digest, htole32(command.uid),
+			htole32(command.gid), htole32(command.mode)};
+		out = candidate;
+		return 0;
+	}
+
+	static int encodeResponse(const Binding& expected, const Slots& slots, Response& out, bool privateIssue = false) noexcept {
 		Response candidate{};
-		if (int error = encode(expected, candidate.echo)) return error;
+		if (int error = encode(expected, candidate.echo, privateIssue)) return error;
 		for (size_t i = 0; i < slots.size(); ++i) {
 			const auto& row = slots[i];
 			if (!validSlot(row)) return -EPROTO;
