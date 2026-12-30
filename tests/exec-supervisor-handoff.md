@@ -333,6 +333,15 @@ own Bind table, pipe grants and startup null pin. Both sides verify that the
 replacement set preserves the original alias relationships without aliasing
 any inherited description.
 
+The loader must run between Confirm and ExecComplete. After resuming Confirm,
+the service can accept one authenticated completion stop request (format 8)
+on the same replacement channel. It stops the exact continuation, checks
+the retained descriptions, and replies while stopped (format 9). The server
+requires the current image, both observations and the same escrowed repair
+plan. Neither message carries rights or authorizes credential publication.
+The service must retain the stop and live session through a separate commit
+and publication decision. That decision is not wired to ExecComplete yet.
+
 The native `repair-issued` case models the guest table. The `repair-pipes`
 case exercises service issuance and real redirected I/O with a transport
 fixture. The capture-receipt test separately covers the server plan. Production

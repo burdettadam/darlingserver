@@ -292,6 +292,15 @@ int ReplacementImageMemoryCapture::observeStandards(const SupervisorStandardObse
 	return uncancelledTransportStatus(observeStandards(NativeWorkContext{}, selected, image, lifetimeDescriptor, output));
 }
 
+bool ReplacementImageMemoryCapture::currentStandardImage(const SupervisorStandardObservation::Binding& selected,
+	const std::shared_ptr<const RetainedImageMemory>& image) const {
+	auto current = _capture.image.lock();
+	return selected.nativeProcess == _nativeProcess && _processIdentity && selected.processIdentity == _processIdentity &&
+		_capture.binding && _capture.binding->replacementFor(_nativeProcess, _processIdentity) &&
+		_capture.binding->imageSequence == selected.imageSequence && current && current == image &&
+		!current.owner_before(image) && !image.owner_before(current);
+}
+
 NativeWorkOutcome ReplacementImageMemoryCapture::observeStandards(const NativeWorkContext& context,
 	const SupervisorStandardObservation::Binding& selected,
 	const std::shared_ptr<const RetainedImageMemory>& image, int lifetimeDescriptor,
@@ -305,16 +314,10 @@ NativeWorkOutcome ReplacementImageMemoryCapture::observeStandards(const NativeWo
 	if (confirm && !_standardDispositionEnabled) return {-EOPNOTSUPP};
 	if (startupIssue && (confirm || !_standardDispositionEnabled || !_standardPlanEscrowEnabled))
 		return {-EOPNOTSUPP};
-	if (selected.nativeProcess != _nativeProcess || !_processIdentity || selected.processIdentity != _processIdentity ||
-		!_capture.binding || !_capture.binding->replacementFor(_nativeProcess, _processIdentity) ||
-		_capture.binding->imageSequence != selected.imageSequence)
-		return {-ESTALE};
 	if (_capture.error) return {_capture.error};
 	if (_capture.channelError) return {_capture.channelError};
-	auto current = _capture.image.lock();
-	if (!current || !image || current != image || current.owner_before(image) || image.owner_before(current))
-		return {-ESTALE};
-	if (int error = current->supervisorStatus()) return {error};
+	if (!currentStandardImage(selected, image)) return {-ESTALE};
+	if (int error = image->supervisorStatus()) return {error};
 	if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
 	if (int error = processLifetimeStatus(lifetimeDescriptor, MissingLifetime::InvalidDescriptor)) return {error};
 	if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
@@ -389,12 +392,10 @@ NativeWorkOutcome ReplacementImageMemoryCapture::escrowStandards(const NativeWor
 		return {-EINVAL};
 	if (_capture.error) return {_capture.error};
 	if (_capture.channelError) return {_capture.channelError};
-	auto current = _capture.image.lock();
 	auto self = weak_from_this().lock();
 	auto admit = _standardPhases[0].observation.lock();
-	if (selected.nativeProcess != _nativeProcess || selected.processIdentity != _processIdentity ||
-		!current || !image || current != image || current.owner_before(image) || image.owner_before(current) ||
-		!self || !admit || !admit->matches(self, image, selected)) return {-ESTALE};
+	if (!currentStandardImage(selected, image) || !self || !admit ||
+		!admit->matches(self, image, selected)) return {-ESTALE};
 	auto refuse = [&](NativeWorkOutcome error) {
 		_capture.channelError = retiredTransportStatus(error);
 		_channel = FD();
@@ -411,7 +412,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::escrowStandards(const NativeWor
 		return refuse({-EOPNOTSUPP});
 	if (!lifetime || !plan->matches(plan->standards(), admit, lifetime)) return refuse({-ESTALE});
 	if (int error = plan->verifyAliases(descriptors)) return refuse({error});
-	if (int error = current->supervisorStatus()) return refuse({error});
+	if (int error = image->supervisorStatus()) return refuse({error});
 	if (int error = processLifetimeStatus(lifetime->fd(), MissingLifetime::InvalidDescriptor)) return refuse({error});
 	if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return refuse(outcome);
 	if (_issuedPhase.attempted && selected.imageSequence <= _issuedPhase.binding.imageSequence) {
@@ -443,6 +444,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::escrowStandards(const NativeWor
 		return refuse({error});
 	_issuedPhase.attempted = true;
 	_issuedPhase.accepted = false;
+	_issuedPhase.completionRequested = false;
 	_issuedPhase.binding = selected;
 	_issuedPhase.plan = plan;
 	SupervisorTransport::Reply reply;
@@ -458,4 +460,46 @@ NativeWorkOutcome ReplacementImageMemoryCapture::escrowStandards(const NativeWor
 	if (auto stop = budget.checkpoint(); !stop.succeeded()) return refuse(stop);
 	_issuedPhase.accepted = true;
 	return {};
+}
+
+NativeWorkOutcome ReplacementImageMemoryCapture::requestRepairStop(const NativeWorkContext& context,
+	const SupervisorStandardObservation::Binding& selected,
+	const std::shared_ptr<const RetainedImageMemory>& image, const std::shared_ptr<FD>& lifetime,
+	const std::shared_ptr<const ExecStandardPlan>& plan) {
+	const auto budget = context.withDeadline(Clock::now() + captureTimeout);
+	std::unique_lock lock(_mutex, std::defer_lock);
+	if (auto outcome = budget.lock(lock); !outcome.succeeded()) return outcome;
+	if (!_standardPlanEscrowEnabled || !_standardDispositionEnabled || !plan ||
+		plan->mode() != ExecStandardPlan::Mode::RepairClosed) return {-EOPNOTSUPP};
+	if (_capture.error) return {_capture.error};
+	if (_capture.channelError) return {_capture.channelError};
+	auto self = weak_from_this().lock();
+	auto admit = _standardPhases[0].observation.lock();
+	auto confirm = _standardPhases[1].observation.lock();
+	auto issued = _issuedPhase.plan.lock();
+	auto binding = selected;
+	binding.phase = dserver_exec_startup_confirm;
+	if (!currentStandardImage(selected, image) || !_issuedPhase.accepted ||
+		!SupervisorStandardObservation::sameBinding(selected, _issuedPhase.binding) ||
+		!issued || issued != plan || issued.owner_before(plan) || plan.owner_before(issued) ||
+		!self || !image || !admit || !confirm || !lifetime || !admit->matches(self, image, selected) ||
+		!confirm->matches(self, image, binding) || !plan->matches(plan->standards(), admit, lifetime))
+		return {-ESTALE};
+	if (_issuedPhase.completionRequested) return {-EALREADY};
+	SupervisorIssuedStandards::Frame request{}, expected{}, response{};
+	if (int error = SupervisorIssuedStandards::completion(selected, request, expected)) return {error};
+	if (int error = image->supervisorStatus()) return {error};
+	if (int error = processLifetimeStatus(lifetime->fd(), MissingLifetime::InvalidDescriptor)) return {error};
+	_issuedPhase.completionRequested = true;
+	SupervisorTransport::Reply reply;
+	bool started = false;
+	auto outcome = SupervisorTransport::exchange(budget, _channel.fd(), _supervisor,
+		&request, sizeof(request), &response, sizeof(response), 0, lifetime->fd(), reply, started);
+	if (outcome.succeeded() && std::memcmp(&response, &expected, sizeof(response))) outcome = {-ESTALE};
+	if (outcome.succeeded()) outcome = budget.checkpoint();
+	if (!outcome.succeeded()) {
+		_capture.channelError = retiredTransportStatus(outcome);
+		_channel = FD();
+	}
+	return outcome;
 }

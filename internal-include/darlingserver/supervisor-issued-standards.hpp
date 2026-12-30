@@ -45,6 +45,16 @@ struct SupervisorIssuedStandards {
         if (int error = encodeRepair(admit, expected)) return error;
         return std::memcmp(&frame, &expected, sizeof(frame)) ? -ESTALE : 0;
     }
+    // No rights accompany the post-Confirm stop or its acknowledgement.
+    // Keep both messages distinct from escrow and from each other.
+    static int completion(const SupervisorStandardProtocol::Binding& admit,
+            Frame& request, Frame& held) noexcept {
+        if (int error = encodeRepair(admit, request)) return error;
+        request.format = htole32(8);
+        held = request;
+        held.format = htole32(9);
+        return 0;
+    }
     static bool valid(const Frame& frame) noexcept {
         const SupervisorStandardProtocol::Binding admit{3,
             static_cast<int32_t>(le32toh(static_cast<uint32_t>(frame.nativeProcess))),

@@ -1041,9 +1041,54 @@ int ExternalSupervisor::verifyHeldRepair(const NativeExecGenerationObserver& obs
 		return -ESTALE;
 	if (int error = memorySourceStatus()) return error;
 	NativeStandardSnapshot current;
-	if (int error = NativeStandardInspection::sampleHeld(observer, *authority._confirmed,
+	if (int error = NativeStandardInspection::sampleHeld(observer,
+			authority._completion ? *authority._completion : *authority._confirmed,
 			memoryBinding(), current)) return error;
 	return authority._descriptions.compare(current);
+}
+
+int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& observer,
+	const Protocol::Binding& admit, IssuedStandards& authority,
+	NativeExecGenerationObserver::Generation& completion, const NativeWorkContext& context) {
+	if (!observer.ownerThread()) return -EPERM;
+	if (authority._completion || !_memoryLaunch || !_memoryLaunch->escrowStandardPlans || _replacement.fd() < 0 ||
+		!_memoryObserverSession || _memoryObserverSession != observer._session || !authority._confirmed ||
+		!Protocol::sameBinding(admit, _last) || !Protocol::sameBinding(admit, authority._expected))
+		return -ESTALE;
+	auto refuse = [&](int error) {
+		authority.discard();
+		observer.beginRetirement();
+		return retire(error);
+	};
+	const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
+	const int channel = _replacement.fd();
+	SupervisorIssuedStandards::Frame expected{}, response{}, request{};
+	if (int error = SupervisorIssuedStandards::completion(admit, expected, response)) return refuse(error);
+	if (int error = awaitInput(channel, budget, [&] {
+		FD first, second;
+		return receiveSupervisorPacket(channel, _launcher, &request, sizeof(request), 0, first, second);
+	})) return refuse(error);
+	if (std::memcmp(&request, &expected, sizeof(request))) return refuse(-ESTALE);
+	try {
+		ExecNativeObservers::Detail::LauncherThreads threads;
+		auto connected = [&]() -> int {
+			if (int error = SupervisorTransport::channelShutdownStatus(channel)) return error;
+			if (int error = checkImages(_serverImage.fd(), {_launcher.pid}, selectedImageRoot(_memoryLaunch))) return error;
+			return ExecNativeObservers::Detail::inspectTask(_parent.fd(), _launcher.pid, 0,
+				ExecNativeObservers::ThreadPolicy::Server, &threads);
+		};
+		if (int error = connected()) return refuse(error);
+		NativeExecGenerationObserver::Generation held;
+		if (int error = serviceStatus(observer.hold(budget, *authority._confirmed, _initialLoader.fd(), held)))
+			return refuse(error);
+		authority._completion = held;
+		if (int error = sendReply(channel, budget, [&]() -> int {
+			if (int status = connected()) return status;
+			return verifyHeldRepair(observer, admit, authority);
+		}, [&] { return sendSupervisorPacket(channel, &response, sizeof(response)); })) return refuse(error);
+		completion = held;
+	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }
+	return 0;
 }
 
 int ExternalSupervisor::respondStandards(const Protocol::Binding admit, StandardMode mode,

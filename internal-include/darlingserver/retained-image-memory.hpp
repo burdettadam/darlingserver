@@ -150,10 +150,13 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 	// Admit and Confirm each consume one exact tuple. Neither phase may
 	// resample after its receipt expires or replace the other phase's cache.
 	std::array<StandardPhase, 2> _standardPhases;
+	bool currentStandardImage(const SupervisorStandardObservation::Binding& selected,
+		const std::shared_ptr<const RetainedImageMemory>& image) const;
 	struct IssuedPhase {
 		bool attempted = false, accepted = false;
 		SupervisorStandardObservation::Binding binding{};
 		std::weak_ptr<const ExecStandardPlan> plan;
+		bool completionRequested = false;
 	} _issuedPhase;
 	ReplacementImageMemoryCapture(pid_t process, FD channel, const struct ucred& supervisor,
 		bool observeStandardDescriptors = false, bool disposeStandardDescriptors = false,
@@ -184,6 +187,12 @@ public:
 		const std::shared_ptr<const ExecStandardPlan>& plan, const std::array<FD, 3>& descriptors,
 		const Filesystem::ExecStandardDescriptors* bound = nullptr,
 		const std::shared_ptr<const NativeNull>& startupNull = {});
+	// Blocking lane only. Request the one post-Confirm stop for this exact
+	// escrow. A successful response is not permission to publish credentials.
+	NativeWorkOutcome requestRepairStop(const NativeWorkContext& context,
+		const SupervisorStandardObservation::Binding& selected,
+		const std::shared_ptr<const RetainedImageMemory>& image, const std::shared_ptr<FD>& lifetime,
+		const std::shared_ptr<const ExecStandardPlan>& plan);
 	// Blocking-lane only. A local preflight refusal sends nothing; uncertain
 	// exchanges retire this shared channel for memory and metadata operations.
 	int observeStandards(const SupervisorStandardObservation::Binding& selected,

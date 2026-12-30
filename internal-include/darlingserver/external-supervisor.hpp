@@ -301,7 +301,7 @@ public:
 	// cancellation before take(). Only retry while the session remains open.
 	class IssuedStandards final {
 		friend class ExternalSupervisor;
-		std::optional<NativeExecGenerationObserver::Generation> _confirmed;
+		std::optional<NativeExecGenerationObserver::Generation> _confirmed, _completion;
 		using Protocol = SupervisorStandardProtocol;
 		// Copied from the trusted launch record. A child cannot supply
 		// pipe identities or choose which slots may use them.
@@ -345,15 +345,22 @@ public:
 		void discard() noexcept {
 			if (_state == State::Empty || pending() || _confirmed) {
 				_confirmed.reset();
+				_completion.reset();
 				_descriptions = {};
 				_state = State::Discarded;
 			}
 		}
 	};
-	// Recheck the issued descriptions while the original Confirm stop is
+	// Recheck the issued descriptions while the Confirm or completion stop is
 	// still held. This neither approves the sources nor grants activation.
 	int verifyHeldRepair(const NativeExecGenerationObserver& observer,
 		const SupervisorStandardProtocol::Binding& admit, const IssuedStandards& authority) const;
+	// After the loader resumes from Confirm, only that exact continuation
+	// may reach the completion stop. Authenticate the server on the
+	// replacement channel. The caller retains the stop through publication.
+	int holdRepairForCompletion(NativeExecGenerationObserver& observer,
+		const SupervisorStandardProtocol::Binding& admit, IssuedStandards& authority,
+		NativeExecGenerationObserver::Generation& completion, const NativeWorkContext& context = {});
 	int respondStandards(SupervisorStandardProtocol::Binding admit, StandardMode mode,
 		const NativeWorkContext& context = {}, IssuedStandards* authority = nullptr);
 	// The sole observer worker drives separate holds around Admit and Confirm.
