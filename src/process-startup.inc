@@ -358,7 +358,8 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 			}
 			if (work->restricted && phase == dserver_exec_startup_admit && work->inspector->gate.requiresRepairStop &&
 				(work->error = work->inspector->beforeEscrowIssue(*work->capture, work->supervisorBinding,
-					work->lifetime, work->imageMemory, work->supervisorStandards, work->standardInputs))) return;
+					work->lifetime, work->imageMemory, work->supervisorStandards, work->standardInputs,
+						work->startupNull))) return;
 			if (!Filesystem::ExecStandardDescriptors::matchesSupervisor(work->standardObservation,
 					work->supervisorStandards->slots())) {
 				work->error = -ESTALE;

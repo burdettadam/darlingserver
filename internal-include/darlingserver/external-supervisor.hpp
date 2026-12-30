@@ -14,6 +14,7 @@
 #include <darlingserver/supervisor-memory-protocol.hpp>
 
 namespace DarlingServer {
+class NativeNull;
 namespace SupervisorEvent { class StartWatch; }
 // A point-in-time observation for comparing with independent launch records.
 // Never derive authorization, credentials or a manifest from this snapshot.
@@ -250,6 +251,11 @@ private:
 	FD _parent, _child, _serverImage, _initialLoader, _initial, _replacement;
 	static int pinLoader(FD source, FD& target);
 	const int _loaderStatus;
+	struct DetachedStandards {
+		std::shared_ptr<const NativeNull> device;
+		NativeStandardSnapshot original;
+	};
+	std::optional<DetachedStandards> _detached;
 	// Immutable after construction; retained through terminal response cleanup.
 	std::optional<MemoryLaunch> _memoryLaunch;
 	const int _memoryLaunchStatus;
@@ -319,8 +325,12 @@ public:
 		const NativeWorkContext& context = {});
 	// Stop at the measured loader, then reacquire the same generation
 	// when the server requests memory. Only the owner decides to resume.
+	// Service selection for the first held loader only. A later observation
+	// or an incoming request cannot establish this launch record.
+	enum class LaunchStdio { Unspecified, Detached };
 	int waitLoaderExec(NativeExecGenerationObserver& observer,
-		NativeExecGenerationObserver::Generation& output, const NativeWorkContext& context);
+		NativeExecGenerationObserver::Generation& output, const NativeWorkContext& context,
+		LaunchStdio stdio = LaunchStdio::Unspecified);
 	int holdForMemoryRequest(NativeExecGenerationObserver& observer,
 		const NativeExecGenerationObserver::Generation& resumed,
 		NativeExecGenerationObserver::Generation& output, const NativeWorkContext& context);

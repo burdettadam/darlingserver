@@ -2,6 +2,7 @@
 #pragma once
 #include <darlingserver/utility.hpp>
 #include <darlingserver/exec-activation.hpp>
+#include <darlingserver/native-null.hpp>
 #include <darlingserver/native-standard-inspection.hpp>
 #include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/exec-startup.h>
@@ -78,17 +79,29 @@ public:
 			!lifetime.owner_before(_lifetime) && !processLifetimeStatus(lifetime->fd());
 	}
 
-	// No open alias can be accepted from the caller on this route.
-	// The independently held Admit sample must also show all slots closed.
+	// The detached profile must have a complete service issue and a held
+	// sample of the pinned startup device. ExecStandardPlan independently
+	// checks Bind ownership, alias topology and private replacement rights.
 	int beforeEscrowIssue(const ReplacementImageMemoryCapture& capture,
 		const SupervisorStandardProtocol::Binding& binding, const std::shared_ptr<FD>& lifetime,
 		const std::shared_ptr<const RetainedImageMemory>& image,
 		const std::shared_ptr<const SupervisorStandardObservation>& observation,
-		const std::array<FD, 3>& received) const noexcept {
+		const std::array<FD, 3>& received, const std::shared_ptr<const NativeNull>& startupNull = {}) const noexcept {
 		if (!matchesEscrow(capture, binding, lifetime) || !observation ||
 			binding.phase != dserver_exec_startup_admit || !observation->matches(_escrow, image, binding)) return -ESTALE;
-		if (observation->slots() != SupervisorStandardProtocol::Slots{}) return -EOPNOTSUPP;
-		for (const auto& slot : received) if (slot.fd() >= 0) return -ESTALE;
+		if (!observation->hasStartupSources()) return -ESTALE;
+		if (observation->slots() == SupervisorStandardProtocol::Slots{}) {
+			for (const auto& slot : received) if (slot.fd() >= 0) return -ESTALE;
+			return 0;
+		}
+		if (!startupNull) return -ESTALE;
+		for (size_t i = 0; i < received.size(); ++i) {
+			const auto& slot = observation->slots()[i];
+			if (!slot.present || slot.descriptorFlags || received[i].fd() < 3 ||
+				!startupNull->matches(slot.device, slot.inode, slot.mode, slot.specialDevice, slot.statusFlags))
+				return -EOPNOTSUPP;
+			if (int error = startupNull->verifyIssuedFlags(slot.statusFlags)) return error;
+		}
 		return 0;
 	}
 

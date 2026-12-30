@@ -2,7 +2,8 @@
 #ifndef DARLINGSERVER_NATIVE_NULL_HPP
 #define DARLINGSERVER_NATIVE_NULL_HPP
 
-#include <darlingserver/native-private-fd.hpp>
+#include <darlingserver/native-standard-snapshot.hpp>
+#include <darlingserver/native-standard-metadata.hpp>
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
@@ -105,6 +106,46 @@ public:
 		// The startup pin opens /dev/null with O_NOFOLLOW. The issued
 		// description follows the pinned procfs link and lacks only this bit.
 		return flags == (expected & ~O_NOFOLLOW) ? 0 : -ESTALE;
+	}
+
+	// detachStdio opens the fixed device once and duplicates that description
+	// into all three slots. Three independent opens are a different layout.
+	int verifyDetached(const NativeStandardSnapshot& snapshot) const noexcept {
+		for (size_t i = 0; i < snapshot.slots.size(); ++i) {
+			const int fd = snapshot.slots[i].fd();
+			if (fd < 3 || snapshot.descriptorFlags[i]) return -ESTALE;
+			if (int error = verifyIssuedFlags(snapshot.flags[i])) return error;
+			if (i) {
+				if (int error = dserver_native_standard_verify_alias(snapshot.slots[0].fd(), fd)) return error;
+			} else {
+				NativeStandardMetadata first;
+				if (int error = NativeStandardMetadata::read(fd, 0, first)) return error;
+				if (!matches(first.device, first.inode, first.mode, first.specialDevice, first.statusFlags))
+					return -ESTALE;
+			}
+		}
+		return snapshot.verifyFlags();
+	}
+
+	// Preserve redirection within the replacement table while dropping
+	// every alias to the inherited open description.
+	int issueDetached(const NativeStandardSnapshot& original, NativeStandardSnapshot& output) const noexcept {
+		for (const auto& slot : output.slots) if (slot.fd() >= 0) return -EBUSY;
+		if (int error = verifyDetached(original)) return error;
+		NativeStandardSnapshot fresh;
+		FD first;
+		if (int error = duplicate(first)) return error;
+		if (int error = fresh.record(0, std::move(first))) return error;
+		for (size_t i = 1; i < fresh.slots.size(); ++i) {
+			int copy;
+			do { copy = fcntl(fresh.slots[0].fd(), F_DUPFD_CLOEXEC, 3); } while (copy < 0 && errno == EINTR);
+			if (copy < 0) return -errno;
+			if (int error = fresh.record(i, FD(copy))) return error;
+		}
+		if (int error = verifyDetached(fresh)) return error;
+		if (int error = original.verifyPrivateLayout(fresh.slots)) return error;
+		output = std::move(fresh);
+		return 0;
 	}
 
 	// This establishes the same pinned null-device node and issued access.

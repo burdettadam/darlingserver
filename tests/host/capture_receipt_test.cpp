@@ -64,7 +64,27 @@ public:
 		std::array<FD, 3> inherited;
 		std::shared_ptr<NativePipe> pipe;
 		Protocol::Slots slots{};
-		if (scenario >= 7) {
+		const bool detached = scenario >= 9;
+		if (detached) {
+			check(!NativeNullFixture::capture(startup));
+			NativeStandardSnapshot initial, fresh;
+			FD source;
+			check(!startup->duplicate(source));
+			for (size_t i = 0; i < inherited.size(); ++i) {
+				check(!initial.record(i, FD(fcntl(source.fd(), F_DUPFD_CLOEXEC, 3))));
+				NativeStandardMetadata m;
+				check(!NativeStandardMetadata::read(initial.slots[i].fd(), 0, m));
+				slots[i] = {1, 0, static_cast<uint32_t>(m.statusFlags), m.mode, m.device, m.inode, m.specialDevice};
+			}
+			check(!startup->issueDetached(initial, fresh));
+			inherited = std::move(initial.slots);
+			originals = std::move(fresh.slots);
+			if (scenario == 10) {
+				originals[2] = FD();
+				check(!startup->duplicate(originals[2]));
+			}
+			if (scenario == 11) for (auto& fd : originals) fd = FD(fcntl(source.fd(), F_DUPFD_CLOEXEC, 3));
+		} else if (scenario >= 7) {
 			pipe = NativePipe::create(inherited[0], inherited[1]);
 			inherited[2] = FD(fcntl(inherited[1].fd(), F_DUPFD_CLOEXEC, 3));
 			for (size_t i = 0; i < inherited.size(); ++i) {
@@ -118,18 +138,27 @@ public:
 				slot.access = i ? NativePipe::writeAccess : NativePipe::readAccess;
 				slot.serial = i + 1;
 			}
+			if (detached) for (size_t i = 0; i < inherited.size(); ++i) {
+				auto& slot = table->_slots[i];
+				check(!NativeStandardMetadata::read(inherited[i].fd(), 0, slot.native));
+				slot.kind = Filesystem::ExecStandardDescriptors::Kind::NativeNull;
+				slot.nativeNull = startup;
+				slot.access = NativePipe::readAccess | NativePipe::writeAccess;
+			}
 			auto bound = *table;
 			--bound._image;
 			std::shared_ptr<const NativeNull> nullDevice;
-			check(!NativeNullFixture::capture(nullDevice));
+			if (detached && scenario != 12) nullDevice = startup;
+			else check(!NativeNullFixture::capture(nullDevice));
 			std::shared_ptr<const ExecStandardPlan> repair;
 			int prepared = ExecStandardPlan::prepare(ExecStandardPlan::Mode::RepairClosed, table,
 				observation, lifetime, nullDevice, std::move(inherited), repair, &bound);
-			if (scenario == 5 || scenario == 6 || scenario == 8) {
+			if (scenario == 5 || scenario == 6 || scenario == 8 || scenario >= 10) {
 				check(prepared == -ESTALE && !repair);
 				return;
 			}
 			check(!prepared);
+			if (detached) check(repair->repairMask() == 0 && repair->openMask() == 7);
 			std::array<FD, 3> copies;
 			check(!repair->issueRepair(bound, nullDevice, copies));
 			std::thread receiver([&] {
@@ -332,7 +361,7 @@ public:
 int main() {
 	using namespace DarlingServer;
 	alarm(10);
-	for (unsigned scenario = 0; scenario < 9; ++scenario) Process::issuedStandards(scenario);
+	for (unsigned scenario = 0; scenario < 13; ++scenario) Process::issuedStandards(scenario);
 	Process::forkChannels();
 	Process::exercise<InitialImageMemoryCapture>({1, getpid(), 17, 0});
 	Process::exercise<ReplacementImageMemoryCapture>({2, getpid(), 17, 2});

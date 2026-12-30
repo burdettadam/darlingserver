@@ -1096,6 +1096,7 @@ int receiveRequest(int channel, const ucred& launcher, const Protocol::Binding& 
 }
 
 int ExternalSupervisor::retire(int error) {
+	_detached.reset();
 	_releaseControl = {};
 	_releaseRequester = {};
 	_caller.reset();
@@ -1152,8 +1153,25 @@ int ExternalSupervisor::receiveInitialRequest(SupervisorCaptureBinding& output,
 }
 
 int ExternalSupervisor::waitLoaderExec(NativeExecGenerationObserver& observer,
-	NativeExecGenerationObserver::Generation& output, const NativeWorkContext& context) {
-	return holdLoader(observer, nullptr, output, context);
+	NativeExecGenerationObserver::Generation& output, const NativeWorkContext& context, LaunchStdio stdio) {
+	if (!observer.ownerThread()) return -EPERM;
+	if (stdio != LaunchStdio::Unspecified && stdio != LaunchStdio::Detached) return -EINVAL;
+	if (stdio == LaunchStdio::Detached && (_initialIdentity || _nativeMemoryEvent || _detached)) return -EALREADY;
+	NativeExecGenerationObserver::Generation image;
+	if (int error = holdLoader(observer, nullptr, image, context)) return error;
+	auto refuse = [&](int error) { observer.beginRetirement(); return retire(error); };
+	if (stdio == LaunchStdio::Detached || _detached) {
+		NativeStandardSnapshot sample;
+		if (int error = NativeStandardInspection::sampleHeld(observer, image, memoryBinding(), sample)) return refuse(error);
+		if (stdio == LaunchStdio::Detached) {
+			auto& detached = _detached.emplace();
+			if (int error = NativeNull::capture(detached.device)) return refuse(error);
+			if (int error = detached.device->verifyDetached(sample)) return refuse(error);
+			detached.original = std::move(sample);
+		} else if (int error = _detached->original.compare(sample)) return refuse(error);
+	}
+	output = image;
+	return 0;
 }
 
 int ExternalSupervisor::holdForMemoryRequest(NativeExecGenerationObserver& observer,
@@ -1359,7 +1377,9 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 		using Generation = NativeExecGenerationObserver::Generation;
 		auto capture = [&](bool initial, SupervisorCaptureBinding& binding, Generation& held) -> int {
 			Generation image;
-			if (int error = waitLoaderExec(observer, image, budget)) return error;
+			const auto stdio = initial && completion == OrdinaryCompletion::SuccessfulExit ?
+				LaunchStdio::Detached : LaunchStdio::Unspecified;
+			if (int error = waitLoaderExec(observer, image, budget, stdio)) return error;
 			if (int error = serviceStatus(budget.checkpoint())) return error;
 			if (int error = observer.resume(image)) return error;
 			if (int error = holdForMemoryRequest(observer, image, held, budget)) return error;
@@ -1421,6 +1441,8 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 	};
 	if (_replacement.fd() < 0) return owned ? refuse(-ENOTCONN) : -ENOTCONN;
 	const bool issueStreams = mode == StandardMode::IssueStartupStreams;
+	if (_detached && (!owned || (mode != StandardMode::PreserveExisting && !issueStreams)))
+		return refuse(-EOPNOTSUPP);
 	const bool repair = issueStreams || mode == StandardMode::RepairClosed;
 	const bool escrow = _memoryLaunch && _memoryLaunch->escrowStandardPlans;
 	if (escrow && (!owned || (mode != StandardMode::PreserveExisting && !(repair && heldConfirmation))))
@@ -1474,21 +1496,27 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 					target.inspect(_child.fd(), _expected.nativeProcess);
 			};
 			if (int error = inspect(sample)) return error;
+			if (_detached && !previous) {
+				if (int error = _detached->original.compare(sample.descriptions)) return error;
+			}
 			if (previous) {
 				if (int error = repair ? previous->verifyRepair(issued, sample) : previous->compare(sample)) return error;
 				if (escrow) if (int error = issued.compare(sample.descriptions)) return error;
 			} else if (repair) {
 				for (auto flags : sample.descriptions.descriptorFlags) if (flags) return -EOPNOTSUPP;
 			}
-			// Only independently pinned pipes may survive an open slot.
+			// Only pinned pipes or the exact detached launch table may survive.
 			// Create the descriptions once, while the original Admit is held.
 			const bool issuing = issueStreams && !previous;
 			std::array<int, 3> rights{};
 			if (issuing) {
 				std::shared_ptr<const NativeNull> device;
-				if (int error = NativeNull::capture(device)) return error;
 				NativeStandardSnapshot fresh;
-				for (size_t i = 0; i < rights.size(); ++i) {
+				if (_detached) {
+					for (const auto& pipe : authority->_pipes) if (pipe) return -ESTALE;
+					if (int error = _detached->device->issueDetached(_detached->original, fresh)) return error;
+				} else if (int error = NativeNull::capture(device)) return error;
+				for (size_t i = 0; !_detached && i < rights.size(); ++i) {
 					FD endpoint;
 					const auto& grant = authority->_pipes[i];
 					const auto& slot = sample.slots[i];
@@ -1516,8 +1544,8 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 					if (int error = fresh.record(i, std::move(endpoint))) return error;
 					if (slot.present && !NativePipe::sameEndpointFlags(sample.descriptions.flags[i], fresh.flags[i]))
 						return -ESTALE;
-					rights[i] = fresh.slots[i].fd();
 				}
+				for (size_t i = 0; i < rights.size(); ++i) rights[i] = fresh.slots[i].fd();
 				if (int error = sample.descriptions.verifyPrivateLayout(fresh.slots)) return error;
 				if (int error = authority->retain(admit, std::move(fresh))) return error;
 				createdIssue = true;
@@ -1630,6 +1658,7 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 			StandardSample installed;
 			if (int error = respond(confirm, installed, &admitted)) return refuse(error);
 		}
+		_detached.reset();
 		_last = admit;
 		return 0;
 	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }

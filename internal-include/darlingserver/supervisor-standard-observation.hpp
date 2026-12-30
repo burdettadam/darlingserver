@@ -34,6 +34,10 @@ public:
 	static constexpr auto sameBinding = SupervisorStandardProtocol::sameBinding;
 	const Binding& binding() const noexcept { return _binding; }
 	const Slots& slots() const noexcept { return _slots; }
+	bool hasStartupSources() const noexcept {
+		for (const auto& source : _startupSources) if (source.fd() < 3) return false;
+		return true;
+	}
 	bool matches(const std::shared_ptr<ReplacementImageMemoryCapture>& capture,
 		const std::shared_ptr<const RetainedImageMemory>& image, const Binding& selected) const noexcept {
 		return _capture == capture && !_capture.owner_before(capture) && !capture.owner_before(_capture) &&

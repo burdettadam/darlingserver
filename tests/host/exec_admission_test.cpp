@@ -547,6 +547,27 @@ static void repairDispositionControls(Process& process, const Process::PreparedE
 			}
 			return result;
 		};
+		{
+			NativeStandardSnapshot detached;
+			FD origin;
+			if (nullDevice->duplicate(origin)) std::abort();
+			for (size_t i = 0; i < detached.slots.size(); ++i)
+				if (detached.record(i, FD(fcntl(origin.fd(), F_DUPFD_CLOEXEC, 3)))) std::abort();
+			check(!nullDevice->verifyDetached(detached), "detached stdio shares one canonical null description");
+			auto later = sample(detached.slots);
+			check(!detached.compare(later), "retained launch aliases match an independent sample");
+			later.descriptorFlags[1] = DSERVER_EXEC_STANDARD_CLOEXEC;
+			check(nullDevice->verifyDetached(later) == -ESTALE, "detached slots cannot retain close-on-exec");
+			later.descriptorFlags[1] = 0;
+			FD reopened;
+			if (nullDevice->duplicate(reopened)) std::abort();
+			later.slots[2] = std::move(reopened);
+			check(nullDevice->verifyDetached(later) == -ESTALE && detached.compare(later) == -ESTALE,
+				"an independent open of the pinned null node breaks the launch alias set");
+			if (fcntl(origin.fd(), F_SETFL, O_NONBLOCK)) std::abort();
+			check(nullDevice->verifyDetached(detached) == -ESTALE && nullDevice->verifyDetached(sample(detached.slots)) == -ESTALE,
+				"changed live flags and a noncanonical initial sample both fail");
+		}
 		auto inherited = sample(sources()), installed = sample(reply);
 		check(!repair->verifyHandoff(inherited, installed) &&
 			repair->verifyHandoff(inherited, inherited) == -ESTALE &&

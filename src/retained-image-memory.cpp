@@ -343,7 +343,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::observeStandards(const NativeWo
 		if (!SupervisorStandardObservation::sameBinding(selected, phase.binding)) return {-ESTALE};
 		auto accepted = phase.observation.lock();
 		if (!accepted || !accepted->matches(self, image, selected) ||
-			(accepted->_startupSources[0].fd() >= 0) != startupIssue) return {-ESTALE};
+			accepted->hasStartupSources() != startupIssue) return {-ESTALE};
 		if (auto outcome = budget.checkpoint(); !outcome.succeeded()) return outcome;
 		output = std::move(accepted);
 		return {};

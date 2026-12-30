@@ -61,7 +61,9 @@ private:
 		if (mode == Mode::PreserveExisting && nullDevice) return -EINVAL;
 		if (!standards || !supervisor || !lifetime || (mode == Mode::RepairClosed && !nullDevice))
 			return -EPROTO;
-		const bool serviceIssued = supervisor->_startupSources[0].fd() >= 0;
+		const bool serviceIssued = supervisor->hasStartupSources();
+		if (!serviceIssued) for (const auto& slot : supervisor->_startupSources)
+			if (slot.fd() >= 0) return -ESTALE;
 		if (serviceIssued && mode != Mode::RepairClosed) return -ESTALE;
 		auto copyIssue = [&](size_t index) -> int {
 			const int fd = supervisor->_startupSources[index].fd();
@@ -72,6 +74,16 @@ private:
 			sources[index] = FD(copy);
 			return 0;
 		};
+		using Kind = Filesystem::ExecStandardDescriptors::Kind;
+		const bool detached = serviceIssued && bound && bound->captured() &&
+			bound->slots()[0].kind == Kind::NativeNull;
+		if (detached) {
+			for (const auto& slot : bound->slots()) {
+				if (slot.kind != Kind::NativeNull || slot.native.descriptorFlags ||
+					slot.access != (NativePipe::readAccess | NativePipe::writeAccess) ||
+					!Filesystem::ExecStandardDescriptors::sameOwner(slot.nativeNull, nullDevice)) return -ESTALE;
+			}
+		}
 		uint32_t repairMask = 0;
 		std::array<Filesystem::ExecStandardDescriptors::NativeObservation, 3> repairs{};
 		NativeStandardSnapshot originals;
@@ -86,8 +98,17 @@ private:
 				if (fstat(fd, &info)) return -errno;
 				if (!slot.native.open || slot.native.device != info.st_dev || slot.native.inode != info.st_ino ||
 					slot.native.statusFlags != flags) return -ESTALE;
+				if (detached) {
+					if (int error = copyIssue(index)) return error;
+					NativeStandardMetadata issued{};
+					if (int error = NativeStandardMetadata::read(sources[index].fd(), 0, issued)) return error;
+					if (!nullDevice->matches(issued.device, issued.inode, issued.mode, issued.specialDevice,
+						issued.statusFlags) || issued.statusFlags != flags) return -ESTALE;
+					repairs[index].statusFlags = issued.statusFlags;
+					continue;
+				}
 				if (serviceIssued) {
-					if (slot.kind != Filesystem::ExecStandardDescriptors::Kind::NativePipe ||
+					if (slot.kind != Kind::NativePipe ||
 						!slot.nativePipe || !S_ISFIFO(info.st_mode) || !slot.nativePipe->matches(info.st_dev, info.st_ino) ||
 						(flags & O_ACCMODE) != (index == 0 ? O_RDONLY : O_WRONLY) ||
 						slot.access != (index == 0 ? NativePipe::readAccess : NativePipe::writeAccess)) return -ESTALE;
@@ -116,7 +137,6 @@ private:
 					break;
 				}
 				if (sources[index].fd() >= 0) continue;
-				using Kind = Filesystem::ExecStandardDescriptors::Kind;
 				if (slot.kind == Kind::NativePipe && slot.nativePipe && S_ISFIFO(info.st_mode) &&
 					slot.nativePipe->matches(info.st_dev, info.st_ino)) {
 					if (int error = slot.nativePipe->privateEndpoint(flags, sources[index])) return error;
@@ -156,6 +176,9 @@ private:
 			repaired.mode = metadata.st_mode;
 			repaired.specialDevice = metadata.st_rdev;
 			repairMask |= UINT32_C(1) << index;
+		}
+		if (detached) {
+			if (int error = nullDevice->verifyDetached(originals)) return error;
 		}
 		if (serviceIssued) {
 			if (int error = originals.verifyPrivateLayout(sources)) return error;
