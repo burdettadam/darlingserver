@@ -120,6 +120,9 @@ int ExternalSupervisor::prepareMemoryLaunch(std::optional<MemoryLaunch>& launch)
 int ExternalSupervisor::memorySourceStatus() const {
 	if (!_memoryLaunch) return -EOPNOTSUPP;
 	if (_memoryLaunchStatus) return _memoryLaunchStatus;
+#ifdef DSERVER_OBSERVED_APPARMOR
+	if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision)) return error;
+#endif
 	if (_initialLoader.fd() < 0) return -EBADF;
 	if (_memoryLaunch->identity.procRoot.fd() >= 0)
 		if (int error = NativeExecGenerationObserver::validateProcRoot(_memoryLaunch->identity.procRoot.fd())) return error;
@@ -528,6 +531,11 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 		try {
 			if (int error = serviceStatus(context.checkpoint())) return error;
 			if (!_attempt || _attempt->requester.status()) return -ECANCELED;
+#ifdef DSERVER_OBSERVED_APPARMOR
+			if (_attempt->memory) {
+				if (int error = ObservedAppArmor::policyStatus(_attempt->memory->policyRevision)) return error;
+			}
+#endif
 			return NativeWorkContext::Clock::now() >= _attempt->deadline ? -ETIMEDOUT : 0;
 		}
 		catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -562,6 +570,12 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 		image = std::move(candidate->verifiedInitialImage);
 		return error;
 	}
+#ifdef DSERVER_OBSERVED_APPARMOR
+	if (int error = ObservedAppArmor::pinPolicy(candidate->policyRevision)) {
+		image = std::move(candidate->verifiedInitialImage);
+		return error;
+	}
+#endif
 	_attempt->serverReport = std::move(serverInput);
 	_attempt->childReport = std::move(childInput);
 	_attempt->memory = std::move(candidate);
@@ -953,6 +967,7 @@ int ExternalSupervisor::releaseObservedChild(const NativeWorkContext& context) {
 		if (int error = ObservedAppArmor::checkRole(_launcher.pid, ObservedAppArmor::runtimeLabel)) return error;
 		if (int error = ObservedAppArmor::checkRole(_expected.nativeProcess, ObservedAppArmor::runtimeLabel)) return error;
 		if (int error = live()) return error;
+		if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision)) return error;
 #endif
 		const int image = _memoryLaunch->verifiedInitialImage.fd();
 		return sendSupervisorPacket(socket, &supervisorObserverAttached, sizeof(supervisorObserverAttached),
@@ -1167,6 +1182,17 @@ int ExternalSupervisor::receiveInitialRequest(SupervisorCaptureBinding& output,
 	return 0;
 }
 
+// Receiving a valid request can take time. Recheck the policy after any
+// wait and descriptor work, immediately before each supervisor-owned resume.
+int ExternalSupervisor::resumeLoader(NativeExecGenerationObserver& observer,
+	const NativeExecGenerationObserver::Generation& held) const {
+#ifdef DSERVER_OBSERVED_APPARMOR
+	if (!_memoryLaunch) return -ESTALE;
+	if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision)) return error;
+#endif
+	return observer.resume(held);
+}
+
 int ExternalSupervisor::waitLoaderExec(NativeExecGenerationObserver& observer,
 	NativeExecGenerationObserver::Generation& output, const NativeWorkContext& context, LaunchStdio stdio) {
 	if (!observer.ownerThread()) return -EPERM;
@@ -1227,6 +1253,7 @@ int ExternalSupervisor::holdLoader(NativeExecGenerationObserver& observer,
 #ifdef DSERVER_OBSERVED_APPARMOR
 		if (int error = ObservedAppArmor::checkRole(_expected.nativeProcess, ObservedAppArmor::runtimeLabel))
 			return refuse(error);
+		if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision)) return refuse(error);
 #endif
 		if (int error = writerStatus()) return refuse(error);
 		if (int error = SupervisorTransport::channelShutdownStatus(channel,
@@ -1400,11 +1427,11 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 				LaunchStdio::Detached : LaunchStdio::Unspecified;
 			if (int error = waitLoaderExec(observer, image, budget, stdio)) return error;
 			if (int error = serviceStatus(budget.checkpoint())) return error;
-			if (int error = observer.resume(image)) return error;
+			if (int error = resumeLoader(observer, image)) return error;
 			if (int error = holdForMemoryRequest(observer, image, held, budget)) return error;
 			if (int error = respondMemory(initial, observer, held, binding, budget)) return error;
 			if (int error = serviceStatus(budget.checkpoint())) return error;
-			return observer.resume(held);
+			return resumeLoader(observer, held);
 		};
 		Generation first, resumed;
 		SupervisorCaptureBinding initial, next;
@@ -1429,6 +1456,9 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 			if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return refuse(-ECHILD);
 			if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
 		}
+#ifdef DSERVER_OBSERVED_APPARMOR
+		if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision)) return refuse(error);
+#endif
 		replacement = next;
 		return 0;
 	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }
@@ -1605,7 +1635,7 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 					*heldConfirmation = held;
 					return 0;
 				}
-				if (int error = observer->resume(held)) return error;
+				if (int error = resumeLoader(*observer, held)) return error;
 				*lastResumed = held;
 			}
 			return 0;
@@ -1660,7 +1690,7 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 				if (int error = validateIssue()) return refuse(error);
 			}
 			if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
-			if (int error = observer->resume(held)) return refuse(error);
+			if (int error = resumeLoader(*observer, held)) return refuse(error);
 			*lastResumed = held;
 		}
 		if (mode != StandardMode::ObserveOnly) {

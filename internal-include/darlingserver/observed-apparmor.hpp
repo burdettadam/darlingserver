@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <darlingserver/utility.hpp>
 #include <sys/apparmor.h>
 #include <cerrno>
 #include <cstdlib>
@@ -7,6 +8,10 @@
 #include <unistd.h>
 
 namespace DarlingServer::ObservedAppArmor {
+int pinPolicy(FD& output) noexcept;
+int policyStatus(const FD& revision) noexcept;
+
+
 // These are mandatory role checks in the qualification build only. A label
 // is not a grant or evidence of policy contents or preexisting access.
 constexpr auto supervisorLabel = "darling-qual-supervisor";

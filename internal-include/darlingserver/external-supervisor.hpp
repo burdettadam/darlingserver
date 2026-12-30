@@ -49,6 +49,8 @@ public:
 		// separately retained issue and ownership of the Confirm stop.
 		bool escrowStandardPlans = false;
 		bool deliverInitialImage = false;
+		// The gated child closes its inherited copy with the attempt.
+		FD policyRevision{};
 	};
 	// Only process lifetimes are learned after launch. This is a native
 	// ownership transfer, never a request format or a source of credentials.
@@ -263,6 +265,8 @@ private:
 	uint64_t _memorySequence = 0, _nativeMemoryEvent = 0;
 	static int prepareMemoryLaunch(std::optional<MemoryLaunch>& launch);
 	int memorySourceStatus() const;
+	int resumeLoader(NativeExecGenerationObserver& observer,
+		const NativeExecGenerationObserver::Generation& held) const;
 	NativeExecGenerationObserver::LaunchBinding memoryBinding() const;
 	int holdLoader(NativeExecGenerationObserver& observer,
 		const NativeExecGenerationObserver::Generation* resumed,

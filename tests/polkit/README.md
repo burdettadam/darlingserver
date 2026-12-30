@@ -248,7 +248,12 @@ this build mode. This does not qualify a running server or guest.
 
 Use only inside the disposable observed-startup VM. Build the observed
 supervisor with `DSERVER_OBSERVED_APPARMOR=ON` and libapparmor development
-files. Load `observed-startup.apparmor` in the VM before starting the unit.
+files and AppArmor 4.0 ABI. CMake runs apparmor_parser offline. Load the
+resulting `observed-startup.bin` from the server build directory in the VM
+before starting the unit. The supervisor requires all three kernel-exported
+raw policy hashes to match that binary. Missing securityfs exports fail
+closed. Any AppArmor namespace revision after the attempt starts invalidates
+it, including a reload that leaves the three profiles unchanged.
 Require `AppArmorProfile=darling-qual-supervisor` and `NoNewPrivileges=yes`.
 The fixture is specific to the nested installed mldr path. It is never
 installed by the build.
@@ -258,8 +263,10 @@ execs. An exec-time secure profile transition instead sets AT_SECURE on
 the waiting CLI, which must reject privileged invocations. Verify both
 role stacks before guest release and the runtime stack on held loader
 generations. For the negative case omit the client stacking rule in a
-fresh VM. Require a failed unit, an empty service cgroup and no prefix
-or ownership records. For the positive case require the observed ordinary
+fresh VM while keeping the original supervisor binary. Require a failed
+unit, an empty service cgroup and no prefix or ownership records. Separately,
+load an unrelated inert profile after darlingserver starts. Require the
+attempt to fail and drain even though the role hashes still match. For the positive case require the observed ordinary
 program to exit successfully and the service cgroup to drain.
 
 This focused policy leaves other host operations broadly permitted. It
