@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/startup-record-writer.hpp>
 #include <darlingserver/process-lifetime.hpp>
-#include <darlingserver/native-child.hpp>
+#include <darlingserver/native-child-gate.hpp>
 #include <cerrno>
 #include <climits>
 #include <fcntl.h>
@@ -72,17 +72,6 @@ int drop(const WriterIdentity& id) {
 		prctl(PR_SET_PDEATHSIG, SIGKILL, 0UL, 0UL, 0UL)) return -errno;
 	return 0;
 }
-void reapFailure(pid_t child, const FD& lifetime) {
-#if defined(SYS_pidfd_send_signal)
-	if (lifetime.fd() >= 0) syscall(SYS_pidfd_send_signal, lifetime.fd(), SIGKILL, nullptr, 0);
-#else
-	(void)lifetime;
-#endif
-	// In this single-threaded root startup there are no concurrent waiters;
-	// the child always exits on endpoint closure or parent death.
-	int status;
-	while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-}
 int waitReady(int fd, const FD& lifetime) {
 	pollfd p[] = {{fd, POLLIN, 0}, {lifetime.fd(), POLLIN, 0}};
 	int result = poll(p, 2, startupTimeoutMs);
@@ -112,8 +101,11 @@ int StartupRecordWriter::launch(const char* parent, const std::string& leaf,
 	int pipes[2];
 	if (pipe2(pipes, O_CLOEXEC) < 0) return -errno;
 	FD readyRead(pipes[0]), readyWrite(pipes[1]);
-	const pid_t child = fork();
-	if (child < 0) return -errno;
+	// Keep the original creation pin through writer readiness, native
+	// credential drop, handoff and reaping. Never reopen a child by PID.
+	int descriptor = -1;
+	const pid_t child = NativeChild::create(NativeChild::PidNamespace::Inherit, descriptor);
+	if (child < 0) return child;
 	if (child == 0) {
 		// No inherited server callbacks or destructors may run on this child.
 		// If descriptor isolation fails, report failure by closing the pipe.
@@ -137,12 +129,13 @@ int StartupRecordWriter::launch(const char* parent, const std::string& leaf,
 		_exit(error ? 1 : 0);
 	}
 	writer = FD(); readyWrite = FD(); authorityLifetime = FD();
-	FD writerLifetime;
-	int error = pinLifetime(child, writerLifetime);
+	FD writerLifetime(descriptor);
+	int error = NativeChild::verifyDirect(child, writerLifetime);
 	if (!error) error = waitReady(readyRead.fd(), writerLifetime);
+	if (!error) error = NativePidfd::checkDirectIdentity(writerLifetime.fd(), authorityPid, child, writerUid, writerGid);
 	if (error) {
 		client = FD();
-		reapFailure(child, writerLifetime);
+		NativeChild::killAndReap(child, writerLifetime.fd());
 		return error;
 	}
 	output._endpoint = std::move(client);
@@ -156,6 +149,8 @@ int StartupRecordWriter::launch(const char* parent, const std::string& leaf,
 int StartupRecordWriter::retain(Reaper& output) const {
 	if (!pending() || _authority != getpid()) return -EPERM;
 	if (output._child.fd() >= 0) return -EBUSY;
+	if (int error = NativePidfd::checkDirectIdentity(_writerLifetime.fd(), _authority,
+			_writer.pid, _writer.uid, _writer.gid)) return error;
 	int duplicate = fcntl(_writerLifetime.fd(), F_DUPFD_CLOEXEC, 3);
 	if (duplicate < 0) return -errno;
 	output._child = FD(duplicate);

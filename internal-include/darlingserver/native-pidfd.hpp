@@ -79,4 +79,13 @@ inline int query(int fd, int& pid, int expectedParent = 0) noexcept {
 	if (int error = readInfo(fd, pidMask, info)) return error;
 	return processId(info, pid, expectedParent);
 }
+// Require parentage and all real/effective/saved/filesystem IDs in one
+// kernel snapshot. A process handle alone cannot attest to the native role.
+inline int checkDirectIdentity(int fd, int parent, int child, uid_t uid, gid_t gid) noexcept {
+	if (parent <= 0 || child <= 1 || child == parent) return -EINVAL;
+	Info info{};
+	if (int error = readInfo(fd, pidMask | credsMask, info)) return error;
+	if (int error = checkOrdinaryIds(info, child, uid, gid)) return error;
+	return info.ppid == static_cast<uint32_t>(parent) ? 0 : -ESTALE;
+}
 }

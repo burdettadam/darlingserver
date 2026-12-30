@@ -191,10 +191,7 @@ int pinChild(pid_t parent, pid_t& child, FD& pin) {
 int NativeChild::verifyOrdinaryImage(pid_t pid, FD& lifetime, int executable, uid_t uid, gid_t gid) {
 	if (int error = verifyDirect(pid, lifetime)) return error;
 	if (int error = checkImages(executable, {pid})) return error;
-	NativePidfd::Info info{};
-	if (int error = NativePidfd::readInfo(lifetime.fd(),
-			NativePidfd::pidMask | NativePidfd::credsMask, info)) return error;
-	if (int error = NativePidfd::checkOrdinaryIds(info, pid, uid, gid)) return error;
+	if (int error = NativePidfd::checkDirectIdentity(lifetime.fd(), getpid(), pid, uid, gid)) return error;
 	return verifyDirect(pid, lifetime);
 }
 
