@@ -83,6 +83,11 @@ public:
 		return result.outcome == SupervisorEvent::ListenerWatch::Outcome::Enrolled ? 0 : -ESHUTDOWN;
 	}
 
+	// Observation only. A live runtime cannot authorize a launch or a reply.
+	int runtimeStatus() const {
+		return session ? session->runtimeStatus() : -ENOTCONN;
+	}
+
 	// A bounded startup owns its session until the caller has been
 	// reaped. Release the session channels and pins before leaving scope.
 	void retireCaller() {

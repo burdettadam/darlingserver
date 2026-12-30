@@ -211,6 +211,7 @@ private:
 	std::optional<StartupWriterPin> _writer;
 	int writerFd() const { return _writer ? _writer->lifetime.fd() : -1; }
 	int callerFd() const { return _caller ? _caller->lifetime.fd() : -1; }
+	int writerStatus() const;
 	int checkCaller() const;
 	int enrollOnce(FD connection, const NativeWorkContext& context);
 	const ucred _launcher;

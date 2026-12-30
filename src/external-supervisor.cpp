@@ -277,6 +277,12 @@ int ExternalSupervisor::checkServerImages() const {
 	return checkImages(_serverImage.fd(), {_launcher.pid, _expected.nativeProcess}, selectedImageRoot(_memoryLaunch));
 }
 
+// Only the original writer lifetime matters after enrollment. The startup
+// child topology need not survive the launch of additional guest processes.
+int ExternalSupervisor::writerStatus() const {
+	return _writer ? processLifetimeStatus(writerFd(), MissingLifetime::InvalidDescriptor) : 0;
+}
+
 int ExternalSupervisor::status() const {
 	if (!_spent) {
 		if (int error = validateLaunch()) return error;
@@ -284,13 +290,17 @@ int ExternalSupervisor::status() const {
 	}
 	if (_replacement.fd() < 0) return -ENOTCONN;
 	if (int error = SupervisorTransport::channelShutdownStatus(_replacement.fd())) return error;
-	return ExecNativeObservers::inspectSession(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess);
+	if (int error = writerStatus()) return error;
+	if (int error = ExecNativeObservers::inspectSession(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess)) return error;
+	return writerStatus();
 }
 
 int ExternalSupervisor::runtimeStatus() const {
 	if (_replacement.fd() < 0) return -ENOTCONN;
 	if (int error = SupervisorTransport::channelShutdownStatus(_replacement.fd())) return error;
-	return ExecNativeObservers::inspectRuntime(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess);
+	if (int error = writerStatus()) return error;
+	if (int error = ExecNativeObservers::inspectRuntime(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess)) return error;
+	return writerStatus();
 }
 
 namespace {
@@ -343,6 +353,7 @@ int ExternalSupervisor::sendReply(int fd, const NativeWorkContext& budget, Valid
 			return error;
 		if (int error = validate()) return error;
 		if (int error = serviceStatus(budget.checkpoint())) return error;
+		if (int error = writerStatus()) return error;
 		const int error = send();
 		if (!wouldRetry(error)) return error;
 	}
@@ -757,7 +768,7 @@ int ExternalSupervisor::enroll(FD connection, const NativeWorkContext& context) 
 	_spent = true;
 	int result = enrollOnce(std::move(connection), context);
 	_caller.reset();
-	_writer.reset();
+	if (result) _writer.reset();
 	return result;
 }
 
@@ -879,6 +890,7 @@ int receiveRequest(int channel, const ucred& launcher, const Protocol::Binding& 
 
 int ExternalSupervisor::retire(int error) {
 	_caller.reset();
+	_writer.reset();
 	_spent = true;
 	_initial = {};
 	_replacement = {};
@@ -894,7 +906,7 @@ int ExternalSupervisor::awaitInitialRequest(SupervisorCaptureBinding& output,
 	// The launcher can still be starting workers. Observe the transaction
 	// from readiness through the receive, including all unconsumed retries.
 	if (int error = serviceStatus(SupervisorTransport::waitCapture(budget, _initial.fd(), _child.fd(),
-		_parent.fd(), POLLIN, callerFd(), _replacement.fd()))) return retire(error);
+		_parent.fd(), POLLIN, callerFd(), _replacement.fd(), writerFd()))) return retire(error);
 	return receiveInitialRequest(output, budget);
 }
 
@@ -924,6 +936,7 @@ int ExternalSupervisor::receiveInitialRequest(SupervisorCaptureBinding& output,
 	// together immediately before publishing the initial binding.
 	if (int error = SupervisorTransport::channelShutdownStatus(_initial.fd(), _replacement.fd()))
 		return retire(error);
+	if (int error = writerStatus()) return retire(error);
 	_initialIdentity = request.processIdentity;
 	output = request;
 	return 0;

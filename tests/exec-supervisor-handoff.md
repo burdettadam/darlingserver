@@ -161,7 +161,10 @@ an already accepted connection. Both paths share one deadline capped at
 all calls for a session.
 
 After launch, use `runtimeStatus()` to monitor the replacement channel and
-the pinned server and child. A running launchd can start workers. This
+the pinned server and child. For writable sessions the supervisor retains
+the original writer pidfd until retirement. Status checks and capture waits
+report writer exit as `ESRCH`. The server remains responsible for reaping
+the writer. A running launchd can start workers. This
 snapshot checks visible tracers across both task sets and can return
 ESTALE during thread changes. It provides no transaction evidence.
 Enrollment, `status()` and standard descriptor exchanges still require a
