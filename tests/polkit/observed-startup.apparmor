@@ -26,6 +26,10 @@ profile darling-qual-supervisor flags=(attach_disconnected,mediate_deleted) {
   ptrace (readby) peer=darling-qual-client,
 }
 profile darling-qual-runtime flags=(attach_disconnected,mediate_deleted) {
+  # The setup server must inspect its waiting child's namespaces.
+  # No runtime or client process may trace another task.
+  deny ptrace (trace),
+  change_profile -> &darling-qual-client,
   file,
   unix,
   capability,

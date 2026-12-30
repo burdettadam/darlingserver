@@ -15,7 +15,7 @@ int policyStatus(const FD& revision) noexcept;
 // These are mandatory role checks in the qualification build only. A label
 // is not a grant or evidence of policy contents or preexisting access.
 constexpr auto supervisorLabel = "darling-qual-supervisor";
-constexpr auto clientLabel = "darling-qual-client//&darling-qual-supervisor";
+constexpr auto clientLabel = "darling-qual-client//&darling-qual-runtime//&darling-qual-supervisor";
 constexpr auto runtimeLabel = "darling-qual-runtime//&darling-qual-supervisor";
 
 inline int checkRole(pid_t pid, const char* expected) noexcept {

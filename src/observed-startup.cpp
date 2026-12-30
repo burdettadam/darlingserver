@@ -45,12 +45,15 @@ class ObservedStartup final : public RuntimeIntake {
 	// Its parent retains both process observations. Only the two designated
 	// descriptors survive exec in the server, never the caller's image or CLI.
 	[[noreturn]] void launch(const char* account, pid_t service, Authority::CallerDelivery delivery) {
+#ifdef DSERVER_OBSERVED_APPARMOR
+		if (ObservedAppArmor::checkRole(getpid(), ObservedAppArmor::runtimeLabel)) _exit(125);
+#endif
 		if (initgroups(account, gid) || checkState()) _exit(125);
 		Authority::CallerDelivery::ServerStart start;
 		pid_t server = delivery.precloneServer(start);
 		if (server < 0) _exit(125);
 #ifdef DSERVER_OBSERVED_APPARMOR
-		if (!server && ObservedAppArmor::stackRole(false)) _exit(125);
+		if (!server && ObservedAppArmor::checkRole(getpid(), ObservedAppArmor::runtimeLabel)) _exit(125);
 #endif
 		if (server) std::move(delivery).execWaitingOwner(uid, gid, state.fd(), server, std::move(start));
 

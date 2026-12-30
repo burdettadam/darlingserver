@@ -258,8 +258,17 @@ Require `AppArmorProfile=darling-qual-supervisor` and `NoNewPrivileges=yes`.
 The fixture is specific to the nested installed mldr path. It is never
 installed by the build.
 
-The supervisor stacks the client and runtime roles before their native
-execs. An exec-time secure profile transition instead sets AT_SECURE on
+For this opt-in VM qualification, require Yama administrator-only tracing
+(`kernel.yama.ptrace_scope=2`) before starting the unit. The service reads
+the setting at its policy checkpoints and never changes it. In a separate
+VM with default scope 0 or 1, expect refusal before prefix creation, no
+ownership records and an empty service cgroup.
+
+The direct caller stacks the runtime role before group lookup and server
+creation. The server and loader inherit it. The CLI adds the client role
+before dropping IDs. The runtime role denies tracing but preserves the
+read checks used to verify the waiting child's namespaces.
+An exec-time secure profile transition instead sets AT_SECURE on
 the waiting CLI, which must reject privileged invocations. Verify both
 role stacks before guest release and the runtime stack on held loader
 generations. For the negative case omit the client stacking rule in a
@@ -270,6 +279,6 @@ attempt to fail and drain even though the role hashes still match. For the posit
 program to exit successfully and the service cgroup to drain.
 
 This focused policy leaves other host operations broadly permitted. It
-cannot prove exclusive access to the supervisor role, immutable policy,
+cannot prove exclusive access to the supervisor role, immutable host policy,
 or retirement of earlier observers. Never use a matching label as a
 credential grant. Neither case qualifies sudo or guest authentication.

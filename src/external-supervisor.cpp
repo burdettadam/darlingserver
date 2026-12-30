@@ -608,6 +608,11 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	const pid_t child = gate.create(lifetime);
 	if (child < 0) { _attempt.reset(); return child; }
 	if (!child) {
+#ifdef DSERVER_OBSERVED_APPARMOR
+		// Drop the supervisor-only role before caller setup or NSS. The
+		// server and its loader must be born under the runtime restrictions.
+		if (ObservedAppArmor::stackRole(false)) _exit(125);
+#endif
 		_listener = {};
 		_selection.reset();
 		// NativeChild uses a private descriptor table. Move this child's

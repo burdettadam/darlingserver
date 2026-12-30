@@ -19,12 +19,12 @@ int filesystem(int fd, long magic) noexcept {
 	return info.f_type == magic ? 0 : -EPROTO;
 }
 
-// The kernel exports raw_sha256 as a link to the policy blob. Follow only
-// that fixed attribute and verify the opened object belongs to AppArmor.
-int match(int directory, const char* attribute, std::string_view expected, bool raw = false) noexcept {
+int match(int directory, const char* attribute, std::string_view expected, long magic = AAFS_MAGIC) noexcept {
+	// Only the kernel's raw_sha256 link may be followed.
+	const bool raw = magic == AAFS_MAGIC && std::string_view(attribute) == "raw_sha256";
 	FD fd(openat(directory, attribute, O_RDONLY | O_NONBLOCK | O_CLOEXEC | (raw ? 0 : O_NOFOLLOW)));
 	if (!fd) return -errno;
-	if (int error = filesystem(fd.fd(), AAFS_MAGIC)) return error;
+	if (int error = filesystem(fd.fd(), magic)) return error;
 	char line[80];
 	const auto size = read(fd.fd(), line, sizeof(line));
 	if (size < 0) return -errno;
@@ -57,7 +57,7 @@ int verifyProfiles() noexcept {
 			if (!profile) return -errno;
 			if (int error = match(profile.fd(), "name", role)) return error;
 			if (int error = match(profile.fd(), "mode", "enforce")) return error;
-			if (int error = match(profile.fd(), "raw_sha256", digest, true)) return error;
+			if (int error = match(profile.fd(), "raw_sha256", digest)) return error;
 			seen |= 1u << i;
 		}
 	}
@@ -66,6 +66,10 @@ int verifyProfiles() noexcept {
 
 int policyStatus(const FD& revision) noexcept {
 	if (revision.fd() < 0) return -ENODATA;
+	// The VM owner selects administrator-only tracing before launch.
+	// Never change a host sysctl. A role label alone cannot exclude
+	// unrelated same-UID tasks, and scope 3 forbids our observer too.
+	if (int error = match(AT_FDCWD, "/proc/sys/kernel/yama/ptrace_scope", "2", PROC_SUPER_MAGIC)) return error;
 	pollfd watch{revision.fd(), POLLIN, 0};
 	const int result = poll(&watch, 1, 0);
 	if (result < 0) return -errno;
