@@ -96,6 +96,26 @@ public:
 		return _session && sameOwner(_session, session) && _process == process &&
 			_attachment == attachment && _image == image && _attempt == attempt;
 	}
+	// Bind belongs to the predecessor. Admit must describe its surviving
+	// entries in the new image, with close-on-exec applied per descriptor.
+	bool inheritsFrom(const ExecStandardDescriptors& bound,
+		const SupervisorStandardObservation& supervisor) const noexcept {
+		const auto& binding = supervisor.binding();
+		if (!SupervisorStandardProtocol::validBinding(binding) || binding.phase != dserver_exec_startup_admit ||
+			!matches(bound._session, binding.processIdentity, bound._attachment, binding.imageSequence, binding.attempt) ||
+			bound._process != _process || bound._attempt != _attempt || bound._image >= _image) return false;
+		Observation observed{};
+		for (size_t i = 0; i < count; ++i) {
+			const auto& before = bound._slots[i];
+			const auto& after = _slots[i];
+			if (before.native.descriptorFlags == DSERVER_EXEC_STANDARD_CLOEXEC) {
+				if (!before.native.open || !sameSlot(after, Slot{})) return false;
+			} else if (before.native.descriptorFlags || !sameSlot(after, before)) return false;
+			observed.slots[i] = after.native;
+		}
+		return matchesSupervisor(observed, supervisor.slots());
+	}
+
 	bool sameObservation(const ExecStandardDescriptors& other) const noexcept;
 
 private:

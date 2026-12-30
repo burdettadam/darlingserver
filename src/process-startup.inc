@@ -144,6 +144,7 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		std::shared_ptr<ExecStartup> candidate;
 		std::shared_ptr<const Filesystem::ExecStandardDescriptors> expectedStandards;
 		std::shared_ptr<Filesystem::ExecStandardDescriptors> standards;
+		std::unique_ptr<Filesystem::ExecStandardDescriptors> recheck;
 		std::shared_ptr<const ExecStandardPlan> expectedPlan, plan;
 		std::shared_ptr<const ExecStandardConfirmation> expectedConfirmation;
 		std::shared_ptr<ExecStandardConfirmation> confirmation;
@@ -280,7 +281,8 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 	if ((work->expected ? work->expected->runtimeRoot.size() : work->candidate->runtimeRoot.size()) > rootCapacity)
 		return -ERANGE;
 	auto startupStatus = [](const StartupWork& work, uint64_t processIdentity, ExecAttemptID attempt,
-		uint32_t phase, const BlockingCancellation* cancellation) {
+		uint32_t phase, const BlockingCancellation* cancellation,
+		Filesystem::ExecStandardDescriptors* classify = nullptr) {
 		std::shared_lock lock(work.process->_rwlock, std::defer_lock);
 		std::shared_lock threadLock(work.thread->_rwlock, std::defer_lock);
 		std::lock(lock, threadLock);
@@ -292,7 +294,12 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 			static_cast<uint32_t>(BlockingCancellationReason::OriginUnavailable);
 		// Epoch/attempt/phase invalidation chooses the existing protocol
 		// status. Only the loss of this exact recipient needs the fallback.
-		return (cancellation && (cancellation->cancellationReasons() & unavailable)) ? -ESRCH : 0;
+		if (cancellation && (cancellation->cancellationReasons() & unavailable)) return -ESRCH;
+		if (!classify) return 0;
+		if (int error = work.process->_execStartupCredentialsLocked(*work.selected)) return error;
+		if (int error = work.process->_captureExecStandardDescriptorsLocked(
+				work.standardObservation, attempt, *classify)) return error;
+		return work.expectedStandards && !work.expectedStandards->sameObservation(*classify) ? -ESTALE : 0;
 	};
 	auto* result = work.get();
 	// The worker owns every retained reference and input descriptor before
@@ -353,14 +360,21 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 				return;
 			}
 			if (phase == dserver_exec_startup_admit && work->dispositionEnabled) {
+				if (work->restricted) {
+					// Classify before any rights can leave for escrow. Keep both
+					// snapshots alive outside locks through final publication.
+					work->recheck = std::make_unique<Filesystem::ExecStandardDescriptors>();
+					if ((work->error = startupStatus(*work, processIdentity, attempt, phase,
+							&cancellation, work->standards.get()))) return;
+				}
 				if (work->expectedPlan) work->plan = work->expectedPlan;
 				else if ((work->error = ExecStandardPlan::prepare(work->restricted ?
 					ExecStandardPlan::Mode::RepairClosed : ExecStandardPlan::Mode::PreserveExisting,
 					work->standards, work->supervisorStandards, work->lifetime, work->startupNull,
 					std::move(work->standardInputs), work->plan, work->expected->standardDescriptors.get()))) return;
-				// These exact received objects retain OFD state. The plan's
-				// table classification is validated before any output is sent.
-				work->error = work->plan->duplicate(work->replyPlanDescriptors);
+				work->error = work->restricted ?
+					work->plan->issueRepair(*work->expected->standardDescriptors, work->startupNull,
+						work->replyPlanDescriptors) : work->plan->duplicate(work->replyPlanDescriptors);
 				if (!work->error && work->capture->standardPlanEscrowEnabled()) {
 					NativeWorkContext context([cancellation]() noexcept { return cancellation.retirementRequested(); });
 					const auto outcome = work->capture->escrowStandards(context, work->supervisorBinding,
@@ -397,7 +411,8 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 				result->capture, result->imageMemory, result->supervisorBinding))) return -ESTALE;
 		if (int error = _execStartupCredentialsLocked(*result->selected)) return error;
 		if (int error = _captureExecStandardDescriptorsLocked(result->standardObservation, attempt,
-			*result->standards)) return error;
+			result->recheck ? *result->recheck : *result->standards)) return error;
+		if (result->recheck && !result->standards->sameObservation(*result->recheck)) return -ESTALE;
 		if (result->expectedStandards && !result->expectedStandards->sameObservation(*result->standards))
 			return -ESTALE;
 		if (phase == dserver_exec_startup_admit && result->dispositionEnabled) {

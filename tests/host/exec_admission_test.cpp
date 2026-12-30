@@ -163,6 +163,10 @@ public:
 		return ExecStandardPlan::prepare(mode, standards, std::move(supervisor),
 			std::move(lifetime), std::move(nullDevice), std::move(sources), output, standards.get());
 	}
+	// Alias construction alone, with no matching supervisor table.
+	static int inspectSources(const ExecStandardPlan& plan, std::array<FD, 3>& output) {
+		return plan.duplicateSources(output);
+	}
 	static void nullSlot(Filesystem::ExecStandardDescriptors& snapshot, size_t index,
 		const Filesystem::ExecStandardDescriptors::NativeObservation& observed,
 		const std::shared_ptr<const NativeNull>& owner) {
@@ -505,7 +509,30 @@ static void repairDispositionControls(Process& process, const Process::PreparedE
 		fcntl(writer.fd(), F_GETFL) == writerFlags,
 		"repair preparation preserves the ordinary plan and existing pipe status flags");
 	std::array<FD, 3> reply;
-	check(repair->duplicate(reply) == 0 && reply[0].fd() >= 3 && reply[1].fd() >= 3 && reply[2].fd() >= 3 &&
+	auto bound = Process::pipeSnapshot(selected.session, process.eternalID(),
+		selected.imageSequence, selected.attempt, admitted, pipe);
+	auto missing = admitted;
+	missing.slots[0] = {};
+	auto absent = Process::pipeSnapshot(selected.session, process.eternalID(),
+		selected.imageSequence, selected.attempt, missing, pipe);
+	check(repair->duplicate(reply) == -EPERM &&
+		repair->issueRepair(*absent, nullDevice, reply) == -ESTALE &&
+		repair->issueRepair(*selected.admittedStandardDescriptors, nullDevice, reply) == -ESTALE &&
+		!reply[0] && !reply[1] && !reply[2], "issuance requires the matching predecessor table");
+	{
+		auto outgoing = admitted;
+		outgoing.slots[2] = outgoing.slots[1];
+		auto predecessor = Process::pipeSnapshot(selected.session, process.eternalID(),
+			selected.imageSequence, selected.attempt, outgoing, pipe);
+		std::array<FD, 3> restored;
+		check(repair->issueRepair(*predecessor, nullDevice, restored) == -ESTALE,
+			"missing inherited writer cannot be silently replaced");
+		Process::changeSlot(*predecessor, 2, Filesystem::ExecStandardDescriptors::Kind::NativePipe,
+			DSERVER_EXEC_STANDARD_CLOEXEC);
+		check(!repair->issueRepair(*predecessor, nullDevice, restored) && !repair->verifyAliases(restored),
+			"close-on-exec removes only the marked writer before null repair");
+	}
+	check(repair->issueRepair(*bound, nullDevice, reply) == 0 && reply[0].fd() >= 3 && reply[1].fd() >= 3 && reply[2].fd() >= 3 &&
 		(fcntl(reply[0].fd(), F_GETFD) & FD_CLOEXEC) && (fcntl(reply[1].fd(), F_GETFD) & FD_CLOEXEC) &&
 		(fcntl(reply[2].fd(), F_GETFD) & FD_CLOEXEC),
 		"repair replies keep every owned alias private and close-on-exec");
@@ -548,7 +575,7 @@ static void repairDispositionControls(Process& process, const Process::PreparedE
 			"inherited writer mutations cannot change the installed status flags");
 		std::array<FD, 3> refused;
 		check(repair->verifyAliases(inherited.slots, Phase::AdmitReplay) == -ESTALE &&
-			repair->duplicate(refused) == -ESTALE && !refused[0] && !refused[1] && !refused[2],
+			repair->issueRepair(*bound, nullDevice, refused) == -ESTALE && !refused[0] && !refused[1] && !refused[2],
 			"Admit replay and issue reject inherited flag drift and publish no rights");
 		auto changedOriginal = sample(inherited.slots);
 		check(!fcntl(writer.fd(), F_SETFL, writerFlags) &&
@@ -556,7 +583,7 @@ static void repairDispositionControls(Process& process, const Process::PreparedE
 			"restored live flags cannot overwrite a conflicting original sample");
 		check(!fcntl(reply[1].fd(), F_SETFL, issuedFlags ^ O_NONBLOCK) &&
 			repair->verifyAliases(inherited.slots, Phase::AdmitReplay) == -ESTALE &&
-			repair->duplicate(refused) == -ESTALE && !refused[0] && !refused[1] && !refused[2] &&
+			repair->issueRepair(*bound, nullDevice, refused) == -ESTALE && !refused[0] && !refused[1] && !refused[2] &&
 			repair->verifyHandoff(inherited, installed) == -ESTALE,
 			"both phase checks reject changed private writer flags with unchanged inherited flags");
 		auto changedInstalled = sample(reply);
@@ -592,7 +619,8 @@ static void repairDispositionControls(Process& process, const Process::PreparedE
 		std::array<FD, 3> slots;
 		check(Process::preparePlan(Mode::RepairClosed, snapshot, selected.admittedSupervisorStandards,
 			process._pidfd, nullDevice, std::move(linked), issued) == 0 &&
-			issued->duplicate(slots) == 0 &&
+			issued->issueRepair(*bound, nullDevice, slots) == -ESTALE &&
+			Process::inspectSources(*issued, slots) == 0 &&
 			dserver_native_standard_verify_alias(slots[1].fd(), slots[2].fd()) == 0 &&
 			dserver_native_standard_verify_alias(slots[1].fd(), writer.fd()) == -ESTALE,
 			"stdout and stderr share a private description when redirected together");
@@ -686,7 +714,7 @@ static void repairDispositionControls(Process& process, const Process::PreparedE
 	const int available = fillers[--filled].fd();
 	fillers[filled] = FD();
 	std::array<FD, 3> failedReply;
-	const int duplicateError = repair->duplicate(failedReply);
+	const int duplicateError = repair->issueRepair(*bound, nullDevice, failedReply);
 	const bool duplicateRetired = fcntl(available, F_GETFD) == -1 && errno == EBADF;
 	std::shared_ptr<const ExecStandardPlan> failedPlan;
 	const int prepareError = Process::preparePlan(Mode::RepairClosed, closedSnapshot,

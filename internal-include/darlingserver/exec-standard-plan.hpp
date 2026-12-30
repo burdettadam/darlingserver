@@ -47,8 +47,8 @@ private:
 		_originals(std::move(originals)), _sources(std::move(sources)) {}
 
 	// Run on the existing blocking lane. The call takes the candidate sources;
-	// failure retires them locally and preserves output. The admitted snapshot
-	// is classified under Process locks only after native preparation finishes.
+	// failure retires them locally and preserves output. Repair needs the
+	// classified Admit table before issue. Ordinary plans classify at publication.
 	// No RPC field selects a mode or supplies the startup null authority.
 	static int prepare(Mode mode,
 		std::shared_ptr<const Filesystem::ExecStandardDescriptors> standards,
@@ -284,9 +284,25 @@ public:
 		return true;
 	}
 
+	// Issue only from the classified admission and its original startup
+	// resources. A supervisor sample cannot supply missing guest provenance.
+	int issueRepair(const Filesystem::ExecStandardDescriptors& bound,
+		const std::shared_ptr<const NativeNull>& startupNull, std::array<FD, 3>& output) const noexcept {
+		if (int error = authorityStatus(true, startupNull)) return error;
+		if (int error = status()) return error;
+		if (!_standards->inheritsFrom(bound, *_supervisor)) return -ESTALE;
+		return duplicateSources(output);
+	}
+
+	int duplicate(std::array<FD, 3>& output) const noexcept {
+		if (_mode != Mode::PreserveExisting) return -EPERM;
+		return duplicateSources(output);
+	}
+
+private:
 	// Run outside native Process/task locks. A later duplication failure leaves
 	// every output untouched and retires all partial references locally.
-	int duplicate(std::array<FD, 3>& output) const noexcept {
+	int duplicateSources(std::array<FD, 3>& output) const noexcept {
 		for (const auto& descriptor : output) if (descriptor.fd() != -1) return -EBUSY;
 		std::array<FD, 3> candidate;
 		for (size_t index = 0; index < _sources.size(); ++index) {
