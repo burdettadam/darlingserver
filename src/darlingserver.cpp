@@ -72,6 +72,7 @@
 #include <darlingserver/startup-readiness.hpp>
 #include <darlingserver/native-data-volume.hpp>
 #include <darlingserver/protected-legacy.hpp>
+#include <darlingserver/installed-writable.hpp>
 #include <darlingserver/legacy-lower-projection.hpp>
 #include <darlingserver/system-config.hpp>
 #include <darlingserver/translation-job.hpp>
@@ -1890,6 +1891,7 @@ int main(int argc, char** argv) {
 	DarlingServer::StartupProtectedGeneration preparedGeneration;
 	DarlingServer::StartupComposefsGeneration preparedComposefsGeneration;
 	DarlingServer::StartupComposefsRequest composefsRequest;
+	DarlingServer::Filesystem::StartupWritableSession writableSession;
 
 	// An empty build-time path retains legacy startup. Once configured, every
 	// selection failure is terminal; no environment, caller pathname or absent
@@ -1916,8 +1918,8 @@ int main(int argc, char** argv) {
 				std::sort(launcherGroups.begin(), launcherGroups.end());
 				if (composefsSelected) {
 					generationStage = "installed selection";
-					generationError = DarlingServer::StartupComposefsRequest::installedSelection(
-						DARLING_COMPOSEFS_INSTALLATION_ROOT, originalUID, originalGID, launcherGroups, composefsRequest);
+					generationError = DarlingServer::InstalledWritable::prepare(
+						DARLING_COMPOSEFS_INSTALLATION_ROOT, originalUID, originalGID, launcherGroups, composefsRequest, writableSession);
 				} else {
 					DarlingServer::Filesystem::MountDomain reference;
 					DarlingServer::Filesystem::LegacyProjectionRoot projection;
@@ -1990,15 +1992,6 @@ int main(int argc, char** argv) {
 	// SIGPIPE survives execve() and launchd (and every process it spawns) must start with the default.
 	signal(SIGPIPE, SIG_IGN);
 
-	if (enrollmentRequired) {
-		bool notified = sendReadyByte(pipefd);
-		close(pipefd);
-		if (!notified) {
-			protectedStartupChild.retire();
-			exit(EX_OSERR);
-		}
-	}
-
 #if DSERVER_ASAN
 	// set up a signal handler to print leak info
 	struct sigaction leak_info_action;
@@ -2014,7 +2007,8 @@ int main(int argc, char** argv) {
 		DarlingServer::Message::initializeServerCredentials();
 		server = new DarlingServer::Server(prefix, std::move(startupDirectories),
 			std::move(preparedGeneration), std::move(preparedComposefsGeneration),
-			protectedStartup ? &protectedStartupChild : nullptr);
+			protectedStartup ? &protectedStartupChild : nullptr,
+			DarlingServer::InstalledWritable::selected ? &writableSession : nullptr);
 
 		// Rootless init is PID 1 of a private PID namespace. Once it exits
 		// there are no clients left, even if it died before checking in.
@@ -2038,6 +2032,17 @@ int main(int argc, char** argv) {
 	} catch (...) {
 		protectedStartupChild.retire();
 		throw;
+	}
+
+	// Do not publish readiness until the server has joined and validated
+	// any selected writer. The child is still waiting if notification fails.
+	if (enrollmentRequired) {
+		bool notified = sendReadyByte(pipefd);
+		close(pipefd);
+		if (!notified) {
+			protectedStartupChild.retire();
+			exit(EX_OSERR);
+		}
 	}
 
 	detachStdio();

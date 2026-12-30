@@ -217,6 +217,7 @@ if (NOT DARLING_COMPOSEFS_INSTALLATION_ROOT STREQUAL "")
 endif()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ProtectedLegacy.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/InstalledWritable.cmake")
 # The independent service consumes the same generated installation pins as startup.
 target_include_directories(dserver_external_supervisor INTERFACE
 	"$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/internal-include>")

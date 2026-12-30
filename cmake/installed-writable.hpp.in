@@ -1,0 +1,24 @@
+#pragma once
+#include <darlingserver/startup-writable-session.hpp>
+#include <darlingserver/startup-composefs-coordinator.hpp>
+
+namespace DarlingServer::InstalledWritable {
+inline constexpr bool selected = @DARLING_INSTALLED_WRITABLE@;
+inline int prepare(const char* root, uid_t launcherUid, gid_t launcherGid,
+    const std::vector<gid_t>& groups, StartupComposefsRequest& request,
+    Filesystem::StartupWritableSession& session) {
+#if @DARLING_INSTALLED_WRITABLE@
+// Search IDs only constrain lookup of the mount point. They never establish
+// an invoking identity or become the credentials of a guest process.
+    constexpr uint32_t uid = @DARLING_WRITABLE_SEARCH_UID@;
+    constexpr uint32_t gid = @DARLING_WRITABLE_SEARCH_GID@;
+    const Filesystem::StartupWritableSession::Host host{{@writable_bytes@}, {uid, uid, gid, gid, {}, 0022},
+        "@DARLING_WRITABLE_PRIVATE_PARENT@", "@DARLING_WRITABLE_STORE_PARENT@",
+        "@DARLING_WRITABLE_STORE@", @DARLING_WRITABLE_WRITER_UID@, @DARLING_WRITABLE_WRITER_GID@};
+    return session.prepareInstalled(root, launcherUid, launcherGid, groups, host, request);
+#else
+    (void)session;
+    return StartupComposefsRequest::installedSelection(root, launcherUid, launcherGid, groups, request);
+#endif
+}
+}

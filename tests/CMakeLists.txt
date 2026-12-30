@@ -1299,6 +1299,8 @@ endif()
 add_test(NAME darlingserver_enroll_launch COMMAND dserver_legacy_supervisor_test --enroll)
 set_tests_properties(darlingserver_legacy_supervisor darlingserver_enroll_launch PROPERTIES TIMEOUT 15)
 
+add_test(NAME darlingserver_installed_writable_config
+	COMMAND python3 "${host}/installed-writable-config.py" "${CMAKE_COMMAND}")
 add_test(NAME darlingserver_protected_legacy_config
 	COMMAND python3 "${host}/protected-legacy-config.py" "${CMAKE_COMMAND}")
 dserver_host_test(rpc_ring SOURCES ${host}/rpc_ring_test.c ${root}/rpc/rpc-ring-memory.c)
