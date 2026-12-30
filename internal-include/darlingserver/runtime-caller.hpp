@@ -38,7 +38,8 @@ public:
 	explicit RuntimeCaller(sd_event* event) : loop(event) {}
 	RuntimeCaller(const RuntimeCaller&) = delete;
 	RuntimeCaller& operator=(const RuntimeCaller&) = delete;
-	~RuntimeCaller() { retire(0); }
+	~RuntimeCaller() { cancel(); }
+	void cancel() noexcept { retire(0); }
 
 	int attach(const Authority& owner) noexcept override {
 		if (!loop || source || lifetime || result || cancelled) return -EBUSY;

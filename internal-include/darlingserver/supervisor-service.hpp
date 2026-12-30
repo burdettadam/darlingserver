@@ -6,6 +6,7 @@
 #include <darlingserver/supervisor-installation.hpp>
 #include <systemd/sd-daemon.h>
 #include <sys/prctl.h>
+#include <signal.h>
 #include <unistd.h>
 
 
@@ -45,8 +46,17 @@ class Intake final {
 	std::optional<ExternalSupervisor> session;
 	SupervisorEvent::ListenerWatch enrollment;
 	SupervisorEvent::StartWatch start;
+
+	// During synchronous report and enrollment waits, observe the service
+	// stop signals without consuming them from the owning event loop.
+	static bool stopping() noexcept {
+		sigset_t pending;
+		return sigpending(&pending) != 0 || sigismember(&pending, SIGTERM) != 0 ||
+			sigismember(&pending, SIGINT) != 0;
+	}
 public:
-	explicit Intake(Authority& owner) : authority(owner), enrollment(owner, session), start(owner) {}
+	explicit Intake(Authority& owner) : authority(owner),
+		enrollment(owner, session, NativeWorkContext(stopping)), start(owner) {}
 
 	int attach(sd_event* event, gid_t group) {
 		int result = enrollment.attach(event);
@@ -62,6 +72,15 @@ public:
 
 	void claimCaller(std::optional<SupervisorEvent::StartWatch::DispatchScope>& scope) {
 		scope.emplace(start);
+	}
+
+	// Keep the enrolled session local. This does not release an image,
+	// issue credentials or publish a reply to the requester.
+	int enrollCaller() {
+		pid_t server, init;
+		auto result = enrollment.enrollReported(server, init);
+		if (result.status < 0) return result.status;
+		return result.outcome == SupervisorEvent::ListenerWatch::Outcome::Enrolled ? 0 : -ESHUTDOWN;
 	}
 
 	// The listener timer may have retired an unenrolled attempt while the

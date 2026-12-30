@@ -103,7 +103,7 @@ protected:
 		RuntimeIntake& runtime;
 		std::optional<SupervisorEvent::StartWatch::DispatchScope> scope;
 		SupervisorEvent::RuntimeCaller watch;
-		enum class State { Fresh, Waiting, Done } state = State::Fresh;
+		enum class State { Fresh, Waiting, Enrolled, Done } state = State::Fresh;
 	public:
 		explicit DirectCaller(RuntimeIntake& service) : runtime(service), watch(service.loop.get()) {
 			if (service.running && service.owner->hasInputs())
@@ -124,7 +124,29 @@ protected:
 			return pid;
 		}
 
+		// Enrollment consumes this service instance. Even on failure the
+		// report pair cannot be reused. The watch still owns the caller.
+		int enroll() {
+			if (state != State::Waiting) return -ENODATA;
+			runtime.running = false;
+			state = State::Done;
+			int error = runtime.intake->enrollCaller();
+			if (error) {
+				watch.cancel();
+				if (runtime.owner->hasInputs()) runtime.owner->retireIfStopped();
+				return error;
+			}
+			state = State::Enrolled;
+			return 0;
+		}
+
 		int wait(siginfo_t& status) {
+			// This drains a bounded startup attempt only. Enrollment does
+			// not extend the request into a long-lived guest session.
+			if (state == State::Enrolled) {
+				state = State::Done;
+				return watch.wait(status);
+			}
 			if (state != State::Waiting) return -ENODATA;
 			state = State::Done;
 			siginfo_t child{};

@@ -16,6 +16,7 @@ class ListenerWatch final {
 	// creates a launch record or supplies its process pins.
 	std::optional<ExternalSupervisor>& destination;
 	std::optional<int> completed;
+	const NativeWorkContext service;
 
 	// Use the same observation interval as the native transport, but
 	// never wait on a silent peer inside an event callback.
@@ -60,7 +61,7 @@ class ListenerWatch final {
 			// A bound record still needs the ordinary enrollment checks.
 			// Success retires source. Never use it after this call.
 			if (watch.completed || watch.destination) return sd_event_exit(event, 1);
-			watch.completed = watch.enroll(watch.destination);
+			watch.completed = watch.enroll(watch.destination, watch.service);
 			// A failure before consuming the record cannot be retried
 			// by redispatching the same readable socket.
 			return watch.owner ? sd_event_exit(event, 1) : 0;
@@ -70,8 +71,9 @@ class ListenerWatch final {
 		return sd_event_exit(event, 1);
 	}
 public:
-	ListenerWatch(ExternalSupervisor::LaunchAuthority& launch, std::optional<ExternalSupervisor>& session)
-		: owner(launch), destination(session) {}
+	ListenerWatch(ExternalSupervisor::LaunchAuthority& launch, std::optional<ExternalSupervisor>& session,
+			NativeWorkContext context = {})
+		: owner(launch), destination(session), service(std::move(context)) {}
 
 	// The event owner must collect a failed attempt before binding a retry.
 	std::optional<int> takeResult() {
@@ -146,6 +148,27 @@ public:
 			const int result = sd_event_run(event, wait);
 			if (result < 0) return {Outcome::Failed, result};
 		}
+	}
+
+	// Bind the two private birth reports before dispatching the listener.
+	// A queued connection alone must never select a launch. The authority
+	// retains its original request deadline across both operations.
+	Result enrollReported(pid_t& server, pid_t& init) {
+		if (&server == &init) return {Outcome::Failed, -EINVAL};
+		if (completed || destination || owner) return {Outcome::Failed, -EBUSY};
+		if (!source) return {Outcome::Failed, -ENODATA};
+		if (auto stopped = terminal(sd_event_source_get_event(source))) return *stopped;
+		pid_t launcher = -1, child = -1;
+		if (int error = owner.bindReported(launcher, child, service))
+			return {Outcome::Failed, error};
+		auto result = run();
+		if (result.outcome != Outcome::Enrolled) {
+			destination.reset();
+			return result;
+		}
+		server = launcher;
+		init = child;
+		return result;
 	}
 
 	// A previously bound launch is the only consumer during enrollment.
