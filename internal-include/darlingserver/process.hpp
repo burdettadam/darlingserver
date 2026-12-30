@@ -667,9 +667,11 @@ namespace DarlingServer {
 		// pending attempts, task/thread state and committed credentials unchanged.
 		int beginExecReplacement(Architecture architecture, bool fromMainThread,
 			uint64_t processIdentity, ExecAttemptID attempt, int imageFD = -1);
-		// Complete only the registered attempt after loader policy/startup work.
-		// This applies the existing ordinary exec rule, with no set-ID authority.
-		int completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt);
+		int dispatchExecCompletion(std::shared_ptr<Thread> thread, uint64_t processIdentity, ExecAttemptID attempt);
+	private:
+		struct ExecRepairWork;
+		int completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt, ExecRepairWork* repair = nullptr);
+	public:
 		int execStartup(std::shared_ptr<Thread> thread, uint64_t processIdentity, ExecAttemptID attempt,
 			int imageFD, int environmentFD, const std::array<int, 3>& standardDescriptors,
 			const std::array<uint32_t, 3>& standardFlags, uint32_t phase, uint32_t rootCapacity,

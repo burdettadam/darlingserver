@@ -33,6 +33,7 @@ enum class BlockingWorkPhase : uint8_t {
 	InitialCapture,
 	ReplacementCapture,
 	ExecStartup,
+	ExecCompletion,
 };
 
 enum class BlockingWorkKind : uint8_t {
@@ -47,6 +48,7 @@ enum class BlockingWorkKind : uint8_t {
 	ResidentPages,
 	MappingLookup,
 	NextRegion,
+	PublishExec,
 };
 
 // Requests are independent of execution state. In particular, retiring a stack

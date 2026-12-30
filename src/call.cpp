@@ -1560,11 +1560,9 @@ void DarlingServer::Call::ExecComplete::processCall() {
 	int code = -ESRCH;
 	try {
 		if (auto thread = _thread.lock()) {
-			if (auto process = thread->process()) {
-				code = thread->nsid() == process->nsid()
-					? process->completeExecReplacement(_body.process_identity, _body.exec_attempt)
-					: -EPERM;
-			}
+			// Transfer the Thread into the submission before the stack can retire.
+			if (auto* process = thread->process().get())
+				code = process->dispatchExecCompletion(std::move(thread), _body.process_identity, _body.exec_attempt);
 		}
 	} catch (const std::bad_alloc&) {
 		code = -ENOMEM;

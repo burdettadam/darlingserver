@@ -115,7 +115,18 @@ struct Process {
 		REQUIRE(event==NOTE_EXEC && id==3 && !_rwlock.held && !task.locked); ++notifications;
 	}
 	int _nativeWorkStatus(const NativeWorkOutcome&,int) noexcept;
-	int completeExecReplacement(uint64_t,ExecAttemptID);
+	struct ExecRepairWork {
+		Process& process;
+		template<class T, class A, class P> int run(T&, Task*, A apply, P publish) {
+			REQUIRE(!process._rwlock.held);
+			{
+				std::lock_guard guard(process._rwlock);
+				if (int error = apply()) return error;
+			}
+			return publish();
+		}
+	};
+	int completeExecReplacement(uint64_t,ExecAttemptID, ExecRepairWork* = nullptr);
 	int cancelExecCheckout(uint64_t,ExecAttemptID);
 	void noteExecFailed(ExecAttemptID);
 };
@@ -303,23 +314,27 @@ static void publicationExclusion() {
 	prepared->supervisor = std::make_shared<Supervisor>();
 	prepared->standardPlan = std::make_shared<ExecStandardPlan>(ExecStandardPlan{&p._rwlock});
 	p._activeSelectedExec = prepared;
+	Process::ExecRepairWork worker{p};
 	// Even an accepting Process callback cannot authorize a supervised task
 	// mutation without a Confirm receipt. The attempt must remain retryable.
-	REQUIRE(p.completeExecReplacement(7, 3) == -EOPNOTSUPP);
+	REQUIRE(p.completeExecReplacement(7, 3, &worker) == -EOPNOTSUPP);
 	REQUIRE(!p.task.applied && !p.task.publications && !p.retired && !p.notifications);
 	REQUIRE(p._execReplacementReady && p._activeSelectedExec == prepared && !domain->cancellations);
 	prepared->standardConfirmation = std::make_shared<ExecStandardConfirmation>();
+	// A selected supervised attempt cannot use the ordinary completion route.
+	REQUIRE(p.completeExecReplacement(7, 3) == -EOPNOTSUPP);
+	REQUIRE(!p.task.applied && !p.task.publications && !p.retired && !p.notifications);
 	// A replacement task can have identical credentials. The verification
 	// belongs to the original task even across an unlocked source check.
 	Task replacement{&p._rwlock};
 	duringVerification = [&] { p._dtapeTask = &replacement; };
-	REQUIRE(p.completeExecReplacement(7, 3) == -ESTALE);
+	REQUIRE(p.completeExecReplacement(7, 3, &worker) == -ESTALE);
 	duringVerification = {};
 	REQUIRE(!replacement.applied && !replacement.publications && !replacement.refs);
 	REQUIRE(!p.task.refs && !p.task.applied && !p.notifications && !p.retired);
 	p._dtapeTask = &p.task;
 	p.task.busy = true;
-	REQUIRE(p.completeExecReplacement(7, 3) == -EAGAIN);
+	REQUIRE(p.completeExecReplacement(7, 3, &worker) == -EAGAIN);
 	REQUIRE(domain->tryEnroll() == BlockingWorkAdmission::Accepted);
 	domain->finishEnrolled();
 	p.task.busy = false;
@@ -327,12 +342,12 @@ static void publicationExclusion() {
 	duringPublication = [&] {
 		++calls;
 		REQUIRE(p._activeExecAttempt == 3 && !p._execReplacementReady && p._activeSelectedExec == prepared);
-		REQUIRE(p.completeExecReplacement(7, 3) == -EBUSY && p.cancelExecCheckout(7, 3) == -EBUSY);
+		REQUIRE(p.completeExecReplacement(7, 3, &worker) == -EBUSY && p.cancelExecCheckout(7, 3) == -EBUSY);
 		REQUIRE(p._blockingImageLifetime->tryEnroll() == BlockingWorkAdmission::Busy);
 		REQUIRE(domain->tryEnroll() == BlockingWorkAdmission::Busy);
 		REQUIRE(!domain->cancellations && !p.notifications);
 	};
-	REQUIRE(p.completeExecReplacement(7, 3) == 0);
+	REQUIRE(p.completeExecReplacement(7, 3, &worker) == 0);
 	duringPublication = {};
 	REQUIRE(calls == 1 && p.notifications == 1 && domain->cancellations == 1);
 	REQUIRE(p._blockingImageLifetime->tryEnroll() == BlockingWorkAdmission::Accepted);

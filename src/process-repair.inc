@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+struct DarlingServer::Process::ExecRepairWork {
+	std::shared_ptr<Process> process;
+	std::shared_ptr<Thread> thread;
+	std::shared_ptr<PreparedExec> selected;
+	std::shared_ptr<ReplacementImageMemoryCapture> capture;
+	std::shared_ptr<const RetainedImageMemory> image;
+	std::shared_ptr<FD> lifetime;
+	SupervisorStandardObservation::Binding binding{};
+	BlockingCancellation cancellation;
+	int error = -EIO;
+
+	// Caller holds both owner locks. Never enroll this worker in a domain
+	// which its own activation must pause before touching the task.
+	int statusLocked() const {
+		using Slots = Filesystem::ExecStandardDescriptors;
+		if (process->_dead || cancellation.retirementRequested() ||
+			!process->_filesystemThreadMatchesLocked(thread, selected->threadIdentity) ||
+			selected->thread.owner_before(thread) || thread.owner_before(selected->thread)) return -ESRCH;
+		if (!Slots::sameOwner(process->_activeSelectedExec, selected) ||
+			!Slots::sameOwner(process->_replacementImageMemoryCapture, capture) ||
+			!Slots::sameOwner(process->_imageMemory, image) ||
+			!Slots::sameOwner(process->_pidfd, lifetime) ||
+			process->_activeExecAttempt != binding.attempt ||
+			process->_execImageSequence != binding.imageSequence) return -ESTALE;
+		return 0;
+	}
+
+	template<class Transaction, class Apply, class Publish>
+	int run(Transaction& transaction, dtape_task_t* task, Apply apply, Publish publish) {
+		NativeWorkContext context([token = cancellation]() noexcept { return token.retirementRequested(); });
+		const auto outcome = transaction.withRepairStop(context, *capture, binding, image, lifetime, [&]() -> int {
+			{
+				std::unique_lock lock(process->_rwlock, std::defer_lock);
+				std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+				std::lock(lock, threadLock);
+				if (int code = statusLocked()) return code;
+				if (int code = apply()) return code;
+			}
+			if (int code = publish()) return code;
+			std::shared_lock lock(process->_rwlock, std::defer_lock);
+			std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+			std::lock(lock, threadLock);
+			if (process->_dead || process->_dtapeTask != task) return -ESRCH;
+			if (process->_execReplacementReady) return -ESTALE;
+			return statusLocked();
+		});
+		return Process::_nativeWorkStatus(outcome, cancellation.retirementRequested() ? -ESRCH : 0);
+	}
+};
+
+int DarlingServer::Process::dispatchExecCompletion(std::shared_ptr<Thread> thread,
+	uint64_t processIdentity, ExecAttemptID attempt) {
+	if (!thread || thread->nsid() != nsid()) return -EPERM;
+	{
+		std::shared_lock lock(_rwlock);
+		if (!_activeSelectedExec || !_activeSelectedExec->supervisor) {
+			lock.unlock();
+			return completeExecReplacement(processIdentity, attempt);
+		}
+	}
+	auto work = std::make_shared<ExecRepairWork>();
+	work->process = shared_from_this();
+	work->thread = std::move(thread);
+	BlockingWorkOptions options;
+	{
+		std::shared_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(work->thread->_rwlock, std::defer_lock);
+		std::lock(lock, threadLock);
+		if (!processIdentity || processIdentity != eternalID() || !attempt || _activeExecAttempt != attempt ||
+			!_activeSelectedExec || !_activeSelectedExec->supervisor || !_execReplacementReady) return -ESTALE;
+		if (int error = _execCompletionStatusLocked(attempt)) return error;
+		if (!_replacementImageMemoryCapture || !_replacementImageMemoryCapture->standardPlanEscrowEnabled() ||
+			!_imageMemory || !_pidfd) return -EOPNOTSUPP;
+		work->selected = _activeSelectedExec;
+		work->capture = _replacementImageMemoryCapture;
+		work->image = _imageMemory;
+		work->lifetime = _pidfd;
+		work->binding = {3, id(), processIdentity, _execImageSequence, attempt, dserver_exec_startup_admit, 0};
+		if (int error = work->statusLocked()) return error;
+		options.provenance.processIdentity = processIdentity;
+		options.provenance.threadIdentity = work->thread->eternalID();
+		options.provenance.imageSequence = _execImageSequence;
+		options.provenance.execSequence = _lastExecAttempt;
+		options.provenance.attempt = attempt;
+		options.provenance.phase = BlockingWorkPhase::ExecCompletion;
+		options.provenance.kind = BlockingWorkKind::PublishExec;
+	}
+	auto* result = work.get();
+	auto completed = Thread::submitBlocking(std::move(options),
+		[work = std::move(work)](const BlockingCancellation& cancellation) {
+			work->cancellation = cancellation;
+			if (cancellation.retirementRequested()) { work->error = -ESRCH; return; }
+			work->error = work->process->completeExecReplacement(work->binding.processIdentity,
+				work->binding.attempt, work.get());
+		}).completion();
+	return result->error;
+};

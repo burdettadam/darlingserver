@@ -18,7 +18,7 @@
  */
 
 // Lifecycle completion, credential publication and cancellation under the Process lock.
-int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt) {
+int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt, ExecRepairWork* repair) {
 	std::unique_ptr<Filesystem::ProcessState::RetiredEntries> retiredFilesystem;
 	ExecTransaction<Filesystem::ProcessState, PreparedExec, ExecStandardPlan> transaction;
 	// Keep the task alive across unlocked verification and lock retries.
@@ -61,28 +61,48 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 				if (int error = transaction.verifySources()) return error;
 				continue; // Revalidate the exact attempt after preparation.
 			}
-			const int error = transaction.commit(task.get(), [&] {
-				return _execCompletionStatusLocked(attempt);
-			}, [&] {
-				if (retiredFilesystem) _completeDevelopmentFilesystemExecLocked(*retiredFilesystem);
-				// A second completion must not replay this committed transition.
-				// Keep the active attempt and tracer guards through token publication.
-				_execReplacementReady = false;
-			});
-			// Only ordinary callers may wait with retirement owners on this stack.
-			if (error == -EAGAIN && transaction.canWait()) {
-				lock.unlock();
-				dtape_task_wait_for_credentials(task.get());
-				continue;
-			}
-			if (error) return error;
-			if (transaction.needsPublication()) {
-				lock.unlock();
-				if (int result = transaction.publishCredentials(task.get())) return result;
-				lock.lock();
+			if (bool(repair) != (selected && bool(_activeSelectedExec->supervisor))) return -EOPNOTSUPP;
+			auto apply = [&]() -> int {
+				// A supervised stop waited outside both locks. Rebind the exact
+				// task and admitted owners before applying anything.
 				if (_dead || _dtapeTask != task.get()) return -ESRCH;
-				if (_activeExecAttempt != attempt || _execReplacementReady) return -ESTALE;
+				if (_activeExecAttempt != attempt || !_execReplacementReady) return -ESTALE;
+				if (repair) {
+					if (!_hasSelectedStartupFilesystemLocked() || !_publicationAcceptedLocked()) return -ESTALE;
+					if (int error = transaction.admit(true, _developmentFilesystem, _activeSelectedExec,
+							_execPublication, _blockingImageLifetime)) return error;
+				}
+				return transaction.commit(task.get(), [&] {
+					return _execCompletionStatusLocked(attempt);
+				}, [&] {
+					if (retiredFilesystem) _completeDevelopmentFilesystemExecLocked(*retiredFilesystem);
+					// Spent even if publication or the final acknowledgement fails.
+					_execReplacementReady = false;
+				});
+			};
+			auto publish = [&]() -> int {
+				return transaction.needsPublication() ? transaction.publishCredentials(task.get()) : 0;
+			};
+			if (repair) {
+				lock.unlock();
+				if (int error = repair->run(transaction, task.get(), apply, publish)) return error;
+				lock.lock();
+			} else {
+				const int error = apply();
+				if (error == -EAGAIN && transaction.canWait()) {
+					lock.unlock();
+					dtape_task_wait_for_credentials(task.get());
+					continue;
+				}
+				if (error) return error;
+				if (transaction.needsPublication()) {
+					lock.unlock();
+					if (int result = publish()) return result;
+					lock.lock();
+				}
 			}
+			if (_dead || _dtapeTask != task.get()) return -ESRCH;
+			if (_activeExecAttempt != attempt || _execReplacementReady) return -ESTALE;
 			_activeExecAttempt = 0;
 			retiredImage = std::move(_activeExecImage);
 			_execPublication.reset();

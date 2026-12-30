@@ -105,7 +105,9 @@ public:
 	static uint64_t operationImageSequence(const Filesystem::ProcessOperation& operation) { return operation.imageSequence; }
 	static uint64_t operationAdmissionSequence(const Filesystem::ProcessOperation& operation) { return operation.execSequence; }
 	void _notifyListeningKqchannels(uint32_t, int64_t, ExecAttemptID) { ++execNotifications; }
-	int completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt);
+	struct ExecRepairWork;
+	int dispatchExecCompletion(std::shared_ptr<Thread>, uint64_t, ExecAttemptID);
+	int completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt, ExecRepairWork* = nullptr);
 	int cancelExecCheckout(uint64_t processIdentity, ExecAttemptID attempt);
 	void noteExecFailed(ExecAttemptID attempt);
 	int tryCaptureForkCredentials(std::shared_ptr<const ForkCredentials>& output,

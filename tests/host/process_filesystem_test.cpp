@@ -149,6 +149,7 @@ static void drainPreparedCleanup() {
 	for (auto& slot : preparedCleanup) if (slot) Thread::runPrepared(std::move(slot));
 }
 static constexpr uint32_t NOTE_EXEC = 1;
+#include "../../src/process-repair.inc"
 #include PROCESS_FILESYSTEM_LIFECYCLE
 
 namespace {

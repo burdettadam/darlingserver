@@ -427,6 +427,14 @@ struct ProcessState { struct RetiredEntries {}; };
 }
 // Inject admission failure after planning to exercise publication rollback.
 struct ExecImageAuthority {
+    template<class Backend, class Image, class Credentials>
+    static int planForImage(const Backend& backend, const Image& image, const Credentials& credentials,
+            const std::vector<uint32_t>& groups, dtape_exec_credential_plan_t& plan) {
+        if (!image.source() || credentials.supplementaryGroups != groups) return -ESTALE;
+        const auto policy = credentialPolicy(image.policy(), image.metadata());
+        if (!policy) return -EOPNOTSUPP;
+        return backend.prepare(image.metadata(), *policy, plan);
+    }
     template<class Metadata>
     static std::optional<unsigned> credentialPolicy(Filesystem::ExecutablePrivilegePolicy, const Metadata& image) {
         if (image.mode & 06000) return std::nullopt;
@@ -579,7 +587,14 @@ struct Process: std::enable_shared_from_this<Process> {
 #else
     int beginExecReplacement(Architecture, bool, uint64_t, ExecAttemptID);
 #endif
-    int completeExecReplacement(uint64_t, ExecAttemptID);
+    struct ExecRepairWork {
+        template<class T, class A, class P> int run(T&, dtape_task_t*, A, P) { std::abort(); }
+    };
+    int completeExecReplacement(uint64_t, ExecAttemptID, ExecRepairWork* = nullptr);
+    int dispatchExecCompletion(std::shared_ptr<Thread> thread, uint64_t identity, ExecAttemptID attempt) {
+        if (!thread || thread->nsid() != nsid()) return -EPERM;
+        return completeExecReplacement(identity, attempt);
+    }
 #else
     void notifyCheckin(Architecture, bool, bool);
 #endif

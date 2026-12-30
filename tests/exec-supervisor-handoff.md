@@ -345,7 +345,12 @@ final acknowledgement (format 11). ExecTransaction::withRepairStop sends
 that notice only after the transaction finishes. An abandoned exchange
 shuts down the channel and the service retires the target. A lost final
 acknowledgement after publication is terminal, never a reason to reapply.
-The production ExecComplete worker and restricted admission remain unwired.
+ExecComplete dispatches a selected supervised attempt through the blocking
+worker. The worker retains the originating thread, image, process and
+capture while the transaction pauses both callback domains. It rechecks
+the pinned task before the final notice. Restricted admission remains
+disabled. A worker compiled against the filesystem fixture does not prove
+a live guest transition.
 
 The closed-slot fixture runs the actual DTAPE credential implementation with
 a pthread task container and modeled policy. It checks effective and saved
