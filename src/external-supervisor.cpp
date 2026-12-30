@@ -990,7 +990,8 @@ int ExternalSupervisor::releaseObservedChild(const NativeWorkContext& context) {
 		if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision)) return error;
 #endif
 		const int image = _memoryLaunch->verifiedInitialImage.fd();
-		return sendSupervisorPacket(socket, &supervisorObserverAttached, sizeof(supervisorObserverAttached),
+		const auto marker = _memoryLaunch->deliverInitialImage ? supervisorObserverHeldCompletion : supervisorObserverAttached;
+		return sendSupervisorPacket(socket, &marker, sizeof(marker),
 			&image, _memoryLaunch->deliverInitialImage ? 1 : 0);
 	})) return error;
 	uint8_t marker = 0;
@@ -1377,7 +1378,10 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 	const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
 	const int channel = _replacement.fd();
 	SupervisorIssuedStandards::Frame expected{}, response{}, request{};
-	if (int error = SupervisorIssuedStandards::completion(admit, expected, response)) return refuse(error);
+	const bool preserve = authority._state == IssuedStandards::State::Preserved;
+	if (preserve ? !_memoryLaunch->deliverInitialImage : !authority.taken()) return refuse(-ESTALE);
+	if (int error = preserve ? SupervisorIssuedStandards::preservedStop(admit, authority._preservedMask, false, expected, response) :
+			SupervisorIssuedStandards::completion(admit, expected, response)) return refuse(error);
 	auto receive = [&]() -> int {
 		if (int error = awaitInput(channel, budget, [&] {
 			FD first, second;
@@ -1408,7 +1412,8 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 		if (int error = acknowledge()) return refuse(error);
 		// Keep ownership of this stop until the same server confirms token
 		// publication. A timeout, wrong tuple or disconnect retires the target.
-		if (int error = SupervisorIssuedStandards::publication(admit, expected, response)) return refuse(error);
+		if (int error = preserve ? SupervisorIssuedStandards::preservedStop(admit, authority._preservedMask, true, expected, response) :
+				SupervisorIssuedStandards::publication(admit, expected, response)) return refuse(error);
 		if (int error = receive()) return refuse(error);
 		if (int error = acknowledge()) return refuse(error);
 		completion = held;
@@ -1457,12 +1462,27 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 		// Only readiness is retryable here. Once Admit has been consumed,
 		// never repeat the exchange, even on a transient transport error.
 		if (int error = awaitInput(_replacement.fd(), budget, [] { return 0; })) return refuse(error);
+		const bool hold = _memoryLaunch->deliverInitialImage;
+		IssuedStandards preserved;
+		Generation confirmed;
 		if (int error = respondStandardsWithObserver(observer, resumed, admit,
-				StandardMode::PreserveExisting, budget)) return refuse(error);
+				StandardMode::PreserveExisting, budget, hold ? &preserved : nullptr,
+				hold ? &confirmed : nullptr)) return refuse(error);
+		if (hold) {
+			// The loader must run to request ExecComplete. Only release the
+			// second stop after the server finishes the same DTAPE transaction.
+			if (int error = verifyHeldRepair(observer, admit, preserved)) return refuse(error);
+			if (int error = resumeLoader(observer, confirmed, budget)) return refuse(error);
+			Generation completed;
+			if (int error = holdRepairForCompletion(observer, admit, preserved, completed, budget)) return refuse(error);
+			if (int error = verifyHeldRepair(observer, admit, preserved)) return refuse(error);
+			if (int error = resumeLoader(observer, completed, budget)) return refuse(error);
+			resumed = completed;
+		}
 		if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
 		if (int error = writerStatus()) return refuse(error);
 		if (completion == OrdinaryCompletion::SuccessfulExit) {
-			// Confirm updated resumed to the last authenticated hold. Consume
+			// Use the last authenticated continuation. Consume
 			// the actual kernel exit before teardown can kill the child.
 			int status = 0;
 			if (int error = serviceStatus(observer.waitExit(budget, resumed, status))) return refuse(error);
@@ -1511,7 +1531,11 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 		return refuse(-EOPNOTSUPP);
 	if (!repair && mode != StandardMode::ObserveOnly && mode != StandardMode::PreserveExisting)
 		return refuse(-EOPNOTSUPP);
-	if (repair != bool(authority)) return refuse(-EINVAL);
+	const bool preserveHold = owned && escrow && _memoryLaunch->deliverInitialImage &&
+		mode == StandardMode::PreserveExisting;
+	if ((repair || preserveHold) != bool(authority)) return refuse(-EINVAL);
+	if (preserveHold && (!heldConfirmation || authority->_state != IssuedStandards::State::Empty))
+		return refuse(-EINVAL);
 	if (issueStreams && (!escrow || authority->_state != IssuedStandards::State::Empty))
 		return refuse(-EOPNOTSUPP);
 	if (!Protocol::validBinding(admit)) return refuse(-EINVAL);
@@ -1646,6 +1670,13 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 					if (repair) {
 						authority->_descriptions = std::move(issued);
 						authority->_confirmed = held;
+					} else if (preserveHold) {
+						// Keep the independent native Admit snapshot, never
+						// the returned rights or the later Confirm sample.
+						if (!previous) return -ESTALE;
+						authority->_expected = admit;
+						authority->_state = IssuedStandards::State::Preserved;
+						authority->_confirmed = held;
 					}
 					*heldConfirmation = held;
 					return 0;
@@ -1668,6 +1699,7 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 			} else {
 				for (size_t i = 0; i < admitted.slots.size(); ++i)
 					if (admitted.slots[i].present) mask |= uint32_t(1) << i;
+				if (preserveHold) authority->_preservedMask = mask;
 			}
 			SupervisorIssuedStandards::Frame request{};
 			std::array<FD, 3> rights;
@@ -1721,6 +1753,9 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 			}
 			StandardSample installed;
 			if (int error = respond(confirm, installed, &admitted)) return refuse(error);
+		}
+		if (preserveHold) {
+			authority->_descriptions = std::move(admitted.descriptions);
 		}
 		_detached.reset();
 		_last = admit;

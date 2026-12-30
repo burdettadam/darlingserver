@@ -106,6 +106,10 @@ int DarlingServer::Process::_execCompletionStatusLocked(ExecAttemptID attempt) c
 		if (!_tracerProcess.expired()) return -EPERM;
 		if (!prepared->supervisor || !prepared->supervisor->matches(_execPidfd, eternalID(), attempt))
 			return -ESTALE;
+	} else if (managed && _replacementImageMemoryCapture && _replacementImageMemoryCapture->holdsCompletion()) {
+		if (plan.policy != dtape_exec_credential_policy_ordinary || !prepared->supervisor ||
+			!prepared->supervisor->gate.requiresRepairStop ||
+			!prepared->supervisor->matches(_execPidfd, eternalID(), attempt)) return -ESTALE;
 	} else if (prepared->supervisor) return -ESTALE;
 
 	if (!managed) {

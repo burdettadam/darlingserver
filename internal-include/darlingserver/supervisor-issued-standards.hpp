@@ -62,6 +62,16 @@ struct SupervisorIssuedStandards {
         accepted.format = htole32(11);
         return 0;
     }
+    // A preserved table never uses the repair tuple, even with all slots open.
+    // Each side derives the mask from its own retained Admit table.
+    static int preservedStop(const SupervisorStandardProtocol::Binding& admit, uint32_t mask,
+            bool published, Frame& request, Frame& response) noexcept {
+        if (int error = encode(admit, dserver_exec_standard_plan_preserve, mask, request)) return error;
+        request.format = htole32(published ? 14 : 12);
+        response = request;
+        response.format = htole32(published ? 15 : 13);
+        return 0;
+    }
     static bool valid(const Frame& frame) noexcept {
         const SupervisorStandardProtocol::Binding admit{3,
             static_cast<int32_t>(le32toh(static_cast<uint32_t>(frame.nativeProcess))),

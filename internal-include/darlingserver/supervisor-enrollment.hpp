@@ -40,7 +40,7 @@ inline int awaitObserver(int control, const ucred& supervisor, int childLifetime
 		control, supervisor, &marker, sizeof(marker),
 		&response, sizeof(response), image ? 1 : 0, childLifetime, reply, started);
 	if (!outcome.succeeded()) return outcome.stop == NativeWorkStop::TimedOut ? -ETIMEDOUT : outcome.error;
-	if (response != supervisorObserverAttached) return -EPROTO;
+	if (response != (image ? supervisorObserverHeldCompletion : supervisorObserverAttached)) return -EPROTO;
 	if (image) *image = std::move(reply.first);
 	return 0;
 }

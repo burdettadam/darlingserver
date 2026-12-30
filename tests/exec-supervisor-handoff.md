@@ -312,6 +312,16 @@ checking aliases and sending the ACK. Confirm must match both Admit and the
 retained escrow. Existing two-right packet entry points remain limited to two;
 the explicit three-right helpers share the same ancillary-data cleanup.
 
+When the supervisor delivers the initial image, deploy both peers together.
+The release reply must carry `H` with the image. Sessions without image
+delivery keep `A`. The ordinary loader resumes after Confirm to request
+ExecComplete. The supervisor holds that continuation while the server
+applies the ordinary DTAPE plan. Frames 12/13 request and acknowledge
+the stop. Frames 14/15 confirm transaction completion and acknowledge it.
+Both peers bind the preserved slot mask and attempt independently. The
+supervisor compares against its own Admit descriptions before resuming.
+A mismatch retires the child. Repair frames cannot satisfy this exchange.
+
 This ordinary transport establishes issued-description identity. It does not
 authorize a privileged source, reset observers, or enable restricted admission.
 

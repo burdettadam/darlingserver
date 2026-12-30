@@ -364,7 +364,8 @@ public:
 		const std::array<std::shared_ptr<NativePipe>, 3> _pipes{};
 		Protocol::Binding _expected{};
 		NativeStandardSnapshot _descriptions;
-		enum class State { Empty, Pending, Taken, Discarded };
+		uint32_t _preservedMask = 0;
+		enum class State { Empty, Pending, Taken, Preserved, Discarded };
 		State _state = State::Empty;
 	public:
 		IssuedStandards() = default;

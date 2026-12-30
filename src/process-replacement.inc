@@ -133,7 +133,8 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 
 	// The legacy launcher owns launchd, not necessarily this descendant.
 	// Inspect only the kernel handle pinned by this Process at registration.
-	if (publication || (selection && selection->credentialPlan &&
+	const bool holdCompletion = selection && memoryCapture && memoryCapture->holdsCompletion();
+	if (publication || holdCompletion || (selection && selection->credentialPlan &&
 		selection->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id)) {
 		if (selection && memoryCapture && memoryCapture->standardPlanEscrowEnabled()) {
 			if (int error = ExecSupervisor::bindEscrow(_execPidfd, id(), processIdentity, attempt,
@@ -157,7 +158,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	if (_publishedExec) return -ESTALE;
 	restrictedReplacement = published || (selection && selection->credentialPlan &&
 		selection->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id);
-	if (restrictedReplacement != bool(observation) ||
+	if ((restrictedReplacement || holdCompletion) != bool(observation) ||
 		(observation && !observation->matches(_execPidfd, processIdentity, attempt))) return -ESTALE;
 	if (restrictedReplacement && !_tracerProcess.expired()) return -EPERM;
 	if (published) {
@@ -192,7 +193,7 @@ int DarlingServer::Process::beginExecReplacement(Architecture architecture, bool
 	_execPublication = publication;
 	_activeSelectedExec = std::move(_pendingSelectedExec);
 	_publishedExec = published;
-	if (restrictedReplacement) (published ? published : selection)->supervisor = std::move(observation);
+	if (observation) (published ? published : selection)->supervisor = std::move(observation);
 	_execReplacementReady = false;
 	_pendingExecAttempts.swap(retiredAttempts);
 	retiredMemory = std::move(_imageMemory);

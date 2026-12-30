@@ -2,6 +2,7 @@
 #define _DARLINGSERVER_RETAINED_IMAGE_MEMORY_HPP_
 
 #include <darlingserver/utility.hpp>
+#include <atomic>
 #include <darlingserver/capture-policy.hpp>
 #include <darlingserver/supervisor-memory-protocol.hpp>
 #include <darlingserver/retained-image-read-memory.hpp>
@@ -140,6 +141,8 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 	const bool _standardObservationEnabled;
 	const bool _standardDispositionEnabled;
 	const bool _standardPlanEscrowEnabled;
+	// Set once by the authenticated release exchange, before child entry.
+	std::atomic<bool> _holdCompletion{false};
 	uint64_t _processIdentity = 0;
 	RetainedImageMemory::CaptureState _capture;
 	struct StandardPhase {
@@ -178,6 +181,7 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 public:
 	bool standardObservationEnabled() const noexcept { return _standardObservationEnabled; }
 	bool standardDispositionEnabled() const noexcept { return _standardDispositionEnabled; }
+	bool holdsCompletion() const noexcept { return _holdCompletion.load(); }
 	bool standardPlanEscrowEnabled() const noexcept { return _standardPlanEscrowEnabled; }
 	// Selected by trusted startup, never by RPC. Retain this exact plan owner;
 	// its existing aliases are escrowed before the loader receives its reply.

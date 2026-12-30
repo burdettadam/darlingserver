@@ -16,6 +16,8 @@ inline constexpr uint8_t supervisorChildReleased = 'R';
 inline constexpr uint8_t supervisorChildWaiting = 'W';
 inline constexpr uint8_t supervisorChildWaitingForImage = 'I';
 inline constexpr uint8_t supervisorObserverAttached = 'A';
+// The delivered-image session also holds the loader through ExecComplete.
+inline constexpr uint8_t supervisorObserverHeldCompletion = 'H';
 // Reply only. A launcher cannot select this profile in the request.
 inline constexpr uint32_t supervisorEscrowReply = 5;
 

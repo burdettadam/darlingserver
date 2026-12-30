@@ -1078,6 +1078,7 @@ int StartupComposefsChild::allowReady(bool requireImage) {
 				_replacementImageMemoryCapture->_channel.fd())) { retire(); return error; }
 	}
 	if (requireImage && !initialImage) { retire(); return -ENODATA; }
+	if (initialImage) _replacementImageMemoryCapture->_holdCompletion.store(true);
 	const int descriptor = initialImage.fd();
 	const char marker = requireImage ? 'I' : '.';
 	int release;

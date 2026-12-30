@@ -470,8 +470,9 @@ NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope&
 	const auto budget = context.withDeadline(Clock::now() + captureTimeout);
 	std::unique_lock lock(_mutex, std::defer_lock);
 	if (auto outcome = budget.lock(lock); !outcome.succeeded()) return outcome;
-	if (!_standardPlanEscrowEnabled || !_standardDispositionEnabled || !plan ||
-		plan->mode() != ExecStandardPlan::Mode::RepairClosed) return {-EOPNOTSUPP};
+	if (!_standardPlanEscrowEnabled || !_standardDispositionEnabled || !plan) return {-EOPNOTSUPP};
+	const bool preserve = plan->mode() == ExecStandardPlan::Mode::PreserveExisting;
+	if (preserve ? !holdsCompletion() : plan->mode() != ExecStandardPlan::Mode::RepairClosed) return {-EOPNOTSUPP};
 	if (_capture.error) return {_capture.error};
 	if (_capture.channelError) return {_capture.channelError};
 	auto self = weak_from_this().lock();
@@ -490,7 +491,8 @@ NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope&
 	if (_issuedPhase.stop != (published ? IssuedPhase::Stop::Held : IssuedPhase::Stop::Ready))
 		return {-EALREADY};
 	SupervisorIssuedStandards::Frame request{}, expected{}, response{};
-	if (int error = published ? SupervisorIssuedStandards::publication(selected, request, expected) :
+	if (int error = preserve ? SupervisorIssuedStandards::preservedStop(selected, plan->openMask(), published, request, expected) :
+		published ? SupervisorIssuedStandards::publication(selected, request, expected) :
 		SupervisorIssuedStandards::completion(selected, request, expected)) return {error};
 	if (int error = image->supervisorStatus()) return {error};
 	if (int error = processLifetimeStatus(lifetime->fd(), MissingLifetime::InvalidDescriptor)) return {error};
