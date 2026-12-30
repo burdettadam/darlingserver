@@ -143,20 +143,17 @@ private:
         else { _untrackedCreation = true; issueKills(); }
     }
     int imageStatus(int expected, int directory = AT_FDCWD) const noexcept {
-        struct stat selected{}, actual{};
-        if (fstat(expected, &selected)) return -errno;
-        if (!S_ISREG(selected.st_mode)) return -EINVAL;
-        char path[64];
-        const char* name = "exe";
+        FD task;
         if (directory == AT_FDCWD) {
-            const int size = snprintf(path, sizeof(path), "/proc/%d/exe", _child.pid);
-            if (size < 0 || static_cast<size_t>(size) >= sizeof(path)) return -EOVERFLOW;
-            name = path;
+            int root = AT_FDCWD;
+            if (_captureIdentity && _captureIdentity->procRoot.fd() >= 0) {
+                root = _captureIdentity->procRoot.fd();
+                if (int error = validateProcRoot(root)) return error;
+            }
+            if (int error = NativeProc::openTask(_child.pid, root, task)) return error;
+            directory = task.fd();
         }
-        FD image(openat(directory, name, O_PATH | O_CLOEXEC));
-        if (image.fd() < 0) return -errno;
-        if (fstat(image.fd(), &actual)) return -errno;
-        if (selected.st_dev != actual.st_dev || selected.st_ino != actual.st_ino) return -ESTALE;
+        if (int error = NativeProc::matchExecutable(expected, directory)) return error;
         if (int error = processLifetimeStatus(_parent.fd())) return error;
         return processLifetimeStatus(_child.lifetime.fd());
     }
@@ -212,11 +209,8 @@ private:
         if (int error = NativeProc::readRecord(root >= 0 ? "self/status" : "/proc/self/status",
                 buffer, capacity, self, root >= 0 ? root : AT_FDCWD)) return error;
         if (int error = ExecNativeObservers::procNamespace(self, getpid())) return error;
-        char path[64];
-        const int size = snprintf(path, sizeof(path), root >= 0 ? "%d" : "/proc/%d", _child.pid);
-        if (size <= 0 || static_cast<size_t>(size) >= sizeof(path)) return -EOVERFLOW;
-        FD directory(openat(root >= 0 ? root : AT_FDCWD, path, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-        if (directory.fd() < 0) return -errno;
+        FD directory;
+        if (int error = NativeProc::openTask(_child.pid, root >= 0 ? root : AT_FDCWD, directory)) return error;
         if (int error = imageStatus(expectedImage, directory.fd())) return error;
         if (int error = captureIdentityStatus(directory.fd(), buffer, capacity)) return error;
         output = std::move(directory);

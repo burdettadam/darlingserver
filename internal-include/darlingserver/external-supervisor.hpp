@@ -25,7 +25,7 @@ struct SupervisorDescendants {
 	// not choose an installation, authorize a launcher or issue channels.
 	static int verifyLaunch(pid_t caller, int callerPin, int callerImage,
 		pid_t server, FD& launcherPin, pid_t child, FD& childPin, FD& serverImage,
-		const StartupWriterPin* writer = nullptr);
+		const StartupWriterPin* writer = nullptr, int imageRoot = AT_FDCWD);
 };
 
 // Construct only from the supervisor's independent, single-use launch record.

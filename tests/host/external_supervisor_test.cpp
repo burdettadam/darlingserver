@@ -358,6 +358,12 @@ static int listenerExchange(pid_t child) {
 
 static void observeDescendants() {
 	auto caller = pin(getpid()), image = serverImage();
+	FD root(open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC)), task;
+	check(root.fd() >= 0);
+	check(NativeProc::openTask(getpid(), image.fd(), task) == -ENOTDIR && task.fd() < 0);
+	check(!NativeProc::openTask(getpid(), root.fd(), task));
+	check(!NativeProc::matchExecutable(image.fd(), task.fd()));
+	check(NativeProc::matchExecutable(root.fd(), task.fd()) == -EINVAL);
 	SupervisorDescendants result;
 	auto observe = [&](int cli, int server) {
 		return SupervisorDescendants::observe(caller.fd(), getpid(), cli, server, result);

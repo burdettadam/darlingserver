@@ -18,13 +18,18 @@
 #include <darlingserver/supervisor-transport.hpp>
 
 namespace DarlingServer {
+static int selectedImageRoot(const std::optional<ExternalSupervisor::MemoryLaunch>& launch) noexcept {
+	return launch && launch->identity.procRoot.fd() >= 0 ? launch->identity.procRoot.fd() : AT_FDCWD;
+}
+
 int ExternalSupervisor::prepareLaunch(const decltype(SupervisorEnrollment::manifest)& verifiedManifest,
 	pid_t caller, int callerPin, int callerImage, ucred launcher, FD launcherPin,
 	pid_t child, FD childPin, FD serverImage, std::optional<ExternalSupervisor>& session,
 	FD initialLoader, std::optional<MemoryLaunch> memoryLaunch, std::optional<StartupWriterPin> writer) {
 	if (session) return -EBUSY;
 	if (int error = SupervisorDescendants::verifyLaunch(caller, callerPin, callerImage,
-		launcher.pid, launcherPin, child, childPin, serverImage, writer ? &*writer : nullptr)) return error;
+		launcher.pid, launcherPin, child, childPin, serverImage, writer ? &*writer : nullptr,
+		selectedImageRoot(memoryLaunch))) return error;
 
 	SupervisorEnrollment expected;
 	expected.nativeProcess = child;
@@ -152,17 +157,13 @@ int ExternalSupervisor::prepareMemoryObserver(std::unique_ptr<NativeExecGenerati
 // capture only the launcher must still match. These are rejection checks
 // only. A pidfd continues to refer to a task across exec.
 namespace {
-int checkImages(int image, std::initializer_list<pid_t> processes) {
-	struct stat expected{};
-	if (fstat(image, &expected)) return -errno;
-	if (!S_ISREG(expected.st_mode)) return -EINVAL;
+int checkImages(int image, std::initializer_list<pid_t> processes, int root = AT_FDCWD) {
+	if (root != AT_FDCWD)
+		if (int error = NativeExecGenerationObserver::validateProcRoot(root)) return error;
 	for (pid_t pid : processes) {
-		char path[64];
-		int size = std::snprintf(path, sizeof(path), "/proc/%d/exe", pid);
-		if (size <= 0 || static_cast<size_t>(size) >= sizeof(path)) return -EOVERFLOW;
-		struct stat current{};
-		if (stat(path, &current)) return -errno;
-		if (current.st_dev != expected.st_dev || current.st_ino != expected.st_ino) return -ESTALE;
+		FD task;
+		if (int error = NativeProc::openTask(pid, root, task)) return error;
+		if (int error = NativeProc::matchExecutable(image, task.fd())) return error;
 	}
 	return 0;
 }
@@ -186,21 +187,21 @@ int NativeChild::verifyOrdinaryImage(pid_t pid, FD& lifetime, int executable, ui
 }
 
 static int observeChain(int callerPin, pid_t caller, int callerImage, int serverImage,
-	SupervisorDescendants& output, const StartupWriterPin* writer) {
+	SupervisorDescendants& output, const StartupWriterPin* writer, int imageRoot) {
 	const pid_t sibling = writer ? writer->pid : -1;
 	if (output.serverPin.fd() >= 0 || output.childPin.fd() >= 0) return -EBUSY;
 	if (caller <= 1) return -EINVAL;
 	if (int error = ExecNativeObservers::inspect(callerPin, caller)) return error;
-	if (int error = checkImages(callerImage, {caller})) return error;
+	if (int error = checkImages(callerImage, {caller}, imageRoot)) return error;
 	SupervisorDescendants observed;
 	if (int error = pinChild(caller, observed.server, observed.serverPin)) return error;
 	if (int error = pinChild(observed.server, observed.child, observed.childPin, sibling)) return error;
-	if (int error = checkImages(serverImage, {observed.server, observed.child})) return error;
+	if (int error = checkImages(serverImage, {observed.server, observed.child}, imageRoot)) return error;
 	pid_t server, child;
 	if (int error = NativeProc::readChildren(caller, server)) return error;
 	if (int error = NativeProc::readChildren(observed.server, child, sibling)) return error;
 	if (server != observed.server || child != observed.child) return -ESTALE;
-	if (int error = checkImages(callerImage, {caller})) return error;
+	if (int error = checkImages(callerImage, {caller}, imageRoot)) return error;
 	if (int error = ExecNativeObservers::inspectLaunch(observed.serverPin.fd(), server,
 		observed.childPin.fd(), child)) return error;
 	if (int error = ExecNativeObservers::inspectLaunch(callerPin, caller, observed.serverPin.fd(), server)) return error;
@@ -211,11 +212,11 @@ static int observeChain(int callerPin, pid_t caller, int callerImage, int server
 
 int SupervisorDescendants::observe(int callerPin, pid_t caller, int callerImage, int serverImage,
 	SupervisorDescendants& output) {
-	return observeChain(callerPin, caller, callerImage, serverImage, output, nullptr);
+	return observeChain(callerPin, caller, callerImage, serverImage, output, nullptr, AT_FDCWD);
 }
 
 int SupervisorDescendants::verifyLaunch(pid_t caller, int callerPin, int callerImage,
-	pid_t server, FD& launcherPin, pid_t child, FD& childPin, FD& serverImage, const StartupWriterPin* writer) {
+	pid_t server, FD& launcherPin, pid_t child, FD& childPin, FD& serverImage, const StartupWriterPin* writer, int imageRoot) {
 	if (caller <= 1 || server <= 1 || child <= 1 ||
 		caller == server || caller == child || server == child ||
 		caller == getpid() || server == getpid() || child == getpid()) return -EINVAL;
@@ -232,9 +233,9 @@ int SupervisorDescendants::verifyLaunch(pid_t caller, int callerPin, int callerI
 	if (writer) {
 		if (int error = NativePidfd::checkDirectIdentity(writer->lifetime.fd(), server,
 				writer->pid, writer->ids.uid, writer->ids.gid)) return error;
-		if (int error = checkImages(serverImage.fd(), {writer->pid})) return error;
+		if (int error = checkImages(serverImage.fd(), {writer->pid}, imageRoot)) return error;
 	}
-	if (int error = observeChain(callerPin, caller, callerImage, serverImage.fd(), observed, writer))
+	if (int error = observeChain(callerPin, caller, callerImage, serverImage.fd(), observed, writer, imageRoot))
 		return error;
 	if (observed.server != server || observed.child != child) return -ESTALE;
 	if (int error = ExecNativeObservers::matchProcessPins(launcherPin.fd(), observed.serverPin.fd(), server))
@@ -249,16 +250,16 @@ int ExternalSupervisor::checkCaller() const {
 	if (!_caller) return 0;
 	if (int error = ExecNativeObservers::inspectLaunch(callerFd(), _caller->pid, _parent.fd(), _launcher.pid))
 		return error;
-	if (int error = checkImages(_caller->image.fd(), {_caller->pid})) return error;
+	if (int error = checkImages(_caller->image.fd(), {_caller->pid}, selectedImageRoot(_memoryLaunch))) return error;
 	return processLifetimeStatus(callerFd());
 }
 
 int ExternalSupervisor::checkServerImages() const {
 	if (_writer) {
 		if (int error = _writer->verify(_launcher, _expected.nativeProcess, _child.fd())) return error;
-		if (int error = checkImages(_serverImage.fd(), {_writer->pid})) return error;
+		if (int error = checkImages(_serverImage.fd(), {_writer->pid}, selectedImageRoot(_memoryLaunch))) return error;
 	}
-	return checkImages(_serverImage.fd(), {_launcher.pid, _expected.nativeProcess});
+	return checkImages(_serverImage.fd(), {_launcher.pid, _expected.nativeProcess}, selectedImageRoot(_memoryLaunch));
 }
 
 int ExternalSupervisor::status() const {
@@ -883,8 +884,8 @@ int ExternalSupervisor::receiveInitialRequest(SupervisorCaptureBinding& output,
 	if (!request.initialFor(_expected.nativeProcess)) return retire(-EPROTO);
 	// The child has already entered its loader. Only the launcher should
 	// still match the executable pinned before enrollment.
-	if (int error = checkImages(_serverImage.fd(), {_launcher.pid})) return retire(error);
-	if (int error = checkImages(_initialLoader.fd(), {_expected.nativeProcess})) return retire(error);
+	if (int error = checkImages(_serverImage.fd(), {_launcher.pid}, selectedImageRoot(_memoryLaunch))) return retire(error);
+	if (int error = checkImages(_initialLoader.fd(), {_expected.nativeProcess}, selectedImageRoot(_memoryLaunch))) return retire(error);
 	if (int error = evidence.recheck()) return retire(error);
 	if (int error = serviceStatus(budget.checkpoint())) return retire(error);
 	// The stop callback may outlive either peer. Sample both channels
@@ -928,7 +929,7 @@ int ExternalSupervisor::respondMemory(bool initial, NativeExecGenerationObserver
 		auto validate = [&]() -> int {
 			if (int error = serviceStatus(budget.checkpoint())) return error;
 			if (int error = memorySourceStatus()) return error;
-			if (int error = checkImages(_serverImage.fd(), {_launcher.pid})) return error;
+			if (int error = checkImages(_serverImage.fd(), {_launcher.pid}, selectedImageRoot(_memoryLaunch))) return error;
 			if (int error = ExecNativeObservers::Detail::inspectTask(_parent.fd(), _launcher.pid, 0,
 				ExecNativeObservers::ThreadPolicy::Server, &serverThreads)) return error;
 			if (int error = observer.validateHeldForLaunch(held, launch)) return error;
@@ -1015,7 +1016,7 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 		auto parentStatus = [&]() -> int {
 			if (!owned) return evidence.recheck();
 			if (int error = memorySourceStatus()) return error;
-			if (int error = checkImages(_serverImage.fd(), {_launcher.pid})) return error;
+			if (int error = checkImages(_serverImage.fd(), {_launcher.pid}, selectedImageRoot(_memoryLaunch))) return error;
 			return ExecNativeObservers::Detail::inspectTask(_parent.fd(), _launcher.pid, 0,
 				ExecNativeObservers::ThreadPolicy::Server, &serverThreads);
 		};
