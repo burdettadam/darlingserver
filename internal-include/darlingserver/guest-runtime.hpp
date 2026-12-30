@@ -8,6 +8,7 @@ namespace DarlingServer::SupervisorService {
 // reopen the installation and bind fresh listeners. Never carry an attempt
 // across instances or let a client choose a dispatch mode.
 class RuntimeIntake {
+	sigset_t callerMask{};
 public:
 	enum class Outcome { Stopped, Failed, Withdrawn, Unconfirmed, OrdinaryReady };
 	struct Result {
@@ -44,6 +45,9 @@ public:
 		int result = sd_event_new(&event);
 		if (result < 0) return result;
 		loop.reset(event);
+		// Snapshot the inherited mask before sd-event takes ownership of
+		// termination signals. Reuse it for every direct caller.
+		if (sigprocmask(SIG_BLOCK, nullptr, &callerMask)) return -errno;
 		result = sd_event_set_signal_exit(event, 1);
 		if (result < 0) return result;
 		intake.emplace(*owner);
@@ -80,8 +84,15 @@ protected:
 		if (!root) return withdrawAttempt(-errno);
 		FD user(openat(root.fd(), "self/ns/user", O_RDONLY | O_CLOEXEC));
 		if (!user) return withdrawAttempt(-errno);
+		// The single event thread keeps SIGCHLD blocked across retries.
+		// Only the released child restores the pre-service mask.
+		sigset_t childSignal;
+		sigemptyset(&childSignal);
+		sigaddset(&childSignal, SIGCHLD);
+		if (sigprocmask(SIG_BLOCK, &childSignal, nullptr)) return withdrawAttempt(-errno);
 		const pid_t pid = owner->createCaller({selected->launcherUid, selected->launcherGid,
 			expectedGroups, std::move(user), std::move(root)}, validate, delivery, false, {}, &watch);
+		if (!pid && sigprocmask(SIG_SETMASK, &callerMask, nullptr)) _exit(126);
 		return pid < 0 ? withdrawAttempt(pid) : pid;
 	} catch (const std::bad_alloc&) { return withdrawAttempt(-ENOMEM); }
 
