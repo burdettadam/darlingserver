@@ -39,7 +39,7 @@ struct Readiness {
 		return true;
 	}
 
-	bool publish(pid_t child, FD& lifetime, int executable, int serverImage, int control) {
+	bool publish(pid_t child, FD& lifetime, int executable, int serverImage, int loader, int control) {
 		pollfd wait[] = {{socket.fd(), POLLIN, 0}, {lifetime.fd(), POLLIN, 0},
 			{control, POLLIN | POLLRDHUP, 0}};
 		const auto start = NativeChild::milliseconds();
@@ -54,6 +54,7 @@ struct Readiness {
 		auto matches = [&] {
 			return !NativeChild::verifyOrdinaryImage(child, lifetime, executable, getuid(), getgid()) &&
 				!server.verify(child, serverImage, getuid(), getgid()) &&
+				!server.verifyRuntime(loader, getuid(), getgid()) &&
 				!NativeChild::verifyDirect(child, lifetime);
 		};
 		if (count != 1 || wait[0].revents != POLLIN ||
@@ -87,6 +88,9 @@ int run(char* const arguments[], Check check, int control = -1) {
 	FD server;
 	struct stat image{};
 	if (SupervisorRecord::pinServer(server, image) || (image.st_mode & (S_ISUID | S_ISGID))) return 2;
+	FD loader;
+	struct stat mldr{};
+	if (SupervisorRecord::pinInstalledLoader(loader, mldr)) return 2;
 	Readiness readiness;
 	if (!readiness.open()) return 3;
 	std::string home = "HOME=" + state, prefix = "DPREFIX=" + state + "/prefix";
@@ -108,7 +112,7 @@ int run(char* const arguments[], Check check, int control = -1) {
 		if (control >= 0 && poll(&stop, 1, 0) != 0) return -ECANCELED;
 		return NativeChild::verifyDirect(child, lifetime);
 	});
-	if (!error && readiness.publish(child, lifetime, executable.fd(), server.fd(), control)) {
+	if (!error && readiness.publish(child, lifetime, executable.fd(), server.fd(), loader.fd(), control)) {
 		if (control < 0) return exited(child, lifetime.fd()) ? 0 : 7;
 		// The connection owns this invocation only. A disconnect never
 		// targets another unit, even if the manager has started a retry.

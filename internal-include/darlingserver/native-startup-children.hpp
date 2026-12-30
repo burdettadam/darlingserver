@@ -34,13 +34,19 @@ inline int readChildren(pid_t parent, pid_t& child, pid_t sibling = -1) noexcept
 	return 0;
 }
 
-// Linux lists direct children per thread. Only use this on the waiting
-// single-threaded launch path. Recheck both edges after pinning the tasks.
-inline int openChild(pid_t parent, pid_t& child, FD& pin, pid_t sibling = -1) {
+// Only children of the thread-group leader are visible here. This is
+// sufficient to locate the ordinary init forked by the server main thread.
+// It says nothing about children of other threads. Recheck after pinning.
+inline int openLeaderChild(pid_t parent, pid_t& child, FD& pin, pid_t sibling = -1) {
 	if (pin.fd() >= 0) return -EBUSY;
 	if (int error = NativeProc::readChildren(parent, child, sibling)) return error;
 	pin = FD(syscall(SYS_pidfd_open, child, 0));
 	if (pin.fd() < 0) return -errno;
 	return moveAboveStdio(pin);
+}
+
+// For the single-threaded startup path the leader is the only parent.
+inline int openChild(pid_t parent, pid_t& child, FD& pin, pid_t sibling = -1) {
+	return openLeaderChild(parent, child, pin, sibling);
 }
 }

@@ -25,10 +25,7 @@ int loadExecutables(FD& caller, FD& server, FD& loader) {
 	if (int error = pinServer(server, daemon)) return error;
 	// Match Config::defaultMldrPath() for the installed server. The binfmt
 	// copy in bin/mldr has the same bytes but a different executable inode.
-	if (int error = openRecord({"usr", "libexec", "darling", "usr", "libexec", "darling"},
-		"mldr", loader, mldr, RecordUse::Loader))
-		return error;
-	if (mldr.st_mode & (S_ISUID | S_ISGID)) return -EPERM;
+	if (int error = pinInstalledLoader(loader, mldr)) return error;
 	auto same = [](const struct stat& a, const struct stat& b) {
 		return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 	};

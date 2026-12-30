@@ -51,6 +51,14 @@ inline int openRecord(std::initializer_list<const char*> parents, const char* le
 	return 0;
 }
 
+inline int pinInstalledLoader(FD& loader, struct stat& mldr) {
+	if (int error = openRecord({"usr", "libexec", "darling", "usr", "libexec", "darling"},
+		"mldr", loader, mldr, RecordUse::Loader))
+		return error;
+	if (mldr.st_mode & (S_ISUID | S_ISGID)) return -EPERM;
+	return 0;
+}
+
 inline int pinServer(FD& file, struct stat& info) {
 	return openRecord({"usr", "bin"}, "darlingserver", file, info, RecordUse::Executable);
 }

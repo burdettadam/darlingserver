@@ -3,6 +3,7 @@
 #include <darlingserver/supervisor-enrollment.hpp>
 #include <darlingserver/external-supervisor.hpp>
 #include <darlingserver/native-child-gate.hpp>
+#include <darlingserver/native-pidfd.hpp>
 #include <darlingserver/exec-native-observers.hpp>
 #include <cstdlib>
 #include <cstring>
@@ -357,7 +358,7 @@ static int listenerExchange(pid_t child) {
 	return 0;
 }
 
-static void observeDescendants() {
+static void observeDescendants(bool runtime) {
 	auto caller = pin(getpid()), image = serverImage();
 	FD root(open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC)), task;
 	check(root.fd() >= 0);
@@ -375,6 +376,7 @@ static void observeDescendants() {
 	check(!writer.separateFrom(60000, 1000) && !writer.separateFrom(1000, 60000));
 	check(writer.inGroups({1000, 60000, 61000}));
 	NativeChild::OrdinaryServer ordinary;
+	check(ordinary.verifyRuntime(image.fd(), getuid(), getgid()) == -ENODATA);
 	check(ordinary.verify(getpid(), image.fd(), getuid(), getgid()) == -ECHILD);
 	int ready[2], stop[2];
 	check(!pipe2(ready, O_CLOEXEC) && !pipe2(stop, O_CLOEXEC));
@@ -408,29 +410,45 @@ static void observeDescendants() {
 	check(ordinary.verify(getpid(), image.fd(), getuid(), getgid()) == -EPROTO);
 	reap(sibling);
 	check(result.serverPin.fd() < 0 && result.childPin.fd() < 0);
+	if (runtime) {
+		check(!ordinary.verify(getpid(), image.fd(), getuid(), getgid()));
+		check(ordinary.verifyRuntime(wrong.fd(), getuid(), getgid()) == -ESTALE);
+		check(!ordinary.verifyRuntime(image.fd(), getuid(), getgid()));
+	}
 	check(!observe(image.fd(), image.fd()));
 	check(result.server == server && result.child == child);
 	check(!ExecNativeObservers::matchProcessPins(result.childPin.fd(), pin(child).fd(), child));
 	check(observe(image.fd(), image.fd()) == -EBUSY);
 	close(stop[1]);
 	reap(server);
+	if (runtime) check(ordinary.verifyRuntime(image.fd(), getuid(), getgid()) == -ESRCH);
 	check(processLifetimeStatus(result.serverPin.fd()) == -ESRCH);
 	check(processLifetimeStatus(result.childPin.fd()) == -ESRCH);
 }
 
 int main(int argc, char** argv) {
-	check(argc == 1 || (argc == 2 && !std::strcmp(argv[1], "--listener")));
+	const bool runtime = argc == 2 && !std::strcmp(argv[1], "--runtime");
+	check(argc == 1 || runtime || (argc == 2 && !std::strcmp(argv[1], "--listener")));
 	alarm(15);
-	if (argc == 1) {
+	if (runtime) {
+		// The ordinary worker needs kernel credential snapshots from pidfds.
+		if (!getuid() || !getgid()) return 77;
+		auto self = pin(getpid());
+		int error = NativePidfd::checkDirectIdentity(self.fd(), getppid(), getpid(), getuid(), getgid());
+		if (error == -ENOTTY) return 77;
+		check(!error);
+	}
+	if (argc == 1 || runtime) {
 		// The test runner itself may be PID 1 or have unrelated children.
 		auto fixture = fork();
 		check(fixture >= 0);
 		if (!fixture) {
 			alarm(10);
-			observeDescendants();
+			observeDescendants(runtime);
 			_exit(0);
 		}
 		reap(fixture);
+		if (runtime) return 0;
 	}
 	// Reserve standard slots before allocating any fixture descriptors.
 	for (int fd : {0, 1, 2})

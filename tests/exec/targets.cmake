@@ -78,10 +78,11 @@ exec_component(credentials exec_credential_commit exec_backend)
 # Optional kernel capabilities are separate from the mandatory unit tests.
 target_link_options(dserver_external_supervisor_test PRIVATE -Wl,--wrap=accept4,--wrap=recvmsg)
 target_link_options(dserver_supervisor_session_test PRIVATE -Wl,--wrap=sendmsg)
+add_test(NAME darlingserver_exec_runtime COMMAND dserver_external_supervisor_test --runtime)
 add_test(NAME darlingserver_exec_listener COMMAND dserver_external_supervisor_test --listener)
 add_test(NAME darlingserver_exec_traced COMMAND dserver_exec_supervisor_test --traced)
 add_test(NAME darlingserver_native_exec_capture COMMAND dserver_native_exec_generation_test --capture)
-set_tests_properties(darlingserver_exec_listener darlingserver_exec_traced darlingserver_native_exec_capture
+set_tests_properties(darlingserver_exec_runtime darlingserver_exec_listener darlingserver_exec_traced darlingserver_native_exec_capture
 	PROPERTIES SKIP_RETURN_CODE 77 LABELS "exec-native" TIMEOUT 20)
 if (PROJECT_NAME STREQUAL "DarlingExecComponents")
 	add_custom_target(check-native

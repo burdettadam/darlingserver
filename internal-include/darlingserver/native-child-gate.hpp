@@ -33,14 +33,21 @@ inline int verifyDirect(pid_t pid, FD& lifetime) {
 // Readiness alone is not an image check or a source of identity.
 int verifyOrdinaryImage(pid_t pid, FD& lifetime, int executable, uid_t uid, gid_t gid);
 
-// Only the foreground CLI is single-threaded. Its running server can
-// already have worker threads and must retain its identity across READY.
+// Pin both the server and its main thread's init across READY. The
+// loader identifies the native executable only, never a Darwin image.
 class OrdinaryServer {
-	FD lifetime;
-	pid_t pid = -1;
+	struct Task {
+		FD lifetime;
+		pid_t pid = -1;
+		int verify(pid_t parent, int executable, uid_t uid, gid_t gid);
+	};
+	Task server, init;
 public:
-	int verify(pid_t cli, int executable, uid_t uid, gid_t gid);
-	int pin() const { return lifetime.fd(); }
+	int verify(pid_t cli, int executable, uid_t uid, gid_t gid) {
+		return server.verify(cli, executable, uid, gid);
+	}
+	int verifyRuntime(int loader, uid_t uid, gid_t gid);
+	int pin() const { return server.lifetime.fd(); }
 };
 
 // Single-threaded native parent. The owner retains the creation pidfd

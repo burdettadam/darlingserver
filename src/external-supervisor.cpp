@@ -174,17 +174,24 @@ int pinChild(pid_t parent, pid_t& child, FD& pin, pid_t sibling = -1) {
 }
 }
 
-int NativeChild::OrdinaryServer::verify(pid_t cli, int executable, uid_t uid, gid_t gid) {
+int NativeChild::OrdinaryServer::Task::verify(pid_t parent, int executable, uid_t uid, gid_t gid) {
 	if (!lifetime) {
-		if (int error = NativeProc::openChild(cli, pid, lifetime)) return error;
+		if (int error = NativeProc::openLeaderChild(parent, pid, lifetime)) return error;
 	}
-	if (int error = NativePidfd::checkDirectIdentity(lifetime.fd(), cli, pid, uid, gid)) return error;
+	if (int error = NativePidfd::checkDirectIdentity(lifetime.fd(), parent, pid, uid, gid)) return error;
 	if (int error = checkImages(executable, {pid})) return error;
 	pid_t current;
-	if (int error = NativeProc::readChildren(cli, current)) return error;
+	if (int error = NativeProc::readChildren(parent, current)) return error;
 	if (current != pid) return -ESTALE;
-	if (int error = NativePidfd::checkDirectIdentity(lifetime.fd(), cli, pid, uid, gid)) return error;
+	if (int error = NativePidfd::checkDirectIdentity(lifetime.fd(), parent, pid, uid, gid)) return error;
 	return processLifetimeStatus(lifetime.fd());
+}
+
+int NativeChild::OrdinaryServer::verifyRuntime(int loader, uid_t uid, gid_t gid) {
+	if (!server.lifetime) return -ENODATA;
+	if (int error = processLifetimeStatus(server.lifetime.fd())) return error;
+	if (int error = init.verify(server.pid, loader, uid, gid)) return error;
+	return ExecNativeObservers::inspectRuntime(server.lifetime.fd(), server.pid, init.lifetime.fd(), init.pid);
 }
 
 int NativeChild::verifyOrdinaryImage(pid_t pid, FD& lifetime, int executable, uid_t uid, gid_t gid) {
