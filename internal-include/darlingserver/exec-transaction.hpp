@@ -4,6 +4,7 @@
 #include <darlingserver/exec-credential-commit.hpp>
 #include <darlingserver/exec-publication.hpp>
 #include <darlingserver/native-work.hpp>
+#include <darlingserver/process-lifetime.hpp>
 #include <memory>
 #include <type_traits>
 
@@ -24,7 +25,9 @@ class ExecTransaction final {
 	decltype(Selection::executable) _executable;
 	decltype(Selection::image) _image;
 	std::shared_ptr<const ExecPublication> _publication;
-	bool _verified = false, _holdingRepair = false;
+	bool _verified = false;
+	// Borrowed only while RepairScope owns the exact stop exchange.
+	int _heldChannel = -1;
 	ExecCredentialCommit _credentials;
 	std::shared_ptr<const BlockingCancellationDomain> _imageLifetime;
 	ExecActivation _activation;
@@ -111,14 +114,15 @@ public:
 		if (_route != Route::Selected || !_supervisor || !_plan || !_confirmation ||
 			!_credentials.ready() || needsVerification()) return {-ESTALE};
 		static_assert(std::is_same_v<Capture, ReplacementImageMemoryCapture>);
-		if (_holdingRepair || !_supervisor->matchesEscrow(capture, admit, lifetime) ||
+		if (_heldChannel >= 0 || !_supervisor->matchesEscrow(capture, admit, lifetime) ||
 			!sameOwner(_confirmation->plan, _plan) || !sameOwner(_confirmation->lifetime, lifetime)) return {-ESTALE};
 		typename Capture::RepairScope scope;
 		auto held = capture.exchangeRepairStop(scope, false, context, admit, image, lifetime, _plan, _confirmation->supervisor);
 		if (!held.succeeded()) return held;
 		{
-			struct Reset { bool& held; ~Reset() { held = false; } } reset{_holdingRepair};
-			_holdingRepair = true;
+			if (int error = SupervisorTransport::channelShutdownStatus(scope.channel.fd())) return {error};
+			struct Reset { int& channel; ~Reset() { channel = -1; } } reset{_heldChannel};
+			_heldChannel = scope.channel.fd();
 			if (int error = publish()) return {error};
 		}
 		if (!_credentials.finished()) return {-EPROTO};
@@ -139,14 +143,18 @@ public:
 		if (_route == Route::Unbound || !_credentials.ready() || needsVerification()) return -ESTALE;
 		if (_route == Route::Ordinary) return _credentials.ordinary(task, retire);
 		if (!hasVerifiedOwners()) return -ESTALE;
-		if (_supervisor && _supervisor->gate.requiresRepairStop && !_holdingRepair) return -EPERM;
+		if (_supervisor && _supervisor->gate.requiresRepairStop && _heldChannel < 0) return -EPERM;
 		return _credentials.selected(task, _credentialPlan, [&] {
 			if (int error = validate()) return error;
 			if ((_publication || _supervisor) && (!_plan || !_confirmation || !_supervisor))
 				return -EOPNOTSUPP;
 			// Process checks receipt liveness. Require that exact Confirm
 			// owner, plan and paused attempt after the validation callback.
-			return hasVerifiedOwners() ? 0 : -ESTALE;
+			if (!hasVerifiedOwners()) return -ESTALE;
+			// The service can cancel its stop while its pidfd remains live.
+			// Recheck under the task lock, without consuming a packet. After
+			// mutation publication must finish even if the final ACK is lost.
+			return _heldChannel < 0 ? 0 : SupervisorTransport::channelShutdownStatus(_heldChannel);
 		}, [&] {
 			if (_supervisor) _activation.committed();
 			retire();
