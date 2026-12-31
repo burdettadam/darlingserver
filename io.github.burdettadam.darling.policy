@@ -10,4 +10,13 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
+  <action id="io.github.burdettadam.darling.prepare-restricted">
+    <description>Prepare the selected restricted Darling guest command</description>
+    <message>Restricted guest command preparation requires an explicit host policy</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>no</allow_active>
+    </defaults>
+  </action>
 </policyconfig>

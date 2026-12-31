@@ -12,7 +12,7 @@ using Reply = std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)>;
 inline constexpr auto window = std::chrono::seconds(3);
 enum class Interaction { None, UserRequested };
 inline constexpr auto authenticationWindow = SupervisorTransport::RequestLifetime::authenticationWindow;
-// A dedicated bus connection carries exactly one check.
+// Only the start challenge on the dedicated request bus needs cancellation.
 inline constexpr char cancellationId[] = "darling-start";
 
 // Keep the reply alive until the owning thread has rechecked cancellation.

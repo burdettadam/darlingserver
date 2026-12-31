@@ -155,9 +155,12 @@ Never use this policy with the installed service.
 
 ## Installed set-ID command selection
 
-For an installed private command, the supervisor includes the following
-details in the existing start action. An administrator can use
-`action.lookup()` to refuse a different selection before any launch.
+The installed supervisor requires two independent policy decisions for a
+fixed set-ID command. First it checks
+`io.github.burdettadam.darling.prepare-restricted` without interaction.
+The installed defaults deny this action for all subjects. Only an explicit
+approval allows the normal `io.github.burdettadam.darling.start` check
+for the same retained requester. Both actions carry the same details.
 
 * `darling.command_line` identifies the fixed guest executable and arguments.
 * `darling.generation` identifies the selected generation.
@@ -176,11 +179,12 @@ control. This option requires restricted preparation and grants no access.
 The detached standard streams cannot supply a PAM conversation.
 
 In a disposable VM, derive expected values independently from the installed
-selection, guest declarations and executable bytes. Return `polkit.Result.NO`
-on a missing or mismatched field. On a match fall through to normal policy
-and require the existing administrator challenge. Repeat with a different
-expected digest and require explicit denial before prefix creation. Ordinary
-launches omit these details. Stock policy does not require a digest match.
+selection, guest declarations and executable bytes. First require default
+denial before prefix creation. A VM-only rule may approve preparation only
+for the active local fixture user and the exact eight fields. Reject missing
+or mismatched fields. Leave the start policy unchanged and require the
+existing administrator challenge. Repeat with a different expected digest
+and require denial. Ordinary commands use only start and omit the fields.
 Host startup approval never substitutes for guest PAM or DTAPE authorization.
 
 ## Interactive preparation in an isolated VM

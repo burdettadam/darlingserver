@@ -15,6 +15,9 @@ class StartWatch final {
 	SupervisorPolicy::Reply reply{nullptr, sd_bus_message_unref};
 	RequestWatch watch;
 	bool dispatched = false;
+	// The restricted policy is noninteractive. Only the existing start
+	// action may authenticate or advance an intent into dispatch.
+	bool checkingRestriction = false;
 	const SupervisorPolicy::Interaction interaction;
 	bool interactive() const { return interaction == SupervisorPolicy::Interaction::UserRequested; }
 	FD listener;
@@ -26,8 +29,9 @@ class StartWatch final {
 
 	void finish() {
 		watch.reset();
-		const bool cancelCheck = interactive() && pending && bus &&
+		const bool cancelCheck = !checkingRestriction && interactive() && pending && bus &&
 			(!reply || sd_bus_message_get_errno(reply.get()));
+		checkingRestriction = false;
 		pending = sd_bus_slot_unref(pending);
 		reply.reset();
 		if (cancelCheck) {
@@ -44,6 +48,12 @@ class StartWatch final {
 			bus = sd_bus_close_unref(bus);
 		}
 		intent.discard();
+	}
+
+	int submitStart() {
+		return SupervisorPolicy::submit(bus, intent.request(), *selected,
+			"io.github.burdettadam.darling.start", SupervisorPolicy::receive, &reply, &pending,
+			interaction, intent.installation());
 	}
 
 	static void cancel(void* data) {
@@ -67,8 +77,15 @@ class StartWatch final {
 				sd_bus_message_exit_container(message) >= 0 &&
 				watch.live(selected->launcherUid, selected->launcherGid)) {
 			if (!allowed) {
-				const char refusal = challenge ? Request::startChallenge : Request::startDenied;
+				const char refusal = challenge && !checkingRestriction ? Request::startChallenge : Request::startDenied;
 				(void)send(intent.request().channel(), &refusal, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+			} else if (!challenge && checkingRestriction) {
+				// Keep the same intent, requester pidfd, bus and deadline. A
+				// separate affirmative start reply is still mandatory.
+				pending = sd_bus_slot_unref(pending);
+				reply.reset();
+				checkingRestriction = false;
+				if (submitStart() >= 0) return false;
 			} else if (!challenge) {
 				auto origin = intent.request().retainedAt();
 				if (interactive()) {
@@ -91,11 +108,19 @@ class StartWatch final {
 			return result;
 		if (!self.watch.live(self.selected->launcherUid, self.selected->launcherGid) ||
 				sd_bus_open_system(&self.bus) < 0 ||
-				sd_bus_attach_event(self.bus, sd_event_source_get_event(self.incoming), 0) < 0 ||
-				SupervisorPolicy::submit(self.bus, self.intent.request(), *self.selected,
-					"io.github.burdettadam.darling.start", SupervisorPolicy::receive, &self.reply, &self.pending,
-					self.interaction, self.intent.installation()) < 0)
+				sd_bus_attach_event(self.bus, sd_event_source_get_event(self.incoming), 0) < 0)
 			return -EIO;
+		const auto* installed = self.intent.installation();
+		self.checkingRestriction = installed && installed->privateCommand.has_value();
+		if (self.checkingRestriction) {
+			if (!self.interactive()) return -EPERM;
+			const auto timeout = std::chrono::duration_cast<std::chrono::microseconds>(SupervisorPolicy::window);
+			if (sd_bus_set_method_call_timeout(self.bus, timeout.count()) < 0 ||
+					SupervisorPolicy::submit(self.bus, self.intent.request(), *self.selected,
+						"io.github.burdettadam.darling.prepare-restricted", SupervisorPolicy::receive,
+						&self.reply, &self.pending, SupervisorPolicy::Interaction::None, installed) < 0)
+				return -EIO;
+		} else if (self.submitStart() < 0) return -EIO;
 		return self.interactive() ? self.watch.awaitAuthentication(SupervisorPolicy::authenticationWindow) : 0;
 	}
 
