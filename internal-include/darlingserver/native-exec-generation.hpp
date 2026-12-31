@@ -2,6 +2,7 @@
 #pragma once
 #include <darlingserver/exec-native-observers.hpp>
 #include <darlingserver/native-private-fd.hpp>
+#include <darlingserver/native-fork-entry.hpp>
 #include <darlingserver/native-work.hpp>
 #include <darlingserver/native-image-memory.hpp>
 #include <darlingserver/native-process-identity.hpp>
@@ -382,6 +383,65 @@ public:
         if (int error = profileStatus(expectedImage)) return fail({error});
         if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
         return {};
+    }
+    // Inspect creation flags before allowing the native syscall, using the
+    // same owner and stops as exec observation. Call only after independently
+    // authorizing the pending reservation. No child continuation is issued.
+    NativeWorkOutcome holdForkSyscall(const NativeWorkContext& context, const Generation& held,
+            int expectedImage) {
+        if (!ownerThread()) return {-EPERM};
+        if (!_attached || _retired) return {-EPIPE};
+        if (_offspring) return {-EBUSY};
+        if (!heldGeneration(held)) return {-ESTALE};
+        const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
+        for (unsigned stops = 0; stops < 256; ++stops) {
+            if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
+            if (int error = profileStatus(expectedImage)) return fail({error});
+            if (ptrace(PTRACE_SYSCALL, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
+            _held = _stopped = false;
+            _lastResumed = _holdVersion;
+            int status = 0;
+            if (auto error = nextEvent(budget, status); !error.succeeded()) return fail(error);
+            if (WIFEXITED(status) || WIFSIGNALED(status)) {
+                _child.terminal = true;
+                return fail({-ESRCH});
+            }
+            _stopped = WIFSTOPPED(status);
+            const auto event = static_cast<unsigned>(status) >> 16;
+            if (int error = recordCreation(event)) return fail({error});
+            if (!_stopped || event || WSTOPSIG(status) != (SIGTRAP | 0x80)) return fail({-EPROTO});
+            __ptrace_syscall_info info{};
+            const long count = ptrace(PTRACE_GET_SYSCALL_INFO, _child.pid, sizeof(info), &info);
+            if (count < 0) return fail({-errno});
+            if (count < 8) return fail({-EPROTO});
+            if (info.op == PTRACE_SYSCALL_INFO_EXIT) continue;
+            if (info.op != PTRACE_SYSCALL_INFO_ENTRY ||
+                    count < static_cast<long>(offsetof(__ptrace_syscall_info, entry.args) + sizeof(info.entry.args)))
+                return fail({-EPROTO});
+            if (!NativeForkEntry::nativeEntry(info)) return fail({-EOPNOTSUPP});
+            bool creation = info.entry.nr == SYS_clone;
+#ifdef SYS_fork
+            creation = creation || info.entry.nr == SYS_fork;
+#endif
+#ifdef SYS_vfork
+            creation = creation || info.entry.nr == SYS_vfork;
+#endif
+#ifdef SYS_clone3
+            creation = creation || info.entry.nr == SYS_clone3;
+#endif
+            if (!creation) continue;
+            if (!NativeForkEntry::matches(info)) return fail({-EOPNOTSUPP});
+            if (int error = profileStatus(expectedImage)) return fail({error});
+            if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
+            // A failed creation must stop at its syscall exit. It cannot be
+            // confused with a later fork from the same executable.
+            if (ptrace(PTRACE_SYSCALL, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
+            _stopped = false;
+            if (auto result = awaitStoppedFork(budget); !result.succeeded()) return result;
+            if (int error = profileStatus(expectedImage)) return fail({error});
+            return {};
+        }
+        return fail({-E2BIG});
     }
     // Compare retained kernel pidfds while both tasks are stopped. Numeric
     // PIDs and descriptor possession alone never establish a birth relationship.

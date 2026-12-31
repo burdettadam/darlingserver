@@ -1,14 +1,13 @@
 #include <darlingserver/native-fork-birth.hpp>
+#include <darlingserver/native-fork-entry.hpp>
 #include <darlingserver/process-lifetime.hpp>
 #include <darlingserver/ordinary-fork.hpp>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <fcntl.h>
-#include <linux/audit.h>
 #include <poll.h>
 #include <set>
-#include <sched.h>
 #include <system_error>
 #include <signal.h>
 #include <sys/ptrace.h>
@@ -26,26 +25,6 @@ std::set<pid_t> tracing;
 
 bool live(int fd) {
 	return fd >= 0 && processLifetimeStatus(fd) == 0;
-}
-
-bool creation(const __ptrace_syscall_info& info) {
-#if defined(__x86_64__)
-	if (info.arch != AUDIT_ARCH_X86_64) return false;
-#elif defined(__aarch64__)
-	if (info.arch != AUDIT_ARCH_AARCH64) return false;
-#else
-	return false;
-#endif
-	switch (info.entry.nr) {
-#ifdef SYS_fork
-		case SYS_fork: return true;
-#endif
-		// Only Linux libc fork's optional child TID updates are in scope.
-		// clone3's pointer-backed flags cannot be verified at this stop.
-		case SYS_clone:
-			return (info.entry.args[0] & ~uint64_t(CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)) == SIGCHLD;
-		default: return false;
-	}
 }
 
 // Only this operation's dedicated native thread calls waitpid. __WNOTHREAD
@@ -276,7 +255,7 @@ int NativeForkBirth::observe() noexcept {
 			if (info.op == PTRACE_SYSCALL_INFO_ENTRY) {
 				if (size_t(len) < offsetof(__ptrace_syscall_info, entry.args) + sizeof(info.entry.args[0]))
 					return cleanup(-EPROTO);
-				entry = creation(info);
+				entry = NativeForkEntry::matches(info);
 			} else if (info.op == PTRACE_SYSCALL_INFO_EXIT) entry = false;
 			else return cleanup(-EPROTO);
 		} else if (event || !pending) return cleanup(-EPROTO);

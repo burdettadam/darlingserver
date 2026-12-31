@@ -139,6 +139,12 @@ int main(int argc, char** argv) {
             assert(fork() == -1 && errno == EAGAIN);
             return 0;
         }
+        if (!strcmp(argv[1], "--fork-refuse")) {
+            const struct rlimit tasks{0, 0};
+            assert(!setrlimit(RLIMIT_NPROC, &tasks));
+            assert(fork() == -1 && errno == EAGAIN);
+            _exit(0);
+        }
         if (!strcmp(argv[1], "--fork")) {
             pid_t child = fork();
             assert(child >= 0);
@@ -349,12 +355,23 @@ int main(int argc, char** argv) {
         assert(observer->retire().succeeded());
     }
     {
+        Child child("--fork-refuse"); auto observer = observe(child); child.go();
+        Observer::Generation held;
+        assert(observer->waitExec({}, executable.fd(), held).succeeded());
+        assert(observer->holdForkSyscall({}, held, executable.fd()).error == -EPROTO);
+        assert(observer->retire().succeeded());
+    }
+    for (bool syscallEntry : {false, true}) {
         Child child("--fork"); auto observer = observe(child); child.go();
         Observer::Generation generation;
         assert(observer->waitExec({}, executable.fd(), generation).succeeded());
         assert(observer->holdFork({}, generation, executable.fd()).error == -EBUSY);
-        assert(!observer->resume(generation));
-        assert(observer->holdFork({}, generation, executable.fd()).succeeded());
+        if (syscallEntry) {
+            assert(observer->holdForkSyscall({}, generation, executable.fd()).succeeded());
+        } else {
+            assert(!observer->resume(generation));
+            assert(observer->holdFork({}, generation, executable.fd()).succeeded());
+        }
         char path[96];
         assert(snprintf(path, sizeof(path), "/proc/%d/task/%d/children", child.pid, child.pid) > 0);
         FILE* children = fopen(path, "r"); assert(children);
