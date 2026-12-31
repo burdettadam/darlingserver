@@ -145,6 +145,10 @@ public:
 			Request retained;
 			Clock::time_point deadline{};
 			friend class SupervisorEvent::StartWatch;
+			const SupervisorStandardProtocol::Command* installedCommand() const noexcept {
+				const auto& installed = owner._selection;
+				return installed && installed->privateCommand ? &*installed->privateCommand : nullptr;
+			}
 			// Only the live policy reply for this retained intent can start
 			// an installed observed launch. No caller-supplied authorization bit.
 			int beginAuthorized(Clock::time_point dispatchLimit);

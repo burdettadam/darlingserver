@@ -93,7 +93,8 @@ class StartWatch final {
 				sd_bus_open_system(&self.bus) < 0 ||
 				sd_bus_attach_event(self.bus, sd_event_source_get_event(self.incoming), 0) < 0 ||
 				SupervisorPolicy::submit(self.bus, self.intent.request(), *self.selected,
-					"io.github.burdettadam.darling.start", SupervisorPolicy::receive, &self.reply, &self.pending, self.interaction) < 0)
+					"io.github.burdettadam.darling.start", SupervisorPolicy::receive, &self.reply, &self.pending,
+					self.interaction, self.intent.installedCommand()) < 0)
 			return -EIO;
 		return self.interactive() ? self.watch.awaitAuthentication(SupervisorPolicy::authenticationWindow) : 0;
 	}

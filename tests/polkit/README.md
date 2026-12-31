@@ -153,6 +153,25 @@ and reap the child. The client receives only the pending marker on the third
 request, with no descriptors. This does not qualify guest credentials.
 Never use this policy with the installed service.
 
+## Installed set-ID command selection
+
+For an installed private command, the supervisor includes the following
+details in the existing start action. An administrator can use
+`action.lookup()` to refuse a different selection before any launch.
+
+* `darling.generation` identifies the selected generation.
+* `darling.manifest_sha256` and `darling.command_sha256` are lowercase hex.
+* `darling.command_size`, `darling.command_uid`, `darling.command_gid` and
+  `darling.command_mode` are decimal strings. Mode 04755 is sent as 2541.
+
+In a disposable VM, derive expected values independently from the installed
+selection, guest declarations and executable bytes. Return `polkit.Result.NO`
+on a missing or mismatched field. On a match fall through to normal policy
+and require the existing administrator challenge. Repeat with a different
+expected digest and require explicit denial before prefix creation. Ordinary
+launches omit these details. Stock policy does not require a digest match.
+Host startup approval never substitutes for guest PAM or DTAPE authorization.
+
 ## Interactive preparation in an isolated VM
 
 Use the installed start policy with no fixture policy or grant rule. Use

@@ -2,6 +2,7 @@
 #pragma once
 #include <darlingserver/supervisor-request-lifetime.hpp>
 #include <darlingserver/startup-composefs-selection.hpp>
+#include <darlingserver/supervisor-standard-protocol.hpp>
 #include <systemd/sd-bus.h>
 #include <limits>
 
@@ -26,7 +27,8 @@ inline int receive(sd_bus_message* message, void* data, sd_bus_error*) {
 inline int submit(sd_bus* bus, const SupervisorTransport::RequestLifetime& request,
 		const StartupComposefsSelection& selected, const char* action,
 		sd_bus_message_handler_t receive, void* data, sd_bus_slot** pending,
-		Interaction interaction = Interaction::None) {
+		Interaction interaction = Interaction::None,
+		const SupervisorStandardProtocol::Command* command = nullptr) {
 	const auto uid = selected.launcherUid;
 	if (!StartupComposefsSelection::validInvokingIds(uid, selected.launcherGid) ||
 			uid > std::numeric_limits<int32_t>::max()) return -EPERM;
@@ -37,11 +39,25 @@ inline int submit(sd_bus* bus, const SupervisorTransport::RequestLifetime& reque
 		const auto timeout = std::chrono::duration_cast<std::chrono::microseconds>(authenticationWindow);
 		if (int error = sd_bus_set_method_call_timeout(bus, timeout.count()); error < 0) return error;
 	}
-	return sd_bus_call_method_async(bus, pending, "org.freedesktop.PolicyKit1",
-		"/org/freedesktop/PolicyKit1/Authority", "org.freedesktop.PolicyKit1.Authority",
-		"CheckAuthorization", receive, data, "(sa{sv})sa{ss}us", "unix-process", 2,
-		"pidfd", "h", request.process(), "uid", "i", static_cast<int32_t>(uid),
-		action, 0, interactive ? 1U : 0U, interactive ? cancellationId : "");
+	auto check = [&](int count, auto... details) {
+		return sd_bus_call_method_async(bus, pending, "org.freedesktop.PolicyKit1",
+			"/org/freedesktop/PolicyKit1/Authority", "org.freedesktop.PolicyKit1.Authority",
+			"CheckAuthorization", receive, data, "(sa{sv})sa{ss}us", "unix-process", 2,
+			"pidfd", "h", request.process(), "uid", "i", static_cast<int32_t>(uid),
+			action, count, details..., interactive ? 1U : 0U, interactive ? cancellationId : "");
+	};
+	if (!command) return check(0);
+	// Only the installed supervisor supplies these details. The same immutable
+	// selection remains pinned through dispatch. Startup is not a DTAPE grant.
+	try {
+		return check(7, "darling.generation", selected.generation.identifier.c_str(),
+			"darling.manifest_sha256", StartupComposefsSelection::imageDigestText(selected.generation.manifestDigest).c_str(),
+			"darling.command_sha256", StartupComposefsSelection::imageDigestText(command->digest).c_str(),
+			"darling.command_size", std::to_string(command->size).c_str(),
+			"darling.command_uid", std::to_string(command->uid).c_str(),
+			"darling.command_gid", std::to_string(command->gid).c_str(),
+			"darling.command_mode", std::to_string(command->mode).c_str());
+	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 
 // For a dedicated native worker bus. The caller supplies a fixed host action
