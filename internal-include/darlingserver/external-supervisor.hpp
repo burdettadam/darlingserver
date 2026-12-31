@@ -87,6 +87,7 @@ public:
     static constexpr int installedForkHeld = 0x4456;
     static constexpr int commandReplacementHeld = 0x4457;
     static constexpr int commandExitVerified = 0x4458;
+    static constexpr int passwordDenialVerified = 0x4459;
 	struct MemoryLaunch {
 		NativeExecGenerationObserver::CaptureIdentity identity;
 		FD verifiedInitialImage;

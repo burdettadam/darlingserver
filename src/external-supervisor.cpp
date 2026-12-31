@@ -2383,11 +2383,20 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
             if (int error = connected()) return refuse(error);
             if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
             authority._completion = held;
-            if (int error = observer.resume(held, nativeEvents.guarded())) return refuse(error);
             InstalledFork installed;
+#ifdef DSERVER_QUALIFY_SUDO_DENIAL
+            // Keep the prompted generation. Execute observes any attempted
+            // process creation as a refusal instead of admitting a child.
+            constexpr int expectedExit = 1;
+#else
+            if (int error = observer.resume(held, nativeEvents.guarded())) return refuse(error);
             if (int error = holdInstalledFork(observer, admit, authority, installed, nativeEvents.guarded())) return refuse(error);
             if (int error = holdCommandReplacement(observer, installed, authority, nativeEvents.guarded()))
                 return refuse(error);
+#ifdef DSERVER_QUALIFY_SUDO_EXIT
+            constexpr int expectedExit = 0;
+#endif
+#endif
 #ifdef DSERVER_QUALIFY_SUDO_EXIT
             int status = -1;
             if (int error = serviceStatus(observer.finishObserved(nativeEvents.guarded(), *authority._completion,
@@ -2400,7 +2409,7 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
                                 memoryBinding(), inherited)) return error;
                         return authority._descriptions.compare(inherited);
                     }))) return refuse(error);
-            if (!WIFEXITED(status) || WEXITSTATUS(status)) return refuse(-ECHILD);
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != expectedExit) return refuse(-ECHILD);
             if (int error = writerStatus()) return refuse(error);
             if (int error = memorySourceStatus()) return refuse(error);
             authority.discard();
@@ -2410,12 +2419,19 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
             if (_parent.fd() < 0) return refuse(-EBADF);
             if (int error = serviceStatus(SupervisorTransport::waitCapture(
                     budget, _parent.fd(), -1, -1, POLLIN))) return refuse(error);
+#ifdef DSERVER_QUALIFY_SUDO_DENIAL
+            if (int error = checkStreamOutput(_streamPeers[1].fd(), {}, budget)) return refuse(error);
+            if (int error = checkStreamOutput(_streamPeers[2].fd(),
+                    "sudo: 1 incorrect password attempt\n", budget)) return refuse(error);
+            return refuse(passwordDenialVerified);
+#else
             if (int error = checkStreamOutput(_streamPeers[1].fd(),
                     "uid=0(root) gid=0(wheel) groups=0(wheel)\n", budget)) return refuse(error);
             // The prompt was consumed above. Successful -S input on a pipe
             // produces no terminal echo or further diagnostic bytes.
             if (int error = checkStreamOutput(_streamPeers[2].fd(), {}, budget)) return refuse(error);
             return refuse(commandExitVerified);
+#endif
 #else
             return refuse(commandReplacementHeld);
 #endif

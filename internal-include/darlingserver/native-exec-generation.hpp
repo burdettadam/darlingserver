@@ -294,6 +294,7 @@ private:
     }
     struct ExitWatch {
         int leaderStop = 0;
+        int groupStatus = 0;
         Subject* notification = nullptr;
         bool childNotified = false;
     };
@@ -319,7 +320,14 @@ private:
         if (WIFEXITED(status) || WIFSIGNALED(status)) {
             subject.terminal = true;
             subject.stopped = subject.interruptPending = false;
-            if (!member || WIFSIGNALED(status) || !WIFEXITED(status) || WEXITSTATUS(status)) return -ESRCH;
+            if (!member || !member->verified || !WIFEXITED(status)) return -ESRCH;
+            // exit_group propagates its status to helpers. Reap in any
+            // order, but require a matching leader before reporting it.
+            if (WEXITSTATUS(status)) {
+                if (!exiting || !subject.exitPendingReap) return -ESRCH;
+                if (exiting->groupStatus && exiting->groupStatus != status) return -EPROTO;
+                exiting->groupStatus = status;
+            }
             return 0;
         }
         if (!WIFSTOPPED(status)) return -EPROTO;
@@ -829,12 +837,13 @@ private:
     }
     // Keep the leader's EXIT stop until every verified helper has naturally
     // terminated. The ordinary all-stop profile then checks exactly one task.
-    NativeWorkOutcome waitGroupExit(const NativeWorkContext& budget, int& status) {
+    NativeWorkOutcome waitGroupExit(const NativeWorkContext& budget, int& status, int& groupStatus) {
         ExitWatch exiting;
         for (;;) {
             if (auto result = serviceNativeGroup(budget, &exiting); !result.succeeded()) return result;
             if (exiting.leaderStop && _nativeThreads.empty()) {
                 status = exiting.leaderStop;
+                groupStatus = exiting.groupStatus;
                 return {};
             }
             if (auto result = budget.checkpoint(); !result.succeeded()) return fail(result);
@@ -1037,6 +1046,13 @@ public:
         // creation events, including those we must reject and drain.
         if (ptrace(PTRACE_SETOPTIONS, _child.pid, nullptr, traceOptions | PTRACE_O_TRACEEXIT) < 0)
             return fail({-errno});
+        // Options are per TID. Helpers born before the final hold did
+        // not inherit the leader's new exit-stop requirement.
+        if (mode == ExitMode::Execute) for (const auto& member : _nativeThreads) {
+            if (!member.verified || !member.task.stopped) return fail({-ESTALE});
+            if (ptrace(PTRACE_SETOPTIONS, member.task.pid, nullptr, traceOptions | PTRACE_O_TRACEEXIT) < 0)
+                return fail({-errno});
+        }
         if (int error = validate()) return fail({error});
         if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
         if (mode == ExitMode::Terminate) {
@@ -1050,9 +1066,9 @@ public:
                 if (int error = armNativeThreads(held, image, true)) return fail({error});
             if (int error = resume(held, budget)) return fail({error});
         } else return fail({-EINVAL});
-        int status = 0;
+        int status = 0, groupStatus = 0;
         if (mode == ExitMode::Execute && _nativeThreadsEnabled) {
-            if (auto error = waitGroupExit(budget, status); !error.succeeded()) return fail(error);
+            if (auto error = waitGroupExit(budget, status, groupStatus); !error.succeeded()) return fail(error);
         } else if (auto error = nextEvent(budget, status); !error.succeeded()) return fail(error);
         if (!WIFSTOPPED(status)) {
             if (WIFEXITED(status) || WIFSIGNALED(status)) {
@@ -1079,7 +1095,7 @@ public:
         _attached = !_nativeThreads.empty();
         _retired = !_attached;
         if (error) return {error};
-        if (announced != static_cast<unsigned>(status) ||
+        if (announced != static_cast<unsigned>(status) || (groupStatus && groupStatus != status) ||
                 (mode == ExitMode::Terminate && (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL)))
             return {-EPROTO};
         if (auto result = budget.checkpoint(); !result.succeeded()) return result;

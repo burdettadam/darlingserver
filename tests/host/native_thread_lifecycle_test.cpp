@@ -27,14 +27,14 @@ int main(int argc, char** argv) {
         const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
         assert(write(STDOUT_FILENO, &tid, sizeof(tid)) == sizeof(tid));
         char byte;
-        assert(read(STDIN_FILENO, &byte, 1) == 1 && byte == 'X');
+        assert(read(STDIN_FILENO, &byte, 1) == 1 && (byte == 'X' || byte == 'D'));
         // One helper predates the hold, another is born during final execution.
         const pid_t helpers[]{first, startHelper()};
         assert(write(STDOUT_FILENO, helpers, sizeof(helpers)) == sizeof(helpers));
-        _exit(0);
+        _exit(byte == 'D' ? 1 : 0);
     }
     assert(argc == 1);
-    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+    for (unsigned scenario = 0; scenario < 4; ++scenario) {
     int start[2], report[2], ready[2];
     assert(!pipe2(start, O_CLOEXEC) && !pipe2(report, O_CLOEXEC) && !pipe2(ready, O_CLOEXEC));
     std::vector<uint32_t> groups;
@@ -87,12 +87,13 @@ int main(int argc, char** argv) {
     pid_t reportPid; assert(read(report[0], &reportPid, sizeof(reportPid)) == sizeof(reportPid) && reportPid == child);
     Observer::Generation held;
     assert(observer->hold(budget, generation, image.fd(), held).succeeded());
-    if (scenario == 2) {
-        assert(write(start[1], "X", 1) == 1);
+    if (scenario >= 2) {
+        const int expected = scenario == 3 ? 1 : 0;
+        assert(write(start[1], expected ? "D" : "X", 1) == 1);
         int status = -1;
         assert(observer->finishObserved(budget, held, image.fd(), Observer::ExitMode::Execute, status,
             [] { return 0; }).succeeded());
-        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == expected);
         pid_t helpers[2];
         assert(read(report[0], helpers, sizeof(helpers)) == sizeof(helpers));
         assert(helpers[0] > 1 && helpers[1] > 1 && helpers[0] != helpers[1]);
