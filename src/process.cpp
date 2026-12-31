@@ -18,6 +18,7 @@
  */
 
 #include <darlingserver/process.hpp>
+#include <darlingserver/supervisor-transport.hpp>
 #include <darlingserver/server.hpp>
 #include <darlingserver/process-lifetime.hpp>
 #include <darlingserver/exec-replacement-admission.hpp>

@@ -27,7 +27,22 @@ class ExecTransaction final {
 	std::shared_ptr<const ExecPublication> _publication;
 	bool _verified = false;
 	// Borrowed only while RepairScope owns the exact stop exchange.
-	int _heldChannel = -1;
+	struct HeldStop {
+		const NativeWorkContext& context;
+		int channel, lifetime;
+
+		// Nonblocking rejection checks only. A live service and target do
+		// not establish observer exclusion or grant set-ID authority.
+		int status() const {
+			auto stop = context.checkpoint();
+			if (stop.stop == NativeWorkStop::Cancelled) return -ESRCH;
+			if (stop.stop == NativeWorkStop::TimedOut) return -ETIMEDOUT;
+			if (stop.error) return stop.error;
+			if (int error = processLifetimeStatus(lifetime, MissingLifetime::InvalidDescriptor)) return error;
+			return SupervisorTransport::channelShutdownStatus(channel);
+		}
+	};
+	const HeldStop* _held = nullptr;
 	ExecCredentialCommit _credentials;
 	std::shared_ptr<const BlockingCancellationDomain> _imageLifetime;
 	ExecActivation _activation;
@@ -114,7 +129,7 @@ public:
 		if (_route != Route::Selected || !_supervisor || !_plan || !_confirmation ||
 			!_credentials.ready() || needsVerification()) return {-ESTALE};
 		static_assert(std::is_same_v<Capture, ReplacementImageMemoryCapture>);
-		if (_heldChannel >= 0 || !_supervisor->matchesEscrow(capture, admit, lifetime) ||
+		if (_held || !_supervisor->matchesEscrow(capture, admit, lifetime) ||
 			!sameOwner(_confirmation->plan, _plan) || !sameOwner(_confirmation->lifetime, lifetime)) return {-ESTALE};
 		typename Capture::RepairScope scope;
 		if (capture.holdsCompletion() && _plan->mode() == Plan::Mode::RepairClosed) {
@@ -135,9 +150,13 @@ public:
 		auto held = capture.exchangeRepairStop(scope, false, context, admit, image, lifetime, _plan, _confirmation->supervisor);
 		if (!held.succeeded()) return held;
 		{
-			if (int error = SupervisorTransport::channelShutdownStatus(scope.channel.fd())) return {error};
-			struct Reset { int& channel; ~Reset() { channel = -1; } } reset{_heldChannel};
-			_heldChannel = scope.channel.fd();
+			// The first source check preceded the blocking stop exchange.
+			// Recheck the retained descriptions outside both owner locks.
+			if (int error = _plan->verifySourceFlags()) return {error};
+			const HeldStop stop{context, scope.channel.fd(), lifetime->fd()};
+			if (int error = stop.status()) return {error};
+			struct Reset { const HeldStop*& held; ~Reset() { held = nullptr; } } reset{_held};
+			_held = &stop;
 			if (int error = publish()) return {error};
 		}
 		if (!_credentials.finished()) return {-EPROTO};
@@ -158,8 +177,11 @@ public:
 		if (_route == Route::Unbound || !_credentials.ready() || needsVerification()) return -ESTALE;
 		if (_route == Route::Ordinary) return _credentials.ordinary(task, retire);
 		if (!hasVerifiedOwners()) return -ESTALE;
-		if (_supervisor && _supervisor->gate.requiresRepairStop && _heldChannel < 0) return -EPERM;
+		if (_supervisor && _supervisor->gate.requiresRepairStop && !_held) return -EPERM;
 		return _credentials.selected(task, _credentialPlan, [&] {
+			if (_held) {
+				if (int error = _held->status()) return error;
+			}
 			if (int error = validate()) return error;
 			if ((_publication || _supervisor) && (!_plan || !_confirmation || !_supervisor))
 				return -EOPNOTSUPP;
@@ -169,7 +191,7 @@ public:
 			// The service can cancel its stop while its pidfd remains live.
 			// Recheck under the task lock, without consuming a packet. After
 			// mutation publication must finish even if the final ACK is lost.
-			return _heldChannel < 0 ? 0 : SupervisorTransport::channelShutdownStatus(_heldChannel);
+			return _held ? _held->status() : 0;
 		}, [&] {
 			if (_supervisor) _activation.committed();
 			retire();

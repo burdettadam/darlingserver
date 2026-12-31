@@ -28,7 +28,11 @@ struct DarlingServer::Process::ExecRepairWork {
 
 	template<class Transaction, class Apply, class Publish>
 	int run(Transaction& transaction, dtape_task_t* task, Apply apply, Publish publish) {
-		NativeWorkContext context([token = cancellation]() noexcept { return token.retirementRequested(); });
+		// Use one budget for stop acquisition, owner lock contention and
+		// acknowledgement. A late stop must never start a fresh commit.
+		const auto context = NativeWorkContext([token = cancellation]() noexcept {
+			return token.retirementRequested();
+		}).withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
 		const auto outcome = transaction.withRepairStop(context, *capture, binding, image, lifetime, [&]() -> int {
 			{
 				std::unique_lock lock(process->_rwlock, std::defer_lock);
