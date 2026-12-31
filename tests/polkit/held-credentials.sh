@@ -9,9 +9,32 @@ grep -qx Y /sys/module/apparmor/parameters/lock_policy
 pkaction --action-id io.github.burdettadam.darling.prepare-restricted --verbose |grep -q 'implicit active: *no'
 pkaction --action-id io.github.burdettadam.darling.qualify-held-credentials --verbose |grep -q 'implicit active: *no'
 unit=darling-exec-supervisor.service
+# ProtectHome skips absent paths. Make the mount point before the service
+# takes its namespace, even when logind has not yet created a session.
+mkdir -p -m 0755 /run/user
+test -d /run/user && test ! -L /run/user || exit 1
 systemctl start "$unit"
 supervisor=$(systemctl show -p MainPID --value "$unit")
 grep -qx 'darling-qual-supervisor (enforce)' /proc/$supervisor/attr/apparmor/current
+# Check the service view before authorization. The supervisor independently
+# checks the stopped init through its pinned proc directory.
+view=/proc/$supervisor
+usr_ro=0
+etc_ro=0
+while read -r mid parent device source target options rest;do
+ case "$target" in
+  /usr|/usr/*|/etc|/etc/*)
+   case ",$options," in *,ro,*) :;; *) exit 1;; esac
+   case "$target" in /usr) usr_ro=1;; /etc) etc_ro=1;; esac
+   ;;
+ esac
+done <"$view/mountinfo"
+test "$usr_ro$etc_ro" = 11
+for path in home root run/user;do
+ test -d "$view/root/$path"
+ test "$(stat -c %a "$view/root/$path")" = 0
+done
+test -d "$view/root/usr/libexec/darling"
 cg=$(systemctl show -p ControlGroup --value "$unit")
 test "$cg" = /system.slice/darling-exec-supervisor.service
 grep -qx 'populated 1' "/sys/fs/cgroup$cg/cgroup.events"

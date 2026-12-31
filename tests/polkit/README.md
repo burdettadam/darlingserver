@@ -391,6 +391,10 @@ Build the disposable fixture with `DSERVER_QUALIFY_RESTRICTED_PREPARATION=ON`,
 `DSERVER_QUALIFICATION_COMMAND=/usr/bin/sudo -k -S -- /usr/bin/id`.
 Both executables are excluded from installation in this build.
 Stage the adjacent held-credentials policy only inside the isolated VM.
+Use `ProtectSystem=full`, `ProtectHome=yes` and `InaccessiblePaths=/run/user`
+in its disposable observe-exit service. Keep the installed service's stricter
+policy intact. The supervisor checks the native dependency roots and masked
+home directories at both loader stops and again through terminal publication.
 Require the same local active requester and pinned selection, image, metadata
 and arguments for both noninteractive decisions. Keep the separate interactive
 administrator start decision. With only preparation granted, require denial

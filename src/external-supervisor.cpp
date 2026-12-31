@@ -7,6 +7,10 @@
 #include <darlingserver/startup-readiness.hpp>
 #include <darlingserver/supervisor-record.hpp>
 #include <linux/close_range.h>
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+#include <darlingserver/native-beneath.hpp>
+#include <sys/statvfs.h>
+#endif
 #ifdef DSERVER_QUALIFY_UID_OUTPUT
 #include <linux/magic.h>
 #include <sys/vfs.h>
@@ -1410,9 +1414,49 @@ int ExternalSupervisor::resumeLoader(NativeExecGenerationObserver& observer,
 	return observer.resume(held);
 }
 
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+// Inspect the stopped init's view, not just the manager's unit properties.
+// Follow only the kernel root link relative to the pinned task directory.
+static int checkHeldRoots(int task) {
+	FD root(openat(task, "root", O_PATH | O_DIRECTORY | O_CLOEXEC));
+	if (!root) return -errno;
+	for (const char* name : {"usr", "etc", "home", "root", "run/user"}) {
+		const int fd = NativePath::beneath(root.fd(), name, O_PATH | O_DIRECTORY, false);
+		if (fd < 0) return fd;
+		FD opened(fd);
+		struct stat info{};
+		struct statvfs mount{};
+		if (fstat(fd, &info) || fstatvfs(fd, &mount)) return -errno;
+		if (info.st_uid || !(mount.f_flag & ST_RDONLY)) return -EPERM;
+		const bool dependencies = !strcmp(name, "usr") || !strcmp(name, "etc");
+		if (!dependencies) {
+			if (info.st_mode & 07777) return -EPERM;
+			continue;
+		}
+		if (info.st_mode & 0022) return -EPERM;
+		FD original;
+		if (int error = SupervisorRecord::openParents({name}, original)) return error;
+		struct stat expected{};
+		if (fstat(original.fd(), &expected)) return -errno;
+		if (info.st_dev != expected.st_dev || info.st_ino != expected.st_ino) return -ESTALE;
+		if (!strcmp(name, "usr")) {
+			for (const char* path : {"bin", "lib", "libexec/darling"}) {
+				const int child = NativePath::beneath(fd, path, O_PATH | O_DIRECTORY);
+				if (child < 0) return child;
+				FD pin(child);
+			}
+		}
+	}
+	return 0;
+}
+#endif
+
 static int matchStartupCommand(pid_t child, int root, std::string_view command, bool replacement) {
 	FD task;
 	if (int error = NativeProc::openTask(child, root, task)) return error;
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+	if (int error = checkHeldRoots(task.fd())) return error;
+#endif
 	char bytes[2 * PATH_MAX + 1024 + 64];
 	std::string_view args;
 	if (int error = NativeProc::readRecord("cmdline", bytes, sizeof(bytes), args, task.fd())) return error;
@@ -1585,6 +1629,9 @@ static int restrictedTable(const NativeExecGenerationObserver& observer,
 	FD task;
 	if (int error = NativeProc::openTask(launch.child,
 			launch.identity.procRoot.fd() >= 0 ? launch.identity.procRoot.fd() : AT_FDCWD, task)) return error;
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+	if (int error = checkHeldRoots(task.fd())) return error;
+#endif
 	FD table(openat(task.fd(), "fd", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
 	if (!table) return -errno;
 	std::unique_ptr<DIR, int(*)(DIR*)> entries(fdopendir(table.fd()), closedir);
