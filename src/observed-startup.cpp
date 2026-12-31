@@ -4,13 +4,35 @@
 #include <darlingserver/native-beneath.hpp>
 #include "initial_image.h"
 #include <linux/close_range.h>
+#include <linux/magic.h>
 #include <sys/mount.h>
+#include <sys/vfs.h>
 #ifdef DSERVER_OBSERVED_APPARMOR
 #include <darlingserver/observed-apparmor.hpp>
 #endif
 
 namespace DarlingServer::SupervisorService {
 namespace {
+// Called only after making the session mount namespace recursively private.
+// Never allocate terminals on the inherited devpts instance. The namespace
+// owns the mount and releases it with the last session process.
+int mountSessionTerminals() {
+	constexpr const char* path = "/run/darling/pts";
+	struct stat inherited{}, current{}, multiplexer{};
+	if (lstat("/run/darling", &current) || lstat("/dev/pts", &inherited)) return -errno;
+	if (!S_ISDIR(current.st_mode) || current.st_uid || (current.st_mode & 0022) ||
+			!S_ISDIR(inherited.st_mode)) return -EPERM;
+	if (mkdir(path, 0700)) return -errno;
+	if (mount("devpts", path, "devpts", MS_NOSUID | MS_NOEXEC,
+			"newinstance,ptmxmode=0666,mode=0600")) return -errno;
+	struct statfs fs{};
+	if (statfs(path, &fs) || lstat(path, &current) || lstat("/run/darling/pts/ptmx", &multiplexer))
+		return -errno;
+	if (fs.f_type != DEVPTS_SUPER_MAGIC || current.st_dev == inherited.st_dev ||
+			multiplexer.st_dev != current.st_dev || !S_ISCHR(multiplexer.st_mode)) return -ESTALE;
+	return 0;
+}
+
 // The manager names the native account independently of the installation.
 // Neither the requesting connection nor the guest supplies a state path.
 class ObservedStartup final : public RuntimeIntake {
@@ -85,6 +107,7 @@ public:
 		gid = entry->pw_gid;
 		if (prctl(PR_SET_CHILD_SUBREAPER, 1) ||
 				unshare(CLONE_NEWNS) || mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr)) return -errno;
+		if (int error = mountSessionTerminals()) return error;
 		if (int error = openState(state)) return error;
 		gid_t group;
 		if (int error = start(group, SupervisorPolicy::Interaction::UserRequested, ManagedAccount{uid, gid}))
