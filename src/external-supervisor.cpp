@@ -1603,12 +1603,21 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 		authority._completion = held;
 		const bool installedRepair = !preserve && _memoryLaunch->deliverInitialImage;
 		if (installedRepair != bool(_memoryLaunch->restricted)) return refuse(-ESTALE);
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+		if (installedRepair && (!_memoryLaunch->restricted->qualifyHeld || !_detached ||
+				observer._birth != NativeExecGenerationObserver::Birth::Matched ||
+				!_memoryLaunch->escrowStandardPlans || !authority.taken())) return refuse(-EPERM);
+#endif
 		auto acknowledge = [&](bool published) -> int {
 			SupervisorIssuedStandards::CredentialReply credentials{};
 			if (installedRepair) {
 				const auto& identity = _memoryLaunch->identity;
 				if (int error = SupervisorIssuedStandards::credentialReply(admit, _memoryLaunch->restricted->command,
 						identity.uid, identity.gid, published, credentials)) return error;
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+				if (published) return -EPERM;
+				credentials.stop.format = htole32(SupervisorIssuedStandards::terminalHold);
+#endif
 			}
 			return sendReply(channel, budget, [&]() -> int {
 				if (int status = connected()) return status;
@@ -1623,6 +1632,20 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 		// publication. A timeout, wrong tuple or disconnect retires the target.
 		if (int error = preserve ? SupervisorIssuedStandards::preservedStop(admit, authority._preservedMask, true, expected, response) :
 				SupervisorIssuedStandards::publication(admit, expected, response)) return refuse(error);
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+		if (installedRepair) {
+			expected.format = htole32(SupervisorIssuedStandards::terminalPublication);
+			if (int error = receive()) return refuse(error);
+			if (int error = connected()) return refuse(error);
+			if (int error = observerStatus()) return refuse(error);
+			if (int error = verifyHeldRepair(observer, admit, authority)) return refuse(error);
+			if (int error = observerStatus()) return refuse(error);
+			if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
+			// A positive test ends at the verified stop. Never acknowledge
+			// release. DirectCaller drains the killed task before reporting.
+			return refuse(heldCredentialsVerified);
+		}
+#endif
 		if (int error = receive()) return refuse(error);
 		if (int error = acknowledge(true)) return refuse(error);
 		completion = held;
@@ -1980,7 +2003,13 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 		if (preserveHold) {
 			authority->_descriptions = std::move(admitted.descriptions);
 		}
-		_detached.reset();
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+		// Keep the original detached descriptions pinned through the terminal
+		// check. retire() releases them together with the issued attempt.
+		if (!issueStreams || !_memoryLaunch || !_memoryLaunch->restricted ||
+				!_memoryLaunch->restricted->qualifyHeld)
+#endif
+			_detached.reset();
 		_last = admit;
 		return 0;
 	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }

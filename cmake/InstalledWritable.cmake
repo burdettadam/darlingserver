@@ -24,6 +24,14 @@ if(DSERVER_QUALIFY_RESTRICTED_PREPARATION)
 endif()
 set(DSERVER_QUALIFICATION_COMMAND "" CACHE STRING
     "Fixed image and arguments for observed preparation only, separated by single spaces")
+if(DSERVER_QUALIFY_HELD_CREDENTIALS)
+    if(NOT DSERVER_QUALIFY_RESTRICTED_PREPARATION OR NOT DSERVER_QUALIFICATION_COMMAND)
+        message(FATAL_ERROR "Held credentials require a fixed restricted preparation build")
+    endif()
+    foreach(component darlingserver darling-exec-supervisor dserver_external_supervisor dserver_supervisor_installation)
+        target_compile_definitions(${component} PRIVATE DSERVER_QUALIFY_HELD_CREDENTIALS=1)
+    endforeach()
+endif()
 if(NOT "${DSERVER_QUALIFICATION_COMMAND}" STREQUAL "")
     # Pin the image again so a cached argument list cannot follow a change
     # of init process. No shell syntax, runtime options or request data.

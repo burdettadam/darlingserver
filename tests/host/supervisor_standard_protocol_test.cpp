@@ -17,6 +17,12 @@ int main() {
 		le64toh(held.image.size) == 123 && held.image.digest == image.digest &&
 		le32toh(held.image.mode) == 04755 && le32toh(held.stop.openMask) == 7);
 	check(!Issued::heldCredentialStatus(held, first, image, 501, 20));
+	check(Issued::heldCredentialStatus(held, first, image, 501, 20, true) == -ESTALE);
+	auto terminal = held;
+	terminal.stop.format = htole32(Issued::terminalHold);
+	check(!Issued::heldCredentialStatus(terminal, first, image, 501, 20, true));
+	check(Issued::heldCredentialStatus(terminal, first, image, 501, 20) == -ESTALE);
+	check(Issued::heldCredentialStatus(terminal, first, image, 502, 20, true) == -ESTALE);
 	check(Issued::heldCredentialStatus(published, first, image, 501, 20) == -ESTALE);
 	check(Issued::heldCredentialStatus(held, first, image, 502, 20) == -ESTALE);
 	check(Issued::heldCredentialStatus(held, first, image, 501, 21) == -ESTALE);

@@ -166,13 +166,13 @@ public:
 
 	// Only the synchronous callback can compare the authenticated held reply
 	// against the current selection. No receipt survives publication or abort.
-	int heldCredentialStatus(const SupervisorStandardProtocol::Binding& admit) const {
+	int heldCredentialStatus(const SupervisorStandardProtocol::Binding& admit, bool terminal = false) const {
 		if (!_held || !_held->credentials || !_selection || !_selection->executable ||
 				!_selection->credentialPlan || !hasVerifiedOwners()) return -ESTALE;
 		const auto& before = _selection->credentialPlan->before;
 		return SupervisorIssuedStandards::heldCredentialStatus(*_held->credentials, admit,
 			SupervisorStandardProtocol::Command::fromExecutable(*_selection->executable),
-			before.real_uid, before.real_gid);
+			before.real_uid, before.real_gid, terminal);
 	}
 
 	bool needsVerification() const noexcept { return (_session || _plan || _supervisor) && !_verified; }

@@ -34,11 +34,16 @@ struct SupervisorIssuedStandards {
         output = {stop, command.image, htole32(uid), htole32(gid)};
         return 0;
     }
+    // Terminal qualification never has a resume acknowledgement. Neither
+    // preparation nor an ordinary publication can stand in for this exchange.
+    static constexpr uint32_t terminalHold = 20, terminalPublication = 21;
     static int heldCredentialStatus(const CredentialReply& held,
             const SupervisorStandardProtocol::Binding& admit,
-            const SupervisorStandardProtocol::Command& image, uint32_t uid, uint32_t gid) noexcept {
+            const SupervisorStandardProtocol::Command& image, uint32_t uid, uint32_t gid,
+            bool terminal = false) noexcept {
         CredentialReply expected{};
         if (int error = credentialReply(admit, image, uid, gid, false, expected)) return error;
+        if (terminal) expected.stop.format = htole32(terminalHold);
         return std::memcmp(&held, &expected, sizeof(expected)) ? -ESTALE : 0;
     }
     static unsigned count(uint32_t mask) noexcept {

@@ -17,7 +17,8 @@ class StartWatch final {
 	bool dispatched = false;
 	// The restricted policy is noninteractive. Only the existing start
 	// action may authenticate or advance an intent into dispatch.
-	enum class Check { Start, Restriction, RestrictedStart };
+	enum class Check { Start, Restriction, Held, RestrictedStart, QualifiedStart };
+	bool noninteractiveCheck() const { return check == Check::Restriction || check == Check::Held; }
 	Check check = Check::Start;
 	const SupervisorPolicy::Interaction interaction;
 	bool interactive() const { return interaction == SupervisorPolicy::Interaction::UserRequested; }
@@ -30,7 +31,7 @@ class StartWatch final {
 
 	void finish() {
 		watch.reset();
-		const bool cancelCheck = check != Check::Restriction && interactive() && pending && bus &&
+		const bool cancelCheck = !noninteractiveCheck() && interactive() && pending && bus &&
 			(!reply || sd_bus_message_get_errno(reply.get()));
 		check = Check::Start;
 		pending = sd_bus_slot_unref(pending);
@@ -78,14 +79,24 @@ class StartWatch final {
 				sd_bus_message_exit_container(message) >= 0 &&
 				watch.live(selected->launcherUid, selected->launcherGid)) {
 			if (!allowed) {
-				const char refusal = challenge && check != Check::Restriction ? Request::startChallenge : Request::startDenied;
+				const char refusal = challenge && !noninteractiveCheck() ? Request::startChallenge : Request::startDenied;
 				(void)send(intent.request().channel(), &refusal, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
-			} else if (!challenge && check == Check::Restriction) {
+			} else if (!challenge && noninteractiveCheck()) {
 				// Keep the same intent, requester pidfd, bus and deadline. A
 				// separate affirmative start reply is still mandatory.
 				pending = sd_bus_slot_unref(pending);
 				reply.reset();
-				check = Check::RestrictedStart;
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+				if (check == Check::Restriction) {
+					check = Check::Held;
+					if (SupervisorPolicy::submit(bus, intent.request(), *selected,
+							"io.github.burdettadam.darling.qualify-held-credentials", SupervisorPolicy::receive,
+							&reply, &pending, SupervisorPolicy::Interaction::None, intent.installation()) < 0)
+						finish();
+					return false;
+				}
+#endif
+				check = check == Check::Held ? Check::QualifiedStart : Check::RestrictedStart;
 				if (submitStart() >= 0) return false;
 			} else if (!challenge) {
 				auto origin = intent.request().retainedAt();
@@ -96,14 +107,14 @@ class StartWatch final {
 					intent.deadline = origin + SupervisorTransport::timeout;
 				}
 				ExternalSupervisor::Preparation restricted;
-				if (check == Check::RestrictedStart) {
+				if (check == Check::RestrictedStart || check == Check::QualifiedStart) {
 					const auto* installed = intent.installation();
 					if (!installed || !installed->privateCommand || !interactive()) {
 						finish();
 						return false;
 					}
 					restricted.reset(new (std::nothrow) ExternalSupervisor::RestrictedPreparation(
-						intent.request(), *installed));
+						intent.request(), *installed, check == Check::QualifiedStart));
 					if (!restricted) {
 						finish();
 						return false;

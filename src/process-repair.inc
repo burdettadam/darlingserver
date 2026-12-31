@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+#include <darlingserver/duct-tape/fork-credentials.h>
+#endif
 struct DarlingServer::Process::ExecRepairWork {
 	std::shared_ptr<Process> process;
 	std::shared_ptr<Thread> thread;
@@ -40,6 +43,10 @@ struct DarlingServer::Process::ExecRepairWork {
 				std::lock(lock, threadLock);
 				if (int code = statusLocked()) return code;
 				if (int code = apply()) return code;
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+				if (selected->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id &&
+						!transaction.needsPublication()) return -EPROTO;
+#endif
 			}
 			if (int code = publish()) return code;
 			std::shared_lock lock(process->_rwlock, std::defer_lock);
@@ -47,7 +54,26 @@ struct DarlingServer::Process::ExecRepairWork {
 			std::lock(lock, threadLock);
 			if (process->_dead || process->_dtapeTask != task) return -ESRCH;
 			if (process->_execReplacementReady) return -ESTALE;
-			return statusLocked();
+			if (int code = statusLocked()) return code;
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+			if (selected->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id) {
+				const auto& before = selected->credentialPlan->before;
+				const dtape_credentials_t expected{before.real_uid, 0, 0,
+					before.real_gid, before.real_gid, before.real_gid};
+				if (process->_groups != selected->credentials.supplementaryGroups) return -ESTALE;
+				dtape_fork_credentials_t actual{};
+				bool tainted = false;
+				if (!dtape_task_try_lock_credentials(task)) return -EAGAIN;
+				dtape_task_copy_fork_credentials_locked(task, &actual, &tainted);
+				dtape_task_unlock_credentials(task);
+				if (!tainted || !dtape_credentials_equal(&actual.ids, &expected) ||
+						actual.security_token[0] != expected.effective_uid || actual.security_token[1] != expected.effective_gid ||
+						actual.audit_token[1] != expected.effective_uid || actual.audit_token[2] != expected.effective_gid ||
+						actual.audit_token[3] != expected.real_uid || actual.audit_token[4] != expected.real_gid ||
+						actual.audit_token[5] != static_cast<uint32_t>(process->nsid())) return -ESTALE;
+			}
+#endif
+			return 0;
 		});
 		return Process::_nativeWorkStatus(outcome, cancellation.retirementRequested() ? -ESRCH : 0);
 	}

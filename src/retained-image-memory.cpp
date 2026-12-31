@@ -504,11 +504,17 @@ NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope&
 	if (installedRepair) {
 		if (int error = SupervisorIssuedStandards::credentialReply(selected, *scope.command,
 				scope.uid, scope.gid, published, credentials)) return {error};
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+		credentials.stop.format = htole32(SupervisorIssuedStandards::terminalHold);
+#endif
 	}
 	SupervisorIssuedStandards::Frame request{}, expected{};
 	if (int error = preserve ? SupervisorIssuedStandards::preservedStop(selected, plan->openMask(), published, request, expected) :
 		published ? SupervisorIssuedStandards::publication(selected, request, expected) :
 		SupervisorIssuedStandards::completion(selected, request, expected)) return {error};
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+	if (installedRepair && published) request.format = htole32(SupervisorIssuedStandards::terminalPublication);
+#endif
 	if (int error = image->supervisorStatus()) return {error};
 	if (int error = processLifetimeStatus(lifetime->fd(), MissingLifetime::InvalidDescriptor)) return {error};
 	if (published != (scope.channel.fd() >= 0)) return {-ESTALE};
@@ -524,6 +530,10 @@ NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope&
 	const void* expectedReply = installedRepair ? static_cast<const void*>(&credentials) : &expected;
 	auto outcome = SupervisorTransport::exchange(budget, _channel.fd(), _supervisor,
 		&request, sizeof(request), &received, size, 0, lifetime->fd(), reply, started);
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+	// Even an unexpected valid-looking ACK may never release this attempt.
+	if (installedRepair && published && outcome.succeeded()) outcome = {-EPROTO};
+#endif
 	if (outcome.succeeded() && std::memcmp(&received, expectedReply, size)) outcome = {-ESTALE};
 	if (outcome.succeeded()) outcome = budget.checkpoint();
 	if (outcome.succeeded()) {

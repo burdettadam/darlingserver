@@ -1,0 +1,67 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Run only inside the disposable observed-startup VM after enforcing its profiles.
+set -eu
+test -x /fixture1290/agent
+scope=/proc/sys/kernel/yama/ptrace_scope
+grep -qx 2 "$scope"
+grep -qx Y /sys/module/apparmor/parameters/lock_policy
+pkaction --action-id io.github.burdettadam.darling.prepare-restricted --verbose |grep -q 'implicit active: *no'
+pkaction --action-id io.github.burdettadam.darling.qualify-held-credentials --verbose |grep -q 'implicit active: *no'
+unit=darling-exec-supervisor.service
+systemctl start "$unit"
+supervisor=$(systemctl show -p MainPID --value "$unit")
+grep -qx 'darling-qual-supervisor (enforce)' /proc/$supervisor/attr/apparmor/current
+cg=$(systemctl show -p ControlGroup --value "$unit")
+test "$cg" = /system.slice/darling-exec-supervisor.service
+grep -qx 'populated 1' "/sys/fs/cgroup$cg/cgroup.events"
+rc=0
+denied=$(DARLING_NONROOT=1 DPREFIX=/trial/home/intake /usr/bin/setpriv --no-new-privs --reuid=1000 --regid=1000 --groups=1000 /usr/bin/darling --authenticate-start 2>&1) || rc=$?
+test "$rc" = 1
+test "$denied" = 'The supervisor denied the Darling startup request'
+test ! -e /trial/home/intake
+test ! -e /var/lib/darling-owner/prefix
+test ! -e /ownership/bootstrap-store/records
+systemctl is-active --quiet "$unit"
+systemctl start --no-block ordinary-start.service
+sleep 1
+pid=$(systemctl show -p MainPID --value ordinary-start.service)
+(
+ count=0;i=0;while test "$i" -lt 450;do i=$((i+1))
+  if test -r "/sys/fs/cgroup$cg/cgroup.procs";then
+   while read -r member;do
+    test "$count" = 0 || break
+    status=$(cat "/proc/$member/status" 2>/dev/null) || continue
+    printf '%s\n' "$status" |grep -q "^TracerPid:[[:space:]]*$supervisor$" || continue
+    printf '%s\n' "$status" |grep -q '^NSpid:[[:space:]]*[0-9][0-9]*[[:space:]]*1$' || continue
+    for field in Uid Gid;do
+     printf '%s\n' "$status" |grep -q "^$field:[[:space:]]*1000[[:space:]]*1000[[:space:]]*1000[[:space:]]*1000$" || continue 2
+    done
+    count=1
+   done <"/sys/fs/cgroup$cg/cgroup.procs"
+  fi
+  test -e "/proc/$supervisor" || { test "$count" = 1 || exit 1; exit 0; }
+  sleep 0.05
+ done
+ exit 1
+) &
+probe=$!
+/fixture1290/agent "$pid"
+wait "$probe"
+test "$(systemctl show -p MainPID --value "$unit")" = 0
+test "$(systemctl show -p ExecMainStatus --value ordinary-start.service)" = 1
+test "$(systemctl show -p Result --value ordinary-start.service)" = success
+test "$(systemctl show -p ExecMainStatus --value "$unit")" = 76
+for n in 1 2 3 4 5;do
+ if test ! -e "/sys/fs/cgroup$cg/cgroup.events" || grep -qx 'populated 0' "/sys/fs/cgroup$cg/cgroup.events";then break;fi
+ sleep 1
+done
+if test -e "/sys/fs/cgroup$cg"; then grep -qx 'populated 0' "/sys/fs/cgroup$cg/cgroup.events";fi
+test "$(systemctl show -p Result --value "$unit")" = exit-code
+test -s /ownership/bootstrap-store/records
+grep -qx 2 "$scope"
+systemctl is-failed --quiet "$unit"
+systemctl stop ordinary-start.service
+systemctl stop "$unit"
+test ! -e /run/darling
+test ! -e /trial/home/intake

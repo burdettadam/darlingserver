@@ -15,7 +15,13 @@ int main(int argc, char** argv) {
 		using Completion = DarlingServer::ExternalSupervisor::OrdinaryCompletion;
 		using DarlingServer::SupervisorService::observeStartup;
 		if (!strcmp(argv[1], "--observe-start")) return observeStartup(argv[2], Completion::Confirm) ? 1 : 0;
-		if (!strcmp(argv[1], "--observe-exit")) return observeStartup(argv[2], Completion::SuccessfulExit) ? 1 : 0;
+		if (!strcmp(argv[1], "--observe-exit")) {
+			const int result = observeStartup(argv[2], Completion::SuccessfulExit);
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+			if (result == DarlingServer::ExternalSupervisor::heldCredentialsVerified) return 76;
+#endif
+			return result ? 1 : 0;
+		}
 	}
 #endif
 	const bool probe = argc == 2 && !strcmp(argv[1], "--ordinary-probe");

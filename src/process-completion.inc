@@ -76,8 +76,26 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 #ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
 					if (selected && _activeSelectedExec->credentialPlan &&
 							_activeSelectedExec->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id) {
-						if (int error = transaction.heldCredentialStatus({3, id(), eternalID(),
-								_execImageSequence, attempt, dserver_exec_startup_admit, 0})) return error;
+						const SupervisorStandardProtocol::Binding current{3, id(), eternalID(),
+							_execImageSequence, attempt, dserver_exec_startup_admit, 0};
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+						// A terminal VM transaction never admits a runnable image.
+						// Require all preparation checks again under the task lock,
+						// plus the separate one-shot decision for this exact stop.
+						if (!repair || transaction.needsVerification()) return -ESTALE;
+						if (int error = _execPreparationStatusLocked(attempt)) return error;
+						const auto& admitted = *_activeSelectedExec->startup->admission;
+						const auto& plan = *_activeSelectedExec->credentialPlan;
+						if (admitted.observers() != ExecAdmission::Observers::ResetBeforeCredentials ||
+								admitted.standardDescriptors() != ExecAdmission::StandardDescriptors::AuthoritativeSlots ||
+								admitted.disposition() != dserver_exec_startup_restricted || attempt != 1 ||
+								plan.before_tainted || plan.executable_uid || plan.executable_gid ||
+								plan.executable_mode != 04755 || !plan.before.real_uid || !plan.before.real_gid)
+							return -EPERM;
+						return transaction.heldCredentialStatus(current, true);
+#else
+						if (int error = transaction.heldCredentialStatus(current)) return error;
+#endif
 					}
 #endif
 					return _execCompletionStatusLocked(attempt);

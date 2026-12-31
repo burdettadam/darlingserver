@@ -46,11 +46,12 @@ public:
 		const decltype(SupervisorEnrollment::manifest) manifest;
 		const char* const invocation;
 		RestrictedPreparation(const SupervisorTransport::RequestLifetime& request,
-				const SupervisorSelection& installed) noexcept :
+				const SupervisorSelection& installed, bool terminalCheck) noexcept :
 			requester(request), manifest(installed.selection.generation.manifestDigest),
-			invocation(installed.commandLine), command(*installed.privateCommand) {}
+			invocation(installed.commandLine), command(*installed.privateCommand), qualifyHeld(terminalCheck) {}
 	public:
 		const SupervisorStandardProtocol::Command command;
+		const bool qualifyHeld;
 		RestrictedPreparation(const RestrictedPreparation&) = delete;
 		RestrictedPreparation& operator=(const RestrictedPreparation&) = delete;
 
@@ -65,6 +66,9 @@ public:
 		}
 	};
 	using Preparation = std::unique_ptr<RestrictedPreparation>;
+	// Distinct from both success and errno. Only a terminal VM test may
+	// return this result, after publication checks and observer retirement.
+	static constexpr int heldCredentialsVerified = 0x4454;
 	struct MemoryLaunch {
 		NativeExecGenerationObserver::CaptureIdentity identity;
 		FD verifiedInitialImage;

@@ -377,3 +377,25 @@ Host supplementary groups are not imported. Descendants inherit guest state.
 Run the task construction test for the initial IDs and token publication.
 For the live case require the same supervised successful exit and drain as
 above. An ordinary exit alone cannot verify a subsequent set-ID transition.
+
+### Terminal credential check in the disposable Linux VM
+
+Build the observed AppArmor user-command fixture with restricted preparation,
+`DSERVER_QUALIFY_HELD_CREDENTIALS=ON`, init `/usr/bin/sudo` and fixed
+`DSERVER_QUALIFICATION_COMMAND=/usr/bin/sudo -k -S -- /usr/bin/id`.
+Both executables are excluded from installation in this build.
+Stage the adjacent held-credentials policy only inside the isolated VM.
+Require the same local active requester and pinned selection, image, metadata
+and arguments for both noninteractive decisions. Keep the separate interactive
+administrator start decision. With only preparation granted, require denial
+before prefix or bootstrap creation.
+
+In a fresh snapshot with both decisions granted, run `sh held-credentials.sh`
+after loading and locking the observed profiles and starting polkit. The VM
+provides the ordinary-start unit, the supervisor in observe-exit mode and
+the one-use startup agent under /fixture1290. The script checks refusal of
+an unrelated request, samples the native traced init identity, requires
+manager status 76 and client failure, and checks service teardown.
+Status 76 means DTAPE published and verified credentials with the task
+stopped. No release acknowledgement is possible. This does not exercise
+guest PAM, command execution or normal session cleanup.

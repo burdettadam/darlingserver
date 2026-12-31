@@ -119,6 +119,10 @@ if(DSERVER_BUILD_SUPERVISOR_SERVICE)
 	target_link_libraries(darling-exec-supervisor PRIVATE dserver_supervisor_installation
 		dserver_external_supervisor ${DSERVER_SYSTEMD_LIBRARY})
 
+	# A terminal credential test has no installable service, unit or policy.
+	if(DSERVER_QUALIFY_HELD_CREDENTIALS)
+		return()
+	endif()
 	# The unit and the listener both use fixed native /usr paths. Stage with
 	# DESTDIR so the installed paths still match. Installation never starts it.
 	install(CODE [[
