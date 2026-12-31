@@ -81,6 +81,7 @@ public:
 	// Distinct from both success and errno. Only a terminal VM test may
 	// return this result, after publication checks and observer retirement.
 	static constexpr int heldCredentialsVerified = 0x4454;
+	static constexpr int emptyInputRefused = 0x4455;
 	struct MemoryLaunch {
 		NativeExecGenerationObserver::CaptureIdentity identity;
 		FD verifiedInitialImage;

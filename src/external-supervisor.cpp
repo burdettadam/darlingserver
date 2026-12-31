@@ -1133,6 +1133,21 @@ static int checkPrivateStreams(const std::array<FD, 3>& peers, const NativeStand
 	return 0;
 }
 
+#ifdef DSERVER_QUALIFY_HELD_STREAMS
+// Check the pinned endpoint without consuming any input. POLLIN alongside
+// POLLHUP would mean buffered bytes survived the last writer.
+static int checkPipeClosure(int fd, short events, short expected, const NativeWorkContext& budget) {
+	pollfd input{fd, events, 0};
+	int ready;
+	do {
+		if (int error = serviceStatus(budget.checkpoint())) return error;
+		ready = poll(&input, 1, 0);
+	} while (ready < 0 && errno == EINTR);
+	if (ready < 0) return -errno;
+	return ready == 1 && input.revents == expected ? 0 : -EBUSY;
+}
+#endif
+
 // After terminal reap and release of all pins, EAGAIN indicates a leaked writer.
 static int checkStreamOutput(int fd, std::string_view expected, const NativeWorkContext& budget) {
 	if (fcntl(fd, F_SETFL, O_NONBLOCK)) return -errno;
@@ -1843,6 +1858,10 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 	if (preserve ? !_memoryLaunch->deliverInitialImage : !authority.taken()) return refuse(-ESTALE);
 	if (int error = preserve ? SupervisorIssuedStandards::preservedStop(admit, authority._preservedMask, false, expected, response) :
 			SupervisorIssuedStandards::completion(admit, expected, response)) return refuse(error);
+#ifdef DSERVER_QUALIFY_SINGLE_TASK
+	if (preserve || !_memoryLaunch->restricted || !_memoryLaunch->deliverInitialImage) return refuse(-EPERM);
+	expected.format = htole32(SupervisorIssuedStandards::singleRequest);
+#endif
 	auto receive = [&]() -> int {
 		void* packet = &request;
 		size_t packetSize = sizeof(request);
@@ -1900,7 +1919,10 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 				const auto& identity = _memoryLaunch->identity;
 				if (int error = SupervisorIssuedStandards::credentialReply(admit, _memoryLaunch->restricted->command,
 						identity.uid, identity.gid, published, credentials)) return error;
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+#ifdef DSERVER_QUALIFY_SINGLE_TASK
+				credentials.stop.format = htole32(published ? SupervisorIssuedStandards::singleReceipt :
+					SupervisorIssuedStandards::singleHold);
+#elif defined(DSERVER_QUALIFY_HELD_CREDENTIALS)
 				if (published) return -EPERM;
 				credentials.stop.format = htole32(SupervisorIssuedStandards::terminalHold);
 #endif
@@ -1920,7 +1942,11 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 				SupervisorIssuedStandards::publication(admit, expected, response)) return refuse(error);
 #ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
 		if (installedRepair) {
+#ifdef DSERVER_QUALIFY_SINGLE_TASK
+			expected.format = htole32(SupervisorIssuedStandards::singlePublication);
+#else
 			expected.format = htole32(SupervisorIssuedStandards::terminalPublication);
+#endif
 			if (int error = receive()) return refuse(error);
 			if (int error = connected()) return refuse(error);
 			if (int error = observerStatus()) return refuse(error);
@@ -1932,21 +1958,39 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 			if (int error = _memoryLaunch->restricted->consumeExecution(_expected.manifest,
 					_memoryLaunch->commandLine, identity.uid, identity.gid)) return refuse(error);
 #endif
+#ifdef DSERVER_QUALIFY_SINGLE_TASK
+			// The receipt is not permission to resume. Require the locked
+			// owner's final retirement packet and the original endpoints.
+			if (int error = acknowledge(true)) return refuse(error);
+			if (int error = SupervisorIssuedStandards::finalized(admit, false, 7, expected)) return refuse(error);
+			expected.format = htole32(SupervisorIssuedStandards::singleFinal);
+			if (int error = receive()) return refuse(error);
+			constexpr auto exitMode = NativeExecGenerationObserver::ExitMode::Execute;
+#else
 			// Never acknowledge release. Require the pinned native profile
 			// at the irreversible exit stop and consume the actual SIGKILL.
+			constexpr auto exitMode = NativeExecGenerationObserver::ExitMode::Terminate;
+#endif
 			int status = 0;
 			if (int error = serviceStatus(observer.finishObserved(budget, held, _initialLoader.fd(),
-					NativeExecGenerationObserver::ExitMode::Terminate, status, [&]() -> int {
+					exitMode, status, [&]() -> int {
 						if (int error = connected()) return error;
 						if (int error = verifyHeldRepair(observer, admit, authority)) return error;
-						return observerStatus();
+						if (int error = observerStatus()) return error;
+#ifdef DSERVER_QUALIFY_SINGLE_TASK
+						// Empty input only. Never accept client input in this profile.
+						_streamPeers[0] = {};
+						if (int error = checkPipeClosure(authority._descriptions.slots[0].fd(),
+								POLLIN, POLLHUP, budget)) return error;
+#endif
+						return 0;
 					}))) return refuse(error);
 			if (int error = writerStatus()) return refuse(error);
 			if (int error = memorySourceStatus()) return refuse(error);
 			if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
 #ifdef DSERVER_QUALIFY_HELD_STREAMS
 			// Drop our copies before checking the server's teardown. Keep only
-			// the opposite pipe ends. Never send a release acknowledgement.
+			// the remaining opposite pipe ends.
 			authority.discard();
 			_launchStreams.reset();
 			_replacement = {};
@@ -1954,18 +1998,23 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 			if (_parent.fd() < 0) return refuse(-EBADF);
 			if (int error = serviceStatus(SupervisorTransport::waitCapture(
 					budget, _parent.fd(), -1, -1, POLLIN))) return refuse(error);
+#ifdef DSERVER_QUALIFY_SINGLE_TASK
+			if (!WIFEXITED(status) || WEXITSTATUS(status) != 1) return refuse(-ECHILD);
+			if (int error = checkStreamOutput(_streamPeers[1].fd(), {}, budget)) return refuse(error);
+			// Require one complete password conversation for the fixture account.
+			constexpr std::string_view refusal =
+				"[sudo] password for darling-sudo-test-auth: \n"
+				"sudo: no password was provided\n"
+				"sudo: a password is required\n";
+			if (int error = checkStreamOutput(_streamPeers[2].fd(), refusal, budget)) return refuse(error);
+			return refuse(emptyInputRefused);
+#else
 			// A writer sees POLLERR only after the last input reader closes.
 			// Require empty output and EOF on both independent output pipes.
-			pollfd input{_streamPeers[0].fd(), 0, 0};
-			int ready;
-			do {
-				if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
-				ready = poll(&input, 1, 0);
-			} while (ready < 0 && errno == EINTR);
-			if (ready < 0) return refuse(-errno);
-			if (ready != 1 || input.revents != POLLERR) return refuse(-EBUSY);
+			if (int error = checkPipeClosure(_streamPeers[0].fd(), 0, POLLERR, budget)) return refuse(error);
 			for (size_t i = 1; i < _streamPeers.size(); ++i)
 				if (int error = checkStreamOutput(_streamPeers[i].fd(), {}, budget)) return refuse(error);
+#endif
 #endif
 			return refuse(heldCredentialsVerified);
 		}

@@ -178,6 +178,13 @@ public:
 			const bool preserve = _plan->mode() == Plan::Mode::PreserveExisting;
 			if (int error = SupervisorIssuedStandards::finalized(admit, preserve,
 					preserve ? _plan->openMask() : 7, frame)) return error;
+#ifdef DSERVER_QUALIFY_SINGLE_TASK
+			if (!preserve) {
+				frame.format = htole32(SupervisorIssuedStandards::singleFinal);
+				const SupervisorIssuedStandards::TerminalRequest final{frame, scope.endpoints};
+				if (int error = sendSupervisorPacket(scope.channel.fd(), &final, sizeof(final))) return error;
+			} else
+#endif
 			if (int error = sendSupervisorPacket(scope.channel.fd(), &frame, sizeof(frame))) return error;
 			scope.channel = FD();
 			return 0;
@@ -190,9 +197,16 @@ public:
 		if (!_held || !_held->credentials || !_selection || !_selection->executable ||
 				!_selection->credentialPlan || !hasVerifiedOwners()) return -ESTALE;
 		const auto& before = _selection->credentialPlan->before;
+#ifdef DSERVER_QUALIFY_SINGLE_TASK
+		if (terminal) return -EPERM;
+		return SupervisorIssuedStandards::singleCredentialStatus(*_held->credentials, admit,
+			SupervisorStandardProtocol::Command::fromExecutable(*_selection->executable),
+			before.real_uid, before.real_gid);
+#else
 		return SupervisorIssuedStandards::heldCredentialStatus(*_held->credentials, admit,
 			SupervisorStandardProtocol::Command::fromExecutable(*_selection->executable),
 			before.real_uid, before.real_gid, terminal);
+#endif
 	}
 
 	bool needsVerification() const noexcept { return (_session || _plan || _supervisor) && !_verified; }

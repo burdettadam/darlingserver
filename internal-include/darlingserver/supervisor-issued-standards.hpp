@@ -45,6 +45,17 @@ struct SupervisorIssuedStandards {
     // Terminal qualification never has a resume acknowledgement. Neither
     // preparation nor an ordinary publication can stand in for this exchange.
     static constexpr uint32_t terminalHold = 20, terminalPublication = 21;
+    // Disjoint from installed and terminal exchanges at every phase.
+    static constexpr uint32_t singleRequest = 27, singleHold = 28, singlePublication = 29,
+        singleReceipt = 30, singleFinal = 31;
+    static int singleCredentialStatus(const CredentialReply& held,
+            const SupervisorStandardProtocol::Binding& admit,
+            const SupervisorStandardProtocol::Command& image, uint32_t uid, uint32_t gid) noexcept {
+        CredentialReply expected{};
+        if (int error = credentialReply(admit, image, uid, gid, false, expected)) return error;
+        expected.stop.format = htole32(singleHold);
+        return std::memcmp(&held, &expected, sizeof(expected)) ? -ESTALE : 0;
+    }
     static int heldCredentialStatus(const CredentialReply& held,
             const SupervisorStandardProtocol::Binding& admit,
             const SupervisorStandardProtocol::Command& image, uint32_t uid, uint32_t gid,

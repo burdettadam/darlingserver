@@ -504,7 +504,10 @@ NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope&
 	if (installedRepair) {
 		if (int error = SupervisorIssuedStandards::credentialReply(selected, *scope.command,
 				scope.uid, scope.gid, published, credentials)) return {error};
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+#ifdef DSERVER_QUALIFY_SINGLE_TASK
+		credentials.stop.format = htole32(published ? SupervisorIssuedStandards::singleReceipt :
+			SupervisorIssuedStandards::singleHold);
+#elif defined(DSERVER_QUALIFY_HELD_CREDENTIALS)
 		credentials.stop.format = htole32(SupervisorIssuedStandards::terminalHold);
 #endif
 	}
@@ -513,7 +516,10 @@ NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope&
 		published ? SupervisorIssuedStandards::publication(selected, request, expected) :
 		SupervisorIssuedStandards::completion(selected, request, expected)) return {error};
 	if (installedRepair && published) request.format = htole32(SupervisorIssuedStandards::installedPublication);
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+#ifdef DSERVER_QUALIFY_SINGLE_TASK
+	if (installedRepair) request.format = htole32(published ? SupervisorIssuedStandards::singlePublication :
+		SupervisorIssuedStandards::singleRequest);
+#elif defined(DSERVER_QUALIFY_HELD_CREDENTIALS)
 	if (installedRepair && published) request.format = htole32(SupervisorIssuedStandards::terminalPublication);
 #endif
 	if (int error = image->supervisorStatus()) return {error};
@@ -542,7 +548,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope&
 #endif
 	auto outcome = SupervisorTransport::exchange(budget, _channel.fd(), _supervisor,
 		packet, packetSize, &received, size, 0, lifetime->fd(), reply, started, kind);
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+#if defined(DSERVER_QUALIFY_HELD_CREDENTIALS) && !defined(DSERVER_QUALIFY_SINGLE_TASK)
 	// Even an unexpected valid-looking ACK may never release this attempt.
 	if (installedRepair && published && outcome.succeeded()) outcome = {-EPROTO};
 #endif

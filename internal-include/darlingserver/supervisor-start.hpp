@@ -17,9 +17,9 @@ class StartWatch final {
 	bool dispatched = false;
 	// The restricted policy is noninteractive. Only the existing start
 	// action may authenticate or advance an intent into dispatch.
-	enum class Check { Start, Restriction, Held, Execution, RestrictedStart, QualifiedStart, ExecutionStart };
+	enum class Check { Start, Restriction, Held, SingleTask, Execution, RestrictedStart, QualifiedStart, ExecutionStart };
 	bool noninteractiveCheck() const {
-		return check == Check::Restriction || check == Check::Held || check == Check::Execution;
+		return check == Check::Restriction || check == Check::Held || check == Check::SingleTask || check == Check::Execution;
 	}
 	Check check = Check::Start;
 	const SupervisorPolicy::Interaction interaction;
@@ -99,7 +99,19 @@ class StartWatch final {
 				}
 #endif
 #ifdef DSERVER_QUALIFY_EXEC_DECISION
+#ifdef DSERVER_QUALIFY_SINGLE_TASK
 				if (check == Check::Held) {
+					check = Check::SingleTask;
+					if (SupervisorPolicy::submit(bus, intent.request(), *selected,
+							"io.github.burdettadam.darling.qualify-single-task", SupervisorPolicy::receive,
+							&reply, &pending, SupervisorPolicy::Interaction::None, intent.installation()) < 0)
+						finish();
+					return false;
+				}
+				if (check == Check::SingleTask) {
+#else
+				if (check == Check::Held) {
+#endif
 					check = Check::Execution;
 					if (SupervisorPolicy::submit(bus, intent.request(), *selected,
 							"io.github.burdettadam.darling.qualify-restricted-exec", SupervisorPolicy::receive,

@@ -17,7 +17,9 @@ int main(int argc, char** argv) {
 		if (!strcmp(argv[1], "--observe-start")) return observeStartup(argv[2], Completion::Confirm) ? 1 : 0;
 		if (!strcmp(argv[1], "--observe-exit")) {
 			const int result = observeStartup(argv[2], Completion::SuccessfulExit);
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+#ifdef DSERVER_QUALIFY_SINGLE_TASK
+			if (result == DarlingServer::ExternalSupervisor::emptyInputRefused) return 77;
+#elif defined(DSERVER_QUALIFY_HELD_CREDENTIALS)
 			if (result == DarlingServer::ExternalSupervisor::heldCredentialsVerified) return 76;
 #endif
 			return result ? 1 : 0;

@@ -79,7 +79,7 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 						const SupervisorStandardProtocol::Binding current{3, id(), eternalID(),
 							_execImageSequence, attempt, dserver_exec_startup_admit, 0};
 #ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
-						// A terminal VM transaction never admits a runnable image.
+						// All isolated VM modes require the same authorization checks.
 						// Require all preparation checks again under the task lock,
 						// plus the separate one-shot decision for this exact stop.
 						if (!repair || transaction.needsVerification()) return -ESTALE;
@@ -92,7 +92,12 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 								plan.before_tainted || plan.executable_uid || plan.executable_gid ||
 								plan.executable_mode != 04755 || !plan.before.real_uid || !plan.before.real_gid)
 							return -EPERM;
+#ifdef DSERVER_QUALIFY_SINGLE_TASK
+						if (dtape_task_allows_external_observers(task.get())) return -EPERM;
+						return transaction.heldCredentialStatus(current);
+#else
 						return transaction.heldCredentialStatus(current, true);
+#endif
 #else
 						if (int error = transaction.heldCredentialStatus(current)) return error;
 #endif
