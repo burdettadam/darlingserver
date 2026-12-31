@@ -104,9 +104,13 @@ struct Process {
 	int error=0, retired=0, notifications=0;
 	uint64_t eternalID() const { return 7; }
 	bool _hasSelectedStartupFilesystemLocked() { return selected; }
+	int _execPreparationStatusLocked(uint64_t id) {
+		REQUIRE(id == 3 && _rwlock.held && !task.locked);
+		return 0;
+	}
 	int _execCompletionStatusLocked(uint64_t id) {
-		REQUIRE(id == 3 && _rwlock.held);
-		return task.locked ? error : 0;
+		REQUIRE(id == 3 && _rwlock.held && task.locked);
+		return error;
 	}
 	void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries&) {
 		REQUIRE(task.locked && _rwlock.held); ++retired;

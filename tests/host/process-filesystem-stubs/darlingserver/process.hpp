@@ -350,5 +350,6 @@ public:
 };
 
 // The ordinary component adapter has no selected image/signing admission.
+inline int Process::_execPreparationStatusLocked(ExecAttemptID id) const { return _execCompletionStatusLocked(id); }
 inline int Process::_execCompletionStatusLocked(ExecAttemptID) const { return -EOPNOTSUPP; }
 }

@@ -69,7 +69,7 @@ int DarlingServer::Process::dispatchExecCompletion(std::shared_ptr<Thread> threa
 		std::lock(lock, threadLock);
 		if (!processIdentity || processIdentity != eternalID() || !attempt || _activeExecAttempt != attempt ||
 			!_activeSelectedExec || !_activeSelectedExec->supervisor || !_execReplacementReady) return -ESTALE;
-		if (int error = _execCompletionStatusLocked(attempt)) return error;
+		if (int error = _execPreparationStatusLocked(attempt)) return error;
 		if (!_replacementImageMemoryCapture || !_replacementImageMemoryCapture->standardPlanEscrowEnabled() ||
 			!_imageMemory || !_pidfd) return -EOPNOTSUPP;
 		work->selected = _activeSelectedExec;

@@ -467,13 +467,13 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		}
 #ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
 		if (phase == dserver_exec_startup_confirm && result->restricted) {
-			// Validate the tentative receipt under both locks, without ever
-			// publishing a successful Confirm or releasing the guest image.
-			// The worker keeps the candidate alive until after unlocking.
-			const int status = _selectedExecStandardPlanStatusLocked(*result->selected, true);
-			if (!result->expectedConfirmation) result->selected->standardConfirmation.reset();
-			if (status) return status;
-			return -EOPNOTSUPP;
+			// A valid receipt lets the protected loader register this image
+			// and request the supervisor's second stop. ExecComplete still
+			// requires separate activation authority under the task lock.
+			if (int error = _selectedExecStandardPlanStatusLocked(*result->selected, true)) {
+				if (!result->expectedConfirmation) result->selected->standardConfirmation.reset();
+				return error;
+			}
 		}
 #endif
 		runtimeRoot.swap(outputRoot);

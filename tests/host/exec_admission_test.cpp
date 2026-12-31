@@ -87,6 +87,7 @@ public:
 	bool _csMayRegister = false;
 	bool _hasSelectedStartupFilesystemLocked() const { return bool(_developmentFilesystem); }
 	bool _publicationAcceptedLocked() const;
+	int _execPreparationStatusLocked(ExecAttemptID) const;
 	int _execCompletionStatusLocked(ExecAttemptID) const;
 	bool setTracerProcess(std::shared_ptr<Process>);
 	uint64_t identity = 17, _execImageSequence = 3;

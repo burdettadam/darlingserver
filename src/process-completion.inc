@@ -44,7 +44,7 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 				(!_imageMemory || !_imageMemory->matches(processIdentity, _execImageSequence) ||
 				_execImageSequence != attempt)) return -ESTALE;
 			if (selected) {
-				if (int error = _execCompletionStatusLocked(attempt)) return error;
+				if (int error = _execPreparationStatusLocked(attempt)) return error;
 			}
 			if (task && task.get() != _dtapeTask) return -ESTALE;
 			if (!task) {

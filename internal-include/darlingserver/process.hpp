@@ -394,6 +394,7 @@ namespace DarlingServer {
 				_forkCheckinState == ForkCheckinState::Complete;
 		}
 		int _selectedExecAdmissionStatusLocked() const;
+		int _execPreparationStatusLocked(ExecAttemptID attempt) const;
 		int _execCompletionStatusLocked(ExecAttemptID attempt) const;
 		int _selectedExecStartupStatusLocked(const PreparedExec& selected) const;
 		int _selectedExecStandardObservationStatusLocked(const PreparedExec& selected) const;

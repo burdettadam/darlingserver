@@ -300,6 +300,7 @@ public:
 class ReplacementImageMemoryCapture {
 public:
     bool standardPlanEscrowEnabled() const noexcept { return false; }
+    bool holdsCompletion() const noexcept { return false; }
     const SupervisorMemoryMode _mode = SupervisorMemoryMode::WriteOnly;
     static inline thread_local unsigned calls = 0;
     static inline thread_local std::function<NativeWorkOutcome(const NativeWorkContext&)> duringCapture;
@@ -574,6 +575,7 @@ struct Process: std::enable_shared_from_this<Process> {
     int _selectedExecStartupStatusLocked(const PreparedExec&) const {
         return selectedReplacementPreflightControl ? 0 : -EOPNOTSUPP;
     }
+    int _execPreparationStatusLocked(ExecAttemptID id) const { return _execCompletionStatusLocked(id); }
     int _execCompletionStatusLocked(ExecAttemptID) const { return -EOPNOTSUPP; }
     void _completeDevelopmentFilesystemExecLocked(Filesystem::ProcessState::RetiredEntries&) noexcept {}
 #if EXEC_IMAGE_PROTOCOL

@@ -100,7 +100,7 @@ int DarlingServer::Process::_selectedExecStandardPlanStatusLocked(const Prepared
 	return 0;
 };
 
-int DarlingServer::Process::_execCompletionStatusLocked(ExecAttemptID attempt) const {
+int DarlingServer::Process::_execPreparationStatusLocked(ExecAttemptID attempt) const {
 	const bool managed = _hasSelectedStartupFilesystemLocked();
 	const auto& prepared = managed ? _activeSelectedExec : _publishedExec;
 	if (!prepared || prepared->attempt != attempt || _activeExecAttempt != attempt ||
@@ -134,10 +134,6 @@ int DarlingServer::Process::_execCompletionStatusLocked(ExecAttemptID attempt) c
 		prepared->executable->source() != _activeExecImage || prepared->publishedAdmission) return -ESTALE;
 	if (!prepared->startupAdmitted || !prepared->admittedStandardDescriptors) return -EPROTO;
 	if (int error = _selectedExecStartupStatusLocked(*prepared)) return error;
-	// Completion always requires activation authority, including under the
-	// task lock and even if a loader omitted the Confirm RPC.
-	if (int error = prepared->startup->admission->status(eternalID(), attempt,
-		plan, prepared->startup->disposition)) return error;
 	if (!prepared->admittedStandardDescriptors->matches(prepared->session, eternalID(),
 		prepared->session->attachment, _execImageSequence, attempt)) return -ESTALE;
 	if (int error = _selectedExecStandardPlanStatusLocked(*prepared, true)) return error;
@@ -149,4 +145,14 @@ int DarlingServer::Process::_execCompletionStatusLocked(ExecAttemptID attempt) c
 		prepared->registeredImage.owner_before(_csImage) || _csImage.owner_before(prepared->registeredImage))
 		return -EPERM;
 	return 0;
+};
+
+// Invoked under the task lock by the credential commit callback. Preparing
+// a held attempt, including a confirmed descriptor plan, grants no authority.
+int DarlingServer::Process::_execCompletionStatusLocked(ExecAttemptID attempt) const {
+	if (int error = _execPreparationStatusLocked(attempt)) return error;
+	if (!_hasSelectedStartupFilesystemLocked()) return 0; // Published admission was checked above.
+	const auto& prepared = _activeSelectedExec;
+	return prepared->startup->admission->status(eternalID(), attempt,
+		*prepared->credentialPlan, prepared->startup->disposition);
 };

@@ -13,7 +13,7 @@ if(DARLING_COMPOSEFS_OBSERVED_STARTUP AND NOT DARLING_INSTALLED_WRITABLE)
 endif()
 option(DSERVER_OBSERVED_USER_COMMAND "Start a fixed ordinary user command instead of guest launchd" OFF)
 option(DSERVER_QUALIFY_RESTRICTED_PREPARATION
-    "Exercise supervised restricted preparation up to Confirm without credential activation" OFF)
+    "Exercise supervised restricted preparation through the completion stop without credential activation" OFF)
 if(DSERVER_QUALIFY_RESTRICTED_PREPARATION)
     if(NOT DSERVER_OBSERVED_USER_COMMAND OR NOT DSERVER_OBSERVED_APPARMOR OR
        NOT TARGET dserver_supervisor_installation OR NOT TARGET darlingserver)
