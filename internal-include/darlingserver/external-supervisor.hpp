@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <darlingserver/native-work.hpp>
+#include <darlingserver/supervisor-transport.hpp>
 #include <darlingserver/startup-birth-report.hpp>
 #include <darlingserver/capture-policy.hpp>
 #include <optional>
@@ -10,6 +11,7 @@
 #include <darlingserver/supervisor-request-lifetime.hpp>
 #include <darlingserver/supervisor-installation.hpp>
 #include <darlingserver/supervisor-issued-standards.hpp>
+#include <darlingserver/supervisor-fork-protocol.hpp>
 #include <darlingserver/native-exec-generation.hpp>
 #include <darlingserver/supervisor-memory-protocol.hpp>
 
@@ -82,6 +84,7 @@ public:
 	// return this result, after publication checks and observer retirement.
 	static constexpr int heldCredentialsVerified = 0x4454;
 	static constexpr int emptyInputRefused = 0x4455;
+    static constexpr int installedForkHeld = 0x4456;
 	struct MemoryLaunch {
 		NativeExecGenerationObserver::CaptureIdentity identity;
 		FD verifiedInitialImage;
@@ -297,7 +300,8 @@ private:
 	int releaseObservedChild(const NativeWorkContext& context);
 	std::optional<LaunchCaller> _caller;
 	std::optional<StartupWriterPin> _writer;
-	int waitForPeer(int fd, short events, const NativeWorkContext& budget, int paired = -1) const;
+	int waitForPeer(int fd, short events, const NativeWorkContext& budget, int paired = -1,
+        SupervisorTransport::WaitActivity activity = {}) const;
 	int writerFd() const { return _writer ? _writer->lifetime.fd() : -1; }
 	int callerFd() const { return _caller ? _caller->lifetime.fd() : -1; }
 	int writerStatus() const;
@@ -350,7 +354,8 @@ private:
 	int validateLaunch() const;
 	int checkServerImages() const;
 	template<class Read>
-	int awaitInput(int fd, const NativeWorkContext& budget, Read read) const;
+	int awaitInput(int fd, const NativeWorkContext& budget, Read read, int paired = -1,
+        SupervisorTransport::WaitActivity activity = {}) const;
 	template<class Validate, class Send>
 	int sendReply(int fd, const NativeWorkContext& budget, Validate validate, Send send) const;
 public:
@@ -487,6 +492,16 @@ public:
 	// After the loader resumes from Confirm, only that exact continuation
 	// may reach the completion stop. Authenticate the server on the
 	// replacement channel. Return the stop only after publication.
+    struct InstalledFork {
+        NativeExecGenerationObserver::Generation creator;
+        NativeExecGenerationObserver::ForkMemoryPair memory;
+        FD initial, replacement;
+        uint64_t issuer = 0, operation = 0, childIdentity = 0;
+    };
+    uint64_t _lastForkOperation = 0;
+    int holdInstalledFork(NativeExecGenerationObserver& observer, const SupervisorStandardProtocol::Binding& admit,
+        IssuedStandards& authority,
+        InstalledFork& output, const NativeWorkContext& context);
 	int holdRepairForCompletion(NativeExecGenerationObserver& observer,
 		const SupervisorStandardProtocol::Binding& admit, IssuedStandards& authority,
 		NativeExecGenerationObserver::Generation& completion, const NativeWorkContext& context = {});

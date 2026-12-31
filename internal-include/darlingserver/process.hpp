@@ -72,6 +72,7 @@ namespace DarlingServer {
 	class InitialImageMemoryCapture;
 	class NativeForkBirth;
 	class ReplacementImageMemoryCapture;
+	class SupervisedForkLease;
 	class SupervisorStandardObservation;
 	class ExecStandardPlan;
 	class RetainedImageMemoryFixture;
@@ -289,11 +290,25 @@ namespace DarlingServer {
 #ifdef DARLING_TEST_FORK_BIRTH
 			std::shared_ptr<class NativeForkBirth> birth;
 #endif
+			bool supervised = false;
+			uint64_t operation = 0;
+			std::shared_ptr<ReplacementImageMemoryCapture> parentCapture;
+			std::shared_ptr<const RetainedImageMemory> parentImage;
+			std::shared_ptr<const ForkCredentials> parentSnapshot;
+			std::shared_ptr<const Filesystem::ProcessState> parentFilesystem;
+			BlockingWorkProvenance parentWork;
+			std::shared_ptr<FD> verifiedChild;
+			std::shared_ptr<SupervisedForkLease> lease;
 		};
 		std::unordered_map<uint64_t, SelectedForkChannels> _selectedForkChannels;
 		int _bindSelectedFork(const PendingRegistration& pending, uint64_t operation, int reservationDescriptor);
 		int _prepareSelectedForkChannels(uint64_t issuer, int initial, int replacement,
 			std::shared_ptr<ForkReservation> reservation, uint64_t& operation);
+		struct SupervisedForkPrepareWork;
+		int _prepareSupervisedFork(const std::shared_ptr<Thread>& thread, uint64_t& operation, FD& reservation);
+		int _supervisedForkParentReady(const std::shared_ptr<Thread>& thread, uint64_t operation);
+		int _supervisedForkRecordStatusLocked(const std::shared_ptr<const SelectedForkChannels>& record, bool installed) const;
+		int _completeSupervisedForkInstallation(const std::shared_ptr<Thread>& thread, uint64_t operation);
 		int _cancelSelectedForkChannels(uint64_t issuer, uint64_t operation);
 		void _retireSelectedForkChannels(uint64_t issuer) noexcept;
 #ifdef DARLING_TEST_FORK_BIRTH
@@ -420,6 +435,7 @@ namespace DarlingServer {
 			std::shared_ptr<ReplacementImageMemoryCapture> replacement;
 		};
 		std::unique_ptr<const PreparedForkChannels> _selectedPreparedChannels;
+		std::shared_ptr<const SelectedForkChannels> _selectedForkRecord;
 		std::shared_ptr<ForkReservation::Completion> _selectedForkCompletion;
 		std::weak_ptr<Process> _selectedForkParent;
 		uint64_t _selectedForkIssuer = 0;

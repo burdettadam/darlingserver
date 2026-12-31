@@ -1892,10 +1892,12 @@ int main(int argc, char** argv) {
 #if defined(DSERVER_QUALIFY_PRIVATE_STREAMS) || defined(DSERVER_QUALIFY_HELD_CREDENTIALS)
 		// Only the disposable namespace init is single-task. Leave the
 		// server and the invoking user's resource limits untouched.
-		const struct rlimit tasks{0, 0};
-		if (!DarlingServer::InstalledWritable::observed || !getuid() ||
-				prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1 ||
-				setrlimit(RLIMIT_NPROC, &tasks)) _exit(EX_OSERR);
+        if (!DarlingServer::InstalledWritable::observed || !getuid() ||
+                prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) _exit(EX_OSERR);
+#ifndef DSERVER_QUALIFY_SUDO_COMMAND
+        const struct rlimit tasks{0, 0};
+        if (setrlimit(RLIMIT_NPROC, &tasks)) _exit(EX_OSERR);
+#endif
 #endif
 		if (DarlingServer::InstalledWritable::observed) {
 			if (protectStartupMemory()) _exit(EX_OSERR);

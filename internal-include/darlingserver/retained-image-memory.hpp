@@ -27,6 +27,40 @@ class RetainedImageMemoryFixture;
 class StartupComposefsChild;
 class InitialImageMemoryCapture;
 class ReplacementImageMemoryCapture;
+class RetainedImageMemory;
+class SupervisedForkLease {
+    friend class ReplacementImageMemoryCapture;
+    const FD _channel;
+    const SupervisorStandardProtocol::Binding _parent;
+    const uint64_t _issuer, _operation;
+    const std::shared_ptr<const RetainedImageMemory> _image;
+    FD _initial, _replacement, _child;
+    std::atomic<bool> _boundRequested{false};
+    enum class Outcome { Unarmed, Pending, ChannelsTaken, Installed, Cancelled };
+    std::atomic<Outcome> _outcome{Outcome::Unarmed};
+    SupervisedForkLease(FD channel, const SupervisorStandardProtocol::Binding& parent,
+        uint64_t issuer, uint64_t operation, std::shared_ptr<const RetainedImageMemory> image):
+        _channel(std::move(channel)), _parent(parent), _issuer(issuer), _operation(operation), _image(std::move(image)) {}
+public:
+    SupervisedForkLease(const SupervisedForkLease&) = delete;
+    SupervisedForkLease& operator=(const SupervisedForkLease&) = delete;
+    bool active() const noexcept {
+        const auto state = _outcome.load(std::memory_order_acquire);
+        return state == Outcome::Pending || state == Outcome::ChannelsTaken;
+    }
+    bool channelsTaken() const noexcept { return _outcome.load(std::memory_order_acquire) == Outcome::ChannelsTaken; }
+    bool installed() const noexcept { return _outcome.load(std::memory_order_acquire) == Outcome::Installed; }
+    void cancel() noexcept {
+        auto state = _outcome.load(std::memory_order_acquire);
+        while (state == Outcome::Pending || state == Outcome::ChannelsTaken) {
+            if (_outcome.compare_exchange_weak(state, Outcome::Cancelled, std::memory_order_acq_rel)) {
+                shutdown(_channel.fd(), SHUT_RDWR);
+                return;
+            }
+        }
+    }
+    ~SupervisedForkLease() { cancel(); }
+};
 
 // One kernel-retained native address space. Initial startup admission uses the
 // explicitly configured, one-shot native capture below. Neither a guest address
@@ -174,6 +208,29 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 		bool disposeStandardDescriptors = false, SupervisorMemoryMode mode = SupervisorMemoryMode::WriteOnly,
 		bool escrowStandardPlans = false);
 	int prepareForkChannels(pid_t process, uint64_t identity, int initial, int replacement);
+    struct SupervisedFork {
+        SupervisorStandardProtocol::Binding parent{};
+        uint64_t issuer = 0, operation = 0;
+        bool birthObserved = false, childBound = false;
+        std::weak_ptr<SupervisedForkLease> lease;
+
+    };
+    std::optional<SupervisedFork> _supervisedFork;
+    uint64_t _lastSupervisedFork = 0;
+    std::atomic<uint64_t> _forkReadySequence{0};
+    int checkForkParent(const std::shared_ptr<const RetainedImageMemory>& image, int parentPin) const;
+    int prepareSupervisedChildChannels(pid_t child, uint64_t issuer, uint64_t operation,
+        int initial, int replacement, int childPin, const std::shared_ptr<SupervisedForkLease>& proof);
+    NativeWorkOutcome prepareSupervisedFork(const NativeWorkContext& context, uint64_t issuer,
+        uint64_t operation, const std::shared_ptr<const RetainedImageMemory>& image, int parentPin,
+        FD& initial, FD& replacement, std::shared_ptr<SupervisedForkLease>& lease);
+    NativeWorkOutcome observeSupervisedFork(const NativeWorkContext& context, uint64_t issuer,
+        uint64_t operation, const std::shared_ptr<const RetainedImageMemory>& image, int parentPin, FD& child);
+    NativeWorkOutcome acknowledgeSupervisedFork(const NativeWorkContext& context, uint64_t issuer,
+        uint64_t operation, const std::shared_ptr<const RetainedImageMemory>& image, int parentPin);
+    NativeWorkOutcome completeSupervisedFork(const NativeWorkContext& context, uint64_t issuer,
+        uint64_t operation, const std::shared_ptr<const RetainedImageMemory>& image, int parentPin);
+
 	int bindInitial(const std::shared_ptr<const RetainedImageMemory>& image);
 	int capture(const RetainedImageMemory::CaptureBinding& selected, int lifetimeDescriptor,
 		std::shared_ptr<const RetainedImageMemory>& output);

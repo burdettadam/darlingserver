@@ -50,7 +50,7 @@ appended_names = upstream_names + fork_names + current_upstream_names
 def upstream_definition(line):
     return any(re.search(r'\b' + name + r'\b', line) or
                re.search(r'\b\w*_' + name + r'(?:_t)?\b', line)
-               for name in appended_names + ('legacy_held_owner',))
+               for name in appended_names + ('legacy_held_owner', 'fork_prepare_supervised'))
 
 
 caller_fd_names = tuple('readonly_filesystem_' + name for name in
@@ -68,6 +68,18 @@ def digest(value):
 
 
 class GeneratorControls(unittest.TestCase):
+    def test_supervised_fork_appends_without_guest_channel_descriptors(self):
+        self.assertEqual(digest(json.dumps(scope['calls'][:225], separators=(',', ':'))),
+                         '7958ef4e807863d34fa7e19a1ae885b0beca0de7ab94952babd27c30e40cf0be')
+        self.assertEqual(scope['calls'][225], ('fork_prepare_supervised', [],
+            [('operation', 'uint64_t'), ('reservation_fd', '@fd')], scope['BOUNDED_CALL']))
+        self.assertIn('dserver_callnum_fork_prepare_supervised = 226U,', header)
+        self.assertIn('int dserver_rpc_fork_prepare_supervised(uint64_t* out_operation, int* out_reservation_fd)', header)
+        selected = next(call for call in scope['calls'] if call[0] == 'fork_prepare_selected')
+        self.assertEqual(selected, ('fork_prepare_selected',
+            [('initial_fd', '@fd'), ('replacement_fd', '@fd')],
+            [('operation', 'uint64_t'), ('reservation_fd', '@fd')], scope['BOUNDED_CALL']))
+
     def test_incoming_upstream_calls_follow_all_existing_fork_calls(self):
         self.assertEqual(tuple(call[0] for call in scope['calls'][162:162 + len(appended_names)]), appended_names)
         for number, name in enumerate(appended_names, 163):
@@ -84,7 +96,7 @@ class GeneratorControls(unittest.TestCase):
 
     def test_exec_preparation_is_append_only(self):
         calls = scope['calls']
-        self.assertEqual(len(calls), 164 + len(appended_names))
+        self.assertEqual(len(calls), 165 + len(appended_names))
         self.assertEqual(calls[203], ('development_filesystem_path_stat', [
             ('path_length', 'uint32_t'), ('path', '@bytes[4096]', 'path_length'),
             ('final_symlink', 'uint32_t')], scope['_typed_stat'], scope['BOUNDED_CALL']))
@@ -144,7 +156,7 @@ class GeneratorControls(unittest.TestCase):
     def test_previous_schemas_and_call_numbers_unchanged(self):
         # Frozen from server 6cea720693d667e5ec55ab7be7a8c2b06beb0db1.
         calls = scope['calls']
-        self.assertEqual(len(calls), 164 + len(appended_names))
+        self.assertEqual(len(calls), 165 + len(appended_names))
         # Complete enumeration protocol at e93824c is frozen.
         self.assertEqual(digest(json.dumps(calls[:156], separators=(',', ':'))),
             '25a5076bf1a77c4f177238229c2ecf7707de9b1ca0019bd6b880d0ca5259fe9d')
@@ -453,13 +465,13 @@ class GeneratorControls(unittest.TestCase):
     def test_atomic_descriptor_receive_is_scoped_to_bounded_descriptor_outputs(self):
         for name in ('readonly_filesystem_open', 'native_pipe_create', 'readonly_filesystem_open_policy', 'readonly_filesystem_open_cwd',
                      'readonly_filesystem_open_path', 'readonly_filesystem_open_at', 'readonly_filesystem_prepare_exec', 'exec_startup',
-                     'fork_prepare_selected'):
+                     'fork_prepare_selected', 'fork_prepare_supervised'):
             block = library.split('int dserver_rpc_explicit_' + name + '(', 1)[1].split('\n};', 1)[0]
             self.assertIn('#ifdef dserver_rpc_hooks_receive_message_cloexec', block)
             self.assertIn('dserver_rpc_hooks_receive_message_cloexec(server_socket,', block)
             self.assertIn('return dserver_rpc_hooks_get_unsupported_status();', block)
         # No legacy wrapper silently adopts a different descriptor flag policy.
-        self.assertEqual(library.count('dserver_rpc_hooks_receive_message_cloexec(server_socket,'), 9)
+        self.assertEqual(library.count('dserver_rpc_hooks_receive_message_cloexec(server_socket,'), 10)
 
     def test_native_pipe_reply_owns_both_descriptors_before_allocation(self):
         block = internal.split('class Call::NativePipeCreate:', 1)[1].split('\n\tclass Call::', 1)[0]

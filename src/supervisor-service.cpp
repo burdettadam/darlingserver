@@ -17,7 +17,11 @@ int main(int argc, char** argv) {
 		if (!strcmp(argv[1], "--observe-start")) return observeStartup(argv[2], Completion::Confirm) ? 1 : 0;
 		if (!strcmp(argv[1], "--observe-exit")) {
 			const int result = observeStartup(argv[2], Completion::SuccessfulExit);
-#ifdef DSERVER_QUALIFY_SINGLE_TASK
+#ifdef DSERVER_QUALIFY_SUDO_COMMAND
+            if (result == DarlingServer::ExternalSupervisor::installedForkHeld) return 78;
+            // Keep the existing failure code observable without adding service logs.
+            if (result < 0 && result >= -126) return 128 - result;
+#elif defined(DSERVER_QUALIFY_SINGLE_TASK)
 			if (result == DarlingServer::ExternalSupervisor::emptyInputRefused) return 77;
 #elif defined(DSERVER_QUALIFY_HELD_CREDENTIALS)
 			if (result == DarlingServer::ExternalSupervisor::heldCredentialsVerified) return 76;

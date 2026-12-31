@@ -14,6 +14,11 @@
 #include <unistd.h>
 
 #include "rpc_hooks.h"
+static long receiveCloexec(int socket, struct msghdr* message) {
+	long result = recvmsg(socket, message, MSG_CMSG_CLOEXEC);
+	return result < 0 ? -errno : result;
+}
+#define dserver_rpc_hooks_receive_message_cloexec receiveCloexec
 #include RPC_GENERATED_SOURCE
 
 int hook_socket = -1;
@@ -153,6 +158,55 @@ static void drainNumber(int serverEnd, dserver_callnum_t number) {
 	if (size < (ssize_t)sizeof(header)) abort();
 	memcpy(&header, buffer, sizeof(header));
 	check(header.number == number, "the transport sends the expected RPC request");
+}
+
+static void testSupervisedFork(void) {
+	dserver_rpc_call_fork_prepare_supervised_t request;
+	memset(&request, 0, sizeof(request));
+	request.header.number = dserver_callnum_fork_prepare_supervised;
+	check(dserver_rpc_bounded_request_valid(request.header.number, &request, sizeof(request), 0),
+		"supervised fork preparation accepts its fixed request without descriptors");
+	check(!dserver_rpc_bounded_request_valid(request.header.number, &request, sizeof(request), 1),
+		"supervised fork preparation rejects guest descriptor input");
+	check(!dserver_rpc_bounded_request_valid(request.header.number, &request, sizeof(request) - 1, 0),
+		"supervised fork preparation rejects a truncated request");
+	for (int variant = 0; variant < 5; ++variant) {
+		int sv[2];
+		if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0) abort();
+		hook_socket = sv[0];
+		dserver_rpc_reply_fork_prepare_supervised_t reply;
+		memset(&reply, 0, sizeof(reply));
+		reply.header.number = dserver_callnum_fork_prepare_supervised;
+		reply.body.operation = UINT64_C(0x8000000000000001);
+		reply.body.reservation_fd = 0;
+		if (variant == 3) {
+			reply.header.code = -EACCES;
+			reply.body.operation = 0;
+			reply.body.reservation_fd = -1;
+		}
+		queueRaw(sv[1], &reply, sizeof(reply), variant == 1 || variant == 3 ? 0 : variant == 2 ? 2 : 1, SCM_RIGHTS);
+		int before = openFDCount();
+		uint64_t operation = 77;
+		int reservation = -77;
+		int status = dserver_rpc_fork_prepare_supervised(&operation, variant == 4 ? NULL : &reservation);
+		if (variant == 0) {
+			check(status == 0 && operation == reply.body.operation && reservation >= 0,
+				"supervised fork preparation returns the operation and reservation descriptor");
+			check(openFDCount() == before + 1, "supervised fork preparation transfers exactly one descriptor");
+			check(reservation >= 0 && (fcntl(reservation, F_GETFD) & FD_CLOEXEC),
+				"supervised fork preparation receives the reservation with atomic close-on-exec");
+			if (reservation >= 0) close(reservation);
+		} else if (variant == 4) {
+			check(status == 0 && operation == reply.body.operation && reservation == -77,
+				"supervised fork preparation permits an unused reservation output");
+		} else {
+			check(status == (variant == 3 ? -EACCES : HOOK_BAD_MESSAGE) && operation == 77 && reservation == -77,
+				"supervised fork preparation preserves outputs on refusal or malformed reply");
+		}
+		check(openFDCount() == before, "supervised fork preparation closes every untransferred descriptor");
+		drainNumber(sv[1], dserver_callnum_fork_prepare_supervised);
+		close(sv[0]); close(sv[1]);
+	}
 }
 
 static void queueRefusal() {
@@ -676,6 +730,7 @@ int main() {
 
 	queueRefusal();
 	testSelectedForkEnvelope();
+	testSupervisedFork();
 	testRejectedOwnership();
 	testControlBounds();
 	testValidAndDuplicateOwnership();

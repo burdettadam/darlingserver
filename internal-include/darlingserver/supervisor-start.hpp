@@ -99,11 +99,16 @@ class StartWatch final {
 				}
 #endif
 #ifdef DSERVER_QUALIFY_EXEC_DECISION
-#ifdef DSERVER_QUALIFY_SINGLE_TASK
+#ifdef DSERVER_QUALIFY_SUPERVISED_TASK
 				if (check == Check::Held) {
 					check = Check::SingleTask;
+#ifdef DSERVER_QUALIFY_SUDO_COMMAND
+					constexpr auto action = "io.github.burdettadam.darling.qualify-sudo-command";
+#else
+					constexpr auto action = "io.github.burdettadam.darling.qualify-single-task";
+#endif
 					if (SupervisorPolicy::submit(bus, intent.request(), *selected,
-							"io.github.burdettadam.darling.qualify-single-task", SupervisorPolicy::receive,
+							action, SupervisorPolicy::receive,
 							&reply, &pending, SupervisorPolicy::Interaction::None, intent.installation()) < 0)
 						finish();
 					return false;

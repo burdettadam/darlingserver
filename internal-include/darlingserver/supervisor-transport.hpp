@@ -12,9 +12,19 @@ struct PolicyWatches {
 	int revision, scope;
 };
 
+// Borrowed for this wait only. Service must be nonblocking and leave the
+// watched descriptors and their queued transport data owned by the caller.
+struct WaitActivity {
+	int (*service)(void*) = nullptr;
+	void* context = nullptr;
+};
+
 inline NativeWorkOutcome waitCapture(const NativeWorkContext& context, int channel,
 	int lifetimeDescriptor, int supervisorLifetime, short events, int callerLifetime = -1,
-	int pairedChannel = -1, int writerLifetime = -1, PolicyWatches policy = {-1, -1}) {
+	int pairedChannel = -1, int writerLifetime = -1, PolicyWatches policy = {-1, -1},
+	WaitActivity activity = {}) {
+	bool rechecking = false;
+	int activityStatus = 0;
 	for (;;) {
 		if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
 		// A paired socket is watched for shutdown only. Data queued for a
@@ -25,19 +35,28 @@ inline NativeWorkOutcome waitCapture(const NativeWorkContext& context, int chann
 			{pairedChannel, POLLRDHUP, 0}, {writerLifetime, POLLIN | POLLHUP, 0},
 			{policy.revision, POLLIN, 0}, {policy.scope, POLLIN, 0}};
 		// poll ignores negative descriptors for absent launch participants.
-		const int ready = poll(pending, sizeof(pending) / sizeof(*pending), context.pollTimeoutMilliseconds());
+		const int ready = poll(pending, sizeof(pending) / sizeof(*pending),
+			rechecking ? 0 : context.pollTimeoutMilliseconds());
 		if (ready < 0) { if (errno == EINTR) continue; return {-errno}; }
 		if (auto outcome = context.checkpoint(); !outcome.succeeded()) return outcome;
-		// A slice timeout is a chance to observe retirement. Only the single
-		// entry deadline ends the operation, including across interrupted polls.
-		if (!ready) continue;
 		// Never consume either watch. Invalidation wins even when the
 		// publication message was already queued in the same poll cycle.
 		if (pending[6].revents || pending[7].revents) return {-ESTALE};
 		if (pending[1].revents || pending[3].revents || pending[5].revents) return {-ESRCH};
 		if (pending[2].revents || pending[4].revents) return {-EPIPE};
-		if (pairedChannel >= 0 && (pending[0].revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)))
+		if ((pairedChannel >= 0 || activity.service) &&
+			(pending[0].revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)))
 			return {-EPIPE};
+		// Service once per slice, even when idle. A callback can queue a
+		// revocation or wake the channel. Resample before publishing either
+		// result and keep the original deadline across interrupted polls.
+		if (activity.service && !rechecking) {
+			activityStatus = activity.service(activity.context);
+			rechecking = true;
+			continue;
+		}
+		if (activityStatus < 0) return {activityStatus};
+		rechecking = false;
 		if (pending[0].revents & events) return {};
 		if (pending[0].revents) return {-EPIPE};
 	}

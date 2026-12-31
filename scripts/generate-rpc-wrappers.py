@@ -1878,6 +1878,11 @@ calls.append(('legacy_held_owner', [('descriptor', '@fd')],
     [('bound', 'uint32_t'), ('uid', 'uint32_t'), ('gid', 'uint32_t'), ('permissions', 'uint32_t')],
     BOUNDED_CALL | CALLER_FD_SEND_ERRORS))
 
+# Supervisor-owned child channels never cross the guest RPC boundary. Keep
+# this separate from fork_prepare_selected, whose two-descriptor ABI is fixed.
+calls.append(('fork_prepare_supervised', [],
+    [('operation', 'uint64_t'), ('reservation_fd', '@fd')], BOUNDED_CALL))
+
 test_attached_stat = sys.argv[5:] == ['--test-attached-stat']
 if test_attached_stat:
 	calls.append(('test_attached_stat', [], []))

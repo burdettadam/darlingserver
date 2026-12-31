@@ -29,6 +29,24 @@ int main() {
 	std::printf("native pidfd capture=%d\n", rc);
 	close(native);
 
+	{
+		Table supervised;
+		const uint64_t operation = (uint64_t{1} << 63) | 1;
+		auto waiting = std::make_shared<Wake>();
+		CHECK(supervised.adoptSupervised(0, operation) == -EINVAL);
+		CHECK(supervised.adoptSupervised(10, 1) == -EINVAL);
+		CHECK(!supervised.adoptSupervised(10, operation));
+		CHECK(supervised.adoptSupervised(10, operation) == -EALREADY);
+		CHECK(supervised.complete(operation, 101) == -ESRCH);
+		CHECK(supervised.wait(20, operation, 101, a, waiting) == -ESRCH);
+		CHECK(supervised.wait(10, operation, 101, a, waiting) == -EINPROGRESS);
+		CHECK(supervised.bind(operation, 102, a) == -ESRCH);
+		CHECK(supervised.bind(operation, 101, b) == -ESRCH);
+		CHECK(!supervised.bind(operation, 101, a));
+		CHECK(!supervised.complete(operation, 101) && waiting->count == 1);
+		CHECK(!supervised.finish(10, operation, waiting, false));
+		CHECK(supervised.wait(10, operation, 101, a, waiting) == -ESRCH);
+	}
 	uint64_t x, y, old;
 	{
 		Table operations;

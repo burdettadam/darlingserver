@@ -222,8 +222,50 @@ static void policyCancellation() {
 	}
 }
 
+static void captureActivity() {
+	int sockets[2], pipe[2];
+	check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sockets));
+	check(!pipe2(pipe, O_CLOEXEC | O_NONBLOCK));
+	FD channel(sockets[0]), peer(sockets[1]), watch(pipe[0]), trigger(pipe[1]);
+	bool cancelled = false;
+	const auto budget = NativeWorkContext([&] { return cancelled; })
+		.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(2));
+	auto wait = [&](auto service) {
+		return SupervisorTransport::waitCapture(budget, channel.fd(), -1, -1, POLLIN,
+			-1, -1, -1, {-1, watch.fd()}, {[](void* data) {
+				return (*static_cast<decltype(service)*>(data))();
+			}, &service});
+	};
+
+	// With no other worker, only the second idle slice can queue the reply.
+	int calls = 0;
+	check(wait([&] {
+		if (++calls == 2) check(send(peer.fd(), "y", 1, 0) == 1);
+		return 0;
+	}).succeeded());
+	check(calls == 2);
+	// Keep this same packet ready throughout. Neither a service error nor
+	// retirement during service can publish readiness.
+	check(wait([] { return -EIO; }).error == -EIO);
+	check(wait([&] { cancelled = true; return 0; }).stop == NativeWorkStop::Cancelled);
+	auto unexpected = []() -> int { std::abort(); };
+	check(wait(unexpected).stop == NativeWorkStop::Cancelled);
+	cancelled = false;
+	check(wait([&] {
+		check(write(trigger.fd(), "x", 1) == 1);
+		return 0;
+	}).error == -ESTALE);
+	check(wait(unexpected).error == -ESTALE);
+	char byte;
+	check(read(watch.fd(), &byte, 1) == 1 && byte == 'x');
+	check(!shutdown(peer.fd(), SHUT_RDWR));
+	check(wait(unexpected).error == -EPIPE);
+	check(recv(channel.fd(), &byte, 1, 0) == 1 && byte == 'y');
+}
+
 int main() {
 	policyCancellation();
+	captureActivity();
     closedThreeSlots();
     issuedStandardsPackets();
 	closedSlots();

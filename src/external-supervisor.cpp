@@ -36,6 +36,26 @@
 
 namespace DarlingServer {
 namespace {
+int serviceStatus(NativeWorkOutcome result);
+// The stack owner and its original budget outlive this borrowed wait activity.
+struct NativeThreadActivity {
+    NativeExecGenerationObserver& observer;
+    const NativeWorkContext& budget;
+    SupervisorTransport::PolicyWatches policy;
+    NativeWorkContext guarded() const {
+        // The wait owner retains these descriptors through synchronous work.
+        return budget.withCancellation([policy = policy] {
+            struct pollfd watches[]{{policy.revision, POLLIN, 0}, {policy.scope, POLLIN, 0}};
+            return poll(watches, 2, 0) < 0 || watches[0].revents || watches[1].revents;
+        });
+    }
+    static int service(void* context) {
+        auto& self = *static_cast<NativeThreadActivity*>(context);
+        return serviceStatus(self.observer.serviceNativeThreads(self.guarded()));
+    }
+    SupervisorTransport::WaitActivity activity() { return {service, this}; }
+};
+
 int serviceStatus(NativeWorkOutcome result) {
 	if (result.stop == NativeWorkStop::Cancelled) return -ECANCELED;
 	if (result.stop == NativeWorkStop::TimedOut) return -ETIMEDOUT;
@@ -431,7 +451,8 @@ int SupervisorEndpoint::waitPending(int listener, int callerPin, NativeWorkConte
 		listener, childPin, launcherPin, POLLIN, callerPin, -1, writerPin));
 }
 
-int ExternalSupervisor::waitForPeer(int fd, short events, const NativeWorkContext& budget, int paired) const {
+int ExternalSupervisor::waitForPeer(int fd, short events, const NativeWorkContext& budget, int paired,
+        SupervisorTransport::WaitActivity activity) const {
 	SupervisorTransport::PolicyWatches watches{-1, -1};
 #ifdef DSERVER_OBSERVED_APPARMOR
 	if (_memoryObserverSession) {
@@ -440,16 +461,17 @@ int ExternalSupervisor::waitForPeer(int fd, short events, const NativeWorkContex
 	}
 #endif
 	return serviceStatus(SupervisorTransport::waitCapture(budget, fd, _child.fd(), _parent.fd(),
-		events, callerFd(), paired, writerFd(), watches));
+		events, callerFd(), paired, writerFd(), watches, activity));
 }
 
 // Readiness can lapse before a nonblocking accept or receive. Retry only
 // unconsumed input, retaining the original deadline and both process pins.
 template<class Read>
-int ExternalSupervisor::awaitInput(int fd, const NativeWorkContext& budget, Read read) const {
+int ExternalSupervisor::awaitInput(int fd, const NativeWorkContext& budget, Read read, int paired,
+        SupervisorTransport::WaitActivity activity) const {
 	if (fd < 0) return -EBADF;
 	for (;;) {
-		if (int error = waitForPeer(fd, POLLIN, budget, fd == _initial.fd() ? _replacement.fd() : -1))
+		if (int error = waitForPeer(fd, POLLIN, budget, paired >= 0 ? paired : fd == _initial.fd() ? _replacement.fd() : -1, activity))
 			return error;
 		int error = read();
 		if (!wouldRetry(error)) return error;
@@ -644,7 +666,7 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	const int flags = fcntl(_attempt->callerImage.fd(), F_GETFL);
 	if (flags < 0) return -errno;
 	if (!(flags & O_PATH)) return -EINVAL;
-#if defined(DSERVER_QUALIFY_UID_OUTPUT) || defined(DSERVER_QUALIFY_HELD_CREDENTIALS)
+#if (defined(DSERVER_QUALIFY_UID_OUTPUT) || defined(DSERVER_QUALIFY_HELD_CREDENTIALS)) && !defined(DSERVER_QUALIFY_SUDO_COMMAND)
 	identity.singleTask = true;
 #endif
 	std::optional<MemoryLaunch> candidate(MemoryLaunch{std::move(identity),
@@ -1133,7 +1155,7 @@ static int checkPrivateStreams(const std::array<FD, 3>& peers, const NativeStand
 	return 0;
 }
 
-#ifdef DSERVER_QUALIFY_HELD_STREAMS
+#if defined(DSERVER_QUALIFY_HELD_STREAMS) && !defined(DSERVER_QUALIFY_SUDO_COMMAND)
 // Check the pinned endpoint without consuming any input. POLLIN alongside
 // POLLHUP would mean buffered bytes survived the last writer.
 static int checkPipeClosure(int fd, short events, short expected, const NativeWorkContext& budget) {
@@ -1145,6 +1167,35 @@ static int checkPipeClosure(int fd, short events, short expected, const NativeWo
 	} while (ready < 0 && errno == EINTR);
 	if (ready < 0) return -errno;
 	return ready == 1 && input.revents == expected ? 0 : -EBUSY;
+}
+#endif
+
+#ifdef DSERVER_QUALIFY_SUDO_COMMAND
+// The only input source is a disposable VM account provisioned independently
+// of the client. No caller paths, environment, terminal or response bytes.
+static int answerFixturePrompt(int input, const NativeWorkContext& budget) {
+	FD fixture;
+	struct stat info{};
+	if (int error = SupervisorRecord::openRecord({"run", "credentials", "darling-exec-supervisor.service"},
+			"sudo-fixture", fixture, info)) return error;
+	if (info.st_gid || (info.st_mode & 07777) != 0400 || info.st_nlink != 1 || info.st_size != 9)
+		return -EPERM;
+	struct Response {
+		char bytes[10]{};
+		~Response() { explicit_bzero(bytes, sizeof(bytes)); }
+	} response;
+	ssize_t count = read(fixture.fd(), response.bytes, sizeof(response.bytes));
+	if (count < 0) return -errno;
+	if (count != 9 || response.bytes[8] != '\n') return -EINVAL;
+	for (size_t i = 0; i < 8; ++i) {
+		const char c = response.bytes[i];
+		if (c != '.' && c != '/' && !(c >= '0' && c <= '9') &&
+				!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z')) return -EINVAL;
+	}
+	if (int error = serviceStatus(budget.checkpoint())) return error;
+	// The original read pin is still held. One atomic write, no retries.
+	count = write(input, response.bytes, 9);
+	return count < 0 ? -errno : count == 9 ? 0 : -EIO;
 }
 #endif
 
@@ -1213,6 +1264,21 @@ int ExternalSupervisor::releaseObservedChild(const NativeWorkContext& context) {
 	return 0;
 }
 
+static int createSupervisorChannels(std::array<FD, 2>& local, std::array<FD, 2>& remote) {
+    for (unsigned i = 0; i < 2; ++i) {
+        if (local[i].fd() >= 0 || remote[i].fd() >= 0) return -EINVAL;
+        int pair[2];
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) return -errno;
+        local[i] = FD(pair[0]);
+        remote[i] = FD(pair[1]);
+        if (int error = moveAboveStdio(local[i])) return error;
+        if (int error = moveAboveStdio(remote[i])) return error;
+        int enable = 1;
+        if (setsockopt(local[i].fd(), SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable))) return -errno;
+    }
+    return 0;
+}
+
 int ExternalSupervisor::enrollOnce(FD connection, const NativeWorkContext& context) {
 	const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
 	if (int error = validateLaunch()) return error;
@@ -1237,19 +1303,9 @@ int ExternalSupervisor::enrollOnce(FD connection, const NativeWorkContext& conte
 	if (int error = ExecNativeObservers::matchProcessPins(_child.fd(), received.fd(),
 		_expected.nativeProcess)) return error;
 
-	FD local[2], remote[2];
-	int channels[2];
-	for (unsigned i = 0; i < 2; ++i) {
-		int pair[2];
-		if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) return -errno;
-		local[i] = FD(pair[0]);
-		remote[i] = FD(pair[1]);
-		if (int error = moveAboveStdio(local[i])) return error;
-		if (int error = moveAboveStdio(remote[i])) return error;
-		channels[i] = remote[i].fd();
-		int enable = 1;
-		if (setsockopt(local[i].fd(), SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable))) return -errno;
-	}
+    std::array<FD, 2> local, remote;
+    if (int error = createSupervisorChannels(local, remote)) return error;
+    const int channels[]{remote[0].fd(), remote[1].fd()};
 	const bool observedRelease = _requireChildRelease && _memoryLaunch && _memoryLaunch->escrowStandardPlans;
 	if (observedRelease) request.format = supervisorEscrowReply;
 	if (int error = sendReply(socket, budget, [&] {
@@ -1838,6 +1894,158 @@ int ExternalSupervisor::checkLauncher(ExecNativeObservers::Detail::LauncherThrea
 	return 0;
 }
 
+int ExternalSupervisor::holdInstalledFork(NativeExecGenerationObserver& observer,
+        const Protocol::Binding& admit, IssuedStandards& authority, InstalledFork& result, const NativeWorkContext& context) try {
+    using Wire = SupervisorForkProtocol;
+    if (!observer.ownerThread()) return -EPERM;
+    if (result.operation || result.initial.fd() >= 0 || result.replacement.fd() >= 0) return -EBUSY;
+    InstalledFork output;
+    auto refuse = [&](int error) {
+        observer.beginRetirement();
+        return retire(error);
+    };
+    if (!authority._confirmed || !authority._completion || !Protocol::sameBinding(admit, authority._expected))
+        return refuse(-ESTALE);
+    const auto& resumed = *authority._completion;
+    if (!_memoryLaunch || !_memoryLaunch->deliverInitialImage || !_memoryLaunch->escrowStandardPlans ||
+            _memoryLaunch->identity.singleTask || !_memoryObserverSession ||
+            _memoryObserverSession != observer._session || _nativeMemoryEvent != observer._event ||
+            !Protocol::sameBinding(admit, _last) || _replacement.fd() < 0) return refuse(-ESTALE);
+    const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
+    const int channel = _replacement.fd();
+    NativeThreadActivity nativeEvents{observer, budget,
+                {_memoryLaunch->policyRevision.fd(), _memoryLaunch->scopeChanges.fd()}};
+    auto current = [&]() -> int {
+        if (int error = serviceStatus(budget.checkpoint())) return error;
+        if (int error = SupervisorTransport::channelShutdownStatus(channel)) return error;
+        if (output.initial.fd() >= 0)
+            if (int error = SupervisorTransport::channelShutdownStatus(output.initial.fd())) return error;
+        if (output.replacement.fd() >= 0)
+            if (int error = SupervisorTransport::channelShutdownStatus(output.replacement.fd())) return error;
+        if (int error = memorySourceStatus()) return error;
+        if (int error = observerStatus()) return error;
+        return checkLauncher(authority._launcherThreads);
+    };
+    auto heldCreator = [&]() -> int {
+        if (int error = current()) return error;
+        NativeStandardSnapshot fresh;
+        if (int error = NativeStandardInspection::sampleHeld(observer, output.creator, memoryBinding(), fresh))
+            return error;
+        return authority._descriptions.compare(fresh);
+    };
+    Wire::Frame request{};
+    FD parent, extra;
+    if (int error = current()) return refuse(error);
+    if (int error = awaitInput(channel, budget, [&] {
+        return receiveSupervisorPacket(channel, _launcher, &request, sizeof(request), 1, parent, extra);
+    }, -1, nativeEvents.activity())) return refuse(error);
+    const auto issuer = le64toh(request.issuer), operation = le64toh(request.operation);
+    if (int error = Wire::match(request, admit, issuer, operation, Wire::Phase::Prepare)) return refuse(error);
+    if (operation <= _lastForkOperation) return refuse(-ESTALE);
+    if (int error = ExecNativeObservers::matchProcessPins(_child.fd(), parent.fd(), _expected.nativeProcess))
+        return refuse(error);
+    _lastForkOperation = operation;
+    output.issuer = issuer;
+    output.operation = operation;
+    if (int error = serviceStatus(observer.hold(budget, resumed, _initialLoader.fd(), output.creator)))
+        return refuse(error);
+    if (int error = heldCreator()) return refuse(error);
+    std::array<FD, 2> local, remote;
+    if (int error = createSupervisorChannels(local, remote)) return refuse(error);
+    Wire::Frame response{};
+    if (int error = Wire::encode(admit, issuer, operation, Wire::Phase::Prepared, response)) return refuse(error);
+    const int channels[]{remote[0].fd(), remote[1].fd()};
+    if (int error = sendReply(channel, budget, heldCreator, [&] {
+        return sendSupervisorPacket(channel, &response, sizeof(response), channels, 2);
+    })) return refuse(error);
+    output.initial = std::move(local[0]);
+    output.replacement = std::move(local[1]);
+    remote = {};
+    if (int error = serviceStatus(observer.holdForkSyscall(budget, output.creator, _initialLoader.fd())))
+        return refuse(error);
+    if (int error = serviceStatus(observer.acquireForkMemoryPair(budget, output.creator,
+            _initialLoader.fd(), output.memory))) return refuse(error);
+    if (int error = serviceStatus(observer.resumeForkCreator(budget, output.creator,
+            _initialLoader.fd(), output.memory))) return refuse(error);
+
+    auto receive = [&](Wire::Phase phase) -> int {
+        FD first, second;
+        if (int error = current()) return error;
+        if (int error = awaitInput(channel, budget, [&] {
+            return receiveSupervisorPacket(channel, _launcher, &request, sizeof(request), 0, first, second);
+        })) return error;
+        return Wire::match(request, admit, issuer, operation, phase);
+    };
+    if (int error = receive(Wire::Phase::ParentReady)) return refuse(error);
+    if (int error = serviceStatus(observer.holdForkCreatorReady(budget, output.creator,
+            _initialLoader.fd(), output.memory))) return refuse(error);
+    auto pairHeld = [&]() -> int {
+        if (int error = current()) return error;
+        if (int error = observer.validateForkMemoryPair(output.creator, output.memory)) return error;
+#ifdef DSERVER_OBSERVED_APPARMOR
+        if (int error = ObservedAppArmor::checkRole(observer._offspring->pid, ObservedAppArmor::runtimeLabel))
+            return error;
+#endif
+        return observer.validateForkMemoryPair(output.creator, output.memory);
+    };
+    if (int error = Wire::encode(admit, issuer, operation, Wire::Phase::Birth, response)) return refuse(error);
+    const int childPin = observer._offspring->lifetime.fd();
+    if (int error = sendReply(channel, budget, pairHeld, [&] {
+        return sendSupervisorPacket(channel, &response, sizeof(response), &childPin, 1);
+    })) return refuse(error);
+    // The same server must store the exact native child pin before check-in.
+    if (int error = receive(Wire::Phase::Bound)) return refuse(error);
+    if (int error = pairHeld()) return refuse(error);
+    if (int error = serviceStatus(observer.resumeForkChildForCheckin(budget, output.creator,
+            _initialLoader.fd(), output.memory))) return refuse(error);
+    if (int error = Wire::encode(admit, issuer, operation, Wire::Phase::BoundAck, response)) return refuse(error);
+    if (int error = sendReply(channel, budget, current, [&] {
+        return sendSupervisorPacket(channel, &response, sizeof(response));
+    })) return refuse(error);
+
+    SupervisorMemoryProtocol::Pair capture{};
+    FD first, second;
+    if (int error = awaitInput(output.initial.fd(), budget, [&] {
+        return receiveSupervisorPacket(output.initial.fd(), _launcher, &capture, sizeof(capture), 0, first, second);
+    }, channel)) return refuse(error);
+    if (capture.format != 5 || capture.access != 3 || !observer._offspring ||
+            !capture.image.initialFor(observer._offspring->pid) ||
+            capture.image.processIdentity == admit.processIdentity) return refuse(-ESTALE);
+    output.childIdentity = capture.image.processIdentity;
+    if (int error = serviceStatus(observer.holdForkChildForCapture(budget, output.creator,
+            _initialLoader.fd(), output.memory))) return refuse(error);
+    if (int error = current()) return refuse(error);
+    if (int error = serviceStatus(observer.exportForkMemoryPair(budget, output.creator, _initialLoader.fd(),
+            output.memory, [&](int writer, int reader) {
+        const int descriptors[]{writer, reader};
+        return sendReply(output.initial.fd(), budget, pairHeld, [&] {
+            return sendSupervisorPacket(output.initial.fd(), &capture, sizeof(capture), descriptors, 2);
+        });
+    }))) return refuse(error);
+    output.initial = {}; // The inherited capture channel is one-shot.
+    // Installation is acknowledged by the registered child's handler, after
+    // its existing reservation has completed. Neither task runs at this point.
+    if (int error = receive(Wire::Phase::Install)) return refuse(error);
+    auto installedHeld = [&]() -> int {
+        if (int error = current()) return error;
+        if (int error = observer.validateExportedFork(output.creator, output.memory)) return error;
+#ifdef DSERVER_OBSERVED_APPARMOR
+        if (int error = ObservedAppArmor::checkRole(observer._offspring->pid, ObservedAppArmor::runtimeLabel))
+            return error;
+#endif
+        return observer.validateExportedFork(output.creator, output.memory);
+    };
+    if (int error = Wire::encode(admit, issuer, operation, Wire::Phase::Installed, response)) return refuse(error);
+    if (int error = sendReply(channel, budget, installedHeld, [&] {
+        return sendSupervisorPacket(channel, &response, sizeof(response));
+    })) return refuse(error);
+    result = std::move(output);
+    return 0;
+} catch (const std::bad_alloc&) {
+    observer.beginRetirement();
+    return retire(-ENOMEM);
+}
+
 int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& observer,
 	const Protocol::Binding& admit, IssuedStandards& authority,
 	NativeExecGenerationObserver::Generation& completion, const NativeWorkContext& context) {
@@ -1858,7 +2066,7 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 	if (preserve ? !_memoryLaunch->deliverInitialImage : !authority.taken()) return refuse(-ESTALE);
 	if (int error = preserve ? SupervisorIssuedStandards::preservedStop(admit, authority._preservedMask, false, expected, response) :
 			SupervisorIssuedStandards::completion(admit, expected, response)) return refuse(error);
-#ifdef DSERVER_QUALIFY_SINGLE_TASK
+#ifdef DSERVER_QUALIFY_SUPERVISED_TASK
 	if (preserve || !_memoryLaunch->restricted || !_memoryLaunch->deliverInitialImage) return refuse(-EPERM);
 	expected.format = htole32(SupervisorIssuedStandards::singleRequest);
 #endif
@@ -1875,7 +2083,9 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 		if (int error = awaitInput(channel, budget, [&] {
 			FD first, second;
 			return receiveSupervisorPacket(channel, _launcher, packet, packetSize, 0, first, second);
-		})) return error;
+		})) {
+			return error;
+		}
 #ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
 		if (_memoryLaunch->restricted) {
 			request = terminal.stop;
@@ -1919,7 +2129,7 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 				const auto& identity = _memoryLaunch->identity;
 				if (int error = SupervisorIssuedStandards::credentialReply(admit, _memoryLaunch->restricted->command,
 						identity.uid, identity.gid, published, credentials)) return error;
-#ifdef DSERVER_QUALIFY_SINGLE_TASK
+#ifdef DSERVER_QUALIFY_SUPERVISED_TASK
 				credentials.stop.format = htole32(published ? SupervisorIssuedStandards::singleReceipt :
 					SupervisorIssuedStandards::singleHold);
 #elif defined(DSERVER_QUALIFY_HELD_CREDENTIALS)
@@ -1942,7 +2152,7 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 				SupervisorIssuedStandards::publication(admit, expected, response)) return refuse(error);
 #ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
 		if (installedRepair) {
-#ifdef DSERVER_QUALIFY_SINGLE_TASK
+#ifdef DSERVER_QUALIFY_SUPERVISED_TASK
 			expected.format = htole32(SupervisorIssuedStandards::singlePublication);
 #else
 			expected.format = htole32(SupervisorIssuedStandards::terminalPublication);
@@ -1958,19 +2168,70 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 			if (int error = _memoryLaunch->restricted->consumeExecution(_expected.manifest,
 					_memoryLaunch->commandLine, identity.uid, identity.gid)) return refuse(error);
 #endif
-#ifdef DSERVER_QUALIFY_SINGLE_TASK
+#ifdef DSERVER_QUALIFY_SUPERVISED_TASK
 			// The receipt is not permission to resume. Require the locked
 			// owner's final retirement packet and the original endpoints.
 			if (int error = acknowledge(true)) return refuse(error);
 			if (int error = SupervisorIssuedStandards::finalized(admit, false, 7, expected)) return refuse(error);
 			expected.format = htole32(SupervisorIssuedStandards::singleFinal);
 			if (int error = receive()) return refuse(error);
+#ifndef DSERVER_QUALIFY_SUDO_COMMAND
 			constexpr auto exitMode = NativeExecGenerationObserver::ExitMode::Execute;
+#endif
 #else
 			// Never acknowledge release. Require the pinned native profile
 			// at the irreversible exit stop and consume the actual SIGKILL.
 			constexpr auto exitMode = NativeExecGenerationObserver::ExitMode::Terminate;
 #endif
+#ifdef DSERVER_QUALIFY_SUDO_COMMAND
+			if (int error = connected()) return refuse(error);
+			if (int error = verifyHeldRepair(observer, admit, authority)) return refuse(error);
+			if (int error = observerStatus()) return refuse(error);
+			if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
+			NativeThreadActivity nativeEvents{observer, budget,
+                {_memoryLaunch->policyRevision.fd(), _memoryLaunch->scopeChanges.fd()}};
+            if (int error = observer.enableNativeThreads(held, _initialLoader.fd())) return refuse(error);
+            if (int error = observer.resume(held, nativeEvents.guarded())) return refuse(error);
+			std::string_view prompt = "[sudo] password for darling-sudo-test-auth: ";
+			const int diagnostics = _streamPeers[2].fd();
+			while (!prompt.empty()) {
+				if (int error = awaitInput(diagnostics, budget, [&]() -> int {
+					char bytes[64];
+					ssize_t count = read(diagnostics, bytes, sizeof(bytes));
+					if (count < 0) return -errno;
+					if (!count || prompt.substr(0, count) != std::string_view(bytes, count)) return -EBADMSG;
+					prompt.remove_prefix(count);
+					return 0;
+				}, channel, nativeEvents.activity())) return refuse(error);
+			}
+			// Reacquire the exact resumed image. A fork, signal or second
+			// exec cannot stand in for the interrupt stop.
+			NativeExecGenerationObserver::Generation prompted;
+			if (int error = serviceStatus(observer.hold(budget, held, _initialLoader.fd(), prompted)))
+				return refuse(error);
+            held = prompted;
+            if (int error = connected()) return refuse(error);
+            if (int error = memorySourceStatus()) return refuse(error);
+            NativeStandardSnapshot current;
+            if (int error = NativeStandardInspection::sampleHeld(observer, held, memoryBinding(), current))
+                return refuse(error);
+            if (int error = authority._descriptions.compare(current)) return refuse(error);
+            if (int error = checkPrivateStreams(_streamPeers, current, true)) return refuse(error);
+            if (int error = waitForPeer(_streamPeers[0].fd(), POLLOUT, budget, channel)) return refuse(error);
+            if (int error = observer.validateHeldForLaunch(held, memoryBinding())) return refuse(error);
+            if (int error = connected()) return refuse(error);
+            if (int error = observerStatus()) return refuse(error);
+            if (int error = answerFixturePrompt(_streamPeers[0].fd(), nativeEvents.guarded())) return refuse(error);
+            _streamPeers[0] = {};
+            if (int error = connected()) return refuse(error);
+            if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
+            authority._completion = held;
+            if (int error = observer.resume(held, nativeEvents.guarded())) return refuse(error);
+            InstalledFork installed;
+            if (int error = holdInstalledFork(observer, admit, authority, installed, nativeEvents.guarded())) return refuse(error);
+            // Intermediate qualification only. Both tasks remain held.
+            return refuse(installedForkHeld);
+#else
 			int status = 0;
 			if (int error = serviceStatus(observer.finishObserved(budget, held, _initialLoader.fd(),
 					exitMode, status, [&]() -> int {
@@ -2017,6 +2278,7 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 #endif
 #endif
 			return refuse(heldCredentialsVerified);
+#endif
 		}
 #endif
 		if (installedRepair) expected.format = htole32(SupervisorIssuedStandards::installedPublication);

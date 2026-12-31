@@ -92,7 +92,7 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 								plan.before_tainted || plan.executable_uid || plan.executable_gid ||
 								plan.executable_mode != 04755 || !plan.before.real_uid || !plan.before.real_gid)
 							return -EPERM;
-#ifdef DSERVER_QUALIFY_SINGLE_TASK
+#ifdef DSERVER_QUALIFY_SUPERVISED_TASK
 						if (dtape_task_allows_external_observers(task.get())) return -EPERM;
 						return transaction.heldCredentialStatus(current);
 #else

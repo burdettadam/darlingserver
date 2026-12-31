@@ -1,10 +1,72 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/supervisor-issued-standards.hpp>
+#include <darlingserver/supervisor-fork-protocol.hpp>
 #include <darlingserver/supervisor-record.hpp>
 #include <cstdlib>
 
 using Protocol = DarlingServer::SupervisorStandardProtocol;
 static void check(bool condition) { if (!condition) std::abort(); }
+
+static void forkProtocol(const Protocol::Binding& admit) {
+	using Fork = DarlingServer::SupervisorForkProtocol;
+	using Phase = Fork::Phase;
+	constexpr uint64_t issuer = 0x100f0e0d0c0b0a09ULL;
+	constexpr uint64_t operation = 0x8017161514131211ULL;
+	const unsigned char wire[40] = {
+		40,0,0,0,42,0,0,0, 1,2,3,4,5,6,7,8, 9,0,0,0,0,0,0,0,
+		9,10,11,12,13,14,15,16, 17,18,19,20,21,22,23,128
+	};
+	Fork::Frame prepare{};
+	// The first allocation has only its selected-operation bit set.
+	check(!Fork::encode(admit, issuer, Fork::selectedOperation, Phase::Prepare, prepare));
+	check(le64toh(prepare.operation) == (uint64_t{1} << 63));
+	check(!Fork::encode(admit, issuer, operation, Phase::Prepare, prepare));
+	check(!std::memcmp(wire, &prepare, sizeof(wire)));
+	constexpr Phase phases[] = {Phase::Prepare, Phase::Prepared, Phase::ParentReady,
+		Phase::Birth, Phase::Bound, Phase::BoundAck, Phase::Install, Phase::Installed, Phase::Cancel};
+	for (auto sent : phases) {
+		Fork::Frame frame{};
+		check(!Fork::encode(admit, issuer, operation, sent, frame));
+		for (auto expected : phases)
+			check(Fork::match(frame, admit, issuer, operation, expected) == (sent == expected ? 0 : -ESTALE));
+	}
+	for (size_t i = 0; i < sizeof(prepare); ++i) {
+		auto changed = prepare;
+		reinterpret_cast<unsigned char*>(&changed)[i] ^= 1;
+		check(Fork::match(changed, admit, issuer, operation, Phase::Prepare) == -ESTALE);
+	}
+	auto later = admit;
+	later.attempt = ++later.imageSequence;
+	// A binding and its acknowledgment must name the same issuer, image
+	// and high-bit operation even when the native process has not changed.
+	for (auto phase : {Phase::Bound, Phase::BoundAck}) {
+		auto frame = prepare;
+		frame.format = htole32(phase == Phase::Bound ? 48u : 49u);
+		check(!Fork::match(frame, admit, issuer, operation, phase));
+		check(Fork::match(frame, later, issuer, operation, phase) == -ESTALE);
+		check(Fork::match(frame, admit, issuer + 1, operation, phase) == -ESTALE);
+		check(Fork::match(frame, admit, issuer, operation + 1, phase) == -ESTALE);
+	}
+	check(Fork::match(prepare, later, issuer, operation, Phase::Prepare) == -ESTALE);
+	check(Fork::match(prepare, admit, issuer + 1, operation, Phase::Prepare) == -ESTALE);
+	check(Fork::match(prepare, admit, issuer, operation + 1, Phase::Prepare) == -ESTALE);
+	// Neither attempt nor the original phase travels in the compact frame.
+	// A conflicting local binding must be rejected before encoding.
+	auto wrong = admit;
+	++wrong.attempt;
+	check(Fork::encode(wrong, issuer, operation, Phase::Prepare, prepare) == -EINVAL);
+	wrong = admit;
+	wrong.phase = dserver_exec_startup_confirm;
+	check(Fork::encode(wrong, issuer, operation, Phase::Prepare, prepare) == -EINVAL);
+	for (uint64_t invalid : {uint64_t{0}, UINT64_MAX})
+		check(Fork::encode(admit, invalid, operation, Phase::Prepare, prepare) == -EINVAL);
+	for (uint64_t invalid : {uint64_t{0}, Fork::selectedOperation - 1, UINT64_MAX})
+		check(Fork::encode(admit, issuer, invalid, Phase::Prepare, prepare) == -EINVAL);
+	check(Fork::encode(admit, issuer, operation,
+		static_cast<Phase>(DarlingServer::SupervisorIssuedStandards::singleFinal), prepare) == -EINVAL);
+	check(Fork::encode(admit, issuer, operation, static_cast<Phase>(47), prepare) == -EINVAL);
+	check(!std::memcmp(wire, &prepare, sizeof(wire)));
+}
 
 int main() {
 	using DarlingServer::SupervisorRecord::matchCommand;
@@ -92,6 +154,7 @@ int main() {
 	Protocol::Request ordinary{}, issue{};
 	auto admit = binding;
 	admit.phase = dserver_exec_startup_admit;
+	forkProtocol(admit);
 	check(Protocol::encode(binding, issue, true) == -EINVAL);
 	check(!Protocol::encode(admit, ordinary) && !Protocol::encode(admit, issue, true));
 	check(le32toh(ordinary.format) == 3 && le32toh(issue.format) == 16);

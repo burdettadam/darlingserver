@@ -504,6 +504,15 @@ int main(int argc, char** argv) {
         assert(observer->hold({}, next, executable.fd(), held).succeeded());
         assert(observer->retire().succeeded());
     }
+    for (bool cancelled : {false, true}) {
+        Child child("--hold"); auto observer = observe(child); child.go();
+        Observer::Generation generation;
+        assert(observer->waitExec({}, executable.fd(), generation).succeeded());
+        const NativeWorkContext context = cancelled ? NativeWorkContext([] { return true; }) :
+            NativeWorkContext().withDeadline(NativeWorkContext::Clock::now());
+        assert(observer->resume(generation, context) == (cancelled ? -ECANCELED : -ETIMEDOUT));
+        assert(observer->retire().succeeded());
+    }
     {
         // The inode is unchanged, but a queued exec is a different mm.
         Child child("--again"); auto observer = observe(child); child.go();

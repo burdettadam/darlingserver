@@ -82,6 +82,16 @@ public:
 	OrdinaryForks(const OrdinaryForks&) = delete;
 	~OrdinaryForks() { for (auto& pair : entries) pair.second.retire(); }
 
+	// Completion bookkeeping only. The supervisor independently verifies
+	// native birth before any child can be bound to this operation.
+	int adoptSupervised(uint64_t issuer, uint64_t operation) {
+		if (!issuer || !(operation & (uint64_t{1} << 63))) return -EINVAL;
+		if (entries.size() >= 1024) return -EAGAIN;
+		auto [it, inserted] = entries.try_emplace(operation);
+		if (!inserted) return -EALREADY;
+		it->second.issuer = issuer;
+		return 0;
+	}
 	int prepare(uint64_t issuer, uint64_t& operation) {
 		if (entries.size() >= 1024) return -EAGAIN;
 		uint64_t id = next.load();

@@ -126,7 +126,13 @@ protected:
 		}
 		enum class State { Fresh, Waiting, Enrolled, Done } state = State::Fresh;
 
-		int abandon(int error) {
+		#ifdef DSERVER_QUALIFY_SUDO_COMMAND
+        int qualificationFailure = 0;
+#endif
+        int abandon(int error) {
+#ifdef DSERVER_QUALIFY_SUDO_COMMAND
+            if (!qualificationFailure) qualificationFailure = error;
+#endif
 			runtime.running = false;
 			state = State::Done;
 			const int cleanup = drain();
@@ -147,7 +153,17 @@ protected:
 			if (state == State::Waiting || state == State::Enrolled) abandon(-ECANCELED);
 			// An incomplete drain must end the owning worker. EXITKILL
 			// covers tasks whose creation event could not be collected.
-			if (observer) _exit(1);
+			if (observer) {
+#ifdef DSERVER_QUALIFY_SUDO_COMMAND
+                // Incomplete cleanup always fails, retaining the primary error.
+                // Status 78 remains exclusive to verified installation.
+                const int reason = qualificationFailure < 0 && qualificationFailure >= -126 ?
+                    -qualificationFailure : 127;
+                _exit(reason == 78 ? 127 : reason);
+#else
+                _exit(1);
+#endif
+            }
 		}
 		explicit operator bool() const { return scope && *scope; }
 

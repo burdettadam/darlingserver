@@ -46,8 +46,14 @@ struct SupervisorIssuedStandards {
     // preparation nor an ordinary publication can stand in for this exchange.
     static constexpr uint32_t terminalHold = 20, terminalPublication = 21;
     // Disjoint from installed and terminal exchanges at every phase.
-    static constexpr uint32_t singleRequest = 27, singleHold = 28, singlePublication = 29,
-        singleReceipt = 30, singleFinal = 31;
+    // A peer built for empty input cannot participate in a password exchange.
+#ifdef DSERVER_QUALIFY_SUDO_COMMAND
+    static constexpr uint32_t singleRequest = 32;
+#else
+    static constexpr uint32_t singleRequest = 27;
+#endif
+    static constexpr uint32_t singleHold = singleRequest + 1, singlePublication = singleRequest + 2,
+        singleReceipt = singleRequest + 3, singleFinal = singleRequest + 4;
     static int singleCredentialStatus(const CredentialReply& held,
             const SupervisorStandardProtocol::Binding& admit,
             const SupervisorStandardProtocol::Command& image, uint32_t uid, uint32_t gid) noexcept {
