@@ -2,7 +2,7 @@
 #pragma once
 #include <darlingserver/supervisor-request-lifetime.hpp>
 #include <darlingserver/startup-composefs-selection.hpp>
-#include <darlingserver/supervisor-standard-protocol.hpp>
+#include <darlingserver/supervisor-installation.hpp>
 #include <systemd/sd-bus.h>
 #include <limits>
 
@@ -28,7 +28,7 @@ inline int submit(sd_bus* bus, const SupervisorTransport::RequestLifetime& reque
 		const StartupComposefsSelection& selected, const char* action,
 		sd_bus_message_handler_t receive, void* data, sd_bus_slot** pending,
 		Interaction interaction = Interaction::None,
-		const SupervisorStandardProtocol::Command* command = nullptr) {
+		const SupervisorSelection* installed = nullptr) {
 	const auto uid = selected.launcherUid;
 	if (!StartupComposefsSelection::validInvokingIds(uid, selected.launcherGid) ||
 			uid > std::numeric_limits<int32_t>::max()) return -EPERM;
@@ -46,17 +46,21 @@ inline int submit(sd_bus* bus, const SupervisorTransport::RequestLifetime& reque
 			"pidfd", "h", request.process(), "uid", "i", static_cast<int32_t>(uid),
 			action, count, details..., interactive ? 1U : 0U, interactive ? cancellationId : "");
 	};
-	if (!command) return check(0);
+	if (installed && &installed->selection != &selected) return -ESTALE;
+	if (!installed || !installed->privateCommand) return check(0);
+	if (!installed->commandLine || !*installed->commandLine) return -ENODATA;
+	const auto& command = *installed->privateCommand;
 	// Only the installed supervisor supplies these details. The same immutable
 	// selection remains pinned through dispatch. Startup is not a DTAPE grant.
 	try {
-		return check(7, "darling.generation", selected.generation.identifier.c_str(),
+		return check(8, "darling.command_line", installed->commandLine,
+			"darling.generation", selected.generation.identifier.c_str(),
 			"darling.manifest_sha256", StartupComposefsSelection::imageDigestText(selected.generation.manifestDigest).c_str(),
-			"darling.command_sha256", StartupComposefsSelection::imageDigestText(command->digest).c_str(),
-			"darling.command_size", std::to_string(command->size).c_str(),
-			"darling.command_uid", std::to_string(command->uid).c_str(),
-			"darling.command_gid", std::to_string(command->gid).c_str(),
-			"darling.command_mode", std::to_string(command->mode).c_str());
+			"darling.command_sha256", StartupComposefsSelection::imageDigestText(command.digest).c_str(),
+			"darling.command_size", std::to_string(command.size).c_str(),
+			"darling.command_uid", std::to_string(command.uid).c_str(),
+			"darling.command_gid", std::to_string(command.gid).c_str(),
+			"darling.command_mode", std::to_string(command.mode).c_str());
 	} catch (const std::bad_alloc&) { return -ENOMEM; }
 }
 

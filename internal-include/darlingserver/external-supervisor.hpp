@@ -52,6 +52,7 @@ public:
 		// The gated child closes its inherited copy with the attempt.
 		FD policyRevision{}, scopeChanges{};
 		std::optional<SupervisorStandardProtocol::Command> privateCommand{};
+		const char* commandLine = nullptr; // Static selection retained across both loader execs.
 	};
 	// Only process lifetimes are learned after launch. This is a native
 	// ownership transfer, never a request format or a source of credentials.
@@ -145,10 +146,7 @@ public:
 			Request retained;
 			Clock::time_point deadline{};
 			friend class SupervisorEvent::StartWatch;
-			const SupervisorStandardProtocol::Command* installedCommand() const noexcept {
-				const auto& installed = owner._selection;
-				return installed && installed->privateCommand ? &*installed->privateCommand : nullptr;
-			}
+			const SupervisorSelection* installation() const noexcept { return owner._selection.get(); }
 			// Only the live policy reply for this retained intent can start
 			// an installed observed launch. No caller-supplied authorization bit.
 			int beginAuthorized(Clock::time_point dispatchLimit);

@@ -556,7 +556,11 @@ void spawnLaunchd(const char* prefix, DarlingServer::FD initialImage)
 	// inherited carrier or invalid seal rather than reopening by path.
 	if (DarlingServer::SupervisorInitialImage::exportForLoader(initialImage.fd())) _exit(EX_OSERR);
 #endif
-	execl(mldrPath.c_str(), vchrootArg0.c_str(), "vchroot", prefix, initPath, NULL);
+	execl(mldrPath.c_str(), vchrootArg0.c_str(), "vchroot", prefix, initPath,
+#ifdef DSERVER_QUALIFICATION_ARGS
+		DSERVER_QUALIFICATION_ARGS,
+#endif
+		NULL);
 
 	fprintf(stderr, "Failed to exec launchd: %s\n", strerror(errno));
 	abort();

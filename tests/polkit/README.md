@@ -159,10 +159,21 @@ For an installed private command, the supervisor includes the following
 details in the existing start action. An administrator can use
 `action.lookup()` to refuse a different selection before any launch.
 
+* `darling.command_line` identifies the fixed guest executable and arguments.
 * `darling.generation` identifies the selected generation.
 * `darling.manifest_sha256` and `darling.command_sha256` are lowercase hex.
 * `darling.command_size`, `darling.command_uid`, `darling.command_gid` and
   `darling.command_mode` are decimal strings. Mode 04755 is sent as 2541.
+
+For a qualification build set `DSERVER_QUALIFICATION_COMMAND` to a fixed
+invocation such as `/usr/bin/sudo -k -S -- /usr/bin/id`. Its first word must
+match `DARLINGSERVER_INIT_PROCESS`. Use one ASCII space between words and
+never include secrets. The command is visible in build files and policy
+details. The supervisor compares the exact argument boundaries at the
+first loader exec stop. An empty option preserves the no-argument launch.
+Use `/bin/test 101 -lt 102` with the corresponding image as an ordinary
+control. This option requires restricted preparation and grants no access.
+The detached standard streams cannot supply a PAM conversation.
 
 In a disposable VM, derive expected values independently from the installed
 selection, guest declarations and executable bytes. Return `polkit.Result.NO`

@@ -21,6 +21,27 @@ if(DSERVER_QUALIFY_RESTRICTED_PREPARATION)
     endif()
     target_compile_definitions(darlingserver PRIVATE DSERVER_QUALIFY_RESTRICTED_PREPARATION=1)
 endif()
+set(DSERVER_QUALIFICATION_COMMAND "" CACHE STRING
+    "Fixed image and arguments for observed preparation only, separated by single spaces")
+if(NOT "${DSERVER_QUALIFICATION_COMMAND}" STREQUAL "")
+    # Pin the image again so a cached argument list cannot follow a change
+    # of init process. No shell syntax, runtime options or request data.
+    string(LENGTH "${DSERVER_QUALIFICATION_COMMAND}" command_length)
+    if(NOT DSERVER_QUALIFY_RESTRICTED_PREPARATION OR command_length GREATER 1024 OR
+       NOT DSERVER_QUALIFICATION_COMMAND MATCHES "^/[-A-Za-z0-9_./+]+( [-A-Za-z0-9_./+]+)+$")
+        message(FATAL_ERROR "Invalid fixed qualification command")
+    endif()
+    string(REPLACE " " ";" command_words "${DSERVER_QUALIFICATION_COMMAND}")
+    list(GET command_words 0 command_image)
+    if(NOT command_image STREQUAL DARLINGSERVER_INIT_PROCESS)
+        message(FATAL_ERROR "Qualification command must match the observed image")
+    endif()
+    list(REMOVE_AT command_words 0)
+    string(REPLACE ";" "\",\"" command_args "${command_words}")
+    target_compile_definitions(darlingserver PRIVATE "DSERVER_QUALIFICATION_ARGS=\"${command_args}\"")
+    target_compile_definitions(dserver_supervisor_installation PRIVATE
+        "DSERVER_QUALIFICATION_COMMAND=\"${DSERVER_QUALIFICATION_COMMAND}\"")
+endif()
 if(DSERVER_OBSERVED_USER_COMMAND)
     if(NOT DARLING_COMPOSEFS_OBSERVED_STARTUP OR NOT IS_ABSOLUTE "${DARLINGSERVER_INIT_PROCESS}" OR
        NOT DARLINGSERVER_INIT_PROCESS MATCHES "^/[-A-Za-z0-9_./+]+$" OR

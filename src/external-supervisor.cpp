@@ -601,6 +601,7 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	std::optional<MemoryLaunch> candidate(MemoryLaunch{std::move(identity),
 		std::move(image), validate, escrowStandardPlans, _selection->deliverInitialImage});
 	candidate->privateCommand = _selection->privateCommand;
+	candidate->commandLine = _selection->commandLine;
 	if (candidate->deliverInitialImage && (!escrowStandardPlans || !_selection->writer)) {
 		image = std::move(candidate->verifiedInitialImage);
 		return -EOPNOTSUPP;
@@ -1281,6 +1282,28 @@ int ExternalSupervisor::resumeLoader(NativeExecGenerationObserver& observer,
 	return observer.resume(held);
 }
 
+// At the first kernel exec stop, mldr has not yet run. Its fixed vchroot
+// invocation must carry the exact installed words, including argv[0] of
+// the guest command. Never parse a shell string or accept a partial match.
+static int matchStartupCommand(pid_t child, int root, std::string_view command) {
+	FD task;
+	if (int error = NativeProc::openTask(child, root, task)) return error;
+	char bytes[2 * PATH_MAX + 1024 + 64];
+	std::string_view args;
+	if (int error = NativeProc::readRecord("cmdline", bytes, sizeof(bytes), args, task.fd())) return error;
+	// Skip the loader name, vchroot and its prefix. The service verifies
+	// the loader image and selected generation independently.
+	for (int i = 0; i < 3; ++i) {
+		const auto end = args.find('\0');
+		if (!end || end == args.npos || (i == 1 && args.substr(0, end) != "vchroot")) return -ESTALE;
+		args.remove_prefix(end + 1);
+	}
+	if (command.empty() || args.size() != command.size() + 1 || args.back() != '\0') return -ESTALE;
+	for (size_t i = 0; i < command.size(); ++i)
+		if (args[i] != (command[i] == ' ' ? '\0' : command[i])) return -ESTALE;
+	return 0;
+}
+
 int ExternalSupervisor::waitLoaderExec(NativeExecGenerationObserver& observer,
 	NativeExecGenerationObserver::Generation& output, const NativeWorkContext& context, LaunchStdio stdio) {
 	if (!observer.ownerThread()) return -EPERM;
@@ -1289,6 +1312,14 @@ int ExternalSupervisor::waitLoaderExec(NativeExecGenerationObserver& observer,
 	NativeExecGenerationObserver::Generation image;
 	if (int error = holdLoader(observer, nullptr, image, context)) return error;
 	auto refuse = [&](int error) { observer.beginRetirement(); return retire(error); };
+	if (!_initialIdentity) {
+		if (_memoryLaunch->privateCommand && (stdio != LaunchStdio::Detached || !_memoryLaunch->commandLine))
+			return refuse(-EPERM);
+		if (_memoryLaunch->commandLine) {
+			if (int error = matchStartupCommand(_expected.nativeProcess, selectedImageRoot(_memoryLaunch),
+					_memoryLaunch->commandLine)) return refuse(error);
+		}
+	}
 	if (stdio == LaunchStdio::Detached || _detached) {
 		NativeStandardSnapshot sample;
 		if (int error = NativeStandardInspection::sampleHeld(observer, image, memoryBinding(), sample)) return refuse(error);
