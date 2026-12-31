@@ -428,3 +428,12 @@ Before reporting status 76 the supervisor drops its copies of the guest
 endpoints and waits for the pinned server to exit. It requires no remaining
 stdin readers and immediate EOF with no data on both output pipes. These
 checks cover forced termination only.
+
+With both stream and account checks enabled, DSERVER_QUALIFY_EXEC_DECISION
+adds a one-use policy decision. Stage the adjacent qualify-restricted-exec
+policy only in the disposable VM. In a fresh snapshot granting only the
+previous actions, require explicit denial for the same active local caller
+before prefix or bootstrap creation. In another snapshot add the execution
+action with identical subject, selection, command and image constraints.
+Run held-credentials.sh with interactive start approval. Status 76 requires
+consumption at verified publication. This build never acknowledges release.

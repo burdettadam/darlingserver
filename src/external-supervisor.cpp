@@ -1902,6 +1902,11 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 			if (int error = verifyHeldRepair(observer, admit, authority)) return refuse(error);
 			if (int error = observerStatus()) return refuse(error);
 			if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
+#ifdef DSERVER_QUALIFY_EXEC_DECISION
+			const auto& identity = _memoryLaunch->identity;
+			if (int error = _memoryLaunch->restricted->consumeExecution(_expected.manifest,
+					_memoryLaunch->commandLine, identity.uid, identity.gid)) return refuse(error);
+#endif
 			// Never acknowledge release. Require the pinned native profile
 			// at the irreversible exit stop and consume the actual SIGKILL.
 			int status = 0;

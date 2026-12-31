@@ -17,8 +17,10 @@ class StartWatch final {
 	bool dispatched = false;
 	// The restricted policy is noninteractive. Only the existing start
 	// action may authenticate or advance an intent into dispatch.
-	enum class Check { Start, Restriction, Held, RestrictedStart, QualifiedStart };
-	bool noninteractiveCheck() const { return check == Check::Restriction || check == Check::Held; }
+	enum class Check { Start, Restriction, Held, Execution, RestrictedStart, QualifiedStart, ExecutionStart };
+	bool noninteractiveCheck() const {
+		return check == Check::Restriction || check == Check::Held || check == Check::Execution;
+	}
 	Check check = Check::Start;
 	const SupervisorPolicy::Interaction interaction;
 	bool interactive() const { return interaction == SupervisorPolicy::Interaction::UserRequested; }
@@ -96,7 +98,18 @@ class StartWatch final {
 					return false;
 				}
 #endif
-				check = check == Check::Held ? Check::QualifiedStart : Check::RestrictedStart;
+#ifdef DSERVER_QUALIFY_EXEC_DECISION
+				if (check == Check::Held) {
+					check = Check::Execution;
+					if (SupervisorPolicy::submit(bus, intent.request(), *selected,
+							"io.github.burdettadam.darling.qualify-restricted-exec", SupervisorPolicy::receive,
+							&reply, &pending, SupervisorPolicy::Interaction::None, intent.installation()) < 0)
+						finish();
+					return false;
+				}
+#endif
+				check = check == Check::Execution ? Check::ExecutionStart :
+					check == Check::Held ? Check::QualifiedStart : Check::RestrictedStart;
 				if (submitStart() >= 0) return false;
 			} else if (!challenge) {
 				auto origin = intent.request().retainedAt();
@@ -107,14 +120,17 @@ class StartWatch final {
 					intent.deadline = origin + SupervisorTransport::timeout;
 				}
 				ExternalSupervisor::Preparation restricted;
-				if (check == Check::RestrictedStart || check == Check::QualifiedStart) {
+				if (check == Check::RestrictedStart || check == Check::QualifiedStart || check == Check::ExecutionStart) {
 					const auto* installed = intent.installation();
 					if (!installed || !installed->privateCommand || !interactive()) {
 						finish();
 						return false;
 					}
+					using Purpose = ExternalSupervisor::RestrictedPreparation::Purpose;
+					const auto decision = check == Check::ExecutionStart ? Purpose::Execution :
+						check == Check::QualifiedStart ? Purpose::Held : Purpose::Prepare;
 					restricted.reset(new (std::nothrow) ExternalSupervisor::RestrictedPreparation(
-						intent.request(), *installed, check == Check::QualifiedStart));
+						intent.request(), *installed, decision));
 					if (!restricted) {
 						finish();
 						return false;

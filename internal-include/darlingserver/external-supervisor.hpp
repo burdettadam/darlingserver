@@ -37,7 +37,7 @@ struct SupervisorDescendants {
 class ExternalSupervisor final {
 public:
 	struct LaunchCaller { pid_t pid; FD lifetime, image; };
-	// Only the event owner can issue this after both policy replies.
+	// Only the event owner can issue this after all required policy replies.
 	// One attempt owns it through the held exchange. It is never serialized
 	// or accepted from the launcher, and is not guest activation authority.
 	class RestrictedPreparation final {
@@ -45,10 +45,22 @@ public:
 		SupervisorTransport::RequestLifetime requester;
 		const decltype(SupervisorEnrollment::manifest) manifest;
 		const char* const invocation;
+		friend class ExternalSupervisor;
+		enum class Purpose { Prepare, Held, Execution };
+		Purpose purpose;
+
+		// The immutable command and manifest belong to this one launch.
+		// A consumed or cancelled decision cannot be retried.
+		int consumeExecution(const decltype(manifest)& generation, const char* line, uid_t uid, gid_t gid) noexcept {
+			if (purpose != Purpose::Execution) return -EPERM;
+			purpose = Purpose::Held;
+			return status(generation, line, uid, gid);
+		}
 		RestrictedPreparation(const SupervisorTransport::RequestLifetime& request,
-				const SupervisorSelection& installed, bool terminalCheck) noexcept :
+				const SupervisorSelection& installed, Purpose decision) noexcept :
 			requester(request), manifest(installed.selection.generation.manifestDigest),
-			invocation(installed.commandLine), command(*installed.privateCommand), qualifyHeld(terminalCheck) {}
+			invocation(installed.commandLine), purpose(decision), command(*installed.privateCommand),
+			qualifyHeld(decision != Purpose::Prepare) {}
 	public:
 		const SupervisorStandardProtocol::Command command;
 		const bool qualifyHeld;
@@ -58,7 +70,7 @@ public:
 		bool matches(const SupervisorTransport::RequestLifetime& other) const noexcept {
 			return requester.sameRequest(other);
 		}
-		void retire() noexcept { requester = {}; }
+		void retire() noexcept { purpose = Purpose::Prepare; requester = {}; }
 
 		int status(const decltype(manifest)& generation, const char* line, uid_t uid, gid_t gid) const noexcept {
 			if (!invocation || invocation != line || manifest != generation) return -ESTALE;
