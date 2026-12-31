@@ -50,7 +50,7 @@ struct Reply {
 	FD first, second;
 	std::array<FD, 3> streams{};
 };
-enum class ReplyKind { ExistingProtocol, IndependentMemoryPair, IssuedStandards, StartupStandards };
+enum class ReplyKind { ExistingProtocol, IndependentMemoryPair, IssuedStandards, StartupStandards, TerminalCredentials };
 inline NativeWorkOutcome exchange(const NativeWorkContext& context,
 	int channel, const struct ucred& supervisor,
 	const void* request, size_t requestSize, void* response, size_t responseSize,
@@ -58,14 +58,22 @@ inline NativeWorkOutcome exchange(const NativeWorkContext& context,
 	ReplyKind kind = ReplyKind::ExistingProtocol, const int* issued = nullptr, unsigned issuedCount = 0) {
 	exchangeStarted = false;
 	const bool streams = kind == ReplyKind::StartupStandards;
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+	const bool terminal = kind == ReplyKind::TerminalCredentials;
+#else
+	constexpr bool terminal = false;
+#endif
 	if (!request || !response || !requestSize || !responseSize ||
-		(!streams && requestSize > SupervisorStandardProtocol::requestSize) ||
+		(terminal && (requestSize != sizeof(SupervisorIssuedStandards::TerminalRequest) ||
+			responseSize != sizeof(SupervisorIssuedStandards::CredentialReply) ||
+			expectedDescriptors || lifetimeDescriptor < 0)) ||
+		(!streams && !terminal && requestSize > SupervisorStandardProtocol::requestSize) ||
 		responseSize > SupervisorStandardProtocol::responseSize || (!streams && expectedDescriptors > 2) ||
 		(streams && (expectedDescriptors != 3 || lifetimeDescriptor < 0 ||
 			(requestSize != SupervisorStandardProtocol::requestSize && requestSize != sizeof(SupervisorStandardProtocol::CommandRequest)) ||
 			responseSize != SupervisorStandardProtocol::responseSize)) ||
 		(expectedDescriptors == 2 && lifetimeDescriptor < 0) ||
-		(!streams && kind != ReplyKind::ExistingProtocol && kind != ReplyKind::IndependentMemoryPair && kind != ReplyKind::IssuedStandards) ||
+		(!streams && !terminal && kind != ReplyKind::ExistingProtocol && kind != ReplyKind::IndependentMemoryPair && kind != ReplyKind::IssuedStandards) ||
 		(kind == ReplyKind::IndependentMemoryPair && expectedDescriptors != 2) ||
 		(kind != ReplyKind::IssuedStandards && (issued || issuedCount)) ||
 		(kind == ReplyKind::IssuedStandards && (expectedDescriptors || issuedCount > 3 ||

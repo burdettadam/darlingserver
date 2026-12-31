@@ -1579,7 +1579,8 @@ int ExternalSupervisor::respondMemory(bool initial, NativeExecGenerationObserver
 // No guest-controlled file, directory or extra channel may cross this stop.
 static int restrictedTable(const NativeExecGenerationObserver& observer,
 		const NativeExecGenerationObserver::Generation& generation,
-		const NativeExecGenerationObserver::LaunchBinding& launch, const NativeStandardSnapshot& issued) {
+		const NativeExecGenerationObserver::LaunchBinding& launch, const NativeStandardSnapshot& issued,
+		[[maybe_unused]] const SupervisorIssuedStandards::Endpoints& endpoints) {
 	if (int error = observer.validateHeldForLaunch(generation, launch)) return error;
 	FD task;
 	if (int error = NativeProc::openTask(launch.child,
@@ -1634,6 +1635,14 @@ static int restrictedTable(const NativeExecGenerationObserver& observer,
 			constexpr char path[] = "/var/lib/darling-owner/prefix/.darlingserver.sock";
 			if (peer.sun_family != AF_UNIX || size != offsetof(sockaddr_un, sun_path) + sizeof(path) ||
 					std::memcmp(peer.sun_path, path, sizeof(path))) return -ESTALE;
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+			sockaddr_un local{};
+			size = sizeof(local);
+			if (getsockname(fd.fd(), reinterpret_cast<sockaddr*>(&local), &size)) return -errno;
+			if (size != offsetof(sockaddr_un, sun_path) + sizeof(endpoints.sender) ||
+					local.sun_family != AF_UNIX || local.sun_path[0] ||
+					std::memcmp(local.sun_path, endpoints.sender, sizeof(endpoints.sender))) return -ESTALE;
+#endif
 			rpc = true;
 		} else if (!watch && S_ISFIFO(info.st_mode)) {
 			if ((flags & (O_ACCMODE | O_NONBLOCK | O_ASYNC | O_PATH)) != (O_NONBLOCK | O_ASYNC) ||
@@ -1643,6 +1652,10 @@ static int restrictedTable(const NativeExecGenerationObserver& observer,
 			ssize_t length = readlinkat(dirfd(entries.get()), entry->d_name, link, sizeof(link));
 			if (length < 0) return -errno;
 			if (length != sizeof(path) - 1 || std::memcmp(link, path, length)) return -ESTALE;
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+			if (info.st_nlink != 1 || info.st_dev != le64toh(endpoints.device) ||
+					info.st_ino != le64toh(endpoints.inode)) return -ESTALE;
+#endif
 			watch = true;
 		} else return -EPERM;
 	}
@@ -1666,7 +1679,7 @@ int ExternalSupervisor::verifyHeldRepair(const NativeExecGenerationObserver& obs
 	if (authority._completion && _memoryLaunch->restricted) {
 		if (!_detached || !_detached->device) return -ESTALE;
 		if (int error = _detached->device->verifyDetached(current)) return error;
-		return restrictedTable(observer, *authority._completion, memoryBinding(), authority._descriptions);
+		return restrictedTable(observer, *authority._completion, memoryBinding(), authority._descriptions, authority._endpoints);
 	}
 	return 0;
 }
@@ -1721,10 +1734,28 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 	if (int error = preserve ? SupervisorIssuedStandards::preservedStop(admit, authority._preservedMask, false, expected, response) :
 			SupervisorIssuedStandards::completion(admit, expected, response)) return refuse(error);
 	auto receive = [&]() -> int {
+		void* packet = &request;
+		size_t packetSize = sizeof(request);
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+		SupervisorIssuedStandards::TerminalRequest terminal{};
+		if (_memoryLaunch->restricted) {
+			packet = &terminal;
+			packetSize = sizeof(terminal);
+		}
+#endif
 		if (int error = awaitInput(channel, budget, [&] {
 			FD first, second;
-			return receiveSupervisorPacket(channel, _launcher, &request, sizeof(request), 0, first, second);
+			return receiveSupervisorPacket(channel, _launcher, packet, packetSize, 0, first, second);
 		})) return error;
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+		if (_memoryLaunch->restricted) {
+			request = terminal.stop;
+			const auto& endpoints = terminal.endpoints;
+			if (endpoints.reserved || !endpoints.inode || endpoints.sender[0]) return -EPROTO;
+			if (!authority._completion) authority._endpoints = endpoints;
+			else if (std::memcmp(&authority._endpoints, &endpoints, sizeof(endpoints))) return -ESTALE;
+		}
+#endif
 		return std::memcmp(&request, &expected, sizeof(request)) ? -ESTALE : 0;
 	};
 	if (int error = receive()) return refuse(error);

@@ -198,6 +198,7 @@ private:
 	// A failed callback must wake the waiting service even if a receipt
 	// still owns this capture. Only the final acknowledgement disarms it.
 	struct RepairScope {
+		SupervisorIssuedStandards::Endpoints endpoints{};
 		std::optional<SupervisorIssuedStandards::CredentialReply> heldCredentials;
 		std::optional<SupervisorStandardProtocol::Command> command;
 		uint32_t uid = 0, gid = 0;

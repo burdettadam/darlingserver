@@ -137,6 +137,9 @@ namespace DarlingServer {
 		int attachStartupFilesystem(std::shared_ptr<Thread> thread);
 
 		static Server& sharedInstance();
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+		int lifetimeIdentity(uint64_t& device, uint64_t& inode) const;
+#endif
 
 		void scheduleThread(std::shared_ptr<Thread> thread);
 		using PreparedThread = WorkQueue<std::shared_ptr<Thread>>::PreparedItem;

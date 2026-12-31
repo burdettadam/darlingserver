@@ -9,7 +9,7 @@
 #include <darlingserver/supervisor-packet.hpp>
 #include <darlingserver/supervisor-request-lifetime.hpp>
 #include <darlingserver/supervisor-installation.hpp>
-#include <darlingserver/supervisor-standard-protocol.hpp>
+#include <darlingserver/supervisor-issued-standards.hpp>
 #include <darlingserver/native-exec-generation.hpp>
 #include <darlingserver/supervisor-memory-protocol.hpp>
 
@@ -405,6 +405,7 @@ public:
 	class IssuedStandards final {
 		friend class ExternalSupervisor;
 		std::optional<NativeExecGenerationObserver::Generation> _confirmed, _completion;
+		SupervisorIssuedStandards::Endpoints _endpoints{};
 		using Protocol = SupervisorStandardProtocol;
 		// Copied from the trusted launch record. A child cannot supply
 		// pipe identities or choose which slots may use them.
@@ -451,6 +452,7 @@ public:
 			if (_state == State::Empty || pending() || _confirmed) {
 				_confirmed.reset();
 				_completion.reset();
+				_endpoints = {};
 				_launcherThreads = {};
 				_descriptions = {};
 				_state = State::Discarded;

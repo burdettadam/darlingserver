@@ -129,13 +129,15 @@ public:
 	// the locks. No success notice is possible for an unfinished transaction.
 	template<class Capture, class Binding, class Image, class Lifetime, class CommitAndPublish, class Finish>
 	NativeWorkOutcome withRepairStop(const NativeWorkContext& context, Capture& capture,
-		const Binding& admit, const Image& image, const Lifetime& lifetime, CommitAndPublish publish, Finish finish) {
+		const Binding& admit, const Image& image, const Lifetime& lifetime,
+		const SupervisorIssuedStandards::Endpoints& endpoints, CommitAndPublish publish, Finish finish) {
 		if (_route != Route::Selected || !_supervisor || !_plan || !_confirmation ||
 			!_credentials.ready() || needsVerification()) return {-ESTALE};
 		static_assert(std::is_same_v<Capture, ReplacementImageMemoryCapture>);
 		if (_held || !_supervisor->matchesEscrow(capture, admit, lifetime) ||
 			!sameOwner(_confirmation->plan, _plan) || !sameOwner(_confirmation->lifetime, lifetime)) return {-ESTALE};
 		typename Capture::RepairScope scope;
+		scope.endpoints = endpoints;
 		if (capture.holdsCompletion() && _plan->mode() == Plan::Mode::RepairClosed) {
 			if (!_credentialPlan || !_executable) return {-ESTALE};
 			const auto& plan = *_credentialPlan;

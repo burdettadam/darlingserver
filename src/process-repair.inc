@@ -10,6 +10,7 @@ struct DarlingServer::Process::ExecRepairWork {
 	std::shared_ptr<const RetainedImageMemory> image;
 	std::shared_ptr<FD> lifetime;
 	SupervisorStandardObservation::Binding binding{};
+	SupervisorIssuedStandards::Endpoints endpoints{};
 	BlockingCancellation cancellation;
 	int error = -EIO;
 
@@ -36,7 +37,7 @@ struct DarlingServer::Process::ExecRepairWork {
 		const auto context = NativeWorkContext([token = cancellation]() noexcept {
 			return token.retirementRequested();
 		}).withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
-		const auto outcome = transaction.withRepairStop(context, *capture, binding, image, lifetime, [&]() -> int {
+		const auto outcome = transaction.withRepairStop(context, *capture, binding, image, lifetime, endpoints, [&]() -> int {
 			{
 				std::unique_lock lock(process->_rwlock, std::defer_lock);
 				std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
@@ -89,7 +90,11 @@ struct DarlingServer::Process::ExecRepairWork {
 };
 
 int DarlingServer::Process::dispatchExecCompletion(std::shared_ptr<Thread> thread,
-	uint64_t processIdentity, ExecAttemptID attempt) {
+	uint64_t processIdentity, ExecAttemptID attempt
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+	, const Address& sender
+#endif
+	) {
 	if (!thread || thread->nsid() != nsid()) return -EPERM;
 	{
 		std::shared_lock lock(_rwlock);
@@ -125,6 +130,15 @@ int DarlingServer::Process::dispatchExecCompletion(std::shared_ptr<Thread> threa
 		options.provenance.phase = BlockingWorkPhase::ExecCompletion;
 		options.provenance.kind = BlockingWorkKind::PublishExec;
 	}
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+	if (work->selected->credentialPlan && work->selected->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id) {
+		auto& endpoints = work->endpoints;
+		if (sender.rawSize() != offsetof(sockaddr_un, sun_path) + sizeof(endpoints.sender) ||
+				sender.raw().sun_family != AF_UNIX || sender.raw().sun_path[0]) return -ESTALE;
+		std::memcpy(endpoints.sender, sender.raw().sun_path, sizeof(endpoints.sender));
+		if (int error = Server::sharedInstance().lifetimeIdentity(endpoints.device, endpoints.inode)) return error;
+	}
+#endif
 	auto* result = work.get();
 	auto completed = Thread::submitBlocking(std::move(options),
 		[work = std::move(work)](const BlockingCancellation& cancellation) {

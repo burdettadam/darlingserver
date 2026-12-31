@@ -529,8 +529,19 @@ NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope&
 	bool started = false;
 	const size_t size = installedRepair ? sizeof(credentials) : sizeof(expected);
 	const void* expectedReply = installedRepair ? static_cast<const void*>(&credentials) : &expected;
+	auto kind = SupervisorTransport::ReplyKind::ExistingProtocol;
+	const void* packet = &request;
+	size_t packetSize = sizeof(request);
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+	const SupervisorIssuedStandards::TerminalRequest terminal{request, scope.endpoints};
+	if (installedRepair) {
+		kind = SupervisorTransport::ReplyKind::TerminalCredentials;
+		packet = &terminal;
+		packetSize = sizeof(terminal);
+	}
+#endif
 	auto outcome = SupervisorTransport::exchange(budget, _channel.fd(), _supervisor,
-		&request, sizeof(request), &received, size, 0, lifetime->fd(), reply, started);
+		packet, packetSize, &received, size, 0, lifetime->fd(), reply, started, kind);
 #ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
 	// Even an unexpected valid-looking ACK may never release this attempt.
 	if (installedRepair && published && outcome.succeeded()) outcome = {-EPROTO};

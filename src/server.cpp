@@ -808,6 +808,17 @@ DarlingServer::Server::Server(std::string prefix, Filesystem::StartupDirectories
 	}
 };
 
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+int DarlingServer::Server::lifetimeIdentity(uint64_t& device, uint64_t& inode) const {
+	struct stat info{};
+	if (fstat(_aliveFD, &info)) return -errno;
+	if (!S_ISFIFO(info.st_mode) || info.st_nlink != 1 || !info.st_ino) return -ESTALE;
+	device = htole64(info.st_dev);
+	inode = htole64(info.st_ino);
+	return 0;
+}
+#endif
+
 DarlingServer::Server::~Server() {
 	// the SIGUSR1 handler writes to this descriptor from any thread; once it is closed the number can belong to anything else
 	_stateDumpWakeFD = -1;

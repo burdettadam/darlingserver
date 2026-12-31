@@ -57,6 +57,7 @@
 struct DTapeHooks;
 
 namespace DarlingServer {
+	class Address;
 	class Thread;
 
 	namespace CodeSigning {
@@ -668,7 +669,11 @@ namespace DarlingServer {
 		// pending attempts, task/thread state and committed credentials unchanged.
 		int beginExecReplacement(Architecture architecture, bool fromMainThread,
 			uint64_t processIdentity, ExecAttemptID attempt, int imageFD = -1);
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+		int dispatchExecCompletion(std::shared_ptr<Thread> thread, uint64_t processIdentity, ExecAttemptID attempt, const Address& sender);
+#else
 		int dispatchExecCompletion(std::shared_ptr<Thread> thread, uint64_t processIdentity, ExecAttemptID attempt);
+#endif
 	private:
 		struct ExecRepairWork;
 		int completeExecReplacement(uint64_t processIdentity, ExecAttemptID attempt, ExecRepairWork* repair = nullptr);
