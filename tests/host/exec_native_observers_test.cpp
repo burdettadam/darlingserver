@@ -70,6 +70,10 @@ static void observerChecks() {
 	check(checkStatus("Pid:\t17\nThreads:\t1\n", 17) == -EPROTO);
 	check(checkStatus("Pid:\t17\nTracerPid:\t0\nTracerPid:\t9\nThreads:\t1\n", 17) == -EPROTO);
 	check(checkStatus("Pid:\t17\nTracerPid:\t0x\nThreads:\t1\n", 17) == -EPROTO);
+	const auto single = ExecNativeObservers::ThreadPolicy::Single;
+	check(!checkStatus("Pid:\t17\nTracerPid:\t8\nThreads:\t1\n", 17, single, nullptr, 8));
+	check(checkStatus("Pid:\t17\nTracerPid:\t8\nThreads:\t1\n", 17, single, nullptr, 9) == -EPERM);
+	check(checkStatus("Pid:\t17\nTracerPid:\t0\nThreads:\t1\n", 17, single, nullptr, 8) == -EPERM);
 	using ExecNativeObservers::Detail::threadStatus;
 	const auto worker = "Tgid:\t17\nPid:\t18\nTracerPid:\t0\nThreads:\t2\n";
 	check(!threadStatus(worker, 17, 18, 2));

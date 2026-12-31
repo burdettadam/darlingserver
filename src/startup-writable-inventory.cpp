@@ -142,5 +142,5 @@ int StartupWritableSession::prepareInstalled(const char* installation, uid_t lau
 
 int DarlingServer::StartupComposefsChild::verifyWritableStartup(
 		const Filesystem::StartupWritableSession& session) const {
-	return session.verifyStartupChildren(_process, _pidfd);
+	return session.verifyStartupChildren(_process, _pidfd, _expectedTracer);
 }

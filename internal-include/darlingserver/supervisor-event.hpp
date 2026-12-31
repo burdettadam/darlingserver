@@ -161,7 +161,7 @@ public:
 		if (!source) return {Outcome::Failed, -ENODATA};
 		if (auto stopped = terminal(sd_event_source_get_event(source))) return *stopped;
 		pid_t launcher = -1, child = -1;
-		if (int error = owner.bindReported(launcher, child, service))
+		if (int error = owner.bindReported(launcher, child, service, observer))
 			return {Outcome::Failed, error};
 		auto result = run();
 		if (result.outcome != Outcome::Enrolled) {
@@ -169,7 +169,7 @@ public:
 			return result;
 		}
 		// An escrow session cannot leave the event owner with a pending
-		// gate. Attach only after run() checked the unobserved launch.
+		// gate. Validate the launch before releasing the waiting child.
 		if (destination->awaitingObserver() != (observer != nullptr)) {
 			destination.reset();
 			return {Outcome::Failed, -EPROTO};

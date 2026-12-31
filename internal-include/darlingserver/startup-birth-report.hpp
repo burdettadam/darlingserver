@@ -7,6 +7,9 @@ namespace DarlingServer {
 // Private creation evidence only. This endpoint never grants enrollment.
 struct StartupBirthReport {
 	FD channel;
+	// The service observes the server's next fork before accepting the
+	// independent child creation report on this same private endpoint.
+	int armStartupFork(pid_t& tracer, FD& lifetime) const;
 	int passToExec(pid_t service, FD& output) const;
 	int recover(FD input, pid_t service);
 	int send(pid_t child, int pin) &&;

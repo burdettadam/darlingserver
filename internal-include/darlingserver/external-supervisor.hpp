@@ -28,7 +28,7 @@ struct SupervisorDescendants {
 	// not choose an installation, authorize a launcher or issue channels.
 	static int verifyLaunch(pid_t caller, int callerPin, int callerImage,
 		pid_t server, FD& launcherPin, pid_t child, FD& childPin, FD& serverImage,
-		const StartupWriterPin* writer = nullptr, int imageRoot = AT_FDCWD);
+		const StartupWriterPin* writer = nullptr, int imageRoot = AT_FDCWD, pid_t expectedTracer = 0);
 };
 
 // Construct only from the supervisor's independent, single-use launch record.
@@ -80,6 +80,9 @@ public:
 		// The gated child closes its inherited copy with the attempt.
 		FD policyRevision{}, scopeChanges{};
 		Preparation restricted{};
+		// DirectCaller owns and drains the observer from the first seize.
+		std::shared_ptr<const void> birthSession{};
+		pid_t enrollmentTracer() const noexcept { return birthSession ? getpid() : 0; }
 		const char* commandLine = nullptr; // Static selection retained across both loader execs.
 	};
 	// Only process lifetimes are learned after launch. This is a native
@@ -256,7 +259,8 @@ public:
 		int copyCallerLifetime(FD& output) const;
 		// Service-created callers deliver both birth pins before enrollment.
 		// On failed transfer the pre-armed caller reaper still owns cleanup.
-		int bindReported(pid_t& launcher, pid_t& child, const NativeWorkContext& context = {});
+		int bindReported(pid_t& launcher, pid_t& child, const NativeWorkContext& context = {},
+			std::unique_ptr<NativeExecGenerationObserver>* observer = nullptr);
 		int bind(ProcessPins processes, NativeWorkContext::Clock::time_point limit =
 			NativeWorkContext::Clock::time_point::max());
 		// A quiet listener can still lose the requester or a process pin.

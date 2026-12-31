@@ -61,12 +61,14 @@ inline int namespaceInit(std::string_view status, int pid) noexcept {
 enum class ThreadPolicy { Single, Server, NamespaceInit };
 
 inline int checkStatus(std::string_view status, int pid, ThreadPolicy policy = ThreadPolicy::Single,
-	int* observedThreads = nullptr) noexcept {
+	int* observedThreads = nullptr, pid_t expectedTracer = 0) noexcept {
 	int subject, tracer, threads;
 	if (field(status, "Pid:", subject) || field(status, "TracerPid:", tracer) ||
 		field(status, "Threads:", threads)) return -EPROTO;
 	if (subject != pid || pid <= 0) return -ESTALE;
-	if (tracer) return -EPERM;
+	// Supervised birth requires one exact tracer on a single-threaded task.
+	if (expectedTracer && (expectedTracer <= 1 || policy == ThreadPolicy::Server)) return -EINVAL;
+	if (tracer != expectedTracer) return -EPERM;
 	if (threads < 1) return -ESTALE;
 	if (policy != ThreadPolicy::Server && threads != 1) return -EBUSY;
 	if (policy == ThreadPolicy::NamespaceInit) {
@@ -207,7 +209,7 @@ inline int inspectThreads(int pid, int count, char (&buffer)[8192], LauncherThre
 }
 
 inline int inspectTask(int pidfd, int expectedProcess, int expectedParent, ThreadPolicy policy,
-	LauncherThreads* retained = nullptr, int* observedProcess = nullptr) noexcept {
+	LauncherThreads* retained = nullptr, int* observedProcess = nullptr, pid_t expectedTracer = 0) noexcept {
 	int pid;
 	if (int error = lifetimePid(pidfd, pid, expectedParent)) return error;
 	char path[64], buffer[8192];
@@ -220,7 +222,7 @@ inline int inspectTask(int pidfd, int expectedProcess, int expectedParent, Threa
 	int parent;
 	if (expectedParent && (field(record, "PPid:", parent) || parent != expectedParent)) return -ESTALE;
 	int threads;
-	if (int error = checkStatus(record, pid, policy, &threads)) return error;
+	if (int error = checkStatus(record, pid, policy, &threads, expectedTracer)) return error;
 	if (retained && retained->count && retained->count != threads) return -ESTALE;
 	if (threads > 1) {
 		int error = retained && retained->members ? retained->recheck(pid, buffer)
@@ -238,10 +240,10 @@ inline int inspectTask(int pidfd, int expectedProcess, int expectedParent, Threa
 // are rejection checks, never proof of exclusive access between observations.
 inline int inspectPair(int launcherFd, pid_t launcher, int childFd, pid_t child,
 	ThreadPolicy launcherPolicy, LauncherThreads* retained = nullptr,
-	ThreadPolicy childPolicy = ThreadPolicy::Single) noexcept {
+	ThreadPolicy childPolicy = ThreadPolicy::Single, pid_t expectedTracer = 0) noexcept {
 	if (launcher <= 0 || child <= 0 || launcher == child) return -EINVAL;
 	if (int error = inspectTask(launcherFd, launcher, 0, launcherPolicy, retained)) return error;
-	if (int error = inspectTask(childFd, child, launcher, childPolicy)) return error;
+	if (int error = inspectTask(childFd, child, launcher, childPolicy, nullptr, nullptr, expectedTracer)) return error;
 	return processLifetimeStatus(launcherFd);
 }
 }
@@ -253,10 +255,11 @@ class PairObservation {
 		FD launcherFd, childFd;
 		pid_t launcher, child;
 		ThreadPolicy policy;
+		pid_t expectedTracer;
 		Detail::LauncherThreads threads;
 
 		int inspect() noexcept {
-			return Detail::inspectPair(launcherFd.fd(), launcher, childFd.fd(), child, policy, &threads);
+			return Detail::inspectPair(launcherFd.fd(), launcher, childFd.fd(), child, policy, &threads, ThreadPolicy::Single, expectedTracer);
 		}
 	};
 	std::optional<Evidence> pending;
@@ -267,9 +270,9 @@ public:
 	PairObservation& operator=(const PairObservation&) = delete;
 
 	int begin(int launcherFd, pid_t launcher, int childFd, pid_t child,
-		ThreadPolicy policy = ThreadPolicy::Server) noexcept {
+		ThreadPolicy policy = ThreadPolicy::Server, pid_t expectedTracer = 0) noexcept {
 		if (pending) return -EBUSY;
-		Evidence candidate{FD(), FD(), launcher, child, policy, {}};
+		Evidence candidate{FD(), FD(), launcher, child, policy, expectedTracer, {}};
 		candidate.launcherFd = FD(fcntl(launcherFd, F_DUPFD_CLOEXEC, 3));
 		if (candidate.launcherFd.fd() < 0) return -errno;
 		candidate.childFd = FD(fcntl(childFd, F_DUPFD_CLOEXEC, 3));
@@ -296,17 +299,17 @@ public:
 };
 
 inline int inspect(int pidfd, int expectedProcess = 0, int expectedParent = 0,
-	int* observedProcess = nullptr) noexcept {
-	return Detail::inspectTask(pidfd, expectedProcess, expectedParent, ThreadPolicy::Single, nullptr, observedProcess);
+	int* observedProcess = nullptr, pid_t expectedTracer = 0) noexcept {
+	return Detail::inspectTask(pidfd, expectedProcess, expectedParent, ThreadPolicy::Single, nullptr, observedProcess, expectedTracer);
 }
 
-inline int inspectNamespaceInit(int pidfd, pid_t child, pid_t parent = getpid()) noexcept {
+inline int inspectNamespaceInit(int pidfd, pid_t child, pid_t parent = getpid(), pid_t expectedTracer = 0) noexcept {
 	if (child <= 0 || parent <= 0) return -EINVAL;
-	return Detail::inspectTask(pidfd, child, parent, ThreadPolicy::NamespaceInit);
+	return Detail::inspectTask(pidfd, child, parent, ThreadPolicy::NamespaceInit, nullptr, nullptr, expectedTracer);
 }
 
-inline int inspectLaunch(int launcherFd, pid_t launcher, int childFd, pid_t child) noexcept {
-	return Detail::inspectPair(launcherFd, launcher, childFd, child, ThreadPolicy::Single);
+inline int inspectLaunch(int launcherFd, pid_t launcher, int childFd, pid_t child, pid_t expectedTracer = 0) noexcept {
+	return Detail::inspectPair(launcherFd, launcher, childFd, child, ThreadPolicy::Single, nullptr, ThreadPolicy::Single, expectedTracer);
 }
 
 // A running launchd can have workers of its own. Inspect every visible
@@ -318,7 +321,7 @@ inline int inspectRuntime(int launcherFd, pid_t launcher, int childFd, pid_t chi
 
 // Once the server starts workers, require a consistent, untraced task set
 // on this pass. The child retains its single-thread enrollment restriction.
-inline int inspectSession(int launcherFd, pid_t launcher, int childFd, pid_t child) noexcept {
-	return Detail::inspectPair(launcherFd, launcher, childFd, child, ThreadPolicy::Server);
+inline int inspectSession(int launcherFd, pid_t launcher, int childFd, pid_t child, pid_t expectedTracer = 0) noexcept {
+	return Detail::inspectPair(launcherFd, launcher, childFd, child, ThreadPolicy::Server, nullptr, ThreadPolicy::Single, expectedTracer);
 }
 }

@@ -533,20 +533,6 @@ int startupRecipientStatus(int pidfd) {
 	return error == -ESRCH ? -EPIPE : error;
 }
 
-// All selected startup resources are prepared under the same permanent
-// identity drop and single-threaded waiting-child requirement.
-int startupResourceStatus(int pidfd, std::optional<pid_t> namespaceInit = std::nullopt) {
-	uid_t real, effective, saved;
-	gid_t group, effectiveGroup, savedGroup;
-	if (getresuid(&real, &effective, &saved) < 0 || getresgid(&group, &effectiveGroup, &savedGroup) < 0)
-		return -errno;
-	if (!real || real != effective || real != saved || !group || group != effectiveGroup || group != savedGroup)
-		return -EPERM;
-	if (namespaceInit)
-		return ExecNativeObservers::inspectNamespaceInit(pidfd, *namespaceInit);
-	return ExecNativeObservers::inspect(pidfd);
-}
-
 int streamSocket(int descriptor) {
 	if (descriptor < 3) return -EINVAL;
 	int type = 0, domain = 0;
@@ -763,9 +749,77 @@ static int checkReadinessSocket(int readiness) {
 	return 0;
 }
 
-int StartupComposefsChild::cloneInit(int readiness, NativeChild::Birth birth) {
+#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+int StartupBirthReport::armStartupFork(pid_t& tracer, FD& lifetime) const {
+	if (tracer || lifetime) return -EBUSY;
+	if (getuid() || geteuid() || getgid() || getegid()) return -EPERM;
+	ucred peer{};
+	if (int error = readChannelPeer(channel.fd(), peer)) return error;
+	if (peer.pid <= 1 || peer.uid || peer.gid) return -EPERM;
+	// exchange enables SO_PASSCRED before sending and retains the actual
+	// socket peer across both packets. Neither packet carries any rights.
+	const char ready = 'B';
+	char attached = 0;
+	bool started = false;
+	SupervisorTransport::Reply reply;
+	auto outcome = SupervisorTransport::exchange(
+		NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout),
+		channel.fd(), peer, &ready, sizeof(ready), &attached, sizeof(attached), 0, -1, reply, started);
+	if (!outcome.succeeded()) return outcome.stop == NativeWorkStop::TimedOut ? -ETIMEDOUT : outcome.error;
+	if (attached != 'A') return -EPROTO;
+	// SCM_CREDENTIALS identifies the process. Require its leader to be
+	// the actual tracer thread before creating the namespace init.
+	std::unique_ptr<char[]> buffer(new (std::nothrow) char[NativeProcessIdentity::statusCapacity]);
+	if (!buffer) return -ENOMEM;
+	std::string_view record;
+	if (int error = NativeProc::readRecord("/proc/self/status", buffer.get(),
+			NativeProcessIdentity::statusCapacity, record)) return error;
+	if (int error = ExecNativeObservers::procNamespace(record, getpid())) return error;
+	if (int error = ExecNativeObservers::checkStatus(record, getpid(),
+			ExecNativeObservers::ThreadPolicy::Single, nullptr, peer.pid)) return error;
+	if (int error = SupervisorTransport::supervisorStatus(reply.peer.fd())) return error;
+	tracer = peer.pid;
+	lifetime = std::move(reply.peer);
+	return 0;
+}
+#endif
+
+int StartupComposefsChild::inspectWaitingChild(bool namespaceInit) const {
+	if (_expectedTracer) {
+		if (int error = SupervisorTransport::supervisorStatus(_tracerPin.fd())) return error;
+	}
+	const int error = namespaceInit ?
+		ExecNativeObservers::inspectNamespaceInit(_pidfd, _process, getpid(), _expectedTracer) :
+		ExecNativeObservers::inspect(_pidfd, _process, getpid(), nullptr, _expectedTracer);
+	if (error || !_expectedTracer) return error;
+	return SupervisorTransport::supervisorStatus(_tracerPin.fd());
+}
+
+// All selected startup resources are prepared under the same permanent
+// identity drop and single-threaded waiting-child requirement.
+int StartupComposefsChild::startupResourceStatus(bool namespaceInit) const {
+	uid_t real, effective, saved;
+	gid_t group, effectiveGroup, savedGroup;
+	if (getresuid(&real, &effective, &saved) < 0 || getresgid(&group, &effectiveGroup, &savedGroup) < 0)
+		return -errno;
+	if (!real || real != effective || real != saved || !group || group != effectiveGroup || group != savedGroup)
+		return -EPERM;
+	return inspectWaitingChild(namespaceInit);
+}
+
+int StartupComposefsChild::cloneInit(int readiness, NativeChild::Birth birth, const StartupBirthReport* report) {
 	if (*this) return -EBUSY;
 	if (int error = checkReadinessSocket(readiness)) return error;
+	FD tracerPin;
+	pid_t tracer = 0;
+#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+	if (birth == NativeChild::Birth::Observed) {
+		if (!report) return -ENODATA;
+		if (int error = report->armStartupFork(tracer, tracerPin)) return error;
+	} else if (report) return -EINVAL;
+#else
+	if (report) return -EINVAL;
+#endif
 	int pin = -1;
 	const pid_t child = DarlingServer::NativeChild::create(DarlingServer::NativeChild::PidNamespace::New, pin, birth);
 	if (child <= 0) return child;
@@ -777,6 +831,8 @@ int StartupComposefsChild::cloneInit(int readiness, NativeChild::Birth birth) {
 	_process = child;
 	_readiness = readiness;
 	_pidfd = pin;
+	_expectedTracer = tracer;
+	_tracerPin = std::move(tracerPin);
 	if (int error = checkWaitingChild(child, pin)) {
 		retire();
 		return error;
@@ -806,6 +862,8 @@ int StartupComposefsChild::adopt(pid_t process, int readiness, StartupComposefsC
 }
 
 void StartupComposefsChild::retire() noexcept {
+	_tracerPin = {};
+	_expectedTracer = 0;
 	_releaseControl = {};
 	_legacyEnrollment.reset();
 	_pipeStreams = {};
@@ -822,7 +880,7 @@ int StartupComposefsChild::prepareNullDevice() {
 	if (_pidfd < 0) return -ENOENT;
 	auto refuse = [&](int error) { retire(); return error; };
 	if (_nullDevice) return refuse(-EBUSY);
-	if (int error = startupResourceStatus(_pidfd)) return refuse(error);
+	if (int error = startupResourceStatus()) return refuse(error);
 	if (int error = NativeNull::capture(_nullDevice)) return refuse(error);
 	return 0;
 }
@@ -864,16 +922,18 @@ int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGenerat
 	if (escrowStandardPlans && mode != SupervisorMemoryMode::IndependentReadWrite) return refuse(-EINVAL);
 	if (_imageMemoryCapture || _replacementImageMemoryCapture) return refuse(-EBUSY);
 	if (!_nullDevice) return refuse(-ENODATA);
-	if (int error = startupResourceStatus(_pidfd, _process)) return refuse(error);
+	if (int error = startupResourceStatus(true)) return refuse(error);
 
 	SupervisorEndpoint::NativeConnection connection;
 	if (int error = SupervisorEndpoint::connectNative(_process, connection)) return refuse(error);
 	const auto& peer = connection.peer;
+	if (_expectedTracer && (!report || !escrowStandardPlans || peer.pid != _expectedTracer))
+		return refuse(-ESTALE);
 	if (report) {
 		if (int error = report->matchControl(connection.control.fd(), peer)) return refuse(error);
 		if (writable) {
 #if DARLING_COMPOSEFS_EXEC_SUPERVISOR
-			if (int error = writable->reportStartupChildren(std::move(report->channel), _process, _pidfd))
+			if (int error = writable->reportStartupChildren(std::move(report->channel), _process, _pidfd, _expectedTracer))
 				return refuse(error);
 #else
 			return refuse(-ENOTSUP);
@@ -882,7 +942,8 @@ int StartupComposefsChild::enrollSupervisor(const Filesystem::DeclarationGenerat
 	}
 	FD initial, replacement;
 	if (int error = SupervisorTransport::enroll(connection.control.fd(), peer,
-		{4, _process, manifest}, _pidfd, initial, replacement, report && escrowStandardPlans)) return refuse(error);
+		{4, _process, manifest}, _pidfd, initial, replacement, report && escrowStandardPlans, _expectedTracer))
+		return refuse(error);
 	if (int error = prepareImageMemory(std::move(initial), peer, mode)) return error;
 	if (int error = prepareReplacementImageMemory(std::move(replacement), peer, true, true, escrowStandardPlans))
 		return error;
@@ -895,7 +956,7 @@ int StartupComposefsChild::prepareImageMemory(FD channel, const struct ucred& su
 	auto refuse = [&](int error) { retire(); return error; };
 	if (_imageMemoryCapture) return refuse(-EBUSY);
 	if (supervisor.pid == _process) return refuse(-EPERM);
-	if (int error = startupResourceStatus(_pidfd)) return refuse(error);
+	if (int error = startupResourceStatus()) return refuse(error);
 	if (int error = InitialImageMemoryCapture::prepare(_process, std::move(channel), supervisor,
 		_imageMemoryCapture, mode)) return refuse(error);
 	return 0;
@@ -906,7 +967,7 @@ int StartupComposefsChild::prepareReplacementImageMemory(FD channel, const struc
 	if (_pidfd < 0) return -ENOENT;
 	auto refuse = [&](int error) { retire(); return error; };
 	if (_replacementImageMemoryCapture) return refuse(-EBUSY);
-	if (int error = startupResourceStatus(_pidfd)) return refuse(error);
+	if (int error = startupResourceStatus()) return refuse(error);
 	if (!_imageMemoryCapture || supervisor.pid != _imageMemoryCapture->_supervisor.pid ||
 		supervisor.uid != _imageMemoryCapture->_supervisor.uid ||
 		supervisor.gid != _imageMemoryCapture->_supervisor.gid) return refuse(-EINVAL);
@@ -927,7 +988,7 @@ int StartupComposefsChild::preparePipeStreams(StartupPipePeers& output) {
 	if (_pipeStreams || output.input || output.output || output.error) return refuse(-EBUSY);
 	if (int error = streamSocket(_readiness); error) return refuse(error);
 	if (int error = startupRecipientStatus(_pidfd)) return refuse(error);
-	if (int error = startupResourceStatus(_pidfd)) return refuse(error);
+	if (int error = startupResourceStatus()) return refuse(error);
 	int64_t start = milliseconds();
 	if (start < 0) return refuse(-errno);
 	const int64_t deadline = start + pipeHandoffMilliseconds;
@@ -1068,7 +1129,7 @@ int StartupComposefsChild::allowReady(bool requireImage) {
 	if (_releaseControl) {
 		if (int error = SupervisorTransport::channelShutdownStatus(_releaseControl.fd())) { retire(); return error; }
 	}
-	if (int error = ExecNativeObservers::inspect(_pidfd)) { retire(); return error; }
+	if (int error = inspectWaitingChild()) { retire(); return error; }
 	FD initialImage;
 	if (_releaseControl && _replacementImageMemoryCapture &&
 		_replacementImageMemoryCapture->standardPlanEscrowEnabled()) {
@@ -1078,6 +1139,10 @@ int StartupComposefsChild::allowReady(bool requireImage) {
 				_replacementImageMemoryCapture->_channel.fd())) { retire(); return error; }
 	}
 	if (requireImage && !initialImage) { retire(); return -ENODATA; }
+	if (_expectedTracer) {
+		if (!requireImage) { retire(); return -EPROTO; }
+		if (int error = inspectWaitingChild(true)) { retire(); return error; }
+	}
 	if (initialImage) _replacementImageMemoryCapture->_holdCompletion.store(true);
 	const int descriptor = initialImage.fd();
 	const char marker = requireImage ? 'I' : '.';
@@ -1097,6 +1162,8 @@ int StartupComposefsChild::allowReady(bool requireImage) {
 	_nullDevice = {};
 	_imageMemoryCapture = {};
 	_replacementImageMemoryCapture = {};
+	_tracerPin = {};
+	_expectedTracer = 0;
 	close(_pidfd); _pidfd = -1; _process = -1; _readiness = -1; return 0;
 }
 
@@ -1131,7 +1198,7 @@ int StartupComposefsCoordinator::prepare(StartupComposefsRequest&& request, Star
 			if (!sameObject(namespaces[index], selected->namespaces[index])) return refuse(-ESTALE);
 		error = waitingChildIdentity(child._process, child._pidfd, selected->selected, selected->namespaces);
 		if (error) return refuse(error);
-		if (int observer = ExecNativeObservers::inspect(child._pidfd)) return refuse(observer);
+		if (int observer = child.inspectWaitingChild()) return refuse(observer);
 		error = verifyNodes(selected->nodes); if (error) return refuse(error);
 		error = selected->checkHelper(); if (error) return refuse(error);
 		error = emptyDirectory(selected->nodes[selected->target].descriptor.fd()); if (error) return refuse(error);

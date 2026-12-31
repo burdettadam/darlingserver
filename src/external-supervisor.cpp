@@ -40,7 +40,7 @@ int ExternalSupervisor::prepareLaunch(const decltype(SupervisorEnrollment::manif
 	if (session) return -EBUSY;
 	if (int error = SupervisorDescendants::verifyLaunch(caller, callerPin, callerImage,
 		launcher.pid, launcherPin, child, childPin, serverImage, writer ? &*writer : nullptr,
-		selectedImageRoot(memoryLaunch))) return error;
+		selectedImageRoot(memoryLaunch), memoryLaunch ? memoryLaunch->enrollmentTracer() : 0)) return error;
 
 	SupervisorEnrollment expected;
 	expected.nativeProcess = child;
@@ -88,7 +88,8 @@ int ExternalSupervisor::validateLaunch() const {
 		_launcher.pid <= 0 || _launcher.pid == _expected.nativeProcess ||
 		_launcher.pid == getpid() || _expected.nativeProcess == getpid()) return -EINVAL;
 	if (_writer) {
-		if (int error = _writer->verify(_launcher, _expected.nativeProcess, _child.fd())) return error;
+		if (int error = _writer->verify(_launcher, _expected.nativeProcess, _child.fd(),
+				_memoryLaunch ? _memoryLaunch->enrollmentTracer() : 0)) return error;
 	}
 	return checkCaller();
 }
@@ -142,11 +143,35 @@ NativeExecGenerationObserver::LaunchBinding ExternalSupervisor::memoryBinding() 
 		_memoryLaunch->identity, _initialLoader.fd()};
 }
 
+static int prepareLaunchObserver(const ExternalSupervisor::MemoryLaunch& launch,
+		const FD& parentPin, pid_t parentPid, const FD& childPin, pid_t childPid,
+		std::unique_ptr<NativeExecGenerationObserver>& output) {
+	const auto& selected = launch.identity;
+	FD parent(fcntl(parentPin.fd(), F_DUPFD_CLOEXEC, 3));
+	if (parent.fd() < 0) return -errno;
+	FD child(fcntl(childPin.fd(), F_DUPFD_CLOEXEC, 3));
+	if (child.fd() < 0) return -errno;
+	FD user(fcntl(selected.userNamespace.fd(), F_DUPFD_CLOEXEC, 3));
+	if (user.fd() < 0) return -errno;
+	FD proc;
+	if (selected.procRoot.fd() >= 0) {
+		proc = FD(fcntl(selected.procRoot.fd(), F_DUPFD_CLOEXEC, 3));
+		if (proc.fd() < 0) return -errno;
+	}
+	NativeExecGenerationObserver::CaptureIdentity profile{
+		selected.uid, selected.gid, selected.groups, std::move(user), std::move(proc)};
+	return NativeExecGenerationObserver::prepare(std::move(child), childPid,
+		std::move(parent), parentPid, output, std::move(profile));
+}
+
 int ExternalSupervisor::prepareMemoryObserver(std::unique_ptr<NativeExecGenerationObserver>& output,
 	const NativeWorkContext& context) {
 	if (!_memoryLaunch) return -EOPNOTSUPP;
 	if (!_spent || _initial.fd() < 0 || _replacement.fd() < 0) return -ENOTCONN;
-	if (output) return -EBUSY;
+	if (output && !_memoryLaunch->birthSession) return -EBUSY;
+#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+	if (_memoryLaunch->deliverInitialImage && !_memoryLaunch->birthSession) return retire(-EPERM);
+#endif
 	if (_memoryObserverSession || _initialIdentity || _nativeMemoryEvent) return -EALREADY;
 	if (int error = status()) return retire(error);
 	if (int error = memorySourceStatus()) return retire(error);
@@ -155,22 +180,18 @@ int ExternalSupervisor::prepareMemoryObserver(std::unique_ptr<NativeExecGenerati
 			const auto budget = _releaseRequester.context(context.withDeadline(_releaseDeadline));
 			if (int error = serviceStatus(budget.checkpoint())) return retire(error);
 		}
-		const auto& selected = _memoryLaunch->identity;
-		FD parent(fcntl(_parent.fd(), F_DUPFD_CLOEXEC, 3));
-		if (parent.fd() < 0) return retire(-errno);
-		FD child(fcntl(_child.fd(), F_DUPFD_CLOEXEC, 3));
-		if (child.fd() < 0) return retire(-errno);
-		FD user(fcntl(selected.userNamespace.fd(), F_DUPFD_CLOEXEC, 3));
-		if (user.fd() < 0) return retire(-errno);
-		FD proc;
-		if (selected.procRoot.fd() >= 0) {
-			proc = FD(fcntl(selected.procRoot.fd(), F_DUPFD_CLOEXEC, 3));
-			if (proc.fd() < 0) return retire(-errno);
-		}
-		NativeExecGenerationObserver::CaptureIdentity profile{
-			selected.uid, selected.gid, selected.groups, std::move(user), std::move(proc)};
-		if (int error = NativeExecGenerationObserver::prepare(std::move(child), _expected.nativeProcess,
-			std::move(parent), _launcher.pid, output, std::move(profile))) return retire(error);
+		if (_memoryLaunch->birthSession) {
+			if (!output || output->_session != _memoryLaunch->birthSession) return retire(-ESTALE);
+			auto& birth = *output;
+			if (!birth.ownerThread() || birth._birth != NativeExecGenerationObserver::Birth::Matched ||
+					birth._retired || !birth._attached || birth._event) return retire(-ESTALE);
+			if (int error = ExecNativeObservers::matchProcessPins(birth._parent.fd(), _parent.fd(), _launcher.pid))
+				return retire(error);
+			if (int error = ExecNativeObservers::matchProcessPins(birth._child.lifetime.fd(), _child.fd(), _expected.nativeProcess))
+				return retire(error);
+			_memoryLaunch->birthSession.reset();
+		} else if (int error = prepareLaunchObserver(*_memoryLaunch, _parent, _launcher.pid,
+				_child, _expected.nativeProcess, output)) return retire(error);
 		_memoryObserverSession = output->_session;
 		if (_releaseControl) {
 			if (int error = releaseObservedChild(context)) {
@@ -235,9 +256,9 @@ int checkImages(int image, std::initializer_list<pid_t> processes, int root = AT
 	return 0;
 }
 
-int pinChild(pid_t parent, pid_t& child, FD& pin, pid_t sibling = -1) {
+int pinChild(pid_t parent, pid_t& child, FD& pin, pid_t sibling = -1, pid_t expectedTracer = 0) {
 	if (int error = NativeProc::openChild(parent, child, pin, sibling)) return error;
-	return ExecNativeObservers::inspect(pin.fd(), child, parent);
+	return ExecNativeObservers::inspect(pin.fd(), child, parent, nullptr, expectedTracer);
 }
 }
 
@@ -269,7 +290,7 @@ int NativeChild::verifyOrdinaryImage(pid_t pid, FD& lifetime, int executable, ui
 }
 
 static int observeChain(int callerPin, pid_t caller, int callerImage, int serverImage,
-	SupervisorDescendants& output, const StartupWriterPin* writer, int imageRoot) {
+	SupervisorDescendants& output, const StartupWriterPin* writer, int imageRoot, pid_t expectedTracer) {
 	const pid_t sibling = writer ? writer->pid : -1;
 	if (output.serverPin.fd() >= 0 || output.childPin.fd() >= 0) return -EBUSY;
 	if (caller <= 1) return -EINVAL;
@@ -277,7 +298,7 @@ static int observeChain(int callerPin, pid_t caller, int callerImage, int server
 	if (int error = checkImages(callerImage, {caller}, imageRoot)) return error;
 	SupervisorDescendants observed;
 	if (int error = pinChild(caller, observed.server, observed.serverPin)) return error;
-	if (int error = pinChild(observed.server, observed.child, observed.childPin, sibling)) return error;
+	if (int error = pinChild(observed.server, observed.child, observed.childPin, sibling, expectedTracer)) return error;
 	if (int error = checkImages(serverImage, {observed.server, observed.child}, imageRoot)) return error;
 	pid_t server, child;
 	if (int error = NativeProc::readChildren(caller, server)) return error;
@@ -285,7 +306,7 @@ static int observeChain(int callerPin, pid_t caller, int callerImage, int server
 	if (server != observed.server || child != observed.child) return -ESTALE;
 	if (int error = checkImages(callerImage, {caller}, imageRoot)) return error;
 	if (int error = ExecNativeObservers::inspectLaunch(observed.serverPin.fd(), server,
-		observed.childPin.fd(), child)) return error;
+		observed.childPin.fd(), child, expectedTracer)) return error;
 	if (int error = ExecNativeObservers::inspectLaunch(callerPin, caller, observed.serverPin.fd(), server)) return error;
 	if (int error = processLifetimeStatus(observed.childPin.fd())) return error;
 	output = std::move(observed);
@@ -294,11 +315,11 @@ static int observeChain(int callerPin, pid_t caller, int callerImage, int server
 
 int SupervisorDescendants::observe(int callerPin, pid_t caller, int callerImage, int serverImage,
 	SupervisorDescendants& output) {
-	return observeChain(callerPin, caller, callerImage, serverImage, output, nullptr, AT_FDCWD);
+	return observeChain(callerPin, caller, callerImage, serverImage, output, nullptr, AT_FDCWD, 0);
 }
 
 int SupervisorDescendants::verifyLaunch(pid_t caller, int callerPin, int callerImage,
-	pid_t server, FD& launcherPin, pid_t child, FD& childPin, FD& serverImage, const StartupWriterPin* writer, int imageRoot) {
+	pid_t server, FD& launcherPin, pid_t child, FD& childPin, FD& serverImage, const StartupWriterPin* writer, int imageRoot, pid_t expectedTracer) {
 	if (caller <= 1 || server <= 1 || child <= 1 ||
 		caller == server || caller == child || server == child ||
 		caller == getpid() || server == getpid() || child == getpid()) return -EINVAL;
@@ -308,7 +329,7 @@ int SupervisorDescendants::verifyLaunch(pid_t caller, int callerPin, int callerI
 		if (int error = moveAboveStdio(*handle)) return error;
 	if (int error = ExecNativeObservers::inspectLaunch(callerPin, caller, launcherPin.fd(), server))
 		return error;
-	if (int error = ExecNativeObservers::inspectLaunch(launcherPin.fd(), server, childPin.fd(), child))
+	if (int error = ExecNativeObservers::inspectLaunch(launcherPin.fd(), server, childPin.fd(), child, expectedTracer))
 		return error;
 
 	SupervisorDescendants observed;
@@ -317,7 +338,7 @@ int SupervisorDescendants::verifyLaunch(pid_t caller, int callerPin, int callerI
 				writer->pid, writer->ids.uid, writer->ids.gid)) return error;
 		if (int error = checkImages(serverImage.fd(), {writer->pid}, imageRoot)) return error;
 	}
-	if (int error = observeChain(callerPin, caller, callerImage, serverImage.fd(), observed, writer, imageRoot))
+	if (int error = observeChain(callerPin, caller, callerImage, serverImage.fd(), observed, writer, imageRoot, expectedTracer))
 		return error;
 	if (observed.server != server || observed.child != child) return -ESTALE;
 	if (int error = ExecNativeObservers::matchProcessPins(launcherPin.fd(), observed.serverPin.fd(), server))
@@ -339,7 +360,8 @@ int ExternalSupervisor::checkCaller() const {
 
 int ExternalSupervisor::checkServerImages() const {
 	if (_writer) {
-		if (int error = _writer->verify(_launcher, _expected.nativeProcess, _child.fd())) return error;
+		if (int error = _writer->verify(_launcher, _expected.nativeProcess, _child.fd(),
+				_memoryLaunch ? _memoryLaunch->enrollmentTracer() : 0)) return error;
 		if (int error = checkImages(_serverImage.fd(), {_writer->pid}, selectedImageRoot(_memoryLaunch))) return error;
 	}
 	return checkImages(_serverImage.fd(), {_launcher.pid, _expected.nativeProcess}, selectedImageRoot(_memoryLaunch),
@@ -355,12 +377,14 @@ int ExternalSupervisor::writerStatus() const {
 int ExternalSupervisor::status() const {
 	if (!_spent) {
 		if (int error = validateLaunch()) return error;
-		return ExecNativeObservers::inspectLaunch(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess);
+		return ExecNativeObservers::inspectLaunch(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess,
+			_memoryLaunch ? _memoryLaunch->enrollmentTracer() : 0);
 	}
 	if (_replacement.fd() < 0) return -ENOTCONN;
 	if (int error = SupervisorTransport::channelShutdownStatus(_replacement.fd())) return error;
 	if (int error = writerStatus()) return error;
-	if (int error = ExecNativeObservers::inspectSession(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess)) return error;
+	if (int error = ExecNativeObservers::inspectSession(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess,
+			_memoryLaunch ? _memoryLaunch->enrollmentTracer() : 0)) return error;
 	return writerStatus();
 }
 
@@ -882,7 +906,8 @@ int ExternalSupervisor::LaunchAuthority::CallerDelivery::recoverReports(FD first
 }
 
 int ExternalSupervisor::LaunchAuthority::bindReported(pid_t& launcher, pid_t& child,
-		const NativeWorkContext& context) try {
+		const NativeWorkContext& context, std::unique_ptr<NativeExecGenerationObserver>* observer) try {
+	if (observer && *observer) return -EBUSY;
 	if (_busy) return -EBUSY;
 	if (&launcher == &child) return -EINVAL;
 	if (!_attempt || _attempt->processes) return -EALREADY;
@@ -903,12 +928,41 @@ int ExternalSupervisor::LaunchAuthority::bindReported(pid_t& launcher, pid_t& ch
 		if (int error = serviceStatus(SupervisorTransport::waitCapture(
 			budget, socket, parentPin, -1, POLLIN, caller.lifetime.fd()))) return error;
 		const ucred sender{parent, selected.launcherUid, selected.launcherGid};
-		return receiveStartupBirth(socket, sender, writer, pid, pin, stagedWriter);
+		return receiveStartupBirth(socket, sender, writer, pid, pin, stagedWriter,
+			record.memory->enrollmentTracer());
 	};
 	// A partial transfer cannot be retried or combined with another launch.
 	int error = receive(serverInput.fd(), caller.pid, caller.lifetime.fd(), pins.launcher, pins.launcherPin);
+#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+	// At this point only the authenticated CLI has reported a server. The
+	// server must still be at its private gate, before cloning namespace init.
+	if (!error && record.memory->deliverInitialImage) {
+		if (syscall(SYS_gettid) != getpid() || !record.memory->escrowStandardPlans || !_selection->writer)
+			return -EPERM;
+		if (int status = serviceStatus(SupervisorTransport::waitCapture(budget, childInput.fd(),
+				pins.launcherPin.fd(), -1, POLLIN, caller.lifetime.fd()))) return status;
+		char marker = 0;
+		FD first, second;
+		if (int status = receiveSupervisorPacket(childInput.fd(), {pins.launcher, 0, 0},
+				&marker, sizeof(marker), 0, first, second)) return status;
+		if (marker != 'B') return -EPROTO;
+		if (int status = checkImages(record.serverImage.fd(), {pins.launcher}, selectedImageRoot(record.memory))) return status;
+		if (int status = ObservedAppArmor::checkRole(pins.launcher, ObservedAppArmor::runtimeLabel)) return status;
+		if (int status = ObservedAppArmor::policyStatus(record.memory->policyRevision, record.memory->scopeChanges)) return status;
+		if (!observer) return -EPERM;
+		if (int status = prepareLaunchObserver(*record.memory, caller.lifetime, caller.pid,
+				pins.launcherPin, pins.launcher, *observer)) return status;
+		marker = 'A';
+		if (int status = sendSupervisorPacket(childInput.fd(), &marker, sizeof(marker))) return status;
+		if (int status = serviceStatus((*observer)->followStartupFork(budget))) return status;
+		record.memory->birthSession = (*observer)->_session;
+	}
+#endif
 	if (!error) error = receive(childInput.fd(), pins.launcher, pins.launcherPin.fd(), pins.child, pins.childPin,
 		_selection->writer ? &*_selection->writer : nullptr);
+	if (!error && record.memory->birthSession)
+		error = (*observer)->matchStartupFork(pins.launcherPin.fd(), pins.launcher,
+			pins.childPin.fd(), pins.child);
 	if (!error) error = serviceStatus(budget.checkpoint());
 	if (error) return error;
 	launcher = pins.launcher;
@@ -1084,7 +1138,7 @@ int ExternalSupervisor::enrollOnce(FD connection, const NativeWorkContext& conte
 	if (int error = validateLaunch()) return error;
 	ExecNativeObservers::PairObservation evidence;
 	if (int error = evidence.begin(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess,
-		ExecNativeObservers::ThreadPolicy::Single)) return error;
+		ExecNativeObservers::ThreadPolicy::Single, _memoryLaunch ? _memoryLaunch->enrollmentTracer() : 0)) return error;
 	if (int error = checkServerImages()) return error;
 	int socket = connection.fd();
 	// The kernel identifies the connecting server independently of the

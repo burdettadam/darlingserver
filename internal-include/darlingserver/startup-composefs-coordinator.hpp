@@ -89,6 +89,10 @@ class StartupComposefsChild {
 	int _readiness = -1;
 	FD _releaseControl;
 	int _pidfd = -1;
+	pid_t _expectedTracer = 0;
+	FD _tracerPin;
+	int inspectWaitingChild(bool namespaceInit = false) const;
+	int startupResourceStatus(bool namespaceInit = false) const;
 	std::shared_ptr<const std::array<std::shared_ptr<NativePipe>, 3>> _pipeStreams;
 	std::shared_ptr<const NativeNull> _nullDevice;
 	std::shared_ptr<InitialImageMemoryCapture> _imageMemoryCapture;
@@ -110,7 +114,8 @@ public:
 	static int adopt(pid_t process, int borrowedReadinessFd, StartupComposefsChild& output);
 	// Protected startup only. Returns the host PID to the parent, zero in
 	// the new PID namespace, or a negative errno. Only the parent owns the pin.
-	int cloneInit(int borrowedReadinessFd, NativeChild::Birth birth = NativeChild::Birth::Inherit);
+	int cloneInit(int borrowedReadinessFd, NativeChild::Birth birth = NativeChild::Birth::Inherit,
+		const StartupBirthReport* report = nullptr);
 	// Optional initial nonterminal streams, prepared after the native identity
 	// drop and before Server construction. All channels originate here; no
 	// inherited or caller-supplied descriptor becomes a startup grant. Success

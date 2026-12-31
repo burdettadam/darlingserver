@@ -24,8 +24,8 @@ public:
 	public:
 		int waitForClose();
 	};
-	int verifyStartupChildren(pid_t init, int initPin) const;
-	int reportStartupChildren(FD channel, pid_t init, int initPin) const;
+	int verifyStartupChildren(pid_t init, int initPin, pid_t expectedTracer = 0) const;
+	int reportStartupChildren(FD channel, pid_t init, int initPin, pid_t expectedTracer = 0) const;
 	int retain(Reaper& output) const;
 	StartupRecordWriter() = default;
 	StartupRecordWriter(const StartupRecordWriter&) = delete;

@@ -20,6 +20,7 @@ if(DSERVER_QUALIFY_RESTRICTED_PREPARATION)
         message(FATAL_ERROR "Restricted preparation requires a fixed observed command and AppArmor supervisor")
     endif()
     target_compile_definitions(darlingserver PRIVATE DSERVER_QUALIFY_RESTRICTED_PREPARATION=1)
+    target_compile_definitions(dserver_external_supervisor PRIVATE DSERVER_QUALIFY_RESTRICTED_PREPARATION=1)
 endif()
 set(DSERVER_QUALIFICATION_COMMAND "" CACHE STRING
     "Fixed image and arguments for observed preparation only, separated by single spaces")

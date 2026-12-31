@@ -144,15 +144,15 @@ int StartupRecordWriter::launch(const char* parent, const std::string& leaf,
 }
 // Local consistency before enrollment, never a substitute for the
 // supervisor's own policy and independently authenticated birth handles.
-int StartupRecordWriter::verifyStartupChildren(pid_t init, int initPin) const {
+int StartupRecordWriter::verifyStartupChildren(pid_t init, int initPin, pid_t expectedTracer) const {
 	if (!pending() || _authority != getpid() || geteuid() != _authorityUid ||
 			getegid() != _authorityGid) return -EPERM;
 	return StartupWriterPin::check({_authority, _authorityUid, _authorityGid}, init, initPin,
-		{_writer.uid, _writer.gid}, _writer.pid, _writerLifetime.fd());
+		{_writer.uid, _writer.gid}, _writer.pid, _writerLifetime.fd(), expectedTracer);
 }
 
-int StartupRecordWriter::reportStartupChildren(FD channel, pid_t init, int initPin) const {
-	if (int error = verifyStartupChildren(init, initPin)) return error;
+int StartupRecordWriter::reportStartupChildren(FD channel, pid_t init, int initPin, pid_t expectedTracer) const {
+	if (int error = verifyStartupChildren(init, initPin, expectedTracer)) return error;
 	const int pins[]{initPin, _writerLifetime.fd()};
 	return sendSupervisorPacketN<2>(channel.fd(), &init, sizeof(init), pins, 2);
 }

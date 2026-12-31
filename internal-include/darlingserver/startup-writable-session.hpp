@@ -48,9 +48,11 @@ public:
 	int prepareInstalled(const char* installation, uid_t launcherUid, gid_t launcherGid,
 		const std::vector<gid_t>& groups, const Host& host, StartupComposefsRequest& request);
 
-	int verifyStartupChildren(pid_t init, int initPin) const { return _writer.verifyStartupChildren(init, initPin); }
-	int reportStartupChildren(FD channel, pid_t init, int initPin) const {
-		return _writer.reportStartupChildren(std::move(channel), init, initPin);
+	int verifyStartupChildren(pid_t init, int initPin, pid_t expectedTracer = 0) const {
+		return _writer.verifyStartupChildren(init, initPin, expectedTracer);
+	}
+	int reportStartupChildren(FD channel, pid_t init, int initPin, pid_t expectedTracer = 0) const {
+		return _writer.reportStartupChildren(std::move(channel), init, initPin, expectedTracer);
 	}
 	int retainWriter(Records::StartupRecordWriter::Reaper& output) const { return _writer.retain(output); }
 	bool pending() const noexcept { return _writer.pending(); }
