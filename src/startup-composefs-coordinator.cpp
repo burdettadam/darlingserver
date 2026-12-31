@@ -866,6 +866,9 @@ void StartupComposefsChild::retire() noexcept {
 	_expectedTracer = 0;
 	_releaseControl = {};
 	_legacyEnrollment.reset();
+#ifdef DSERVER_QUALIFY_UID_OUTPUT
+	_pendingPeers = {};
+#endif
 	_pipeStreams = {};
 	_nullDevice = {};
 	_imageMemoryCapture = {};
@@ -1144,6 +1147,14 @@ int StartupComposefsChild::allowReady(bool requireImage) {
 		if (int error = inspectWaitingChild(true)) { retire(); return error; }
 	}
 	if (initialImage) _replacementImageMemoryCapture->_holdCompletion.store(true);
+#ifdef DSERVER_QUALIFY_UID_OUTPUT
+	if (!initialImage || !_pipeStreams || !_releaseControl || !_expectedTracer) { retire(); return -EPERM; }
+	const int peers[] = {_pendingPeers.input.fd(), _pendingPeers.output.fd(), _pendingPeers.error.fd()};
+	int sent;
+	do { sent = sendSupervisorPacket3(_releaseControl.fd(), "P", 1, peers, 3); } while (sent == -EINTR);
+	_pendingPeers = {};
+	if (sent) { retire(); return sent; }
+#endif
 	const int descriptor = initialImage.fd();
 	const char marker = requireImage ? 'I' : '.';
 	int release;

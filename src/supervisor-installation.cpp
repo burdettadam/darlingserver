@@ -265,6 +265,9 @@ int DarlingServer::loadSupervisorInstallation(std::unique_ptr<const SupervisorSe
 	if (int error = Filesystem::prepareInitialImage(candidate->selection.generation, candidate->loader.fd(),
 		candidate->initialImage.emplace(), candidate->privateCommand))
 		return error;
+#ifdef DSERVER_QUALIFY_UID_OUTPUT
+	if (candidate->privateCommand) return -EPERM;
+#endif
 #ifdef DSERVER_COMPOSEFS_PREFLIGHT
 	if (int error = verifyBackingObjects(candidate->image.fd())) return error;
 #endif

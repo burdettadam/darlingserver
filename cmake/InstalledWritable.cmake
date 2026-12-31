@@ -25,6 +25,13 @@ elseif(DSERVER_QUALIFY_RESTRICTED_PREPARATION)
 endif()
 set(DSERVER_QUALIFICATION_COMMAND "" CACHE STRING
     "Fixed image and arguments for observed preparation only, separated by single spaces")
+if(DSERVER_QUALIFY_UID_OUTPUT)
+    if(DSERVER_QUALIFY_HELD_CREDENTIALS OR NOT DSERVER_QUALIFICATION_COMMAND STREQUAL "/usr/bin/id -u")
+        message(FATAL_ERROR "UID output requires an ordinary fixed id -u command")
+    endif()
+    # The supervisor and coordinator headers contain test-only state.
+    add_compile_definitions(DSERVER_QUALIFY_UID_OUTPUT=1)
+endif()
 if(DSERVER_QUALIFY_HELD_CREDENTIALS)
     if(NOT DSERVER_QUALIFY_RESTRICTED_PREPARATION OR NOT DSERVER_QUALIFICATION_COMMAND)
         message(FATAL_ERROR "Held credentials require a fixed restricted preparation build")

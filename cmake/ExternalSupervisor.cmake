@@ -119,8 +119,8 @@ if(DSERVER_BUILD_SUPERVISOR_SERVICE)
 	target_link_libraries(darling-exec-supervisor PRIVATE dserver_supervisor_installation
 		dserver_external_supervisor ${DSERVER_SYSTEMD_LIBRARY})
 
-	# A terminal credential test has no installable service, unit or policy.
-	if(DSERVER_QUALIFY_HELD_CREDENTIALS)
+	# Qualification profiles have no installable service, unit or policy.
+	if(DSERVER_QUALIFY_HELD_CREDENTIALS OR DSERVER_QUALIFY_UID_OUTPUT)
 		return()
 	endif()
 	# The unit and the listener both use fixed native /usr paths. Stage with

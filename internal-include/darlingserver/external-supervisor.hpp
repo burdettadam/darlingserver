@@ -300,6 +300,10 @@ private:
 		NativeStandardSnapshot original;
 	};
 	std::optional<DetachedStandards> _detached;
+#ifdef DSERVER_QUALIFY_UID_OUTPUT
+	std::array<FD, 3> _uidPeers;
+	std::optional<NativeStandardSnapshot> _uidStreams;
+#endif
 	// Immutable after construction; retained through terminal response cleanup.
 	std::optional<MemoryLaunch> _memoryLaunch;
 	const int _memoryLaunchStatus;

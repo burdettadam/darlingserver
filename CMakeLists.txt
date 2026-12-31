@@ -201,6 +201,7 @@ add_executable(darlingserver
 
 set(DARLING_COMPOSEFS_INSTALLATION_ROOT "" CACHE PATH
 	"Fixed protected Composefs installation; empty keeps legacy startup (guest authority remains disabled)")
+option(DSERVER_QUALIFY_UID_OUTPUT "Verify ordinary id -u over private pipes (noninstallable)" OFF)
 option(DSERVER_QUALIFY_HELD_CREDENTIALS
     "Disposable VM only: verify guest credentials at a terminal supervisor stop" OFF)
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ExternalSupervisor.cmake")
@@ -338,7 +339,7 @@ if (DSERVER_EXTENDED_DEBUG)
 	)
 endif()
 
-if(NOT DSERVER_QUALIFY_HELD_CREDENTIALS)
+if(NOT DSERVER_QUALIFY_HELD_CREDENTIALS AND NOT DSERVER_QUALIFY_UID_OUTPUT)
     install(TARGETS darlingserver DESTINATION bin)
 endif()
 

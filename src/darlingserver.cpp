@@ -517,7 +517,11 @@ static void leaveEvidence(const char* prefix) {
 
 void spawnLaunchd(const char* prefix, DarlingServer::FD initialImage)
 {
+#ifdef DSERVER_QUALIFY_UID_OUTPUT
+	if (!initialImage) _exit(EX_OSERR);
+#else
 	puts("Bootstrapping the container with launchd...");
+#endif
 
 	// putenv("KQUEUE_DEBUG=1");
 
@@ -548,7 +552,9 @@ void spawnLaunchd(const char* prefix, DarlingServer::FD initialImage)
 		unsetenv(var);
 	}
 
+#ifndef DSERVER_QUALIFY_UID_OUTPUT
 	detachStdio();
+#endif
 	std::string mldrPath = DarlingServer::Config::defaultMldrPath();
 	std::string vchrootArg0 = "mldr!" + libexec + "/usr/libexec/darling/vchroot";
 #ifdef DSERVER_OBSERVED_INITIAL_IMAGE
@@ -1906,6 +1912,10 @@ int main(int argc, char** argv) {
 
 		// wait for the parent to give us the green light; without it, the server is not there
 		DarlingServer::FD initialImage;
+#ifdef DSERVER_QUALIFY_UID_OUTPUT
+		if (!DarlingServer::InstalledWritable::observed ||
+				DarlingServer::StartupComposefsChild::receivePipeStreams(childWaitFDs[0])) _exit(EX_OSERR);
+#endif
 		if (DarlingServer::InstalledWritable::observed ?
 				DarlingServer::StartupComposefsChild::receiveInitialImage(childWaitFDs[0], initialImage) != 0 :
 				!readReadyByte(childWaitFDs[0])) {
@@ -2006,6 +2016,9 @@ int main(int argc, char** argv) {
 		if ((composefsSelected || DarlingServer::ProtectedLegacy::enrollSupervisor) && !generationError) {
 			generationStage = "null device preparation";
 			generationError = protectedStartupChild.prepareNullDevice();
+#ifdef DSERVER_QUALIFY_UID_OUTPUT
+			if (!generationError) generationError = protectedStartupChild.prepareObservedStreams();
+#endif
 		}
 #if DARLING_COMPOSEFS_EXEC_SUPERVISOR
 		if (composefsSelected && !generationError) {

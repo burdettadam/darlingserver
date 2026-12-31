@@ -7,6 +7,10 @@
 #include <darlingserver/startup-readiness.hpp>
 #include <darlingserver/supervisor-record.hpp>
 #include <linux/close_range.h>
+#ifdef DSERVER_QUALIFY_UID_OUTPUT
+#include <linux/magic.h>
+#include <sys/vfs.h>
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <darlingserver/native-startup-children.hpp>
@@ -1094,9 +1098,48 @@ int ExternalSupervisor::enroll(FD connection, const NativeWorkContext& context) 
 
 // Enrollment authenticated the waiting server. Keep the original request
 // deadline and all lifetime pins until the same peer releases the child.
+#ifdef DSERVER_QUALIFY_UID_OUTPUT
+// Only the disposable ordinary id build accepts streams. Bind the opposite
+// ends to the three actual slots at the first loader stop before reading.
+static int checkUidStreams(const std::array<FD, 3>& peers, const NativeStandardSnapshot& sample) {
+	std::array<struct stat, 3> ends{};
+	for (size_t i = 0; i < peers.size(); ++i) {
+		struct stat slot{};
+		struct statfs fs{};
+		if (fstatfs(peers[i].fd(), &fs) || fstat(peers[i].fd(), &ends[i]) ||
+				fstat(sample.slots[i].fd(), &slot)) return -errno;
+		if (fs.f_type != PIPEFS_MAGIC || !S_ISFIFO(slot.st_mode) ||
+				slot.st_dev != ends[i].st_dev || slot.st_ino != ends[i].st_ino ||
+				sample.descriptorFlags[i] || sample.flags[i] != (i ? O_WRONLY : O_RDONLY)) return -ESTALE;
+		if (int error = NativeStandardSnapshot::verifyFlags(peers[i].fd(), i ? O_RDONLY : O_WRONLY)) return error;
+		for (size_t j = 0; j < i; ++j)
+			if (slot.st_dev == ends[j].st_dev && slot.st_ino == ends[j].st_ino) return -EINVAL;
+	}
+	return 0;
+}
+
+// After terminal reap and release of all pins, EAGAIN indicates a leaked writer.
+static int checkUidOutput(int fd, std::string_view expected, const NativeWorkContext& budget) {
+	if (fcntl(fd, F_SETFL, O_NONBLOCK)) return -errno;
+	for (;;) {
+		if (int error = serviceStatus(budget.checkpoint())) return error;
+		char bytes[32];
+		ssize_t count = read(fd, bytes, sizeof(bytes));
+		if (count < 0 && errno == EINTR) continue;
+		if (count < 0) return -errno;
+		if (!count) return expected.empty() ? 0 : -ENODATA;
+		if (expected.substr(0, count) != std::string_view(bytes, count)) return -EBADMSG;
+		expected.remove_prefix(count);
+	}
+}
+#endif
+
 int ExternalSupervisor::releaseObservedChild(const NativeWorkContext& context) {
 	const auto budget = _releaseRequester.context(context.withDeadline(_releaseDeadline));
 	const int socket = _releaseControl.fd();
+#ifdef DSERVER_QUALIFY_UID_OUTPUT
+	if (!_memoryLaunch->deliverInitialImage || _memoryLaunch->restricted || !_launcher.uid) return -EPERM;
+#endif
 	auto live = [&]() -> int {
 		if (int error = processLifetimeStatus(callerFd())) return error;
 		if (int error = processLifetimeStatus(_parent.fd())) return error;
@@ -1120,6 +1163,13 @@ int ExternalSupervisor::releaseObservedChild(const NativeWorkContext& context) {
 			&image, _memoryLaunch->deliverInitialImage ? 1 : 0);
 	})) return error;
 	uint8_t marker = 0;
+#ifdef DSERVER_QUALIFY_UID_OUTPUT
+	if (int error = awaitInput(socket, budget, [&] {
+		return receiveSupervisorPacket3(socket, _launcher, &marker, 1, 3, _uidPeers);
+	})) return error;
+	if (marker != 'P') return -EPROTO;
+	if (int error = live()) return error;
+#endif
 	if (int error = awaitInput(socket, budget, [&] {
 		FD first, second;
 		return receiveSupervisorPacket(socket, _launcher, &marker, sizeof(marker), 0, first, second);
@@ -1284,6 +1334,10 @@ int ExternalSupervisor::retire(int error) {
 	// Release the request pins but keep the command classified as restricted.
 	if (_memoryLaunch && _memoryLaunch->restricted) _memoryLaunch->restricted->retire();
 	_detached.reset();
+#ifdef DSERVER_QUALIFY_UID_OUTPUT
+	_uidStreams.reset();
+	_uidPeers = {};
+#endif
 	_releaseControl = {};
 	_releaseRequester = {};
 	_caller.reset();
@@ -1386,6 +1440,21 @@ int ExternalSupervisor::waitLoaderExec(NativeExecGenerationObserver& observer,
 					_memoryLaunch->commandLine)) return refuse(error);
 		}
 	}
+#ifdef DSERVER_QUALIFY_UID_OUTPUT
+	{
+		NativeStandardSnapshot sample;
+		if (int error = NativeStandardInspection::sampleHeld(observer, image, memoryBinding(), sample)) return refuse(error);
+		if (!_initialIdentity) {
+			if (_uidStreams || _memoryLaunch->restricted) return refuse(-EPERM);
+			if (int error = checkUidStreams(_uidPeers, sample)) return refuse(error);
+			_uidStreams.emplace(std::move(sample));
+			_uidPeers[0] = {};
+		} else {
+			if (!_uidStreams) return refuse(-ESTALE);
+			if (int error = _uidStreams->compare(sample)) return refuse(error);
+		}
+	}
+#else
 	if (stdio == LaunchStdio::Detached || _detached) {
 		NativeStandardSnapshot sample;
 		if (int error = NativeStandardInspection::sampleHeld(observer, image, memoryBinding(), sample)) return refuse(error);
@@ -1396,6 +1465,7 @@ int ExternalSupervisor::waitLoaderExec(NativeExecGenerationObserver& observer,
 			detached.original = std::move(sample);
 		} else if (int error = _detached->original.compare(sample)) return refuse(error);
 	}
+#endif
 	output = image;
 	return 0;
 }
@@ -1680,6 +1750,10 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 	auto refuse = [&](int error) { observer.beginRetirement(); return retire(error); };
 	try {
 		const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + SupervisorTransport::timeout);
+#ifdef DSERVER_QUALIFY_UID_OUTPUT
+		if (completion != OrdinaryCompletion::SuccessfulExit || !_memoryLaunch->deliverInitialImage ||
+				_memoryLaunch->restricted || !_uidPeers[0]) return refuse(-EPERM);
+#endif
 		using Generation = NativeExecGenerationObserver::Generation;
 		auto capture = [&](bool initial, SupervisorCaptureBinding& binding, Generation& held) -> int {
 			Generation image;
@@ -1732,6 +1806,14 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 							return observerStatus();
 						}))) return refuse(error);
 				if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return refuse(-ECHILD);
+#ifdef DSERVER_QUALIFY_UID_OUTPUT
+				standards.discard();
+				_uidStreams.reset();
+				if (int error = checkUidOutput(_uidPeers[1].fd(), std::to_string(_launcher.uid) + "\n", budget))
+					return refuse(error);
+				if (int error = checkUidOutput(_uidPeers[2].fd(), {}, budget)) return refuse(error);
+				_uidPeers = {};
+#endif
 			} else {
 				if (int error = verifyHeldRepair(observer, admit, standards)) return refuse(error);
 				if (int error = resumeLoader(observer, completed, budget)) return refuse(error);
@@ -1836,6 +1918,10 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 					target.inspect(_child.fd(), _expected.nativeProcess);
 			};
 			if (int error = inspect(sample)) return error;
+#ifdef DSERVER_QUALIFY_UID_OUTPUT
+			if (!_uidStreams || issueStreams || !owned) return -EPERM;
+			if (int error = _uidStreams->compare(sample.descriptions)) return error;
+#endif
 			if (_detached && !previous) {
 				if (int error = _detached->original.compare(sample.descriptions)) return error;
 			}
