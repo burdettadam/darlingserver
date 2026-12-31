@@ -5,6 +5,7 @@
 #include <darlingserver/thread.hpp>
 #include <darlingserver/startup-filesystem.hpp>
 #include <darlingserver/retained-image-memory.hpp>
+#include <darlingserver/native-pidfd.hpp>
 #include <cerrno>
 #include <limits>
 #include <new>
@@ -23,6 +24,9 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 	if (startup._source != StartupFilesystem::Source::Composefs || !startup._identity) return -ENOENT;
 
 	std::shared_ptr<ProcessState> selected;
+	std::shared_ptr<Process> creator;
+	std::shared_ptr<FD> childPin;
+	std::shared_ptr<const SupervisedForkOrigin> origin;
 	std::shared_ptr<const StartupFilesystem::InitialResources> resources;
 	std::shared_ptr<FD> lifetime;
 	uint64_t threadIdentity = EternalIDInvalid, execSequence = 0, imageSequence = 0, attachmentSequence = 0;
@@ -37,6 +41,17 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 		selected = _developmentFilesystem;
 		if (selected) {
 			if (!_usesStartupFilesystemLocked(startup)) return -EBUSY;
+			// A helper joins the existing inherited session. It cannot claim
+			// the launcher's initial resources or perform a leader check-in.
+			if (_supervisedForkOrigin) {
+				origin = _supervisedForkOrigin;
+				creator = _parentProcess.lock();
+				childPin = _execPidfd;
+				if (!creator || !childPin || thread->id() == id() || thread->nsid() == nsid() ||
+					!_execForkCheckinCompleteLocked() || !origin->finalization ||
+					!origin->finalization->committed() || origin->childIdentity != eternalID() ||
+					!_imageMemory || !_imageMemory->matches(eternalID(), _execImageSequence)) return -ESTALE;
+			}
 		} else {
 			// The current native fork protocol does not carry the captured
 			// filesystem table. A child or already-replaced image cannot gain
@@ -66,7 +81,12 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 	// The exact native child was retained from the parent's real startup
 	// clone before its ready byte was sent. No request PID, guessed parent,
 	// borrowed native root or caller-authored PathContext enters this seam.
-	if (int error = startup.initialProcessStatus(id()); error) return error;
+	if (int error = startup.initialProcessStatus(creator ? creator->id() : id()); error) return error;
+	if (creator) {
+		int actual = -1;
+		if (int error = NativePidfd::query(childPin->fd(), actual, creator->id())) return error;
+		if (actual != id()) return -ESTALE;
+	}
 	PathContext context;
 	if (int error = startup.selectForProcess(context); error) return error;
 	std::shared_ptr<ProcessState> candidate;
@@ -206,6 +226,9 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 				ExecRouting::sameIdentity(_developmentFilesystem->startupIdentity, startup._identity)) return 0;
 			return -ESTALE;
 		}
+		if (origin && (_supervisedForkOrigin != origin || _parentProcess.lock() != creator ||
+			_execPidfd != childPin || !_execForkCheckinCompleteLocked() || !origin->finalization->committed() ||
+			!_usesStartupFilesystemLocked(startup))) return -ESTALE;
 		if (selected) return 0;
 		if (_forkCheckinState != ForkCheckinState::NotForkChild) return -EOPNOTSUPP;
 		if (_lastFilesystemAttachment == std::numeric_limits<uint64_t>::max()) return -EOVERFLOW;

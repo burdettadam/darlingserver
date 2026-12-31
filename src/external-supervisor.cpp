@@ -2161,9 +2161,11 @@ int ExternalSupervisor::holdCommandReplacement(NativeExecGenerationObserver& cre
 		child->_session, DSERVER_SUDO_EXEC_TARGET, creatorAuthority._descriptions);
 	// Preserve the outer session's original deadline and requester checks
 	// even in native waits that do not read from the control channel.
-	const auto budget = context.withCancellation([&scope, channel = _replacement.fd()] {
+	const auto budget = context.withCancellation([&scope, child, channel = _replacement.fd()] {
+		// notifyDead closes the child's endpoint after exit. Once waitpid
+		// has reaped it, only the creator's channel must remain live.
 		return processLifetimeStatus(scope.creator.fd()) ||
-			SupervisorTransport::channelShutdownStatus(scope.control.fd(), channel);
+			SupervisorTransport::channelShutdownStatus(scope.control.fd(), child->_child.terminal ? -1 : channel);
 	});
 	if (int error = observerStatus()) return error;
 	if (int error = serviceStatus(child->continueInheritedImage(budget))) return error;
@@ -2183,6 +2185,16 @@ int ExternalSupervisor::holdCommandReplacement(NativeExecGenerationObserver& cre
 	if (int error = checkLauncher(creatorAuthority._launcherThreads)) return error;
 	if (int error = observerStatus()) return error;
 	if (int error = serviceStatus(budget.checkpoint())) return error;
+#ifdef DSERVER_QUALIFY_SUDO_EXIT
+	int status = -1;
+	if (int error = serviceStatus(child->finishObserved(budget, completed, _initialLoader.fd(),
+			NativeExecGenerationObserver::ExitMode::Execute, status, [&]() -> int {
+				if (int error = observerStatus()) return error;
+				if (int error = checkLauncher(creatorAuthority._launcherThreads)) return error;
+				return verifyHeldRepair(*child, admit, standards);
+			}))) return error;
+	if (!WIFEXITED(status) || WEXITSTATUS(status)) return -ECHILD;
+#endif
 	scope.completed = true;
 	return 0;
 }
@@ -2360,6 +2372,8 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
                 return refuse(error);
             if (int error = authority._descriptions.compare(current)) return refuse(error);
             if (int error = checkPrivateStreams(_streamPeers, current, true)) return refuse(error);
+            // Release the inspection duplicates before the eventual EOF checks.
+            current = {};
             if (int error = waitForPeer(_streamPeers[0].fd(), POLLOUT, budget, channel)) return refuse(error);
             if (int error = observer.validateHeldForLaunch(held, memoryBinding())) return refuse(error);
             if (int error = connected()) return refuse(error);
@@ -2374,8 +2388,37 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
             if (int error = holdInstalledFork(observer, admit, authority, installed, nativeEvents.guarded())) return refuse(error);
             if (int error = holdCommandReplacement(observer, installed, authority, nativeEvents.guarded()))
                 return refuse(error);
-            // The ordinary replacement committed. Neither task may resume.
+#ifdef DSERVER_QUALIFY_SUDO_EXIT
+            int status = -1;
+            if (int error = serviceStatus(observer.finishObserved(nativeEvents.guarded(), *authority._completion,
+                    _initialLoader.fd(), NativeExecGenerationObserver::ExitMode::Execute, status, [&]() -> int {
+                        if (int error = connected()) return error;
+                        if (int error = observerStatus()) return error;
+                        if (int error = memorySourceStatus()) return error;
+                        NativeStandardSnapshot inherited;
+                        if (int error = NativeStandardInspection::sampleHeld(observer, *authority._completion,
+                                memoryBinding(), inherited)) return error;
+                        return authority._descriptions.compare(inherited);
+                    }))) return refuse(error);
+            if (!WIFEXITED(status) || WEXITSTATUS(status)) return refuse(-ECHILD);
+            if (int error = writerStatus()) return refuse(error);
+            if (int error = memorySourceStatus()) return refuse(error);
+            authority.discard();
+            _launchStreams.reset();
+            installed.replacement = {};
+            _replacement = {};
+            if (_parent.fd() < 0) return refuse(-EBADF);
+            if (int error = serviceStatus(SupervisorTransport::waitCapture(
+                    budget, _parent.fd(), -1, -1, POLLIN))) return refuse(error);
+            if (int error = checkStreamOutput(_streamPeers[1].fd(),
+                    "uid=0(root) gid=0(wheel) groups=0(wheel)\n", budget)) return refuse(error);
+            // The prompt was consumed above. Successful -S input on a pipe
+            // produces no terminal echo or further diagnostic bytes.
+            if (int error = checkStreamOutput(_streamPeers[2].fd(), {}, budget)) return refuse(error);
+            return refuse(commandExitVerified);
+#else
             return refuse(commandReplacementHeld);
+#endif
 #else
 			int status = 0;
 			if (int error = serviceStatus(observer.finishObserved(budget, held, _initialLoader.fd(),

@@ -86,6 +86,7 @@ public:
 	static constexpr int emptyInputRefused = 0x4455;
     static constexpr int installedForkHeld = 0x4456;
     static constexpr int commandReplacementHeld = 0x4457;
+    static constexpr int commandExitVerified = 0x4458;
 	struct MemoryLaunch {
 		NativeExecGenerationObserver::CaptureIdentity identity;
 		FD verifiedInitialImage;

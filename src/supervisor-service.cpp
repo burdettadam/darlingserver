@@ -18,6 +18,9 @@ int main(int argc, char** argv) {
 		if (!strcmp(argv[1], "--observe-exit")) {
 			const int result = observeStartup(argv[2], Completion::SuccessfulExit);
 #ifdef DSERVER_QUALIFY_SUDO_COMMAND
+#ifdef DSERVER_QUALIFY_SUDO_EXIT
+            if (result == DarlingServer::ExternalSupervisor::commandExitVerified) return 80;
+#endif
             if (result == DarlingServer::ExternalSupervisor::commandReplacementHeld) return 79;
             if (result == DarlingServer::ExternalSupervisor::installedForkHeld) return 78;
             // Keep the existing failure code observable without adding service logs.
