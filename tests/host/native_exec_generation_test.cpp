@@ -41,7 +41,8 @@ struct Child {
     FD release, input, output;
     explicit Child(const char* mode, bool newNamespace = false) {
         int start[2], finish[2], ready[2], report[2]{-1, -1};
-        const bool reporting = !strcmp(mode, "--capture-child") || !strcmp(mode, "--failed");
+        const bool reporting = !strcmp(mode, "--capture-child") || !strcmp(mode, "--failed") ||
+            !strcmp(mode, "--fork-gated");
         if (reporting) assert(pipe2(report, O_CLOEXEC) == 0);
         assert(pipe2(start, O_CLOEXEC) == 0 && pipe2(finish, O_CLOEXEC) == 0 && pipe2(ready, O_CLOEXEC) == 0);
         int birth[2]{-1, -1};
@@ -91,7 +92,7 @@ struct Child {
                 byte(STDIN_FILENO);
                 mode = "--hold";
             }
-            if (!strcmp(mode, "--single") || !strcmp(mode, "--unlimited")) {
+            if (!strcmp(mode, "--single") || !strcmp(mode, "--unlimited") || !strcmp(mode, "--fork-gated")) {
                 assert(!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
                 const struct rlimit tasks{0, 0};
                 if (!strcmp(mode, "--single")) assert(!setrlimit(RLIMIT_NPROC, &tasks));
@@ -113,9 +114,166 @@ static std::unique_ptr<Observer> observe(Child& child) {
     return observer;
 }
 #include "native_exec_capture_fixture.hpp"
+static std::unique_ptr<Observer> observeProfile(Child& child, bool singleTask = false) {
+    std::unique_ptr<Observer> observer;
+    std::vector<gid_t> groups;
+    if (geteuid()) {
+        int n = getgroups(0, nullptr);
+        assert(n >= 0);
+        groups.resize(n);
+        assert(getgroups(n, groups.data()) == n);
+    }
+    Observer::CaptureIdentity profile{geteuid() ? getuid() : 1001u, geteuid() ? getgid() : 1001u,
+        groups, FD(open("/proc/self/ns/user", O_RDONLY | O_CLOEXEC))};
+    profile.singleTask = singleTask;
+    assert(!Observer::prepare(pin(child.pid), child.pid, pin(getpid()), getpid(), observer, std::move(profile)));
+    return observer;
+}
+static pid_t forkChildOf(pid_t parent) {
+    char path[96];
+    assert(snprintf(path, sizeof(path), "/proc/%d/task/%d/children", parent, parent) > 0);
+    FILE* children = fopen(path, "r"); assert(children);
+    int created = -1;
+    assert(fscanf(children, "%d", &created) == 1 && created > 1);
+    assert(fclose(children) == 0);
+    return created;
+}
+static constexpr uint32_t inheritedMarker = 0x1234abcd, childMarker = 0xa55a62e1;
+static void forkCaptureTests(int executable, bool requireCapture) {
+    const int policy = NativeImageMemory::nonforcingPolicy();
+    assert(!policy || (!requireCapture && policy == -EOPNOTSUPP));
+    enum Scenario { InstalledWait, FailReader, CancelCreator, CancelChild, UnexpectedExec, UnexpectedFork, FailedSend };
+    for (auto scenario : {InstalledWait, FailReader, CancelCreator, CancelChild, UnexpectedExec, UnexpectedFork, FailedSend}) {
+        if (policy && scenario != InstalledWait) break;
+        const bool failReader = scenario == FailReader;
+        Child child("--fork-gated"); auto observer = observeProfile(child); child.go();
+        Observer::Generation initial, held;
+        assert(observer->waitExec({}, executable, initial).succeeded());
+        assert(!observer->resume(initial));
+        uintptr_t address = 0;
+        assert(read(child.output.fd(), &address, sizeof(address)) == sizeof(address) && address);
+        // Arm at the prepare boundary, after the dynamic loader has run.
+        assert(observer->hold({}, initial, executable, held).succeeded());
+        const char command = scenario == UnexpectedExec ? 'E' : scenario == UnexpectedFork ? 'F' : 'G';
+        assert(write(child.input.fd(), &command, 1) == 1);
+        assert(observer->holdForkSyscall({}, held, executable).succeeded());
+        const auto created = forkChildOf(child.pid);
+        FD creator = pin(child.pid), offspring = pin(created), rejected;
+        Observer::ForkMemoryPair pair, empty;
+        assert(observer->acquireForkMemoryPair({}, {}, executable, pair).error == -ESTALE);
+        const auto descriptors = captureDescriptorCount();
+        captureMemOpens = 0;
+        captureFailMemOpen = failReader ? 2 : 0;
+        captureFaultsEnabled = true;
+        auto acquired = observer->acquireForkMemoryPair({}, held, executable, pair);
+        captureFaultsEnabled = false;
+        assert(captureMemOpens == (policy ? 0u : 2u));
+        if (policy || failReader) {
+            assert(acquired.error == (policy ? policy : -EMFILE));
+            assert(pair.writer() < 0 && pair.reader() < 0 && captureDescriptorCount() == descriptors);
+            assert(observer->acquireForkMemoryPair({}, held, executable, empty).error == -EPIPE);
+        } else {
+            assert(acquired.succeeded());
+            assert(!observer->validateForkMemoryPair(held, pair));
+            assert(observer->validateForkMemoryPair({}, pair) == -ESTALE);
+            assert(observer->validateForkMemoryPair(held, empty) == -ESTALE);
+            assert(observer->acquireForkMemoryPair({}, held, executable, empty).error == -EALREADY);
+            assert(!NativeImageMemory::validate(pair.writer(), O_WRONLY));
+            assert(!NativeImageMemory::validate(pair.reader(), O_RDONLY));
+            // Both descriptions must refer to the newborn, never the creator.
+            const auto path = "/proc/" + std::to_string(created) + "/mem";
+            struct stat expected{}, actual{};
+            assert(!stat(path.c_str(), &expected));
+            for (int fd : {pair.writer(), pair.reader()}) {
+                assert(!fstat(fd, &actual));
+                assert(expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino);
+            }
+            assert(!observer->matchHeldFork(creator.fd(), offspring.fd()));
+            // Both tasks inherited the same address. The only write targets
+            // the fixture child's private marker while both remain stopped.
+            uint32_t value = 0;
+            assert(pread(pair.reader(), &value, sizeof(value), address) == sizeof(value) && value == inheritedMarker);
+            assert(pwrite(pair.writer(), &childMarker, sizeof(childMarker), address) == sizeof(childMarker));
+            assert(pread(pair.reader(), &value, sizeof(value), address) == sizeof(value) && value == childMarker);
+            auto progress = [&](char expectedMarker) {
+                pollfd ready{child.output.fd(), POLLIN, 0};
+                assert(poll(&ready, 1, 2000) == 1);
+                char marker = 0;
+                assert(read(ready.fd, &marker, 1) == 1 && marker == expectedMarker);
+                uint32_t reported = 0;
+                assert(read(ready.fd, &reported, sizeof(reported)) == sizeof(reported));
+                assert(reported == (marker == 'P' ? inheritedMarker : childMarker));
+            };
+            int sends = 0;
+            auto send = [&](int writer, int reader) {
+                assert(writer == pair.writer() && reader == pair.reader() && ++sends == 1);
+                return scenario == FailedSend ? -EPIPE : 0;
+            };
+            assert(observer->exportForkMemoryPair({}, held, executable, pair, send).error == -ESTALE && !sends);
+            assert(observer->resumeForkChildForCheckin({}, held, executable, pair).error == -ESTALE);
+            assert(observer->resumeForkCreator({}, initial, executable, pair).error == -ESTALE);
+            assert(observer->resumeForkCreator({}, held, executable, pair).succeeded());
+            progress('P');
+            tracingStop(created);
+            assert(observer->matchHeldFork(creator.fd(), offspring.fd()) == -ESTALE);
+            const NativeWorkContext cancel([] { return cancelledAtWait; });
+            cancelledAtWait = false;
+            cancelAtWait = scenario == CancelCreator;
+            auto ready = observer->holdForkCreatorReady(cancel, held, executable, pair);
+            if (scenario == CancelCreator) {
+                assert(cancelledAtWait && ready.stop == NativeWorkStop::Cancelled);
+            } else {
+                assert(ready.succeeded() && !observer->matchHeldFork(creator.fd(), offspring.fd()));
+                assert(observer->resumeForkCreator({}, held, executable, pair).error == -ESTALE);
+                assert(observer->resumeForkChildForCheckin({}, held, executable, pair).succeeded());
+                progress('C');
+                tracingStop(child.pid);
+                assert(observer->matchHeldFork(creator.fd(), offspring.fd()) == -ESTALE);
+                if (scenario == UnexpectedExec || scenario == UnexpectedFork) tracingStop(created);
+                if (scenario == UnexpectedFork) {
+                    rejected = pin(forkChildOf(created));
+                    assert(rejected.fd() >= 0);
+                }
+                cancelAtWait = scenario == CancelChild;
+                auto captured = observer->holdForkChildForCapture(cancel, held, executable, pair);
+                if (scenario == CancelChild) assert(cancelledAtWait && captured.stop == NativeWorkStop::Cancelled);
+                else if (scenario == UnexpectedExec) assert(captured.error == -ESTALE);
+                else if (scenario == UnexpectedFork) assert(captured.error == -EOPNOTSUPP);
+                else {
+                    assert(captured.succeeded() && !observer->matchHeldFork(creator.fd(), offspring.fd()));
+                    assert(!observer->validateForkMemoryPair(held, pair));
+                    auto exported = observer->exportForkMemoryPair({}, held, executable, pair, send);
+                    if (scenario == FailedSend) assert(exported.error == -EPIPE);
+                    else {
+                        assert(exported.succeeded() && !observer->validateExportedFork(held, pair));
+                        assert(observer->validateExportedFork(initial, pair) == -ESTALE);
+                        assert(observer->acquireForkMemoryPair({}, held, executable, empty).error == -EALREADY);
+                        assert(observer->resumeForkChildForCheckin({}, held, executable, pair).error == -ESTALE);
+                    }
+                    assert(pair.writer() < 0 && pair.reader() < 0);
+                    assert(!observer->exportForkMemoryPair({}, held, executable, pair, send).succeeded() && sends == 1);
+                }
+            }
+            if (scenario != InstalledWait && scenario != FailedSend) assert(!sends);
+            cancelledAtWait = false;
+        }
+        assert(observer->retire().succeeded());
+        assert(observer->validateForkMemoryPair(held, pair) == -EPIPE);
+        assert(processLifetimeStatus(creator.fd()) == -ESRCH && processLifetimeStatus(offspring.fd()) == -ESRCH);
+        if (rejected.fd() >= 0) assert(processLifetimeStatus(rejected.fd()) == -ESRCH);
+    }
+}
 int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--capture-child")) return captureChildMain();
     if (argc == 2 && !strcmp(argv[1], "--capture")) return captureTests();
+    if (argc == 2 && !strcmp(argv[1], "--fork-capture")) {
+        alarm(30);
+        assert(!prctl(PR_SET_CHILD_SUBREAPER, 1));
+        FD executable(open("/proc/self/exe", O_PATH | O_CLOEXEC));
+        assert(executable.fd() > 2);
+        forkCaptureTests(executable.fd(), true);
+        return 0;
+    }
     const bool newNamespace = argc == 2 && !strcmp(argv[1], "--startup-namespace");
     if (newNamespace) assert(!geteuid());
     if (argc == 2 && !newNamespace) {
@@ -144,6 +302,27 @@ int main(int argc, char** argv) {
             assert(!setrlimit(RLIMIT_NPROC, &tasks));
             assert(fork() == -1 && errno == EAGAIN);
             _exit(0);
+        }
+        if (!strcmp(argv[1], "--fork-gated")) {
+            volatile uint32_t marker = inheritedMarker;
+            const auto address = reinterpret_cast<uintptr_t>(&marker);
+            assert(write(STDOUT_FILENO, &address, sizeof(address)) == sizeof(address));
+            char mode = 0;
+            assert(read(STDIN_FILENO, &mode, 1) == 1);
+            pid_t child = fork();
+            assert(child >= 0);
+            assert(write(STDOUT_FILENO, child ? "P" : "C", 1) == 1);
+            const uint32_t reported = marker;
+            assert(write(STDOUT_FILENO, &reported, sizeof(reported)) == sizeof(reported));
+            if (!child && mode == 'E') {
+                execl("/proc/self/exe", "/proc/self/exe", "--hold", nullptr);
+                _exit(125);
+            }
+            if (!child && mode == 'F') {
+                (void)fork();
+                _exit(125);
+            }
+            for (;;) pause();
         }
         if (!strcmp(argv[1], "--fork")) {
             pid_t child = fork();
@@ -215,23 +394,13 @@ int main(int argc, char** argv) {
         assert(waitpid(launcher.pid, &status, 0) == launcher.pid && WIFEXITED(status) && !WEXITSTATUS(status));
     }
     if (newNamespace) return 0;
+    forkCaptureTests(executable.fd(), false);
     struct rlimit original{}, current{};
     assert(!getrlimit(RLIMIT_NPROC, &original) && original.rlim_max);
     for (int scenario : {0, 1, 2, 3, 4}) {
         auto mode = scenario == 0 || scenario == 3 ? Observer::ExitMode::Execute : Observer::ExitMode::Terminate;
         Child child(scenario == 3 ? "--single" : scenario == 4 ? "--unlimited" : "--hold");
-        std::unique_ptr<Observer> observer;
-        std::vector<gid_t> groups;
-        if (geteuid()) {
-            int n = getgroups(0, nullptr);
-            assert(n >= 0);
-            groups.resize(n);
-            assert(getgroups(n, groups.data()) == n);
-        }
-        Observer::CaptureIdentity profile{geteuid() ? getuid() : 1001u, geteuid() ? getgid() : 1001u,
-            groups, FD(open("/proc/self/ns/user", O_RDONLY | O_CLOEXEC))};
-        profile.singleTask = scenario >= 3;
-        assert(!Observer::prepare(pin(child.pid), child.pid, pin(getpid()), getpid(), observer, std::move(profile)));
+        auto observer = observeProfile(child, scenario >= 3);
         child.go();
         Observer::Generation held;
         if (scenario == 4) {
@@ -372,12 +541,10 @@ int main(int argc, char** argv) {
             assert(!observer->resume(generation));
             assert(observer->holdFork({}, generation, executable.fd()).succeeded());
         }
-        char path[96];
-        assert(snprintf(path, sizeof(path), "/proc/%d/task/%d/children", child.pid, child.pid) > 0);
-        FILE* children = fopen(path, "r"); assert(children);
-        int created = -1;
-        assert(fscanf(children, "%d", &created) == 1 && created > 1);
-        assert(fclose(children) == 0);
+        Observer::ForkMemoryPair pair;
+        assert(observer->acquireForkMemoryPair({}, generation, executable.fd(), pair).error ==
+            (syscallEntry ? -EOPNOTSUPP : -ESTALE));
+        const auto created = forkChildOf(child.pid);
         FD creator = pin(child.pid), offspring = pin(created);
         assert(!observer->matchHeldFork(creator.fd(), offspring.fd()));
         assert(observer->matchHeldFork(offspring.fd(), creator.fd()) == -ESTALE);

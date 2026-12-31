@@ -84,8 +84,32 @@ public:
         int writer() const noexcept { return _writer.fd(); }
         int reader() const noexcept { return _reader.fd(); }
     };
+    // A fork inherits an image without an exec event. Keep its rights and
+    // creator ticket distinct from a pair issued for an exec generation.
+    class ForkMemoryPair {
+        friend class NativeExecGenerationObserver;
+        MemoryPair _memory;
+        FD _childPin;
+    public:
+        ForkMemoryPair() = default;
+        ForkMemoryPair(const ForkMemoryPair&) = delete;
+        ForkMemoryPair& operator=(const ForkMemoryPair&) = delete;
+        ForkMemoryPair(ForkMemoryPair&&) = default;
+        ForkMemoryPair& operator=(ForkMemoryPair&&) = default;
+        int writer() const noexcept { return _memory.writer(); }
+        int reader() const noexcept { return _memory.reader(); }
+    };
 private:
-    struct Subject { pid_t pid; FD lifetime; bool terminal = false; };
+    enum class ForkCapture { Unavailable, Checked, Issued, CreatorRunning, CreatorReady,
+        ChildRunning, CheckinHeld, Exporting, Exported };
+    struct Subject {
+        pid_t pid;
+        FD lifetime;
+        bool terminal = false;
+        ForkCapture capture = ForkCapture::Unavailable;
+        bool stopped = false, interruptPending = false, killIssued = false, exitPendingReap = false;
+        bool running() const noexcept { return !stopped && !terminal && !exitPendingReap; }
+    };
     Subject _child;
     FD _parent;
     const pid_t _ownerProcess;
@@ -93,14 +117,15 @@ private:
     const std::shared_ptr<const Session> _session;
     const std::optional<CaptureIdentity> _captureIdentity;
     std::optional<Subject> _offspring;
+    // Only one task of a held pair may run. A further auto-attached birth
+    // is pinned exclusively for failure cleanup, never for continuation.
+    std::optional<Subject> _rejected;
     enum class Birth { Direct, AwaitingReport, Matched };
     Birth _birth = Birth::Direct;
     static constexpr unsigned long traceOptions = PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL | PTRACE_O_TRACESYSGOOD |
             PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK;
     bool _untrackedCreation = false;
-    bool _attached = false, _retired = false, _held = false, _stopped = false;
-    bool _exitPendingReap = false;
-    bool _interruptPending = false, _killIssued = false;
+    bool _attached = false, _retired = false, _held = false;
     uint64_t _event = 0;
     uint64_t _holdVersion = 0, _lastResumed = 0;
     uint64_t _capturedEvent = 0;
@@ -113,26 +138,31 @@ private:
         _session(std::make_shared<Session>()), _captureIdentity(std::move(identity)) {}
     bool ownerThread() const noexcept { return getpid() == _ownerProcess && syscall(SYS_gettid) == _ownerThread; }
     static void kill(Subject& subject) noexcept {
-        if (!subject.terminal && subject.lifetime.fd() >= 0)
+        if (!subject.terminal && !subject.exitPendingReap && subject.lifetime.fd() >= 0) {
+            subject.killIssued = true;
             (void)syscall(SYS_pidfd_send_signal, subject.lifetime.fd(), SIGKILL, nullptr, 0);
+        }
     }
     NativeWorkOutcome fail(NativeWorkOutcome error) noexcept {
         beginRetirement();
         return error;
     }
-    int recordCreation(unsigned event, bool startup = false) noexcept {
+    int recordCreation(unsigned event, bool expected = false, const Subject* source = nullptr) noexcept {
         if (event != PTRACE_EVENT_CLONE && event != PTRACE_EVENT_FORK && event != PTRACE_EVENT_VFORK) return 0;
+        const bool uncertain = _untrackedCreation;
         _untrackedCreation = true;
-        if (_offspring) return -EUCLEAN;
+        if (_rejected) return -EUCLEAN;
         unsigned long created = 0;
-        if (ptrace(PTRACE_GETEVENTMSG, _child.pid, nullptr, &created) < 0) return -errno;
+        if (ptrace(PTRACE_GETEVENTMSG, source ? source->pid : _child.pid, nullptr, &created) < 0) return -errno;
         if (created <= 1 || created > static_cast<unsigned long>(std::numeric_limits<pid_t>::max())) return -EPROTO;
         FD pin(static_cast<int>(syscall(SYS_pidfd_open, static_cast<pid_t>(created), 0)));
         if (pin.fd() < 0) return -errno;
         if (int error = moveAboveStdio(pin)) return error;
-        _offspring.emplace(Subject{static_cast<pid_t>(created), std::move(pin), false});
-        _untrackedCreation = false;
-        return startup && event == PTRACE_EVENT_FORK ? 0 : -EOPNOTSUPP;
+        auto& slot = _offspring ? _rejected : _offspring;
+        slot.emplace(Subject{static_cast<pid_t>(created), std::move(pin), false});
+        slot->stopped = true; // auto-attach gates the newborn before any user instruction
+        _untrackedCreation = uncertain;
+        return expected && !_rejected && event == PTRACE_EVENT_FORK ? 0 : -EOPNOTSUPP;
     }
     // The existing tracer owns both kernel stops. This establishes native
     // birth only. It cannot authorize credentials, channels or child execution.
@@ -143,10 +173,10 @@ private:
             _child.terminal = true;
             return fail({-ESRCH});
         }
-        _stopped = WIFSTOPPED(status);
+        _child.stopped = WIFSTOPPED(status);
         const auto event = static_cast<unsigned>(status) >> 16;
         if (int error = recordCreation(event, true)) return fail({error});
-        if (!_stopped || WSTOPSIG(status) != SIGTRAP || event != PTRACE_EVENT_FORK || !_offspring)
+        if (!_child.stopped || WSTOPSIG(status) != SIGTRAP || event != PTRACE_EVENT_FORK || !_offspring)
             return fail({-EPROTO});
         if (auto error = nextEvent(budget, status, *_offspring); !error.succeeded()) return fail(error);
         if (WIFEXITED(status) || WIFSIGNALED(status)) {
@@ -163,19 +193,20 @@ private:
         return {};
     }
     void issueKills() noexcept {
-        _killIssued = true;
         kill(_child);
         if (_offspring) kill(*_offspring);
+        if (_rejected) kill(*_rejected);
     }
     void beginRetirement() noexcept {
         if (_retired || !_attached) return;
         _retired = true;
         _held = false;
-        if (_child.terminal || _exitPendingReap) return;
-        if (_stopped) { issueKills(); return; }
-        if (_interruptPending) return;
         // Stop first so a queued creation event cannot be lost behind our kill.
-        if (ptrace(PTRACE_INTERRUPT, _child.pid, nullptr, nullptr) == 0) _interruptPending = true;
+        Subject* running = _child.running() ? &_child :
+            _offspring && _offspring->running() ? &*_offspring : nullptr;
+        if (!running || running->killIssued) { issueKills(); return; }
+        if (running->interruptPending) return;
+        if (ptrace(PTRACE_INTERRUPT, running->pid, nullptr, nullptr) == 0) running->interruptPending = true;
         else { _untrackedCreation = true; issueKills(); }
     }
     int imageStatus(int expected, int directory = AT_FDCWD) const noexcept {
@@ -219,7 +250,7 @@ private:
         return {};
     }
     bool heldGeneration(const Generation& generation) const noexcept {
-        return _held && _stopped && generation._session == _session &&
+        return _held && _child.stopped && generation._session == _session &&
             generation._event == _event && generation._hold == _holdVersion;
     }
     int resumedStatus(const Generation& resumed) const noexcept {
@@ -230,33 +261,38 @@ private:
                 resumed._hold != _lastResumed) return -ESTALE;
         return 0;
     }
-    int captureIdentityStatus(int directory, char* buffer, size_t capacity) const {
+    int captureIdentityStatus(int directory, char* buffer, size_t capacity, bool offspring = false) const {
         std::string_view record;
         if (int error = NativeProc::readRecord("status", buffer, capacity, record, directory)) return error;
-        if (int error = observerStatus(record)) return error;
+        if (int error = observerStatus(record, offspring)) return error;
         const auto& identity = *_captureIdentity;
         if (int error = NativeProcessIdentity::credentials(record, identity.uid, identity.gid, identity.groups)) return error;
-        if (identity.singleTask) {
-            // The ptrace owner holds this exact task. Check the native limit
-            // independently at exec, completion and the kernel exit stop.
+        if (identity.singleTask || offspring) {
             int nnp = 0;
             if (!identity.uid || ExecNativeObservers::field(record, "NoNewPrivs:", nnp) || nnp != 1)
                 return -EPERM;
+        }
+        if (identity.singleTask) {
+            // The ptrace owner holds this exact task. Check the native limit
+            // independently at exec, completion and the kernel exit stop.
             struct rlimit tasks{};
             if (prlimit(_child.pid, RLIMIT_NPROC, nullptr, &tasks)) return -errno;
             if (tasks.rlim_cur || tasks.rlim_max) return -EPERM;
         }
         return NativeProcessIdentity::matchUserNamespace(directory, identity.userNamespace.fd());
     }
-    int observerStatus(std::string_view record) const {
+    int observerStatus(std::string_view record, bool offspring = false) const {
         int pid, tgid, parent, tracer, threads, expectedParent;
         if (ExecNativeObservers::field(record, "Pid:", pid) ||
                 ExecNativeObservers::field(record, "Tgid:", tgid) ||
                 ExecNativeObservers::field(record, "PPid:", parent) ||
                 ExecNativeObservers::field(record, "TracerPid:", tracer) ||
                 ExecNativeObservers::field(record, "Threads:", threads)) return -EPROTO;
-        if (int error = ExecNativeObservers::lifetimePid(_parent.fd(), expectedParent)) return error;
-        if (pid != _child.pid || tgid != _child.pid || parent != expectedParent) return -ESTALE;
+        if (offspring && !_offspring) return -ESTALE;
+        const auto& subject = offspring ? *_offspring : _child;
+        const int parentPin = offspring ? _child.lifetime.fd() : _parent.fd();
+        if (int error = ExecNativeObservers::lifetimePid(parentPin, expectedParent)) return error;
+        if (pid != subject.pid || tgid != subject.pid || parent != expectedParent) return -ESTALE;
         if (tracer != _ownerThread) return -EPERM;
         return threads == 1 ? 0 : -EBUSY;
     }
@@ -398,7 +434,7 @@ public:
             if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
             if (int error = profileStatus(expectedImage)) return fail({error});
             if (ptrace(PTRACE_SYSCALL, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
-            _held = _stopped = false;
+            _held = _child.stopped = false;
             _lastResumed = _holdVersion;
             int status = 0;
             if (auto error = nextEvent(budget, status); !error.succeeded()) return fail(error);
@@ -406,10 +442,10 @@ public:
                 _child.terminal = true;
                 return fail({-ESRCH});
             }
-            _stopped = WIFSTOPPED(status);
+            _child.stopped = WIFSTOPPED(status);
             const auto event = static_cast<unsigned>(status) >> 16;
             if (int error = recordCreation(event)) return fail({error});
-            if (!_stopped || event || WSTOPSIG(status) != (SIGTRAP | 0x80)) return fail({-EPROTO});
+            if (!_child.stopped || event || WSTOPSIG(status) != (SIGTRAP | 0x80)) return fail({-EPROTO});
             __ptrace_syscall_info info{};
             const long count = ptrace(PTRACE_GET_SYSCALL_INFO, _child.pid, sizeof(info), &info);
             if (count < 0) return fail({-errno});
@@ -436,9 +472,10 @@ public:
             // A failed creation must stop at its syscall exit. It cannot be
             // confused with a later fork from the same executable.
             if (ptrace(PTRACE_SYSCALL, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
-            _stopped = false;
+            _child.stopped = false;
             if (auto result = awaitStoppedFork(budget); !result.succeeded()) return result;
             if (int error = profileStatus(expectedImage)) return fail({error});
+            _offspring->capture = ForkCapture::Checked;
             return {};
         }
         return fail({-E2BIG});
@@ -448,7 +485,7 @@ public:
     int matchHeldFork(int creator, int child) const noexcept {
         if (!ownerThread()) return -EPERM;
         if (!_attached || _retired) return -EPIPE;
-        if (!_stopped || !_offspring || _held || _birth == Birth::AwaitingReport) return -ESTALE;
+        if (!_child.stopped || !_offspring || !_offspring->stopped || _held || _birth == Birth::AwaitingReport) return -ESTALE;
         if (int error = ExecNativeObservers::matchProcessPins(_child.lifetime.fd(), creator, _child.pid))
             return error;
         return ExecNativeObservers::matchProcessPins(_offspring->lifetime.fd(), child, _offspring->pid);
@@ -459,7 +496,7 @@ public:
     NativeWorkOutcome followStartupFork(const NativeWorkContext& context) {
         if (!ownerThread()) return {-EPERM};
         if (!_attached || _retired) return {-EPIPE};
-        if (_birth != Birth::Direct || _event || _stopped || _offspring) return {-EALREADY};
+        if (_birth != Birth::Direct || _event || _child.stopped || _offspring) return {-EALREADY};
         const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
         if (auto result = awaitStoppedFork(budget); !result.succeeded()) return result;
         if (ptrace(PTRACE_DETACH, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
@@ -469,7 +506,7 @@ public:
         _birth = Birth::AwaitingReport;
         if (int error = processLifetimeStatus(_parent.fd())) return fail({error});
         if (ptrace(PTRACE_CONT, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
-        _stopped = false;
+        _child.stopped = false;
         return {};
     }
     // Match a separate launch report before the loader can be released.
@@ -477,7 +514,7 @@ public:
     int matchStartupFork(int launcherPin, pid_t launcher, int initPin, pid_t init) {
         if (!ownerThread()) return -EPERM;
         if (!_attached || _retired) return -EPIPE;
-        if (_birth != Birth::AwaitingReport || _event || _stopped) return -ESTALE;
+        if (_birth != Birth::AwaitingReport || _event || _child.stopped) return -ESTALE;
         auto refuse = [this](int error) { beginRetirement(); return error; };
         if (_child.pid != init) return refuse(-ESTALE);
         if (int error = ExecNativeObservers::matchProcessPins(_parent.fd(), launcherPin, launcher)) return refuse(error);
@@ -510,7 +547,7 @@ public:
                 return fail({-ESRCH});
             }
             const unsigned event = static_cast<unsigned>(status) >> 16;
-            _stopped = WIFSTOPPED(status);
+            _child.stopped = WIFSTOPPED(status);
             if (int error = recordCreation(event)) return fail({error});
             if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP || event != PTRACE_EVENT_EXEC)
                 return fail({-EPROTO});
@@ -536,21 +573,21 @@ public:
         if (int error = processLifetimeStatus(_parent.fd())) return fail({error});
         if (int error = processLifetimeStatus(_child.lifetime.fd())) return fail({error});
         if (ptrace(PTRACE_INTERRUPT, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
-        _interruptPending = true;
+        _child.interruptPending = true;
         int status = 0;
         if (auto error = nextEvent(budget, status); !error.succeeded()) return fail(error);
         if (WIFEXITED(status) || WIFSIGNALED(status)) {
             _child.terminal = true;
             return fail({-ESRCH});
         }
-        _stopped = WIFSTOPPED(status);
+        _child.stopped = WIFSTOPPED(status);
         const unsigned event = static_cast<unsigned>(status) >> 16;
         if (int error = recordCreation(event)) return fail({error});
         // An exec stop is a new mm, including re-exec of the same ELF inode.
         if (event == PTRACE_EVENT_EXEC) return fail({-ESTALE});
-        if (!_stopped || WSTOPSIG(status) != SIGTRAP || event != PTRACE_EVENT_STOP)
+        if (!_child.stopped || WSTOPSIG(status) != SIGTRAP || event != PTRACE_EVENT_STOP)
             return fail({-EPROTO});
-        _interruptPending = false;
+        _child.interruptPending = false;
         if (int error = profileStatus(expectedImage)) return fail({error});
         if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
         return publishHold(output, status);
@@ -566,7 +603,7 @@ public:
             const int error = -errno; beginRetirement(); return error;
         }
         _held = false;
-        _stopped = false;
+        _child.stopped = false;
         _lastResumed = _holdVersion;
         return 0;
     }
@@ -595,16 +632,16 @@ public:
                 if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
                 if (int error = imageStatus(expectedImage)) return fail({error});
                 if (ptrace(PTRACE_SYSCALL, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
-                _held = false; _stopped = false;
+                _held = false; _child.stopped = false;
                 int status = 0;
                 if (auto error = nextEvent(budget, status); !error.succeeded()) return fail(error);
                 if (WIFEXITED(status) || WIFSIGNALED(status)) {
                     _child.terminal = true; return fail({-ESRCH});
                 }
-                _stopped = WIFSTOPPED(status);
+                _child.stopped = WIFSTOPPED(status);
                 const unsigned event = static_cast<unsigned>(status) >> 16;
                 if (int error = recordCreation(event)) return fail({error});
-                if (!_stopped || event || WSTOPSIG(status) != (SIGTRAP | 0x80)) return fail({-EPROTO});
+                if (!_child.stopped || event || WSTOPSIG(status) != (SIGTRAP | 0x80)) return fail({-EPROTO});
                 __ptrace_syscall_info info{};
                 const long count = ptrace(PTRACE_GET_SYSCALL_INFO, _child.pid, sizeof(info), &info);
                 if (count < 0) return fail({-errno});
@@ -654,7 +691,7 @@ public:
             int status = 0;
             if (auto error = nextEvent(budget, status); !error.succeeded()) return fail(error);
             if (!WIFEXITED(status) && !WIFSIGNALED(status)) {
-                _stopped = WIFSTOPPED(status);
+                _child.stopped = WIFSTOPPED(status);
                 if (int error = recordCreation(static_cast<unsigned>(status) >> 16)) return fail({error});
                 return fail({-EPROTO});
             }
@@ -684,8 +721,8 @@ public:
         if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
         if (mode == ExitMode::Terminate) {
             if (syscall(SYS_pidfd_send_signal, _child.lifetime.fd(), SIGKILL, nullptr, 0)) return fail({-errno});
-            _killIssued = true;
-            _held = _stopped = false;
+            _child.killIssued = true;
+            _held = _child.stopped = false;
         } else if (mode == ExitMode::Execute) {
             if (int error = resume(held)) return fail({error});
         } else return fail({-EINVAL});
@@ -699,7 +736,7 @@ public:
             }
             return fail({-EPROTO});
         }
-        _stopped = true;
+        _child.stopped = true;
         const unsigned event = static_cast<unsigned>(status) >> 16;
         if (int error = recordCreation(event)) return fail({error});
         if (event != PTRACE_EVENT_EXIT || WSTOPSIG(status) != SIGTRAP) return fail({-EPROTO});
@@ -708,8 +745,8 @@ public:
         // The kernel has already committed to exit. Complete that exit even
         // when identity verification failed. No other stop is continued.
         if (ptrace(PTRACE_CONT, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
-        _stopped = false;
-        _exitPendingReap = true;
+        _child.stopped = false;
+        _child.exitPendingReap = true;
         if (auto result = nextEvent(budget, status); !result.succeeded()) return fail(result);
         if (!WIFEXITED(status) && !WIFSIGNALED(status)) return fail({-EPROTO});
         _child.terminal = true;
@@ -726,7 +763,7 @@ public:
     int heldObservation(HeldObservation& output) const noexcept {
         if (!ownerThread()) return -EPERM;
         if (!_attached || _retired) return -EPIPE;
-        if (!_held || !_stopped || !_event || _lastFormerThread <= 0) return -ESTALE;
+        if (!_held || !_child.stopped || !_event || _lastFormerThread <= 0) return -ESTALE;
         output = {_event, _child.pid, _lastFormerThread, _heldStatus};
         return 0;
     }
@@ -746,7 +783,7 @@ public:
             if (auto error = context.checkpoint(); !error.succeeded()) return fail(error);
             if (ptrace(PTRACE_DETACH, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
             observedWaitStatus = _heldStatus;
-            _attached = false; _retired = true; _held = false; _stopped = false;
+            _attached = false; _retired = true; _held = false; _child.stopped = false;
             return {};
         } catch (const std::bad_alloc&) { return fail({-ENOMEM}); }
     }
@@ -788,6 +825,187 @@ public:
                 pair._generation._hold != _holdVersion || pair.writer() < 3 || pair.reader() < 3) return -ESTALE;
         return 0;
     }
+private:
+    static NativeWorkOutcome openMemoryPair(const NativeWorkContext& budget, int directory, MemoryPair& candidate) {
+        candidate._writer = FD(openat(directory, "mem", O_WRONLY | O_NOFOLLOW | O_CLOEXEC));
+        if (candidate.writer() < 0) return {-errno};
+        if (int error = moveAboveStdio(candidate._writer)) return {error};
+        if (int error = NativeImageMemory::validate(candidate.writer(), O_WRONLY)) return {error};
+        if (auto error = budget.checkpoint(); !error.succeeded()) return error;
+        candidate._reader = FD(openat(directory, "mem", O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        if (candidate.reader() < 0) return {-errno};
+        if (int error = moveAboveStdio(candidate._reader)) return {error};
+        if (int error = NativeImageMemory::validate(candidate.reader(), O_RDONLY)) return {error};
+        struct stat writer{}, reader{};
+        if (fstat(candidate.writer(), &writer) || fstat(candidate.reader(), &reader)) return {-errno};
+        if (writer.st_dev != reader.st_dev || writer.st_ino != reader.st_ino) return {-ESTALE};
+        return {};
+    }
+    int forkCaptureStatus(const Generation& creatorHold) const noexcept {
+        if (int error = resumedStatus(creatorHold)) return error;
+        if (!_offspring || _child.terminal || _offspring->terminal || _rejected ||
+                _offspring->capture == ForkCapture::Unavailable) return -ESTALE;
+        if (!_captureIdentity || _captureIdentity->singleTask) return -EOPNOTSUPP;
+        return 0;
+    }
+    int forkPairStatus(const Generation& creatorHold, const ForkMemoryPair& pair) const noexcept {
+        if (int error = forkCaptureStatus(creatorHold)) return error;
+        const auto& ticket = pair._memory._generation;
+        if (ticket._session != _session ||
+                ticket._event != _event || ticket._hold != _lastResumed ||
+                pair._childPin.fd() < 3) return -ESTALE;
+        if (int error = processLifetimeStatus(_parent.fd())) return error;
+        if (int error = processLifetimeStatus(_child.lifetime.fd())) return error;
+        return ExecNativeObservers::matchProcessPins(_offspring->lifetime.fd(), pair._childPin.fd(), _offspring->pid);
+    }
+    int forkImageDirectory(int expectedImage, int childPin, FD& child) const try {
+        if (!_child.stopped || !_offspring || !_offspring->stopped) return -EBUSY;
+        constexpr size_t capacity = NativeProcessIdentity::statusCapacity;
+        std::unique_ptr<char[]> buffer(new char[capacity]);
+        FD creator;
+        if (int error = captureDirectory(expectedImage, buffer.get(), capacity, creator)) return error;
+        const int root = _captureIdentity->procRoot.fd();
+        if (int error = NativeProc::openTask(_offspring->pid, root < 0 ? AT_FDCWD : root, child)) return error;
+        if (int error = captureIdentityStatus(child.fd(), buffer.get(), capacity, true)) return error;
+        if (int error = NativeProc::matchExecutable(expectedImage, child.fd())) return error;
+        for (const char* entry : {"ns/pid", "ns/mnt"}) {
+            FD selected(openat(creator.fd(), entry, O_RDONLY | O_CLOEXEC));
+            if (selected.fd() < 0) return -errno;
+            if (int error = NativeProcessIdentity::matchNamespace(child.fd(), entry, selected.fd())) return error;
+        }
+        return ExecNativeObservers::matchProcessPins(_offspring->lifetime.fd(), childPin, _offspring->pid);
+    } catch (const std::bad_alloc&) { return -ENOMEM; }
+    int forkImageStatus(int expectedImage, const ForkMemoryPair& pair) const {
+        FD child;
+        if (int error = forkImageDirectory(expectedImage, pair._childPin.fd(), child)) return error;
+        if (int error = NativeImageMemory::validate(pair.writer(), O_WRONLY)) return error;
+        if (int error = NativeImageMemory::validate(pair.reader(), O_RDONLY)) return error;
+        struct stat expected{}, actual{};
+        if (fstatat(child.fd(), "mem", &expected, AT_SYMLINK_NOFOLLOW)) return -errno;
+        for (int fd : {pair.writer(), pair.reader()}) {
+            if (fstat(fd, &actual)) return -errno;
+            if (expected.st_dev != actual.st_dev || expected.st_ino != actual.st_ino) return -ESTALE;
+        }
+        return 0;
+    }
+public:
+    int validateForkMemoryPair(const Generation& creatorHold, const ForkMemoryPair& pair) const noexcept {
+        if (int error = forkPairStatus(creatorHold, pair)) return error;
+        if (!_child.stopped || !_offspring->stopped || pair.writer() < 3 || pair.reader() < 3)
+            return -ESTALE;
+        return 0;
+    }
+    // Only the traced fork syscall establishes independent child memory.
+    // A bare fork event does not prove the absence of shared VM flags.
+    NativeWorkOutcome acquireForkMemoryPair(const NativeWorkContext& context, const Generation& creatorHold,
+            int expectedImage, ForkMemoryPair& output) {
+        if (int error = forkCaptureStatus(creatorHold)) return {error};
+        if (output.writer() >= 0 || output.reader() >= 0 || output._childPin.fd() >= 0) return {-EBUSY};
+        if (_offspring->capture != ForkCapture::Checked) return {-EALREADY};
+        try {
+            const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
+            if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
+            if (int error = NativeImageMemory::nonforcingPolicy()) return fail({error});
+            FD child;
+            ForkMemoryPair candidate;
+            candidate._childPin = FD(fcntl(_offspring->lifetime.fd(), F_DUPFD_CLOEXEC, 3));
+            if (candidate._childPin.fd() < 0) return fail({-errno});
+            if (int error = forkImageDirectory(expectedImage, candidate._childPin.fd(), child)) return fail({error});
+            if (auto result = openMemoryPair(budget, child.fd(), candidate._memory); !result.succeeded())
+                return fail(result);
+            if (int error = forkImageStatus(expectedImage, candidate)) return fail({error});
+            if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
+            if (int error = forkCaptureStatus(creatorHold)) return fail({error});
+            candidate._memory._generation = creatorHold;
+            _offspring->capture = ForkCapture::Issued;
+            output = std::move(candidate);
+            return {};
+        } catch (const std::bad_alloc&) { return fail({-ENOMEM}); }
+    }
+private:
+    // The caller coordinates the authenticated prepare, parent-ready and
+    // check-in packets. Only one subject can run between the two-stop gates.
+    NativeWorkOutcome advanceFork(const NativeWorkContext& context, const Generation& creatorHold,
+            int expectedImage, const ForkMemoryPair& pair, ForkCapture from, ForkCapture to) {
+        if (int error = forkPairStatus(creatorHold, pair)) return {error};
+        if (_offspring->capture != from) return {-ESTALE};
+        const bool creator = from == ForkCapture::Issued || from == ForkCapture::CreatorRunning;
+        const bool resume = from == ForkCapture::Issued || from == ForkCapture::CreatorReady;
+        Subject& subject = creator ? _child : *_offspring;
+        const auto& peer = creator ? *_offspring : _child;
+        if (!peer.stopped || subject.stopped != resume) return fail({-ESTALE});
+        const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
+        if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
+        if (!resume) {
+            if (ptrace(PTRACE_INTERRUPT, subject.pid, nullptr, nullptr) < 0) return fail({-errno});
+            subject.interruptPending = true;
+            int status = 0;
+            if (auto error = nextEvent(budget, status, subject); !error.succeeded()) return fail(error);
+            subject.interruptPending = false;
+            if (WIFEXITED(status) || WIFSIGNALED(status)) {
+                subject.terminal = true;
+                return fail({-ESRCH});
+            }
+            subject.stopped = WIFSTOPPED(status);
+            const auto event = static_cast<unsigned>(status) >> 16;
+            if (int error = recordCreation(event, false, &subject)) return fail({error});
+            if (event == PTRACE_EVENT_EXEC) return fail({-ESTALE});
+            if (!subject.stopped || WSTOPSIG(status) != SIGTRAP || event != PTRACE_EVENT_STOP)
+                return fail({-EPROTO});
+        }
+        if (int error = forkImageStatus(expectedImage, pair)) return fail({error});
+        if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
+        if (int error = forkPairStatus(creatorHold, pair)) return fail({error});
+        if (resume) {
+            if (ptrace(PTRACE_CONT, subject.pid, nullptr, nullptr) < 0) return fail({-errno});
+            subject.stopped = false;
+        }
+        _offspring->capture = to;
+        return {};
+    }
+public:
+    NativeWorkOutcome resumeForkCreator(const NativeWorkContext& context, const Generation& creatorHold,
+            int expectedImage, const ForkMemoryPair& pair) {
+        return advanceFork(context, creatorHold, expectedImage, pair, ForkCapture::Issued, ForkCapture::CreatorRunning);
+    }
+    NativeWorkOutcome holdForkCreatorReady(const NativeWorkContext& context, const Generation& creatorHold,
+            int expectedImage, const ForkMemoryPair& pair) {
+        return advanceFork(context, creatorHold, expectedImage, pair, ForkCapture::CreatorRunning, ForkCapture::CreatorReady);
+    }
+    NativeWorkOutcome resumeForkChildForCheckin(const NativeWorkContext& context, const Generation& creatorHold,
+            int expectedImage, const ForkMemoryPair& pair) {
+        return advanceFork(context, creatorHold, expectedImage, pair, ForkCapture::CreatorReady, ForkCapture::ChildRunning);
+    }
+    NativeWorkOutcome holdForkChildForCapture(const NativeWorkContext& context, const Generation& creatorHold,
+            int expectedImage, const ForkMemoryPair& pair) {
+        return advanceFork(context, creatorHold, expectedImage, pair, ForkCapture::ChildRunning, ForkCapture::CheckinHeld);
+    }
+    int validateExportedFork(const Generation& creatorHold, const ForkMemoryPair& pair) const noexcept {
+        if (int error = forkPairStatus(creatorHold, pair)) return error;
+        return _child.stopped && _offspring->stopped && _offspring->capture == ForkCapture::Exported &&
+            pair.writer() < 0 && pair.reader() < 0 ? 0 : -ESTALE;
+    }
+    // One synchronous send. Keep the private child pin and creator ticket for
+    // installation checks. No send outcome releases either stopped task.
+    template<class Send>
+    NativeWorkOutcome exportForkMemoryPair(const NativeWorkContext& context, const Generation& creatorHold,
+            int expectedImage, ForkMemoryPair& pair, Send send) {
+        if (int error = forkPairStatus(creatorHold, pair)) return {error};
+        if (_offspring->capture != ForkCapture::CheckinHeld) return {-ESTALE};
+        if (int error = forkImageStatus(expectedImage, pair)) return fail({error});
+        if (auto error = context.checkpoint(); !error.succeeded()) return fail(error);
+        _offspring->capture = ForkCapture::Exporting;
+        int status;
+        try { status = send(pair.writer(), pair.reader()); }
+        catch (const std::bad_alloc&) { status = -ENOMEM; }
+        pair._memory._writer = {};
+        pair._memory._reader = {};
+        if (status) return fail({status});
+        if (auto error = context.checkpoint(); !error.succeeded()) return fail(error);
+        if (int error = forkPairStatus(creatorHold, pair)) return fail({error});
+        _offspring->capture = ForkCapture::Exported;
+        return {};
+    }
     // Acquire while this worker holds the exact event reservation. This is
     // not a launch/image grant. Guest sequences are not native generations.
     // Reholding an event must not mint another pair for the same image.
@@ -809,18 +1027,8 @@ public:
             FD directory;
             if (int error = captureDirectory(expectedImage, buffer.get(), capacity, directory)) return fail({error});
             MemoryPair candidate;
-            candidate._writer = FD(openat(directory.fd(), "mem", O_WRONLY | O_NOFOLLOW | O_CLOEXEC));
-            if (candidate.writer() < 0) return fail({-errno});
-            if (int error = moveAboveStdio(candidate._writer)) return fail({error});
-            if (int error = NativeImageMemory::validate(candidate.writer(), O_WRONLY)) return fail({error});
-            if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
-            candidate._reader = FD(openat(directory.fd(), "mem", O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
-            if (candidate.reader() < 0) return fail({-errno});
-            if (int error = moveAboveStdio(candidate._reader)) return fail({error});
-            if (int error = NativeImageMemory::validate(candidate.reader(), O_RDONLY)) return fail({error});
-            struct stat writer{}, reader{};
-            if (fstat(candidate.writer(), &writer) || fstat(candidate.reader(), &reader)) return fail({-errno});
-            if (writer.st_dev != reader.st_dev || writer.st_ino != reader.st_ino) return fail({-ESTALE});
+            if (auto result = openMemoryPair(budget, directory.fd(), candidate); !result.succeeded())
+                return fail(result);
             if (int error = captureIdentityStatus(directory.fd(), buffer.get(), capacity)) return fail({error});
             if (int error = imageStatus(expectedImage, directory.fd())) return fail({error});
             if (!heldGeneration(generation)) return fail({-ESTALE});
@@ -836,7 +1044,7 @@ public:
         // A forked copy closes its inherited handles but does not own cleanup.
         if (getpid() != _ownerProcess) return;
         if (!_attached) return;
-        if (!_stopped && !_child.terminal && !_exitPendingReap) _untrackedCreation = true;
+        if (_child.running() || (_offspring && _offspring->running())) _untrackedCreation = true;
         _retired = true;
         _held = false;
         issueKills();
@@ -858,37 +1066,31 @@ public:
                 }
                 if (waited == subject.pid && (WIFEXITED(status) || WIFSIGNALED(status))) {
                     subject.terminal = true;
-                    if (&subject == &_child && _interruptPending && !_killIssued)
+                    if (subject.interruptPending && !subject.killIssued) {
                         _untrackedCreation = true;
+                        issueKills();
+                    }
                 } else if (waited == subject.pid && WIFSTOPPED(status)) {
                     if (WSTOPSIG(status) == SIGTRAP && static_cast<unsigned>(status) >> 16 == PTRACE_EVENT_EXIT) {
                         // A cancellation can leave a kernel exit stop queued.
                         // This event cannot return to user space.
                         if (ptrace(PTRACE_CONT, subject.pid, nullptr, nullptr) < 0 && errno != ESRCH) return -errno;
-                        if (&subject == &_child) {
-                            _interruptPending = _stopped = false;
-                            _exitPendingReap = true;
-                        }
-                    } else if (&subject == &_child) {
-                        _stopped = true;
-                        _interruptPending = false;
-                        const int creation = recordCreation(static_cast<unsigned>(status) >> 16);
-                        if (creation && creation != -EOPNOTSUPP) _untrackedCreation = true;
-                        issueKills();
+                        subject.interruptPending = subject.stopped = false;
+                        subject.exitPendingReap = true;
                     } else {
-                        // Cancellation can leave the pinned child's initial
-                        // auto-attach stop queued. It is not a further birth.
-                        const auto event = static_cast<unsigned>(status) >> 16;
-                        if (event && !(event == PTRACE_EVENT_STOP && WSTOPSIG(status) == SIGTRAP))
-                            _untrackedCreation = true;
-                        kill(subject);
+                        subject.stopped = true;
+                        subject.interruptPending = false;
+                        const int creation = recordCreation(static_cast<unsigned>(status) >> 16, false, &subject);
+                        if (creation && creation != -EOPNOTSUPP) _untrackedCreation = true;
                     }
+                    issueKills();
                 }
                 if (!subject.terminal) complete = false;
                 return 0;
             };
             if (int error = drain(_child)) return {error};
             if (_offspring) if (int error = drain(*_offspring)) return {error};
+            if (_rejected) if (int error = drain(*_rejected)) return {error};
             // Failure to pin an automatically traced creation requires the
             // owning worker to exit, so EXITKILL can retire that unknown task.
             if (complete && _untrackedCreation) return {-EUCLEAN};
