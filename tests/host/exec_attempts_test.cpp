@@ -572,6 +572,8 @@ struct Process: std::enable_shared_from_this<Process> {
         if (!_pendingExecAttempts.empty() || _activeExecAttempt) return -EBUSY;
         return 0;
     }
+    // No authenticated fork origin exists in this legacy sequencing fixture.
+    int _inheritedExecSourceStatusLocked(const PreparedExec&) const { return 0; }
     int _selectedExecStartupStatusLocked(const PreparedExec&) const {
         return selectedReplacementPreflightControl ? 0 : -EOPNOTSUPP;
     }

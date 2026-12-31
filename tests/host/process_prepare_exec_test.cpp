@@ -86,6 +86,12 @@ int Process::_readonlyFilesystemPublicationStatusLocked(const ProcessOperation& 
 	return publicationStatus;
 }
 
+// This development-only fixture never supplies authenticated native birth.
+int Process::_inheritedExecSourceStatusLocked(const PreparedExec& selected) const {
+    return selected.inheritedFork ? -EOPNOTSUPP : 0;
+}
+int Process::_selectedExecAdmissionStatusLocked() const { return -EOPNOTSUPP; }
+
 // Same v42 synchronous component seam as the loader companion. Actual Thread
 // origin validation, suspension and registration belong to blocking_offload.
 void Thread::checkBlockingSubmission() {

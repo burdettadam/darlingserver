@@ -71,6 +71,7 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
 		std::lock(lock, threadLock);
 		if ((error = _selectedExecAdmissionStatusLocked())) return error;
+		if ((error = _inheritedExecSourceStatusLocked(*prepared))) return error;
 		if (!_filesystemThreadMatchesLocked(thread, prepared->threadIdentity) ||
 			prepared->thread.owner_before(thread) || thread.owner_before(prepared->thread)) return -ESRCH;
 		if (_preparedExec != prepared || _developmentFilesystem != prepared->session ||

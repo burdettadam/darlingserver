@@ -83,11 +83,13 @@ public:
 		bool _initializationAttempted = false;
 		bool _committed = false;
 	};
+	struct SelectedForkChannels;
 #include PROCESS_FILESYSTEM_DECLARATIONS
 	struct SelectedForkChannels {
 		uint64_t issuer;
 		std::shared_ptr<FD> initial, replacement, parentLifetime;
 		std::shared_ptr<ForkReservation> reservation;
+		bool supervised = false;
 	};
 	std::unordered_map<uint64_t, SelectedForkChannels> _selectedForkChannels;
 	int _prepareSelectedForkChannels(uint64_t issuer, int initial, int replacement,

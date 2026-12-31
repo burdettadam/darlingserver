@@ -198,6 +198,11 @@ static void transferCapturedChild(Observer& owner, const Observer::Generation& h
     assert(WIFEXITED(result) && !WEXITSTATUS(result));
     assert(!owner.validateHeldForLaunch(renewed, original));
     tracingStop(parent.pid);
+    result = -1;
+    assert(owner.finishObserved({}, renewed, executable, Observer::ExitMode::Execute, result,
+        [&] { return owner.validateHeldForLaunch(renewed, original); }).succeeded());
+    assert(WIFEXITED(result) && !WEXITSTATUS(result));
+    assert(waitpid(parent.pid, &result, __WALL | WNOHANG) == -1 && errno == ECHILD);
 }
 static void forkCaptureTests(int executable, bool requireCapture) {
     const int policy = NativeImageMemory::nonforcingPolicy();
@@ -356,6 +361,7 @@ int main(int argc, char** argv) {
             execl("/proc/self/exe", "/proc/self/exe", "--hold", nullptr);
             return 125;
         }
+        if (!strcmp(argv[1], "--unlimited")) return 0;
         if (!strcmp(argv[1], "--single")) {
             struct rlimit tasks{};
             assert(!getrlimit(RLIMIT_NPROC, &tasks) && !tasks.rlim_cur && !tasks.rlim_max);
@@ -387,6 +393,13 @@ int main(int argc, char** argv) {
             if (!child && mode == 'F') {
                 (void)fork();
                 _exit(125);
+            }
+            if (child && mode == 'T') {
+                int status;
+                pid_t reaped;
+                do { reaped = waitpid(child, &status, 0); } while (reaped < 0 && errno == EINTR);
+                assert(reaped == child && WIFEXITED(status) && !WEXITSTATUS(status));
+                _exit(0);
             }
             for (;;) pause();
         }
@@ -461,6 +474,18 @@ int main(int argc, char** argv) {
     }
     if (newNamespace) return 0;
     forkCaptureTests(executable.fd(), false);
+    // Exercise the same group exit loop on kernels lacking thread pidfds.
+    {
+        Child child("--unlimited"); auto observer = observeProfile(child); child.go();
+        Observer::Generation held;
+        assert(observer->waitExec({}, executable.fd(), held).succeeded());
+        assert(!observer->enableNativeThreads(held, executable.fd()));
+        int status = -1;
+        assert(observer->finishObserved({}, held, executable.fd(), Observer::ExitMode::Execute,
+            status, [] { return 0; }).succeeded());
+        assert(WIFEXITED(status) && !WEXITSTATUS(status));
+        assert(waitpid(child.pid, &status, __WALL | WNOHANG) == -1 && errno == ECHILD);
+    }
     struct rlimit original{}, current{};
     assert(!getrlimit(RLIMIT_NPROC, &original) && original.rlim_max);
     for (int scenario : {0, 1, 2, 3, 4}) {

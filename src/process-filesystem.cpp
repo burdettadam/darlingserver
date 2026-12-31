@@ -671,6 +671,9 @@ int DarlingServer::Process::_completeSupervisedForkInstallation(const std::share
 		bool complete = false;
 		~CancelLease() { if (!complete) lease->cancel(); }
 	} cancel{record->lease};
+    auto origin = std::make_shared<SupervisedForkOrigin>();
+    origin->finalization = record->lease->finalization();
+    origin->childIdentity = eternalID();
 	auto statusLocked = [&]() -> int {
 		if (int error = _supervisedForkRecordStatusLocked(record, true)) return error;
 		if (!_filesystemThreadMatchesLocked(thread, thread->eternalID()) || !thread->_registeredWithProcess ||
@@ -732,6 +735,7 @@ int DarlingServer::Process::_completeSupervisedForkInstallation(const std::share
 			_parentProcess.lock() != parent || !_ordinaryForkOperation ||
 			parent->_forkWaitGeneration != _forkParentWaitGeneration || !parent->_ordinaryForks) return -ESTALE;
 		if (int error = parent->_ordinaryForks->complete(operation, nsid())) return error;
+		_supervisedForkOrigin = std::move(origin);
 		replyLease = record->lease;
 		retiredChannels = std::move(_selectedPreparedChannels);
 		retiredCompletion = std::move(_selectedForkCompletion);

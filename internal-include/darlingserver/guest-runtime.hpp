@@ -5,6 +5,16 @@
 #include <darlingserver/runtime-caller.hpp>
 
 namespace DarlingServer::SupervisorService {
+#ifdef DSERVER_QUALIFY_SUDO_COMMAND
+// Keep the original errno for an incomplete drain where possible, but never
+// let a failure produce a reserved qualification milestone.
+constexpr int incompleteDrainStatus(int failure) noexcept {
+	if (failure >= 0 || failure < -126) return 127;
+	const int reason = -failure;
+	return reason >= 76 && reason <= 79 ? 127 : reason;
+}
+#endif
+
 // One Linux service instance per selected installation. A restart must
 // reopen the installation and bind fresh listeners. Never carry an attempt
 // across instances or let a client choose a dispatch mode.
@@ -155,11 +165,7 @@ protected:
 			// covers tasks whose creation event could not be collected.
 			if (observer) {
 #ifdef DSERVER_QUALIFY_SUDO_COMMAND
-                // Incomplete cleanup always fails, retaining the primary error.
-                // Status 78 remains exclusive to verified installation.
-                const int reason = qualificationFailure < 0 && qualificationFailure >= -126 ?
-                    -qualificationFailure : 127;
-                _exit(reason == 78 ? 127 : reason);
+                _exit(incompleteDrainStatus(qualificationFailure));
 #else
                 _exit(1);
 #endif

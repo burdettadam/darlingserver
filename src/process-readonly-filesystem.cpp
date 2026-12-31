@@ -55,6 +55,10 @@ ReadonlyDescriptorLease::~ReadonlyDescriptorLease() noexcept {
 
 int Process::_selectedExecAdmissionStatusLocked() const {
 	if (int error = _filesystemAdmissionStatusLocked()) return error;
+    if (_selectedForkRecord && _selectedForkRecord->supervised) return -EBUSY;
+    if (_supervisedForkOrigin && (!_supervisedForkOrigin->finalization ||
+            !_supervisedForkOrigin->finalization->committed() || _supervisedForkOrigin->childIdentity != eternalID()))
+        return -EBUSY;
 	const ExecRouting::Session session{_hasSelectedStartupFilesystemLocked(),
 		_architecture == Architecture::x86_64, _execForkCheckinCompleteLocked(),
 		static_cast<bool>(_replacementImageMemoryCapture),
@@ -64,6 +68,20 @@ int Process::_selectedExecAdmissionStatusLocked() const {
 		!_imageMemory->matches(eternalID(), _execImageSequence)) return -EOPNOTSUPP;
 	if (_pendingSelectedExec || _activeSelectedExec) return -ESTALE;
 	return 0;
+}
+
+int Process::_inheritedExecSourceStatusLocked(const PreparedExec& selected) const {
+    if (selected.inheritedFork != _supervisedForkOrigin) return -ESTALE;
+    if (!selected.inheritedFork) return 0;
+    if (!selected.inheritedFork->finalization || !selected.inheritedFork->finalization->committed() ||
+            selected.inheritedFork->childIdentity != eternalID() ||
+            !selected.executable || selected.executable->policy() != ExecutablePrivilegePolicy::OrdinaryOnly ||
+            selected.canonicalExecutablePath.empty() || selected.canonicalExecutablePath.front() != '/')
+        return -EPERM;
+#ifdef DSERVER_SUDO_EXEC_TARGET
+    if (selected.canonicalExecutablePath != DSERVER_SUDO_EXEC_TARGET) return -EPERM;
+#endif
+    return 0;
 }
 
 int Process::_selectReadonlyFilesystem(const std::shared_ptr<Thread>& thread,
@@ -523,6 +541,8 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 	struct Preparation {
 		ProcessOperation operation;
 		std::shared_ptr<ReplacementImageMemoryCapture> supervisor;
+        std::shared_ptr<const SupervisedForkOrigin> inheritedFork;
+        std::string canonicalPath;
 		std::string path;
 		std::shared_ptr<const ExecutableImage> image;
 		int error = 0;
@@ -533,6 +553,10 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 		std::shared_lock threadLock(work.operation.thread->_rwlock, std::defer_lock);
 		std::lock(lock, threadLock);
 		int error = process._readonlyFilesystemPublicationStatusLocked(work.operation);
+        if (!error && (work.inheritedFork != process._supervisedForkOrigin ||
+                (work.inheritedFork && (!work.inheritedFork->finalization ||
+                    !work.inheritedFork->finalization->committed() || work.inheritedFork->childIdentity != process.eternalID()))))
+            error = -ESTALE;
 		const bool requested = cancellation && cancellation->cancellationRequested();
 		if (!error && requested && (cancellation->cancellationReasons() & retiredCallerReasons)) error = -ESRCH;
 		return error;
@@ -543,6 +567,9 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 	{
 		std::shared_lock lock(_rwlock);
 		if (_architecture != Architecture::x86_64) return -EOPNOTSUPP;
+        work->inheritedFork = _supervisedForkOrigin;
+        if ((work->inheritedFork || (_selectedForkRecord && _selectedForkRecord->supervised)) &&
+                (error = _selectedExecAdmissionStatusLocked())) return error;
 		if (thread->id() != id() || thread->nsid() != nsid()) return -EOPNOTSUPP;
 		// Only a selected, immutable startup session with the independently
 		// enrolled escrow can stage a restricted candidate. Checkout still
@@ -582,7 +609,19 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 				work->operation.credentials, {}, selected);
 			if ((work->error = Process::_nativeWorkStatus(resolved, status()))) return;
 			auto& authority = work->operation.session->authority;
-			const auto outcome = work->supervisor ?
+            if (work->inheritedFork) {
+                // Report the exact retained names in the same immutable image
+                // authority used for executable sealing, including link resolution.
+                if (!selected.hasNamedLeaf()) { work->error = -EPERM; return; }
+                if ((work->error = authority.directoryPath(selected.parent, PathResolver::maxPathBytes,
+                        work->canonicalPath))) return;
+                if (work->canonicalPath != "/") work->canonicalPath += '/';
+                work->canonicalPath += selected.name;
+#ifdef DSERVER_SUDO_EXEC_TARGET
+                if (work->canonicalPath != DSERVER_SUDO_EXEC_TARGET) { work->error = -EPERM; return; }
+#endif
+            }
+			const auto outcome = work->supervisor && !work->inheritedFork ?
 				authority.prepareSupervisedExecutableImage(context, selected.object, work->operation.credentials,
 					DSERVER_READONLY_FILESYSTEM_EXEC_IMAGE_LIMIT, work->image) :
 				authority.prepareExecutableImage(context, selected.object, work->operation.credentials,
@@ -618,6 +657,8 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 	admitted->executable = std::move(result->image);
 	admitted->image = admitted->executable->source();
 	admitted->session = result->operation.session;
+    admitted->inheritedFork = result->inheritedFork;
+    admitted->canonicalExecutablePath = std::move(result->canonicalPath);
 	admitted->thread = result->operation.thread;
 	admitted->threadIdentity = result->operation.threadIdentity;
 	admitted->execSequence = result->operation.execSequence;
@@ -629,6 +670,7 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 		std::unique_lock lock(_rwlock, std::defer_lock);
 		std::shared_lock threadLock(result->operation.thread->_rwlock, std::defer_lock); std::lock(lock, threadLock);
 		if ((error = _readonlyFilesystemPublicationStatusLocked(result->operation))) return error;
+        if ((error = _inheritedExecSourceStatusLocked(*admitted))) return error;
 		if (completed.cancellationRequested() && (completed.cancellationReasons() & retiredCallerReasons)) return -ESRCH;
 		if (result->supervisor && (_csState.code_signing_policy != dserver_code_signing_policy_enforce ||
 			!ExecStandardDescriptors::sameOwner(result->supervisor, _replacementImageMemoryCapture) ||

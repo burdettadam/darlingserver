@@ -30,8 +30,10 @@ class InitialImageMemoryCapture;
 class ReplacementImageMemoryCapture;
 class RetainedImageMemory;
 class SupervisedForkReplyReceipt;
+class SupervisedForkFinalization;
 class SupervisedForkLease {
     friend class SupervisedForkReplyReceipt;
+    friend class SupervisedForkFinalization;
     friend class SupervisedForkReceiptFixture;
     friend class ReplacementImageMemoryCapture;
     const FD _channel;
@@ -80,6 +82,7 @@ public:
         return state == Outcome::Installed || state == Outcome::Finalizing || state == Outcome::Finalized;
     }
     bool finalized() const noexcept { return _outcome->load(std::memory_order_acquire) == Outcome::Finalized; }
+    std::shared_ptr<const SupervisedForkFinalization> finalization() const;
     void cancel() noexcept {
         auto state = _outcome->load(std::memory_order_acquire);
         while (state == Outcome::Pending || state == Outcome::ChannelsTaken || state == Outcome::Installed) {
@@ -91,6 +94,26 @@ public:
     }
     ~SupervisedForkLease() { cancel(); }
 };
+
+// An observation-only view of the existing outcome cell. It retains none of
+// the lease's socket, channels, image or owner rights and cannot change state.
+class SupervisedForkFinalization {
+    friend class SupervisedForkLease;
+    const std::shared_ptr<const std::atomic<SupervisedForkLease::Outcome>> _outcome;
+    explicit SupervisedForkFinalization(std::shared_ptr<const std::atomic<SupervisedForkLease::Outcome>> outcome):
+        _outcome(std::move(outcome)) {}
+public:
+    // The Finalizing CAS irrevocably commits both actual reply sends before
+    // the packet becomes visible. Its observer may run before the sender's
+    // final store; send failure still invalidates this proof at every recheck.
+    bool committed() const noexcept {
+        const auto state = _outcome->load(std::memory_order_acquire);
+        return state == SupervisedForkLease::Outcome::Finalizing || state == SupervisedForkLease::Outcome::Finalized;
+    }
+};
+inline std::shared_ptr<const SupervisedForkFinalization> SupervisedForkLease::finalization() const {
+    return std::shared_ptr<const SupervisedForkFinalization>(new SupervisedForkFinalization(_outcome));
+}
 
 // Owns one actual RPC reply, including deferred and silently abandoned
 // Messages. Callbacks may run under the queue lock: no Process/capture owners,

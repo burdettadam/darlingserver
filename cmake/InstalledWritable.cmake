@@ -70,6 +70,17 @@ if(DSERVER_QUALIFY_SINGLE_TASK OR DSERVER_QUALIFY_SUDO_COMMAND)
     endif()
     add_compile_definitions(DSERVER_QUALIFY_SUPERVISED_TASK=1)
     if(DSERVER_QUALIFY_SUDO_COMMAND)
+        # Derive the one ordinary target from the already fixed command, never
+        # from guest requests or a separately cached target override.
+        string(REGEX REPLACE "^/usr/bin/sudo -k -S -- " "" DSERVER_SUDO_EXEC_TARGET
+            "${DSERVER_QUALIFICATION_COMMAND}")
+        if(NOT DSERVER_SUDO_EXEC_TARGET STREQUAL "/usr/bin/id")
+            message(FATAL_ERROR "The isolated sudo profile requires its fixed ordinary id target")
+        endif()
+        foreach(component darlingserver dserver_external_supervisor)
+            target_compile_definitions(${component} PRIVATE
+                "DSERVER_SUDO_EXEC_TARGET=\"${DSERVER_SUDO_EXEC_TARGET}\"")
+        endforeach()
         add_compile_definitions(DSERVER_QUALIFY_SUDO_COMMAND=1)
     else()
         add_compile_definitions(DSERVER_QUALIFY_SINGLE_TASK=1)

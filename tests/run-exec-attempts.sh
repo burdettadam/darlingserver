@@ -136,7 +136,7 @@ if [ "$replacement_capture" = 1 ]; then
     set -- "$@" -DEXEC_REPLACEMENT_CAPTURE_INC=\""$work/replacement-capture.inc"\"
 fi
 if [ "$readable_object" = 1 ]; then
-    set -- "$@" -I"$source_root/internal-include" \
+    set -- "$@" -I"$source_root/internal-include" -I"$source_root/include" \
         "$source_root/src/readable-object.cpp" "$source_root/src/filesystem-object.cpp" \
         "$source_root/src/utility.cpp" -Wl,--wrap=close
 fi

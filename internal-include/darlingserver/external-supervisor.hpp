@@ -85,6 +85,7 @@ public:
 	static constexpr int heldCredentialsVerified = 0x4454;
 	static constexpr int emptyInputRefused = 0x4455;
     static constexpr int installedForkHeld = 0x4456;
+    static constexpr int commandReplacementHeld = 0x4457;
 	struct MemoryLaunch {
 		NativeExecGenerationObserver::CaptureIdentity identity;
 		FD verifiedInitialImage;
@@ -350,6 +351,10 @@ private:
 	bool _spent = false;
 	std::optional<uint64_t> _initialIdentity;
 	SupervisorStandardProtocol::Binding _last{};
+	struct ChildReplacementScope;
+	ChildReplacementScope* _childScope = nullptr;
+	pid_t observedProcess() const noexcept;
+	bool restrictedImage() const noexcept { return !_childScope && _memoryLaunch && _memoryLaunch->restricted; }
 	int retire(int error);
 	int validateLaunch() const;
 	int checkServerImages() const;
@@ -527,6 +532,11 @@ public:
 	int initial() const { return _initial.fd(); }
 	int replacement() const { return _replacement.fd(); }
 private:
+	int captureLoaderImage(NativeExecGenerationObserver& observer, bool initial, LaunchStdio stdio,
+		SupervisorCaptureBinding& binding, NativeExecGenerationObserver::Generation& held,
+		const NativeWorkContext& budget);
+	int holdCommandReplacement(NativeExecGenerationObserver& creator, InstalledFork& installed,
+		IssuedStandards& creatorAuthority, const NativeWorkContext& context);
 	int respondStandardsOwned(SupervisorStandardProtocol::Binding admit, StandardMode mode,
 		const NativeWorkContext& context, IssuedStandards* authority,
 		NativeExecGenerationObserver* observer, NativeExecGenerationObserver::Generation* lastResumed,

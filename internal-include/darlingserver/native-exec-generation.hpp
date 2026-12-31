@@ -127,6 +127,7 @@ private:
     Generation _creatorStop;
     FD _inheritedImage;
     bool _verifiedExit = false;
+    pid_t _pidInCreator = -1;
     bool creatorBlocked() const noexcept { return _transferred && !_transferred->_verifiedExit; }
     // Only one task of a held pair may run. A further auto-attached birth
     // is pinned exclusively for failure cleanup, never for continuation.
@@ -291,12 +292,18 @@ private:
         _nativeGroupHold = true;
         return stopNativeGroup();
     }
-    int pollNativeThread(Subject& subject, NativeThread* member = nullptr) {
+    struct ExitWatch {
+        int leaderStop = 0;
+        Subject* notification = nullptr;
+        bool childNotified = false;
+    };
+    int pollNativeThread(Subject& subject, NativeThread* member, ExitWatch* exiting) {
         int status = 0;
         const pid_t waited = waitpid(subject.pid, &status, __WALL | __WNOTHREAD | WNOHANG);
         if (waited < 0) return errno == EINTR ? 0 : -errno;
         if (!waited) return 0;
         const bool firstStop = member && !member->verified && !subject.stopStatus;
+        const bool requested = subject.interruptPending;
         if (firstStop && (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP ||
                 static_cast<unsigned>(status) >> 16 != PTRACE_EVENT_STOP)) {
             if (WIFEXITED(status) || WIFSIGNALED(status)) subject.terminal = true;
@@ -320,9 +327,30 @@ private:
         subject.interruptPending = false;
         subject.stopStatus = status;
         const unsigned event = static_cast<unsigned>(status) >> 16;
+        // A traced parent may receive the real child's completion before
+        // waitpid returns. Deliver only that kernel notification, once.
+        if (exiting && !exiting->leaderStop && !event && WSTOPSIG(status) == SIGCHLD && !exiting->childNotified &&
+                _transferred && _transferred->_verifiedExit && _transferred->_pidInCreator > 1) {
+            siginfo_t info{};
+            if (ptrace(PTRACE_GETSIGINFO, subject.pid, nullptr, &info) < 0) return -errno;
+            if (info.si_signo != SIGCHLD || info.si_code != CLD_EXITED || info.si_status ||
+                    info.si_pid != _transferred->_pidInCreator || info.si_uid != _captureIdentity->uid) return -EPROTO;
+            exiting->notification = &subject;
+            exiting->childNotified = true;
+            return 0;
+        }
+        if (exiting && exiting->leaderStop && event != PTRACE_EVENT_EXIT) {
+            if (int error = recordCreation(event, false, &subject)) return error;
+            return -EPROTO;
+        }
         if (WSTOPSIG(status) == SIGTRAP && event == PTRACE_EVENT_CLONE) return queueNativeThread(subject, status);
         if (int error = recordCreation(event, false, &subject)) return error;
         if (WSTOPSIG(status) != SIGTRAP) return -EPROTO;
+        if (event == PTRACE_EVENT_EXIT && exiting && !member) {
+            exiting->leaderStop = status;
+            _nativeRuntimeRunning = false;
+            return 0;
+        }
         if (event == PTRACE_EVENT_EXIT && member && member->verified) {
             if (ptrace(PTRACE_CONT, subject.pid, nullptr, nullptr) < 0) return -errno;
             subject.stopped = false;
@@ -330,7 +358,7 @@ private:
             return 0;
         }
         if (event == PTRACE_EVENT_EXEC) return -ESTALE;
-        if (event != PTRACE_EVENT_STOP) return -EPROTO;
+        if (event != PTRACE_EVENT_STOP || (exiting && !firstStop && !requested)) return -EPROTO;
         _nativeGroupHold = true;
         return stopNativeGroup();
     }
@@ -730,10 +758,14 @@ public:
     }
     // Thread support is selected only after the existing finalized generation.
     int enableNativeThreads(const Generation& held, int expectedImage) {
+        return armNativeThreads(held, expectedImage, false);
+    }
+private:
+    int armNativeThreads(const Generation& held, int expectedImage, bool completingChild) {
         if (!ownerThread()) return -EPERM;
         if (_retired || !_attached) return -EPIPE;
         if (!heldGeneration(held) || _offspring || _rejected || _nativeThreadsEnabled || !_captureIdentity) return -ESTALE;
-        if (_captureIdentity->singleTask || _creator) return -EOPNOTSUPP;
+        if (_captureIdentity->singleTask || (_creator && !completingChild)) return -EOPNOTSUPP;
         if (int error = profileStatus(expectedImage)) return error;
         try { _nativeThreads.reserve(NativeCloneBirth::maxThreads - 1); }
         catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -747,24 +779,36 @@ public:
     }
     // Poll only known kernel-born tasks. A partial group stop remains held;
     // publication and credential use still require the common all-stop check.
-    NativeWorkOutcome serviceNativeThreads(const NativeWorkContext& context) {
+    NativeWorkOutcome serviceNativeGroup(const NativeWorkContext& context, ExitWatch* exiting) {
         if (!ownerThread()) return {-EPERM};
         if (_retired || !_attached) return {-EPIPE};
         if (auto error = context.checkpoint(); !error.succeeded()) return fail(error);
         if (!_nativeThreadsEnabled) return {};
         if (int error = processLifetimeStatus(_parent.fd())) return fail({error});
         int firstError = 0;
-        if (!_held && !_offspring) firstError = pollNativeThread(_child);
+        if (!_held && !_offspring && !(exiting && exiting->leaderStop))
+            firstError = pollNativeThread(_child, nullptr, exiting);
         // A first refusal cannot discard concurrent births on other tracked TIDs.
         for (size_t index = 0; index < _nativeThreads.size(); ++index) {
             auto& thread = _nativeThreads[index];
             if (thread.task.terminal) continue;
-            const int error = pollNativeThread(thread.task, &thread);
+            const int error = pollNativeThread(thread.task, &thread, exiting);
             if (!firstError && error) firstError = error;
         }
         if (firstError) return fail({firstError});
+        // No task can be continued on a pending refusal, during a partial
+        // clone admission, or once the group leader has entered exit.
+        if (exiting && exiting->notification) {
+            if (_nativeGroupHold || exiting->leaderStop) return fail({-EBUSY});
+            if (auto error = context.checkpoint(); !error.succeeded()) return fail(error);
+            auto& task = *exiting->notification;
+            if (ptrace(PTRACE_CONT, task.pid, nullptr, SIGCHLD) < 0) return fail({-errno});
+            task.stopped = false;
+            exiting->notification = nullptr;
+        }
         _nativeThreads.erase(std::remove_if(_nativeThreads.begin(), _nativeThreads.end(),
             [](const NativeThread& thread) { return thread.task.terminal; }), _nativeThreads.end());
+        if (exiting && exiting->leaderStop) return _nativeGroupHold ? fail({-EBUSY}) : NativeWorkOutcome{};
         if (!_nativeGroupHold || !nativeGroupStopped()) return {};
         const auto selected = nativeThreadSelection();
         for (auto& thread : _nativeThreads) if (!thread.verified) {
@@ -782,6 +826,24 @@ public:
             _nativeGroupHold = false;
         }
         return {};
+    }
+    // Keep the leader's EXIT stop until every verified helper has naturally
+    // terminated. The ordinary all-stop profile then checks exactly one task.
+    NativeWorkOutcome waitGroupExit(const NativeWorkContext& budget, int& status) {
+        ExitWatch exiting;
+        for (;;) {
+            if (auto result = serviceNativeGroup(budget, &exiting); !result.succeeded()) return result;
+            if (exiting.leaderStop && _nativeThreads.empty()) {
+                status = exiting.leaderStop;
+                return {};
+            }
+            if (auto result = budget.checkpoint(); !result.succeeded()) return fail(result);
+            (void)poll(nullptr, 0, budget.pollTimeoutMilliseconds());
+        }
+    }
+public:
+    NativeWorkOutcome serviceNativeThreads(const NativeWorkContext& context) {
+        return serviceNativeGroup(context, nullptr);
     }
     // Reacquire a stop for the exact last resumed exec generation. The
     // worker must keep this stop held throughout any later reviewed capture.
@@ -982,10 +1044,16 @@ public:
             _child.killIssued = true;
             _held = _child.stopped = false;
         } else if (mode == ExitMode::Execute) {
-            if (int error = resume(held)) return fail({error});
+            // A transferred command is still single-task at final validation.
+            // Only the terminal execution phase can admit its runtime helpers.
+            if ((_creator || _transferred) && !_nativeThreadsEnabled)
+                if (int error = armNativeThreads(held, image, true)) return fail({error});
+            if (int error = resume(held, budget)) return fail({error});
         } else return fail({-EINVAL});
         int status = 0;
-        if (auto error = nextEvent(budget, status); !error.succeeded()) return fail(error);
+        if (mode == ExitMode::Execute && _nativeThreadsEnabled) {
+            if (auto error = waitGroupExit(budget, status); !error.succeeded()) return fail(error);
+        } else if (auto error = nextEvent(budget, status); !error.succeeded()) return fail(error);
         if (!WIFSTOPPED(status)) {
             if (WIFEXITED(status) || WIFSIGNALED(status)) {
                 _child.terminal = true;
@@ -1015,7 +1083,7 @@ public:
                 (mode == ExitMode::Terminate && (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL)))
             return {-EPROTO};
         if (auto result = budget.checkpoint(); !result.succeeded()) return result;
-        _verifiedExit = mode == ExitMode::Execute && WIFEXITED(status) && !WEXITSTATUS(status);
+        _verifiedExit = mode == ExitMode::Execute && !_attached && WIFEXITED(status) && !WEXITSTATUS(status);
         output = status;
         return {};
     }
@@ -1127,7 +1195,7 @@ private:
         if (int error = processLifetimeStatus(_child.lifetime.fd())) return error;
         return ExecNativeObservers::matchProcessPins(_offspring->lifetime.fd(), pair._childPin.fd(), _offspring->pid);
     }
-    int forkImageDirectory(int expectedImage, int childPin, FD& child) const try {
+    int forkImageDirectory(int expectedImage, int childPin, FD& child, pid_t* pidInCreator = nullptr) const try {
         if (!_child.stopped || !_offspring || !_offspring->stopped) return -EBUSY;
         constexpr size_t capacity = NativeProcessIdentity::statusCapacity;
         std::unique_ptr<char[]> buffer(new char[capacity]);
@@ -1141,6 +1209,18 @@ private:
             FD selected(openat(creator.fd(), entry, O_RDONLY | O_CLOEXEC));
             if (selected.fd() < 0) return -errno;
             if (int error = NativeProcessIdentity::matchNamespace(child.fd(), entry, selected.fd())) return error;
+        }
+        if (pidInCreator) {
+            // Both tasks share a pinned PID namespace. The innermost entry
+            // is the child's PID as reported to its real parent in SIGCHLD.
+            std::string_view record, ids;
+            std::vector<uint64_t> chain;
+            if (int error = NativeProc::readRecord("status", buffer.get(), capacity, record, child.fd())) return error;
+            if (ExecNativeObservers::fieldText(record, "NSpid:", ids) ||
+                    NativeProcessIdentity::statusNumbers(ids, chain, 10) || chain.empty() ||
+                    chain.front() != static_cast<uint64_t>(_offspring->pid) || chain.back() <= 1 ||
+                    chain.back() > std::numeric_limits<pid_t>::max()) return -ESTALE;
+            *pidInCreator = static_cast<pid_t>(chain.back());
         }
         return ExecNativeObservers::matchProcessPins(_offspring->lifetime.fd(), childPin, _offspring->pid);
     } catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -1310,7 +1390,8 @@ public:
         std::unique_ptr<NativeExecGenerationObserver> candidate(new NativeExecGenerationObserver(
             FD(), _offspring->pid, std::move(parent), std::move(identity)));
         FD directory;
-        if (int error = forkImageDirectory(image.fd(), pair._childPin.fd(), directory)) return fail({error});
+        if (int error = forkImageDirectory(image.fd(), pair._childPin.fd(), directory, &candidate->_pidInCreator))
+            return fail({error});
         if (int error = validateExportedFork(creatorHold, pair)) return fail({error});
         if (auto error = context.checkpoint(); !error.succeeded()) return fail(error);
         if (auto result = publishHold(renewedCreator, _child.stopStatus); !result.succeeded()) return result;

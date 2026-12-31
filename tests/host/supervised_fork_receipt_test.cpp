@@ -12,16 +12,29 @@ using Receipt = SupervisedForkReplyReceipt;
 // production transport code or introducing a second runtime observer.
 static SupervisedForkLease* cancelInSend = nullptr;
 static bool cancelAfterSend = false, cancellationObserved = false;
+static const SupervisedForkFinalization* commitmentInSend = nullptr;
+static int receiptPeerInSend = -1;
+static bool receiptObservedInSend = false;
 extern "C" ssize_t __real_send(int, const void*, size_t, int);
 extern "C" ssize_t __wrap_send(int fd, const void* bytes, size_t size, int flags) {
     auto cancel = [] {
         cancelInSend->cancel();
         assert(cancelInSend->installed() && !cancelInSend->finalized());
+        if (commitmentInSend) assert(commitmentInSend->committed());
         cancellationObserved = true;
     };
     if (cancelInSend && !cancelAfterSend) cancel();
     const auto sent = __real_send(fd, bytes, size, flags);
-    if (cancelInSend && cancelAfterSend) cancel();
+    if (cancelInSend && cancelAfterSend) {
+        cancel();
+        if (receiptPeerInSend >= 0 && sent == static_cast<ssize_t>(sizeof(Wire::Frame))) {
+            Wire::Frame observed{};
+            assert(recv(receiptPeerInSend, &observed, sizeof(observed), MSG_DONTWAIT) == sizeof(observed));
+            assert(le32toh(observed.format) == static_cast<uint32_t>(Wire::Phase::Finalized));
+            assert(commitmentInSend && commitmentInSend->committed() && !cancelInSend->finalized());
+            receiptObservedInSend = true;
+        }
+    }
     return sent;
 }
 namespace DarlingServer {
@@ -93,12 +106,16 @@ int main() {
         Fixture fixture;
         ReplyPeer parent, child;
         MessageQueue first, second;
+        auto finalization = fixture.lease->finalization();
+        assert(!finalization->committed());
         auto parentMessage = parent.message(fixture.receipt(Receipt::Role::ParentReady));
         auto childMessage = child.message(fixture.receipt(Receipt::Role::Checkin));
         first.push(std::move(parentMessage)); second.push(std::move(childMessage));
         fixture.empty(); // Queuing/defer alone never produces Finalized.
         assert(first.sendMany(parent.sender.fd())); parent.received(); fixture.empty();
         assert(second.sendMany(child.sender.fd())); child.received(); fixture.finalized();
+        fixture.lease.reset();
+        assert(finalization->committed()); // Read-only provenance retains no lease rights.
     }
     {
         Fixture fixture;
@@ -143,18 +160,25 @@ int main() {
     for (bool after : {false, true}) {
         Fixture fixture;
         auto parent = fixture.receipt(Receipt::Role::ParentReady), child = fixture.receipt(Receipt::Role::Checkin);
+        auto finalization = fixture.lease->finalization();
         cancelInSend = fixture.lease.get(); cancelAfterSend = after; cancellationObserved = false;
+        commitmentInSend = finalization.get(); receiptObservedInSend = false;
+        receiptPeerInSend = after ? fixture.peer.fd() : -1;
         parent->sent(); child->sent();
-        cancelInSend = nullptr;
-        assert(cancellationObserved); fixture.finalized();
+        cancelInSend = nullptr; commitmentInSend = nullptr; receiptPeerInSend = -1;
+        assert(cancellationObserved && finalization->committed());
+        if (after) { assert(receiptObservedInSend && fixture.lease->finalized()); fixture.empty(); }
+        else fixture.finalized();
     }
     {
         Fixture fixture;
         auto parent = fixture.receipt(Receipt::Role::ParentReady), child = fixture.receipt(Receipt::Role::Checkin);
         fixture.peer = FD();
+        auto finalization = fixture.lease->finalization();
         cancelInSend = fixture.lease.get(); cancelAfterSend = true; cancellationObserved = false;
-        parent->sent(); child->sent(); cancelInSend = nullptr;
-        assert(cancellationObserved && SupervisedForkReceiptFixture::cancelled(fixture.lease));
+        commitmentInSend = finalization.get();
+        parent->sent(); child->sent(); cancelInSend = nullptr; commitmentInSend = nullptr;
+        assert(cancellationObserved && !finalization->committed() && SupervisedForkReceiptFixture::cancelled(fixture.lease));
     }
     {
         Fixture fixture;
@@ -173,9 +197,10 @@ int main() {
         Fixture fixture;
         // Retaining only the transport outcome never keeps lease rights alive.
         auto outcome = SupervisedForkReceiptFixture::outcome(fixture.lease);
+        auto finalization = fixture.lease->finalization();
         fixture.lease.reset();
         char byte; assert(recv(fixture.peer.fd(),&byte,1,MSG_DONTWAIT)==0);
-        assert(outcome.use_count() == 1);
+        assert(!finalization->committed() && outcome.use_count() == 2);
     }
     {
         Fixture fixture;

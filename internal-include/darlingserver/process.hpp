@@ -73,6 +73,7 @@ namespace DarlingServer {
 	class NativeForkBirth;
 	class ReplacementImageMemoryCapture;
 	class SupervisedForkLease;
+	class SupervisedForkFinalization;
 	class SupervisorStandardObservation;
 	class ExecStandardPlan;
 	class RetainedImageMemoryFixture;
@@ -360,10 +361,19 @@ namespace DarlingServer {
 			std::shared_ptr<const SupervisorStandardObservation> supervisor;
 			std::shared_ptr<FD> lifetime;
 		};
+		// One authenticated native birth, observed without retaining its
+		// parent's Process, image, reservation or supervisor channel owners.
+		struct SupervisedForkOrigin {
+			std::shared_ptr<const SupervisedForkFinalization> finalization;
+			uint64_t childIdentity = 0;
+		};
+		std::shared_ptr<const SupervisedForkOrigin> _supervisedForkOrigin;
 		struct PreparedExec {
 			std::shared_ptr<const Filesystem::ReadableObject> image;
 			std::shared_ptr<const Filesystem::ExecutableImage> executable;
 			std::shared_ptr<Filesystem::ProcessState> session;
+			std::shared_ptr<const SupervisedForkOrigin> inheritedFork;
+			std::string canonicalExecutablePath;
 			std::weak_ptr<Thread> thread;
 			Filesystem::OperationCredentials credentials{};
 			uint64_t threadIdentity = 0, execSequence = 0, imageSequence = 0;
@@ -413,6 +423,7 @@ namespace DarlingServer {
 				_forkCheckinState == ForkCheckinState::Complete;
 		}
 		int _selectedExecAdmissionStatusLocked() const;
+		int _inheritedExecSourceStatusLocked(const PreparedExec& selected) const;
 		int _execPreparationStatusLocked(ExecAttemptID attempt) const;
 		int _execCompletionStatusLocked(ExecAttemptID attempt) const;
 		int _selectedExecStartupStatusLocked(const PreparedExec& selected) const;

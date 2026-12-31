@@ -79,6 +79,7 @@ int DarlingServer::Process::_execStartupStatusLocked(const std::shared_ptr<Threa
 	if (!selected || selected->attempt != attempt || selected->session != _developmentFilesystem ||
 		!selected->image || !selected->executable || selected->executable->source() != selected->image ||
 		!selected->credentialPlan) return -ESTALE;
+	if (int error = _inheritedExecSourceStatusLocked(*selected)) return error;
 	if (!_filesystemThreadMatchesLocked(thread, selected->threadIdentity) ||
 		selected->thread.owner_before(thread) || thread.owner_before(selected->thread)) return -ESRCH;
 #ifdef DSERVER_OBSERVED_RESTRICTED_PREPARATION
