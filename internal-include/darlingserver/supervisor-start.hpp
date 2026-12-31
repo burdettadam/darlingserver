@@ -17,7 +17,8 @@ class StartWatch final {
 	bool dispatched = false;
 	// The restricted policy is noninteractive. Only the existing start
 	// action may authenticate or advance an intent into dispatch.
-	bool checkingRestriction = false;
+	enum class Check { Start, Restriction, RestrictedStart };
+	Check check = Check::Start;
 	const SupervisorPolicy::Interaction interaction;
 	bool interactive() const { return interaction == SupervisorPolicy::Interaction::UserRequested; }
 	FD listener;
@@ -29,9 +30,9 @@ class StartWatch final {
 
 	void finish() {
 		watch.reset();
-		const bool cancelCheck = !checkingRestriction && interactive() && pending && bus &&
+		const bool cancelCheck = check != Check::Restriction && interactive() && pending && bus &&
 			(!reply || sd_bus_message_get_errno(reply.get()));
-		checkingRestriction = false;
+		check = Check::Start;
 		pending = sd_bus_slot_unref(pending);
 		reply.reset();
 		if (cancelCheck) {
@@ -77,14 +78,14 @@ class StartWatch final {
 				sd_bus_message_exit_container(message) >= 0 &&
 				watch.live(selected->launcherUid, selected->launcherGid)) {
 			if (!allowed) {
-				const char refusal = challenge && !checkingRestriction ? Request::startChallenge : Request::startDenied;
+				const char refusal = challenge && check != Check::Restriction ? Request::startChallenge : Request::startDenied;
 				(void)send(intent.request().channel(), &refusal, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
-			} else if (!challenge && checkingRestriction) {
+			} else if (!challenge && check == Check::Restriction) {
 				// Keep the same intent, requester pidfd, bus and deadline. A
 				// separate affirmative start reply is still mandatory.
 				pending = sd_bus_slot_unref(pending);
 				reply.reset();
-				checkingRestriction = false;
+				check = Check::RestrictedStart;
 				if (submitStart() >= 0) return false;
 			} else if (!challenge) {
 				auto origin = intent.request().retainedAt();
@@ -94,7 +95,21 @@ class StartWatch final {
 					origin = NativeWorkContext::Clock::now();
 					intent.deadline = origin + SupervisorTransport::timeout;
 				}
-				prepared = intent.beginAuthorized(origin + SupervisorPolicy::window) == 0;
+				ExternalSupervisor::Preparation restricted;
+				if (check == Check::RestrictedStart) {
+					const auto* installed = intent.installation();
+					if (!installed || !installed->privateCommand || !interactive()) {
+						finish();
+						return false;
+					}
+					restricted.reset(new (std::nothrow) ExternalSupervisor::RestrictedPreparation(
+						intent.request(), *installed));
+					if (!restricted) {
+						finish();
+						return false;
+					}
+				}
+				prepared = intent.beginAuthorized(origin + SupervisorPolicy::window, std::move(restricted)) == 0;
 			}
 		}
 		finish();
@@ -111,8 +126,8 @@ class StartWatch final {
 				sd_bus_attach_event(self.bus, sd_event_source_get_event(self.incoming), 0) < 0)
 			return -EIO;
 		const auto* installed = self.intent.installation();
-		self.checkingRestriction = installed && installed->privateCommand.has_value();
-		if (self.checkingRestriction) {
+		if (installed && installed->privateCommand) {
+			self.check = Check::Restriction;
 			if (!self.interactive()) return -EPERM;
 			const auto timeout = std::chrono::duration_cast<std::chrono::microseconds>(SupervisorPolicy::window);
 			if (sd_bus_set_method_call_timeout(self.bus, timeout.count()) < 0 ||

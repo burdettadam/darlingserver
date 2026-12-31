@@ -138,6 +138,17 @@ int main(int argc, char** argv) {
 			check(lifetime.retain(accepted.fd(), peer, Lifetime::Check::OrdinaryIds) == -EBUSY);
 			return lifetime;
 		};
+		{
+			// Same native process and credentials, distinct start requests.
+			FD first, second;
+			auto original = request(first);
+			auto retained = original;
+			auto other = request(second);
+			check(original.sameRequest(retained) && !original.sameRequest(other));
+			original = {};
+			check(!original.sameRequest(retained) && !original.sameRequest(Lifetime{}));
+			check(!retained.status() && !other.status());
+		}
 		FD client;
 		auto issue = [&] {
 			FD next;

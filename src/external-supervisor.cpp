@@ -120,6 +120,10 @@ int ExternalSupervisor::prepareMemoryLaunch(std::optional<MemoryLaunch>& launch)
 int ExternalSupervisor::memorySourceStatus() const {
 	if (!_memoryLaunch) return -EOPNOTSUPP;
 	if (_memoryLaunchStatus) return _memoryLaunchStatus;
+	if (_memoryLaunch->restricted) {
+		if (int error = _memoryLaunch->restricted->status(_expected.manifest, _memoryLaunch->commandLine,
+				_launcher.uid, _launcher.gid)) return error;
+	}
 #ifdef DSERVER_OBSERVED_APPARMOR
 	if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision, _memoryLaunch->scopeChanges)) return error;
 #endif
@@ -495,9 +499,9 @@ int ExternalSupervisor::LaunchAuthority::StartIntent::begin() {
 	return beginAuthorized(Clock::time_point::max());
 }
 
-int ExternalSupervisor::LaunchAuthority::StartIntent::beginAuthorized(Clock::time_point dispatchLimit) {
+int ExternalSupervisor::LaunchAuthority::StartIntent::beginAuthorized(Clock::time_point dispatchLimit, Preparation restricted) {
 	if (retained.channel() < 0) return -ENODATA;
-	return owner.prepareInputs(std::move(retained), deadline, dispatchLimit);
+	return owner.prepareInputs(std::move(retained), deadline, dispatchLimit, std::move(restricted));
 }
 
 int ExternalSupervisor::LaunchAuthority::begin(Request requester, Clock::time_point limit) {
@@ -511,10 +515,14 @@ int ExternalSupervisor::LaunchAuthority::begin(Request requester, Clock::time_po
 }
 
 int ExternalSupervisor::LaunchAuthority::prepareInputs(Request requester, Clock::time_point enrollmentDeadline,
-	Clock::time_point dispatchLimit) {
+	Clock::time_point dispatchLimit, Preparation restricted) {
 	const auto deadline = std::min(enrollmentDeadline, dispatchLimit);
 	if (int error = checkRequest(requester, deadline)) return error;
+	if (bool(restricted) != _selection->privateCommand.has_value()) return -EPERM;
+	if (restricted && (!restricted->matches(requester) || !_selection->deliverInitialImage || !_selection->initialImage ||
+			!(restricted->command == *_selection->privateCommand))) return -ESTALE;
 	Attempt inputs;
+	inputs.restricted = std::move(restricted);
 	inputs.deadline = deadline;
 	inputs.enrollmentDeadline = enrollmentDeadline;
 	if (int result = copyLaunchDescriptor(_selection->caller, inputs.callerImage)) return result;
@@ -594,13 +602,13 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	};
 	if (int error = link(serverReport, serverInput)) return error;
 	if (int error = link(childReport, childInput)) return error;
+	if (bool(_attempt->restricted) != _selection->privateCommand.has_value()) return -EPERM;
 	auto& image = *_attempt->verifiedInitialImage;
 	const int flags = fcntl(_attempt->callerImage.fd(), F_GETFL);
 	if (flags < 0) return -errno;
 	if (!(flags & O_PATH)) return -EINVAL;
 	std::optional<MemoryLaunch> candidate(MemoryLaunch{std::move(identity),
 		std::move(image), validate, escrowStandardPlans, _selection->deliverInitialImage});
-	candidate->privateCommand = _selection->privateCommand;
 	candidate->commandLine = _selection->commandLine;
 	if (candidate->deliverInitialImage && (!escrowStandardPlans || !_selection->writer)) {
 		image = std::move(candidate->verifiedInitialImage);
@@ -612,13 +620,14 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	}
 #ifdef DSERVER_OBSERVED_APPARMOR
 	if (int error = ObservedAppArmor::pinPolicy(candidate->policyRevision, candidate->scopeChanges,
-			candidate->privateCommand.has_value())) {
+			bool(_attempt->restricted))) {
 		image = std::move(candidate->verifiedInitialImage);
 		return error;
 	}
 #endif
 	_attempt->serverReport = std::move(serverInput);
 	_attempt->childReport = std::move(childInput);
+	candidate->restricted = std::move(_attempt->restricted);
 	_attempt->memory = std::move(candidate);
 	_attempt->verifiedInitialImage.reset();
 
@@ -1218,6 +1227,8 @@ int receiveRequest(int channel, const ucred& launcher, const Protocol::Binding& 
 }
 
 int ExternalSupervisor::retire(int error) {
+	// Release the request pins but keep the command classified as restricted.
+	if (_memoryLaunch && _memoryLaunch->restricted) _memoryLaunch->restricted->retire();
 	_detached.reset();
 	_releaseControl = {};
 	_releaseRequester = {};
@@ -1314,7 +1325,7 @@ int ExternalSupervisor::waitLoaderExec(NativeExecGenerationObserver& observer,
 	if (int error = holdLoader(observer, nullptr, image, context)) return error;
 	auto refuse = [&](int error) { observer.beginRetirement(); return retire(error); };
 	if (!_initialIdentity) {
-		if (_memoryLaunch->privateCommand && (stdio != LaunchStdio::Detached || !_memoryLaunch->commandLine))
+		if (_memoryLaunch->restricted && (stdio != LaunchStdio::Detached || !_memoryLaunch->commandLine))
 			return refuse(-EPERM);
 		if (_memoryLaunch->commandLine) {
 			if (int error = matchStartupCommand(_expected.nativeProcess, selectedImageRoot(_memoryLaunch),
@@ -1537,12 +1548,12 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 			return refuse(error);
 		authority._completion = held;
 		const bool installedRepair = !preserve && _memoryLaunch->deliverInitialImage;
-		if (installedRepair != _memoryLaunch->privateCommand.has_value()) return refuse(-ESTALE);
+		if (installedRepair != bool(_memoryLaunch->restricted)) return refuse(-ESTALE);
 		auto acknowledge = [&](bool published) -> int {
 			SupervisorIssuedStandards::CredentialReply credentials{};
 			if (installedRepair) {
 				const auto& identity = _memoryLaunch->identity;
-				if (int error = SupervisorIssuedStandards::credentialReply(admit, *_memoryLaunch->privateCommand,
+				if (int error = SupervisorIssuedStandards::credentialReply(admit, _memoryLaunch->restricted->command,
 						identity.uid, identity.gid, published, credentials)) return error;
 			}
 			return sendReply(channel, budget, [&]() -> int {
@@ -1607,7 +1618,7 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 		// never repeat the exchange, even on a transient transport error.
 		if (int error = awaitInput(_replacement.fd(), budget, [] { return 0; })) return refuse(error);
 		const bool hold = _memoryLaunch->deliverInitialImage;
-		const bool issue = _memoryLaunch->privateCommand.has_value();
+		const bool issue = bool(_memoryLaunch->restricted);
 		if (issue && (!hold || !_detached || completion != OrdinaryCompletion::SuccessfulExit))
 			return refuse(-EOPNOTSUPP);
 #ifndef DSERVER_OBSERVED_APPARMOR
@@ -1715,7 +1726,7 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 		// Only a premature readiness notification leaves the session retryable.
 		// After consuming Admit, even a timeout waiting for Confirm retires it.
 		const int channel = _replacement.fd();
-		const auto* command = _memoryLaunch && _memoryLaunch->privateCommand ? &*_memoryLaunch->privateCommand : nullptr;
+		const auto* command = _memoryLaunch && _memoryLaunch->restricted ? &_memoryLaunch->restricted->command : nullptr;
 		if (command && (!issueStreams || !_detached || !heldConfirmation)) return refuse(-EPERM);
 		if (int error = receiveRequest(channel, _launcher, admit, issueStreams, command))
 			return wouldRetry(error) ? error : refuse(error);

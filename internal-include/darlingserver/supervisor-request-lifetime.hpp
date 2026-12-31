@@ -73,6 +73,9 @@ public:
 		return pins ? pins->retained : NativeWorkContext::Clock::time_point{};
 	}
 
+	// Compare retained ownership, never recycled descriptor or PID numbers.
+	bool sameRequest(const RequestLifetime& other) const noexcept { return pins && pins == other.pins; }
+
 	int channel() const noexcept { return pins ? pins->channel.fd() : -1; }
 	int process() const noexcept { return pins ? pins->peer.fd() : -1; }
 

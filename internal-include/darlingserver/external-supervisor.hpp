@@ -37,6 +37,34 @@ struct SupervisorDescendants {
 class ExternalSupervisor final {
 public:
 	struct LaunchCaller { pid_t pid; FD lifetime, image; };
+	// Only the event owner can issue this after both policy replies.
+	// One attempt owns it through the held exchange. It is never serialized
+	// or accepted from the launcher, and is not guest activation authority.
+	class RestrictedPreparation final {
+		friend class SupervisorEvent::StartWatch;
+		SupervisorTransport::RequestLifetime requester;
+		const decltype(SupervisorEnrollment::manifest) manifest;
+		const char* const invocation;
+		RestrictedPreparation(const SupervisorTransport::RequestLifetime& request,
+				const SupervisorSelection& installed) noexcept :
+			requester(request), manifest(installed.selection.generation.manifestDigest),
+			invocation(installed.commandLine), command(*installed.privateCommand) {}
+	public:
+		const SupervisorStandardProtocol::Command command;
+		RestrictedPreparation(const RestrictedPreparation&) = delete;
+		RestrictedPreparation& operator=(const RestrictedPreparation&) = delete;
+
+		bool matches(const SupervisorTransport::RequestLifetime& other) const noexcept {
+			return requester.sameRequest(other);
+		}
+		void retire() noexcept { requester = {}; }
+
+		int status(const decltype(manifest)& generation, const char* line, uid_t uid, gid_t gid) const noexcept {
+			if (!invocation || invocation != line || manifest != generation) return -ESTALE;
+			return requester.acceptedOrdinary(uid, gid) ? 0 : -ECANCELED;
+		}
+	};
+	using Preparation = std::unique_ptr<RestrictedPreparation>;
 	struct MemoryLaunch {
 		NativeExecGenerationObserver::CaptureIdentity identity;
 		FD verifiedInitialImage;
@@ -51,7 +79,7 @@ public:
 		bool deliverInitialImage = false;
 		// The gated child closes its inherited copy with the attempt.
 		FD policyRevision{}, scopeChanges{};
-		std::optional<SupervisorStandardProtocol::Command> privateCommand{};
+		Preparation restricted{};
 		const char* commandLine = nullptr; // Static selection retained across both loader execs.
 	};
 	// Only process lifetimes are learned after launch. This is a native
@@ -72,6 +100,7 @@ public:
 			std::optional<FD> verifiedInitialImage;
 			SupervisorTransport::RequestLifetime requester;
 			std::optional<MemoryLaunch> memory;
+			Preparation restricted;
 			std::optional<LaunchCaller> caller;
 			std::optional<ProcessPins> processes;
 			std::optional<StartupWriterPin> writer;
@@ -92,7 +121,8 @@ public:
 		using Request = SupervisorTransport::RequestLifetime;
 		using Clock = NativeWorkContext::Clock;
 		int checkRequest(const Request& requester, Clock::time_point deadline) const;
-		int prepareInputs(Request requester, Clock::time_point deadline, Clock::time_point dispatchLimit = Clock::time_point::max());
+		int prepareInputs(Request requester, Clock::time_point deadline,
+			Clock::time_point dispatchLimit = Clock::time_point::max(), Preparation restricted = {});
 	public:
 		LaunchAuthority(FD listener, std::unique_ptr<const SupervisorSelection> selection)
 			: _selection(std::move(selection)), _listener(std::move(listener)) {}
@@ -149,7 +179,7 @@ public:
 			const SupervisorSelection* installation() const noexcept { return owner._selection.get(); }
 			// Only the live policy reply for this retained intent can start
 			// an installed observed launch. No caller-supplied authorization bit.
-			int beginAuthorized(Clock::time_point dispatchLimit);
+			int beginAuthorized(Clock::time_point dispatchLimit, Preparation restricted = {});
 			int receiveMarker(const Request& requester, Clock::time_point limit, char marker);
 		public:
 			explicit StartIntent(LaunchAuthority& authority) : owner(authority) {}
