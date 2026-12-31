@@ -749,7 +749,7 @@ static int checkReadinessSocket(int readiness) {
 	return 0;
 }
 
-#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+#ifdef DSERVER_OBSERVED_APPARMOR
 int StartupBirthReport::armStartupFork(pid_t& tracer, FD& lifetime) const {
 	if (tracer || lifetime) return -EBUSY;
 	if (getuid() || geteuid() || getgid() || getegid()) return -EPERM;
@@ -812,7 +812,7 @@ int StartupComposefsChild::cloneInit(int readiness, NativeChild::Birth birth, co
 	if (int error = checkReadinessSocket(readiness)) return error;
 	FD tracerPin;
 	pid_t tracer = 0;
-#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+#ifdef DSERVER_OBSERVED_APPARMOR
 	if (birth == NativeChild::Birth::Observed) {
 		if (!report) return -ENODATA;
 		if (int error = report->armStartupFork(tracer, tracerPin)) return error;

@@ -1812,11 +1812,11 @@ int main(int argc, char** argv) {
 	DarlingServer::StartupComposefsChild protectedStartupChild;
 	if (protectedStartup) {
 		if (DarlingServer::InstalledWritable::observed && protectStartupMemory()) exit(EX_OSERR);
-#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+		// The installed AppArmor supervisor must own namespace init from birth,
+		// before any executable or credential decision can be made.
+#ifdef DSERVER_OBSERVED_APPARMOR
 		launchdGlobalPID = protectedStartupChild.cloneInit(childWaitFDs[1],
 			DarlingServer::NativeChild::Birth::Observed, &birth);
-#elif defined(DSERVER_OBSERVED_APPARMOR)
-		launchdGlobalPID = protectedStartupChild.cloneInit(childWaitFDs[1], DarlingServer::NativeChild::Birth::Observed);
 #else
 		launchdGlobalPID = protectedStartupChild.cloneInit(childWaitFDs[1]);
 #endif

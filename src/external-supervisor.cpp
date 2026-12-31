@@ -169,7 +169,7 @@ int ExternalSupervisor::prepareMemoryObserver(std::unique_ptr<NativeExecGenerati
 	if (!_memoryLaunch) return -EOPNOTSUPP;
 	if (!_spent || _initial.fd() < 0 || _replacement.fd() < 0) return -ENOTCONN;
 	if (output && !_memoryLaunch->birthSession) return -EBUSY;
-#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+#ifdef DSERVER_OBSERVED_APPARMOR
 	if (_memoryLaunch->deliverInitialImage && !_memoryLaunch->birthSession) return retire(-EPERM);
 #endif
 	if (_memoryObserverSession || _initialIdentity || _nativeMemoryEvent) return -EALREADY;
@@ -933,7 +933,7 @@ int ExternalSupervisor::LaunchAuthority::bindReported(pid_t& launcher, pid_t& ch
 	};
 	// A partial transfer cannot be retried or combined with another launch.
 	int error = receive(serverInput.fd(), caller.pid, caller.lifetime.fd(), pins.launcher, pins.launcherPin);
-#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+#ifdef DSERVER_OBSERVED_APPARMOR
 	// At this point only the authenticated CLI has reported a server. The
 	// server must still be at its private gate, before cloning namespace init.
 	if (!error && record.memory->deliverInitialImage) {

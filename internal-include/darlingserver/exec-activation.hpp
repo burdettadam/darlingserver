@@ -51,6 +51,13 @@ public:
 		if (!_gate || !owns(*_gate)) std::terminate();
 		_gate->_state.store(State::Committed);
 	}
+	// A terminal publication has no successor callbacks. Keep both
+	// domains closed on every exit, including a lost publication reply.
+	void committedTerminal() noexcept {
+		committed();
+		_image.seal();
+		_attempt.seal();
+	}
 	void release() noexcept {
 		if (!_gate) return;
 		_attempt.release();

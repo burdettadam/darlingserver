@@ -193,17 +193,22 @@ public:
 		bool holds(const std::shared_ptr<const BlockingCancellationDomain>& domain) const noexcept {
 			return _owner && _owner == domain && !_owner.owner_before(domain) && !domain.owner_before(_owner);
 		}
-		void release() noexcept {
+		void release() noexcept { finish(0); }
+		// Retire a stopped generation without an idle window in which
+		// another callback or descendant could acquire a reservation.
+		void seal() noexcept { finish(_sealedBit); }
+	private:
+		void finish(uint64_t next) noexcept {
 			if (!_owner) return;
 			uint64_t paused = _pausedBit;
-			if (!_owner->_activity.compare_exchange_strong(paused, 0,
+			if (!_owner->_activity.compare_exchange_strong(paused, next,
 				std::memory_order_acq_rel, std::memory_order_acquire)) std::terminate();
 			_owner.reset();
 		}
 	};
 
 	bool trySealIdle() const noexcept {
-		// The sole transition to a permanent local seal shares the admission
+		// The idle-to-sealed transition shares the admission
 		// atomic. Observing zero alone never prevents another enrollment.
 		uint64_t expected = 0;
 		return _activity.compare_exchange_strong(expected, _sealedBit,

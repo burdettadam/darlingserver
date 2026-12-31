@@ -357,7 +357,28 @@ static void publicationExclusion() {
 	REQUIRE(p._blockingImageLifetime->tryEnroll() == BlockingWorkAdmission::Accepted);
 	p._blockingImageLifetime->finishEnrolled();
 }
+static void terminalRetirement() {
+	struct Owner { ExecActivation::Gate gate{true}; };
+	auto owner = std::make_shared<Owner>();
+	auto image = std::make_shared<BlockingCancellationDomain>();
+	auto attempt = std::make_shared<BlockingCancellationDomain>();
+	auto child = std::make_shared<BlockingCancellationDomain>(image);
+	{
+		ExecActivation activation;
+		REQUIRE(activation.begin(owner, image, attempt) == 0);
+		REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Busy);
+		activation.committedTerminal();
+		REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Sealed);
+		REQUIRE(attempt->tryEnroll() == BlockingWorkAdmission::Sealed);
+	}
+	REQUIRE(image->tryEnroll() == BlockingWorkAdmission::Sealed);
+	REQUIRE(attempt->tryEnroll() == BlockingWorkAdmission::Sealed);
+	ExecActivation retry;
+	REQUIRE(retry.begin(owner, image, attempt) == -ESTALE);
+}
+
 int main() {
+	terminalRetirement();
 	concurrentEnrollment();
 	publicationExclusion();
 	sessionlessSources();

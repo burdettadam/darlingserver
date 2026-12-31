@@ -205,6 +205,12 @@ public:
 			// mutation publication must finish even if the final ACK is lost.
 			return _held ? _held->status() : 0;
 		}, [&] {
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+			if (_supervisor && _held && _held->credentials &&
+					le32toh(_held->credentials->stop.format) == SupervisorIssuedStandards::terminalHold)
+				_activation.committedTerminal();
+			else
+#endif
 			if (_supervisor) _activation.committed();
 			retire();
 		});
