@@ -60,8 +60,8 @@ inline int credentials(std::string_view remaining, uint64_t uid, uint64_t gid, c
 	return std::all_of(found.begin(), found.end(), [](bool value) { return value; }) ? 0 : -EPROTO;
 }
 
-inline int matchUserNamespace(int processDirectory, int selectedNamespace) {
-	FD current(openat(processDirectory, "ns/user", O_RDONLY | O_CLOEXEC));
+inline int matchNamespace(int processDirectory, const char* entry, int selectedNamespace) {
+	FD current(openat(processDirectory, entry, O_RDONLY | O_CLOEXEC));
 	if (current.fd() < 0) return -errno;
 	struct stat actual{}, expected{};
 	struct statfs actualFs{}, expectedFs{};
@@ -69,5 +69,9 @@ inline int matchUserNamespace(int processDirectory, int selectedNamespace) {
 		fstatfs(current.fd(), &actualFs) || fstatfs(selectedNamespace, &expectedFs)) return -errno;
 	return actualFs.f_type == NSFS_MAGIC && expectedFs.f_type == NSFS_MAGIC &&
 		actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino ? 0 : -ESTALE;
+}
+
+inline int matchUserNamespace(int processDirectory, int selectedNamespace) {
+	return matchNamespace(processDirectory, "ns/user", selectedNamespace);
 }
 }

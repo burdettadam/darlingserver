@@ -1423,6 +1423,31 @@ int ExternalSupervisor::resumeLoader(NativeExecGenerationObserver& observer,
 static int checkHeldRoots(int task) {
 	FD root(openat(task, "root", O_PATH | O_DIRECTORY | O_CLOEXEC));
 	if (!root) return -errno;
+#ifdef DSERVER_QUALIFY_EXEC_DECISION
+	// The observed service has a private network. The stopped process
+	// must share it, and cannot be in the VM manager's network namespace.
+	FD network(open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC));
+	if (!network) return -errno;
+	if (int error = NativeProcessIdentity::matchNamespace(task, "ns/net", network.fd())) return error;
+	struct stat manager{}, service{};
+	if (stat("/proc/1/ns/net", &manager) || fstat(network.fd(), &service)) return -errno;
+	if (manager.st_dev == service.st_dev && manager.st_ino == service.st_ino) return -EPERM;
+
+	struct statvfs system{};
+	if (fstatvfs(root.fd(), &system)) return -errno;
+	if (!(system.f_flag & ST_RDONLY)) return -EPERM;
+	for (const char* path : {"var/lib", "ownership", "var/lib/darling"}) {
+		const int fd = NativePath::beneath(root.fd(), path, O_PATH | O_DIRECTORY, false);
+		if (fd < 0) return fd;
+		FD state(fd);
+		struct stat info{};
+		struct statvfs volume{};
+		if (fstat(fd, &info) || fstatvfs(fd, &volume)) return -errno;
+		if (info.st_uid || (info.st_mode & 0022) ||
+				(volume.f_flag & (ST_NOSUID | ST_NODEV)) != (ST_NOSUID | ST_NODEV)) return -EPERM;
+		if (!strcmp(path, "var/lib/darling") && !(volume.f_flag & ST_RDONLY)) return -EPERM;
+	}
+#endif
 	for (const char* name : {"usr", "etc", "home", "root", "run/user"}) {
 		const int fd = NativePath::beneath(root.fd(), name, O_PATH | O_DIRECTORY, false);
 		if (fd < 0) return fd;

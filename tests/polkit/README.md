@@ -437,3 +437,13 @@ before prefix or bootstrap creation. In another snapshot add the execution
 action with identical subject, selection, command and image constraints.
 Run held-credentials.sh with interactive start approval. Status 76 requires
 consumption at verified publication. This build never acknowledges release.
+
+For the execution decision use isolated-exec.service as the disposable
+VM unit. Use snapshot disks with no host shares or network adapter. Before
+starting the service, bind /var/lib and /ownership onto themselves recursively
+in the VM and remount those binds nosuid,nodev. Keep the selected volume
+at /var/lib/darling read-only,nosuid,nodev. This fixture has only the selected
+volume, dbus, polkit-1 and darling-owner under /var/lib. Keep the state
+directory on its parent's mount for the protected openat2 lookup.
+The supervisor requires a private network distinct from PID 1, a read-only
+system root and the state mount flags at the loader and credential stops.

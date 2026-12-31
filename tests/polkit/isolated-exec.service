@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Disposable VM only. Never install as a production service.
+[Unit]
+Description=Darling isolated credential qualification
+[Service]
+Type=notify
+RemainAfterExit=yes
+RuntimeDirectory=darling
+RuntimeDirectoryMode=0755
+KillMode=control-group
+LimitNOFILE=65536
+UMask=0077
+AppArmorProfile=darling-qual-supervisor
+ExecStart=/usr/libexec/darling-exec-supervisor --observe-exit ordinary
+NoNewPrivileges=yes
+SupplementaryGroups=darling
+LoadCredential=selection.json:/var/lib/darling/composefs/selection.json
+PrivateTmp=yes
+PrivateMounts=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib /ownership
+ReadOnlyPaths=/var/lib/darling /var/lib/dbus /var/lib/polkit-1
+BindReadOnlyPaths=/usr /etc
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+InaccessiblePaths=/run/user
+LockPersonality=yes
+StandardError=null
