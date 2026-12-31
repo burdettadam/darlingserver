@@ -74,6 +74,7 @@ struct Process {
 	mutable std::shared_mutex _rwlock;
 	std::shared_ptr<FD> _vchrootDescriptor, replacement;
 	std::string _cachedVchrootPath;
+	static std::string _nativeRootPath(const FD&);
 	std::string capturedVchrootPath() const;
 	void setVchrootDirectory(std::shared_ptr<FD>);
 	std::string vchrootPath() {

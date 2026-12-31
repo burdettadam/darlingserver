@@ -1,13 +1,18 @@
 #!/bin/sh
-# Usage: vchroot-inc.sh <source-root> <output-directory>
+# Usage: vchroot-inc.sh <source-root> <output-directory> [implementation-root]
 set -eu
 root=$1
 out=$2
+source_root=${3:-$root}
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 mkdir -p "$out"
-sh "$here/extract-static.sh" "$root/src/process.cpp" \
-	DarlingServer::Process::vchrootPath DarlingServer::Process::setVchrootDirectory > "$out/process.inc"
-sh "$here/extract-static.sh" "$root/src/call.cpp" \
+# Historical publication controls use a self-contained setter.
+set -- DarlingServer::Process::vchrootPath DarlingServer::Process::setVchrootDirectory
+if grep -Fq ' DarlingServer::Process::_nativeRootPath(' "$source_root/src/process.cpp"; then
+	set -- DarlingServer::Process::_nativeRootPath "$@"
+fi
+sh "$here/extract-static.sh" "$source_root/src/process.cpp" "$@" > "$out/process.inc"
+sh "$here/extract-static.sh" "$source_root/src/call.cpp" \
 	DarlingServer::Call::Vchroot::processCall DarlingServer::Call::VchrootPath::processCall > "$out/call.inc"
 python3 -B "$root/scripts/generate-rpc-wrappers.py" "$out/include/darlingserver/rpc.h" \
 	"$out/rpc-internal.h" "$out/rpc.c" darlingserver/rpc.h

@@ -1,10 +1,15 @@
 #include <darlingserver/process.hpp>
+#ifdef DSERVER_OBSERVED_USER_COMMAND
+#include <darlingserver/server.hpp>
+#endif
 #include <darlingserver/thread.hpp>
 #include <darlingserver/startup-filesystem.hpp>
 #include <darlingserver/retained-image-memory.hpp>
 #include <cerrno>
 #include <limits>
 #include <new>
+#include <fcntl.h>
+#include <system_error>
 
 using namespace DarlingServer::Filesystem;
 
@@ -67,6 +72,27 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 	std::shared_ptr<ProcessState> candidate;
 	std::shared_ptr<const RetainedImageMemory> imageMemory;
 	std::shared_ptr<ReplacementImageMemoryCapture> replacementCapture;
+#ifdef DSERVER_OBSERVED_USER_COMMAND
+	// Keep the assembled native prefix separate from the managed PathContext.
+	// The guest cannot nominate the directory or replace it after attachment.
+	std::shared_ptr<FD> nativeRoot;
+	std::string nativePath;
+	if (!selected) {
+		const auto* prefix = startup.directories().assembledPrefix();
+		if (!prefix) return -ENXIO;
+		FD copy(fcntl(prefix->descriptor(), F_DUPFD_CLOEXEC, 3));
+		if (copy.fd() < 0) return -errno;
+		try {
+			nativePath = _nativeRootPath(copy);
+			if (nativePath != Server::sharedInstance().prefix()) return -ESTALE;
+			nativeRoot = std::make_shared<FD>(std::move(copy));
+		} catch (const std::system_error& error) {
+			return -error.code().value();
+		} catch (const std::bad_alloc&) {
+			return -ENOMEM;
+		}
+	}
+#endif
 	if (!selected) {
 		// A selected immutable context has no guest creation-mask import.
 		// Zero is an unused internal field: startup umask/create entry points
@@ -186,7 +212,14 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 		// Claim the handoff only once publication can no longer fail. Our
 		// snapshot keeps the inventory alive until both locks are released.
 		if (int error = startup.initialProcessStatus(id())) return error;
+#ifdef DSERVER_OBSERVED_USER_COMMAND
+		if (_vchrootDescriptor || !_cachedVchrootPath.empty() || !nativeRoot) return -ESTALE;
+#endif
 		if (startup.takeInitialResources() != resources) return -ESTALE;
+#ifdef DSERVER_OBSERVED_USER_COMMAND
+		_vchrootDescriptor = std::move(nativeRoot);
+		_cachedVchrootPath.swap(nativePath);
+#endif
 		candidate->attachment = ++_lastFilesystemAttachment;
 		_developmentFilesystem = std::move(candidate);
 		_memoryMode = imageMemory ? imageMemory->_mode : SupervisorMemoryMode::WriteOnly;

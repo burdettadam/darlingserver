@@ -562,7 +562,11 @@ void spawnLaunchd(const char* prefix, DarlingServer::FD initialImage)
 	// inherited carrier or invalid seal rather than reopening by path.
 	if (DarlingServer::SupervisorInitialImage::exportForLoader(initialImage.fd())) _exit(EX_OSERR);
 #endif
-	execl(mldrPath.c_str(), vchrootArg0.c_str(), "vchroot", prefix, initPath,
+	execl(mldrPath.c_str(), vchrootArg0.c_str(), "vchroot",
+#ifdef DSERVER_OBSERVED_USER_COMMAND
+		"--managed-root",
+#endif
+		prefix, initPath,
 #ifdef DSERVER_QUALIFICATION_ARGS
 		DSERVER_QUALIFICATION_ARGS,
 #endif
@@ -1869,7 +1873,9 @@ int main(int argc, char** argv) {
 			}
 			close(procFd);
 		}
+#ifndef DSERVER_OBSERVED_USER_COMMAND
 		close(mergedFd);
+#endif
 		close(prefixFd);
 		// clone above does not share the descriptor table (no CLONE_FILES).
 		// These references belong only to the server, never to launchd or guests.
@@ -1877,6 +1883,12 @@ int main(int argc, char** argv) {
 
 		// drop our privileges now
 		perma_drop_privileges(originalUID, originalGID);
+#ifdef DSERVER_OBSERVED_USER_COMMAND
+		// The managed guest cannot open a native prefix path. Use the
+		// assembled directory as the invoking user, before loader exec.
+		if (fchdir(mergedFd)) _exit(EX_OSERR);
+		close(mergedFd);
+#endif
 #if defined(DSERVER_QUALIFY_PRIVATE_STREAMS) || defined(DSERVER_QUALIFY_HELD_CREDENTIALS)
 		// Only the disposable namespace init is single-task. Leave the
 		// server and the invoking user's resource limits untouched.

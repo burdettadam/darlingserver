@@ -101,8 +101,12 @@ struct Process {
     mutable std::shared_mutex _rwlock;
     std::shared_ptr<FD> _vchrootDescriptor;
     std::string _cachedVchrootPath;
+#ifdef DSERVER_OBSERVED_USER_COMMAND
+    bool _developmentFilesystem = false;
+#endif
     unsigned writes = 0;
     int writeError = 0;
+    static std::string _nativeRootPath(const FD&);
     std::string capturedVchrootPath() const;
     void setVchrootDirectory(std::shared_ptr<FD>);
     std::string vchrootPath() const {
@@ -238,6 +242,24 @@ static void successfulPublication() {
     CHECK(closed(fd) && descriptorCloses == 1, "Process teardown closes the published root once");
     trackedDescriptor = -1;
 }
+
+#ifdef DSERVER_OBSERVED_USER_COMMAND
+static void managedRootIsRetained() {
+    Context context;
+    context.process->_developmentFilesystem = true;
+    int fd = openDirectory(nextPath);
+    track(fd);
+    auto call = context.call(fd);
+    call->processCall();
+    CHECK(call->code == -EPERM && call->replies == 1,
+        "managed attachment refuses a guest replacement root");
+    CHECK(pairMatches(*context.process, oldPath) && !closed(context.original),
+        "refusal retains the managed descriptor and native root path");
+    CHECK(call->_body.directory_fd == -1 && closed(fd),
+        "refusal releases the incoming directory descriptor");
+    rejectionReuse(context, call, fd);
+}
+#endif
 
 static void readlinkFailure() {
     Context context;
@@ -420,6 +442,9 @@ int main(int argc, char** argv) {
     nextPath = std::string(argv[1]) + "/replacement-root";
     require(mkdir(oldPath.c_str(), 0700) == 0 && mkdir(nextPath.c_str(), 0700) == 0, "private native root directories");
     successfulPublication();
+#ifdef DSERVER_OBSERVED_USER_COMMAND
+    managedRootIsRetained();
+#endif
     readlinkFailure();
     allocationFailures();
     retryAndInvalidReference();

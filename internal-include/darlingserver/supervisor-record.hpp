@@ -73,11 +73,11 @@ inline int matchCommand(std::string_view args, std::string_view command, bool re
 		args.remove_prefix(target.size() + 1);
 	} else {
 		constexpr std::string_view initial[] = {
-			"mldr!/usr/libexec/darling/usr/libexec/darling/vchroot", "vchroot", "/var/lib/darling-owner/prefix"
+			"mldr!/usr/libexec/darling/usr/libexec/darling/vchroot", "vchroot", "--managed-root", "/var/lib/darling-owner/prefix"
 		};
-		for (int i = 0; i < 3; ++i) {
+		for (auto part : initial) {
 			const auto end = args.find('\0');
-			if (end == args.npos || args.substr(0, end) != initial[i]) return -ESTALE;
+			if (end == args.npos || args.substr(0, end) != part) return -ESTALE;
 			args.remove_prefix(end + 1);
 		}
 	}

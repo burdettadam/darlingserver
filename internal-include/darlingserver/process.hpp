@@ -160,6 +160,7 @@ namespace DarlingServer {
 		FD _procDirectory;
 		mutable std::shared_mutex _rwlock;
 		std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
+		static std::string _nativeRootPath(const FD& directory);
 		std::string _cachedVchrootPath;
 		std::shared_ptr<FD> _vchrootDescriptor;
 		dtape_task_t* _dtapeTask = nullptr;

@@ -387,21 +387,29 @@ std::string DarlingServer::Process::vchrootPath() const {
 	return _cachedVchrootPath;
 };
 
-void DarlingServer::Process::setVchrootDirectory(std::shared_ptr<FD> directoryDescriptor) {
+std::string DarlingServer::Process::_nativeRootPath(const FD& directory) {
 	// Prepare the complete candidate before replacing either published field.
 	// Keep the temporary buffer owned if readlink or string allocation fails.
 	std::unique_ptr<char[]> tmp(new char[4096]);
 
-	auto fdPath = "/proc/self/fd/" + std::to_string(directoryDescriptor->fd());
-	auto len = readlink(fdPath.c_str(), tmp.get(), 4095);
+	auto fdPath = "/proc/self/fd/" + std::to_string(directory.fd());
+	auto len = readlink(fdPath.c_str(), tmp.get(), 4096);
 
 	if (len < 0) {
 		throw std::system_error(errno, std::generic_category(), "readlink");
 	}
 
-	std::string path(tmp.get(), len);
+	if (len == 4096) throw std::system_error(ENAMETOOLONG, std::generic_category());
+	return std::string(tmp.get(), len);
+}
+
+void DarlingServer::Process::setVchrootDirectory(std::shared_ptr<FD> directoryDescriptor) {
+	auto path = _nativeRootPath(*directoryDescriptor);
 	{
 		std::unique_lock lock(_rwlock);
+#ifdef DSERVER_OBSERVED_USER_COMMAND
+		if (_developmentFilesystem) throw std::system_error(EPERM, std::generic_category());
+#endif
 		_vchrootDescriptor.swap(directoryDescriptor);
 		_cachedVchrootPath.swap(path);
 	}
