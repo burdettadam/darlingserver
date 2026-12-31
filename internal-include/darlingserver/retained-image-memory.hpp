@@ -7,6 +7,7 @@
 #include <darlingserver/supervisor-memory-protocol.hpp>
 #include <darlingserver/retained-image-read-memory.hpp>
 #include <darlingserver/native-work.hpp>
+#include <darlingserver/supervisor-issued-standards.hpp>
 #include <darlingserver/supervisor-standard-observation.hpp>
 #include <cstddef>
 #include <cstdint>
@@ -197,6 +198,7 @@ private:
 	// A failed callback must wake the waiting service even if a receipt
 	// still owns this capture. Only the final acknowledgement disarms it.
 	struct RepairScope {
+		std::optional<SupervisorIssuedStandards::CredentialReply> heldCredentials;
 		std::optional<SupervisorStandardProtocol::Command> command;
 		uint32_t uid = 0, gid = 0;
 		FD channel;

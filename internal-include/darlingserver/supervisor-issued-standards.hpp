@@ -34,6 +34,13 @@ struct SupervisorIssuedStandards {
         output = {stop, command.image, htole32(uid), htole32(gid)};
         return 0;
     }
+    static int heldCredentialStatus(const CredentialReply& held,
+            const SupervisorStandardProtocol::Binding& admit,
+            const SupervisorStandardProtocol::Command& image, uint32_t uid, uint32_t gid) noexcept {
+        CredentialReply expected{};
+        if (int error = credentialReply(admit, image, uid, gid, false, expected)) return error;
+        return std::memcmp(&held, &expected, sizeof(expected)) ? -ESTALE : 0;
+    }
     static unsigned count(uint32_t mask) noexcept {
         unsigned result = 0;
         for (; mask; mask >>= 1) result += mask & 1;

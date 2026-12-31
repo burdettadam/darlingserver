@@ -4,6 +4,7 @@
 #include <darlingserver/exec-credential-commit.hpp>
 #include <darlingserver/exec-publication.hpp>
 #include <darlingserver/native-work.hpp>
+#include <darlingserver/supervisor-issued-standards.hpp>
 #include <darlingserver/process-lifetime.hpp>
 #include <memory>
 #include <type_traits>
@@ -30,6 +31,7 @@ class ExecTransaction final {
 	struct HeldStop {
 		const NativeWorkContext& context;
 		int channel, lifetime;
+		const SupervisorIssuedStandards::CredentialReply* credentials;
 
 		// Nonblocking rejection checks only. A live service and target do
 		// not establish observer exclusion or grant set-ID authority.
@@ -135,7 +137,6 @@ public:
 		if (capture.holdsCompletion() && _plan->mode() == Plan::Mode::RepairClosed) {
 			if (!_credentialPlan || !_executable) return {-ESTALE};
 			const auto& plan = *_credentialPlan;
-			const auto& payload = _executable->payload();
 			const auto& metadata = _executable->metadata();
 			scope.uid = plan.before.real_uid;
 			scope.gid = plan.before.real_gid;
@@ -144,8 +145,7 @@ public:
 				!dtape_exec_policy_matches_mode(plan.policy, plan.executable_mode) ||
 				plan.executable_uid != metadata.uid || plan.executable_gid != metadata.gid ||
 				plan.executable_mode != metadata.mode) return {-ESTALE};
-			scope.command.emplace(typename decltype(scope.command)::value_type{
-				payload.size, payload.digest, metadata.uid, metadata.gid, metadata.mode});
+			scope.command = SupervisorStandardProtocol::Command::fromExecutable(*_executable);
 		}
 		auto held = capture.exchangeRepairStop(scope, false, context, admit, image, lifetime, _plan, _confirmation->supervisor);
 		if (!held.succeeded()) return held;
@@ -153,7 +153,8 @@ public:
 			// The first source check preceded the blocking stop exchange.
 			// Recheck the retained descriptions outside both owner locks.
 			if (int error = _plan->verifySourceFlags()) return {error};
-			const HeldStop stop{context, scope.channel.fd(), lifetime->fd()};
+			const HeldStop stop{context, scope.channel.fd(), lifetime->fd(),
+				scope.heldCredentials ? &*scope.heldCredentials : nullptr};
 			if (int error = stop.status()) return {error};
 			struct Reset { const HeldStop*& held; ~Reset() { held = nullptr; } } reset{_held};
 			_held = &stop;
@@ -161,6 +162,17 @@ public:
 		}
 		if (!_credentials.finished()) return {-EPROTO};
 		return capture.exchangeRepairStop(scope, true, context, admit, image, lifetime, _plan, _confirmation->supervisor);
+	}
+
+	// Only the synchronous callback can compare the authenticated held reply
+	// against the current selection. No receipt survives publication or abort.
+	int heldCredentialStatus(const SupervisorStandardProtocol::Binding& admit) const {
+		if (!_held || !_held->credentials || !_selection || !_selection->executable ||
+				!_selection->credentialPlan || !hasVerifiedOwners()) return -ESTALE;
+		const auto& before = _selection->credentialPlan->before;
+		return SupervisorIssuedStandards::heldCredentialStatus(*_held->credentials, admit,
+			SupervisorStandardProtocol::Command::fromExecutable(*_selection->executable),
+			before.real_uid, before.real_gid);
 	}
 
 	bool needsVerification() const noexcept { return (_session || _plan || _supervisor) && !_verified; }

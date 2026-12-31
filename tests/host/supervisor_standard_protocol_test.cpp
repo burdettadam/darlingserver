@@ -16,6 +16,16 @@ int main() {
 	check(le32toh(held.uid) == 501 && le32toh(held.gid) == 20 &&
 		le64toh(held.image.size) == 123 && held.image.digest == image.digest &&
 		le32toh(held.image.mode) == 04755 && le32toh(held.stop.openMask) == 7);
+	check(!Issued::heldCredentialStatus(held, first, image, 501, 20));
+	check(Issued::heldCredentialStatus(published, first, image, 501, 20) == -ESTALE);
+	check(Issued::heldCredentialStatus(held, first, image, 502, 20) == -ESTALE);
+	check(Issued::heldCredentialStatus(held, first, image, 501, 21) == -ESTALE);
+	auto other = first;
+	++other.processIdentity;
+	check(Issued::heldCredentialStatus(held, other, image, 501, 20) == -ESTALE);
+	auto changed = image;
+	++changed.digest[0];
+	check(Issued::heldCredentialStatus(held, first, changed, 501, 20) == -ESTALE);
 	published.stop.format = held.stop.format;
 	check(!std::memcmp(&held, &published, sizeof(held)));
 	auto later = first;

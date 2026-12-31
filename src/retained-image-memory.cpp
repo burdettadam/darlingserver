@@ -528,7 +528,10 @@ NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope&
 	if (outcome.succeeded()) outcome = budget.checkpoint();
 	if (outcome.succeeded()) {
 		if (published) scope.channel = FD();
-		else _issuedPhase.stop = IssuedPhase::Stop::Held;
+		else {
+			if (installedRepair) scope.heldCredentials.emplace(received);
+			_issuedPhase.stop = IssuedPhase::Stop::Held;
+		}
 	}
 	if (!outcome.succeeded()) {
 		_capture.channelError = retiredTransportStatus(outcome);

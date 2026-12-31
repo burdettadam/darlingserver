@@ -86,6 +86,12 @@ struct SupervisorStandardProtocol {
 		uint64_t size;
 		std::array<uint8_t, 32> digest;
 		uint32_t uid, gid, mode, reserved = 0;
+		template<class Executable>
+		static Command fromExecutable(const Executable& executable) {
+			const auto& payload = executable.payload();
+			const auto& metadata = executable.metadata();
+			return {payload.size, payload.digest, metadata.uid, metadata.gid, metadata.mode};
+		}
 		bool operator==(const Command& other) const noexcept {
 			return size == other.size && digest == other.digest && uid == other.uid &&
 				gid == other.gid && mode == other.mode && reserved == other.reserved;

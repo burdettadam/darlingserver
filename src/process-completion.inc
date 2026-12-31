@@ -73,6 +73,13 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 							_execPublication, _blockingImageLifetime)) return error;
 				}
 				return transaction.commit(task.get(), [&] {
+#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+					if (selected && _activeSelectedExec->credentialPlan &&
+							_activeSelectedExec->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id) {
+						if (int error = transaction.heldCredentialStatus({3, id(), eternalID(),
+								_execImageSequence, attempt, dserver_exec_startup_admit, 0})) return error;
+					}
+#endif
 					return _execCompletionStatusLocked(attempt);
 				}, [&] {
 					if (retiredFilesystem) _completeDevelopmentFilesystemExecLocked(*retiredFilesystem);
