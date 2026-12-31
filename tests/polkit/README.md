@@ -417,3 +417,10 @@ in the held build and enable DSERVER_QUALIFY_ACCOUNT_ACCESS. Status 76 also
 requires denial for the original caller and a successful read-only open of
 the same guest /etc/master.passwd using the verified DTAPE identity. Both
 checks run at the stop. Neither reads contents nor exports a descriptor.
+
+Enable DSERVER_QUALIFY_HELD_STREAMS in that same held build to require
+three private pipes in place of detached standard descriptors. The server
+checks the original startup grants and the supervisor issues independent
+descriptions on the paired pipes. At completion, each slot must have its
+own matching guard in addition to the separate server lifetime FIFO.
+Run held-credentials.sh unchanged. No authentication input is sent.

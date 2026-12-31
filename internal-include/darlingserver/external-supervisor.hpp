@@ -300,10 +300,18 @@ private:
 		NativeStandardSnapshot original;
 	};
 	std::optional<DetachedStandards> _detached;
-#ifdef DSERVER_QUALIFY_UID_OUTPUT
-	std::array<FD, 3> _uidPeers;
-	std::optional<NativeStandardSnapshot> _uidStreams;
+#ifdef DSERVER_QUALIFY_PRIVATE_STREAMS
+	std::array<FD, 3> _streamPeers;
+	std::optional<NativeStandardSnapshot> _launchStreams;
 #endif
+	bool hasRestrictedStreams() const noexcept {
+#ifdef DSERVER_QUALIFY_HELD_STREAMS
+		return _launchStreams && !_detached && _streamPeers[0].fd() >= 3 &&
+			_streamPeers[1].fd() >= 3 && _streamPeers[2].fd() >= 3;
+#else
+		return _detached.has_value();
+#endif
+	}
 	// Immutable after construction; retained through terminal response cleanup.
 	std::optional<MemoryLaunch> _memoryLaunch;
 	const int _memoryLaunchStatus;

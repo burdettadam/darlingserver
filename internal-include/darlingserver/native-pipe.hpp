@@ -54,12 +54,17 @@ public:
 	// Reopen the pinned pipe inode, never a caller-supplied path. Opening
 	// nonblocking avoids a wait for the opposite endpoint during startup.
 	int privateEndpoint(int flags, FD& output) const noexcept {
+		return reopen(_identity.fd(), _device, _inode, flags, output);
+	}
+private:
+	friend class ExternalSupervisor;
+	static int reopen(int pin, dev_t device, ino_t inode, int flags, FD& output) noexcept {
 		if (output.fd() >= 0) return -EBUSY;
 		const int access = flags & O_ACCMODE;
 		if ((access != O_RDONLY && access != O_WRONLY) ||
 			(flags & ~(O_ACCMODE | O_NONBLOCK | 0100000))) return -EOPNOTSUPP;
 		char path[64];
-		int length = std::snprintf(path, sizeof(path), "/proc/self/fd/%d", _identity.fd());
+		int length = std::snprintf(path, sizeof(path), "/proc/self/fd/%d", pin);
 		if (length < 0 || static_cast<size_t>(length) >= sizeof(path)) return -EOVERFLOW;
 		int fd;
 		do { fd = open(path, access | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
@@ -69,12 +74,13 @@ public:
 		fd = endpoint.fd();
 		struct stat info{};
 		if (fstat(fd, &info)) return -errno;
-		if (!S_ISFIFO(info.st_mode) || !matches(info.st_dev, info.st_ino)) return -ESTALE;
+		if (!S_ISFIFO(info.st_mode) || info.st_dev != device || info.st_ino != inode) return -ESTALE;
 		if (fcntl(fd, F_SETFL, flags & O_NONBLOCK) < 0) return -errno;
 		output = std::move(endpoint);
 		return 0;
 	}
 
+public:
 	// Reopening an anonymous pipe through procfs can add Linux O_LARGEFILE.
 	static bool sameEndpointFlags(int original, int issued) noexcept {
 		return issued == original || issued == (original | 0100000);

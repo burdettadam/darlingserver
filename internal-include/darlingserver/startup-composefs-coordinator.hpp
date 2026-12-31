@@ -87,7 +87,7 @@ struct StartupPipePeers {
 class StartupComposefsChild {
 	pid_t _process = -1;
 	int _readiness = -1;
-#ifdef DSERVER_QUALIFY_UID_OUTPUT
+#ifdef DSERVER_QUALIFY_PRIVATE_STREAMS
 	StartupPipePeers _pendingPeers;
 #endif
 	FD _releaseControl;
@@ -125,7 +125,7 @@ public:
 	// follows the exact waiting child's installation acknowledgment. Failure
 	// retires that child and leaves output untouched. The guard retains only
 	// O_PATH pins; real endpoint lifetime belongs to child and supervisor.
-#ifdef DSERVER_QUALIFY_UID_OUTPUT
+#ifdef DSERVER_QUALIFY_PRIVATE_STREAMS
 	int prepareObservedStreams() { return preparePipeStreams(_pendingPeers); }
 #endif
 	int preparePipeStreams(StartupPipePeers& output);

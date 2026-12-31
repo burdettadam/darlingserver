@@ -3,6 +3,10 @@
 #include <darlingserver/utility.hpp>
 #include <darlingserver/exec-activation.hpp>
 #include <darlingserver/native-null.hpp>
+#ifdef DSERVER_QUALIFY_HELD_STREAMS
+#include <darlingserver/native-pipe.hpp>
+#include <darlingserver/exec-standard-descriptors.hpp>
+#endif
 #include <darlingserver/native-standard-inspection.hpp>
 #include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/exec-startup.h>
@@ -86,10 +90,34 @@ public:
 		const SupervisorStandardProtocol::Binding& binding, const std::shared_ptr<FD>& lifetime,
 		const std::shared_ptr<const RetainedImageMemory>& image,
 		const std::shared_ptr<const SupervisorStandardObservation>& observation,
-		const std::array<FD, 3>& received, const std::shared_ptr<const NativeNull>& startupNull = {}) const noexcept {
+		const std::array<FD, 3>& received, const std::shared_ptr<const NativeNull>& startupNull = {}
+#ifdef DSERVER_QUALIFY_HELD_STREAMS
+		, const Filesystem::ExecStandardDescriptors* bound = nullptr
+#endif
+		) const noexcept {
 		if (!matchesEscrow(capture, binding, lifetime) || !observation ||
 			binding.phase != dserver_exec_startup_admit || !observation->matches(_escrow, image, binding)) return -ESTALE;
 		if (!observation->hasStartupSources()) return -ESTALE;
+#ifdef DSERVER_QUALIFY_HELD_STREAMS
+		// The held pipe fixture requires three different original startup
+		// grants. A fresh FIFO or an inherited null slot cannot substitute.
+		using Descriptors = Filesystem::ExecStandardDescriptors;
+		if (!startupNull || !bound || !bound->captured()) return -ESTALE;
+		Descriptors::Observation originals{};
+		for (size_t i = 0; i < received.size(); ++i) {
+			const auto& slot = bound->slots()[i];
+			const auto& native = slot.native;
+			if (slot.kind != Descriptors::Kind::NativePipe || !slot.nativePipe || !slot.serial ||
+					!native.open || native.descriptorFlags || !S_ISFIFO(native.mode) ||
+					native.statusFlags != (i ? O_WRONLY : O_RDONLY) || received[i].fd() < 3 ||
+					slot.access != (i ? NativePipe::writeAccess : NativePipe::readAccess) ||
+					!slot.nativePipe->matches(native.device, native.inode)) return -ESTALE;
+			for (size_t j = 0; j < i; ++j)
+				if (slot.nativePipe->matches(originals.slots[j].device, originals.slots[j].inode)) return -ESTALE;
+			originals.slots[i] = native;
+		}
+		return Descriptors::matchesSupervisor(originals, observation->slots()) ? 0 : -ESTALE;
+#else
 		if (observation->slots() == SupervisorStandardProtocol::Slots{}) {
 			for (const auto& slot : received) if (slot.fd() >= 0) return -ESTALE;
 			return 0;
@@ -103,6 +131,7 @@ public:
 			if (int error = startupNull->verifyIssuedFlags(slot.statusFlags)) return error;
 		}
 		return 0;
+#endif
 	}
 
 	// Recheck access after the loader's protection step and before any

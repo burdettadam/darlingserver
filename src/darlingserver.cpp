@@ -517,7 +517,7 @@ static void leaveEvidence(const char* prefix) {
 
 void spawnLaunchd(const char* prefix, DarlingServer::FD initialImage)
 {
-#ifdef DSERVER_QUALIFY_UID_OUTPUT
+#ifdef DSERVER_QUALIFY_PRIVATE_STREAMS
 	if (!initialImage) _exit(EX_OSERR);
 #else
 	puts("Bootstrapping the container with launchd...");
@@ -552,7 +552,7 @@ void spawnLaunchd(const char* prefix, DarlingServer::FD initialImage)
 		unsetenv(var);
 	}
 
-#ifndef DSERVER_QUALIFY_UID_OUTPUT
+#ifndef DSERVER_QUALIFY_PRIVATE_STREAMS
 	detachStdio();
 #endif
 	std::string mldrPath = DarlingServer::Config::defaultMldrPath();
@@ -1877,7 +1877,7 @@ int main(int argc, char** argv) {
 
 		// drop our privileges now
 		perma_drop_privileges(originalUID, originalGID);
-#if defined(DSERVER_QUALIFY_UID_OUTPUT) || defined(DSERVER_QUALIFY_HELD_CREDENTIALS)
+#if defined(DSERVER_QUALIFY_PRIVATE_STREAMS) || defined(DSERVER_QUALIFY_HELD_CREDENTIALS)
 		// Only the disposable namespace init is single-task. Leave the
 		// server and the invoking user's resource limits untouched.
 		const struct rlimit tasks{0, 0};
@@ -1920,7 +1920,7 @@ int main(int argc, char** argv) {
 
 		// wait for the parent to give us the green light; without it, the server is not there
 		DarlingServer::FD initialImage;
-#ifdef DSERVER_QUALIFY_UID_OUTPUT
+#ifdef DSERVER_QUALIFY_PRIVATE_STREAMS
 		if (!DarlingServer::InstalledWritable::observed ||
 				DarlingServer::StartupComposefsChild::receivePipeStreams(childWaitFDs[0])) _exit(EX_OSERR);
 #endif
@@ -2024,7 +2024,7 @@ int main(int argc, char** argv) {
 		if ((composefsSelected || DarlingServer::ProtectedLegacy::enrollSupervisor) && !generationError) {
 			generationStage = "null device preparation";
 			generationError = protectedStartupChild.prepareNullDevice();
-#ifdef DSERVER_QUALIFY_UID_OUTPUT
+#ifdef DSERVER_QUALIFY_PRIVATE_STREAMS
 			if (!generationError) generationError = protectedStartupChild.prepareObservedStreams();
 #endif
 		}
