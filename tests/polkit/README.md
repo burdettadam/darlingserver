@@ -409,3 +409,11 @@ manager status 76 and client failure, and checks service teardown.
 Status 76 means DTAPE published and verified credentials with the task
 stopped. No release acknowledgement is possible. This does not exercise
 guest PAM, command execution or normal session cleanup.
+
+For the disposable PAM account image, first qualify ordinary /usr/bin/id -un
+and -gn separately with DSERVER_QUALIFY_UID_OUTPUT and the fixture's
+DSERVER_QUALIFICATION_ACCOUNT. Then select the pinned upstream sudo command
+in the held build and enable DSERVER_QUALIFY_ACCOUNT_ACCESS. Status 76 also
+requires denial for the original caller and a successful read-only open of
+the same guest /etc/master.passwd using the verified DTAPE identity. Both
+checks run at the stop. Neither reads contents nor exports a descriptor.

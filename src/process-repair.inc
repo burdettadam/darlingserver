@@ -2,6 +2,10 @@
 #ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
 #include <darlingserver/duct-tape/fork-credentials.h>
 #endif
+#ifdef DSERVER_QUALIFY_ACCOUNT_ACCESS
+#include <darlingserver/filesystem-path-resolver.hpp>
+#include <darlingserver/filesystem-process-state.hpp>
+#endif
 struct DarlingServer::Process::ExecRepairWork {
 	std::shared_ptr<Process> process;
 	std::shared_ptr<Thread> thread;
@@ -29,6 +33,36 @@ struct DarlingServer::Process::ExecRepairWork {
 			process->_execImageSequence != binding.imageSequence) return -ESTALE;
 		return 0;
 	}
+
+#ifdef DSERVER_QUALIFY_ACCOUNT_ACCESS
+	// Only in the noninstallable terminal fixture. Resolve through the guest
+	// authority once. Neither open exports a descriptor or reads account data.
+	int checkAccount(const NativeWorkContext& work, const Filesystem::PathContext& paths,
+			const dtape_credentials_t& ids) const {
+		using namespace Filesystem;
+		PathResolver resolver(paths);
+		PathSelection file;
+		const auto& caller = selected->credentials;
+		if (!caller.effectiveUid || caller.effectiveUid != ids.real_uid) return -EPERM;
+		auto result = resolver.resolve(work, "/etc/master.passwd", caller, {PathFinalSymlink::Reject}, file);
+		if (!result.succeeded()) return Process::_nativeWorkStatus(result, 0);
+		RecordedReference opened;
+		result = resolver.openSelected(work, file, caller, DataAccess::Read, opened);
+		if (result.stop != NativeWorkStop::None || result.error != -EACCES || opened) return -EPERM;
+
+		OperationCredentials current{ids.real_uid, ids.effective_uid, ids.real_gid, ids.effective_gid,
+			caller.supplementaryGroups, caller.umask};
+		result = resolver.openSelected(work, file, current, DataAccess::Read, opened);
+		if (!result.succeeded()) return Process::_nativeWorkStatus(result, 0);
+		if (!opened.sameObject(file.object)) return -ESTALE;
+		RecordedStatus record{};
+		result = paths.authorityFor(opened).status(work, opened, record);
+		if (!result.succeeded()) return Process::_nativeWorkStatus(result, 0);
+		const auto& meta = record.metadata;
+		return meta.kind == Records::Kind::Regular && !meta.uid && !meta.gid && meta.mode == 0600 &&
+			record.logicalLinks == 1 && record.nativeSize ? 0 : -EPERM;
+	}
+#endif
 
 	template<class Transaction, class Apply, class Publish, class Finish>
 	int run(Transaction& transaction, dtape_task_t* task, Apply apply, Publish publish, Finish finish) {
@@ -72,6 +106,18 @@ struct DarlingServer::Process::ExecRepairWork {
 						actual.audit_token[1] != expected.effective_uid || actual.audit_token[2] != expected.effective_gid ||
 						actual.audit_token[3] != expected.real_uid || actual.audit_token[4] != expected.real_gid ||
 						actual.audit_token[5] != static_cast<uint32_t>(process->nsid())) return -ESTALE;
+#ifdef DSERVER_QUALIFY_ACCOUNT_ACCESS
+				if (!selected->session || selected->session != process->_developmentFilesystem) return -ESTALE;
+				const auto paths = process->_filesystemContextLocked(thread);
+				threadLock.unlock();
+				lock.unlock();
+				if (int code = checkAccount(context, paths, actual.ids)) return code;
+				std::lock(lock, threadLock);
+				if (process->_dead || process->_dtapeTask != task) return -ESRCH;
+				if (process->_execReplacementReady || selected->session != process->_developmentFilesystem)
+					return -ESTALE;
+				if (int code = statusLocked()) return code;
+#endif
 			}
 #endif
 			return 0;

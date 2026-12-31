@@ -1974,8 +1974,15 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 #ifdef DSERVER_QUALIFY_UID_OUTPUT
 				standards.discard();
 				_uidStreams.reset();
-				if (int error = checkUidOutput(_uidPeers[1].fd(), std::to_string(_launcher.uid) + "\n", budget))
-					return refuse(error);
+#ifdef DSERVER_QUALIFY_ACCOUNT_NAME
+				// Both fixtures use the same user and group name for 1000.
+				// Reject a numeric fallback even when id exits zero.
+				if (_launcher.uid != 1000 || _launcher.gid != 1000) return refuse(-EPERM);
+				constexpr std::string_view expected = DSERVER_QUALIFY_ACCOUNT_NAME "\n";
+#else
+				const auto expected = std::to_string(_launcher.uid) + "\n";
+#endif
+				if (int error = checkUidOutput(_uidPeers[1].fd(), expected, budget)) return refuse(error);
 				if (int error = checkUidOutput(_uidPeers[2].fd(), {}, budget)) return refuse(error);
 				_uidPeers = {};
 #endif
