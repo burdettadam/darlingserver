@@ -117,6 +117,21 @@ public:
 		if (_heldChannel >= 0 || !_supervisor->matchesEscrow(capture, admit, lifetime) ||
 			!sameOwner(_confirmation->plan, _plan) || !sameOwner(_confirmation->lifetime, lifetime)) return {-ESTALE};
 		typename Capture::RepairScope scope;
+		if (capture.holdsCompletion() && _plan->mode() == Plan::Mode::RepairClosed) {
+			if (!_credentialPlan || !_executable) return {-ESTALE};
+			const auto& plan = *_credentialPlan;
+			const auto& payload = _executable->payload();
+			const auto& metadata = _executable->metadata();
+			scope.uid = plan.before.real_uid;
+			scope.gid = plan.before.real_gid;
+			const decltype(plan.before) baseline{scope.uid, scope.uid, scope.uid, scope.gid, scope.gid, scope.gid};
+			if (!dtape_exec_baseline_matches(&plan, &baseline, false) ||
+				!dtape_exec_policy_matches_mode(plan.policy, plan.executable_mode) ||
+				plan.executable_uid != metadata.uid || plan.executable_gid != metadata.gid ||
+				plan.executable_mode != metadata.mode) return {-ESTALE};
+			scope.command.emplace(typename decltype(scope.command)::value_type{
+				payload.size, payload.digest, metadata.uid, metadata.gid, metadata.mode});
+		}
 		auto held = capture.exchangeRepairStop(scope, false, context, admit, image, lifetime, _plan, _confirmation->supervisor);
 		if (!held.succeeded()) return held;
 		{

@@ -1493,19 +1493,30 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 		if (int error = serviceStatus(observer.hold(budget, *authority._confirmed, _initialLoader.fd(), held)))
 			return refuse(error);
 		authority._completion = held;
-		auto acknowledge = [&] {
+		const bool installedRepair = !preserve && _memoryLaunch->deliverInitialImage;
+		if (installedRepair != _memoryLaunch->privateCommand.has_value()) return refuse(-ESTALE);
+		auto acknowledge = [&](bool published) -> int {
+			SupervisorIssuedStandards::CredentialReply credentials{};
+			if (installedRepair) {
+				const auto& identity = _memoryLaunch->identity;
+				if (int error = SupervisorIssuedStandards::credentialReply(admit, *_memoryLaunch->privateCommand,
+						identity.uid, identity.gid, published, credentials)) return error;
+			}
 			return sendReply(channel, budget, [&]() -> int {
 				if (int status = connected()) return status;
 				return verifyHeldRepair(observer, admit, authority);
-			}, [&] { return sendSupervisorPacket(channel, &response, sizeof(response)); });
+			}, [&] {
+				if (installedRepair) return sendSupervisorPacket(channel, &credentials, sizeof(credentials));
+				return sendSupervisorPacket(channel, &response, sizeof(response));
+			});
 		};
-		if (int error = acknowledge()) return refuse(error);
+		if (int error = acknowledge(false)) return refuse(error);
 		// Keep ownership of this stop until the same server confirms token
 		// publication. A timeout, wrong tuple or disconnect retires the target.
 		if (int error = preserve ? SupervisorIssuedStandards::preservedStop(admit, authority._preservedMask, true, expected, response) :
 				SupervisorIssuedStandards::publication(admit, expected, response)) return refuse(error);
 		if (int error = receive()) return refuse(error);
-		if (int error = acknowledge()) return refuse(error);
+		if (int error = acknowledge(true)) return refuse(error);
 		completion = held;
 	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }
 	return 0;

@@ -1,11 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include <darlingserver/supervisor-standard-protocol.hpp>
+#include <darlingserver/supervisor-issued-standards.hpp>
 #include <cstdlib>
 
 using Protocol = DarlingServer::SupervisorStandardProtocol;
 static void check(bool condition) { if (!condition) std::abort(); }
 
 int main() {
+	using Issued = DarlingServer::SupervisorIssuedStandards;
+	const Protocol::Binding first{3, 42, 8, 1, 1, dserver_exec_startup_admit, 0};
+	Protocol::Command image{123, {7}, 0, 0, 04755};
+	Issued::CredentialReply held{}, published{};
+	check(!Issued::credentialReply(first, image, 501, 20, false, held));
+	check(!Issued::credentialReply(first, image, 501, 20, true, published));
+	check(le32toh(held.stop.format) == 18 && le32toh(published.stop.format) == 19);
+	check(le32toh(held.uid) == 501 && le32toh(held.gid) == 20 &&
+		le64toh(held.image.size) == 123 && held.image.digest == image.digest &&
+		le32toh(held.image.mode) == 04755 && le32toh(held.stop.openMask) == 7);
+	published.stop.format = held.stop.format;
+	check(!std::memcmp(&held, &published, sizeof(held)));
+	auto later = first;
+	later.attempt = later.imageSequence = 2;
+	check(Issued::credentialReply(later, image, 501, 20, false, held) == -EINVAL);
+	check(Issued::credentialReply(first, image, 0, 20, false, held) == -EINVAL);
+	check(Issued::credentialReply(first, image, 501, UINT32_MAX, false, held) == -EINVAL);
+	image.mode = 0755;
+	check(Issued::credentialReply(first, image, 501, 20, false, held) == -EINVAL);
+
 	Protocol::Binding binding{3, 42, 0x0807060504030201ULL, 9, 9, dserver_exec_startup_confirm, 0};
 	Protocol::Request request{};
 	check(!Protocol::encode(binding, request));

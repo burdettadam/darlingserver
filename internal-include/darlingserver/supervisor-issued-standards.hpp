@@ -14,6 +14,26 @@ struct SupervisorIssuedStandards {
         uint32_t planKind, openMask;
     };
     static_assert(sizeof(Frame) == 40 && offsetof(Frame, planKind) == 32);
+    // An installed private stop binds the selected set-ID image and the
+    // expected untainted caller. It does not grant permission to activate.
+    struct CredentialReply {
+        Frame stop;
+        SupervisorStandardProtocol::Command image;
+        uint32_t uid, gid;
+    };
+    static_assert(sizeof(CredentialReply) == 104);
+    static int credentialReply(const SupervisorStandardProtocol::Binding& admit,
+            const SupervisorStandardProtocol::Command& image, uint32_t uid, uint32_t gid,
+            bool published, CredentialReply& output) noexcept {
+        if (admit.attempt != 1 || !uid || !gid || uid == UINT32_MAX || gid == UINT32_MAX) return -EINVAL;
+        SupervisorStandardProtocol::CommandRequest command{};
+        if (int error = SupervisorStandardProtocol::encodeCommand(admit, image, command)) return error;
+        Frame stop{};
+        if (int error = encodeRepair(admit, stop)) return error;
+        stop.format = htole32(published ? 19 : 18);
+        output = {stop, command.image, htole32(uid), htole32(gid)};
+        return 0;
+    }
     static unsigned count(uint32_t mask) noexcept {
         unsigned result = 0;
         for (; mask; mask >>= 1) result += mask & 1;

@@ -359,12 +359,17 @@ any inherited description.
 The loader must run between Confirm and ExecComplete. After resuming Confirm,
 the service can accept one authenticated completion stop request (format 8)
 on the same replacement channel. It stops the exact continuation, checks
-the retained descriptions, and replies while stopped (format 9). The server
+the retained descriptions, and replies while stopped (fixture format 9). The server
 requires the current image, both observations and the same escrowed repair
 plan. Neither message carries rights or authorizes credential publication.
 The service retains the stop until the same server confirms publication
 (format 10). It rechecks the held generation and descriptors before its
-final acknowledgement (format 11). ExecTransaction::withRepairStop sends
+final acknowledgement (fixture format 11). Installed private repair requires
+formats 18 and 19 respectively. Each 104-byte reply carries the repair frame,
+the independently selected Admit command and the invoking UID and GID.
+The server checks the retained executable, all six baseline IDs and clear
+taint against the prepared plan. It rejects a shorter fixture reply.
+ExecTransaction::withRepairStop sends
 that notice only after the transaction finishes. An abandoned exchange
 shuts down the channel and the service retires the target. A lost final
 acknowledgement after publication is terminal, never a reason to reapply.

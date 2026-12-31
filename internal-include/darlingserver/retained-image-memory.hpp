@@ -197,6 +197,8 @@ private:
 	// A failed callback must wake the waiting service even if a receipt
 	// still owns this capture. Only the final acknowledgement disarms it.
 	struct RepairScope {
+		std::optional<SupervisorStandardProtocol::Command> command;
+		uint32_t uid = 0, gid = 0;
 		FD channel;
 		~RepairScope() { if (channel.fd() >= 0) shutdown(channel.fd(), SHUT_RDWR); }
 	};

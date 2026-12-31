@@ -497,7 +497,15 @@ NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope&
 		return {-ESTALE};
 	if (_issuedPhase.stop != (published ? IssuedPhase::Stop::Held : IssuedPhase::Stop::Ready))
 		return {-EALREADY};
-	SupervisorIssuedStandards::Frame request{}, expected{}, response{};
+	const bool installedRepair = !preserve && holdsCompletion();
+	if (installedRepair != scope.command.has_value() || !(scope.command == _standardPhases[0].command))
+		return {-ESTALE};
+	SupervisorIssuedStandards::CredentialReply credentials{}, received{};
+	if (installedRepair) {
+		if (int error = SupervisorIssuedStandards::credentialReply(selected, *scope.command,
+				scope.uid, scope.gid, published, credentials)) return {error};
+	}
+	SupervisorIssuedStandards::Frame request{}, expected{};
 	if (int error = preserve ? SupervisorIssuedStandards::preservedStop(selected, plan->openMask(), published, request, expected) :
 		published ? SupervisorIssuedStandards::publication(selected, request, expected) :
 		SupervisorIssuedStandards::completion(selected, request, expected)) return {error};
@@ -512,9 +520,11 @@ NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope&
 	_issuedPhase.stop = IssuedPhase::Stop::Spent;
 	SupervisorTransport::Reply reply;
 	bool started = false;
+	const size_t size = installedRepair ? sizeof(credentials) : sizeof(expected);
+	const void* expectedReply = installedRepair ? static_cast<const void*>(&credentials) : &expected;
 	auto outcome = SupervisorTransport::exchange(budget, _channel.fd(), _supervisor,
-		&request, sizeof(request), &response, sizeof(response), 0, lifetime->fd(), reply, started);
-	if (outcome.succeeded() && std::memcmp(&response, &expected, sizeof(response))) outcome = {-ESTALE};
+		&request, sizeof(request), &received, size, 0, lifetime->fd(), reply, started);
+	if (outcome.succeeded() && std::memcmp(&received, expectedReply, size)) outcome = {-ESTALE};
 	if (outcome.succeeded()) outcome = budget.checkpoint();
 	if (outcome.succeeded()) {
 		if (published) scope.channel = FD();
