@@ -11,7 +11,7 @@ namespace DarlingServer::SupervisorService {
 constexpr int incompleteDrainStatus(int failure) noexcept {
 	if (failure >= 0 || failure < -126) return 127;
 	const int reason = -failure;
-	return reason >= 76 && reason <= 81 ? 127 : reason;
+	return reason >= 76 && reason <= 82 ? 127 : reason;
 }
 #endif
 

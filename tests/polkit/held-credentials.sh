@@ -2,6 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Run only inside the disposable observed-startup VM after enforcing its profiles.
 set -eu
+test "$#" -le 1 || exit 2
+case "${1-held}" in
+ held) expected=76;;
+ sudo-exit) expected=80;;
+ sudo-password-denied) expected=81;;
+ sudo-policy-denied) expected=82;;
+ *) exit 2;;
+esac
 test -x /fixture1290/agent
 scope=/proc/sys/kernel/yama/ptrace_scope
 grep -qx 2 "$scope"
@@ -74,7 +82,7 @@ wait "$probe"
 test "$(systemctl show -p MainPID --value "$unit")" = 0
 test "$(systemctl show -p ExecMainStatus --value ordinary-start.service)" = 1
 test "$(systemctl show -p Result --value ordinary-start.service)" = success
-test "$(systemctl show -p ExecMainStatus --value "$unit")" = 76
+test "$(systemctl show -p ExecMainStatus --value "$unit")" = "$expected"
 for n in 1 2 3 4 5;do
  if test ! -e "/sys/fs/cgroup$cg/cgroup.events" || grep -qx 'populated 0' "/sys/fs/cgroup$cg/cgroup.events";then break;fi
  sleep 1

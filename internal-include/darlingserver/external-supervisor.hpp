@@ -88,6 +88,7 @@ public:
     static constexpr int commandReplacementHeld = 0x4457;
     static constexpr int commandExitVerified = 0x4458;
     static constexpr int passwordDenialVerified = 0x4459;
+    static constexpr int policyDenialVerified = 0x445a;
 	struct MemoryLaunch {
 		NativeExecGenerationObserver::CaptureIdentity identity;
 		FD verifiedInitialImage;

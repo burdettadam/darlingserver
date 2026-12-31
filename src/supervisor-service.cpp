@@ -18,7 +18,9 @@ int main(int argc, char** argv) {
 		if (!strcmp(argv[1], "--observe-exit")) {
 			const int result = observeStartup(argv[2], Completion::SuccessfulExit);
 #ifdef DSERVER_QUALIFY_SUDO_COMMAND
-#ifdef DSERVER_QUALIFY_SUDO_DENIAL
+#ifdef DSERVER_QUALIFY_SUDO_POLICY_DENIAL
+            if (result == DarlingServer::ExternalSupervisor::policyDenialVerified) return 82;
+#elif defined(DSERVER_QUALIFY_SUDO_DENIAL)
             if (result == DarlingServer::ExternalSupervisor::passwordDenialVerified) return 81;
 #elif defined(DSERVER_QUALIFY_SUDO_EXIT)
             if (result == DarlingServer::ExternalSupervisor::commandExitVerified) return 80;

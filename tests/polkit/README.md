@@ -447,3 +447,26 @@ volume, dbus, polkit-1 and darling-owner under /var/lib. Keep the state
 directory on its parent's mount for the protected openat2 lookup.
 The supervisor requires a private network distinct from PID 1, a read-only
 system root and the state mount flags at the loader and credential stops.
+
+### Isolated sudo exit checks
+
+Use a fresh snapshot for each case. Keep the account, private streams,
+execution decision and observed command checks above. Enable
+`DSERVER_QUALIFY_SUDO_COMMAND` and `DSERVER_QUALIFY_SUDO_EXIT`, with
+`DSERVER_QUALIFY_SINGLE_TASK` off. Stage the qualify-sudo-command action
+and pin the full command line in the disposable VM's authorization rule.
+Use the existing one-use service credential and protect its source from
+the service. Keep the selected sudoers rule limited to argument-free
+`/usr/bin/id`. Run `sh held-credentials.sh MODE` inside the VM.
+
+| Mode | Additional build option | Fixture | Required supervisor status |
+| --- | --- | --- | --- |
+| sudo-exit | Neither denial option | Correct password | 80, root identity and successful child and sudo exits |
+| sudo-password-denied | DSERVER_QUALIFY_SUDO_DENIAL | Wrong password | 81, one incorrect password attempt |
+| sudo-policy-denied | DSERVER_QUALIFY_SUDO_POLICY_DENIAL | Correct password | 82, explicit command refusal |
+
+Only the policy case appends ` -u` to the fixed command and the matching
+host rule. Both denials require sudo exit 1, no command child, empty stdout,
+the exact diagnostic after the prompt and EOF on both streams. The client
+requests startup only and still exits 1. The supervisor reports the fixture
+result to the manager. With no mode the script still requires status 76.

@@ -2421,9 +2421,19 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
                     budget, _parent.fd(), -1, -1, POLLIN))) return refuse(error);
 #ifdef DSERVER_QUALIFY_SUDO_DENIAL
             if (int error = checkStreamOutput(_streamPeers[1].fd(), {}, budget)) return refuse(error);
+#ifdef DSERVER_QUALIFY_SUDO_POLICY_DENIAL
+            char hostname[256]{};
+            if (gethostname(hostname, sizeof(hostname))) return refuse(-errno);
+            if (!hostname[0] || hostname[sizeof(hostname) - 1]) return refuse(-EINVAL);
+            const auto denial = std::string("Sorry, user darling-sudo-test-auth is not allowed "
+                "to execute '/usr/bin/id -u' as root on ") + hostname + ".\n";
+            if (int error = checkStreamOutput(_streamPeers[2].fd(), denial, budget)) return refuse(error);
+            return refuse(policyDenialVerified);
+#else
             if (int error = checkStreamOutput(_streamPeers[2].fd(),
                     "sudo: 1 incorrect password attempt\n", budget)) return refuse(error);
             return refuse(passwordDenialVerified);
+#endif
 #else
             if (int error = checkStreamOutput(_streamPeers[1].fd(),
                     "uid=0(root) gid=0(wheel) groups=0(wheel)\n", budget)) return refuse(error);
