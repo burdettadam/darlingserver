@@ -763,11 +763,11 @@ static int checkReadinessSocket(int readiness) {
 	return 0;
 }
 
-int StartupComposefsChild::cloneInit(int readiness) {
+int StartupComposefsChild::cloneInit(int readiness, NativeChild::Birth birth) {
 	if (*this) return -EBUSY;
 	if (int error = checkReadinessSocket(readiness)) return error;
 	int pin = -1;
-	const pid_t child = DarlingServer::NativeChild::create(DarlingServer::NativeChild::PidNamespace::New, pin);
+	const pid_t child = DarlingServer::NativeChild::create(DarlingServer::NativeChild::PidNamespace::New, pin, birth);
 	if (child <= 0) return child;
 	if (pin < 0) {
 		shutdown(readiness, SHUT_RDWR);

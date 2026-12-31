@@ -617,8 +617,7 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 		})
 			.withDeadline(_attempt->deadline);
 	} catch (const std::bad_alloc&) { _attempt.reset(); return -ENOMEM; }
-	if (prctl(PR_GET_DUMPABLE) != 0) { _attempt.reset(); return -EPERM; }
-	const pid_t child = gate.create(lifetime, NativeChild::SignalHandlers::Clear);
+	const pid_t child = gate.create(lifetime, NativeChild::Birth::Observed);
 #else
 	const pid_t child = gate.create(lifetime);
 #endif
@@ -627,7 +626,7 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 #ifdef DSERVER_OBSERVED_APPARMOR
 		// Drop the supervisor-only role before caller setup or NSS. The
 		// server and its loader must be born under the runtime restrictions.
-		if (prctl(PR_GET_DUMPABLE) != 0 || ObservedAppArmor::stackRole(false)) _exit(125);
+		if (ObservedAppArmor::stackRole(false)) _exit(125);
 #endif
 		_listener = {};
 		_selection.reset();
@@ -727,7 +726,11 @@ pid_t ExternalSupervisor::LaunchAuthority::CallerDelivery::precloneServer(Server
 	if (int error = moveAboveStdio(reader)) return error;
 	if (int error = moveAboveStdio(writer)) return error;
 	NativeChild::Gate gate;
+#ifdef DSERVER_OBSERVED_APPARMOR
+	const pid_t pid = gate.create(pin, NativeChild::Birth::Observed);
+#else
 	const pid_t pid = gate.create(pin);
+#endif
 	if (pid < 0) return pid;
 	if (!pid) {
 		reader = {};

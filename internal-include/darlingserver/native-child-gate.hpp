@@ -57,14 +57,14 @@ class Gate final {
 	FD reader, writer;
 	bool attempted = false;
 public:
-	pid_t create(FD& lifetime, SignalHandlers handlers = SignalHandlers::Inherit) {
+	pid_t create(FD& lifetime, Birth birth = Birth::Inherit) {
 		if (attempted || reader.fd() >= 0 || writer.fd() >= 0 || lifetime.fd() >= 0) return -EBUSY;
 		int ends[2];
 		if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends)) return -errno;
 		reader = FD(ends[0]);
 		writer = FD(ends[1]);
 		int pin = -1;
-		const pid_t child = NativeChild::create(PidNamespace::Inherit, pin, handlers);
+		const pid_t child = NativeChild::create(PidNamespace::Inherit, pin, birth);
 		if (!child) writer = {};
 		else {
 			reader = {};

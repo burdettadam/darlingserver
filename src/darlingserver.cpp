@@ -1808,7 +1808,11 @@ int main(int argc, char** argv) {
 	DarlingServer::StartupComposefsChild protectedStartupChild;
 	if (protectedStartup) {
 		if (DarlingServer::InstalledWritable::observed && protectStartupMemory()) exit(EX_OSERR);
+#ifdef DSERVER_OBSERVED_APPARMOR
+		launchdGlobalPID = protectedStartupChild.cloneInit(childWaitFDs[1], DarlingServer::NativeChild::Birth::Observed);
+#else
 		launchdGlobalPID = protectedStartupChild.cloneInit(childWaitFDs[1]);
+#endif
 		if (launchdGlobalPID < 0) errno = -launchdGlobalPID;
 	} else if (runMode == DarlingServer::RunMode::Mode::NonRoot) {
 		launchdGlobalPID = fork();

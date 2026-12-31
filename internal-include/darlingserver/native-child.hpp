@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <sysexits.h>
 #include <sys/wait.h>
+#include <sys/prctl.h>
 #include <time.h>
 #include <sched.h>
 #include <linux/sched.h>
@@ -16,14 +17,25 @@
 
 namespace DarlingServer::NativeChild {
 enum class PidNamespace { Inherit, New };
-enum class SignalHandlers { Inherit, Clear };
+enum class Birth { Inherit, Observed };
+
+// Check the inherited state, never repair it after creating a child.
+// Each observed generation must start protected before running setup.
+inline int observedBirthStatus() noexcept {
+	const int dumpable = prctl(PR_GET_DUMPABLE, 0UL, 0UL, 0UL, 0UL);
+	if (dumpable < 0) return -errno;
+	if (dumpable) return -EPERM;
+	const int locked = prctl(PR_GET_NO_NEW_PRIVS, 0UL, 0UL, 0UL, 0UL);
+	if (locked < 0) return -errno;
+	return locked == 1 ? 0 : -EPERM;
+}
 
 // Single-threaded native startup only. Raw clone does not run atfork
 // handlers. The parent owns both reaping and the kernel-issued handle.
 // A handle establishes lifetime, never authorization for enrollment.
-inline pid_t create(PidNamespace scope, int& pin, SignalHandlers handlers = SignalHandlers::Inherit) noexcept {
+inline pid_t create(PidNamespace scope, int& pin, Birth birth = Birth::Inherit) noexcept {
 	pin = -1;
-	if (handlers == SignalHandlers::Clear) {
+	if (birth == Birth::Observed) {
 #if defined(SYS_clone3) && defined(CLONE_CLEAR_SIGHAND) && defined(CLONE_PIDFD)
 		// No inherited caught handler may run before the child's first
 		// role transition. Never retry this request with legacy clone.
@@ -31,13 +43,15 @@ inline pid_t create(PidNamespace scope, int& pin, SignalHandlers handlers = Sign
 		args.flags = CLONE_PIDFD | CLONE_CLEAR_SIGHAND | (scope == PidNamespace::New ? CLONE_NEWPID : 0);
 		args.pidfd = reinterpret_cast<uintptr_t>(&pin);
 		args.exit_signal = SIGCHLD;
+		if (int error = observedBirthStatus()) return error;
 		const pid_t pid = syscall(SYS_clone3, &args, sizeof(args));
+		if (!pid && observedBirthStatus()) _exit(125);
 		return pid < 0 ? -errno : pid;
 #else
 		return -ENOSYS;
 #endif
 	}
-	if (handlers != SignalHandlers::Inherit) return -EINVAL;
+	if (birth != Birth::Inherit) return -EINVAL;
 #if defined(SYS_clone) && defined(CLONE_PIDFD)
 	const int flags = CLONE_PIDFD | SIGCHLD | (scope == PidNamespace::New ? CLONE_NEWPID : 0);
 	const pid_t pid = syscall(SYS_clone, flags, nullptr, &pin, nullptr, 0);

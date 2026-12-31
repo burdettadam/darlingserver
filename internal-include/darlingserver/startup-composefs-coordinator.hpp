@@ -4,6 +4,7 @@
 #include <darlingserver/startup-composefs-generation.hpp>
 #include <darlingserver/startup-composefs-selection.hpp>
 #include <darlingserver/native-pipe.hpp>
+#include <darlingserver/native-child.hpp>
 #include <darlingserver/retained-image-memory.hpp>
 #include <array>
 #include <memory>
@@ -109,7 +110,7 @@ public:
 	static int adopt(pid_t process, int borrowedReadinessFd, StartupComposefsChild& output);
 	// Protected startup only. Returns the host PID to the parent, zero in
 	// the new PID namespace, or a negative errno. Only the parent owns the pin.
-	int cloneInit(int borrowedReadinessFd);
+	int cloneInit(int borrowedReadinessFd, NativeChild::Birth birth = NativeChild::Birth::Inherit);
 	// Optional initial nonterminal streams, prepared after the native identity
 	// drop and before Server construction. All channels originate here; no
 	// inherited or caller-supplied descriptor becomes a startup grant. Success
