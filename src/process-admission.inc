@@ -31,7 +31,7 @@ int DarlingServer::Process::_selectedExecStartupStatusLocked(const PreparedExec&
 	if (_groups != selected.credentials.supplementaryGroups) return -ESTALE;
 	if (!selected.session || !selected.startup->standardDescriptors->matches(selected.session,
 		eternalID(), selected.session->attachment, selected.imageSequence, selected.attempt)) return -ESTALE;
-#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+#ifdef DSERVER_OBSERVED_RESTRICTED_PREPARATION
 	if (selected.credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id) {
 		if (selected.attempt != 1 || selected.imageSequence || !selected.session->startupNull ||
 			!_replacementImageMemoryCapture || !_replacementImageMemoryCapture->holdsCompletion() ||

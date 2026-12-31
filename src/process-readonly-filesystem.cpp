@@ -606,7 +606,7 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 		if ((error = _readonlyFilesystemPublicationStatusLocked(result->operation))) return error;
 		if (completed.cancellationReasons() & retiredCallerReasons) return -ESRCH;
 	}
-#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+#ifdef DSERVER_OBSERVED_RESTRICTED_PREPARATION
 	// Only the fixed first command may enter restricted preparation.
 	// The service independently verifies its installed payload at Admit.
 	if (result->image->policy() == ExecutablePrivilegePolicy::RestrictedCandidate &&

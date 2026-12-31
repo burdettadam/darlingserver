@@ -81,7 +81,7 @@ int DarlingServer::Process::_execStartupStatusLocked(const std::shared_ptr<Threa
 		!selected->credentialPlan) return -ESTALE;
 	if (!_filesystemThreadMatchesLocked(thread, selected->threadIdentity) ||
 		selected->thread.owner_before(thread) || thread.owner_before(selected->thread)) return -ESRCH;
-#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+#ifdef DSERVER_OBSERVED_RESTRICTED_PREPARATION
 	if (int error = observedPreparationStatus(*selected->executable, *selected->credentialPlan)) return error;
 #else
 	if (int error = ExecAdmission::ordinaryExecutableStatus(selected->executable->policy(),
@@ -461,7 +461,7 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		} else if (phase == dserver_exec_startup_confirm && !result->expectedConfirmation) {
 			result->selected->standardConfirmation = result->confirmation;
 		}
-#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+#ifdef DSERVER_OBSERVED_RESTRICTED_PREPARATION
 		if (phase == dserver_exec_startup_confirm && result->restricted) {
 			// A valid receipt lets the protected loader register this image
 			// and request the supervisor's second stop. ExecComplete still

@@ -380,7 +380,13 @@ above. An ordinary exit alone cannot verify a subsequent set-ID transition.
 
 ### Terminal credential check in the disposable Linux VM
 
-Build the observed AppArmor user-command fixture with restricted preparation,
+The installed AppArmor user-command path requires both the restricted
+preparation decision and separate startup authentication for a fixed
+set-ID image. With qualification off, the policy sees the image path alone.
+The server can prepare the first replacement through its completion stop.
+The ordinary completion rule still refuses restricted activation.
+
+Build the disposable fixture with `DSERVER_QUALIFY_RESTRICTED_PREPARATION=ON`,
 `DSERVER_QUALIFY_HELD_CREDENTIALS=ON`, init `/usr/bin/sudo` and fixed
 `DSERVER_QUALIFICATION_COMMAND=/usr/bin/sudo -k -S -- /usr/bin/id`.
 Both executables are excluded from installation in this build.

@@ -13,14 +13,15 @@ if(DARLING_COMPOSEFS_OBSERVED_STARTUP AND NOT DARLING_INSTALLED_WRITABLE)
 endif()
 option(DSERVER_OBSERVED_USER_COMMAND "Start a fixed ordinary user command instead of guest launchd" OFF)
 option(DSERVER_QUALIFY_RESTRICTED_PREPARATION
-    "Exercise supervised restricted preparation through the completion stop without credential activation" OFF)
-if(DSERVER_QUALIFY_RESTRICTED_PREPARATION)
-    if(NOT DSERVER_OBSERVED_USER_COMMAND OR NOT DSERVER_OBSERVED_APPARMOR OR
-       NOT TARGET dserver_supervisor_installation OR NOT TARGET darlingserver)
-        message(FATAL_ERROR "Restricted preparation requires a fixed observed command and AppArmor supervisor")
-    endif()
-    target_compile_definitions(darlingserver PRIVATE DSERVER_QUALIFY_RESTRICTED_PREPARATION=1)
-    target_compile_definitions(dserver_external_supervisor PRIVATE DSERVER_QUALIFY_RESTRICTED_PREPARATION=1)
+    "Allow fixed qualification arguments and optional stopped credential checks for observed commands" OFF)
+# A fixed observed command can reach the supervisor's preparation stop.
+# The service still requires its separate prepare-restricted policy decision.
+# Neither this capability nor a prepared descriptor plan grants activation.
+if(DSERVER_OBSERVED_USER_COMMAND AND DSERVER_OBSERVED_APPARMOR AND
+   TARGET dserver_supervisor_installation AND TARGET darlingserver)
+    target_compile_definitions(darlingserver PRIVATE DSERVER_OBSERVED_RESTRICTED_PREPARATION=1)
+elseif(DSERVER_QUALIFY_RESTRICTED_PREPARATION)
+    message(FATAL_ERROR "Restricted preparation requires a fixed observed command and AppArmor supervisor")
 endif()
 set(DSERVER_QUALIFICATION_COMMAND "" CACHE STRING
     "Fixed image and arguments for observed preparation only, separated by single spaces")

@@ -18,7 +18,7 @@
  */
 
 // Private Process implementation, included by process.cpp.
-#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+#ifdef DSERVER_OBSERVED_RESTRICTED_PREPARATION
 // Validate the initial ordinary baseline afresh at checkout and Bind.
 // No attempt can execute a restricted image from this predicate.
 namespace DarlingServer {
@@ -82,7 +82,7 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 		ExecCredentialBackend backend(_dtapeTask);
 		dtape_exec_credential_plan_t plan{};
 		error = ExecImageAuthority::planForImage(backend, *prepared->executable, prepared->credentials, _groups, plan);
-#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+#ifdef DSERVER_OBSERVED_RESTRICTED_PREPARATION
 		if (!error && plan.policy == dtape_exec_credential_policy_trusted_set_id) {
 			const auto& capture = _replacementImageMemoryCapture;
 			if (!capture || !capture->holdsCompletion() || !capture->standardPlanEscrowEnabled() ||

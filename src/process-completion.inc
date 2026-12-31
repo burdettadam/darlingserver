@@ -73,7 +73,7 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 							_execPublication, _blockingImageLifetime)) return error;
 				}
 				return transaction.commit(task.get(), [&] {
-#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+#ifdef DSERVER_OBSERVED_RESTRICTED_PREPARATION
 					if (selected && _activeSelectedExec->credentialPlan &&
 							_activeSelectedExec->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id) {
 						const SupervisorStandardProtocol::Binding current{3, id(), eternalID(),
