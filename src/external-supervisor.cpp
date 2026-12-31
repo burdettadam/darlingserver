@@ -1133,10 +1133,8 @@ static int checkPrivateStreams(const std::array<FD, 3>& peers, const NativeStand
 	return 0;
 }
 
-#endif
-#ifdef DSERVER_QUALIFY_UID_OUTPUT
 // After terminal reap and release of all pins, EAGAIN indicates a leaked writer.
-static int checkUidOutput(int fd, std::string_view expected, const NativeWorkContext& budget) {
+static int checkStreamOutput(int fd, std::string_view expected, const NativeWorkContext& budget) {
 	if (fcntl(fd, F_SETFL, O_NONBLOCK)) return -errno;
 	for (;;) {
 		if (int error = serviceStatus(budget.checkpoint())) return error;
@@ -1916,6 +1914,29 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 			if (int error = writerStatus()) return refuse(error);
 			if (int error = memorySourceStatus()) return refuse(error);
 			if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
+#ifdef DSERVER_QUALIFY_HELD_STREAMS
+			// Drop our copies before checking the server's teardown. Keep only
+			// the opposite pipe ends. Never send a release acknowledgement.
+			authority.discard();
+			_launchStreams.reset();
+			_replacement = {};
+			_initial = {};
+			if (_parent.fd() < 0) return refuse(-EBADF);
+			if (int error = serviceStatus(SupervisorTransport::waitCapture(
+					budget, _parent.fd(), -1, -1, POLLIN))) return refuse(error);
+			// A writer sees POLLERR only after the last input reader closes.
+			// Require empty output and EOF on both independent output pipes.
+			pollfd input{_streamPeers[0].fd(), 0, 0};
+			int ready;
+			do {
+				if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
+				ready = poll(&input, 1, 0);
+			} while (ready < 0 && errno == EINTR);
+			if (ready < 0) return refuse(-errno);
+			if (ready != 1 || input.revents != POLLERR) return refuse(-EBUSY);
+			for (size_t i = 1; i < _streamPeers.size(); ++i)
+				if (int error = checkStreamOutput(_streamPeers[i].fd(), {}, budget)) return refuse(error);
+#endif
 			return refuse(heldCredentialsVerified);
 		}
 #endif
@@ -2022,8 +2043,8 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 #else
 				const auto expected = std::to_string(_launcher.uid) + "\n";
 #endif
-				if (int error = checkUidOutput(_streamPeers[1].fd(), expected, budget)) return refuse(error);
-				if (int error = checkUidOutput(_streamPeers[2].fd(), {}, budget)) return refuse(error);
+				if (int error = checkStreamOutput(_streamPeers[1].fd(), expected, budget)) return refuse(error);
+				if (int error = checkStreamOutput(_streamPeers[2].fd(), {}, budget)) return refuse(error);
 				_streamPeers = {};
 #endif
 			} else {

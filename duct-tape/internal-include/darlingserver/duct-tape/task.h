@@ -34,6 +34,8 @@ struct dtape_task {
 	// protected, together with the Mach tokens, by xnu_task.lock
 	dtape_credentials_t credentials;
 	bool credentials_tainted;
+	// Immutable from construction, including while credential publication is pending.
+	bool restricted_observers;
 	// the task-wide x86 debug state (task_set_state) that new threads start with, as XNU keeps it in task_debug:
 	// dr0..dr7 as for a thread; debug_state_set once one was set
 	libsimple_lock_t debug_state_lock;
@@ -67,6 +69,7 @@ static dtape_task_t* dtape_task_for_xnu_task(task_t xnu_task) {
 dtape_task_t* dtape_task_for_proc(struct proc* proc);
 
 void dtape_task_init(void);
+bool dtape_task_port_observer_allowed(dtape_task_t* target, task_t caller, task_t receiver);
 // Initialize unpublished guest state. A missing parent does not imply kernel role.
 void dtape_task_initialize_credentials(dtape_task_t* task, dtape_task_t* parent);
 void dtape_task_initialize_guest_ids(dtape_task_t* task, const dtape_credentials_t* ids);

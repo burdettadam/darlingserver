@@ -370,6 +370,22 @@ static void test_restricted_candidate(void) {
 	CHECK(restricted && restricted->credentials.effective_uid == 501 && restricted->credentials.effective_gid == 20 &&
 		restricted->credentials_tainted && enabled_with_final_tokens(restricted),
 		"observer-free restricted candidate retains prior credentials and taint");
+	CHECK(dtape_task_allows_external_observers(ordinary) &&
+		!dtape_task_allows_external_observers(restricted) && !dtape_task_allows_external_observers(NULL),
+		"observer eligibility follows the exact retained task even with identical PID and context");
+	task_t self = &restricted->xnu_task, other = &ordinary->xnu_task;
+	CHECK(dtape_task_port_observer_allowed(restricted, self, self) &&
+		!dtape_task_port_observer_allowed(restricted, self, other) &&
+		!dtape_task_port_observer_allowed(restricted, other, self) &&
+		!dtape_task_port_observer_allowed(restricted, other, other) &&
+		dtape_task_port_observer_allowed(ordinary, self, self),
+		"protected task port is eligible only for self delivery into its own IPC space");
+	dtape_task_t* successor = dtape_task_create(restricted, 50, &other_context, native_architecture());
+	CHECK(successor && !dtape_task_allows_external_observers(successor),
+		"ordinary replacement retains restricted lineage");
+	dtape_task_t* inherited = dtape_task_create(restricted, 52, &other_context, native_architecture());
+	CHECK(inherited && !dtape_task_allows_external_observers(inherited) &&
+		dtape_task_allows_external_observers(parent), "fork retains protection without changing predecessor access");
 	CHECK(!dtape_task_create_restricted_exec(parent, 51, &other_context, native_architecture()) &&
 		!dtape_task_create_restricted_exec(parent, 50, &kernel_context, native_architecture()) &&
 		!dtape_task_create_restricted_exec(NULL, 50, &other_context, native_architecture()) &&

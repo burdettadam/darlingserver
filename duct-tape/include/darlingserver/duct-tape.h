@@ -64,6 +64,8 @@ dtape_task_t* dtape_task_create_invoking(uint32_t nsid, void* context,
 // Exact same-Process replacement candidate; excludes inherited exception
 // observers before IPC enablement, with credentials still unchanged.
 dtape_task_t* dtape_task_create_restricted_exec(dtape_task_t* parent_task, uint32_t nsid, void* context, dserver_rpc_architecture_t architecture);
+// A retained task owns its observer restriction independently of the exec attempt.
+bool dtape_task_allows_external_observers(const dtape_task_t* task);
 // Attaches the trusted KernelProcess context to the existing kernel task once.
 // Transfers the original owning reference; it does not acquire another one.
 dtape_task_t* dtape_task_attach_kernel_context(void* context);

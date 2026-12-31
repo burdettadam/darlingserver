@@ -343,6 +343,15 @@ dtape_task_t* dtape_task_create_restricted_exec(dtape_task_t* parent_task, uint3
 	return dtape_task_create_internal(parent_task, nsid, context, architecture, false, true, NULL);
 };
 
+bool dtape_task_allows_external_observers(const dtape_task_t* task) {
+	return task && !task->restricted_observers;
+}
+
+bool dtape_task_port_observer_allowed(dtape_task_t* target, task_t caller, task_t receiver) {
+	return target && caller && receiver && (dtape_task_allows_external_observers(target) ||
+		(&target->xnu_task == caller && receiver == caller));
+}
+
 // ipc_task_init copies every inherited exception action. A new unpublished
 // restricted candidate must not retain any of these send rights, including
 // ones marked privileged in the old guest task. The original task owns its
@@ -380,6 +389,9 @@ static dtape_task_t* dtape_task_create_internal(dtape_task_t* parent_task, uint3
 
 	task->context = context;
 	task->saved_pid = nsid;
+	// Establish exclusion before registration. A fork or ordinary exec
+	// inherits the credential lineage, even after a temporary UID drop.
+	task->restricted_observers = restricted_exec || (parent_task && parent_task->restricted_observers);
 	task->architecture = architecture;
 	task->has_sigexc = false;
 	libsimple_lock_init(&task->sigexc_stop_lock);
@@ -1711,7 +1723,13 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
 		break;
 	}
 
-	// the server decides, according to the code signing policy of the target
+	// Check the exact retained target, even across replacement. A protected
+	// self lookup must also deliver into the same task's IPC space.
+	if (!dtape_task_port_observer_allowed(looked_up_task, current_task(), receiving_task)) {
+		goto out;
+	}
+
+	// Apply the server's code-signing policy independently.
 	if (!dtape_hooks->task_port_allowed(dtape_task_for_xnu_task(current_task())->context, looked_up_task->context, hook_flavor)) {
 		goto out;
 	}

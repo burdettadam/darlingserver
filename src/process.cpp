@@ -1636,7 +1636,8 @@ bool DarlingServer::Process::setTracerProcess(std::shared_ptr<Process> tracerPro
 	auto allowsTracer = [](const std::shared_ptr<PreparedExec>& selected) {
 		return !selected || ExecObservers::permitsAttach(selected->credentialPlan);
 	};
-	if (!_tracerProcess.expired() || _execPublication || !allowsTracer(_pendingSelectedExec) ||
+	if (!dtape_task_allows_external_observers(_dtapeTask) ||
+		!_tracerProcess.expired() || _execPublication || !allowsTracer(_pendingSelectedExec) ||
 		!allowsTracer(_activeSelectedExec)) {
 		return false;
 	}

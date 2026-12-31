@@ -89,6 +89,8 @@ struct dtape_task {
 	struct { dtape_eternal_id_t eid; } p_ident;
 	dtape_credentials_t credentials;
 	bool credentials_tainted;
+	// Immutable from construction, including while credential publication is pending.
+	bool restricted_observers;
 	uint64_t guard_violations_logged;
 	bool lost_receive_logged;
 	struct task xnu_task;

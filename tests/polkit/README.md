@@ -424,3 +424,7 @@ checks the original startup grants and the supervisor issues independent
 descriptions on the paired pipes. At completion, each slot must have its
 own matching guard in addition to the separate server lifetime FIFO.
 Run held-credentials.sh unchanged. No authentication input is sent.
+Before reporting status 76 the supervisor drops its copies of the guest
+endpoints and waits for the pinned server to exit. It requires no remaining
+stdin readers and immediate EOF with no data on both output pipes. These
+checks cover forced termination only.

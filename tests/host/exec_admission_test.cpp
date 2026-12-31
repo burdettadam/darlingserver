@@ -32,10 +32,16 @@
 #include <vector>
 
 namespace DarlingServer {
+struct AdmissionTask { bool protectedImage = false; };
+static bool dtape_task_allows_external_observers(const AdmissionTask* task) {
+	return task && !task->protectedImage;
+}
 class Process {
 public:
 	using NSID = pid_t;
 	NSID _nspid = 1;
+	AdmissionTask task;
+	AdmissionTask* _dtapeTask = &task;
 	using ExecAttemptID = uint64_t;
 	struct ExecStartup {
 		std::optional<ExecAdmission> admission;
@@ -1205,6 +1211,9 @@ static void admissionControls() {
 		native._execPublication = std::make_shared<const ExecPublication>();
 		check(!native.setTracerProcess(tracer), "protected native replacement blocks attach");
 		native._execPublication.reset();
+		native.task.protectedImage = true;
+		check(!native.setTracerProcess(tracer), "restricted task remains protected after attempt retirement");
+		native.task.protectedImage = false;
 		check(native.setTracerProcess(tracer), "ordinary tracing resumes after publication retirement");
 		auto image = std::make_shared<Process::PreparedExec>(selected);
 		process._pendingSelectedExec = image;

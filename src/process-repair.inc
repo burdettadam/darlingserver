@@ -92,6 +92,7 @@ struct DarlingServer::Process::ExecRepairWork {
 			if (int code = statusLocked()) return code;
 #ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
 			if (selected->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id) {
+				if (dtape_task_allows_external_observers(task)) return -EPERM;
 				const auto& before = selected->credentialPlan->before;
 				const dtape_credentials_t expected{before.real_uid, 0, 0,
 					before.real_gid, before.real_gid, before.real_gid};
