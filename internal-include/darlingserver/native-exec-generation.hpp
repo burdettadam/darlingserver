@@ -89,7 +89,9 @@ private:
     const pid_t _ownerThread;
     const std::shared_ptr<const Session> _session;
     const std::optional<CaptureIdentity> _captureIdentity;
-    std::optional<Subject> _unexpected;
+    std::optional<Subject> _offspring;
+    enum class Birth { Direct, AwaitingReport, Matched };
+    Birth _birth = Birth::Direct;
     bool _untrackedCreation = false;
     bool _attached = false, _retired = false, _held = false, _stopped = false;
     bool _interruptPending = false, _killIssued = false;
@@ -112,24 +114,24 @@ private:
         beginRetirement();
         return error;
     }
-    int recordCreation(unsigned event) noexcept {
+    int recordCreation(unsigned event, bool startup = false) noexcept {
         if (event != PTRACE_EVENT_CLONE && event != PTRACE_EVENT_FORK && event != PTRACE_EVENT_VFORK) return 0;
         _untrackedCreation = true;
-        if (_unexpected) return -EUCLEAN;
+        if (_offspring) return -EUCLEAN;
         unsigned long created = 0;
         if (ptrace(PTRACE_GETEVENTMSG, _child.pid, nullptr, &created) < 0) return -errno;
         if (created <= 1 || created > static_cast<unsigned long>(std::numeric_limits<pid_t>::max())) return -EPROTO;
         FD pin(static_cast<int>(syscall(SYS_pidfd_open, static_cast<pid_t>(created), 0)));
         if (pin.fd() < 0) return -errno;
         if (int error = moveAboveStdio(pin)) return error;
-        _unexpected.emplace(Subject{static_cast<pid_t>(created), std::move(pin), false});
+        _offspring.emplace(Subject{static_cast<pid_t>(created), std::move(pin), false});
         _untrackedCreation = false;
-        return -EOPNOTSUPP;
+        return startup && event == PTRACE_EVENT_FORK ? 0 : -EOPNOTSUPP;
     }
     void issueKills() noexcept {
         _killIssued = true;
         kill(_child);
-        if (_unexpected) kill(*_unexpected);
+        if (_offspring) kill(*_offspring);
     }
     void beginRetirement() noexcept {
         if (_retired || !_attached) return;
@@ -158,16 +160,19 @@ private:
         return processLifetimeStatus(_child.lifetime.fd());
     }
     NativeWorkOutcome nextEvent(const NativeWorkContext& budget, int& status) {
+        return nextEvent(budget, status, _child);
+    }
+    NativeWorkOutcome nextEvent(const NativeWorkContext& budget, int& status, const Subject& subject) {
         for (;;) {
             if (auto error = budget.checkpoint(); !error.succeeded()) return error;
             if (int error = processLifetimeStatus(_parent.fd())) return {error};
-            const pid_t waited = waitpid(_child.pid, &status, __WALL | __WNOTHREAD | WNOHANG);
+            const pid_t waited = waitpid(subject.pid, &status, __WALL | __WNOTHREAD | WNOHANG);
             if (waited < 0) {
                 if (errno == EINTR) continue;
                 return {-errno};
             }
-            if (waited == _child.pid) return {};
-            pollfd lifetime{_child.lifetime.fd(), POLLIN, 0};
+            if (waited == subject.pid) return {};
+            pollfd lifetime{subject.lifetime.fd(), POLLIN, 0};
             if (poll(&lifetime, 1, budget.pollTimeoutMilliseconds()) < 0 && errno != EINTR) return {-errno};
         }
     }
@@ -194,6 +199,12 @@ private:
     int captureIdentityStatus(int directory, char* buffer, size_t capacity) const {
         std::string_view record;
         if (int error = NativeProc::readRecord("status", buffer, capacity, record, directory)) return error;
+        if (int error = observerStatus(record)) return error;
+        const auto& identity = *_captureIdentity;
+        if (int error = NativeProcessIdentity::credentials(record, identity.uid, identity.gid, identity.groups)) return error;
+        return NativeProcessIdentity::matchUserNamespace(directory, identity.userNamespace.fd());
+    }
+    int observerStatus(std::string_view record) const {
         int pid, tgid, parent, tracer, threads, expectedParent;
         if (ExecNativeObservers::field(record, "Pid:", pid) ||
                 ExecNativeObservers::field(record, "Tgid:", tgid) ||
@@ -203,13 +214,10 @@ private:
         if (int error = ExecNativeObservers::lifetimePid(_parent.fd(), expectedParent)) return error;
         if (pid != _child.pid || tgid != _child.pid || parent != expectedParent) return -ESTALE;
         if (tracer != _ownerThread) return -EPERM;
-        if (threads != 1) return -EBUSY;
-        const auto& identity = *_captureIdentity;
-        if (int error = NativeProcessIdentity::credentials(record, identity.uid, identity.gid, identity.groups)) return error;
-        return NativeProcessIdentity::matchUserNamespace(directory, identity.userNamespace.fd());
+        return threads == 1 ? 0 : -EBUSY;
     }
-    int captureDirectory(int expectedImage, char* buffer, size_t capacity, FD& output) const {
-        const int root = _captureIdentity->procRoot.fd();
+    int observerDirectory(char* buffer, size_t capacity, FD& output) const {
+        const int root = _captureIdentity ? _captureIdentity->procRoot.fd() : -1;
         std::string_view self;
         if (root >= 0) {
             if (int error = validateProcRoot(root)) return error;
@@ -217,8 +225,11 @@ private:
         if (int error = NativeProc::readRecord(root >= 0 ? "self/status" : "/proc/self/status",
                 buffer, capacity, self, root >= 0 ? root : AT_FDCWD)) return error;
         if (int error = ExecNativeObservers::procNamespace(self, getpid())) return error;
+        return NativeProc::openTask(_child.pid, root >= 0 ? root : AT_FDCWD, output);
+    }
+    int captureDirectory(int expectedImage, char* buffer, size_t capacity, FD& output) const {
         FD directory;
-        if (int error = NativeProc::openTask(_child.pid, root >= 0 ? root : AT_FDCWD, directory)) return error;
+        if (int error = observerDirectory(buffer, capacity, directory)) return error;
         if (int error = imageStatus(expectedImage, directory.fd())) return error;
         if (int error = captureIdentityStatus(directory.fd(), buffer, capacity)) return error;
         output = std::move(directory);
@@ -317,9 +328,74 @@ public:
         output = std::move(owned);
         return 0;
     }
+    // Only for a gated, single-threaded launcher before its first event.
+    // Follow the kernel-created child without detaching it. The launch owner
+    // must still match both pins against its independent startup reports.
+    NativeWorkOutcome followStartupFork(const NativeWorkContext& context) {
+        if (!ownerThread()) return {-EPERM};
+        if (!_attached || _retired) return {-EPIPE};
+        if (_birth != Birth::Direct || _event || _stopped || _offspring) return {-EALREADY};
+        const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
+        int status = 0;
+        if (auto error = nextEvent(budget, status); !error.succeeded()) return fail(error);
+        if (WIFEXITED(status) || WIFSIGNALED(status)) {
+            _child.terminal = true;
+            return fail({-ESRCH});
+        }
+        _stopped = WIFSTOPPED(status);
+        const auto event = static_cast<unsigned>(status) >> 16;
+        if (int error = recordCreation(event, true)) return fail({error});
+        if (!_stopped || WSTOPSIG(status) != SIGTRAP || event != PTRACE_EVENT_FORK || !_offspring)
+            return fail({-EPROTO});
+        if (auto error = nextEvent(budget, status, *_offspring); !error.succeeded()) return fail(error);
+        if (WIFEXITED(status) || WIFSIGNALED(status)) {
+            _offspring->terminal = true;
+            return fail({-ESRCH});
+        }
+        if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP ||
+                (static_cast<unsigned>(status) >> 16) != PTRACE_EVENT_STOP) return fail({-EPROTO});
+        int actual;
+        if (int error = ExecNativeObservers::lifetimePid(_offspring->lifetime.fd(), actual, _child.pid))
+            return fail({error});
+        if (actual != _offspring->pid) return fail({-ESTALE});
+        if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
+        if (ptrace(PTRACE_DETACH, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
+        _parent = std::move(_child.lifetime);
+        _child = std::move(*_offspring);
+        _offspring.reset();
+        _birth = Birth::AwaitingReport;
+        if (int error = processLifetimeStatus(_parent.fd())) return fail({error});
+        if (ptrace(PTRACE_CONT, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
+        _stopped = false;
+        return {};
+    }
+    // Match a separate launch report before the loader can be released.
+    // A matching tracer number alone cannot establish a kernel birth event.
+    int matchStartupFork(int launcherPin, pid_t launcher, int initPin, pid_t init) {
+        if (!ownerThread()) return -EPERM;
+        if (!_attached || _retired) return -EPIPE;
+        if (_birth != Birth::AwaitingReport || _event || _stopped) return -ESTALE;
+        auto refuse = [this](int error) { beginRetirement(); return error; };
+        if (_child.pid != init) return refuse(-ESTALE);
+        if (int error = ExecNativeObservers::matchProcessPins(_parent.fd(), launcherPin, launcher)) return refuse(error);
+        if (int error = ExecNativeObservers::matchProcessPins(_child.lifetime.fd(), initPin, init)) return refuse(error);
+        FD directory;
+        constexpr auto capacity = NativeProcessIdentity::statusCapacity;
+        std::unique_ptr<char[]> buffer(new (std::nothrow) char[capacity]);
+        if (!buffer) return refuse(-ENOMEM);
+        if (int error = observerDirectory(buffer.get(), capacity, directory)) return refuse(error);
+        std::string_view record;
+        if (int error = NativeProc::readRecord("status", buffer.get(), capacity, record, directory.fd())) return refuse(error);
+        if (int error = observerStatus(record)) return refuse(error);
+        if (int error = ExecNativeObservers::namespaceInit(record, init)) return refuse(error);
+        if (int error = processLifetimeStatus(_child.lifetime.fd())) return refuse(error);
+        _birth = Birth::Matched;
+        return 0;
+    }
     NativeWorkOutcome waitExec(const NativeWorkContext& context, int expectedImage, Generation& output) {
         if (!ownerThread()) return {-EPERM};
         if (!_attached || _retired) return {-EPIPE};
+        if (_birth == Birth::AwaitingReport) return {-EPROTO};
         if (_held) return {-EBUSY};
         const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
         for (;;) {
@@ -624,7 +700,11 @@ public:
                         if (creation && creation != -EOPNOTSUPP) _untrackedCreation = true;
                         issueKills();
                     } else {
-                        if ((static_cast<unsigned>(status) >> 16) != 0) _untrackedCreation = true;
+                        // Cancellation can leave the pinned child's initial
+                        // auto-attach stop queued. It is not a further birth.
+                        const auto event = static_cast<unsigned>(status) >> 16;
+                        if (event && !(event == PTRACE_EVENT_STOP && WSTOPSIG(status) == SIGTRAP))
+                            _untrackedCreation = true;
                         kill(subject);
                     }
                 }
@@ -632,7 +712,7 @@ public:
                 return 0;
             };
             if (int error = drain(_child)) return {error};
-            if (_unexpected) if (int error = drain(*_unexpected)) return {error};
+            if (_offspring) if (int error = drain(*_offspring)) return {error};
             // Failure to pin an automatically traced creation requires the
             // owning worker to exit, so EXITKILL can retire that unknown task.
             if (complete && _untrackedCreation) return {-EUCLEAN};

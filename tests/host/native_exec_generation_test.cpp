@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/native-exec-generation.hpp>
+#include <darlingserver/native-child.hpp>
+#include <darlingserver/supervisor-packet.hpp>
 #include <cassert>
 #include <cstring>
 #include <string>
@@ -37,11 +39,18 @@ static void tracingStop(pid_t pid) {
 struct Child {
     pid_t pid;
     FD release, input, output;
-    explicit Child(const char* mode) {
+    explicit Child(const char* mode, bool newNamespace = false) {
         int start[2], finish[2], ready[2], report[2]{-1, -1};
         const bool reporting = !strcmp(mode, "--capture-child") || !strcmp(mode, "--failed");
         if (reporting) assert(pipe2(report, O_CLOEXEC) == 0);
         assert(pipe2(start, O_CLOEXEC) == 0 && pipe2(finish, O_CLOEXEC) == 0 && pipe2(ready, O_CLOEXEC) == 0);
+        int birth[2]{-1, -1};
+        const bool startup = !strcmp(mode, "--startup");
+        if (startup) {
+            assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, birth) == 0);
+            int enable = 1;
+            assert(!setsockopt(birth[0], SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable)));
+        }
         pid = fork(); assert(pid >= 0);
         if (!pid) {
             if (reporting) {
@@ -50,7 +59,7 @@ struct Child {
                 close(report[1]);
             }
             close(start[1]); close(finish[1]); close(ready[0]);
-            if (geteuid() == 0) {
+            if (!newNamespace && geteuid() == 0) {
                 assert(setgroups(0, nullptr) == 0 && setresgid(1001, 1001, 1001) == 0 &&
                     setresuid(1001, 1001, 1001) == 0 && prctl(PR_SET_DUMPABLE, 1) == 0);
             }
@@ -58,10 +67,35 @@ struct Child {
             close(finish[0]);
             assert(write(ready[1], "R", 1) == 1); close(ready[1]);
             byte(start[0]); close(start[0]);
+            if (startup) {
+                close(birth[0]);
+                assert(!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) && !prctl(PR_SET_DUMPABLE, 0));
+                int handle;
+                const auto scope = newNamespace ? NativeChild::PidNamespace::New : NativeChild::PidNamespace::Inherit;
+                pid_t init = NativeChild::create(scope, handle, NativeChild::Birth::Observed);
+                assert(init >= 0);
+                if (newNamespace) {
+                    if (!init) assert(getpid() == 1);
+                    assert(!setgroups(0, nullptr) && !setresgid(1001, 1001, 1001) &&
+                        !setresuid(1001, 1001, 1001) && !prctl(PR_SET_DUMPABLE, 0));
+                }
+                if (init) {
+                    assert(!sendSupervisorPacketN<1>(birth[1], &init, sizeof(init), &handle, 1));
+                    close(handle);
+                    close(birth[1]);
+                    int status;
+                    assert(waitpid(init, &status, 0) == init);
+                    _exit(WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : 125);
+                }
+                close(birth[1]);
+                byte(STDIN_FILENO);
+                mode = "--hold";
+            }
             execl("/proc/self/exe", "/proc/self/exe", mode, nullptr);
             _exit(125);
         }
         close(start[0]); close(finish[0]); close(ready[1]);
+        if (startup) { close(birth[1]); output = FD(birth[0]); }
         if (reporting) { close(report[1]); output = FD(report[0]); }
         byte(ready[0]); close(ready[0]);
         release = FD(start[1]); input = FD(finish[1]);
@@ -77,7 +111,9 @@ static std::unique_ptr<Observer> observe(Child& child) {
 int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--capture-child")) return captureChildMain();
     if (argc == 2 && !strcmp(argv[1], "--capture")) return captureTests();
-    if (argc == 2) {
+    const bool newNamespace = argc == 2 && !strcmp(argv[1], "--startup-namespace");
+    if (newNamespace) assert(!geteuid());
+    if (argc == 2 && !newNamespace) {
         if (!strcmp(argv[1], "--failed")) {
             assert(write(STDOUT_FILENO, "F", 1) == 1);
             byte(STDIN_FILENO);
@@ -103,7 +139,7 @@ int main(int argc, char** argv) {
         assert(read(STDIN_FILENO, &value, 1) == 0);
         return 0;
     }
-    assert(argc == 1);
+    assert(argc == 1 || newNamespace);
     alarm(30);
     {
         FD regular(open("/proc/self/status", O_PATH | O_CLOEXEC));
@@ -125,6 +161,43 @@ int main(int argc, char** argv) {
     assert(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
     FD executable(open("/proc/self/exe", O_PATH | O_CLOEXEC));
     assert(executable.fd() > 2);
+    for (bool substitute : {true, false}) {
+        Child launcher("--startup", newNamespace); auto observer = observe(launcher); launcher.go();
+        assert(observer->followStartupFork({}).succeeded());
+        assert(observer->followStartupFork({}).error == -EALREADY);
+        pollfd report{launcher.output.fd(), POLLIN, 0};
+        assert(poll(&report, 1, 3000) == 1);
+        std::array<FD, 1> handles;
+        pid_t init;
+        const ucred sender{launcher.pid, geteuid() ? getuid() : 1001, geteuid() ? getgid() : 1001};
+        assert(!receiveSupervisorPacketN(report.fd, sender, &init, sizeof(init), 1, handles));
+        FD server = pin(launcher.pid);
+        Observer::Generation first;
+        assert(observer->waitExec({}, executable.fd(), first).error == -EPROTO);
+        int result = observer->matchStartupFork(server.fd(), launcher.pid,
+            substitute ? server.fd() : handles[0].fd(), init);
+        if (substitute || !newNamespace) {
+            assert(result == -ESTALE);
+            assert(observer->matchStartupFork(server.fd(), launcher.pid, handles[0].fd(), init) == -EPIPE);
+            assert(observer->retire().succeeded());
+            int status;
+            assert(waitpid(launcher.pid, &status, 0) == launcher.pid && WIFEXITED(status) && WEXITSTATUS(status) == 125);
+            continue;
+        }
+        assert(!result);
+        assert(observer->matchStartupFork(server.fd(), launcher.pid, handles[0].fd(), init) == -ESTALE);
+        assert(write(launcher.input.fd(), "G", 1) == 1);
+        assert(observer->waitExec({}, executable.fd(), first).succeeded());
+        Observer::HeldObservation observed{};
+        assert(observer->heldObservation(observed) == 0 && observed.generation == 1 &&
+            observed.child == init && observed.formerThread == observed.child);
+        assert(observer->resume(first) == 0);
+        launcher.input = FD();
+        int status;
+        assert(observer->waitExit({}, first, status).succeeded() && WIFEXITED(status) && !WEXITSTATUS(status));
+        assert(waitpid(launcher.pid, &status, 0) == launcher.pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    }
+    if (newNamespace) return 0;
     Observer::Generation retiredTicket;
     {
         Child child("--hold"); auto observer = observe(child); child.go();
