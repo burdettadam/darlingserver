@@ -1641,8 +1641,18 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 			if (int error = verifyHeldRepair(observer, admit, authority)) return refuse(error);
 			if (int error = observerStatus()) return refuse(error);
 			if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
-			// A positive test ends at the verified stop. Never acknowledge
-			// release. DirectCaller drains the killed task before reporting.
+			// Never acknowledge release. Require the pinned native profile
+			// at the irreversible exit stop and consume the actual SIGKILL.
+			int status = 0;
+			if (int error = serviceStatus(observer.finishObserved(budget, held, _initialLoader.fd(),
+					NativeExecGenerationObserver::ExitMode::Terminate, status, [&]() -> int {
+						if (int error = connected()) return error;
+						if (int error = verifyHeldRepair(observer, admit, authority)) return error;
+						return observerStatus();
+					}))) return refuse(error);
+			if (int error = writerStatus()) return refuse(error);
+			if (int error = memorySourceStatus()) return refuse(error);
+			if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
 			return refuse(heldCredentialsVerified);
 		}
 #endif
@@ -1714,20 +1724,25 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 			if (int error = resumeLoader(observer, confirmed, budget)) return refuse(error);
 			Generation completed;
 			if (int error = holdRepairForCompletion(observer, admit, standards, completed, budget)) return refuse(error);
-			if (int error = verifyHeldRepair(observer, admit, standards)) return refuse(error);
-			if (int error = resumeLoader(observer, completed, budget)) return refuse(error);
-			resumed = completed;
-		}
-		if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
-		if (int error = writerStatus()) return refuse(error);
-		if (completion == OrdinaryCompletion::SuccessfulExit) {
-			// Use the last authenticated continuation. Consume
-			// the actual kernel exit before teardown can kill the child.
+			if (completion == OrdinaryCompletion::SuccessfulExit) {
+				int status = 0;
+				if (int error = serviceStatus(observer.finishObserved(budget, completed, _initialLoader.fd(),
+						NativeExecGenerationObserver::ExitMode::Execute, status, [&]() -> int {
+							if (int error = verifyHeldRepair(observer, admit, standards)) return error;
+							return observerStatus();
+						}))) return refuse(error);
+				if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return refuse(-ECHILD);
+			} else {
+				if (int error = verifyHeldRepair(observer, admit, standards)) return refuse(error);
+				if (int error = resumeLoader(observer, completed, budget)) return refuse(error);
+			}
+		} else if (completion == OrdinaryCompletion::SuccessfulExit) {
 			int status = 0;
 			if (int error = serviceStatus(observer.waitExit(budget, resumed, status))) return refuse(error);
 			if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return refuse(-ECHILD);
-			if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
 		}
+		if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
+		if (int error = writerStatus()) return refuse(error);
 #ifdef DSERVER_OBSERVED_APPARMOR
 		if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision, _memoryLaunch->scopeChanges)) return refuse(error);
 #endif

@@ -198,6 +198,39 @@ int main(int argc, char** argv) {
         assert(waitpid(launcher.pid, &status, 0) == launcher.pid && WIFEXITED(status) && !WEXITSTATUS(status));
     }
     if (newNamespace) return 0;
+    for (int scenario : {0, 1, 2}) {
+        auto mode = scenario == 0 ? Observer::ExitMode::Execute : Observer::ExitMode::Terminate;
+        Child child("--hold");
+        std::unique_ptr<Observer> observer;
+        std::vector<gid_t> groups;
+        if (geteuid()) {
+            int n = getgroups(0, nullptr);
+            assert(n >= 0);
+            groups.resize(n);
+            assert(getgroups(n, groups.data()) == n);
+        }
+        Observer::CaptureIdentity profile{geteuid() ? getuid() : 1001u, geteuid() ? getgid() : 1001u,
+            groups, FD(open("/proc/self/ns/user", O_RDONLY | O_CLOEXEC))};
+        assert(!Observer::prepare(pin(child.pid), child.pid, pin(getpid()), getpid(), observer, std::move(profile)));
+        child.go();
+        Observer::Generation held;
+        assert(observer->waitExec({}, executable.fd(), held).succeeded());
+        child.input = FD();
+        int status = -1;
+        assert(observer->finishObserved({}, {}, executable.fd(), mode, status, [] { return 0; }).error == -ESTALE && status == -1);
+        if (scenario == 2) {
+            // Reject after arming TRACEEXIT. Retirement must consume the delayed stop.
+            assert(observer->finishObserved({}, held, executable.fd(), mode, status,
+                [] { return -ECANCELED; }).error == -ECANCELED);
+            assert(status == -1 && observer->retire().succeeded());
+            continue;
+        }
+        auto result = observer->finishObserved({}, held, executable.fd(), mode, status, [] { return 0; });
+        assert(result.succeeded());
+        if (mode == Observer::ExitMode::Terminate) assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+        else assert(WIFEXITED(status) && !WEXITSTATUS(status));
+        assert(observer->retire().succeeded());
+    }
     Observer::Generation retiredTicket;
     {
         Child child("--hold"); auto observer = observe(child); child.go();

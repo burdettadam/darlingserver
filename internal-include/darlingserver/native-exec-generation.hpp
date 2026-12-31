@@ -92,8 +92,11 @@ private:
     std::optional<Subject> _offspring;
     enum class Birth { Direct, AwaitingReport, Matched };
     Birth _birth = Birth::Direct;
+    static constexpr unsigned long traceOptions = PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL | PTRACE_O_TRACESYSGOOD |
+            PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK;
     bool _untrackedCreation = false;
     bool _attached = false, _retired = false, _held = false, _stopped = false;
+    bool _exitPendingReap = false;
     bool _interruptPending = false, _killIssued = false;
     uint64_t _event = 0;
     uint64_t _holdVersion = 0, _lastResumed = 0;
@@ -137,7 +140,7 @@ private:
         if (_retired || !_attached) return;
         _retired = true;
         _held = false;
-        if (_child.terminal) return;
+        if (_child.terminal || _exitPendingReap) return;
         if (_stopped) { issueKills(); return; }
         if (_interruptPending) return;
         // Stop first so a queued creation event cannot be lost behind our kill.
@@ -316,9 +319,7 @@ public:
         std::unique_ptr<NativeExecGenerationObserver> owned;
         try { owned.reset(new NativeExecGenerationObserver(std::move(childPin), child, std::move(parentPin), std::move(identity))); }
         catch (const std::bad_alloc&) { return -ENOMEM; }
-        const unsigned long options = PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL | PTRACE_O_TRACESYSGOOD |
-            PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK;
-        if (ptrace(PTRACE_SEIZE, child, nullptr, options) < 0) return -errno;
+        if (ptrace(PTRACE_SEIZE, child, nullptr, traceOptions) < 0) return -errno;
         owned->_attached = true;
         // A refusal after seize requests SIGKILL; it does not report a reap.
         // The launch owner retains cleanup responsibility on its worker.
@@ -556,6 +557,67 @@ public:
             output = status; return {};
         } catch (const std::bad_alloc&) { return fail({-ENOMEM}); }
     }
+    // Inspect the pinned Linux identity while the kernel still has the
+    // task's credentials, executable and namespace. A terminal check sends
+    // SIGKILL at the original hold and must never resume guest instructions.
+    enum class ExitMode { Execute, Terminate };
+    template<class Validate>
+    NativeWorkOutcome finishObserved(const NativeWorkContext& context, const Generation& held,
+            int image, ExitMode mode, int& output, Validate validate) {
+        if (!ownerThread()) return {-EPERM};
+        if (!_attached || _retired) return {-EPIPE};
+        if (!heldGeneration(held)) return {-ESTALE};
+        if (!_captureIdentity) return fail({-EPERM});
+        const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
+        if (int error = profileStatus(image)) return fail({error});
+        if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
+        // SETOPTIONS replaces the complete mask. Preserve EXITKILL and all
+        // creation events, including those we must reject and drain.
+        if (ptrace(PTRACE_SETOPTIONS, _child.pid, nullptr, traceOptions | PTRACE_O_TRACEEXIT) < 0)
+            return fail({-errno});
+        if (int error = validate()) return fail({error});
+        if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
+        if (mode == ExitMode::Terminate) {
+            if (syscall(SYS_pidfd_send_signal, _child.lifetime.fd(), SIGKILL, nullptr, 0)) return fail({-errno});
+            _killIssued = true;
+            _held = _stopped = false;
+        } else if (mode == ExitMode::Execute) {
+            if (int error = resume(held)) return fail({error});
+        } else return fail({-EINVAL});
+        int status = 0;
+        if (auto error = nextEvent(budget, status); !error.succeeded()) return fail(error);
+        if (!WIFSTOPPED(status)) {
+            if (WIFEXITED(status) || WIFSIGNALED(status)) {
+                _child.terminal = true;
+                _attached = false;
+                _retired = true;
+            }
+            return fail({-EPROTO});
+        }
+        _stopped = true;
+        const unsigned event = static_cast<unsigned>(status) >> 16;
+        if (int error = recordCreation(event)) return fail({error});
+        if (event != PTRACE_EVENT_EXIT || WSTOPSIG(status) != SIGTRAP) return fail({-EPROTO});
+        unsigned long announced = 0;
+        int error = ptrace(PTRACE_GETEVENTMSG, _child.pid, nullptr, &announced) < 0 ? -errno : profileStatus(image);
+        // The kernel has already committed to exit. Complete that exit even
+        // when identity verification failed. No other stop is continued.
+        if (ptrace(PTRACE_CONT, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
+        _stopped = false;
+        _exitPendingReap = true;
+        if (auto result = nextEvent(budget, status); !result.succeeded()) return fail(result);
+        if (!WIFEXITED(status) && !WIFSIGNALED(status)) return fail({-EPROTO});
+        _child.terminal = true;
+        _attached = false;
+        _retired = true;
+        if (error) return {error};
+        if (announced != static_cast<unsigned>(status) ||
+                (mode == ExitMode::Terminate && (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL)))
+            return {-EPROTO};
+        if (auto result = budget.checkpoint(); !result.succeeded()) return result;
+        output = status;
+        return {};
+    }
     int heldObservation(HeldObservation& output) const noexcept {
         if (!ownerThread()) return -EPERM;
         if (!_attached || _retired) return -EPIPE;
@@ -668,7 +730,7 @@ public:
         // A forked copy closes its inherited handles but does not own cleanup.
         if (getpid() != _ownerProcess) return;
         if (!_attached) return;
-        if (!_stopped && !_child.terminal) _untrackedCreation = true;
+        if (!_stopped && !_child.terminal && !_exitPendingReap) _untrackedCreation = true;
         _retired = true;
         _held = false;
         issueKills();
@@ -693,7 +755,15 @@ public:
                     if (&subject == &_child && _interruptPending && !_killIssued)
                         _untrackedCreation = true;
                 } else if (waited == subject.pid && WIFSTOPPED(status)) {
-                    if (&subject == &_child) {
+                    if (WSTOPSIG(status) == SIGTRAP && static_cast<unsigned>(status) >> 16 == PTRACE_EVENT_EXIT) {
+                        // A cancellation can leave a kernel exit stop queued.
+                        // This event cannot return to user space.
+                        if (ptrace(PTRACE_CONT, subject.pid, nullptr, nullptr) < 0 && errno != ESRCH) return -errno;
+                        if (&subject == &_child) {
+                            _interruptPending = _stopped = false;
+                            _exitPendingReap = true;
+                        }
+                    } else if (&subject == &_child) {
                         _stopped = true;
                         _interruptPending = false;
                         const int creation = recordCreation(static_cast<unsigned>(status) >> 16);
