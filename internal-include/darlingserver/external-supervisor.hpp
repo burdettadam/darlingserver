@@ -267,6 +267,7 @@ private:
 	static int prepareMemoryLaunch(std::optional<MemoryLaunch>& launch);
 	int memorySourceStatus() const;
 	int observerStatus() const;
+	int checkLauncher(ExecNativeObservers::Detail::LauncherThreads& threads) const;
 	int resumeLoader(NativeExecGenerationObserver& observer,
 		const NativeExecGenerationObserver::Generation& held, const NativeWorkContext& budget) const;
 	NativeExecGenerationObserver::LaunchBinding memoryBinding() const;
@@ -365,6 +366,7 @@ public:
 		const std::array<std::shared_ptr<NativePipe>, 3> _pipes{};
 		Protocol::Binding _expected{};
 		NativeStandardSnapshot _descriptions;
+		ExecNativeObservers::Detail::LauncherThreads _launcherThreads;
 		uint32_t _preservedMask = 0;
 		enum class State { Empty, Pending, Taken, Preserved, Discarded };
 		State _state = State::Empty;
@@ -404,6 +406,7 @@ public:
 			if (_state == State::Empty || pending() || _confirmed) {
 				_confirmed.reset();
 				_completion.reset();
+				_launcherThreads = {};
 				_descriptions = {};
 				_state = State::Discarded;
 			}

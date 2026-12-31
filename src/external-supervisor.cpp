@@ -190,16 +190,23 @@ int ExternalSupervisor::prepareMemoryObserver(std::unique_ptr<NativeExecGenerati
 namespace {
 using LaunchProfile = NativeExecGenerationObserver::CaptureIdentity;
 
-int checkOrdinaryProfile(int task, const LaunchProfile& expected) try {
+int checkOrdinaryProfile(int task, const LaunchProfile& expected, char* buffer) {
 	if (int error = NativeProcessIdentity::matchUserNamespace(task, expected.userNamespace.fd()))
 		return error;
-	constexpr auto capacity = NativeProcessIdentity::statusCapacity;
-	std::unique_ptr<char[]> buffer(new char[capacity]);
 	std::string_view status;
-	if (int error = NativeProc::readRecord("status", buffer.get(), capacity, status, task)) return error;
-	if (int error = NativeProcessIdentity::credentials(status, expected.uid, expected.gid, expected.groups))
+	if (int error = NativeProc::readRecord("status", buffer, NativeProcessIdentity::statusCapacity, status, task))
 		return error;
-	return 0;
+#ifdef DSERVER_OBSERVED_APPARMOR
+	int nnp;
+	if (int error = ExecNativeObservers::field(status, "NoNewPrivs:", nnp)) return error;
+	if (nnp != 1) return -EPERM;
+#endif
+	return NativeProcessIdentity::credentials(status, expected.uid, expected.gid, expected.groups);
+}
+
+int checkOrdinaryProfile(int task, const LaunchProfile& expected) try {
+	std::unique_ptr<char[]> buffer(new char[NativeProcessIdentity::statusCapacity]);
+	return checkOrdinaryProfile(task, expected, buffer.get());
 } catch (const std::bad_alloc&) { return -ENOMEM; }
 
 // Only the service-selected launch profile supplies the expected credentials.
@@ -1361,9 +1368,7 @@ int ExternalSupervisor::respondMemory(bool initial, NativeExecGenerationObserver
 		auto validate = [&]() -> int {
 			if (int error = serviceStatus(budget.checkpoint())) return error;
 			if (int error = memorySourceStatus()) return error;
-			if (int error = checkImages(_serverImage.fd(), {_launcher.pid}, selectedImageRoot(_memoryLaunch))) return error;
-			if (int error = ExecNativeObservers::Detail::inspectTask(_parent.fd(), _launcher.pid, 0,
-				ExecNativeObservers::ThreadPolicy::Server, &serverThreads)) return error;
+			if (int error = checkLauncher(serverThreads)) return error;
 			if (int error = observer.validateHeldForLaunch(held, launch)) return error;
 			return SupervisorTransport::channelShutdownStatus(initial ? _initial.fd() : _replacement.fd(),
 				initial ? _replacement.fd() : -1);
@@ -1413,6 +1418,35 @@ int ExternalSupervisor::verifyHeldRepair(const NativeExecGenerationObserver& obs
 	return authority._descriptions.compare(current);
 }
 
+int ExternalSupervisor::checkLauncher(ExecNativeObservers::Detail::LauncherThreads& threads) const {
+	if (int error = checkImages(_serverImage.fd(), {_launcher.pid}, selectedImageRoot(_memoryLaunch))) return error;
+	auto inspect = [&] {
+		return ExecNativeObservers::Detail::inspectTask(_parent.fd(), _launcher.pid, 0,
+			ExecNativeObservers::ThreadPolicy::Server, &threads);
+	};
+	if (int error = inspect()) return error;
+#ifdef DSERVER_OBSERVED_APPARMOR
+	if (const auto* profile = enrollmentProfile(_memoryLaunch)) {
+		// For a single leader inspectTask retains only the count and pidfd.
+		if (threads.count == 1) {
+			FD task;
+			if (int error = NativeProc::openTask(_launcher.pid, selectedImageRoot(_memoryLaunch), task)) return error;
+			if (int error = checkOrdinaryProfile(task.fd(), *profile)) return error;
+		} else {
+			std::unique_ptr<char[]> buffer(new char[NativeProcessIdentity::statusCapacity]);
+			for (int i = 0; i < threads.count; ++i) {
+				const auto& member = threads.members[i];
+				if (int error = checkOrdinaryProfile(member.directory.fd(), *profile, buffer.get())) return error;
+				if (int error = ObservedAppArmor::checkRole(member.tid, ObservedAppArmor::runtimeLabel)) return error;
+			}
+		}
+		// Bracket numeric role checks with the original task directories and pidfd.
+		return inspect();
+	}
+#endif
+	return 0;
+}
+
 int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& observer,
 	const Protocol::Binding& admit, IssuedStandards& authority,
 	NativeExecGenerationObserver::Generation& completion, const NativeWorkContext& context) {
@@ -1442,12 +1476,17 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 	};
 	if (int error = receive()) return refuse(error);
 	try {
-		ExecNativeObservers::Detail::LauncherThreads threads;
+		ExecNativeObservers::Detail::LauncherThreads local;
+		auto* threads = &local;
+#ifdef DSERVER_OBSERVED_APPARMOR
+		if (_memoryLaunch->deliverInitialImage) {
+			threads = &authority._launcherThreads;
+			if (threads->count < 1 || (threads->count > 1 && !threads->members)) return refuse(-ESTALE);
+		}
+#endif
 		auto connected = [&]() -> int {
 			if (int error = SupervisorTransport::channelShutdownStatus(channel)) return error;
-			if (int error = checkImages(_serverImage.fd(), {_launcher.pid}, selectedImageRoot(_memoryLaunch))) return error;
-			return ExecNativeObservers::Detail::inspectTask(_parent.fd(), _launcher.pid, 0,
-				ExecNativeObservers::ThreadPolicy::Server, &threads);
+			return checkLauncher(*threads);
 		};
 		if (int error = connected()) return refuse(error);
 		NativeExecGenerationObserver::Generation held;
@@ -1612,9 +1651,7 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 		auto parentStatus = [&]() -> int {
 			if (!owned) return evidence.recheck();
 			if (int error = memorySourceStatus()) return error;
-			if (int error = checkImages(_serverImage.fd(), {_launcher.pid}, selectedImageRoot(_memoryLaunch))) return error;
-			return ExecNativeObservers::Detail::inspectTask(_parent.fd(), _launcher.pid, 0,
-				ExecNativeObservers::ThreadPolicy::Server, &serverThreads);
+			return checkLauncher(serverThreads);
 		};
 		if (!owned) {
 			if (int error = evidence.begin(_parent.fd(), _launcher.pid, _child.fd(), _expected.nativeProcess))
@@ -1739,6 +1776,12 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 						authority->_state = IssuedStandards::State::Preserved;
 						authority->_confirmed = held;
 					}
+#ifdef DSERVER_OBSERVED_APPARMOR
+					// Keep the original worker pins across the loader's registration
+					// window. A fresh set at completion cannot establish continuity.
+					if ((repair || preserveHold) && _memoryLaunch->deliverInitialImage)
+						authority->_launcherThreads = std::move(serverThreads);
+#endif
 					*heldConfirmation = held;
 					return 0;
 				}
