@@ -198,7 +198,32 @@ static void issuedStandardsPackets() {
     for (const auto& owner : aliases) check(!dserver_native_standard_verify_alias(inert.fd(), owner.fd()));
 }
 
+static void policyCancellation() {
+	int pair[2];
+	check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+	FD service(pair[0]), peer(pair[1]);
+	const auto budget = NativeWorkContext{}.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(2));
+	for (bool revision : {false, true}) {
+		int pipe[2];
+		check(!pipe2(pipe, O_CLOEXEC | O_NONBLOCK));
+		FD watch(pipe[0]), trigger(pipe[1]);
+		SupervisorTransport::PolicyWatches policy{revision ? watch.fd() : -1, revision ? -1 : watch.fd()};
+		auto wait = [&](short events) {
+			return SupervisorTransport::waitCapture(budget, service.fd(), -1, -1, events, -1, -1, -1, policy);
+		};
+		check(wait(POLLOUT).succeeded());
+		check(write(trigger.fd(), "x", 1) == 1);
+		check(wait(POLLIN).error == -ESTALE);
+		check(send(peer.fd(), "y", 1, 0) == 1);
+		check(wait(POLLIN).error == -ESTALE && wait(POLLOUT).error == -ESTALE);
+		char byte;
+		check(read(watch.fd(), &byte, 1) == 1 && byte == 'x');
+		check(recv(service.fd(), &byte, 1, MSG_DONTWAIT) == 1 && byte == 'y');
+	}
+}
+
 int main() {
+	policyCancellation();
     closedThreeSlots();
     issuedStandardsPackets();
 	closedSlots();

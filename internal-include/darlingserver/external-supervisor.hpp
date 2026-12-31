@@ -244,6 +244,7 @@ private:
 	int releaseObservedChild(const NativeWorkContext& context);
 	std::optional<LaunchCaller> _caller;
 	std::optional<StartupWriterPin> _writer;
+	int waitForPeer(int fd, short events, const NativeWorkContext& budget, int paired = -1) const;
 	int writerFd() const { return _writer ? _writer->lifetime.fd() : -1; }
 	int callerFd() const { return _caller ? _caller->lifetime.fd() : -1; }
 	int writerStatus() const;

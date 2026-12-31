@@ -390,14 +390,25 @@ int SupervisorEndpoint::waitPending(int listener, int callerPin, NativeWorkConte
 		listener, childPin, launcherPin, POLLIN, callerPin, -1, writerPin));
 }
 
+int ExternalSupervisor::waitForPeer(int fd, short events, const NativeWorkContext& budget, int paired) const {
+	SupervisorTransport::PolicyWatches watches{-1, -1};
+#ifdef DSERVER_OBSERVED_APPARMOR
+	if (_memoryObserverSession) {
+		if (!_memoryLaunch || _memoryLaunch->policyRevision.fd() < 0 || _memoryLaunch->scopeChanges.fd() < 0) return -ENODATA;
+		watches = {_memoryLaunch->policyRevision.fd(), _memoryLaunch->scopeChanges.fd()};
+	}
+#endif
+	return serviceStatus(SupervisorTransport::waitCapture(budget, fd, _child.fd(), _parent.fd(),
+		events, callerFd(), paired, writerFd(), watches));
+}
+
 // Readiness can lapse before a nonblocking accept or receive. Retry only
 // unconsumed input, retaining the original deadline and both process pins.
 template<class Read>
 int ExternalSupervisor::awaitInput(int fd, const NativeWorkContext& budget, Read read) const {
 	if (fd < 0) return -EBADF;
 	for (;;) {
-		if (int error = serviceStatus(SupervisorTransport::waitCapture(budget, fd, _child.fd(), _parent.fd(),
-			POLLIN, callerFd(), fd == _initial.fd() ? _replacement.fd() : -1, writerFd())))
+		if (int error = waitForPeer(fd, POLLIN, budget, fd == _initial.fd() ? _replacement.fd() : -1))
 			return error;
 		int error = read();
 		if (!wouldRetry(error)) return error;
@@ -429,7 +440,7 @@ int ExternalSupervisor::observerStatus() const {
 template<class Validate, class Send>
 int ExternalSupervisor::sendReply(int fd, const NativeWorkContext& budget, Validate validate, Send send) const {
 	for (;;) {
-		if (int error = serviceStatus(SupervisorTransport::waitCapture(budget, fd, _child.fd(), _parent.fd(), POLLOUT, callerFd(), -1, writerFd())))
+		if (int error = waitForPeer(fd, POLLOUT, budget))
 			return error;
 		if (int error = validate()) return error;
 		if (int error = _memoryObserverSession ? observerStatus() : writerStatus()) return error;
