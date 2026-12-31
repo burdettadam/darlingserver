@@ -611,7 +611,8 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 		return error;
 	}
 #ifdef DSERVER_OBSERVED_APPARMOR
-	if (int error = ObservedAppArmor::pinPolicy(candidate->policyRevision, candidate->scopeChanges)) {
+	if (int error = ObservedAppArmor::pinPolicy(candidate->policyRevision, candidate->scopeChanges,
+			candidate->privateCommand.has_value())) {
 		image = std::move(candidate->verifiedInitialImage);
 		return error;
 	}

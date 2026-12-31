@@ -8,7 +8,7 @@
 #include <unistd.h>
 
 namespace DarlingServer::ObservedAppArmor {
-int pinPolicy(FD& output, FD& scopeChanges) noexcept;
+int pinPolicy(FD& output, FD& scopeChanges, bool restricted) noexcept;
 int policyStatus(const FD& revision, const FD& scopeChanges) noexcept;
 
 

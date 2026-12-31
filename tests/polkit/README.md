@@ -323,6 +323,16 @@ load an unrelated inert profile after darlingserver starts. Require the
 attempt to fail and drain even though the role hashes still match. For the positive case require the observed ordinary
 program to exit successfully and the service cgroup to drain.
 
+For a selected set-ID command the disposable VM must report `Y` at
+`/sys/module/apparmor/parameters/lock_policy` after loading the profiles
+and before launch. The supervisor only reads this sysfs attribute. Never
+lock a shared host for this test. Compare two fresh snapshots. With an
+unlocked policy require refusal before caller creation, no prefix and no
+ownership records. With a locked policy require the existing role, hash,
+revision and tracing checks through the held stop. Use the ordinary launch
+for the policy reload control. The lock covers AppArmor policy loading.
+Yama scope remains subject to the separate procfs watch described above.
+
 This focused policy leaves other host operations broadly permitted. It
 cannot prove exclusive access to the supervisor role, immutable host policy,
 or retirement of earlier observers. Never use a matching label as a

@@ -80,8 +80,15 @@ int policyStatus(const FD& revision, const FD& scopeChanges) noexcept {
 	return result ? -ESTALE : 0;
 }
 
-int pinPolicy(FD& output, FD& scopeChanges) noexcept {
+int pinPolicy(FD& output, FD& scopeChanges, bool restricted) noexcept {
 	if (output || scopeChanges || &output == &scopeChanges) return -EBUSY;
+	// The disposable VM owner must finish loading policy before a
+	// restricted launch. Never lock policy on the service's behalf.
+	// Keep the revision watch and profile verification even when locked.
+	if (restricted) {
+		if (int error = match(AT_FDCWD, "/sys/module/apparmor/parameters/lock_policy",
+				"Y", SYSFS_MAGIC)) return error;
+	}
 	// Arm before sampling. This detects VFS writes to the watched procfs
 	// inode, not changes through every possible sysctl interface.
 	FD changes(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
