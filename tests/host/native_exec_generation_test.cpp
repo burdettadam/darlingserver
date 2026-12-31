@@ -91,6 +91,11 @@ struct Child {
                 byte(STDIN_FILENO);
                 mode = "--hold";
             }
+            if (!strcmp(mode, "--single") || !strcmp(mode, "--unlimited")) {
+                assert(!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
+                const struct rlimit tasks{0, 0};
+                if (!strcmp(mode, "--single")) assert(!setrlimit(RLIMIT_NPROC, &tasks));
+            }
             execl("/proc/self/exe", "/proc/self/exe", mode, nullptr);
             _exit(125);
         }
@@ -127,6 +132,12 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[1], "--again")) {
             execl("/proc/self/exe", "/proc/self/exe", "--hold", nullptr);
             return 125;
+        }
+        if (!strcmp(argv[1], "--single")) {
+            struct rlimit tasks{};
+            assert(!getrlimit(RLIMIT_NPROC, &tasks) && !tasks.rlim_cur && !tasks.rlim_max);
+            assert(fork() == -1 && errno == EAGAIN);
+            return 0;
         }
         if (!strcmp(argv[1], "--fork")) {
             pid_t child = fork();
@@ -198,9 +209,11 @@ int main(int argc, char** argv) {
         assert(waitpid(launcher.pid, &status, 0) == launcher.pid && WIFEXITED(status) && !WEXITSTATUS(status));
     }
     if (newNamespace) return 0;
-    for (int scenario : {0, 1, 2}) {
-        auto mode = scenario == 0 ? Observer::ExitMode::Execute : Observer::ExitMode::Terminate;
-        Child child("--hold");
+    struct rlimit original{}, current{};
+    assert(!getrlimit(RLIMIT_NPROC, &original) && original.rlim_max);
+    for (int scenario : {0, 1, 2, 3, 4}) {
+        auto mode = scenario == 0 || scenario == 3 ? Observer::ExitMode::Execute : Observer::ExitMode::Terminate;
+        Child child(scenario == 3 ? "--single" : scenario == 4 ? "--unlimited" : "--hold");
         std::unique_ptr<Observer> observer;
         std::vector<gid_t> groups;
         if (geteuid()) {
@@ -211,9 +224,15 @@ int main(int argc, char** argv) {
         }
         Observer::CaptureIdentity profile{geteuid() ? getuid() : 1001u, geteuid() ? getgid() : 1001u,
             groups, FD(open("/proc/self/ns/user", O_RDONLY | O_CLOEXEC))};
+        profile.singleTask = scenario >= 3;
         assert(!Observer::prepare(pin(child.pid), child.pid, pin(getpid()), getpid(), observer, std::move(profile)));
         child.go();
         Observer::Generation held;
+        if (scenario == 4) {
+            assert(observer->waitExec({}, executable.fd(), held).error == -EPERM);
+            assert(observer->retire().succeeded());
+            continue;
+        }
         assert(observer->waitExec({}, executable.fd(), held).succeeded());
         child.input = FD();
         int status = -1;
@@ -231,6 +250,8 @@ int main(int argc, char** argv) {
         else assert(WIFEXITED(status) && !WEXITSTATUS(status));
         assert(observer->retire().succeeded());
     }
+    assert(!getrlimit(RLIMIT_NPROC, &current));
+    assert(current.rlim_cur == original.rlim_cur && current.rlim_max == original.rlim_max);
     Observer::Generation retiredTicket;
     {
         Child child("--hold"); auto observer = observe(child); child.go();

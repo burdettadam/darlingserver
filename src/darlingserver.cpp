@@ -1877,6 +1877,14 @@ int main(int argc, char** argv) {
 
 		// drop our privileges now
 		perma_drop_privileges(originalUID, originalGID);
+#if defined(DSERVER_QUALIFY_UID_OUTPUT) || defined(DSERVER_QUALIFY_HELD_CREDENTIALS)
+		// Only the disposable namespace init is single-task. Leave the
+		// server and the invoking user's resource limits untouched.
+		const struct rlimit tasks{0, 0};
+		if (!DarlingServer::InstalledWritable::observed || !getuid() ||
+				prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1 ||
+				setrlimit(RLIMIT_NPROC, &tasks)) _exit(EX_OSERR);
+#endif
 		if (DarlingServer::InstalledWritable::observed) {
 			if (protectStartupMemory()) _exit(EX_OSERR);
 		} else {

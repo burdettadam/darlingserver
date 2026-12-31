@@ -163,7 +163,7 @@ static int prepareLaunchObserver(const ExternalSupervisor::MemoryLaunch& launch,
 		if (proc.fd() < 0) return -errno;
 	}
 	NativeExecGenerationObserver::CaptureIdentity profile{
-		selected.uid, selected.gid, selected.groups, std::move(user), std::move(proc)};
+		selected.uid, selected.gid, selected.groups, std::move(user), std::move(proc), selected.singleTask};
 	return NativeExecGenerationObserver::prepare(std::move(child), childPid,
 		std::move(parent), parentPid, output, std::move(profile));
 }
@@ -635,6 +635,9 @@ pid_t ExternalSupervisor::LaunchAuthority::createCaller(
 	const int flags = fcntl(_attempt->callerImage.fd(), F_GETFL);
 	if (flags < 0) return -errno;
 	if (!(flags & O_PATH)) return -EINVAL;
+#if defined(DSERVER_QUALIFY_UID_OUTPUT) || defined(DSERVER_QUALIFY_HELD_CREDENTIALS)
+	identity.singleTask = true;
+#endif
 	std::optional<MemoryLaunch> candidate(MemoryLaunch{std::move(identity),
 		std::move(image), validate, escrowStandardPlans, _selection->deliverInitialImage});
 	candidate->commandLine = _selection->commandLine;

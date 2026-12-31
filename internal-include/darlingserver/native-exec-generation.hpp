@@ -6,6 +6,7 @@
 #include <darlingserver/native-image-memory.hpp>
 #include <darlingserver/native-process-identity.hpp>
 #include <sys/ptrace.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
@@ -34,6 +35,7 @@ public:
         // Optional independently retained procfs view in this PID namespace.
         // Never supplied by a capture request or inherited by the guest.
         FD procRoot{};
+        bool singleTask = false;
     };
     struct LaunchBinding {
         int parentPin, childPin;
@@ -205,6 +207,16 @@ private:
         if (int error = observerStatus(record)) return error;
         const auto& identity = *_captureIdentity;
         if (int error = NativeProcessIdentity::credentials(record, identity.uid, identity.gid, identity.groups)) return error;
+        if (identity.singleTask) {
+            // The ptrace owner holds this exact task. Check the native limit
+            // independently at exec, completion and the kernel exit stop.
+            int nnp = 0;
+            if (!identity.uid || ExecNativeObservers::field(record, "NoNewPrivs:", nnp) || nnp != 1)
+                return -EPERM;
+            struct rlimit tasks{};
+            if (prlimit(_child.pid, RLIMIT_NPROC, nullptr, &tasks)) return -errno;
+            if (tasks.rlim_cur || tasks.rlim_max) return -EPERM;
+        }
         return NativeProcessIdentity::matchUserNamespace(directory, identity.userNamespace.fd());
     }
     int observerStatus(std::string_view record) const {
@@ -655,6 +667,7 @@ public:
         const auto& recorded = *_captureIdentity;
         const auto& selected = launch.identity;
         if (recorded.uid != selected.uid || recorded.gid != selected.gid || recorded.groups != selected.groups ||
+                recorded.singleTask != selected.singleTask ||
                 launch.launcher.uid != selected.uid || launch.launcher.gid != selected.gid) return -ESTALE;
         if (int error = ExecNativeObservers::matchProcessPins(_parent.fd(), launch.parentPin, launch.launcher.pid)) return error;
         if (int error = ExecNativeObservers::matchProcessPins(_child.lifetime.fd(), launch.childPin, launch.child)) return error;
