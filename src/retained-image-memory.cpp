@@ -512,6 +512,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope&
 	if (int error = preserve ? SupervisorIssuedStandards::preservedStop(selected, plan->openMask(), published, request, expected) :
 		published ? SupervisorIssuedStandards::publication(selected, request, expected) :
 		SupervisorIssuedStandards::completion(selected, request, expected)) return {error};
+	if (installedRepair && published) request.format = htole32(SupervisorIssuedStandards::installedPublication);
 #ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
 	if (installedRepair && published) request.format = htole32(SupervisorIssuedStandards::terminalPublication);
 #endif
@@ -537,8 +538,9 @@ NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope&
 	if (outcome.succeeded() && std::memcmp(&received, expectedReply, size)) outcome = {-ESTALE};
 	if (outcome.succeeded()) outcome = budget.checkpoint();
 	if (outcome.succeeded()) {
-		if (published) scope.channel = FD();
-		else {
+		// Keep the shutdown guard armed through final owner checks.
+		if (published && !holdsCompletion()) scope.channel = FD();
+		if (!published) {
 			if (installedRepair) scope.heldCredentials.emplace(received);
 			_issuedPhase.stop = IssuedPhase::Stop::Held;
 		}

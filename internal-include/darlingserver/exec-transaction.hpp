@@ -5,6 +5,7 @@
 #include <darlingserver/exec-publication.hpp>
 #include <darlingserver/native-work.hpp>
 #include <darlingserver/supervisor-issued-standards.hpp>
+#include <darlingserver/supervisor-packet.hpp>
 #include <darlingserver/process-lifetime.hpp>
 #include <memory>
 #include <type_traits>
@@ -126,9 +127,9 @@ public:
 	// Blocking lane, outside Process and task locks. The callback revalidates
 	// the exact attempt under the Process lock, commits, then publishes outside
 	// the locks. No success notice is possible for an unfinished transaction.
-	template<class Capture, class Binding, class Image, class Lifetime, class CommitAndPublish>
+	template<class Capture, class Binding, class Image, class Lifetime, class CommitAndPublish, class Finish>
 	NativeWorkOutcome withRepairStop(const NativeWorkContext& context, Capture& capture,
-		const Binding& admit, const Image& image, const Lifetime& lifetime, CommitAndPublish publish) {
+		const Binding& admit, const Image& image, const Lifetime& lifetime, CommitAndPublish publish, Finish finish) {
 		if (_route != Route::Selected || !_supervisor || !_plan || !_confirmation ||
 			!_credentials.ready() || needsVerification()) return {-ESTALE};
 		static_assert(std::is_same_v<Capture, ReplacementImageMemoryCapture>);
@@ -163,8 +164,22 @@ public:
 		}
 		if (!_credentials.finished()) return {-EPROTO};
 		auto reply = capture.exchangeRepairStop(scope, true, context, admit, image, lifetime, _plan, _confirmation->supervisor);
-		_repairAcknowledged = reply.succeeded();
-		return reply;
+		if (!reply.succeeded()) return reply;
+		_repairAcknowledged = true;
+		// The loader is still stopped. Only the locked owner may send this
+		// one nonblocking packet. Failure leaves the channel guard armed.
+		return {finish([&]() -> int {
+			if (!capture.holdsCompletion()) return 0;
+			const HeldStop stop{context, scope.channel.fd(), lifetime->fd(), nullptr};
+			if (int error = stop.status()) return error;
+			SupervisorIssuedStandards::Frame frame{};
+			const bool preserve = _plan->mode() == Plan::Mode::PreserveExisting;
+			if (int error = SupervisorIssuedStandards::finalized(admit, preserve,
+					preserve ? _plan->openMask() : 7, frame)) return error;
+			if (int error = sendSupervisorPacket(scope.channel.fd(), &frame, sizeof(frame))) return error;
+			scope.channel = FD();
+			return 0;
+		})};
 	}
 
 	// Only the synchronous callback can compare the authenticated held reply

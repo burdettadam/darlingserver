@@ -1726,8 +1726,18 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 			return refuse(heldCredentialsVerified);
 		}
 #endif
+		if (installedRepair) expected.format = htole32(SupervisorIssuedStandards::installedPublication);
 		if (int error = receive()) return refuse(error);
 		if (int error = acknowledge(true)) return refuse(error);
+		if (_memoryLaunch->deliverInitialImage) {
+			if (int error = SupervisorIssuedStandards::finalized(admit, preserve,
+					preserve ? authority._preservedMask : 7, expected)) return refuse(error);
+			if (int error = receive()) return refuse(error);
+			if (int error = connected()) return refuse(error);
+			if (int error = verifyHeldRepair(observer, admit, authority)) return refuse(error);
+			if (int error = observerStatus()) return refuse(error);
+			if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
+		}
 		completion = held;
 	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }
 	return 0;
@@ -1802,6 +1812,8 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 				int status = 0;
 				if (int error = serviceStatus(observer.finishObserved(budget, completed, _initialLoader.fd(),
 						NativeExecGenerationObserver::ExitMode::Execute, status, [&]() -> int {
+							if (int error = SupervisorTransport::channelShutdownStatus(_replacement.fd())) return error;
+							if (int error = checkLauncher(standards._launcherThreads)) return error;
 							if (int error = verifyHeldRepair(observer, admit, standards)) return error;
 							return observerStatus();
 						}))) return refuse(error);

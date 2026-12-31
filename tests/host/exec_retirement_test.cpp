@@ -122,14 +122,21 @@ struct Process {
 	struct ExecRepairWork {
 		Process& process;
 		int acknowledgment = 0;
-		template<class T, class A, class P> int run(T&, Task*, A apply, P publish) {
+		int confirmation = 0;
+		template<class T, class A, class P, class F> int run(T&, Task*, A apply, P publish, F finish) {
 			REQUIRE(!process._rwlock.held);
 			{
 				std::lock_guard guard(process._rwlock);
 				if (int error = apply()) return error;
 			}
 			if (int error = publish()) return error;
-			return acknowledgment;
+			if (acknowledgment) return acknowledgment;
+			std::lock_guard guard(process._rwlock);
+			return finish([&] {
+				REQUIRE(!process._activeExecAttempt && !process._activeSelectedExec);
+				REQUIRE(process._blockingImageLifetime->tryEnroll() == BlockingWorkAdmission::Busy);
+				return confirmation;
+			});
 		}
 	};
 	int completeExecReplacement(uint64_t,ExecAttemptID, ExecRepairWork* = nullptr);
@@ -360,7 +367,7 @@ static void publicationExclusion() {
 	REQUIRE(p._blockingImageLifetime->tryEnroll() == BlockingWorkAdmission::Accepted);
 	p._blockingImageLifetime->finishEnrolled();
 }
-static void lostPublicationReply() {
+static void lostPublicationReply(bool finalSend) {
 	Process p;
 	p.selected = true;
 	auto domain = std::make_shared<Domain>();
@@ -370,13 +377,13 @@ static void lostPublicationReply() {
 	prepared->standardConfirmation = std::make_shared<ExecStandardConfirmation>();
 	p._activeSelectedExec = prepared;
 	auto child = std::make_shared<BlockingCancellationDomain>(p._blockingImageLifetime);
-	Process::ExecRepairWork worker{p, -EPIPE};
+	Process::ExecRepairWork worker{p, finalSend ? 0 : -EPIPE, finalSend ? -EPIPE : 0};
 	REQUIRE(p.completeExecReplacement(7, 3, &worker) == -EPIPE);
 	REQUIRE(p.task.applied == 1 && p.task.publications == 1 && !p.notifications);
-	REQUIRE(!p._execReplacementReady && p._activeExecAttempt == 3);
+	REQUIRE(!p._execReplacementReady && p._activeExecAttempt == (finalSend ? 0 : 3));
 	REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Sealed);
 	REQUIRE(domain->tryEnroll() == BlockingWorkAdmission::Sealed);
-	REQUIRE(p.completeExecReplacement(7, 3, &worker) == -EBUSY);
+	REQUIRE(p.completeExecReplacement(7, 3, &worker) == (finalSend ? -ESTALE : -EBUSY));
 	REQUIRE(p.task.applied == 1 && p.task.publications == 1);
 }
 
@@ -401,7 +408,8 @@ static void terminalRetirement() {
 }
 
 int main() {
-	lostPublicationReply();
+	lostPublicationReply(false);
+	lostPublicationReply(true);
 	terminalRetirement();
 	concurrentEnrollment();
 	publicationExclusion();

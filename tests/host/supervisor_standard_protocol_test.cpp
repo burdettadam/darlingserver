@@ -8,6 +8,13 @@ static void check(bool condition) { if (!condition) std::abort(); }
 int main() {
 	using Issued = DarlingServer::SupervisorIssuedStandards;
 	const Protocol::Binding first{3, 42, 8, 1, 1, dserver_exec_startup_admit, 0};
+	Issued::Frame finalRequest{}, finalReply{}, done{}, finalRepair{};
+	check(!Issued::preservedStop(first, 7, true, finalRequest, finalReply));
+	check(le32toh(finalRequest.format) == 22 && le32toh(finalReply.format) == 23);
+	check(!Issued::finalized(first, true, 7, done) && le32toh(done.format) == 24);
+	check(!Issued::finalized(first, false, 7, finalRepair) && le32toh(finalRepair.format) == 25);
+	check(Issued::finalized(first, false, 3, finalRepair) == -EINVAL);
+	check(Issued::finalized(first, true, 8, done) == -EINVAL);
 	Protocol::Command image{123, {7}, 0, 0, 04755};
 	Issued::CredentialReply held{}, published{};
 	check(!Issued::credentialReply(first, image, 501, 20, false, held));

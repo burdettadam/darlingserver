@@ -29,8 +29,8 @@ struct DarlingServer::Process::ExecRepairWork {
 		return 0;
 	}
 
-	template<class Transaction, class Apply, class Publish>
-	int run(Transaction& transaction, dtape_task_t* task, Apply apply, Publish publish) {
+	template<class Transaction, class Apply, class Publish, class Finish>
+	int run(Transaction& transaction, dtape_task_t* task, Apply apply, Publish publish, Finish finish) {
 		// Use one budget for stop acquisition, owner lock contention and
 		// acknowledgement. A late stop must never start a fresh commit.
 		const auto context = NativeWorkContext([token = cancellation]() noexcept {
@@ -74,7 +74,16 @@ struct DarlingServer::Process::ExecRepairWork {
 			}
 #endif
 			return 0;
+		}, [&](auto confirm) -> int {
+			std::unique_lock lock(process->_rwlock, std::defer_lock);
+			std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+			std::lock(lock, threadLock);
+			if (int code = statusLocked()) return code;
+			return finish(confirm);
 		});
+		// The final locked check consumes cancellation before confirmation.
+		// Once sent, a later cancellation cannot undo completion or NOTE_EXEC.
+		if (outcome.succeeded()) return 0;
 		return Process::_nativeWorkStatus(outcome, cancellation.retirementRequested() ? -ESRCH : 0);
 	}
 };

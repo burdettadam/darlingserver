@@ -99,11 +99,26 @@ struct SupervisorIssuedStandards {
     static int preservedStop(const SupervisorStandardProtocol::Binding& admit, uint32_t mask,
             bool published, Frame& request, Frame& response) noexcept {
         if (int error = encode(admit, dserver_exec_standard_plan_preserve, mask, request)) return error;
-        request.format = htole32(published ? 14 : 12);
+        request.format = htole32(published ? 22 : 12);
         response = request;
-        response.format = htole32(published ? 15 : 13);
+        response.format = htole32(published ? 23 : 13);
         return 0;
     }
+    // A publication ACK alone cannot establish server-side completion.
+    // New publication formats reject peers predating this final exchange.
+    static int finalized(const SupervisorStandardProtocol::Binding& admit,
+            bool preserve, uint32_t mask, Frame& result) noexcept {
+        if (preserve) {
+            if (int error = encode(admit, dserver_exec_standard_plan_preserve, mask, result)) return error;
+            result.format = htole32(24);
+        } else {
+            if (mask != 7) return -EINVAL;
+            if (int error = encodeRepair(admit, result)) return error;
+            result.format = htole32(25);
+        }
+        return 0;
+    }
+    static constexpr uint32_t installedPublication = 26;
     static bool valid(const Frame& frame) noexcept {
         const SupervisorStandardProtocol::Binding admit{3,
             static_cast<int32_t>(le32toh(static_cast<uint32_t>(frame.nativeProcess))),

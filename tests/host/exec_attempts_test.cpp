@@ -596,7 +596,7 @@ struct Process: std::enable_shared_from_this<Process> {
     int beginExecReplacement(Architecture, bool, uint64_t, ExecAttemptID);
 #endif
     struct ExecRepairWork {
-        template<class T, class A, class P> int run(T&, dtape_task_t*, A, P) { std::abort(); }
+        template<class T, class A, class P, class F> int run(T&, dtape_task_t*, A, P, F) { std::abort(); }
     };
     int completeExecReplacement(uint64_t, ExecAttemptID, ExecRepairWork* = nullptr);
     int dispatchExecCompletion(std::shared_ptr<Thread> thread, uint64_t identity, ExecAttemptID attempt) {

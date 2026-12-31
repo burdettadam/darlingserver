@@ -108,10 +108,24 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 			auto publish = [&]() -> int {
 				return transaction.needsPublication() ? transaction.publishCredentials(task.get()) : 0;
 			};
+			auto finish = [&](auto confirm) -> int {
+				if (_dead || _dtapeTask != task.get()) return -ESRCH;
+				if (_activeExecAttempt != attempt || _execReplacementReady) return -ESTALE;
+				_activeExecAttempt = 0;
+				retiredImage = std::move(_activeExecImage);
+				_execPublication.reset();
+				retiredSelected = std::move(selected ? _activeSelectedExec : _publishedExec);
+				if (retiredSelected)
+					retiredSelected->blockingDomain->requestCancellation(BlockingCancellationReason::AttemptRetired);
+				// The attempt is retired. A failed final send leaves both
+				// callback domains sealed when the transaction unwinds.
+				if (int error = confirm()) return error;
+				transaction.finishPublication();
+				return 0;
+			};
 			if (repair) {
 				lock.unlock();
-				if (int error = repair->run(transaction, task.get(), apply, publish)) return error;
-				lock.lock();
+				if (int error = repair->run(transaction, task.get(), apply, publish, finish)) return error;
 			} else {
 				const int error = apply();
 				if (error == -EAGAIN && transaction.canWait()) {
@@ -125,16 +139,8 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 					if (int result = publish()) return result;
 					lock.lock();
 				}
+				if (int error = finish([] { return 0; })) return error;
 			}
-			if (_dead || _dtapeTask != task.get()) return -ESRCH;
-			if (_activeExecAttempt != attempt || _execReplacementReady) return -ESTALE;
-			_activeExecAttempt = 0;
-			retiredImage = std::move(_activeExecImage);
-			_execPublication.reset();
-			retiredSelected = std::move(selected ? _activeSelectedExec : _publishedExec);
-			if (retiredSelected)
-				retiredSelected->blockingDomain->requestCancellation(BlockingCancellationReason::AttemptRetired);
-			transaction.finishPublication();
 		}
 		_notifyListeningKqchannels(NOTE_EXEC, 0, attempt);
 		return 0;
