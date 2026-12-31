@@ -4,6 +4,7 @@
 #include <darlingserver/utility.hpp>
 #include <atomic>
 #include <darlingserver/capture-policy.hpp>
+#include <darlingserver/supervisor-fork-protocol.hpp>
 #include <darlingserver/supervisor-memory-protocol.hpp>
 #include <darlingserver/retained-image-read-memory.hpp>
 #include <darlingserver/native-work.hpp>
@@ -28,7 +29,10 @@ class StartupComposefsChild;
 class InitialImageMemoryCapture;
 class ReplacementImageMemoryCapture;
 class RetainedImageMemory;
+class SupervisedForkReplyReceipt;
 class SupervisedForkLease {
+    friend class SupervisedForkReplyReceipt;
+    friend class SupervisedForkReceiptFixture;
     friend class ReplacementImageMemoryCapture;
     const FD _channel;
     const SupervisorStandardProtocol::Binding _parent;
@@ -36,30 +40,92 @@ class SupervisedForkLease {
     const std::shared_ptr<const RetainedImageMemory> _image;
     FD _initial, _replacement, _child;
     std::atomic<bool> _boundRequested{false};
-    enum class Outcome { Unarmed, Pending, ChannelsTaken, Installed, Cancelled };
-    std::atomic<Outcome> _outcome{Outcome::Unarmed};
+    enum class Outcome { Unarmed, Pending, ChannelsTaken, Installed, Finalizing, Finalized, Cancelled };
+    std::atomic<unsigned> _claimedReplies{0}, _sentReplies{0};
+    SupervisorForkProtocol::Frame _finalized{};
+    int _finalizedEncoding = -EINVAL;
+    const std::shared_ptr<std::atomic<Outcome>> _outcome = std::make_shared<std::atomic<Outcome>>(Outcome::Unarmed);
     SupervisedForkLease(FD channel, const SupervisorStandardProtocol::Binding& parent,
         uint64_t issuer, uint64_t operation, std::shared_ptr<const RetainedImageMemory> image):
-        _channel(std::move(channel)), _parent(parent), _issuer(issuer), _operation(operation), _image(std::move(image)) {}
+        _channel(std::move(channel)), _parent(parent), _issuer(issuer), _operation(operation), _image(std::move(image)) {
+        _finalizedEncoding = SupervisorForkProtocol::encode(_parent, _issuer, _operation,
+            SupervisorForkProtocol::Phase::Finalized, _finalized);
+    }
+    void replySent(unsigned role) noexcept {
+        const unsigned sent = _sentReplies.fetch_or(role, std::memory_order_acq_rel) | role;
+        if (sent != 3) return;
+        auto installed = Outcome::Installed;
+        // This CAS is the commitment boundary before publication. If it wins,
+        // cancellation through the old lease cannot revoke the receipt while
+        // its atomic seqpacket is being sent. Transport failure still closes
+        // the transaction explicitly; no failed send can publish Finalized.
+        if (!_outcome->compare_exchange_strong(installed, Outcome::Finalizing, std::memory_order_acq_rel)) return;
+        if (_finalizedEncoding || send(_channel.fd(), &_finalized, sizeof(_finalized), MSG_DONTWAIT | MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof(_finalized))) {
+            _outcome->store(Outcome::Cancelled, std::memory_order_release);
+            shutdown(_channel.fd(), SHUT_RDWR);
+            return;
+        }
+        _outcome->store(Outcome::Finalized, std::memory_order_release);
+    }
 public:
     SupervisedForkLease(const SupervisedForkLease&) = delete;
     SupervisedForkLease& operator=(const SupervisedForkLease&) = delete;
     bool active() const noexcept {
-        const auto state = _outcome.load(std::memory_order_acquire);
+        const auto state = _outcome->load(std::memory_order_acquire);
         return state == Outcome::Pending || state == Outcome::ChannelsTaken;
     }
-    bool channelsTaken() const noexcept { return _outcome.load(std::memory_order_acquire) == Outcome::ChannelsTaken; }
-    bool installed() const noexcept { return _outcome.load(std::memory_order_acquire) == Outcome::Installed; }
+    bool channelsTaken() const noexcept { return _outcome->load(std::memory_order_acquire) == Outcome::ChannelsTaken; }
+    bool installed() const noexcept {
+        const auto state = _outcome->load(std::memory_order_acquire);
+        return state == Outcome::Installed || state == Outcome::Finalizing || state == Outcome::Finalized;
+    }
+    bool finalized() const noexcept { return _outcome->load(std::memory_order_acquire) == Outcome::Finalized; }
     void cancel() noexcept {
-        auto state = _outcome.load(std::memory_order_acquire);
-        while (state == Outcome::Pending || state == Outcome::ChannelsTaken) {
-            if (_outcome.compare_exchange_weak(state, Outcome::Cancelled, std::memory_order_acq_rel)) {
+        auto state = _outcome->load(std::memory_order_acquire);
+        while (state == Outcome::Pending || state == Outcome::ChannelsTaken || state == Outcome::Installed) {
+            if (_outcome->compare_exchange_weak(state, Outcome::Cancelled, std::memory_order_acq_rel)) {
                 shutdown(_channel.fd(), SHUT_RDWR);
                 return;
             }
         }
     }
     ~SupervisedForkLease() { cancel(); }
+};
+
+// Owns one actual RPC reply, including deferred and silently abandoned
+// Messages. Callbacks may run under the queue lock: no Process/capture owners,
+// allocation, waits or locks are used after construction.
+class SupervisedForkReplyReceipt {
+public:
+    enum class Role : unsigned { ParentReady = 1, Checkin = 2 };
+private:
+    const std::shared_ptr<SupervisedForkLease> _lease;
+    const unsigned _role;
+    std::atomic<bool> _resolved{false};
+    SupervisedForkReplyReceipt(std::shared_ptr<SupervisedForkLease> lease, Role role):
+        _lease(std::move(lease)), _role(static_cast<unsigned>(role)) {}
+public:
+    static int create(const std::shared_ptr<SupervisedForkLease>& lease, Role role,
+            std::shared_ptr<SupervisedForkReplyReceipt>& output) {
+        const unsigned bit = static_cast<unsigned>(role);
+        if (output || !lease || (bit != 1 && bit != 2)) return -EINVAL;
+        if ((!lease->active() && !lease->installed()) || (role == Role::Checkin && !lease->installed())) {
+            lease->cancel(); return -ESTALE;
+        }
+        if (lease->_claimedReplies.fetch_or(bit, std::memory_order_acq_rel) & bit) {
+            lease->cancel(); return -EALREADY;
+        }
+        try { output.reset(new SupervisedForkReplyReceipt(lease, role)); }
+        catch (const std::bad_alloc&) { lease->cancel(); return -ENOMEM; }
+        return 0;
+    }
+    void sent() noexcept {
+        if (!_resolved.exchange(true, std::memory_order_acq_rel)) _lease->replySent(_role);
+    }
+    void failed() noexcept {
+        if (!_resolved.exchange(true, std::memory_order_acq_rel)) _lease->cancel();
+    }
+    ~SupervisedForkReplyReceipt() { failed(); }
 };
 
 // One kernel-retained native address space. Initial startup admission uses the
@@ -213,6 +279,7 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
         uint64_t issuer = 0, operation = 0;
         bool birthObserved = false, childBound = false;
         std::weak_ptr<SupervisedForkLease> lease;
+        std::shared_ptr<const std::atomic<SupervisedForkLease::Outcome>> outcome;
 
     };
     std::optional<SupervisedFork> _supervisedFork;

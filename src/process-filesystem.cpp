@@ -261,7 +261,9 @@ int DarlingServer::Process::_prepareSupervisedFork(const std::shared_ptr<Thread>
 	return 0;
 }
 
-int DarlingServer::Process::_supervisedForkParentReady(const std::shared_ptr<Thread>& thread, uint64_t operation) {
+int DarlingServer::Process::_supervisedForkParentReady(const std::shared_ptr<Thread>& thread, uint64_t operation,
+		std::shared_ptr<SupervisedForkLease>& replyLease) {
+	if (replyLease) return -EINVAL;
 	if (!thread || !(operation & (uint64_t{1} << 63))) return -EINVAL;
 	auto work = std::make_shared<SupervisedForkPrepareWork>();
 	work->process = shared_from_this();
@@ -333,6 +335,7 @@ int DarlingServer::Process::_supervisedForkParentReady(const std::shared_ptr<Thr
 		std::lock(lock, threadLock);
 		if (completion.retirementRequested()) return -ESRCH;
 		if (int error = work->readyStatusLocked()) return error;
+		replyLease = work->lease;
 		work->published = true;
 	}
 	return 0;
@@ -651,7 +654,9 @@ int DarlingServer::Process::_supervisedForkRecordStatusLocked(
 	return 0;
 }
 
-int DarlingServer::Process::_completeSupervisedForkInstallation(const std::shared_ptr<Thread>& thread, uint64_t operation) {
+int DarlingServer::Process::_completeSupervisedForkInstallation(const std::shared_ptr<Thread>& thread, uint64_t operation,
+		Architecture architecture, std::shared_ptr<SupervisedForkLease>& replyLease) {
+	if (replyLease) return -EINVAL;
 	std::shared_ptr<const SelectedForkChannels> record;
 	{
 		std::shared_lock lock(_rwlock);
@@ -712,16 +717,22 @@ int DarlingServer::Process::_completeSupervisedForkInstallation(const std::share
 		submission.admission() == BlockingWorkAdmission::Exhausted ? -EOVERFLOW : -ESRCH;
 	auto completion = std::move(submission).completion();
 	if (result->error) return result->error;
+	if (int error = notifyCheckin(architecture, true, thread->nsid() == nsid())) return error;
 	std::unique_ptr<const PreparedForkChannels> retiredChannels;
 	std::shared_ptr<ForkReservation::Completion> retiredCompletion;
 	std::shared_ptr<const SelectedForkChannels> retiredRecord;
 	{
 		std::unique_lock lock(_rwlock, std::defer_lock);
-		std::shared_lock parentLock(parent->_rwlock, std::defer_lock), threadLock(thread->_rwlock, std::defer_lock);
+		std::unique_lock parentLock(parent->_rwlock, std::defer_lock);
+		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
 		std::lock(lock, parentLock, threadLock);
 		if (completion.retirementRequested()) return -ESRCH;
 		if (int error = statusLocked()) return error;
-		if (!record->lease->installed()) return -ESTALE;
+		if (!record->lease->installed() || _forkCheckinState != ForkCheckinState::Complete ||
+			_parentProcess.lock() != parent || !_ordinaryForkOperation ||
+			parent->_forkWaitGeneration != _forkParentWaitGeneration || !parent->_ordinaryForks) return -ESTALE;
+		if (int error = parent->_ordinaryForks->complete(operation, nsid())) return error;
+		replyLease = record->lease;
 		retiredChannels = std::move(_selectedPreparedChannels);
 		retiredCompletion = std::move(_selectedForkCompletion);
 		retiredRecord = std::move(_selectedForkRecord);

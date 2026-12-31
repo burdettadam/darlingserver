@@ -121,7 +121,7 @@ calls = [
 	#     All other send diagnostics and descriptor-capture behavior are unchanged.
 	#
 	# TODO: we should probably add a class for these calls (so it's more readable).
-	#       we could even create a DSL (ÃƒÂ -la-MIG), but that's probably overkill since
+	#       we could even create a DSL (ÃƒÆ’Ã‚Â -la-MIG), but that's probably overkill since
 	#       we only use our RPC for darlingserver calls.
 	#
 
@@ -2383,6 +2383,8 @@ for call in calls:
 			internal_header.write("\t\t\t} \\\n")
 
 		internal_header.write("\t\t\t" + ("if (resultCode == 0) " if bounded else "") + "replyStruct->body." + param_name + " = " + val + "; \\\n")
+	if call_name in ('fork_parent_ready', 'fork_checkin_selected'):
+		internal_header.write("\t\t\t_attachSupervisedForkReply(reply, resultCode); \\\n")
 	internal_header.write("\t\t\tif (auto thread = _thread.lock()) { \\\n")
 	internal_header.write("\t\t\t\tthread->pushCallReply(shared_from_this(), std::move(reply)); \\\n")
 	internal_header.write("\t\t\t} else { \\\n")

@@ -8,7 +8,7 @@ namespace DarlingServer {
 struct SupervisorForkProtocol {
     enum class Phase : uint32_t {
         Prepare = 40, Prepared = 41, ParentReady = 42, Birth = 43,
-        Install = 44, Installed = 45, Cancel = 46, Bound = 48, BoundAck = 49
+        Install = 44, Installed = 45, Cancel = 46, Bound = 48, BoundAck = 49, Finalized = 50
     };
     struct Frame {
         uint32_t format;
@@ -20,7 +20,7 @@ struct SupervisorForkProtocol {
     static bool validPhase(Phase phase) noexcept {
         switch (phase) {
             case Phase::Prepare: case Phase::Prepared: case Phase::ParentReady:
-            case Phase::Birth: case Phase::Bound: case Phase::BoundAck: case Phase::Install: case Phase::Installed: case Phase::Cancel:
+            case Phase::Finalized: case Phase::Birth: case Phase::Bound: case Phase::BoundAck: case Phase::Install: case Phase::Installed: case Phase::Cancel:
                 return true;
         }
         return false;

@@ -120,6 +120,14 @@ private:
     const std::shared_ptr<const Session> _session;
     const std::optional<CaptureIdentity> _captureIdentity;
     std::optional<Subject> _offspring;
+    // A checked child has its own exec sequence but never a second tracer.
+    // The owner outlives the borrowed child and remains at the exact creator stop.
+    std::unique_ptr<NativeExecGenerationObserver> _transferred;
+    const NativeExecGenerationObserver* _creator = nullptr;
+    Generation _creatorStop;
+    FD _inheritedImage;
+    bool _verifiedExit = false;
+    bool creatorBlocked() const noexcept { return _transferred && !_transferred->_verifiedExit; }
     // Only one task of a held pair may run. A further auto-attached birth
     // is pinned exclusively for failure cleanup, never for continuation.
     std::optional<Subject> _rejected;
@@ -340,6 +348,11 @@ private:
         if (_retired || !_attached) return;
         _retired = true;
         _held = false;
+        if (_transferred && _transferred->_attached) {
+            // The creator is still stopped. Drain the descendant first.
+            _transferred->beginRetirement();
+            return;
+        }
         // Freeze every known running member before a group kill can hide a
         // concurrent birth report. Failure requires the existing EXITKILL path.
         auto stop = [&](Subject& task) {
@@ -411,7 +424,7 @@ private:
         if (int error = observerStatus(record, offspring)) return error;
         const auto& identity = *_captureIdentity;
         if (int error = NativeProcessIdentity::credentials(record, identity.uid, identity.gid, identity.groups)) return error;
-        if (identity.singleTask || offspring || _nativeThreadsEnabled) {
+        if (identity.singleTask || offspring || _nativeThreadsEnabled || _creator) {
             int nnp = 0;
             if (!identity.uid || ExecNativeObservers::field(record, "NoNewPrivs:", nnp) || nnp != 1)
                 return -EPERM;
@@ -453,6 +466,12 @@ private:
         return NativeProc::openTask(_child.pid, root >= 0 ? root : AT_FDCWD, output);
     }
     int captureDirectory(int expectedImage, char* buffer, size_t capacity, FD& output) const {
+        if (_creator) {
+            if (_creator->_transferred.get() != this || !_creator->heldGeneration(_creatorStop)) return -ESTALE;
+            if (int error = _creator->profileStatus(_inheritedImage.fd())) return error;
+            if (int error = ExecNativeObservers::matchProcessPins(_parent.fd(),
+                    _creator->_child.lifetime.fd(), _creator->_child.pid)) return error;
+        }
         FD directory;
         if (int error = observerDirectory(buffer, capacity, directory)) return error;
         if (int error = imageStatus(expectedImage, directory.fd())) return error;
@@ -558,7 +577,7 @@ public:
     NativeWorkOutcome holdFork(const NativeWorkContext& context, const Generation& resumed,
             int expectedImage) {
         if (int error = resumedStatus(resumed)) return {error};
-        if (_offspring || _birth == Birth::AwaitingReport) return {-EALREADY};
+        if (_creator || _transferred || _offspring || _birth == Birth::AwaitingReport) return {-EALREADY};
         const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
         if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
         if (auto result = awaitStoppedFork(budget); !result.succeeded()) return result;
@@ -573,7 +592,7 @@ public:
             int expectedImage) {
         if (!ownerThread()) return {-EPERM};
         if (!_attached || _retired) return {-EPIPE};
-        if (_offspring) return {-EBUSY};
+        if (_offspring || _creator || _transferred) return {-EBUSY};
         if (!heldGeneration(held)) return {-ESTALE};
         _nativeRuntimeRunning = false;
         if (int error = nativeThreadsStatus()) return fail({error});
@@ -644,7 +663,7 @@ public:
     NativeWorkOutcome followStartupFork(const NativeWorkContext& context) {
         if (!ownerThread()) return {-EPERM};
         if (!_attached || _retired) return {-EPIPE};
-        if (_birth != Birth::Direct || _event || _child.stopped || _offspring) return {-EALREADY};
+        if (_creator || _birth != Birth::Direct || _event || _child.stopped || _offspring) return {-EALREADY};
         const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
         if (auto result = awaitStoppedFork(budget); !result.succeeded()) return result;
         if (ptrace(PTRACE_DETACH, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
@@ -684,8 +703,7 @@ public:
         if (!ownerThread()) return {-EPERM};
         if (!_attached || _retired) return {-EPIPE};
         if (_birth == Birth::AwaitingReport) return {-EPROTO};
-        if (_held) return {-EBUSY};
-        if (_offspring) return {-EBUSY};
+        if (_held || _offspring || creatorBlocked() || (_creator && _child.stopped)) return {-EBUSY};
         const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
         for (;;) {
             int status = 0;
@@ -715,7 +733,7 @@ public:
         if (!ownerThread()) return -EPERM;
         if (_retired || !_attached) return -EPIPE;
         if (!heldGeneration(held) || _offspring || _rejected || _nativeThreadsEnabled || !_captureIdentity) return -ESTALE;
-        if (_captureIdentity->singleTask) return -EOPNOTSUPP;
+        if (_captureIdentity->singleTask || _creator) return -EOPNOTSUPP;
         if (int error = profileStatus(expectedImage)) return error;
         try { _nativeThreads.reserve(NativeCloneBirth::maxThreads - 1); }
         catch (const std::bad_alloc&) { return -ENOMEM; }
@@ -812,10 +830,13 @@ public:
     int resume(const Generation& generation, const NativeWorkContext& context = {}) noexcept {
         if (!ownerThread()) return -EPERM;
         if (_retired || !_attached) return -EPIPE;
+        if (creatorBlocked()) return -EBUSY;
         if (!_held || generation._session != _session || generation._event != _event ||
                 generation._hold != _holdVersion) return -ESTALE;
         if (int error = processLifetimeStatus(_parent.fd())) { beginRetirement(); return error; }
         if (int error = processLifetimeStatus(_child.lifetime.fd())) { beginRetirement(); return error; }
+        if (_creator)
+            if (int error = profileStatus(_inheritedImage.fd())) { beginRetirement(); return error; }
         if (_nativeThreadsEnabled)
             if (int error = profileStatus(_nativeThreadsImage.fd())) { beginRetirement(); return error; }
         // Recheck cancellation/revocation after identity inspection and before
@@ -850,6 +871,7 @@ public:
         if (!ownerThread()) return {-EPERM};
         if (_retired || !_attached) return {-EPIPE};
         if (!heldGeneration(held)) return {-ESTALE};
+        if (creatorBlocked()) return {-EBUSY};
         if (expectedErrno <= 0 || expectedErrno > 4095) return {-EINVAL};
         if (_failureEvent == _event) return {-EALREADY};
 #if !defined(__x86_64__)
@@ -918,7 +940,7 @@ public:
     NativeWorkOutcome waitExit(const NativeWorkContext& context, const Generation& resumed, int& output) {
         if (!ownerThread()) return {-EPERM};
         if (_retired || !_attached) return {-EPIPE};
-        if (_offspring) return {-EBUSY};
+        if (_offspring || creatorBlocked()) return {-EBUSY};
         if (_held || resumed._session != _session || resumed._event != _event ||
                 !resumed._event || resumed._hold != _lastResumed) return {-ESTALE};
         try {
@@ -943,6 +965,7 @@ public:
             int image, ExitMode mode, int& output, Validate validate) {
         if (!ownerThread()) return {-EPERM};
         if (!_attached || _retired) return {-EPIPE};
+        if (creatorBlocked()) return {-EBUSY};
         if (!heldGeneration(held)) return {-ESTALE};
         if (!_captureIdentity) return fail({-EPERM});
         const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
@@ -992,6 +1015,7 @@ public:
                 (mode == ExitMode::Terminate && (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL)))
             return {-EPROTO};
         if (auto result = budget.checkpoint(); !result.succeeded()) return result;
+        _verifiedExit = mode == ExitMode::Execute && WIFEXITED(status) && !WEXITSTATUS(status);
         output = status;
         return {};
     }
@@ -1010,7 +1034,7 @@ public:
         if (!ownerThread()) return {-EPERM};
         if (_retired || !_attached) return {-EPIPE};
         if (!heldGeneration(held)) return {-ESTALE};
-        if (_nativeThreadsEnabled) return {-EOPNOTSUPP};
+        if (_nativeThreadsEnabled || _creator || _transferred) return {-EOPNOTSUPP};
         if (!WIFSTOPPED(_heldStatus) || WSTOPSIG(_heldStatus) != SIGTRAP ||
                 (static_cast<unsigned>(_heldStatus) >> 16) != PTRACE_EVENT_STOP) return {-EPROTO};
         try {
@@ -1035,10 +1059,18 @@ public:
         if (recorded.uid != selected.uid || recorded.gid != selected.gid || recorded.groups != selected.groups ||
                 recorded.singleTask != selected.singleTask ||
                 launch.launcher.uid != selected.uid || launch.launcher.gid != selected.gid) return -ESTALE;
-        if (int error = ExecNativeObservers::matchProcessPins(_parent.fd(), launch.parentPin, launch.launcher.pid)) return error;
         if (int error = ExecNativeObservers::matchProcessPins(_child.lifetime.fd(), launch.childPin, launch.child)) return error;
-        if (int error = ExecNativeObservers::Detail::inspectTask(launch.parentPin, launch.launcher.pid, 0,
-                ExecNativeObservers::ThreadPolicy::Server)) return error;
+        if (_creator) {
+            // The server is the protocol peer. The Linux parent is its held
+            // tracee. Do not substitute either role for the other.
+            const LaunchBinding original{launch.parentPin, _parent.fd(), launch.launcher,
+                _creator->_child.pid, launch.identity, launch.loader};
+            if (int error = _creator->validateHeldForLaunch(_creatorStop, original)) return error;
+        } else {
+            if (int error = ExecNativeObservers::matchProcessPins(_parent.fd(), launch.parentPin, launch.launcher.pid)) return error;
+            if (int error = ExecNativeObservers::Detail::inspectTask(launch.parentPin, launch.launcher.pid, 0,
+                    ExecNativeObservers::ThreadPolicy::Server)) return error;
+        }
         struct stat original{}, supplied{};
         if (fstat(recorded.userNamespace.fd(), &original) || fstat(selected.userNamespace.fd(), &supplied)) return -errno;
         if (original.st_dev != supplied.st_dev || original.st_ino != supplied.st_ino) return -ESTALE;
@@ -1189,6 +1221,7 @@ private:
             if (event == PTRACE_EVENT_EXEC) return fail({-ESTALE});
             if (!subject.stopped || WSTOPSIG(status) != SIGTRAP || event != PTRACE_EVENT_STOP)
                 return fail({-EPROTO});
+            subject.stopStatus = status;
         }
         if (int error = forkImageStatus(expectedImage, pair)) return fail({error});
         if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
@@ -1243,6 +1276,70 @@ public:
         _offspring->capture = ForkCapture::Exported;
         return {};
     }
+    // The supervisor must have received the final server owner receipt.
+    // This transfers observation only. Neither subject is resumed and the
+    // inherited mapping does not count as an exec or a new capture.
+    NativeWorkOutcome transferVerifiedForkChild(const NativeWorkContext& context,
+            const Generation& creatorHold, const ForkMemoryPair& pair, int expectedImage,
+            Generation& renewedCreator, NativeExecGenerationObserver*& childOut) try {
+        if (!ownerThread()) return {-EPERM};
+        if (childOut || _transferred || _creator || renewedCreator._session) return {-EBUSY};
+        if (int error = validateExportedFork(creatorHold, pair)) return {error};
+        if (auto error = context.checkpoint(); !error.succeeded()) return fail(error);
+        for (const auto* task : {&_child, &*_offspring}) {
+            if (task->interruptPending || task->exitPendingReap || task->killIssued ||
+                    !WIFSTOPPED(task->stopStatus) || WSTOPSIG(task->stopStatus) != SIGTRAP ||
+                    static_cast<unsigned>(task->stopStatus) >> 16 != PTRACE_EVENT_STOP) return fail({-ESTALE});
+        }
+        // Prepare all fallible owners before consuming the pair. In particular
+        // never pass the only child lifetime pin into an allocating constructor.
+        const auto& source = *_captureIdentity;
+        CaptureIdentity identity{source.uid, source.gid, source.groups, FD(), FD(), source.singleTask};
+        auto duplicate = [](int fd, FD& destination) -> int {
+            const int copy = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+            if (copy < 0) return -errno;
+            destination = FD(copy);
+            return 0;
+        };
+        if (int error = duplicate(source.userNamespace.fd(), identity.userNamespace)) return fail({error});
+        if (source.procRoot.fd() >= 0)
+            if (int error = duplicate(source.procRoot.fd(), identity.procRoot)) return fail({error});
+        FD parent, image;
+        if (int error = duplicate(_child.lifetime.fd(), parent)) return fail({error});
+        if (int error = duplicate(expectedImage, image)) return fail({error});
+        std::unique_ptr<NativeExecGenerationObserver> candidate(new NativeExecGenerationObserver(
+            FD(), _offspring->pid, std::move(parent), std::move(identity)));
+        FD directory;
+        if (int error = forkImageDirectory(image.fd(), pair._childPin.fd(), directory)) return fail({error});
+        if (int error = validateExportedFork(creatorHold, pair)) return fail({error});
+        if (auto error = context.checkpoint(); !error.succeeded()) return fail(error);
+        if (auto result = publishHold(renewedCreator, _child.stopStatus); !result.succeeded()) return result;
+        candidate->_creator = this;
+        candidate->_creatorStop = renewedCreator;
+        candidate->_inheritedImage = std::move(image);
+        candidate->_child = std::move(*_offspring);
+        _offspring.reset();
+        candidate->_attached = true;
+        _transferred = std::move(candidate);
+        childOut = _transferred.get();
+        return {};
+    } catch (const std::bad_alloc&) { return fail({-ENOMEM}); }
+
+    // The next admissible event is a real leader exec. No generation is
+    // available until waitExec verifies that kernel event and its image.
+    NativeWorkOutcome continueInheritedImage(const NativeWorkContext& context) {
+        if (!ownerThread()) return {-EPERM};
+        if (!_attached || _retired) return {-EPIPE};
+        if (!_creator || _event || _held || !_child.stopped || _child.capture != ForkCapture::Exported)
+            return {-ESTALE};
+        if (auto error = context.checkpoint(); !error.succeeded()) return fail(error);
+        if (int error = profileStatus(_inheritedImage.fd())) return fail({error});
+        if (auto error = context.checkpoint(); !error.succeeded()) return fail(error);
+        if (ptrace(PTRACE_CONT, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
+        _child.stopped = false;
+        _child.capture = ForkCapture::Unavailable;
+        return {};
+    }
     // Acquire while this worker holds the exact event reservation. This is
     // not a launch/image grant. Guest sequences are not native generations.
     // Reholding an event must not mint another pair for the same image.
@@ -1280,6 +1377,7 @@ public:
     void requestRetirement() noexcept {
         // A forked copy closes its inherited handles but does not own cleanup.
         if (getpid() != _ownerProcess) return;
+        if (_transferred) _transferred->requestRetirement();
         if (!_attached) return;
         if (_child.running() || (_offspring && _offspring->running())) _untrackedCreation = true;
         for (const auto& thread : _nativeThreads) if (thread.task.running()) _untrackedCreation = true;
@@ -1289,9 +1387,15 @@ public:
     }
     NativeWorkOutcome retire(const NativeWorkContext& context = {}) {
         if (!ownerThread()) return {-EPERM};
+        const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(5));
+        if (_transferred) {
+            if (auto result = _transferred->retire(budget); !result.succeeded()) {
+                requestRetirement();
+                return result;
+            }
+        }
         if (!_attached) return {_child.terminal ? 0 : -EPIPE};
         beginRetirement();
-        const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(5));
         for (;;) {
             bool complete = true;
             auto drain = [&](Subject& subject) -> int {

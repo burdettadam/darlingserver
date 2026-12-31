@@ -31,6 +31,7 @@
 #include <darlingserver/server.hpp>
 #include <sys/uio.h>
 #include <darlingserver/ordinary-fork.hpp>
+#include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/native-pidfd.hpp>
 #include <darlingserver/exec-native-observers.hpp>
 #include <darlingserver/rpc-ring.h>
@@ -170,7 +171,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		throw std::invalid_argument("Invalid bounded RPC request envelope");
 	}
 #if !defined(DARLING_TEST_FORK_BIRTH) && \
-    (!defined(DARLING_COMPOSEFS_EXEC_SUPERVISOR) || !DARLING_COMPOSEFS_EXEC_SUPERVISOR)
+	(!defined(DARLING_COMPOSEFS_EXEC_SUPERVISOR) || !DARLING_COMPOSEFS_EXEC_SUPERVISOR)
 	if (header->number == dserver_callnum_fork_checkin_selected)
 		throw std::invalid_argument("Selected fork is disabled");
 #endif
@@ -586,6 +587,15 @@ bool DarlingServer::Call::isBSDTrap() const {
 	return false;
 };
 
+void DarlingServer::Call::_attachSupervisedForkReply(Message& reply, int resultCode) {
+	if (!_supervisedForkReply) return;
+	if (resultCode) { _supervisedForkReply->failed(); _supervisedForkReply.reset(); return; }
+	auto receipt = _supervisedForkReply;
+	reply.setSendNotificationCallback([receipt] { receipt->sent(); });
+	reply.setSendFailureCallback([receipt](int) { receipt->failed(); });
+	_supervisedForkReply.reset();
+}
+
 void DarlingServer::Call::sendReply(Message&& reply) {
 	Server::sharedInstance().sendMessage(std::move(reply));
 };
@@ -925,19 +935,11 @@ void Call::ForkCheckinSelected::processCall() {
 					supervised = child->_selectedForkRecord && child->_selectedForkRecord->supervised;
 				}
 				if (supervised) {
-					code = child->_completeSupervisedForkInstallation(thread, _body.operation);
-					if (!code) code = child->notifyCheckin(static_cast<Process::Architecture>(_header.architecture),
-						true, thread->nsid() == child->nsid());
-					if (!code) {
-						auto parent = child->_parentProcess.lock();
-						if (!parent) code = -ESRCH;
-						else {
-							std::unique_lock lock(parent->_rwlock);
-							code = parent->_ordinaryForks && parent->_forkWaitGeneration == child->_forkParentWaitGeneration &&
-								child->_ordinaryForkOperation == _body.operation && child->_developmentFilesystem && child->_imageMemory ?
-								parent->_ordinaryForks->complete(_body.operation, child->nsid()) : -ESRCH;
-						}
-					}
+					std::shared_ptr<SupervisedForkLease> lease;
+					code = child->_completeSupervisedForkInstallation(thread, _body.operation,
+						static_cast<Process::Architecture>(_header.architecture), lease);
+					if (!code) code = SupervisedForkReplyReceipt::create(lease,
+						SupervisedForkReplyReceipt::Role::Checkin, _supervisedForkReply);
 					_sendReply(code);
 					return;
 				}
@@ -1003,7 +1005,10 @@ void Call::ForkParentReady::processCall() {
 					supervised = found != process->_selectedForkChannels.end() && found->second.supervised;
 				}
 				if (supervised) {
-					code = process->_supervisedForkParentReady(thread, _body.operation);
+					std::shared_ptr<SupervisedForkLease> lease;
+					code = process->_supervisedForkParentReady(thread, _body.operation, lease);
+					if (!code) code = SupervisedForkReplyReceipt::create(lease,
+						SupervisedForkReplyReceipt::Role::ParentReady, _supervisedForkReply);
 					_sendReply(code);
 					return;
 				}

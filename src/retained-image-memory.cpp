@@ -306,7 +306,7 @@ int ReplacementImageMemoryCapture::prepareSupervisedChildChannels(pid_t child, u
         return error;
     if (!proof->active()) return -EPIPE;
     auto available = SupervisedForkLease::Outcome::Pending;
-    if (!proof->_outcome.compare_exchange_strong(available, SupervisedForkLease::Outcome::ChannelsTaken,
+    if (!proof->_outcome->compare_exchange_strong(available, SupervisedForkLease::Outcome::ChannelsTaken,
             std::memory_order_acq_rel))
         return available == SupervisedForkLease::Outcome::Cancelled ? -EPIPE : -EALREADY;
     return proof->active() ? 0 : -EPIPE;
@@ -331,6 +331,10 @@ NativeWorkOutcome ReplacementImageMemoryCapture::prepareSupervisedFork(const Nat
     SupervisorStandardProtocol::CommandRequest selectedCommand{};
     if (int error = SupervisorStandardProtocol::encodeCommand(parent, *command.command, selectedCommand))
         return {error};
+    if (_supervisedFork) {
+        if (_supervisedFork->outcome && _supervisedFork->outcome->load(std::memory_order_acquire) ==
+                SupervisedForkLease::Outcome::Finalized) _supervisedFork.reset();
+    }
     if (!currentStandardImage(parent, image) || _supervisedFork || operation <= _lastSupervisedFork)
         return {-ESTALE};
     using Wire = SupervisorForkProtocol;
@@ -344,7 +348,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::prepareSupervisedFork(const Nat
     try { lease.reset(new SupervisedForkLease(std::move(guard), parent, issuer, operation, image)); }
     catch (const std::bad_alloc&) { return {-ENOMEM}; }
     _lastSupervisedFork = operation;
-    lease->_outcome.store(SupervisedForkLease::Outcome::Pending, std::memory_order_release);
+    lease->_outcome->store(SupervisedForkLease::Outcome::Pending, std::memory_order_release);
     auto result = SupervisorTransport::exchange(budget, _channel.fd(), _supervisor,
         &request, sizeof(request), &response, sizeof(response), 2, parentPin, reply, started);
     if (result.succeeded()) {
@@ -356,10 +360,10 @@ NativeWorkOutcome ReplacementImageMemoryCapture::prepareSupervisedFork(const Nat
             _capture.channelError = retiredTransportStatus(result);
             if (_channel.fd() >= 0) shutdown(_channel.fd(), SHUT_RDWR);
         }
-        if (!started) lease->_outcome.store(SupervisedForkLease::Outcome::Unarmed, std::memory_order_release);
+        if (!started) lease->_outcome->store(SupervisedForkLease::Outcome::Unarmed, std::memory_order_release);
         return result;
     }
-    SupervisedFork pending{parent, issuer, operation, false, false, lease};
+    SupervisedFork pending{parent, issuer, operation, false, false, lease, lease->_outcome};
     lease->_initial = FD(fcntl(reply.first.fd(), F_DUPFD_CLOEXEC, 3));
     if (lease->_initial.fd() < 0) { _capture.channelError = -errno; lease->cancel(); return {_capture.channelError}; }
     lease->_replacement = FD(fcntl(reply.second.fd(), F_DUPFD_CLOEXEC, 3));
@@ -468,7 +472,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::completeSupervisedFork(const Na
             !_supervisedFork->birthObserved || !_supervisedFork->childBound || !currentStandardImage(_supervisedFork->parent, image))
         return {-ESTALE};
     auto lease = _supervisedFork->lease.lock();
-    if (!lease || lease->_outcome.load(std::memory_order_acquire) != SupervisedForkLease::Outcome::ChannelsTaken)
+    if (!lease || lease->_outcome->load(std::memory_order_acquire) != SupervisedForkLease::Outcome::ChannelsTaken)
         return {-EPIPE};
     using Wire = SupervisorForkProtocol;
     Wire::Frame request{}, response{};
@@ -491,9 +495,9 @@ NativeWorkOutcome ReplacementImageMemoryCapture::completeSupervisedFork(const Na
         return result;
     }
     auto pending = SupervisedForkLease::Outcome::ChannelsTaken;
-    if (!lease->_outcome.compare_exchange_strong(pending, SupervisedForkLease::Outcome::Installed,
+    if (!lease->_outcome->compare_exchange_strong(pending, SupervisedForkLease::Outcome::Installed,
             std::memory_order_acq_rel)) return {-EPIPE};
-    _supervisedFork.reset();
+    // Retain this transaction until both actual RPC reply sends finalize it.
     return {};
 }
 

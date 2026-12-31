@@ -2039,6 +2039,11 @@ int ExternalSupervisor::holdInstalledFork(NativeExecGenerationObserver& observer
     if (int error = sendReply(channel, budget, installedHeld, [&] {
         return sendSupervisorPacket(channel, &response, sizeof(response));
     })) return refuse(error);
+    // Successful installation alone cannot release either task. Both checked
+    // server owners must have delivered their actual fork replies.
+    if (int error = receive(Wire::Phase::Finalized)) return refuse(error);
+    if (int error = installedHeld()) return refuse(error);
+    if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
     result = std::move(output);
     return 0;
 } catch (const std::bad_alloc&) {

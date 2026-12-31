@@ -80,6 +80,16 @@ class GeneratorControls(unittest.TestCase):
             [('initial_fd', '@fd'), ('replacement_fd', '@fd')],
             [('operation', 'uint64_t'), ('reservation_fd', '@fd')], scope['BOUNDED_CALL']))
 
+    def test_supervised_fork_reply_hooks_are_server_only(self):
+        hook = '_attachSupervisedForkReply(reply, resultCode);'
+        self.assertEqual(internal.count(hook), 2)
+        for name in ('ForkParentReady', 'ForkCheckinSelected'):
+            start = internal.index('class Call::' + name + ':')
+            end = internal.index('class Call::', start + 12)
+            self.assertIn(hook, internal[start:end])
+        self.assertNotIn('_attachSupervisedForkReply', header)
+        self.assertNotIn('_attachSupervisedForkReply', library)
+
     def test_incoming_upstream_calls_follow_all_existing_fork_calls(self):
         self.assertEqual(tuple(call[0] for call in scope['calls'][162:162 + len(appended_names)]), appended_names)
         for number, name in enumerate(appended_names, 163):

@@ -306,9 +306,11 @@ namespace DarlingServer {
 			std::shared_ptr<ForkReservation> reservation, uint64_t& operation);
 		struct SupervisedForkPrepareWork;
 		int _prepareSupervisedFork(const std::shared_ptr<Thread>& thread, uint64_t& operation, FD& reservation);
-		int _supervisedForkParentReady(const std::shared_ptr<Thread>& thread, uint64_t operation);
+		int _supervisedForkParentReady(const std::shared_ptr<Thread>& thread, uint64_t operation,
+            std::shared_ptr<SupervisedForkLease>& replyLease);
 		int _supervisedForkRecordStatusLocked(const std::shared_ptr<const SelectedForkChannels>& record, bool installed) const;
-		int _completeSupervisedForkInstallation(const std::shared_ptr<Thread>& thread, uint64_t operation);
+		int _completeSupervisedForkInstallation(const std::shared_ptr<Thread>& thread, uint64_t operation,
+            Architecture architecture, std::shared_ptr<SupervisedForkLease>& replyLease);
 		int _cancelSelectedForkChannels(uint64_t issuer, uint64_t operation);
 		void _retireSelectedForkChannels(uint64_t issuer) noexcept;
 #ifdef DARLING_TEST_FORK_BIRTH

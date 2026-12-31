@@ -37,6 +37,7 @@ namespace DarlingServer {
 	class RpcRingLane;
 	class CallWithReply;
 	class Process;
+    class SupervisedForkReplyReceipt;
 
 	class Call {
 	public:
@@ -53,6 +54,8 @@ namespace DarlingServer {
 		std::weak_ptr<Thread> _thread;
 		// Own a suspended fork wait outside the discardable microthread stack.
 		std::shared_ptr<class OrdinaryForkWake> _ordinaryForkWake;
+        std::shared_ptr<SupervisedForkReplyReceipt> _supervisedForkReply;
+        void _attachSupervisedForkReply(Message& reply, int resultCode);
 		Address _replyAddress;
 		dserver_rpc_callhdr_t _header;
 

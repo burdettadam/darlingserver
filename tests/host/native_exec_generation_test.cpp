@@ -114,8 +114,7 @@ static std::unique_ptr<Observer> observe(Child& child) {
     return observer;
 }
 #include "native_exec_capture_fixture.hpp"
-static std::unique_ptr<Observer> observeProfile(Child& child, bool singleTask = false) {
-    std::unique_ptr<Observer> observer;
+static Observer::CaptureIdentity fixtureIdentity() {
     std::vector<gid_t> groups;
     if (geteuid()) {
         int n = getgroups(0, nullptr);
@@ -123,8 +122,12 @@ static std::unique_ptr<Observer> observeProfile(Child& child, bool singleTask = 
         groups.resize(n);
         assert(getgroups(n, groups.data()) == n);
     }
-    Observer::CaptureIdentity profile{geteuid() ? getuid() : 1001u, geteuid() ? getgid() : 1001u,
+    return {geteuid() ? getuid() : 1001u, geteuid() ? getgid() : 1001u,
         groups, FD(open("/proc/self/ns/user", O_RDONLY | O_CLOEXEC))};
+}
+static std::unique_ptr<Observer> observeProfile(Child& child, bool singleTask = false) {
+    std::unique_ptr<Observer> observer;
+    auto profile = fixtureIdentity();
     profile.singleTask = singleTask;
     assert(!Observer::prepare(pin(child.pid), child.pid, pin(getpid()), getpid(), observer, std::move(profile)));
     return observer;
@@ -139,11 +142,70 @@ static pid_t forkChildOf(pid_t parent) {
     return created;
 }
 static constexpr uint32_t inheritedMarker = 0x1234abcd, childMarker = 0xa55a62e1;
+static void transferCapturedChild(Observer& owner, const Observer::Generation& held,
+        const Observer::ForkMemoryPair& pair, int executable, Child& parent, pid_t pid,
+        const FD& creator, const FD& offspring, bool cancel) {
+    Observer::Generation renewed, image;
+    Observer* nested = nullptr;
+    assert(owner.transferVerifiedForkChild({}, {}, pair, executable, renewed, nested).error == -ESTALE);
+    assert(!nested);
+    assert(owner.transferVerifiedForkChild({}, held, pair, executable, renewed, nested).succeeded());
+    assert(nested && owner.validateExportedFork(held, pair) == -EBUSY);
+    Observer* duplicate = nullptr;
+    assert(owner.transferVerifiedForkChild({}, held, pair, executable, image, duplicate).error == -EBUSY);
+    assert(!duplicate && owner.resume(renewed) == -EBUSY);
+    Observer::HeldObservation observed{};
+    assert(!owner.heldObservation(observed) && observed.child == parent.pid && observed.generation == 1);
+    assert(static_cast<unsigned>(observed.waitStatus) >> 16 == PTRACE_EVENT_STOP);
+    assert(nested->heldObservation(observed) == -ESTALE);
+    assert(nested->waitExec({}, executable, image).error == -EBUSY);
+    int result = -1;
+    assert(owner.detach({}, renewed, executable, result).error == -EOPNOTSUPP);
+    auto profile = fixtureIdentity();
+    FD server = pin(getpid());
+    const ucred launcher{getpid(), profile.uid, profile.gid};
+    const Observer::LaunchBinding original{server.fd(), creator.fd(), launcher, parent.pid, profile, executable};
+    const Observer::LaunchBinding child{server.fd(), offspring.fd(), launcher, pid, profile, executable};
+    assert(!owner.validateHeldForLaunch(renewed, original));
+    assert(owner.validateHeldForLaunch(held, original) == -ESTALE);
+    if (cancel) {
+        assert(nested->continueInheritedImage(NativeWorkContext([] { return true; })).stop == NativeWorkStop::Cancelled);
+        assert(owner.resume(renewed) == -EBUSY);
+        return;
+    }
+    assert(write(parent.input.fd(), "X", 1) == 1);
+    assert(nested->continueInheritedImage({}).succeeded());
+    assert(nested->continueInheritedImage({}).error == -ESTALE);
+    assert(nested->waitExec({}, executable, image).succeeded());
+    assert(!nested->heldObservation(observed) && observed.child == pid && observed.generation == 1);
+    assert(static_cast<unsigned>(observed.waitStatus) >> 16 == PTRACE_EVENT_EXEC);
+    assert(nested->validateHeldForLaunch(renewed, child) == -ESTALE);
+    assert(!nested->validateHeldForLaunch(image, child));
+    auto substituted = child;
+    substituted.parentPin = creator.fd();
+    substituted.launcher.pid = parent.pid;
+    assert(nested->validateHeldForLaunch(image, substituted) == -ESTALE);
+    assert(nested->detach({}, image, executable, result).error == -EOPNOTSUPP);
+    Observer::MemoryPair replacement;
+    assert(nested->acquireMemoryPair({}, image, executable, replacement).succeeded());
+    assert(!nested->validateIssuedPair(image, replacement));
+    assert(owner.validateIssuedPair(renewed, replacement) == -ESTALE);
+    assert(owner.resume(renewed) == -EBUSY);
+    tracingStop(parent.pid);
+    parent.input = FD();
+    assert(nested->finishObserved({}, image, executable, Observer::ExitMode::Execute, result,
+        [&] { return nested->validateHeldForLaunch(image, child); }).succeeded());
+    assert(WIFEXITED(result) && !WEXITSTATUS(result));
+    assert(!owner.validateHeldForLaunch(renewed, original));
+    tracingStop(parent.pid);
+}
 static void forkCaptureTests(int executable, bool requireCapture) {
     const int policy = NativeImageMemory::nonforcingPolicy();
     assert(!policy || (!requireCapture && policy == -EOPNOTSUPP));
-    enum Scenario { InstalledWait, FailReader, CancelCreator, CancelChild, UnexpectedExec, UnexpectedFork, FailedSend };
-    for (auto scenario : {InstalledWait, FailReader, CancelCreator, CancelChild, UnexpectedExec, UnexpectedFork, FailedSend}) {
+    enum Scenario { InstalledWait, FailReader, CancelCreator, CancelChild, UnexpectedExec, UnexpectedFork, FailedSend,
+        TransferExec, CancelTransfer };
+    for (auto scenario : {InstalledWait, FailReader, CancelCreator, CancelChild, UnexpectedExec, UnexpectedFork, FailedSend,
+            TransferExec, CancelTransfer}) {
         if (policy && scenario != InstalledWait) break;
         const bool failReader = scenario == FailReader;
         Child child("--fork-gated"); auto observer = observeProfile(child); child.go();
@@ -154,7 +216,8 @@ static void forkCaptureTests(int executable, bool requireCapture) {
         assert(read(child.output.fd(), &address, sizeof(address)) == sizeof(address) && address);
         // Arm at the prepare boundary, after the dynamic loader has run.
         assert(observer->hold({}, initial, executable, held).succeeded());
-        const char command = scenario == UnexpectedExec ? 'E' : scenario == UnexpectedFork ? 'F' : 'G';
+        const bool transfer = scenario == TransferExec || scenario == CancelTransfer;
+        const char command = scenario == UnexpectedExec ? 'E' : scenario == UnexpectedFork ? 'F' : transfer ? 'T' : 'G';
         assert(write(child.input.fd(), &command, 1) == 1);
         assert(observer->holdForkSyscall({}, held, executable).succeeded());
         const auto created = forkChildOf(child.pid);
@@ -252,9 +315,11 @@ static void forkCaptureTests(int executable, bool requireCapture) {
                     }
                     assert(pair.writer() < 0 && pair.reader() < 0);
                     assert(!observer->exportForkMemoryPair({}, held, executable, pair, send).succeeded() && sends == 1);
+                    if (transfer) transferCapturedChild(*observer, held, pair, executable, child, created,
+                        creator, offspring, scenario == CancelTransfer);
                 }
             }
-            if (scenario != InstalledWait && scenario != FailedSend) assert(!sends);
+            if (scenario != InstalledWait && scenario != FailedSend && !transfer) assert(!sends);
             cancelledAtWait = false;
         }
         assert(observer->retire().succeeded());
@@ -314,7 +379,8 @@ int main(int argc, char** argv) {
             assert(write(STDOUT_FILENO, child ? "P" : "C", 1) == 1);
             const uint32_t reported = marker;
             assert(write(STDOUT_FILENO, &reported, sizeof(reported)) == sizeof(reported));
-            if (!child && mode == 'E') {
+            if (!child && (mode == 'E' || mode == 'T')) {
+                if (mode == 'T') byte(STDIN_FILENO);
                 execl("/proc/self/exe", "/proc/self/exe", "--hold", nullptr);
                 _exit(125);
             }

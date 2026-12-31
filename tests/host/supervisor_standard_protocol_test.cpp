@@ -23,7 +23,7 @@ static void forkProtocol(const Protocol::Binding& admit) {
 	check(!Fork::encode(admit, issuer, operation, Phase::Prepare, prepare));
 	check(!std::memcmp(wire, &prepare, sizeof(wire)));
 	constexpr Phase phases[] = {Phase::Prepare, Phase::Prepared, Phase::ParentReady,
-		Phase::Birth, Phase::Bound, Phase::BoundAck, Phase::Install, Phase::Installed, Phase::Cancel};
+		Phase::Birth, Phase::Bound, Phase::BoundAck, Phase::Install, Phase::Installed, Phase::Finalized, Phase::Cancel};
 	for (auto sent : phases) {
 		Fork::Frame frame{};
 		check(!Fork::encode(admit, issuer, operation, sent, frame));
