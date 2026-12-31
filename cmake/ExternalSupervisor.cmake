@@ -111,6 +111,9 @@ if(DSERVER_BUILD_SUPERVISOR_SERVICE)
 			target_include_directories(dserver_external_supervisor PUBLIC ${DSERVER_APPARMOR_INCLUDE_DIR})
 			target_link_libraries(dserver_external_supervisor PUBLIC ${DSERVER_APPARMOR_LIBRARY})
 			target_compile_definitions(dserver_external_supervisor PUBLIC DSERVER_OBSERVED_APPARMOR=1)
+			add_executable(dserver_check_role EXCLUDE_FROM_ALL
+				"${CMAKE_CURRENT_LIST_DIR}/../tests/polkit/check-role.cpp")
+			target_link_libraries(dserver_check_role PRIVATE dserver_external_supervisor)
 		endif()
 	endif()
 	target_link_libraries(darling-exec-supervisor PRIVATE dserver_supervisor_installation

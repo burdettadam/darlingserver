@@ -39,7 +39,7 @@ struct CloseDirectory {
 	void operator()(DIR* directory) const noexcept { closedir(directory); }
 };
 
-int verifyProfiles() noexcept {
+int verifyProfiles(bool restricted) noexcept {
 	constexpr std::string_view roles[]{supervisorLabel, "darling-qual-client", "darling-qual-runtime"};
 	std::unique_ptr<DIR, CloseDirectory> directory(opendir("/sys/kernel/security/apparmor/policy/profiles"));
 	if (!directory) return -errno;
@@ -51,6 +51,8 @@ int verifyProfiles() noexcept {
 		auto* entry = readdir(directory.get());
 		if (!entry) return errno ? -errno : (seen == 7 ? 0 : -ENODATA);
 		const std::string_view name(entry->d_name);
+		if (name == "." || name == "..") continue;
+		const unsigned before = seen;
 		for (unsigned i = 0; i < 3; ++i) {
 			const auto role = roles[i];
 			if (name.size() <= role.size() || name.substr(0, role.size()) != role || name[role.size()] != '.') continue;
@@ -62,6 +64,9 @@ int verifyProfiles() noexcept {
 			if (int error = match(profile.fd(), "raw_sha256", digest)) return error;
 			seen |= 1u << i;
 		}
+		// Other top-level profiles have no reviewed transition rules in
+		// the locked qualification VM. Ordinary reload controls may coexist.
+		if (restricted && before == seen) return -EPERM;
 	}
 }
 }
@@ -106,7 +111,7 @@ int pinPolicy(FD& output, FD& scopeChanges, bool restricted) noexcept {
 	const auto size = read(revision.fd(), value, sizeof(value));
 	if (size < 0) return -errno;
 	if (size < 2 || size >= static_cast<ssize_t>(sizeof(value)) || value[size - 1] != '\n') return -EPROTO;
-	if (int error = verifyProfiles()) return error;
+	if (int error = verifyProfiles(restricted)) return error;
 	if (int error = policyStatus(revision, changes)) return error;
 	scopeChanges = std::move(changes);
 	output = std::move(revision);

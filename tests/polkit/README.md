@@ -323,6 +323,27 @@ load an unrelated inert profile after darlingserver starts. Require the
 attempt to fail and drain even though the role hashes still match. For the positive case require the observed ordinary
 program to exit successfully and the service cgroup to drain.
 
+In a fresh restricted qualification VM, require
+`kernel.apparmor_restrict_unprivileged_unconfined=1` before loading the
+three profiles. Verify this before locking policy. The VM kernel can deny
+later reads. Restricted startup rejects additional top-level profiles.
+Build the opt-in `dserver_check_role` target and stage it root-owned,
+mode 0755 at `/usr/bin/check-role` in the VM. After locking and before
+starting the supervisor, require both commands to exit zero.
+
+```sh
+setpriv --reuid=1000 --regid=1000 --groups=1000 /usr/bin/check-role direct
+setpriv --reuid=1000 --regid=1000 --groups=1000 /usr/bin/check-role exec
+```
+
+Each fresh process checks its ordinary IDs and group, plus empty inheritable,
+permitted, effective and ambient capability sets. It must start unconfined
+and observe either a denied profile request
+or the supervisor profile stacked with unconfined. A failed exec after an
+accepted request is inconclusive and fails the test. These checks cover
+only the two tested transitions. They do not establish what permissions
+a stacked task has or exclude prior observers.
+
 For a selected set-ID command the disposable VM must report `Y` at
 `/sys/module/apparmor/parameters/lock_policy` after loading the profiles
 and before launch. The supervisor only reads this sysfs attribute. Never
