@@ -13,6 +13,11 @@ The supervisor group includes a native exec-event owner with a separate
 pre-exec gate supplied by its caller. One worker owns ptrace and exact-child
 wait events. It validates the pinned executable at each exec stop and consumes
 each held generation once on resume. Creation events are refused and retired.
+An explicit observation operation can instead hold a native fork from the last
+resumed generation. It keeps both kernel stops and pidfds under the same tracer.
+Other exec, interrupt and exit waits refuse while that pair is held. Matching
+both pins establishes observed birth only. It supplies no child admission,
+credential grant, channel handoff or continuation. Retirement drains both tasks.
 After resume, the owner can interrupt and hold the same exec generation with
 a fresh hold serial. A consumed ticket cannot release the later stop.
 A queued exec event retires the reservation even when the executable inode

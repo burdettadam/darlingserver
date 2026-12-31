@@ -349,6 +349,41 @@ int main(int argc, char** argv) {
         assert(observer->retire().succeeded());
     }
     {
+        Child child("--fork"); auto observer = observe(child); child.go();
+        Observer::Generation generation;
+        assert(observer->waitExec({}, executable.fd(), generation).succeeded());
+        assert(observer->holdFork({}, generation, executable.fd()).error == -EBUSY);
+        assert(!observer->resume(generation));
+        assert(observer->holdFork({}, generation, executable.fd()).succeeded());
+        char path[96];
+        assert(snprintf(path, sizeof(path), "/proc/%d/task/%d/children", child.pid, child.pid) > 0);
+        FILE* children = fopen(path, "r"); assert(children);
+        int created = -1;
+        assert(fscanf(children, "%d", &created) == 1 && created > 1);
+        assert(fclose(children) == 0);
+        FD creator = pin(child.pid), offspring = pin(created);
+        assert(!observer->matchHeldFork(creator.fd(), offspring.fd()));
+        assert(observer->matchHeldFork(offspring.fd(), creator.fd()) == -ESTALE);
+        assert(observer->holdFork({}, generation, executable.fd()).error == -EALREADY);
+        assert(observer->resume(generation) == -ESTALE);
+        Observer::Generation unused;
+        int untouched = 123;
+        assert(observer->hold({}, generation, executable.fd(), unused).error == -EBUSY);
+        assert(observer->waitExec({}, executable.fd(), unused).error == -EBUSY);
+        assert(observer->waitExit({}, generation, untouched).error == -EBUSY && untouched == 123);
+        assert(!observer->matchHeldFork(creator.fd(), offspring.fd()));
+        int otherThread = 0;
+        std::thread other([&] { otherThread = observer->matchHeldFork(creator.fd(), offspring.fd()); });
+        other.join(); assert(otherThread == -EPERM);
+        // Neither native task may execute while admission is incomplete.
+        assert(processLifetimeStatus(creator.fd()) == 0);
+        assert(processLifetimeStatus(offspring.fd()) == 0);
+        assert(observer->retire().succeeded());
+        assert(processLifetimeStatus(creator.fd()) == -ESRCH);
+        assert(processLifetimeStatus(offspring.fd()) == -ESRCH);
+        assert(observer->matchHeldFork(creator.fd(), offspring.fd()) == -EPIPE);
+    }
+    {
         Child child("--signal"); auto observer = observe(child); child.go();
         Observer::Generation initial, held;
         assert(observer->waitExec({}, executable.fd(), initial).succeeded());

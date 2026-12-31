@@ -133,6 +133,34 @@ private:
         _untrackedCreation = false;
         return startup && event == PTRACE_EVENT_FORK ? 0 : -EOPNOTSUPP;
     }
+    // The existing tracer owns both kernel stops. This establishes native
+    // birth only. It cannot authorize credentials, channels or child execution.
+    NativeWorkOutcome awaitStoppedFork(const NativeWorkContext& budget) {
+        int status = 0;
+        if (auto error = nextEvent(budget, status); !error.succeeded()) return fail(error);
+        if (WIFEXITED(status) || WIFSIGNALED(status)) {
+            _child.terminal = true;
+            return fail({-ESRCH});
+        }
+        _stopped = WIFSTOPPED(status);
+        const auto event = static_cast<unsigned>(status) >> 16;
+        if (int error = recordCreation(event, true)) return fail({error});
+        if (!_stopped || WSTOPSIG(status) != SIGTRAP || event != PTRACE_EVENT_FORK || !_offspring)
+            return fail({-EPROTO});
+        if (auto error = nextEvent(budget, status, *_offspring); !error.succeeded()) return fail(error);
+        if (WIFEXITED(status) || WIFSIGNALED(status)) {
+            _offspring->terminal = true;
+            return fail({-ESRCH});
+        }
+        if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP ||
+                (static_cast<unsigned>(status) >> 16) != PTRACE_EVENT_STOP) return fail({-EPROTO});
+        int actual;
+        if (int error = ExecNativeObservers::lifetimePid(_offspring->lifetime.fd(), actual, _child.pid))
+            return fail({error});
+        if (actual != _offspring->pid) return fail({-ESTALE});
+        if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
+        return {};
+    }
     void issueKills() noexcept {
         _killIssued = true;
         kill(_child);
@@ -341,6 +369,30 @@ public:
         output = std::move(owned);
         return 0;
     }
+    // Observe a fork from the exact last resumed generation, retaining both
+    // stops and lifetime pins. No detach, release, credential or channel grant.
+    // The owner must either complete a separately authorized admission or retire.
+    NativeWorkOutcome holdFork(const NativeWorkContext& context, const Generation& resumed,
+            int expectedImage) {
+        if (int error = resumedStatus(resumed)) return {error};
+        if (_offspring || _birth == Birth::AwaitingReport) return {-EALREADY};
+        const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
+        if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
+        if (auto result = awaitStoppedFork(budget); !result.succeeded()) return result;
+        if (int error = profileStatus(expectedImage)) return fail({error});
+        if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
+        return {};
+    }
+    // Compare retained kernel pidfds while both tasks are stopped. Numeric
+    // PIDs and descriptor possession alone never establish a birth relationship.
+    int matchHeldFork(int creator, int child) const noexcept {
+        if (!ownerThread()) return -EPERM;
+        if (!_attached || _retired) return -EPIPE;
+        if (!_stopped || !_offspring || _held || _birth == Birth::AwaitingReport) return -ESTALE;
+        if (int error = ExecNativeObservers::matchProcessPins(_child.lifetime.fd(), creator, _child.pid))
+            return error;
+        return ExecNativeObservers::matchProcessPins(_offspring->lifetime.fd(), child, _offspring->pid);
+    }
     // Only for a gated, single-threaded launcher before its first event.
     // Follow the kernel-created child without detaching it. The launch owner
     // must still match both pins against its independent startup reports.
@@ -349,29 +401,7 @@ public:
         if (!_attached || _retired) return {-EPIPE};
         if (_birth != Birth::Direct || _event || _stopped || _offspring) return {-EALREADY};
         const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
-        int status = 0;
-        if (auto error = nextEvent(budget, status); !error.succeeded()) return fail(error);
-        if (WIFEXITED(status) || WIFSIGNALED(status)) {
-            _child.terminal = true;
-            return fail({-ESRCH});
-        }
-        _stopped = WIFSTOPPED(status);
-        const auto event = static_cast<unsigned>(status) >> 16;
-        if (int error = recordCreation(event, true)) return fail({error});
-        if (!_stopped || WSTOPSIG(status) != SIGTRAP || event != PTRACE_EVENT_FORK || !_offspring)
-            return fail({-EPROTO});
-        if (auto error = nextEvent(budget, status, *_offspring); !error.succeeded()) return fail(error);
-        if (WIFEXITED(status) || WIFSIGNALED(status)) {
-            _offspring->terminal = true;
-            return fail({-ESRCH});
-        }
-        if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP ||
-                (static_cast<unsigned>(status) >> 16) != PTRACE_EVENT_STOP) return fail({-EPROTO});
-        int actual;
-        if (int error = ExecNativeObservers::lifetimePid(_offspring->lifetime.fd(), actual, _child.pid))
-            return fail({error});
-        if (actual != _offspring->pid) return fail({-ESTALE});
-        if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
+        if (auto result = awaitStoppedFork(budget); !result.succeeded()) return result;
         if (ptrace(PTRACE_DETACH, _child.pid, nullptr, nullptr) < 0) return fail({-errno});
         _parent = std::move(_child.lifetime);
         _child = std::move(*_offspring);
@@ -410,6 +440,7 @@ public:
         if (!_attached || _retired) return {-EPIPE};
         if (_birth == Birth::AwaitingReport) return {-EPROTO};
         if (_held) return {-EBUSY};
+        if (_offspring) return {-EBUSY};
         const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
         for (;;) {
             int status = 0;
@@ -439,6 +470,7 @@ public:
     NativeWorkOutcome hold(const NativeWorkContext& context, const Generation& resumed,
             int expectedImage, Generation& output) {
         if (int error = resumedStatus(resumed)) return {error};
+        if (_offspring) return {-EBUSY};
         const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
         if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
         if (int error = processLifetimeStatus(_parent.fd())) return fail({error});
@@ -554,6 +586,7 @@ public:
     NativeWorkOutcome waitExit(const NativeWorkContext& context, const Generation& resumed, int& output) {
         if (!ownerThread()) return {-EPERM};
         if (_retired || !_attached) return {-EPIPE};
+        if (_offspring) return {-EBUSY};
         if (_held || resumed._session != _session || resumed._event != _event ||
                 !resumed._event || resumed._hold != _lastResumed) return {-ESTALE};
         try {
