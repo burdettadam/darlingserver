@@ -48,6 +48,7 @@ class ExecTransaction final {
 	ExecCredentialCommit _credentials;
 	std::shared_ptr<const BlockingCancellationDomain> _imageLifetime;
 	ExecActivation _activation;
+	bool _repairAcknowledged = false;
 
 	template<class T>
 	static bool sameOwner(const std::shared_ptr<T>& a, const std::shared_ptr<T>& b) noexcept {
@@ -161,7 +162,9 @@ public:
 			if (int error = publish()) return {error};
 		}
 		if (!_credentials.finished()) return {-EPROTO};
-		return capture.exchangeRepairStop(scope, true, context, admit, image, lifetime, _plan, _confirmation->supervisor);
+		auto reply = capture.exchangeRepairStop(scope, true, context, admit, image, lifetime, _plan, _confirmation->supervisor);
+		_repairAcknowledged = reply.succeeded();
+		return reply;
 	}
 
 	// Only the synchronous callback can compare the authenticated held reply
@@ -180,7 +183,9 @@ public:
 	template<class Task>
 	int publishCredentials(Task* task) { return _credentials.publishCredentials(task); }
 	void finishPublication() noexcept {
-		if (_credentials.finished()) _activation.release();
+		// Local token publication alone cannot release a supervised image.
+		if (_supervisor && _supervisor->gate.requiresRepairStop && !_repairAcknowledged) return;
+		if (_credentials.finished()) _activation.finishPublication();
 	}
 	bool canWait() const noexcept { return _route == Route::Ordinary && _credentials.ready(); }
 

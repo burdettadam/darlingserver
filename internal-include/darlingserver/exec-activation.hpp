@@ -24,7 +24,7 @@ public:
 	ExecActivation() = default;
 	ExecActivation(const ExecActivation&) = delete;
 	ExecActivation& operator=(const ExecActivation&) = delete;
-	~ExecActivation() { release(); }
+	~ExecActivation() { finish(false); }
 
 	template<class Supervisor>
 	int begin(const std::shared_ptr<Supervisor>& supervisor, const std::shared_ptr<const BlockingCancellationDomain>& image,
@@ -37,7 +37,7 @@ public:
 			return idle == State::Committed ? -ESTALE : -EBUSY;
 		_gate = std::shared_ptr<const Gate>(supervisor, &gate);
 		if (_image.acquire(image) && _attempt.acquire(attempt)) return 0;
-		release();
+		finish(false);
 		return -EBUSY;
 	}
 	bool owns(const Gate& gate) const noexcept {
@@ -58,10 +58,24 @@ public:
 		_image.seal();
 		_attempt.seal();
 	}
-	void release() noexcept {
+	// Only the Process owner, after the publication exchange and the final
+	// locked task/attempt checks, may open the replacement image to work.
+	void finishPublication() noexcept {
+		if (_gate && _gate->_state.load() == State::Committed) finish(true);
+	}
+private:
+	void finish(bool acknowledged) noexcept {
 		if (!_gate) return;
-		_attempt.release();
-		_image.release();
+		if (_gate->_state.load() == State::Committed) {
+			// A spent attempt cannot accept work. Without an acknowledgment
+			// its image cannot either, even through a retained descendant.
+			_attempt.seal();
+			if (acknowledged) _image.release();
+			else _image.seal();
+		} else {
+			_attempt.release();
+			_image.release();
+		}
 		State pending = State::Preparing;
 		_gate->_state.compare_exchange_strong(pending, State::Idle);
 		_gate = nullptr;

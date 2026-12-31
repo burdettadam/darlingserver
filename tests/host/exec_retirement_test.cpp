@@ -121,13 +121,15 @@ struct Process {
 	int _nativeWorkStatus(const NativeWorkOutcome&,int) noexcept;
 	struct ExecRepairWork {
 		Process& process;
+		int acknowledgment = 0;
 		template<class T, class A, class P> int run(T&, Task*, A apply, P publish) {
 			REQUIRE(!process._rwlock.held);
 			{
 				std::lock_guard guard(process._rwlock);
 				if (int error = apply()) return error;
 			}
-			return publish();
+			if (int error = publish()) return error;
+			return acknowledgment;
 		}
 	};
 	int completeExecReplacement(uint64_t,ExecAttemptID, ExecRepairWork* = nullptr);
@@ -354,9 +356,30 @@ static void publicationExclusion() {
 	REQUIRE(p.completeExecReplacement(7, 3, &worker) == 0);
 	duringPublication = {};
 	REQUIRE(calls == 1 && p.notifications == 1 && domain->cancellations == 1);
+	REQUIRE(domain->tryEnroll() == BlockingWorkAdmission::Sealed);
 	REQUIRE(p._blockingImageLifetime->tryEnroll() == BlockingWorkAdmission::Accepted);
 	p._blockingImageLifetime->finishEnrolled();
 }
+static void lostPublicationReply() {
+	Process p;
+	p.selected = true;
+	auto domain = std::make_shared<Domain>();
+	auto prepared = std::make_shared<PreparedExec>(PreparedExec{3, domain});
+	prepared->supervisor = std::make_shared<Supervisor>();
+	prepared->standardPlan = std::make_shared<ExecStandardPlan>(ExecStandardPlan{&p._rwlock});
+	prepared->standardConfirmation = std::make_shared<ExecStandardConfirmation>();
+	p._activeSelectedExec = prepared;
+	auto child = std::make_shared<BlockingCancellationDomain>(p._blockingImageLifetime);
+	Process::ExecRepairWork worker{p, -EPIPE};
+	REQUIRE(p.completeExecReplacement(7, 3, &worker) == -EPIPE);
+	REQUIRE(p.task.applied == 1 && p.task.publications == 1 && !p.notifications);
+	REQUIRE(!p._execReplacementReady && p._activeExecAttempt == 3);
+	REQUIRE(child->tryEnroll() == BlockingWorkAdmission::Sealed);
+	REQUIRE(domain->tryEnroll() == BlockingWorkAdmission::Sealed);
+	REQUIRE(p.completeExecReplacement(7, 3, &worker) == -EBUSY);
+	REQUIRE(p.task.applied == 1 && p.task.publications == 1);
+}
+
 static void terminalRetirement() {
 	struct Owner { ExecActivation::Gate gate{true}; };
 	auto owner = std::make_shared<Owner>();
@@ -378,6 +401,7 @@ static void terminalRetirement() {
 }
 
 int main() {
+	lostPublicationReply();
 	terminalRetirement();
 	concurrentEnrollment();
 	publicationExclusion();
