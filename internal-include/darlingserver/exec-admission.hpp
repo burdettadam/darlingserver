@@ -52,7 +52,7 @@ private:
 		_processIdentity(processIdentity), _attempt(attempt), _credentials(credentials), _requirements(required) {}
 
 public:
-	// Checkout, startup and completion use the same activation rule.
+	// Production checkout and activation require ordinary executable authority.
 	static int ordinaryExecutableStatus(Filesystem::ExecutablePrivilegePolicy policy,
 		const Filesystem::Records::Metadata& metadata,
 		const dtape_exec_credential_plan_t& plan) noexcept {
@@ -84,11 +84,18 @@ public:
 	StandardDescriptors standardDescriptors() const noexcept { return _requirements.descriptors; }
 	uint32_t disposition() const noexcept { return _requirements.disposition; }
 
-	int status(uint64_t processIdentity, uint64_t attempt,
+	// A match binds a preparation receipt only. It never permits execution.
+	int bindingStatus(uint64_t processIdentity, uint64_t attempt,
 		const dtape_exec_credential_plan_t& credentials, uint32_t disposition) const noexcept {
 		if (_processIdentity != processIdentity || _attempt != attempt || !ExecCredentials::sameCredentials(_credentials, credentials))
 			return -ESTALE;
 		if (_requirements.disposition != disposition) return -EPROTO;
+		return 0;
+	}
+
+	int status(uint64_t processIdentity, uint64_t attempt,
+		const dtape_exec_credential_plan_t& credentials, uint32_t disposition) const noexcept {
+		if (int error = bindingStatus(processIdentity, attempt, credentials, disposition)) return error;
 		return _requirements.activationStatus();
 	}
 };

@@ -12,6 +12,15 @@ if(DARLING_COMPOSEFS_OBSERVED_STARTUP AND NOT DARLING_INSTALLED_WRITABLE)
     message(FATAL_ERROR "Observed startup requires supervised writable installation pins")
 endif()
 option(DSERVER_OBSERVED_USER_COMMAND "Start a fixed ordinary user command instead of guest launchd" OFF)
+option(DSERVER_QUALIFY_RESTRICTED_PREPARATION
+    "Exercise supervised restricted preparation up to Confirm without credential activation" OFF)
+if(DSERVER_QUALIFY_RESTRICTED_PREPARATION)
+    if(NOT DSERVER_OBSERVED_USER_COMMAND OR NOT DSERVER_OBSERVED_APPARMOR OR
+       NOT TARGET dserver_supervisor_installation OR NOT TARGET darlingserver)
+        message(FATAL_ERROR "Restricted preparation requires a fixed observed command and AppArmor supervisor")
+    endif()
+    target_compile_definitions(darlingserver PRIVATE DSERVER_QUALIFY_RESTRICTED_PREPARATION=1)
+endif()
 if(DSERVER_OBSERVED_USER_COMMAND)
     if(NOT DARLING_COMPOSEFS_OBSERVED_STARTUP OR NOT IS_ABSOLUTE "${DARLINGSERVER_INIT_PROCESS}" OR
        NOT DARLINGSERVER_INIT_PROCESS MATCHES "^/[-A-Za-z0-9_./+]+$" OR

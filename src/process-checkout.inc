@@ -18,6 +18,22 @@
  */
 
 // Private Process implementation, included by process.cpp.
+#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+// Validate the initial ordinary baseline afresh at checkout and Bind.
+// No attempt can execute a restricted image from this predicate.
+namespace DarlingServer {
+static int observedPreparationStatus(const Filesystem::ExecutableImage& image,
+	const dtape_exec_credential_plan_t& plan) {
+	if (plan.policy != dtape_exec_credential_policy_trusted_set_id)
+		return ExecAdmission::ordinaryExecutableStatus(image.policy(), image.metadata(), plan);
+	const auto uid = getuid(), gid = getgid();
+	const dtape_credentials_t expected{uid, uid, uid, gid, gid, gid};
+	if (!StartupComposefsSelection::validInvokingIds(uid, gid) || plan.before_tainted ||
+		!dtape_credentials_equal(&plan.before, &expected)) return -EPERM;
+	return ExecImageAuthority::executableCandidateStatus(image.policy(), image.metadata(), plan);
+}
+}
+#endif
 int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, ExecAttemptID& attempt, int imageFD, bool* protect) {
 	if (!selectedThread || imageFD < 0) return -EINVAL;
 	std::shared_ptr<Thread> thread;
@@ -66,10 +82,21 @@ int DarlingServer::Process::_noteSelectedExecCheckout(Thread* selectedThread, Ex
 		ExecCredentialBackend backend(_dtapeTask);
 		dtape_exec_credential_plan_t plan{};
 		error = ExecImageAuthority::planForImage(backend, *prepared->executable, prepared->credentials, _groups, plan);
-		// Never publish a restricted attempt before native retirement and
-		// standard-slot authority are available.
-		if (!error && !(error = ExecAdmission::ordinaryExecutableStatus(
-			prepared->executable->policy(), prepared->executable->metadata(), plan))) {
+#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+		if (!error && plan.policy == dtape_exec_credential_policy_trusted_set_id) {
+			const auto& capture = _replacementImageMemoryCapture;
+			if (!capture || !capture->holdsCompletion() || !capture->standardPlanEscrowEnabled() ||
+				!capture->standardDispositionEnabled() || !capture->standardObservationEnabled() ||
+				!prepared->session->startupNull || !_tracerProcess.expired() || !_groups.empty() ||
+				_threads.size() != 1 || next != 1 || _execImageSequence || !_execPidfd ||
+				processLifetimeStatus(_execPidfd->fd())) return -EPERM;
+		}
+		if (!error) error = observedPreparationStatus(*prepared->executable, plan);
+#else
+		if (!error) error = ExecAdmission::ordinaryExecutableStatus(
+			prepared->executable->policy(), prepared->executable->metadata(), plan);
+#endif
+		if (!error) {
 			// Publish the disposition only from the admitted plan under the
 			// same lock as the attempt. Spawn cannot carry a protected reply.
 			const bool restricted = plan.policy == dtape_exec_credential_policy_trusted_set_id;

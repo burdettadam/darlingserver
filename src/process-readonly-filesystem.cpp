@@ -606,6 +606,14 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
 		if ((error = _readonlyFilesystemPublicationStatusLocked(result->operation))) return error;
 		if (completed.cancellationReasons() & retiredCallerReasons) return -ESRCH;
 	}
+#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+	// Only the fixed first command may enter restricted preparation.
+	// The service independently verifies its installed payload at Admit.
+	if (result->image->policy() == ExecutablePrivilegePolicy::RestrictedCandidate &&
+		(!result->supervisor || !result->supervisor->holdsCompletion() ||
+			result->operation.execSequence || result->operation.imageSequence ||
+			result->path != DARLINGSERVER_INIT_PROCESS)) return -EPERM;
+#endif
 	auto admitted = std::make_shared<PreparedExec>();
 	admitted->executable = std::move(result->image);
 	admitted->image = admitted->executable->source();

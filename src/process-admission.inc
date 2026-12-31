@@ -31,6 +31,15 @@ int DarlingServer::Process::_selectedExecStartupStatusLocked(const PreparedExec&
 	if (_groups != selected.credentials.supplementaryGroups) return -ESTALE;
 	if (!selected.session || !selected.startup->standardDescriptors->matches(selected.session,
 		eternalID(), selected.session->attachment, selected.imageSequence, selected.attempt)) return -ESTALE;
+#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+	if (selected.credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id) {
+		if (selected.attempt != 1 || selected.imageSequence || !selected.session->startupNull ||
+			!_replacementImageMemoryCapture || !_replacementImageMemoryCapture->holdsCompletion() ||
+			!_replacementImageMemoryCapture->standardPlanEscrowEnabled()) return -EPERM;
+		return selected.startup->admission->bindingStatus(eternalID(), selected.attempt,
+			*selected.credentialPlan, selected.startup->disposition);
+	}
+#endif
 	return selected.startup->admission->status(eternalID(), selected.attempt,
 		*selected.credentialPlan, selected.startup->disposition);
 };
@@ -125,6 +134,10 @@ int DarlingServer::Process::_execCompletionStatusLocked(ExecAttemptID attempt) c
 		prepared->executable->source() != _activeExecImage || prepared->publishedAdmission) return -ESTALE;
 	if (!prepared->startupAdmitted || !prepared->admittedStandardDescriptors) return -EPROTO;
 	if (int error = _selectedExecStartupStatusLocked(*prepared)) return error;
+	// Completion always requires activation authority, including under the
+	// task lock and even if a loader omitted the Confirm RPC.
+	if (int error = prepared->startup->admission->status(eternalID(), attempt,
+		plan, prepared->startup->disposition)) return error;
 	if (!prepared->admittedStandardDescriptors->matches(prepared->session, eternalID(),
 		prepared->session->attachment, _execImageSequence, attempt)) return -ESTALE;
 	if (int error = _selectedExecStandardPlanStatusLocked(*prepared, true)) return error;

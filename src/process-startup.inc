@@ -81,8 +81,12 @@ int DarlingServer::Process::_execStartupStatusLocked(const std::shared_ptr<Threa
 		!selected->credentialPlan) return -ESTALE;
 	if (!_filesystemThreadMatchesLocked(thread, selected->threadIdentity) ||
 		selected->thread.owner_before(thread) || thread.owner_before(selected->thread)) return -ESRCH;
+#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+	if (int error = observedPreparationStatus(*selected->executable, *selected->credentialPlan)) return error;
+#else
 	if (int error = ExecAdmission::ordinaryExecutableStatus(selected->executable->policy(),
 		selected->executable->metadata(), *selected->credentialPlan)) return error;
+#endif
 	if (phase == dserver_exec_startup_bind) {
 		auto pending = _pendingExecAttempts.find(attempt);
 		if (_activeExecAttempt || _pendingSelectedExec != selected || _lastExecAttempt != attempt ||
@@ -274,7 +278,7 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 			work->selected->executable->policy(), work->selected->executable->metadata(), *work->selected->credentialPlan);
 		if (!work->candidate->admission) return -EINVAL;
 		work->candidate->disposition = work->candidate->admission->disposition();
-		if (int error = work->candidate->admission->status(processIdentity, attempt,
+		if (int error = work->candidate->admission->bindingStatus(processIdentity, attempt,
 			*work->selected->credentialPlan, work->candidate->disposition)) return error;
 		if (int error = execRuntimeRoot(work->candidate->runtimeRoot)) return error;
 	}
@@ -461,6 +465,17 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 		} else if (phase == dserver_exec_startup_confirm && !result->expectedConfirmation) {
 			result->selected->standardConfirmation = result->confirmation;
 		}
+#ifdef DSERVER_QUALIFY_RESTRICTED_PREPARATION
+		if (phase == dserver_exec_startup_confirm && result->restricted) {
+			// Validate the tentative receipt under both locks, without ever
+			// publishing a successful Confirm or releasing the guest image.
+			// The worker keeps the candidate alive until after unlocking.
+			const int status = _selectedExecStandardPlanStatusLocked(*result->selected, true);
+			if (!result->expectedConfirmation) result->selected->standardConfirmation.reset();
+			if (status) return status;
+			return -EOPNOTSUPP;
+		}
+#endif
 		runtimeRoot.swap(outputRoot);
 		version = accepted->version;
 		disposition = accepted->disposition;

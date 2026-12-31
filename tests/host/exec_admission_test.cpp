@@ -1130,6 +1130,10 @@ static void admissionControls() {
 		"restricted candidate cannot enter requirements without an execute bit");
 	check(ordinaryStatus(restrictedMetadata, restrictedPlan, Policy::RestrictedCandidate) == -EOPNOTSUPP,
 		"restricted candidate remains ineligible for ordinary startup or completion");
+	check(restricted && restricted->bindingStatus(17, 3, restrictedPlan, dserver_exec_startup_restricted) == 0 &&
+		restricted->bindingStatus(17, 4, restrictedPlan, dserver_exec_startup_restricted) == -ESTALE &&
+		restricted->bindingStatus(17, 3, restrictedPlan, dserver_exec_startup_ordinary_restore) == -EPROTO,
+		"restricted preparation binds the exact attempt and disposition before activation");
 	check(restricted && restricted->observers() == ExecAdmission::Observers::ResetBeforeCredentials &&
 		restricted->standardDescriptors() == ExecAdmission::StandardDescriptors::AuthoritativeSlots &&
 		restricted->status(17, 3, restrictedPlan, dserver_exec_startup_restricted) == -EOPNOTSUPP,
