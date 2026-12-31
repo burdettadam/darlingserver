@@ -12,11 +12,12 @@
 namespace DarlingServer::NativeStandardInspection {
 // pidfd_getfd gives the duplicate its own CLOEXEC bit. Read the original
 // slot's bit from the kernel and cross-check its open-description flags.
-inline int remoteFlags(pid_t child, unsigned slot, int status, uint32_t& alias) noexcept {
+inline int remoteFlags(pid_t child, unsigned slot, int status, uint32_t& alias, int task = AT_FDCWD) noexcept {
 	char path[64], data[8192];
-	std::snprintf(path, sizeof(path), "/proc/%d/fdinfo/%u", child, slot);
+	if (task == AT_FDCWD) std::snprintf(path, sizeof(path), "/proc/%d/fdinfo/%u", child, slot);
+	else std::snprintf(path, sizeof(path), "fdinfo/%u", slot);
 	std::string_view record;
-	if (int error = NativeProc::readRecord(path, data, sizeof(data), record)) return error;
+	if (int error = NativeProc::readRecord(path, data, sizeof(data), record, task)) return error;
 	int flags;
 	if (int error = ExecNativeObservers::field(record, "flags:", flags, 8)) return error;
 	if ((flags & ~O_CLOEXEC) != status) return -ESTALE;

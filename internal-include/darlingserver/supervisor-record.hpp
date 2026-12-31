@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <sys/prctl.h>
 #include <fcntl.h>
 #include <initializer_list>
@@ -55,6 +56,34 @@ inline int openRecord(std::initializer_list<const char*> parents, const char* le
 	}
 	file = std::move(input);
 	record = info;
+	return 0;
+}
+
+// The first mldr runs vchroot. The selected replacement carries the
+// guest path in the loader word as well as in the guest's own argv[0].
+// Read the original NUL-separated kernel arguments before each image runs.
+inline int matchCommand(std::string_view args, std::string_view command, bool replacement) {
+	if (command.empty() || command.front() != '/') return -EINVAL;
+	if (replacement) {
+		constexpr std::string_view loader = "/usr/libexec/darling/usr/libexec/darling/mldr!";
+		if (args.substr(0, loader.size()) != loader) return -ESTALE;
+		args.remove_prefix(loader.size());
+		const auto target = command.substr(0, command.find(' '));
+		if (args.substr(0, args.find('\0')) != target || args.size() <= target.size()) return -ESTALE;
+		args.remove_prefix(target.size() + 1);
+	} else {
+		constexpr std::string_view initial[] = {
+			"mldr!/usr/libexec/darling/usr/libexec/darling/vchroot", "vchroot", "/var/lib/darling-owner/prefix"
+		};
+		for (int i = 0; i < 3; ++i) {
+			const auto end = args.find('\0');
+			if (end == args.npos || args.substr(0, end) != initial[i]) return -ESTALE;
+			args.remove_prefix(end + 1);
+		}
+	}
+	if (args.size() != command.size() + 1 || args.back() != '\0') return -ESTALE;
+	for (size_t i = 0; i < command.size(); ++i)
+		if (args[i] != (command[i] == ' ' ? '\0' : command[i])) return -ESTALE;
 	return 0;
 }
 

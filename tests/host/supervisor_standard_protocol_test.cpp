@@ -1,11 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/supervisor-issued-standards.hpp>
+#include <darlingserver/supervisor-record.hpp>
 #include <cstdlib>
 
 using Protocol = DarlingServer::SupervisorStandardProtocol;
 static void check(bool condition) { if (!condition) std::abort(); }
 
 int main() {
+	using DarlingServer::SupervisorRecord::matchCommand;
+	constexpr char initial[] = "mldr!/usr/libexec/darling/usr/libexec/darling/vchroot\0vchroot\0/var/lib/darling-owner/prefix\0/usr/bin/id\0-u";
+	constexpr char replacement[] = "/usr/libexec/darling/usr/libexec/darling/mldr!/usr/bin/id\0/usr/bin/id\0-u";
+	constexpr auto command = "/usr/bin/id -u";
+	check(!matchCommand({initial, sizeof(initial)}, command, false));
+	const std::string_view exact(replacement, sizeof(replacement));
+	check(!matchCommand(exact, command, true));
+	check(matchCommand(exact, command, false) == -ESTALE);
+	check(matchCommand(exact.substr(0, exact.size() - 1), command, true) == -ESTALE);
+	check(matchCommand(exact, "/usr/bin/id", true) == -ESTALE);
+	check(matchCommand(exact, "/usr/bin/id -g", true) == -ESTALE);
+	auto altered = std::string(exact);
+	altered[altered.find('!') + 1] = '.';
+	check(matchCommand(altered, command, true) == -ESTALE);
 	using Issued = DarlingServer::SupervisorIssuedStandards;
 	const Protocol::Binding first{3, 42, 8, 1, 1, dserver_exec_startup_admit, 0};
 	Issued::Frame finalRequest{}, finalReply{}, done{}, finalRepair{};

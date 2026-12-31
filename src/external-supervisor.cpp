@@ -15,6 +15,11 @@
 #include <cstdio>
 #include <darlingserver/native-startup-children.hpp>
 #include <sys/syscall.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <dirent.h>
+#include <charconv>
+#include <cstring>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <darlingserver/exec-native-observers.hpp>
@@ -1405,26 +1410,13 @@ int ExternalSupervisor::resumeLoader(NativeExecGenerationObserver& observer,
 	return observer.resume(held);
 }
 
-// At the first kernel exec stop, mldr has not yet run. Its fixed vchroot
-// invocation must carry the exact installed words, including argv[0] of
-// the guest command. Never parse a shell string or accept a partial match.
-static int matchStartupCommand(pid_t child, int root, std::string_view command) {
+static int matchStartupCommand(pid_t child, int root, std::string_view command, bool replacement) {
 	FD task;
 	if (int error = NativeProc::openTask(child, root, task)) return error;
 	char bytes[2 * PATH_MAX + 1024 + 64];
 	std::string_view args;
 	if (int error = NativeProc::readRecord("cmdline", bytes, sizeof(bytes), args, task.fd())) return error;
-	// Skip the loader name, vchroot and its prefix. The service verifies
-	// the loader image and selected generation independently.
-	for (int i = 0; i < 3; ++i) {
-		const auto end = args.find('\0');
-		if (!end || end == args.npos || (i == 1 && args.substr(0, end) != "vchroot")) return -ESTALE;
-		args.remove_prefix(end + 1);
-	}
-	if (command.empty() || args.size() != command.size() + 1 || args.back() != '\0') return -ESTALE;
-	for (size_t i = 0; i < command.size(); ++i)
-		if (args[i] != (command[i] == ' ' ? '\0' : command[i])) return -ESTALE;
-	return 0;
+	return SupervisorRecord::matchCommand(args, command, replacement);
 }
 
 int ExternalSupervisor::waitLoaderExec(NativeExecGenerationObserver& observer,
@@ -1435,13 +1427,11 @@ int ExternalSupervisor::waitLoaderExec(NativeExecGenerationObserver& observer,
 	NativeExecGenerationObserver::Generation image;
 	if (int error = holdLoader(observer, nullptr, image, context)) return error;
 	auto refuse = [&](int error) { observer.beginRetirement(); return retire(error); };
-	if (!_initialIdentity) {
-		if (_memoryLaunch->restricted && (stdio != LaunchStdio::Detached || !_memoryLaunch->commandLine))
-			return refuse(-EPERM);
-		if (_memoryLaunch->commandLine) {
-			if (int error = matchStartupCommand(_expected.nativeProcess, selectedImageRoot(_memoryLaunch),
-					_memoryLaunch->commandLine)) return refuse(error);
-		}
+	if (!_initialIdentity && _memoryLaunch->restricted &&
+			(stdio != LaunchStdio::Detached || !_memoryLaunch->commandLine)) return refuse(-EPERM);
+	if (_memoryLaunch->commandLine) {
+		if (int error = matchStartupCommand(_expected.nativeProcess, selectedImageRoot(_memoryLaunch),
+				_memoryLaunch->commandLine, bool(_initialIdentity))) return refuse(error);
 	}
 #ifdef DSERVER_QUALIFY_UID_OUTPUT
 	{
@@ -1584,6 +1574,82 @@ int ExternalSupervisor::respondMemory(bool initial, NativeExecGenerationObserver
 	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }
 }
 
+// During restricted ExecComplete the loader owns exactly three temporary
+// guard aliases, its connected RPC socket and the server lifetime watch.
+// No guest-controlled file, directory or extra channel may cross this stop.
+static int restrictedTable(const NativeExecGenerationObserver& observer,
+		const NativeExecGenerationObserver::Generation& generation,
+		const NativeExecGenerationObserver::LaunchBinding& launch, const NativeStandardSnapshot& issued) {
+	if (int error = observer.validateHeldForLaunch(generation, launch)) return error;
+	FD task;
+	if (int error = NativeProc::openTask(launch.child,
+			launch.identity.procRoot.fd() >= 0 ? launch.identity.procRoot.fd() : AT_FDCWD, task)) return error;
+	FD table(openat(task.fd(), "fd", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+	if (!table) return -errno;
+	std::unique_ptr<DIR, int(*)(DIR*)> entries(fdopendir(table.fd()), closedir);
+	if (!entries) return -errno;
+	table.extract();
+	unsigned pins = 0;
+	bool rpc = false, watch = false;
+	for (;;) {
+		errno = 0;
+		auto* entry = readdir(entries.get());
+		if (!entry) {
+			if (errno) return -errno;
+			break;
+		}
+		const std::string_view name(entry->d_name);
+		if (name == "." || name == "..") continue;
+		unsigned slot;
+		auto parsed = std::from_chars(name.data(), name.data() + name.size(), slot);
+		if (parsed.ec != std::errc{} || parsed.ptr != name.data() + name.size()) return -EPROTO;
+		if (slot < 3) continue; // sampled independently at the same hold
+#ifdef SYS_pidfd_getfd
+		FD fd(syscall(SYS_pidfd_getfd, launch.childPin, slot, 0));
+#else
+		FD fd;
+		return -EOPNOTSUPP;
+#endif
+		if (!fd) return -errno;
+		const int flags = NativeStandardSnapshot::readFlags(fd.fd());
+		if (flags < 0) return flags;
+		uint32_t descriptor = 0;
+		if (int error = NativeStandardInspection::remoteFlags(launch.child, slot, flags, descriptor, task.fd())) return error;
+		if (descriptor != DSERVER_EXEC_STANDARD_CLOEXEC) return -EPERM;
+		struct stat info{};
+		if (fstat(fd.fd(), &info)) return -errno;
+		if (S_ISCHR(info.st_mode)) {
+			// Detached slots share one private description. Each of the
+			// three CLOEXEC guard pins must alias that same description.
+			if (++pins > 3) return -ESTALE;
+			if (int error = dserver_native_standard_verify_alias(issued.slots[0].fd(), fd.fd())) return error;
+		} else if (!rpc && S_ISSOCK(info.st_mode)) {
+			int type = 0;
+			socklen_t size = sizeof(type);
+			if (getsockopt(fd.fd(), SOL_SOCKET, SO_TYPE, &type, &size)) return -errno;
+			if (size != sizeof(type) || type != SOCK_DGRAM) return -EPROTO;
+			sockaddr_un peer{};
+			size = sizeof(peer);
+			if (getpeername(fd.fd(), reinterpret_cast<sockaddr*>(&peer), &size)) return -errno;
+			constexpr char path[] = "/var/lib/darling-owner/prefix/.darlingserver.sock";
+			if (peer.sun_family != AF_UNIX || size != offsetof(sockaddr_un, sun_path) + sizeof(path) ||
+					std::memcmp(peer.sun_path, path, sizeof(path))) return -ESTALE;
+			rpc = true;
+		} else if (!watch && S_ISFIFO(info.st_mode)) {
+			if ((flags & (O_ACCMODE | O_NONBLOCK | O_ASYNC | O_PATH)) != (O_NONBLOCK | O_ASYNC) ||
+					info.st_uid != launch.identity.uid || (info.st_mode & 07777) != 0400) return -EPERM;
+			constexpr char path[] = "/var/lib/darling-owner/prefix/.darlingserver.alive";
+			char link[sizeof(path)];
+			ssize_t length = readlinkat(dirfd(entries.get()), entry->d_name, link, sizeof(link));
+			if (length < 0) return -errno;
+			if (length != sizeof(path) - 1 || std::memcmp(link, path, length)) return -ESTALE;
+			watch = true;
+		} else return -EPERM;
+	}
+	if (pins != 3 || !rpc || !watch) return -ENODATA;
+	return observer.validateHeldForLaunch(generation, launch);
+}
+
 int ExternalSupervisor::verifyHeldRepair(const NativeExecGenerationObserver& observer,
 	const Protocol::Binding& admit, const IssuedStandards& authority) const {
 	if (!observer.ownerThread()) return -EPERM;
@@ -1596,7 +1662,13 @@ int ExternalSupervisor::verifyHeldRepair(const NativeExecGenerationObserver& obs
 	if (int error = NativeStandardInspection::sampleHeld(observer,
 			authority._completion ? *authority._completion : *authority._confirmed,
 			memoryBinding(), current)) return error;
-	return authority._descriptions.compare(current);
+	if (int error = authority._descriptions.compare(current)) return error;
+	if (authority._completion && _memoryLaunch->restricted) {
+		if (!_detached || !_detached->device) return -ESTALE;
+		if (int error = _detached->device->verifyDetached(current)) return error;
+		return restrictedTable(observer, *authority._completion, memoryBinding(), authority._descriptions);
+	}
+	return 0;
 }
 
 int ExternalSupervisor::checkLauncher(ExecNativeObservers::Detail::LauncherThreads& threads) const {
@@ -2119,13 +2191,8 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 		if (preserveHold) {
 			authority->_descriptions = std::move(admitted.descriptions);
 		}
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
-		// Keep the original detached descriptions pinned through the terminal
-		// check. retire() releases them together with the issued attempt.
-		if (!issueStreams || !_memoryLaunch || !_memoryLaunch->restricted ||
-				!_memoryLaunch->restricted->qualifyHeld)
-#endif
-			_detached.reset();
+		// The final table check needs the issuer's original null device.
+		if (!issueStreams || !_memoryLaunch || !_memoryLaunch->restricted) _detached.reset();
 		_last = admit;
 		return 0;
 	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }
