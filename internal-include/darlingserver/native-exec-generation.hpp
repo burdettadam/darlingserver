@@ -129,6 +129,13 @@ private:
     bool _verifiedExit = false;
     pid_t _pidInCreator = -1;
     bool creatorBlocked() const noexcept { return _transferred && !_transferred->_verifiedExit; }
+    bool nestedCreatorReady() const noexcept {
+        // Entry verifies heldGeneration. Transfer verifies the exported pair
+        // after that hold was consumed. Both require a stopped creator.
+        return _creator && !_creator->_creator && _creator->_transferred.get() == this &&
+            _creator->heldGeneration(_creatorStop) && _nativeThreadsEnabled && _event &&
+            _captureIdentity && !_captureIdentity->singleTask && _child.stopped;
+    }
     // Only one task of a held pair may run. A further auto-attached birth
     // is pinned exclusively for failure cleanup, never for continuation.
     std::optional<Subject> _rejected;
@@ -641,7 +648,7 @@ public:
             int expectedImage) {
         if (!ownerThread()) return {-EPERM};
         if (!_attached || _retired) return {-EPIPE};
-        if (_offspring || _creator || _transferred) return {-EBUSY};
+        if (_offspring || _transferred || (_creator && !nestedCreatorReady())) return {-EBUSY};
         if (!heldGeneration(held)) return {-ESTALE};
         _nativeRuntimeRunning = false;
         if (int error = nativeThreadsStatus()) return fail({error});
@@ -854,7 +861,8 @@ private:
     }
     // Keep the leader's EXIT stop until every verified helper has naturally
     // terminated. The ordinary all-stop profile then checks exactly one task.
-    NativeWorkOutcome waitGroupExit(const NativeWorkContext& budget, int& status, int& groupStatus) {
+    template<class Activity>
+    NativeWorkOutcome waitGroupExit(const NativeWorkContext& budget, int& status, int& groupStatus, Activity activity) {
         ExitWatch exiting;
         for (;;) {
             if (auto result = serviceNativeGroup(budget, &exiting); !result.succeeded()) return result;
@@ -862,6 +870,10 @@ private:
                 status = exiting.leaderStop;
                 groupStatus = exiting.groupStatus;
                 return {};
+            }
+            if constexpr (!std::is_same_v<Activity, std::nullptr_t>) {
+                if (!exiting.leaderStop && !exiting.childNotified)
+                    if (int error = activity()) return fail({error});
             }
             if (auto result = budget.checkpoint(); !result.succeeded()) return fail(result);
             (void)poll(nullptr, 0, budget.pollTimeoutMilliseconds());
@@ -1085,7 +1097,7 @@ public:
         } else return fail({-EINVAL});
         int status = 0, groupStatus = 0;
         if (mode == ExitMode::Execute && _nativeThreadsEnabled) {
-            if (auto error = waitGroupExit(budget, status, groupStatus); !error.succeeded()) return fail(error);
+            if (auto error = waitGroupExit(budget, status, groupStatus, activity); !error.succeeded()) return fail(error);
         } else if (auto error = nextEvent(budget, status, _child, activity); !error.succeeded()) return fail(error);
         if (!WIFSTOPPED(status)) {
             if (WIFEXITED(status) || WIFSIGNALED(status)) {
@@ -1396,7 +1408,7 @@ public:
             const Generation& creatorHold, const ForkMemoryPair& pair, int expectedImage,
             Generation& renewedCreator, NativeExecGenerationObserver*& childOut) try {
         if (!ownerThread()) return {-EPERM};
-        if (childOut || _transferred || _creator || renewedCreator._session) return {-EBUSY};
+        if (childOut || _transferred || (_creator && !nestedCreatorReady()) || renewedCreator._session) return {-EBUSY};
         if (int error = validateExportedFork(creatorHold, pair)) return {error};
         if (auto error = context.checkpoint(); !error.succeeded()) return fail(error);
         for (const auto* task : {&_child, &*_offspring}) {

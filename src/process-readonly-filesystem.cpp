@@ -84,6 +84,8 @@ int Process::_inheritedExecSourceStatusLocked(const PreparedExec& selected) cons
         return -EPERM;
 #ifdef DSERVER_SUDO_EXEC_TARGET
     if (selected.canonicalExecutablePath != DSERVER_SUDO_EXEC_TARGET) return -EPERM;
+#elif defined(DSERVER_OBSERVED_USER_COMMAND) && defined(DARLINGSERVER_INIT_PROCESS)
+    if (selected.canonicalExecutablePath != DARLINGSERVER_INIT_PROCESS) return -EPERM;
 #endif
     return 0;
 }

@@ -458,6 +458,12 @@ int DarlingServer::Process::_captureExecStandardDescriptorsLocked(
 		target.native = observed.slots[index];
 		if (!target.native.open) continue;
 		target.kind = ExecStandardDescriptors::Kind::UnsupportedNative;
+		if (observed.sessionReplicas[index]) {
+			if (!_supervisedForkOrigin || !_developmentFilesystem->startupIdentity ||
+					!S_ISCHR(target.native.mode)) return -EPERM;
+			target.kind = ExecStandardDescriptors::Kind::SessionReplica;
+			continue;
+		}
 		if (_developmentFilesystem->startupNull && _developmentFilesystem->startupNull->matches(
 			target.native.device, target.native.inode, target.native.mode, target.native.specialDevice,
 			target.native.statusFlags)) {
@@ -497,6 +503,10 @@ int DarlingServer::Process::_captureExecStandardDescriptorsLocked(
 				break;
 			}
 		}
+#if defined(DSERVER_OBSERVED_USER_COMMAND) && !defined(DSERVER_SUDO_EXEC_TARGET)
+		if (_supervisedForkOrigin && (target.kind != ExecStandardDescriptors::Kind::NativePipe || !target.nativePipe))
+			return -EPERM;
+#endif
 	}
 	return 0;
 }

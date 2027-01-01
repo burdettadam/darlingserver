@@ -538,6 +538,8 @@ private:
 	int captureLoaderImage(NativeExecGenerationObserver& observer, bool initial, LaunchStdio stdio,
 		SupervisorCaptureBinding& binding, NativeExecGenerationObserver::Generation& held,
 		const NativeWorkContext& budget);
+	int serviceOrdinaryFork(NativeExecGenerationObserver& observer, const SupervisorStandardProtocol::Binding& admit,
+		IssuedStandards& standards, const NativeWorkContext& budget);
 	int holdCommandReplacement(NativeExecGenerationObserver& creator, InstalledFork& installed,
 		IssuedStandards& creatorAuthority, const NativeWorkContext& context);
 	int respondStandardsOwned(SupervisorStandardProtocol::Binding admit, StandardMode mode,

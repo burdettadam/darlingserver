@@ -266,6 +266,10 @@ public:
 			// objects keep their ordinary behavior outside this explicit option.
 			if (slot.native.descriptorFlags) return -EOPNOTSUPP;
 			switch (slot.kind) {
+				case Filesystem::ExecStandardDescriptors::Kind::SessionReplica:
+					if (_mode != Mode::PreserveExisting || !S_ISCHR(slot.native.mode) ||
+							(slot.native.statusFlags & (O_PATH | O_ACCMODE)) != O_RDWR) return -EPERM;
+					break;
 				case Filesystem::ExecStandardDescriptors::Kind::NativePipe:
 					if (!slot.nativePipe) return -ESTALE;
 					break;

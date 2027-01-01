@@ -30,9 +30,12 @@ class ExecStandardDescriptors {
 	friend class DarlingServer::Process;
 public:
 	static constexpr size_t count = 3;
-	enum class Kind { Closed, NativePipe, ReadonlyLease, UnsupportedNative, NativeNull };
+	enum class Kind { Closed, NativePipe, ReadonlyLease, UnsupportedNative, NativeNull, SessionReplica };
 	using NativeObservation = NativeStandardMetadata;
-	struct Observation { std::array<NativeObservation, count> slots{}; };
+	struct Observation {
+		std::array<NativeObservation, count> slots{};
+		std::array<bool, count> sessionReplicas{};
+	};
 	struct Slot {
 		NativeObservation native;
 		Kind kind = Kind::Closed;

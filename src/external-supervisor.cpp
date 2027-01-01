@@ -4,6 +4,7 @@
 #include <darlingserver/observed-apparmor.hpp>
 #endif
 #include <darlingserver/native-null.hpp>
+#include <darlingserver/session-terminal.hpp>
 #include <darlingserver/startup-readiness.hpp>
 #include <darlingserver/supervisor-record.hpp>
 #include <linux/close_range.h>
@@ -11,10 +12,8 @@
 #include <darlingserver/native-beneath.hpp>
 #include <sys/statvfs.h>
 #endif
-#ifdef DSERVER_QUALIFY_PRIVATE_STREAMS
 #include <linux/magic.h>
 #include <sys/vfs.h>
-#endif
 #include <algorithm>
 #include <cstdio>
 #include <darlingserver/native-startup-children.hpp>
@@ -176,9 +175,46 @@ int ExternalSupervisor::memorySourceStatus() const {
 struct ExternalSupervisor::ChildReplacementScope {
 	ExternalSupervisor& owner;
 	InstalledFork& installed;
+	ChildReplacementScope* const previous;
 	const pid_t process;
 	const char* const target;
+	std::string ordinaryArguments;
 	const NativeStandardSnapshot& inherited;
+	std::optional<NativeStandardSnapshot> redirected;
+	const NativeStandardSnapshot& expectedStreams() const noexcept {
+		return redirected ? *redirected : inherited;
+	}
+
+	// The parent stays held. Only an ordinary child can redirect an
+	// inherited slot, and only before the first loader instruction.
+	int bindStreams(NativeStandardSnapshot sample, uid_t owner) {
+		if (redirected || ordinaryArguments.empty() || !owner || owner == uid_t(-1)) return -ESTALE;
+		if (int error = inherited.verifyFlags()) return error;
+		for (size_t i = 0; i < sample.slots.size(); ++i) {
+			int fd = sample.slots[i].fd();
+			if (fd < 0 || inherited.slots[i].fd() < 0 || sample.descriptorFlags[i]) return -EPERM;
+			int alias = dserver_native_standard_verify_alias(inherited.slots[i].fd(), fd);
+			if (!alias) {
+				if (sample.flags[i] != inherited.flags[i] ||
+						sample.descriptorFlags[i] != inherited.descriptorFlags[i]) return -ESTALE;
+				continue;
+			}
+			if (alias != -ESTALE) return alias;
+			struct stat info{};
+			if (fstat(fd, &info)) return -errno;
+			if (sample.flags[i] & O_PATH) return -EPERM;
+			const int direction = sample.flags[i] & O_ACCMODE;
+			if (S_ISFIFO(info.st_mode)) {
+				// The server independently requires its retained NativePipe
+				// identity and access for each FIFO at Bind, Admit and Confirm.
+				if (direction != (i ? O_WRONLY : O_RDONLY)) return -EPERM;
+				continue;
+			}
+			if (int error = sessionReplicaStatus(fd, sample.flags[i], owner)) return error;
+		}
+		redirected.emplace(std::move(sample));
+		return 0;
+	}
 	FD creator, control;
 	std::shared_ptr<const void> session;
 	const std::optional<uint64_t> identity;
@@ -188,7 +224,7 @@ struct ExternalSupervisor::ChildReplacementScope {
 
 	ChildReplacementScope(ExternalSupervisor& source, InstalledFork& fork, pid_t child, FD pin,
 			std::shared_ptr<const void> childSession, const char* line, const NativeStandardSnapshot& issued) :
-		owner(source), installed(fork), process(child), target(line), inherited(issued),
+		owner(source), installed(fork), previous(source._childScope), process(child), target(line), inherited(issued),
 		creator(std::move(source._child)), control(std::move(source._replacement)),
 		session(std::move(source._memoryObserverSession)), identity(source._initialIdentity),
 		sequence(source._memorySequence), event(source._nativeMemoryEvent), last(source._last) {
@@ -203,7 +239,7 @@ struct ExternalSupervisor::ChildReplacementScope {
 	ChildReplacementScope(const ChildReplacementScope&) = delete;
 	ChildReplacementScope& operator=(const ChildReplacementScope&) = delete;
 	~ChildReplacementScope() {
-		owner._childScope = nullptr;
+		owner._childScope = previous;
 		owner._child = std::move(creator);
 		// Never revive a retired session, even on an exception.
 		if (completed && owner._replacement && control) {
@@ -548,12 +584,12 @@ int ExternalSupervisor::observerStatus() const {
 	if (int error = ObservedAppArmor::checkRole(syscall(SYS_gettid), ObservedAppArmor::supervisorLabel)) return error;
 	if (int error = ObservedAppArmor::checkRole(_launcher.pid, ObservedAppArmor::runtimeLabel)) return error;
 	if (int error = ObservedAppArmor::checkRole(_expected.nativeProcess, ObservedAppArmor::runtimeLabel)) return error;
-	if (_childScope)
-		if (int error = ObservedAppArmor::checkRole(_childScope->process, ObservedAppArmor::runtimeLabel)) return error;
+	for (auto* scope = _childScope; scope; scope = scope->previous)
+		if (int error = ObservedAppArmor::checkRole(scope->process, ObservedAppArmor::runtimeLabel)) return error;
 #endif
-	if (_childScope) {
-		if (int error = processLifetimeStatus(_childScope->creator.fd())) return error;
-		if (int error = SupervisorTransport::channelShutdownStatus(_childScope->control.fd())) return error;
+	for (auto* scope = _childScope; scope; scope = scope->previous) {
+		if (int error = processLifetimeStatus(scope->creator.fd())) return error;
+		if (int error = SupervisorTransport::channelShutdownStatus(scope->control.fd())) return error;
 	}
 	if (int error = processLifetimeStatus(_parent.fd())) return error;
 	if (int error = processLifetimeStatus(_child.fd())) return error;
@@ -1617,7 +1653,8 @@ static int checkHeldRoots(int task) {
 }
 #endif
 
-static int matchStartupCommand(pid_t child, int root, std::string_view command, bool replacement) {
+static int matchStartupCommand(pid_t child, int root, std::string_view command, bool replacement,
+		std::string* ordinaryArguments = nullptr, bool confirm = false) {
 	FD task;
 	if (int error = NativeProc::openTask(child, root, task)) return error;
 #ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
@@ -1626,6 +1663,8 @@ static int matchStartupCommand(pid_t child, int root, std::string_view command, 
 	char bytes[2 * PATH_MAX + 1024 + 64];
 	std::string_view args;
 	if (int error = NativeProc::readRecord("cmdline", bytes, sizeof(bytes), args, task.fd())) return error;
+	if (ordinaryArguments)
+		return SupervisorRecord::bindOrdinaryReentry(args, command, *ordinaryArguments, confirm);
 	return SupervisorRecord::matchCommand(args, command, replacement);
 }
 
@@ -1641,7 +1680,13 @@ int ExternalSupervisor::waitLoaderExec(NativeExecGenerationObserver& observer,
 			(stdio != LaunchStdio::Detached || !_memoryLaunch->commandLine)) return refuse(-EPERM);
 	if (const char* line = _childScope ? _childScope->target : _memoryLaunch->commandLine) {
 		if (int error = matchStartupCommand(observedProcess(), selectedImageRoot(_memoryLaunch),
-				line, bool(_initialIdentity))) return refuse(error);
+				line, bool(_initialIdentity), _childScope && !_memoryLaunch->restricted ?
+					&_childScope->ordinaryArguments : nullptr)) return refuse(error);
+	}
+	if (_childScope && !_memoryLaunch->restricted) {
+		NativeStandardSnapshot sample;
+		if (int error = NativeStandardInspection::sampleHeld(observer, image, memoryBinding(), sample)) return refuse(error);
+		if (int error = _childScope->bindStreams(std::move(sample), _memoryLaunch->identity.uid)) return refuse(error);
 	}
 #ifdef DSERVER_QUALIFY_PRIVATE_STREAMS
 	{
@@ -1716,6 +1761,10 @@ int ExternalSupervisor::holdLoader(NativeExecGenerationObserver& observer,
 			observer.waitExec(budget, _initialLoader.fd(), held);
 		if (int error = serviceStatus(result)) return refuse(error);
 		if (int error = observer.validateHeldForLaunch(held, memoryBinding())) return refuse(error);
+		if (resumed && _childScope && !_memoryLaunch->restricted) {
+			if (int error = matchStartupCommand(observedProcess(), selectedImageRoot(_memoryLaunch),
+					_childScope->target, true, &_childScope->ordinaryArguments, true)) return refuse(error);
+		}
 		if (int error = observerStatus()) return refuse(error);
 		if (int error = SupervisorTransport::channelShutdownStatus(channel,
 			_initialIdentity ? -1 : _replacement.fd())) return refuse(error);
@@ -1924,7 +1973,7 @@ int ExternalSupervisor::verifyHeldRepair(const NativeExecGenerationObserver& obs
 	if (_childScope) {
 		if (authority._state != IssuedStandards::State::Preserved || authority._preservedMask != 7)
 			return -ESTALE;
-		if (int error = _childScope->inherited.compare(current)) return error;
+		if (int error = _childScope->expectedStreams().compare(current)) return error;
 	}
 	if (authority._completion && restrictedImage()) {
 #ifdef DSERVER_QUALIFY_HELD_STREAMS
@@ -2016,7 +2065,7 @@ int ExternalSupervisor::holdInstalledFork(NativeExecGenerationObserver& observer
     const auto issuer = le64toh(request.issuer), operation = le64toh(request.operation);
     if (int error = Wire::match(request, admit, issuer, operation, Wire::Phase::Prepare)) return refuse(error);
     if (operation <= _lastForkOperation) return refuse(-ESTALE);
-    if (int error = ExecNativeObservers::matchProcessPins(_child.fd(), parent.fd(), _expected.nativeProcess))
+    if (int error = ExecNativeObservers::matchProcessPins(_child.fd(), parent.fd(), observedProcess()))
         return refuse(error);
     _lastForkOperation = operation;
     output.issuer = issuer;
@@ -2081,7 +2130,7 @@ int ExternalSupervisor::holdInstalledFork(NativeExecGenerationObserver& observer
     FD first, second;
     if (int error = awaitInput(output.initial.fd(), budget, [&] {
         return receiveSupervisorPacket(output.initial.fd(), _launcher, &capture, sizeof(capture), 0, first, second);
-    }, channel)) return refuse(error);
+    }, _childScope ? -1 : channel)) return refuse(error);
     if (capture.format != 5 || capture.access != 3 || !observer._offspring ||
             !capture.image.initialFor(observer._offspring->pid) ||
             capture.image.processIdentity == admit.processIdentity) return refuse(-ESTALE);
@@ -2125,13 +2174,37 @@ int ExternalSupervisor::holdInstalledFork(NativeExecGenerationObserver& observer
     return retire(-ENOMEM);
 }
 
+int ExternalSupervisor::serviceOrdinaryFork(NativeExecGenerationObserver& observer,
+		const Protocol::Binding& admit, IssuedStandards& standards, const NativeWorkContext& budget) {
+	if (!_memoryLaunch || _memoryLaunch->restricted || _memoryLaunch->identity.singleTask) return 0;
+	pollfd request{_replacement.fd(), POLLIN, 0};
+	if (poll(&request, 1, 0) < 0) return errno == EINTR ? 0 : -errno;
+	if (request.revents & (POLLERR | POLLNVAL)) return -EPIPE;
+	if (!(request.revents & POLLIN)) return 0;
+	if (request.revents & POLLHUP) {
+		// EOF can race the exit stop. Never silently discard a
+		// queued request after the peer has disconnected.
+		char byte;
+		return recv(request.fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0 ? 0 : -EPIPE;
+	}
+	if (request.revents != POLLIN) return -EPIPE;
+	InstalledFork installed;
+	if (int error = holdInstalledFork(observer, admit, standards, installed, budget)) return error;
+	if (int error = holdCommandReplacement(observer, installed, standards, budget)) return error;
+	if (int error = verifyHeldRepair(observer, admit, standards)) return error;
+	if (int error = checkLauncher(standards._launcherThreads)) return error;
+	if (int error = observerStatus()) return error;
+	return observer.resume(*standards._completion, budget);
+}
+
 // The creator and all its helpers remain held. Only the finalized fork's
 // child may continue its inherited image to the selected ordinary loader.
 int ExternalSupervisor::holdCommandReplacement(NativeExecGenerationObserver& creator, InstalledFork& installed,
 		IssuedStandards& creatorAuthority, const NativeWorkContext& context) {
 	using Generation = NativeExecGenerationObserver::Generation;
 	if (!creator.ownerThread()) return -EPERM;
-	if (_childScope || _detached || !_spent || !_initialIdentity || _initial || !_replacement ||
+	if ((_childScope && (_childScope->previous || !_childScope->redirected)) ||
+			_detached || !_spent || !_initialIdentity || _initial || !_replacement ||
 			!_memoryObserverSession || creator._session != _memoryObserverSession ||
 			!_memoryLaunch || !_memoryLaunch->deliverInitialImage || !_memoryLaunch->escrowStandardPlans ||
 			!creatorAuthority._completion ||
@@ -2202,7 +2275,7 @@ int ExternalSupervisor::holdCommandReplacement(NativeExecGenerationObserver& cre
 				if (int error = observerStatus()) return error;
 				if (int error = checkLauncher(creatorAuthority._launcherThreads)) return error;
 				return verifyHeldRepair(*child, admit, standards);
-			}))) return error;
+			}, [&] { return serviceOrdinaryFork(*child, admit, standards, budget); }))) return error;
 	if (!WIFEXITED(status) || WEXITSTATUS(status)) return -ECHILD;
 #endif
 	scope.completed = true;
@@ -2592,27 +2665,12 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 			if (int error = holdRepairForCompletion(observer, admit, standards, completed, budget)) return refuse(error);
 			if (completion == OrdinaryCompletion::SuccessfulExit) {
 				int status = 0;
-				auto serviceFork = [&]() -> int {
-					if (issue || _memoryLaunch->identity.singleTask || _childScope) return 0;
-					pollfd request{_replacement.fd(), POLLIN, 0};
-					if (poll(&request, 1, 0) < 0) return errno == EINTR ? 0 : -errno;
-					if (request.revents & (POLLERR | POLLNVAL)) return -EPIPE;
-					if (!(request.revents & POLLIN)) return 0;
-					if (request.revents & POLLHUP) {
-						// EOF can race the exit stop. Never silently discard a
-						// queued request after the peer has disconnected.
-						char byte;
-						return recv(request.fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0 ? 0 : -EPIPE;
-					}
-					if (request.revents != POLLIN) return -EPIPE;
-					InstalledFork installed;
-					if (int error = holdInstalledFork(observer, admit, standards, installed, budget)) return error;
-					if (int error = holdCommandReplacement(observer, installed, standards, budget)) return error;
-					if (int error = verifyHeldRepair(observer, admit, standards)) return error;
-					if (int error = checkLauncher(standards._launcherThreads)) return error;
-					if (int error = observerStatus()) return error;
-					return observer.resume(*standards._completion, budget);
-				};
+				// A fork can be serviced while waiting for this image to exit.
+				// Arm the group wait before resume so it can validate and deliver
+				// the verified child's SIGCHLD to the original parent.
+				if (!issue && !_memoryLaunch->identity.singleTask)
+					if (int error = observer.enableNativeThreads(completed, _initialLoader.fd())) return refuse(error);
+				auto serviceFork = [&] { return serviceOrdinaryFork(observer, admit, standards, budget); };
 				if (int error = serviceStatus(observer.finishObserved(budget, completed, _initialLoader.fd(),
 						NativeExecGenerationObserver::ExitMode::Execute, status, [&]() -> int {
 							if (int error = SupervisorTransport::channelShutdownStatus(_replacement.fd())) return error;
@@ -2742,7 +2800,7 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 			};
 			if (int error = inspect(sample)) return error;
 			if (_childScope)
-				if (int error = _childScope->inherited.compare(sample.descriptions)) return error;
+				if (int error = _childScope->expectedStreams().compare(sample.descriptions)) return error;
 #ifdef DSERVER_QUALIFY_UID_OUTPUT
 			if (!_launchStreams || issueStreams || !owned) return -EPERM;
 			if (int error = _launchStreams->compare(sample.descriptions)) return error;

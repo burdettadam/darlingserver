@@ -39,6 +39,7 @@
 #ifdef DSERVER_OBSERVED_USER_COMMAND
 #include <darlingserver/exec-native-observers.hpp>
 #include <darlingserver/startup-composefs-selection.hpp>
+#include <darlingserver/session-terminal.hpp>
 #endif
 #include <darlingserver/supervisor-standard-observation.hpp>
 #include <darlingserver/exec-standard-plan.hpp>

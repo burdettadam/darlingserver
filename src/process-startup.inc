@@ -321,6 +321,16 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 			work->error = Filesystem::ExecStandardDescriptors::observe(work->standardInputs,
 				work->standardFlags, work->standardObservation);
 			if (work->error || (work->error = publicationStatus())) return;
+#if defined(DSERVER_OBSERVED_USER_COMMAND) && !defined(DSERVER_SUDO_EXEC_TARGET)
+			if (work->selected->inheritedFork && !work->restricted) {
+				for (size_t i = 0; i < work->standardInputs.size(); ++i) {
+					const auto& native = work->standardObservation.slots[i];
+					if (native.open && S_ISCHR(native.mode) &&
+							!sessionReplicaStatus(work->standardInputs[i].fd(), native.statusFlags, getuid()))
+						work->standardObservation.sessionReplicas[i] = true;
+				}
+			}
+#endif
 			if (work->expectedPlan && phase != dserver_exec_startup_bind &&
 				(work->error = work->expectedPlan->verifyAliases(work->standardInputs,
 					phase == dserver_exec_startup_admit ? ExecStandardPlan::AliasPhase::AdmitReplay :
@@ -379,7 +389,7 @@ int DarlingServer::Process::execStartup(std::shared_ptr<Thread> thread, uint64_t
 				return;
 			}
 			if (phase == dserver_exec_startup_admit && work->dispositionEnabled) {
-				if (work->restricted) {
+				if (work->restricted || work->selected->inheritedFork) {
 					// Classify before any rights can leave for escrow. Keep both
 					// snapshots alive outside locks through final publication.
 					work->recheck = std::make_unique<Filesystem::ExecStandardDescriptors>();

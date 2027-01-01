@@ -59,18 +59,39 @@ inline int openRecord(std::initializer_list<const char*> parents, const char* le
 	return 0;
 }
 
+inline int consumeLoader(std::string_view& args, std::string_view target) {
+	constexpr std::string_view loader = "/usr/libexec/darling/usr/libexec/darling/mldr!";
+	if (args.substr(0, loader.size()) != loader) return -ESTALE;
+	args.remove_prefix(loader.size());
+	if (args.substr(0, args.find('\0')) != target || args.size() <= target.size()) return -ESTALE;
+	args.remove_prefix(target.size() + 1);
+	return 0;
+}
+
+// Only a finalized ordinary fork can re-enter its selected image. The
+// argument vector is guest data, never an executable or credential grant.
+inline int bindOrdinaryReentry(std::string_view args, std::string_view target, std::string& bound, bool confirm) {
+	if (target.empty() || target.front() != '/' || target.back() == '/' ||
+			target.find(' ') != target.npos || target.find('\0') != target.npos) return -EINVAL;
+	if (int error = consumeLoader(args, target)) return error;
+	if (args.empty() || args.back() != '\0') return -ESTALE;
+	const auto name = args.substr(0, args.find('\0'));
+	if (name != target && name != target.substr(target.rfind('/') + 1)) return -ESTALE;
+	if (confirm) return bound == args ? 0 : -ESTALE;
+	if (!bound.empty()) return -EALREADY;
+	try { bound.assign(args); }
+	catch (const std::bad_alloc&) { return -ENOMEM; }
+	return 0;
+}
+
 // The first mldr runs vchroot. The selected replacement carries the
 // guest path in the loader word as well as in the guest's own argv[0].
 // Read the original NUL-separated kernel arguments before each image runs.
 inline int matchCommand(std::string_view args, std::string_view command, bool replacement) {
 	if (command.empty() || command.front() != '/') return -EINVAL;
 	if (replacement) {
-		constexpr std::string_view loader = "/usr/libexec/darling/usr/libexec/darling/mldr!";
-		if (args.substr(0, loader.size()) != loader) return -ESTALE;
-		args.remove_prefix(loader.size());
 		const auto target = command.substr(0, command.find(' '));
-		if (args.substr(0, args.find('\0')) != target || args.size() <= target.size()) return -ESTALE;
-		args.remove_prefix(target.size() + 1);
+		if (int error = consumeLoader(args, target)) return error;
 	} else {
 		constexpr std::string_view initial[] = {
 			"mldr!/usr/libexec/darling/usr/libexec/darling/vchroot", "vchroot", "--managed-root", "/var/lib/darling-owner/prefix"

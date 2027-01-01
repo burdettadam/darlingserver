@@ -70,6 +70,20 @@ static void forkProtocol(const Protocol::Binding& admit) {
 
 int main() {
 	using DarlingServer::SupervisorRecord::matchCommand;
+	using DarlingServer::SupervisorRecord::bindOrdinaryReentry;
+	constexpr char child[] = "/usr/libexec/darling/usr/libexec/darling/mldr!/bin/tool\0tool\0one two\0three";
+	const std::string_view record(child, sizeof(child));
+	std::string bound;
+	check(matchCommand(record, "/bin/tool", true) == -ESTALE);
+	check(bindOrdinaryReentry(record, "/bin/tool", bound, true) == -ESTALE);
+	check(bindOrdinaryReentry(record, "/other/tool", bound, false) == -ESTALE);
+	check(bindOrdinaryReentry(record.substr(0, record.size() - 1), "/bin/tool", bound, false) == -ESTALE);
+	check(!bindOrdinaryReentry(record, "/bin/tool", bound, false));
+	check(bindOrdinaryReentry(record, "/bin/tool", bound, false) == -EALREADY);
+	check(!bindOrdinaryReentry(record, "/bin/tool", bound, true));
+	std::string changedArguments(record);
+	changedArguments[changedArguments.find(' ')] = '\0';
+	check(bindOrdinaryReentry(changedArguments, "/bin/tool", bound, true) == -ESTALE);
 	constexpr char legacy[] = "mldr!/usr/libexec/darling/usr/libexec/darling/vchroot\0vchroot\0/var/lib/darling-owner/prefix\0/usr/bin/id\0-u";
 	constexpr char initial[] = "mldr!/usr/libexec/darling/usr/libexec/darling/vchroot\0vchroot\0--managed-root\0/var/lib/darling-owner/prefix\0/usr/bin/id\0-u";
 	constexpr char replacement[] = "/usr/libexec/darling/usr/libexec/darling/mldr!/usr/bin/id\0/usr/bin/id\0-u";
