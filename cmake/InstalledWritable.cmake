@@ -65,6 +65,10 @@ if(DSERVER_QUALIFY_SUDO_POLICY_DENIAL AND (NOT DSERVER_QUALIFY_SUDO_COMMAND OR
         NOT DSERVER_QUALIFY_SUDO_EXIT OR DSERVER_QUALIFY_SUDO_DENIAL))
     message(FATAL_ERROR "Policy denial requires the isolated sudo exit profile and correct password")
 endif()
+# A cached terminal build must never silently select the stdin fixture.
+if(DSERVER_QUALIFY_SUDO_TERMINAL)
+    message(FATAL_ERROR "This supervisor only supports the fixed sudo -S qualification profile")
+endif()
 if(DSERVER_QUALIFY_SUDO_COMMAND AND DSERVER_QUALIFY_SINGLE_TASK)
     message(FATAL_ERROR "Select only one supervised input profile")
 endif()
@@ -90,6 +94,8 @@ if(DSERVER_QUALIFY_SINGLE_TASK OR DSERVER_QUALIFY_SUDO_COMMAND)
             target_compile_definitions(${component} PRIVATE
                 "DSERVER_SUDO_EXEC_TARGET=\"${DSERVER_SUDO_EXEC_TARGET}\"")
         endforeach()
+        target_compile_definitions(dserver_external_supervisor PRIVATE
+            "DSERVER_QUALIFICATION_COMMAND=\"${DSERVER_QUALIFICATION_COMMAND}\"")
         add_compile_definitions(DSERVER_QUALIFY_SUDO_COMMAND=1)
         option(DSERVER_QUALIFY_SUDO_EXIT "Run the isolated fixed command through observed exit" OFF)
         if(DSERVER_QUALIFY_SUDO_EXIT)

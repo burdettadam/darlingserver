@@ -2433,7 +2433,11 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
             if (int error = observer.enableNativeThreads(held, _initialLoader.fd())) return refuse(error);
             if (int error = observer.resume(held, nativeEvents.guarded())) return refuse(error);
 			std::string_view prompt = "[sudo] password for darling-sudo-test-auth: ";
+			// The fixed -S invocation prompts on stderr and reads only stdin.
+			static_assert(std::string_view(DSERVER_QUALIFICATION_COMMAND).find(" -S ") != std::string_view::npos,
+				"The pipe fixture requires sudo -S");
 			const int diagnostics = _streamPeers[2].fd();
+			const int promptInput = _streamPeers[0].fd();
 			while (!prompt.empty()) {
 				if (int error = awaitInput(diagnostics, budget, [&]() -> int {
 					char bytes[64];
@@ -2459,11 +2463,11 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
             if (int error = checkPrivateStreams(_streamPeers, current, true)) return refuse(error);
             // Release the inspection duplicates before the eventual EOF checks.
             current = {};
-            if (int error = waitForPeer(_streamPeers[0].fd(), POLLOUT, budget, channel)) return refuse(error);
+            if (int error = waitForPeer(promptInput, POLLOUT, budget, channel)) return refuse(error);
             if (int error = observer.validateHeldForLaunch(held, memoryBinding())) return refuse(error);
             if (int error = connected()) return refuse(error);
             if (int error = observerStatus()) return refuse(error);
-            if (int error = answerFixturePrompt(_streamPeers[0].fd(), nativeEvents.guarded())) return refuse(error);
+            if (int error = answerFixturePrompt(promptInput, nativeEvents.guarded())) return refuse(error);
             _streamPeers[0] = {};
             if (int error = connected()) return refuse(error);
             if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
