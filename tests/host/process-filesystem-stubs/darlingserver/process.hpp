@@ -29,6 +29,9 @@
 extern thread_local unsigned processLockDepth;
 extern thread_local unsigned credentialLockDepth;
 extern std::atomic<unsigned> lockedAllocations, lockedNativeCalls, lockedReleases, lockedWaits;
+inline bool dtape_task_allows_external_observers(const dtape_task_t* task) {
+    return task && !task->restricted_observers;
+}
 void dtape_task_retain(dtape_task_t*);
 void dtape_task_release(dtape_task_t*);
 
@@ -83,19 +86,14 @@ public:
 		bool _initializationAttempted = false;
 		bool _committed = false;
 	};
-	struct SelectedForkChannels;
+    // This fixture has no process registry or parent check-in waiter.
+    int notifyCheckin(Architecture, bool, bool) { return -EOPNOTSUPP; }
+    bool _blockingImageWorkCurrentLocked(const BlockingWorkProvenance&) const noexcept;
+    std::shared_ptr<FD> _execPidfd;
+    std::weak_ptr<Process> _parentProcess;
+    ExecAttemptID _forkWaitGeneration = 0, _forkParentWaitGeneration = 0;
+    static std::shared_ptr<const StartupFilesystemIdentity> captureMarker();
 #include PROCESS_FILESYSTEM_DECLARATIONS
-	struct SelectedForkChannels {
-		uint64_t issuer;
-		std::shared_ptr<FD> initial, replacement, parentLifetime;
-		std::shared_ptr<ForkReservation> reservation;
-		bool supervised = false;
-	};
-	std::unordered_map<uint64_t, SelectedForkChannels> _selectedForkChannels;
-	int _prepareSelectedForkChannels(uint64_t issuer, int initial, int replacement,
-		std::shared_ptr<ForkReservation> reservation, uint64_t& operation);
-	int _cancelSelectedForkChannels(uint64_t issuer, uint64_t operation);
-	void _retireSelectedForkChannels(uint64_t issuer) noexcept;
 
 	explicit Process(dtape_task_t* task = nullptr): _dtapeTask(task) {
 		int descriptors[2]; if (pipe(descriptors)) std::abort();
@@ -117,6 +115,8 @@ public:
 	std::shared_ptr<Thread> addThread(uint64_t nsid = 1, uint64_t eid = 11) {
 		auto thread = std::make_shared<Thread>(); thread->nativeNamespaceID = nsid; thread->identity = eid;
 		thread->nativeID = nativeID;
+		thread->_process = weak_from_this();
+		thread->_registeredWithProcess = !thread->_process.expired();
 		std::unique_lock lock(_rwlock); _threads[nsid] = thread; return thread;
 	}
 	bool closeOnExec(const Filesystem::DevelopmentHandle& handle) {

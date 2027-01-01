@@ -18,6 +18,12 @@
 using namespace DarlingServer;
 using namespace ComponentTest;
 #include PROCESS_NATIVE_WORK_STATUS
+#ifdef PROCESS_READONLY_SELECTION
+namespace DarlingServer {
+using namespace Filesystem;
+#include PROCESS_READONLY_SELECTION
+}
+#endif
 thread_local unsigned processLockDepth, threadLockDepth, credentialLockDepth;
 std::atomic<unsigned> lockedAllocations{0}, lockedNativeCalls{0}, lockedReleases{0}, lockedWaits{0};
 static thread_local int failAllocationCountdown = -1;

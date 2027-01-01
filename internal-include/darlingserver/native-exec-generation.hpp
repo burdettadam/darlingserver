@@ -107,7 +107,8 @@ private:
     class InheritedSockets {
         friend class NativeExecGenerationObserver;
         std::vector<uint64_t> cookies;
-        bool captured=false, verified=false;
+        bool captured=false;
+        [[maybe_unused]] bool verified=false; // Only terminal builds validate inherited socket pairs.
         // For disposable connected endpoints only. Retire both on error.
         int verifyPair(int sender, int receiver, const ucred& creator, int creatorPin) const {
             const int ends[]{sender,receiver};

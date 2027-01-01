@@ -907,14 +907,14 @@ add_custom_command(
 	OUTPUT ${gen}/process_native_work_status.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_native_work_status.inc
-		${host}/extract-static.sh ${root}/src/process.cpp DarlingServer::Process::_nativeWorkStatus
+		${host}/extract-static.sh ${root}/src/process.cpp DarlingServer::Process::_nativeWorkStatus DarlingServer::Process::_blockingImageWorkCurrentLocked
 	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp ${process_parts}
 	VERBATIM
 )
 add_executable(dserver_process_filesystem_test ${host}/process_filesystem_test.cpp
 	${root}/src/process-filesystem.cpp ${root}/src/process-readonly-filesystem.cpp ${root}/src/filesystem-process-state.cpp
 	${root}/src/process-read-delivery.cpp ${root}/src/process-directory-delivery.cpp ${root}/src/retained-image-memory.cpp
-	${root}/src/startup-filesystem.cpp ${root}/src/startup-composefs-generation.cpp
+	${root}/src/process-startup-filesystem.cpp ${root}/src/startup-filesystem.cpp ${root}/src/startup-composefs-generation.cpp
 	${root}/src/startup-composefs-coordinator.cpp ${root}/src/startup-composefs-selection.cpp
 	${root}/src/process-fork.cpp ${root}/src/fork-reservation.cpp
 	${root}/src/filesystem-open-description.cpp
@@ -1114,7 +1114,7 @@ set_tests_properties(darlingserver_process_exec_startup PROPERTIES TIMEOUT 35 FA
 
 # Regular-file descriptions, truthful counted progress and shared offsets.
 add_executable(dserver_open_file_description_test ${host}/open_file_description_test.cpp
-	${root}/src/process-filesystem.cpp ${root}/src/filesystem-process-state.cpp
+	${root}/src/process-fork.cpp ${root}/src/process-filesystem.cpp ${root}/src/filesystem-process-state.cpp
 	${root}/src/process-read-delivery.cpp ${root}/src/process-directory-delivery.cpp ${root}/src/retained-image-memory.cpp
 	${root}/src/fork-reservation.cpp
 	${root}/src/filesystem-open-description.cpp
@@ -1164,7 +1164,7 @@ add_executable(dserver_composefs_authority_test ${host}/composefs_authority_test
 	${root}/src/startup-composefs-generation.cpp
 	${root}/src/startup-composefs-coordinator.cpp
 	${root}/src/startup-composefs-selection.cpp
-	${root}/src/process-filesystem.cpp ${root}/src/filesystem-process-state.cpp
+	${root}/src/process-fork.cpp ${root}/src/process-filesystem.cpp ${root}/src/filesystem-process-state.cpp
 	${root}/src/fork-reservation.cpp ${root}/src/filesystem-open-description.cpp
 	${root}/src/filesystem-path-resolver.cpp ${root}/src/filesystem-path-context.cpp
 	${root}/src/filesystem-authority.cpp ${root}/src/filesystem-records.cpp ${root}/src/utility.cpp
@@ -1189,6 +1189,23 @@ if (NOT OPENSSL_INCLUDE_DIR STREQUAL "/usr/include")
 	target_include_directories(dserver_composefs_authority_test PRIVATE ${OPENSSL_INCLUDE_DIR})
 endif()
 target_link_libraries(dserver_composefs_authority_test PRIVATE ${OPENSSL_CRYPTO_LIBRARY} ${LIBMOUNT_LIBRARY})
+# Terminal fork completion uses the real readonly session selector. The two
+# bounded fixtures do not otherwise link the full descriptor RPC adapter.
+if (DSERVER_QUALIFY_SUDO_TERMINAL)
+    add_custom_command(
+        OUTPUT ${gen}/process_readonly_selection.inc
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+        COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_readonly_selection.inc
+            ${host}/extract-static.sh ${root}/src/process-readonly-filesystem.cpp Process::_selectReadonlyFilesystem
+        DEPENDS ${host}/extract-static.sh ${root}/src/process-readonly-filesystem.cpp
+        VERBATIM
+    )
+    foreach(component dserver_open_file_description_test dserver_composefs_authority_test)
+        target_sources(${component} PRIVATE ${gen}/process_readonly_selection.inc)
+        target_compile_definitions(${component} PRIVATE
+            PROCESS_READONLY_SELECTION="${gen}/process_readonly_selection.inc")
+    endforeach()
+endif()
 add_dependencies(dserver_composefs_authority_test dserver_test_rpc)
 add_test(NAME darlingserver_composefs_authority_refusal
 	COMMAND dserver_composefs_authority_test --ordinary-refusal)

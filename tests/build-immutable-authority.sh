@@ -24,7 +24,7 @@ python3 -I -B "$root/scripts/generate-rpc-wrappers.py" "$work/include/darlingser
     "$work/rpc.internal.h" "$work/rpc.c" darlingserver/rpc.h
 python3 -I -B "$here/host/process-filesystem-declarations.py" "$root/internal-include/darlingserver/process.hpp" > "$work/declarations.inc"
 sh "$here/host/extract-static.sh" "$root/src/process.cpp" \
-    DarlingServer::Process::_nativeWorkStatus > "$work/native-work-status.inc"
+    DarlingServer::Process::_nativeWorkStatus DarlingServer::Process::_blockingImageWorkCurrentLocked > "$work/native-work-status.inc"
 # The guest consumes a bounded ELF. Unused debug sections can exceed its
 # packaging limit even when the loaded code and data fit.
 set -- -O1 -Wall -Wextra -Werror -Wno-attributes -pthread \
@@ -34,7 +34,6 @@ set -- -O1 -Wall -Wextra -Werror -Wno-attributes -pthread \
 "${CC:-cc}" "$@" -std=gnu11 -c "$root/duct-tape/src/task-fork-credentials.c" -o "$work/fork-task.o"
 if [ "$profile" = composefs ]; then
     set -- "$@" "$root/src/startup-composefs-generation.cpp" "$root/src/startup-composefs-coordinator.cpp" \
-        "$root/src/retained-image-memory.cpp" \
         "$root/src/startup-composefs-selection.cpp" "$root/src/startup-filesystem.cpp" \
         "$root/src/process-startup-filesystem.cpp"
 fi
@@ -42,7 +41,7 @@ fi
     -DPROCESS_FILESYSTEM_DECLARATIONS=\""$work/declarations.inc"\" \
     -DPROCESS_NATIVE_WORK_STATUS=\""$work/native-work-status.inc"\" \
     "$here/host/${profile}_authority_test.cpp" \
-    "$root/src/process-filesystem.cpp" "$root/src/filesystem-process-state.cpp" "$root/src/fork-reservation.cpp" \
+    "$root/src/process-fork.cpp" "$root/src/process-filesystem.cpp" "$root/src/filesystem-process-state.cpp" "$root/src/fork-reservation.cpp" "$root/src/retained-image-memory.cpp" \
     "$root/src/filesystem-open-description.cpp" "$root/src/filesystem-path-resolver.cpp" \
     "$root/src/filesystem-path-context.cpp" "$root/src/filesystem-authority.cpp" \
     "$root/src/filesystem-records.cpp" "$root/src/utility.cpp" "$work/task.o" "$work/fork-task.o" \

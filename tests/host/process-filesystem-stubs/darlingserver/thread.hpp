@@ -1,4 +1,6 @@
 #pragma once
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -7,10 +9,15 @@
 #include <darlingserver/prepared-kernel-work.hpp>
 #include <darlingserver/blocking-work.hpp>
 #include <darlingserver/observed-lock.hpp>
+extern std::atomic<unsigned> lockedReleases;
 namespace DarlingServer {
+class Process;
 class Thread {
 public:
 	mutable ObservedMutex _rwlock{true};
+	std::weak_ptr<Process> _process;
+	std::shared_ptr<Process> process() const { return _process.lock(); }
+	bool _registeredWithProcess = false;
 	bool _dead = false, _releaseScheduled = false;
 	void* _dtapeThread = this;
 	uint64_t nativeNamespaceID = 1, identity = 11;
@@ -70,4 +77,19 @@ public:
 		work->_function();
 	}
 };
+
+// Bounded scheduler seam for the real fork snapshot's prepared task release.
+// Posting performs no allocation and draining occurs after native locks exit.
+inline std::array<std::unique_ptr<PreparedKernelWork>, 32> preparedCleanup;
+inline std::unique_ptr<PreparedKernelWork> Thread::prepareKernelCleanup(std::function<void()> work) {
+	return std::make_unique<PreparedKernelWork>(std::move(work));
+}
+inline void Thread::postKernelCleanup(std::unique_ptr<PreparedKernelWork> work) noexcept {
+	if (processLockDepth || threadLockDepth || credentialLockDepth) ++lockedReleases;
+	for (auto& slot : preparedCleanup) if (!slot) { slot = std::move(work); return; }
+	std::terminate();
+}
+inline void drainPreparedCleanup() {
+	for (auto& slot : preparedCleanup) if (slot) Thread::runPrepared(std::move(slot));
+}
 }

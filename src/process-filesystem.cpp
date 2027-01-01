@@ -442,6 +442,9 @@ int DarlingServer::Process::_supervisedForkParentStep(const std::shared_ptr<Thre
 int DarlingServer::Process::_receiveForkCommandTerminal(const std::shared_ptr<Thread>& thread,
         uint64_t operation,FD& output) {
 #ifndef DSERVER_QUALIFY_SUDO_TERMINAL
+    (void)thread;
+    (void)operation;
+    (void)output;
     return -EOPNOTSUPP;
 #else
     if (!thread || output || !(operation & SupervisorForkProtocol::selectedOperation)) return -EINVAL;

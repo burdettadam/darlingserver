@@ -22,9 +22,10 @@
 using namespace DarlingServer;
 using namespace ComponentTest;
 
-// Match the opaque type in startup-filesystem.cpp. This marker exercises
-// retention and refusal only, never a selected startup or a managed mount.
-class DarlingServer::StartupFilesystemIdentity {};
+// Use the production identity with no terminal pin for retention tests.
+std::shared_ptr<const StartupFilesystemIdentity> Process::captureMarker() {
+    return std::shared_ptr<const StartupFilesystemIdentity>(new StartupFilesystemIdentity(nullptr));
+}
 
 namespace DarlingServer {
 // The real fixed-source producer and its validator, without creating a
@@ -134,20 +135,6 @@ extern "C" int __wrap_close(int descriptor) {
 	return __real_close(descriptor);
 }
 
-// Bounded scheduler seam for the real fork snapshot's prepared task release.
-// Posting performs no allocation and draining occurs after native locks exit.
-static std::array<std::unique_ptr<PreparedKernelWork>, 32> preparedCleanup;
-std::unique_ptr<PreparedKernelWork> Thread::prepareKernelCleanup(std::function<void()> work) {
-	return std::make_unique<PreparedKernelWork>(std::move(work));
-}
-void Thread::postKernelCleanup(std::unique_ptr<PreparedKernelWork> work) noexcept {
-	if (processLockDepth || threadLockDepth || credentialLockDepth) ++lockedReleases;
-	for (auto& slot : preparedCleanup) if (!slot) { slot = std::move(work); return; }
-	std::terminate();
-}
-static void drainPreparedCleanup() {
-	for (auto& slot : preparedCleanup) if (slot) Thread::runPrepared(std::move(slot));
-}
 static constexpr uint32_t NOTE_EXEC = 1;
 #include "../../src/process-repair.inc"
 #include PROCESS_FILESYSTEM_LIFECYCLE
@@ -969,7 +956,7 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 	check(unknown.slots()[0].kind == Snapshot::Kind::UnsupportedNative && !unknown.slots()[0].nativeNull,
 		"ordinary null possession stays an unsupported observation without the private startup grant");
 	Process foreign(&task.value); auto foreignThread = foreign.addThread();
-	process->captureOnlyOrigin(std::make_shared<const StartupFilesystemIdentity>());
+	process->captureOnlyOrigin(Process::captureMarker());
 	std::shared_ptr<const ForkCredentials> unbound;
 	check(process->tryCaptureForkCredentials(unbound) == -EOPNOTSUPP && !unbound,
 		"startup origin alone requires the registered caller even without a cwd override");
@@ -1105,7 +1092,7 @@ void execNativeNullObservations(const std::string& base, ComponentVolume config)
 		check(status && status->phase == ForkReservation::Phase::Failed && status->error == -EOPNOTSUPP &&
 			consumed.completion.installed() == -EALREADY, "refused installation is terminal");
 	};
-	process->captureOnlyOrigin(std::make_shared<const StartupFilesystemIdentity>());
+	process->captureOnlyOrigin(Process::captureMarker());
 	exerciseCapture("retain only the selected origin and exact caller cwd without Thread entries");
 	process->captureOnlyOrigin({});
 	process->retirementOnlyNativeNull(resource);

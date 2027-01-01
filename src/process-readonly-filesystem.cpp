@@ -67,8 +67,9 @@ int Process::_selectedExecAdmissionStatusLocked() const {
 	if (int error = _filesystemAdmissionStatusLocked()) return error;
     if (_selectedForkRecord && _selectedForkRecord->supervised) return -EBUSY;
     if (_supervisedForkOrigin && (!_supervisedForkOrigin->finalization ||
-            !_supervisedForkOrigin->finalization->committed() || _supervisedForkOrigin->childIdentity != eternalID()))
+            !_supervisedForkOrigin->finalization->committed() || _supervisedForkOrigin->childIdentity != eternalID())) {
         return -EBUSY;
+    }
 	const ExecRouting::Session session{_hasSelectedStartupFilesystemLocked(),
 		_architecture == Architecture::x86_64, _execForkCheckinCompleteLocked(),
 		static_cast<bool>(_replacementImageMemoryCapture),

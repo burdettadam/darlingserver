@@ -32,6 +32,12 @@ using namespace DarlingServer::Filesystem;
 using namespace DarlingServer::Filesystem::Records;
 
 #include PROCESS_NATIVE_WORK_STATUS
+#ifdef PROCESS_READONLY_SELECTION
+namespace DarlingServer {
+using namespace Filesystem;
+#include PROCESS_READONLY_SELECTION
+}
+#endif
 
 // Existing Process/Thread fixture seams. The task credential implementation and
 // every filesystem method below are the normal production translation units.
