@@ -214,6 +214,14 @@ private:
         if (auto error = budget.checkpoint(); !error.succeeded()) return fail(error);
         return {};
     }
+    // A consumed PTRACE_EVENT_EXIT cannot be waited for again. Complete
+    // the kernel exit, but keep the subject owned until the terminal wait.
+    static int continueExit(Subject& subject) noexcept {
+        if (ptrace(PTRACE_CONT, subject.pid, nullptr, nullptr) < 0 && errno != ESRCH) return -errno;
+        subject.interruptPending = subject.stopped = false;
+        subject.exitPendingReap = true;
+        return 0;
+    }
     void issueKills() noexcept {
         kill(_child);
         if (_offspring) kill(*_offspring);
@@ -420,7 +428,9 @@ private:
     NativeWorkOutcome nextEvent(const NativeWorkContext& budget, int& status) {
         return nextEvent(budget, status, _child);
     }
-    NativeWorkOutcome nextEvent(const NativeWorkContext& budget, int& status, const Subject& subject) {
+    template<class Activity = std::nullptr_t>
+    NativeWorkOutcome nextEvent(const NativeWorkContext& budget, int& status, const Subject& subject,
+            Activity activity = nullptr) {
         for (;;) {
             if (auto error = budget.checkpoint(); !error.succeeded()) return error;
             if (int error = processLifetimeStatus(_parent.fd())) return {error};
@@ -430,6 +440,9 @@ private:
                 return {-errno};
             }
             if (waited == subject.pid) return {};
+            if constexpr (!std::is_same_v<Activity, std::nullptr_t>) {
+                if (int error = activity()) return {error};
+            }
             pollfd lifetime{subject.lifetime.fd(), POLLIN, 0};
             if (poll(&lifetime, 1, budget.pollTimeoutMilliseconds()) < 0 && errno != EINTR) return {-errno};
         }
@@ -750,6 +763,10 @@ public:
             }
             const unsigned event = static_cast<unsigned>(status) >> 16;
             _child.stopped = WIFSTOPPED(status);
+            if (_child.stopped && WSTOPSIG(status) == SIGTRAP && event == PTRACE_EVENT_EXIT) {
+                if (int error = continueExit(_child)) return fail({error});
+                return fail({-EPROTO});
+            }
             if (int error = recordCreation(event)) return fail({error});
             if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP || event != PTRACE_EVENT_EXEC)
                 return fail({-EPROTO});
@@ -1031,9 +1048,9 @@ public:
     // task's credentials, executable and namespace. A terminal check sends
     // SIGKILL at the original hold and must never resume guest instructions.
     enum class ExitMode { Execute, Terminate };
-    template<class Validate>
+    template<class Validate, class Activity = std::nullptr_t>
     NativeWorkOutcome finishObserved(const NativeWorkContext& context, const Generation& held,
-            int image, ExitMode mode, int& output, Validate validate) {
+            int image, ExitMode mode, int& output, Validate validate, Activity activity = nullptr) {
         if (!ownerThread()) return {-EPERM};
         if (!_attached || _retired) return {-EPIPE};
         if (creatorBlocked()) return {-EBUSY};
@@ -1069,7 +1086,7 @@ public:
         int status = 0, groupStatus = 0;
         if (mode == ExitMode::Execute && _nativeThreadsEnabled) {
             if (auto error = waitGroupExit(budget, status, groupStatus); !error.succeeded()) return fail(error);
-        } else if (auto error = nextEvent(budget, status); !error.succeeded()) return fail(error);
+        } else if (auto error = nextEvent(budget, status, _child, activity); !error.succeeded()) return fail(error);
         if (!WIFSTOPPED(status)) {
             if (WIFEXITED(status) || WIFSIGNALED(status)) {
                 _child.terminal = true;
@@ -1510,11 +1527,7 @@ public:
                     }
                 } else if (waited == subject.pid && WIFSTOPPED(status)) {
                     if (WSTOPSIG(status) == SIGTRAP && static_cast<unsigned>(status) >> 16 == PTRACE_EVENT_EXIT) {
-                        // A cancellation can leave a kernel exit stop queued.
-                        // This event cannot return to user space.
-                        if (ptrace(PTRACE_CONT, subject.pid, nullptr, nullptr) < 0 && errno != ESRCH) return -errno;
-                        subject.interruptPending = subject.stopped = false;
-                        subject.exitPendingReap = true;
+                        if (int error = continueExit(subject)) return error;
                     } else {
                         subject.stopped = true;
                         subject.interruptPending = false;

@@ -314,7 +314,7 @@ int ReplacementImageMemoryCapture::prepareSupervisedChildChannels(pid_t child, u
 
 NativeWorkOutcome ReplacementImageMemoryCapture::prepareSupervisedFork(const NativeWorkContext& context,
         uint64_t issuer, uint64_t operation, const std::shared_ptr<const RetainedImageMemory>& image,
-        int parentPin, FD& initial, FD& replacement, std::shared_ptr<SupervisedForkLease>& outputLease) {
+        int parentPin, bool invokingIdentity, FD& initial, FD& replacement, std::shared_ptr<SupervisedForkLease>& outputLease) {
     if (&initial == &replacement || initial.fd() >= 0 || replacement.fd() >= 0 || parentPin < 0 || outputLease) return {-EINVAL};
     const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + captureTimeout);
     std::unique_lock lock(_mutex, std::defer_lock);
@@ -325,12 +325,17 @@ NativeWorkOutcome ReplacementImageMemoryCapture::prepareSupervisedFork(const Nat
         return {-EPERM};
     const auto& parent = _issuedPhase.binding;
     const auto& command = _standardPhases[0];
-    if (_forkReadySequence.load(std::memory_order_acquire) != parent.imageSequence ||
-            !command.command || !SupervisorStandardProtocol::sameBinding(command.binding, parent))
+    if (!parent.imageSequence || !SupervisorStandardProtocol::sameBinding(command.binding, parent))
         return {-ESTALE};
-    SupervisorStandardProtocol::CommandRequest selectedCommand{};
-    if (int error = SupervisorStandardProtocol::encodeCommand(parent, *command.command, selectedCommand))
-        return {error};
+    if (command.command) {
+        if (_forkReadySequence.load(std::memory_order_acquire) != parent.imageSequence) return {-ESTALE};
+        SupervisorStandardProtocol::CommandRequest selectedCommand{};
+        if (int error = SupervisorStandardProtocol::encodeCommand(parent, *command.command, selectedCommand))
+            return {error};
+    } else {
+        if (_ordinaryForkReadySequence.load(std::memory_order_acquire) != parent.imageSequence) return {-ESTALE};
+        if (!invokingIdentity) return {-EPERM};
+    }
     if (_supervisedFork) {
         if (_supervisedFork->outcome && _supervisedFork->outcome->load(std::memory_order_acquire) ==
                 SupervisedForkLease::Outcome::Finalized) _supervisedFork.reset();

@@ -2125,7 +2125,6 @@ int ExternalSupervisor::holdInstalledFork(NativeExecGenerationObserver& observer
     return retire(-ENOMEM);
 }
 
-#ifdef DSERVER_QUALIFY_SUDO_COMMAND
 // The creator and all its helpers remain held. Only the finalized fork's
 // child may continue its inherited image to the selected ordinary loader.
 int ExternalSupervisor::holdCommandReplacement(NativeExecGenerationObserver& creator, InstalledFork& installed,
@@ -2134,14 +2133,25 @@ int ExternalSupervisor::holdCommandReplacement(NativeExecGenerationObserver& cre
 	if (!creator.ownerThread()) return -EPERM;
 	if (_childScope || _detached || !_spent || !_initialIdentity || _initial || !_replacement ||
 			!_memoryObserverSession || creator._session != _memoryObserverSession ||
-			!restrictedImage() || !_memoryLaunch->deliverInitialImage || !_memoryLaunch->escrowStandardPlans ||
-			_memoryLaunch->restricted->purpose != RestrictedPreparation::Purpose::Held ||
-			!creatorAuthority._completion || !creatorAuthority.taken() ||
+			!_memoryLaunch || !_memoryLaunch->deliverInitialImage || !_memoryLaunch->escrowStandardPlans ||
+			!creatorAuthority._completion ||
 			!Protocol::sameBinding(creatorAuthority._expected, _last) || _last.processIdentity != *_initialIdentity ||
 			!installed.issuer || !installed.operation || installed.operation != _lastForkOperation ||
 			!installed.childIdentity || installed.childIdentity == *_initialIdentity ||
-			installed.initial || !installed.replacement || _streamPeers[0] || !_streamPeers[1] || !_streamPeers[2])
+			installed.initial || !installed.replacement)
 		return -ESTALE;
+#ifdef DSERVER_QUALIFY_SUDO_COMMAND
+	if (!restrictedImage() || _memoryLaunch->restricted->purpose != RestrictedPreparation::Purpose::Held ||
+			!creatorAuthority.taken() || _streamPeers[0] || !_streamPeers[1] || !_streamPeers[2]) return -ESTALE;
+	const char* target = DSERVER_SUDO_EXEC_TARGET;
+#else
+	// An ordinary child may re-enter only the same manager-selected image.
+	// It has neither a restricted command nor a fresh credential grant.
+	if (_memoryLaunch->restricted || _memoryLaunch->identity.singleTask ||
+			creatorAuthority._state != IssuedStandards::State::Preserved ||
+			!_memoryLaunch->commandLine || !*_memoryLaunch->commandLine) return -EPERM;
+	const char* target = _memoryLaunch->commandLine;
+#endif
 	if (int error = memorySourceStatus()) return error;
 	if (int error = observerStatus()) return error;
 	if (int error = checkLauncher(creatorAuthority._launcherThreads)) return error;
@@ -2158,7 +2168,7 @@ int ExternalSupervisor::holdCommandReplacement(NativeExecGenerationObserver& cre
 	FD pin;
 	if (int error = copyLaunchDescriptor(child->_child.lifetime, pin)) return error;
 	ChildReplacementScope scope(*this, installed, child->_child.pid, std::move(pin),
-		child->_session, DSERVER_SUDO_EXEC_TARGET, creatorAuthority._descriptions);
+		child->_session, target, creatorAuthority._descriptions);
 	// Preserve the outer session's original deadline and requester checks
 	// even in native waits that do not read from the control channel.
 	const auto budget = context.withCancellation([&scope, child, channel = _replacement.fd()] {
@@ -2185,7 +2195,7 @@ int ExternalSupervisor::holdCommandReplacement(NativeExecGenerationObserver& cre
 	if (int error = checkLauncher(creatorAuthority._launcherThreads)) return error;
 	if (int error = observerStatus()) return error;
 	if (int error = serviceStatus(budget.checkpoint())) return error;
-#ifdef DSERVER_QUALIFY_SUDO_EXIT
+#if defined(DSERVER_QUALIFY_SUDO_EXIT) || !defined(DSERVER_QUALIFY_SUDO_COMMAND)
 	int status = -1;
 	if (int error = serviceStatus(child->finishObserved(budget, completed, _initialLoader.fd(),
 			NativeExecGenerationObserver::ExitMode::Execute, status, [&]() -> int {
@@ -2198,7 +2208,6 @@ int ExternalSupervisor::holdCommandReplacement(NativeExecGenerationObserver& cre
 	scope.completed = true;
 	return 0;
 }
-#endif
 
 int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& observer,
 	const Protocol::Binding& admit, IssuedStandards& authority,
@@ -2583,13 +2592,34 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 			if (int error = holdRepairForCompletion(observer, admit, standards, completed, budget)) return refuse(error);
 			if (completion == OrdinaryCompletion::SuccessfulExit) {
 				int status = 0;
+				auto serviceFork = [&]() -> int {
+					if (issue || _memoryLaunch->identity.singleTask || _childScope) return 0;
+					pollfd request{_replacement.fd(), POLLIN, 0};
+					if (poll(&request, 1, 0) < 0) return errno == EINTR ? 0 : -errno;
+					if (request.revents & (POLLERR | POLLNVAL)) return -EPIPE;
+					if (!(request.revents & POLLIN)) return 0;
+					if (request.revents & POLLHUP) {
+						// EOF can race the exit stop. Never silently discard a
+						// queued request after the peer has disconnected.
+						char byte;
+						return recv(request.fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0 ? 0 : -EPIPE;
+					}
+					if (request.revents != POLLIN) return -EPIPE;
+					InstalledFork installed;
+					if (int error = holdInstalledFork(observer, admit, standards, installed, budget)) return error;
+					if (int error = holdCommandReplacement(observer, installed, standards, budget)) return error;
+					if (int error = verifyHeldRepair(observer, admit, standards)) return error;
+					if (int error = checkLauncher(standards._launcherThreads)) return error;
+					if (int error = observerStatus()) return error;
+					return observer.resume(*standards._completion, budget);
+				};
 				if (int error = serviceStatus(observer.finishObserved(budget, completed, _initialLoader.fd(),
 						NativeExecGenerationObserver::ExitMode::Execute, status, [&]() -> int {
 							if (int error = SupervisorTransport::channelShutdownStatus(_replacement.fd())) return error;
 							if (int error = checkLauncher(standards._launcherThreads)) return error;
 							if (int error = verifyHeldRepair(observer, admit, standards)) return error;
 							return observerStatus();
-						}))) return refuse(error);
+						}, serviceFork))) return refuse(error);
 				if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return refuse(-ECHILD);
 #ifdef DSERVER_QUALIFY_UID_OUTPUT
 				standards.discard();

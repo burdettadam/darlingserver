@@ -187,7 +187,14 @@ public:
 #endif
 			if (int error = sendSupervisorPacket(scope.channel.fd(), &frame, sizeof(frame))) return error;
 			scope.channel = FD();
-            if (!preserve) capture._forkReadySequence.store(admit.imageSequence, std::memory_order_release);
+			if (!preserve) capture._forkReadySequence.store(admit.imageSequence, std::memory_order_release);
+			else if (_credentialPlan && _executable && !_credentialPlan->before_tainted &&
+					_credentialPlan->policy == dtape_exec_credential_policy_ordinary &&
+					dtape_exec_policy_matches_mode(_credentialPlan->policy, _executable->metadata().mode)) {
+				// A preserved ordinary image has no issued command. Publish only
+				// after the owner finalized the same held image and credentials.
+				capture._ordinaryForkReadySequence.store(admit.imageSequence, std::memory_order_release);
+			}
 			return 0;
 		})};
 	}

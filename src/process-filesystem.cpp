@@ -17,6 +17,7 @@
 #include <new>
 #include <darlingserver/process-lifetime.hpp>
 #include <darlingserver/credential-projection.hpp>
+#include <darlingserver/startup-composefs-selection.hpp>
 #include <darlingserver/fork-reservation.hpp>
 #include <darlingserver/native-pidfd.hpp>
 #include <sys/stat.h>
@@ -225,8 +226,13 @@ int DarlingServer::Process::_prepareSupervisedFork(const std::shared_ptr<Thread>
 	auto submission = Thread::submitBlocking(std::move(options), [work](const BlockingCancellation& cancellation) {
 		if (cancellation.retirementRequested()) { work->error = -ESRCH; return; }
 		NativeWorkContext context([cancellation] { return cancellation.retirementRequested(); });
+		const auto uid = getuid(), gid = getgid();
+		const dtape_credentials_t expected{uid, uid, uid, gid, gid, gid};
+		const bool invokingIdentity = StartupComposefsSelection::validInvokingIds(uid, gid) &&
+			work->snapshot->tainted == false && dtape_credentials_equal(&work->snapshot->values.ids, &expected);
 		auto result = work->capture->prepareSupervisedFork(context, work->provenance.threadIdentity,
-			work->operation, work->image, work->lifetime->fd(), work->initial, work->replacement, work->lease);
+			work->operation, work->image, work->lifetime->fd(), invokingIdentity,
+			work->initial, work->replacement, work->lease);
 		work->error = Process::_nativeWorkStatus(result, cancellation.retirementRequested() ? -ESRCH : 0);
 	});
 	if (!submission.completed()) {

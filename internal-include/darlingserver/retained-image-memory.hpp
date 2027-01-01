@@ -308,11 +308,12 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
     std::optional<SupervisedFork> _supervisedFork;
     uint64_t _lastSupervisedFork = 0;
     std::atomic<uint64_t> _forkReadySequence{0};
+    std::atomic<uint64_t> _ordinaryForkReadySequence{0};
     int checkForkParent(const std::shared_ptr<const RetainedImageMemory>& image, int parentPin) const;
     int prepareSupervisedChildChannels(pid_t child, uint64_t issuer, uint64_t operation,
         int initial, int replacement, int childPin, const std::shared_ptr<SupervisedForkLease>& proof);
     NativeWorkOutcome prepareSupervisedFork(const NativeWorkContext& context, uint64_t issuer,
-        uint64_t operation, const std::shared_ptr<const RetainedImageMemory>& image, int parentPin,
+        uint64_t operation, const std::shared_ptr<const RetainedImageMemory>& image, int parentPin, bool invokingIdentity,
         FD& initial, FD& replacement, std::shared_ptr<SupervisedForkLease>& lease);
     NativeWorkOutcome observeSupervisedFork(const NativeWorkContext& context, uint64_t issuer,
         uint64_t operation, const std::shared_ptr<const RetainedImageMemory>& image, int parentPin, FD& child);
