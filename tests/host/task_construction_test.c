@@ -304,6 +304,13 @@ static void test_invoking_guest(void) {
 	CHECK(guest && dtape_credentials_equal(&guest->credentials, &expected) &&
 		!guest->credentials_tainted && guest_tokens_match(guest) && enabled_with_final_tokens(guest),
 		"all invoking IDs and both tokens are final before guest IPC is enabled");
+	CHECK(guest && !dtape_task_allows_external_observers(guest),
+		"supervisor enrollment excludes observers without a credential transition");
+	dtape_task_t* child = dtape_task_create(guest, 2, &other_context, arch);
+	CHECK(child && !dtape_task_allows_external_observers(child) &&
+		!child->credentials_tainted && dtape_credentials_equal(&child->credentials, &expected) &&
+		guest_tokens_match(child),
+		"the enrolled child inherits observer exclusion and the untainted invoking identity");
 }
 
 static void test_parent_and_replacement(void) {

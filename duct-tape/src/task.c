@@ -391,7 +391,9 @@ static dtape_task_t* dtape_task_create_internal(dtape_task_t* parent_task, uint3
 	task->saved_pid = nsid;
 	// Establish exclusion before registration. A fork or ordinary exec
 	// inherits the credential lineage, even after a temporary UID drop.
-	task->restricted_observers = restricted_exec || (parent_task && parent_task->restricted_observers);
+	// A supervisor-enrolled invoking task starts private, even before any
+	// credential transition. This is independent of credential taint.
+	task->restricted_observers = restricted_exec || invoking != NULL || (parent_task && parent_task->restricted_observers);
 	task->architecture = architecture;
 	task->has_sigexc = false;
 	libsimple_lock_init(&task->sigexc_stop_lock);
