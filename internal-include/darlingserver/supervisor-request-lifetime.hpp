@@ -3,8 +3,10 @@
 #include <darlingserver/native-work.hpp>
 #include <darlingserver/native-pidfd.hpp>
 #include <darlingserver/supervisor-channel.hpp>
+#include <darlingserver/supervisor-standard-protocol.hpp>
 #include <atomic>
 #include <memory>
+#include <string_view>
 
 namespace DarlingServer::SupervisorTransport {
 
@@ -114,19 +116,37 @@ public:
 	static constexpr char workerPending = 'W';
 	static constexpr char workerReady = 'O';
 	static constexpr auto workerBudget = std::chrono::seconds(180);
-	int receiveOrdinaryMarker(char expected) const {
+	// A command request names the already selected ordinary image. Never
+	// interpret client data as a path to open, arguments or a grant.
+	static constexpr char commandExitedZero = 'Z';
+	struct SelectedCommand {
+		std::array<char, SupervisorStandardProtocol::requestSize> bytes{};
+		size_t size = 0;
+		bool encode(std::string_view path) {
+			if (path.empty() || path.front() != '/' || path.size() >= bytes.size() ||
+					path.find('\0') != path.npos) return false;
+			bytes[0] = 'X';
+			std::memcpy(bytes.data() + 1, path.data(), path.size());
+			size = path.size() + 1;
+			return true;
+		}
+	};
+	int receiveOrdinaryMarker(char expected, const char* selected = nullptr) const {
 		if (!pins) return -ENODATA;
 		if (pins->check != Check::OrdinaryIds) return -EPERM;
+		SelectedCommand command;
+		if (selected && (expected != interactiveStart || !command.encode(selected))) return -EINVAL;
 		if (int error = pins->status()) return error;
 		auto waiting = Pins::Marker::Waiting;
 		if (!pins->marker.compare_exchange_strong(waiting, Pins::Marker::Consumed)) return -EALREADY;
-		char marker = 0;
+		decltype(command.bytes) packet{};
+		const size_t size = selected ? command.size : 1;
 		std::array<FD, 1> none;
-		const int result = receiveSupervisorPacketN(channel(), pins->expected, &marker, sizeof(marker), 0, none);
+		const int result = receiveSupervisorPacketN(channel(), pins->expected, packet.data(), size, 0, none);
 		// Only a non-consuming read may be retried on this retained request.
 		if (result == -EAGAIN || result == -EINTR) pins->marker.store(Pins::Marker::Waiting);
 		if (result) return result;
-		if (marker != expected) return -EPROTO;
+		if (std::memcmp(packet.data(), selected ? command.bytes.data() : &expected, size)) return -EPROTO;
 		pins->marker.store(Pins::Marker::Accepted);
 		return pins->status();
 	}

@@ -378,6 +378,21 @@ Run the task construction test for the initial IDs and token publication.
 For the live case require the same supervised successful exit and drain as
 above. An ordinary exit alone cannot verify a subsequent set-ID transition.
 
+For a one-shot ordinary command in the isolated AppArmor VM, select
+`/usr/bin/pam-tty` at build time and leave restricted qualification off.
+Use `--run-selected ordinary` instead of `--observe-exit ordinary` in the
+disposable service. Before starting the authenticated client run
+`selected-command-refusals.sh` inside the VM. Then have the existing
+ordinary login client exec `darling --run-selected /usr/bin/pam-tty`
+after its agent is ready. Require status 0 from both services and the
+same ownership, cgroup and terminal cleanup as the observed-exit test.
+
+The request contains only the opcode and an exact guest path (up to 39
+bytes). The service executes its own installed selection with no client
+arguments, environment or descriptors. Only a verified zero exit has a
+positive reply. A lost reply must never trigger a retry. Startup probes
+still return no command result. The default service remains unchanged.
+
 ### Terminal credential check in the disposable Linux VM
 
 The installed AppArmor user-command path requires both the restricted

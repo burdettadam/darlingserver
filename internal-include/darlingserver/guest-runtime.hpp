@@ -29,6 +29,7 @@ public:
 
 protected:
 	RuntimeIntake() = default;
+	static bool stopping() noexcept { return Intake::stopping(); }
 	~RuntimeIntake() = default;
 	std::optional<Authority> owner;
 	std::vector<gid_t> expectedGroups;
@@ -51,7 +52,7 @@ public:
 protected:
 	struct ManagedAccount { uid_t uid; gid_t gid; };
 	int start(gid_t& group, SupervisorPolicy::Interaction mode,
-			std::optional<ManagedAccount> account = std::nullopt) {
+			std::optional<ManagedAccount> account = std::nullopt, bool command = false) {
 		if (owner) return -EBUSY;
 		if (int error = openInstallation(owner, group)) return error;
 		const auto* selected = owner->initialSelection();
@@ -70,7 +71,7 @@ protected:
 		if (sigprocmask(SIG_BLOCK, nullptr, &callerMask)) return -errno;
 		result = sd_event_set_signal_exit(event, 1);
 		if (result < 0) return result;
-		intake.emplace(*owner, mode);
+		intake.emplace(*owner, mode, command);
 		if (int error = intake->attach(event, group)) return error;
 		running = true;
 		return 0;
@@ -139,7 +140,7 @@ protected:
 		#ifdef DSERVER_QUALIFY_SUDO_COMMAND
         int qualificationFailure = 0;
 #endif
-        int abandon(int error) {
+		int retireAttempt(int error) {
 #ifdef DSERVER_QUALIFY_SUDO_COMMAND
             if (!qualificationFailure) qualificationFailure = error;
 #endif
@@ -160,7 +161,7 @@ protected:
 		~DirectCaller() {
 			// Only the successful claimant may withdraw an unused request.
 			if (*this && state == State::Fresh) runtime.withdrawAttempt(-ECANCELED);
-			if (state == State::Waiting || state == State::Enrolled) abandon(-ECANCELED);
+			if (state == State::Waiting || state == State::Enrolled) retireAttempt(-ECANCELED);
 			// An incomplete drain must end the owning worker. EXITKILL
 			// covers tasks whose creation event could not be collected.
 			if (observer) {
@@ -186,7 +187,7 @@ protected:
 			if (state != State::Waiting) return -ENODATA;
 			runtime.running = false;
 			if (int error = runtime.intake->enrollCaller(server, init, observed ? &observer : nullptr))
-				return abandon(error);
+				return retireAttempt(error);
 			state = State::Enrolled;
 			return 0;
 		}
@@ -214,8 +215,14 @@ protected:
 			auto* session = observedSession();
 			if (!session) return -ENOTCONN;
 			if (int error = session->bootstrapOrdinary(*observer, replacement, workContext(), completion))
-				return abandon(error);
+				return retireAttempt(error);
 			return 0;
+		}
+
+		int retireObserved() {
+			if (!observedSession()) return -ENODATA;
+			if (int error = retireAttempt(0)) return error;
+			return runtime.owner->hasInputs() ? -EBUSY : 0;
 		}
 
 		int wait(siginfo_t& status) {

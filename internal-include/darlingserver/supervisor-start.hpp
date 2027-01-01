@@ -23,6 +23,7 @@ class StartWatch final {
 	}
 	Check check = Check::Start;
 	const SupervisorPolicy::Interaction interaction;
+	const bool command;
 	bool interactive() const { return interaction == SupervisorPolicy::Interaction::UserRequested; }
 	FD listener;
 	sd_event_source *incoming = nullptr;
@@ -163,7 +164,7 @@ class StartWatch final {
 	static int receive(const Request& request, void* data) {
 		auto& self = *static_cast<StartWatch*>(data);
 		const auto marker = self.interactive() ? Request::interactiveStart : Request::startMarker;
-		if (int result = self.intent.receiveMarker(request, NativeWorkContext::Clock::time_point::max(), marker))
+		if (int result = self.intent.receiveMarker(request, NativeWorkContext::Clock::time_point::max(), marker, self.command))
 			return result;
 		if (!self.watch.live(self.selected->launcherUid, self.selected->launcherGid) ||
 				sd_bus_open_system(&self.bus) < 0 ||
@@ -218,8 +219,8 @@ public:
 	};
 	bool probe();
 	explicit StartWatch(ExternalSupervisor::LaunchAuthority& owner,
-			SupervisorPolicy::Interaction mode = SupervisorPolicy::Interaction::None)
-		: owner(owner), interaction(mode), intent(owner), selected(intent.selection()) {}
+			SupervisorPolicy::Interaction mode = SupervisorPolicy::Interaction::None, bool command = false)
+		: owner(owner), interaction(mode), command(command), intent(owner), selected(intent.selection()) {}
 	StartWatch(const StartWatch&) = delete;
 	StartWatch& operator=(const StartWatch&) = delete;
 	~StartWatch() {

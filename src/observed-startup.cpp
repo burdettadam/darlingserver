@@ -116,7 +116,8 @@ class ObservedStartup final : public RuntimeIntake {
 	}
 
 public:
-	int run(const char* account, ExternalSupervisor::OrdinaryCompletion completion) {
+	int run(const char* account, ExternalSupervisor::OrdinaryCompletion completion, bool command) {
+		if (command && completion != ExternalSupervisor::OrdinaryCompletion::SuccessfulExit) return -EINVAL;
 		if (!account || !*account || getuid() || geteuid() || getgid() || getegid() ||
 				prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return -EPERM;
 #ifdef DSERVER_OBSERVED_APPARMOR
@@ -134,12 +135,16 @@ public:
 		if (int error = mountSessionAccounting(uid, gid)) return error;
 		if (int error = openState(state)) return error;
 		gid_t group;
-		if (int error = start(group, SupervisorPolicy::Interaction::UserRequested, ManagedAccount{uid, gid}))
+		if (int error = start(group, SupervisorPolicy::Interaction::UserRequested, ManagedAccount{uid, gid}, command))
 			return error;
 		if (auto result = prepare(Clock::now() + SupervisorPolicy::authenticationWindow + SupervisorTransport::timeout))
 			return result->status ? result->status : -ECANCELED;
 
 		const pid_t service = getpid();
+		SupervisorTransport::RequestLifetime request;
+		if (command) {
+			if (int error = owner->observePrepared(request)) return error;
+		}
 		Authority::CallerDelivery delivery;
 		{
 			DirectCaller attempt(*this, DirectCaller::Profile::Observed);
@@ -153,8 +158,19 @@ public:
 				if (int error = attempt.bootstrapOrdinary(binding, completion)) return error;
 				if (server <= 1 || child <= 1 || !binding.replacementFor(child, binding.processIdentity))
 					return -ESTALE;
-				// The result belongs to the manager. Never acknowledge a client command.
-				return 0;
+				// A startup-only probe still belongs exclusively to the manager.
+				if (!command) return 0;
+				if (int error = attempt.retireObserved()) return error;
+				if (stopping() || !request.acceptedOrdinary(uid, gid)) return -ECANCELED;
+				if (int error = sendSupervisorPacket(request.channel(),
+						&SupervisorTransport::RequestLifetime::commandExitedZero, 1)) return error;
+				// Remain alive while the launcher validates the original peer.
+				const auto finish = NativeWorkContext(stopping).withDeadline(
+					Clock::now() + SupervisorTransport::timeout);
+				const auto closed = SupervisorTransport::waitCapture(finish, request.channel(), -1, -1, POLLRDHUP);
+				if (closed.stop == NativeWorkStop::Cancelled) return -ECANCELED;
+				if (closed.stop == NativeWorkStop::TimedOut) return -ETIMEDOUT;
+				return closed.error;
 			}
 		}
 		launch(account, service, std::move(delivery));
@@ -162,7 +178,7 @@ public:
 };
 }
 
-int observeStartup(const char* account, ExternalSupervisor::OrdinaryCompletion completion) {
-	return ObservedStartup{}.run(account, completion);
+int observeStartup(const char* account, ExternalSupervisor::OrdinaryCompletion completion, bool command) {
+	return ObservedStartup{}.run(account, completion, command);
 }
 }

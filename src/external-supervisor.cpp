@@ -641,13 +641,16 @@ int ExternalSupervisor::LaunchAuthority::StartIntent::receive(const Request& req
 }
 
 int ExternalSupervisor::LaunchAuthority::StartIntent::receiveMarker(const Request& requester,
-		Clock::time_point limit, char marker) {
+		Clock::time_point limit, char marker, bool command) {
 	if (retained.channel() >= 0) return -EBUSY;
 	if (!selection()) return -ENODATA;
 	const auto end = requester.retainedAt() + SupervisorTransport::timeout;
 	deadline = limit < end ? limit : end;
 	if (int error = owner.checkRequest(requester, deadline)) return error;
-	if (int error = requester.receiveOrdinaryMarker(marker)) return error;
+	const auto* installed = installation();
+	if (command && (!installed || !installed->deliverInitialImage || installed->privateCommand ||
+			!installed->commandLine)) return -EPERM;
+	if (int error = requester.receiveOrdinaryMarker(marker, command ? installed->commandLine : nullptr)) return error;
 	retained = requester;
 	return 0;
 }

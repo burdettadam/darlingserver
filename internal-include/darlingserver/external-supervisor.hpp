@@ -207,7 +207,7 @@ public:
 			// Only the live policy reply for this retained intent can start
 			// an installed observed launch. No caller-supplied authorization bit.
 			int beginAuthorized(Clock::time_point dispatchLimit, Preparation restricted = {});
-			int receiveMarker(const Request& requester, Clock::time_point limit, char marker);
+			int receiveMarker(const Request& requester, Clock::time_point limit, char marker, bool command = false);
 		public:
 			explicit StartIntent(LaunchAuthority& authority) : owner(authority) {}
 			StartIntent(const StartIntent&) = delete;
