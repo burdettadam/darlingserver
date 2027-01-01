@@ -141,12 +141,15 @@ namespace DarlingServer {
 		bool _forkChild;
 		pid_t _forkParentNSID;
 		struct Completion { int installed() { return 0; } };
+		struct SelectedForkChannels { bool supervised = false; };
+		std::shared_ptr<const SelectedForkChannels> _selectedForkRecord;
 		int _bindOrdinaryFork(uint64_t operation) { return operation ? 0 : -EINVAL; }
 		int _bindSelectedFork(const PendingRegistration&, uint64_t, int descriptor) {
 			++selectedBindAttempts;
 			if (descriptor < 0) return -EBADF;
 			if (!allowSelectedInstall) return -EOPNOTSUPP;
 			_selectedForkCompletion = std::make_shared<Completion>();
+			_selectedForkRecord = std::make_shared<SelectedForkChannels>();
 			_selectedPreparedChannels = std::make_shared<int>(1);
 			return 0;
 		}

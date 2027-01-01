@@ -73,6 +73,7 @@ namespace DarlingServer {
 	class NativeForkBirth;
 	class ReplacementImageMemoryCapture;
 	class SupervisedForkLease;
+    class SupervisedForkReplyReceipt;
 	class SupervisedForkFinalization;
 	class SupervisorStandardObservation;
 	class ExecStandardPlan;
@@ -306,10 +307,14 @@ namespace DarlingServer {
 		int _prepareSelectedForkChannels(uint64_t issuer, int initial, int replacement,
 			std::shared_ptr<ForkReservation> reservation, uint64_t& operation);
 		struct SupervisedForkPrepareWork;
-		int _prepareSupervisedFork(const std::shared_ptr<Thread>& thread, uint64_t& operation, FD& reservation);
-		int _supervisedForkParentReady(const std::shared_ptr<Thread>& thread, uint64_t operation,
-            std::shared_ptr<SupervisedForkLease>& replyLease);
+		int _prepareSupervisedFork(const std::shared_ptr<Thread>& thread, uint64_t& operation, FD& reservation,
+            std::array<int, 3>* terminalSlots = nullptr);
+		int _supervisedForkParentStep(const std::shared_ptr<Thread>& thread, uint64_t operation,
+            std::shared_ptr<SupervisedForkLease>& replyLease,
+            std::optional<std::array<FD, 2>> receiver = std::nullopt, struct ucred* sender = nullptr,
+            std::shared_ptr<SupervisedForkReplyReceipt>* restoration = nullptr);
 		int _supervisedForkRecordStatusLocked(const std::shared_ptr<const SelectedForkChannels>& record, bool installed) const;
+        int _receiveForkCommandTerminal(const std::shared_ptr<Thread>& thread,uint64_t operation,FD& output);
 		int _completeSupervisedForkInstallation(const std::shared_ptr<Thread>& thread, uint64_t operation,
             Architecture architecture, std::shared_ptr<SupervisedForkLease>& replyLease);
 		int _cancelSelectedForkChannels(uint64_t issuer, uint64_t operation);
@@ -344,6 +349,10 @@ namespace DarlingServer {
 		// Published atomically with the first selected filesystem attachment.
 		// Accepted I/O retains its own reference; retirement removes this grant.
 		std::shared_ptr<const RetainedImageMemory> _imageMemory;
+        std::shared_ptr<const std::pair<FD,unsigned>> _terminalPin;
+
+        uint64_t _terminalOwner=0;
+        std::weak_ptr<const RetainedImageMemory> _terminalImage;
 		SupervisorMemoryMode _memoryMode = SupervisorMemoryMode::WriteOnly;
 		// Optional trusted startup channel bound to this Process's accepted
 		// initial image. It never moves to a fork child or another Process.
@@ -366,6 +375,15 @@ namespace DarlingServer {
 		struct SupervisedForkOrigin {
 			std::shared_ptr<const SupervisedForkFinalization> finalization;
 			uint64_t childIdentity = 0;
+            // Correlation copied from the checked installation record.
+            // Weak owners cannot prolong an old image or supervisor session.
+            uint64_t issuer = 0, operation = 0;
+            SupervisorStandardProtocol::Binding terminalParent{};
+            int commandFollowerSlot = -1;
+            std::weak_ptr<Process> parent;
+            std::weak_ptr<const RetainedImageMemory> parentImage;
+            std::weak_ptr<ReplacementImageMemoryCapture> parentCapture;
+            std::weak_ptr<FD> parentLifetime, childLifetime;
 		};
 		std::shared_ptr<const SupervisedForkOrigin> _supervisedForkOrigin;
 		struct PreparedExec {
@@ -477,6 +495,7 @@ namespace DarlingServer {
 			const Filesystem::RecordedStatus& record, darling_recorded_path_stat& output);
 		int _filesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
 		int _readonlyFilesystemPublicationStatusLocked(const Filesystem::ProcessOperation& operation) const;
+        bool _assignedTerminalLocked(const std::shared_ptr<Thread>& thread, const Filesystem::ProcessOperation& operation) const;
 		using FilesystemPeer = ExecRouting::Peer;
 		int _filesystemPeer(const std::shared_ptr<Thread>& thread,
 			const StartupFilesystem& startup, FilesystemPeer& peer);
@@ -936,7 +955,9 @@ namespace DarlingServer {
 		// endpoint close does not reclaim
 		// that slot. No client-supplied import or fork inheritance is admitted.
 		int createNativePipe(const std::shared_ptr<Thread>& thread, FD& reader, FD& writer);
-		int openSessionPty(const std::shared_ptr<Thread>& thread, uint32_t number, bool metadataOnly, FD& output);
+		int openSessionPty(const std::shared_ptr<Thread>& thread, uint32_t number, bool metadataOnly, FD& output,
+            uint32_t* guestUid = nullptr, uint64_t device = 0, uint64_t inode = 0,
+            uint32_t requestedUid = UINT32_MAX, uint32_t requestedGid = UINT32_MAX);
 		int openSessionAccounting(const std::shared_ptr<Thread>& thread, bool writable, FD& output);
 		int developmentFilesystemUmask(const std::shared_ptr<Thread>& thread, uint16_t mask, uint16_t& previous);
 		int developmentFilesystemChdir(const std::shared_ptr<Thread>& thread, const std::string& path,

@@ -30,6 +30,7 @@ int main(int argc, char** argv) {
 #endif
             if (result == DarlingServer::ExternalSupervisor::commandReplacementHeld) return 79;
             if (result == DarlingServer::ExternalSupervisor::installedForkHeld) return 78;
+            if (result == DarlingServer::ExternalSupervisor::forkRestorationVerified) return 85;
             // Keep the existing failure code observable without adding service logs.
             if (result < 0 && result >= -126) return 128 - result;
 #elif defined(DSERVER_QUALIFY_SINGLE_TASK)

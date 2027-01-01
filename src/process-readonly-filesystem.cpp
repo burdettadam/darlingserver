@@ -1,3 +1,9 @@
+#include <sys/ioctl.h>
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+#include <darlingserver/supervisor-channel.hpp>
+#include <darlingserver/exec-native-observers.hpp>
+#include <sys/un.h>
+#endif
 #include <darlingserver/process.hpp>
 #include <darlingserver/native-beneath.hpp>
 #include <linux/magic.h>
@@ -140,6 +146,14 @@ int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& threa
 		std::lock(lock, threadLock);
 		if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
 		capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
+        if (_terminalPin && _terminalOwner==eternalID() && _terminalImage.lock()==_imageMemory && _imageMemory &&
+            _execImageSequence==1 && operation.credentials.effectiveUid==0)
+            capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_ASSIGNED_TTY;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        if ((capabilities & DSERVER_READONLY_FILESYSTEM_CAP_ASSIGNED_TTY) &&
+            operation.session->startupIdentity && _assignedTerminalLocked(thread, operation))
+            capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_TERMINAL_PREPARE;
+#endif
 		if (_imageMemory && _imageMemory->matches(eternalID(), _execImageSequence)) {
 			if (operation.session->startupIdentity)
 				capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_SESSION_PTY |
@@ -287,14 +301,55 @@ int Process::openSessionAccounting(const std::shared_ptr<Thread>& thread, bool w
 	return 0;
 }
 
-int Process::openSessionPty(const std::shared_ptr<Thread>& thread, uint32_t number, bool metadataOnly, FD& output) {
+bool Process::_assignedTerminalLocked(const std::shared_ptr<Thread>& thread, const ProcessOperation& operation) const {
+    return _terminalPin && _terminalOwner==eternalID() && _terminalImage.lock()==_imageMemory &&
+            _imageMemory && _imageMemory->matches(eternalID(),1) && _execImageSequence==1 &&
+            thread->id()==id() && thread->nsid()==nsid() && !_supervisedForkOrigin &&
+            _forkCheckinState==ForkCheckinState::NotForkChild && !_selectedExecAdmissionStatusLocked() &&
+            !_readonlyFilesystemPublicationStatusLocked(operation) && !_selectedForkRecord;
+}
+
+int Process::openSessionPty(const std::shared_ptr<Thread>& thread, uint32_t number, bool metadataOnly, FD& output,
+    uint32_t* guestUid, uint64_t device, uint64_t inode, uint32_t requestedUid, uint32_t requestedGid) {
 	ProcessOperation operation;
 	if (int error = _selectReadonlyFilesystem(thread, nullptr, operation, true); error) return error;
 	const uid_t owner = geteuid();
 	if (!operation.session->startupIdentity || !owner || owner != getuid() ||
-			operation.credentials.effectiveUid != owner || operation.credentials.realUid != owner) return -EPERM;
-
-	// Only the supervisor's per-session devpts instance is eligible. Never
+        operation.credentials.realUid!=owner) return -EPERM;
+    const bool assigned=number==DSERVER_SESSION_PTY_ASSIGNED;
+    const bool restricted=operation.credentials.effectiveUid!=owner;
+    const bool master=number==DSERVER_SESSION_PTY_MASTER;
+    const bool allocating=restricted && master && !metadataOnly;
+    if ((assigned && (!restricted || metadataOnly)) || (restricted && operation.credentials.effectiveUid!=0))
+        return -EPERM;
+    const auto& session = *operation.session->startupIdentity;
+    // Device numbers are selectors only. A mutation is confined to the
+    // live command pin and can only take the verified effective identity.
+    if (guestUid && (!restricted || assigned || master || !metadataOnly ||
+        requestedGid != UINT32_MAX || (requestedUid != UINT32_MAX &&
+        requestedUid != operation.credentials.effectiveUid))) return -EPERM;
+    decltype(_terminalPin) pin, assignedPin, command;
+    if (restricted) {
+        std::shared_lock lock(_rwlock,std::defer_lock);
+        std::shared_lock threadLock(thread->_rwlock,std::defer_lock);
+        std::lock(lock,threadLock);
+        if (!_assignedTerminalLocked(thread, operation)) return -EPERM;
+        assignedPin=_terminalPin;
+        if (assignedPin != session.input) return -ESTALE;
+        std::lock_guard terminalLock(session.terminalLock);
+        command=session.command;
+        if (assigned) {
+            pin=assignedPin;
+            number=pin->second;
+            if (number>=DSERVER_SESSION_PTY_ASSIGNED) return -EPERM;
+        } else if (allocating) {
+            if (command) return -EBUSY;
+        } else {
+            if (!command || (!master && (number!=command->second || number==assignedPin->second))) return -EPERM;
+            if (!master) pin=command;
+        }
+    }
+        // Only the supervisor's per-session devpts instance is eligible. Never
 	// resolve a guest-supplied pathname or fall back to the host multiplexer.
 	FD root(open("/", O_DIRECTORY | O_PATH | O_CLOEXEC));
 	if (!root) return -errno;
@@ -307,7 +362,7 @@ int Process::openSessionPty(const std::shared_ptr<Thread>& thread, uint32_t numb
 	if (fs.f_type != DEVPTS_SUPER_MAGIC || mount.st_dev == inherited.st_dev ||
 			mount.st_uid || (mount.st_mode & 0022)) return -EPERM;
 	char name[12] = "ptmx";
-	const bool master = number == DSERVER_SESSION_PTY_MASTER;
+
 	if (!master) {
 		auto result = std::to_chars(name, name + sizeof(name) - 1, number);
 		if (result.ec != std::errc{}) return -EINVAL;
@@ -320,11 +375,64 @@ int Process::openSessionPty(const std::shared_ptr<Thread>& thread, uint32_t numb
 	if (fstat(fd, &info)) return -errno;
 	if (!S_ISCHR(info.st_mode) || info.st_dev != mount.st_dev ||
 			(!master && (info.st_uid != owner || (info.st_mode & 0777) != 0600))) return -EPERM;
-	std::shared_lock lock(_rwlock, std::defer_lock);
-	std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
-	std::lock(lock, threadLock);
-	if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
-	output = std::move(pending);
+	decltype(_terminalPin) created;
+    if (restricted) {
+        if (getsid(id())!=id() || getpgid(id())!=id() || fcntl(fd,F_GETFD)!=FD_CLOEXEC) return -ESTALE;
+        struct stat initial{};
+        if (fstat(assignedPin->first.fd(),&initial) || !initial.st_nlink || initial.st_dev!=mount.st_dev) return -ESTALE;
+        if (allocating) {
+            unsigned index=0;
+            if (ioctl(fd,TIOCGPTN,&index)) return -errno;
+            if (index==assignedPin->second || index>=DSERVER_SESSION_PTY_ASSIGNED) return -ESTALE;
+            char node[12]{};
+            auto result=std::to_chars(node,node+sizeof(node)-1,index);
+            if (result.ec!=std::errc{}) return -EINVAL;
+            int ref=NativePath::beneath(directory.fd(),node,O_PATH);
+            if (ref<0) return ref;
+            FD replica(ref);
+            struct stat st{};
+            if (fstat(ref,&st) || !st.st_nlink || st.st_dev!=mount.st_dev || st.st_ino==initial.st_ino ||
+                st.st_rdev==initial.st_rdev || !S_ISCHR(st.st_mode) || st.st_uid!=owner ||
+                (st.st_mode&0777)!=0600 || fcntl(ref,F_GETFD)!=FD_CLOEXEC) return -EPERM;
+            try { created=std::make_shared<const std::pair<FD,unsigned>>(std::move(replica),index); }
+            catch(const std::bad_alloc&) { return -ENOMEM; }
+        } else if (pin) {
+            struct stat st{};
+            if (fstat(pin->first.fd(),&st) || !st.st_nlink || !info.st_nlink || st.st_dev!=info.st_dev || st.st_ino!=info.st_ino ||
+                st.st_rdev!=info.st_rdev || st.st_mode!=info.st_mode || st.st_uid!=info.st_uid ||
+                st.st_gid!=info.st_gid) return -ESTALE;
+        } else if (!master || !metadataOnly) return -EPERM;
+    }
+    std::unique_lock lock(_rwlock, std::defer_lock);
+    std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+    std::lock(lock, threadLock);
+    if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
+    std::lock_guard terminalLock(session.terminalLock);
+    if (!restricted && !master &&
+        ((session.input && session.input->second == number) ||
+         (session.command && session.command->second == number))) return -EACCES;
+    if (guestUid && (device != info.st_dev || inode != info.st_ino)) return -ESTALE;
+    if (restricted) {
+        if (!_assignedTerminalLocked(thread, operation) || assignedPin!=_terminalPin || command!=session.command ||
+            !_dtapeTask || !dtape_task_try_lock_credentials(_dtapeTask)) return -ESTALE;
+        dtape_fork_credentials_t current{};
+        bool tainted=false;
+        dtape_task_copy_fork_credentials_locked(_dtapeTask,&current,&tainted);
+        bool matches=tainted && current.ids.real_uid==owner && current.ids.effective_uid==0 &&
+            current.ids.real_gid==operation.credentials.realGid && current.ids.effective_gid==operation.credentials.effectiveGid;
+        if (matches) {
+            if (created) session.command=std::move(created);
+            if (guestUid) {
+                if (requestedUid != UINT32_MAX) session.commandUid=current.ids.effective_uid;
+                *guestUid=session.commandUid.value_or(UINT32_MAX);
+            } else {
+                output=std::move(pending);
+            }
+        }
+        dtape_task_unlock_credentials(_dtapeTask);
+        return matches ? 0 : -EPERM;
+    }
+    output = std::move(pending);
 	return 0;
 }
 
@@ -930,7 +1038,74 @@ int Process::readonlyFilesystemClassifyNode(const std::shared_ptr<Thread>& threa
 	// regular file is eligible only if it matches this session's exact inode.
 	struct stat observed{};
 	if (fstat(descriptor, &observed)) return -errno;
-	if (S_ISREG(observed.st_mode)) {
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    if (S_ISSOCK(observed.st_mode)) {
+        // Check the received alias, never a caller-supplied socket number.
+        // A local pair retains the creator as peer even after the other end
+        // closes at exec. Neither a pathname nor an inherited peer qualifies.
+        ProcessOperation op;
+        if (int error = _selectReadonlyFilesystem(thread, nullptr, op, true)) return error;
+        const int flags = fcntl(descriptor, F_GETFL);
+        if (flags < 0) return -errno;
+        if ((flags & (O_PATH | O_ACCMODE)) != O_RDWR || !getuid() || !getgid() ||
+                observed.st_uid != getuid() || observed.st_gid != getgid()) return -EBADF;
+        int type = 0;
+        socklen_t size = sizeof(type);
+        if (getsockopt(descriptor, SOL_SOCKET, SO_TYPE, &type, &size) ||
+                size != sizeof(type) || type != SOCK_STREAM) return -EBADF;
+        sockaddr_un local{};
+        size = sizeof(local);
+        if (getsockname(descriptor, reinterpret_cast<sockaddr*>(&local), &size) ||
+                size != offsetof(sockaddr_un, sun_path) || local.sun_family != AF_UNIX) return -EBADF;
+        ucred peer{};
+        size = sizeof(peer);
+        if (getsockopt(descriptor, SOL_SOCKET, SO_PEERCRED, &peer, &size) ||
+                size != sizeof(peer) || peer.pid != id() || peer.uid != getuid() || peer.gid != getgid())
+            return -EBADF;
+        FD pin;
+        if (int error = SupervisorTransport::pinChannelPeer(descriptor, pin)) return error;
+        std::shared_lock lock(_rwlock, std::defer_lock);
+        std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+        std::lock(lock, threadLock);
+        if (int error = _readonlyFilesystemPublicationStatusLocked(op)) return error;
+        if (!_usesStartupFilesystemLocked(startup) || !_execPidfd) return -ESTALE;
+        if (int error = ExecNativeObservers::matchProcessPins(_execPidfd->fd(), pin.fd(), id())) return error;
+        route = ReadonlyDescriptorDisposition::LocalStreamRead;
+        kind = 0;
+        access = DSERVER_READONLY_FILESYSTEM_ACCESS_READ;
+        return 0;
+    }
+#endif
+	if (S_ISCHR(observed.st_mode)) {
+        ProcessOperation op;
+        if (int error=_selectReadonlyFilesystem(thread,nullptr,op,true)) return error;
+        const uid_t owner=geteuid();
+        const int flags=fcntl(descriptor,F_GETFL);
+        if (!owner || getuid()!=owner || owner!=op.credentials.realUid || op.credentials.effectiveUid ||
+            (flags & (O_PATH|O_ACCMODE))!=O_RDWR || observed.st_uid!=owner ||
+            (observed.st_mode&0777)!=0600 || getsid(id())!=id() || getpgid(id())!=id()) return -EPERM;
+        std::shared_lock lock(_rwlock,std::defer_lock);
+        std::shared_lock threadLock(thread->_rwlock,std::defer_lock);
+        std::lock(lock,threadLock);
+        struct stat st{};
+        if (!_assignedTerminalLocked(thread,op) || fstat(_terminalPin->first.fd(),&st) ||
+            st.st_dev!=observed.st_dev || st.st_ino!=observed.st_ino || st.st_rdev!=observed.st_rdev ||
+            st.st_mode!=observed.st_mode || st.st_uid!=observed.st_uid || st.st_gid!=observed.st_gid ||
+            !_dtapeTask || !dtape_task_try_lock_credentials(_dtapeTask)) return -EBADF;
+        dtape_fork_credentials_t current{};
+        bool tainted=false;
+        dtape_task_copy_fork_credentials_locked(_dtapeTask,&current,&tainted);
+        const bool matches=tainted && current.ids.real_uid==owner && current.ids.effective_uid==0 &&
+            current.ids.real_gid==op.credentials.realGid && current.ids.effective_gid==op.credentials.effectiveGid;
+        if (matches) {
+            route=ReadonlyDescriptorDisposition::AssignedTerminal;
+            kind=0;
+            access=DSERVER_READONLY_FILESYSTEM_ACCESS_READ|DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE;
+        }
+        dtape_task_unlock_credentials(_dtapeTask);
+        return matches ? 0 : -EPERM;
+    }
+    if (S_ISREG(observed.st_mode)) {
 		const int flags = fcntl(descriptor, F_GETFL);
 		if (flags < 0) return -errno;
 		const bool writable = (flags & O_ACCMODE) == O_RDWR;

@@ -17,7 +17,7 @@ constexpr size_t readonlyDescriptorReadLimit = 4096;
 // distinguish an ordinary pipe from a foreign or retired lease, including
 // endpoints reopened through a native descriptor path. A separate Process-owned
 // record positively identifies ordinary pipes created by the Server.
-enum class ReadonlyDescriptorDisposition : uint32_t { Native = 0, Managed = 1, OwnedPipe = 2, SessionAccounting = 3 };
+enum class ReadonlyDescriptorDisposition : uint32_t { Native = 0, Managed = 1, OwnedPipe = 2, SessionAccounting = 3, AssignedTerminal = 4, LocalStreamRead = 5 };
 
 // Explicit recorded fields, not a Darwin stat structure. In particular no
 // native owner, native inode, timestamp or device value is projected here.

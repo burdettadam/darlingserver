@@ -89,7 +89,9 @@ class StartupComposefsChild {
 	int _readiness = -1;
 #ifdef DSERVER_QUALIFY_PRIVATE_STREAMS
 	StartupPipePeers _pendingPeers;
+	FD _sessionMaster;
 #endif
+    std::shared_ptr<const std::pair<FD,unsigned>> _terminalPin;
 	FD _releaseControl;
 	int _pidfd = -1;
 	pid_t _expectedTracer = 0;

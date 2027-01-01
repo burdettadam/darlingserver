@@ -38,24 +38,84 @@ class SupervisedForkLease {
     friend class ReplacementImageMemoryCapture;
     const FD _channel;
     const SupervisorStandardProtocol::Binding _parent;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    // A separate discriminator keeps the inherited birth out of exec metadata.
+    const std::optional<SupervisorForkProtocol::InheritedParent> _inherited;
+    const std::weak_ptr<const SupervisedForkFinalization> _birth;
+    std::shared_ptr<const SupervisedForkFinalization> completedBirth() const noexcept;
+#endif
     const uint64_t _issuer, _operation;
     const std::shared_ptr<const RetainedImageMemory> _image;
     FD _initial, _replacement, _child;
+    // Set once before the matching lease is published. No descriptor authority.
+    std::optional<SupervisorForkProtocol::TerminalNumbers> _parentTerminals;
+    // Chosen before publication. A receiver RPC cannot attest direct restoration.
+    enum class TerminalMode { Receiver, Restoration };
+    const TerminalMode _terminalMode;
     std::atomic<bool> _boundRequested{false};
     enum class Outcome { Unarmed, Pending, ChannelsTaken, Installed, Finalizing, Finalized, Cancelled };
     std::atomic<unsigned> _claimedReplies{0}, _sentReplies{0};
     SupervisorForkProtocol::Frame _finalized{};
     int _finalizedEncoding = -EINVAL;
     const std::shared_ptr<std::atomic<Outcome>> _outcome = std::make_shared<std::atomic<Outcome>>(Outcome::Unarmed);
+    using ForkWire = SupervisorForkProtocol;
+    int encodeFrame(ForkWire::Phase phase, ForkWire::Frame& output) const noexcept {
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        if (_inherited) {
+            ForkWire::InheritedFrame frame{};
+            if (int error = ForkWire::encodeInherited(*_inherited, _inherited->initial.nativeProcess,
+                    _issuer, _operation, phase, frame)) return error;
+            std::memcpy(&output, &frame, sizeof(frame));
+            return 0;
+        }
+#endif
+        return ForkWire::encode(_parent, _issuer, _operation, phase, output);
+    }
+    int matchFrame(const ForkWire::Frame& reply, ForkWire::Phase phase) const noexcept {
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        if (_inherited) {
+            ForkWire::InheritedFrame frame{};
+            std::memcpy(&frame, &reply, sizeof(frame));
+            return ForkWire::matchInherited(frame, *_inherited, _inherited->initial.nativeProcess,
+                _issuer, _operation, phase);
+        }
+#endif
+        return ForkWire::match(reply, _parent, _issuer, _operation, phase);
+    }
     SupervisedForkLease(FD channel, const SupervisorStandardProtocol::Binding& parent,
+        uint64_t issuer, uint64_t operation, std::shared_ptr<const RetainedImageMemory> image,
+        TerminalMode mode = TerminalMode::Receiver):
+        _channel(std::move(channel)), _parent(parent), _issuer(issuer), _operation(operation), _image(std::move(image)), _terminalMode(mode) {
+        _finalizedEncoding = encodeFrame(ForkWire::Phase::Finalized, _finalized);
+    }
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    SupervisedForkLease(FD channel, const SupervisorForkProtocol::InheritedParent& parent,
+        const std::weak_ptr<const SupervisedForkFinalization>& birth,
         uint64_t issuer, uint64_t operation, std::shared_ptr<const RetainedImageMemory> image):
-        _channel(std::move(channel)), _parent(parent), _issuer(issuer), _operation(operation), _image(std::move(image)) {
-        _finalizedEncoding = SupervisorForkProtocol::encode(_parent, _issuer, _operation,
-            SupervisorForkProtocol::Phase::Finalized, _finalized);
+        _channel(std::move(channel)), _parent{}, _inherited(parent), _birth(birth), _issuer(issuer),
+        _operation(operation), _image(std::move(image)), _terminalMode(TerminalMode::Receiver) {
+        _finalizedEncoding = encodeFrame(ForkWire::Phase::Finalized, _finalized);
+    }
+#endif
+    bool validTerminalPlan() const noexcept {
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        if (_inherited) return completedBirth() && !_finalizedEncoding && !_parentTerminals && _terminalMode==TerminalMode::Receiver;
+#endif
+        return _parentTerminals ? SupervisorForkProtocol::validNumbers(*_parentTerminals) :
+            _terminalMode != TerminalMode::Restoration;
     }
     void replySent(unsigned role) noexcept {
         const unsigned sent = _sentReplies.fetch_or(role, std::memory_order_acq_rel) | role;
-        if (sent != 3) return;
+        // Ordinary forks require both original replies. Terminal forks also
+        // require successful delivery of the selected terminal RPC reply.
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        // Keep the observation alive across final delivery, never a parent channel.
+        const auto birth = completedBirth();
+        if (_inherited && !birth) { cancel(); return; }
+#endif
+        if (!validTerminalPlan()) { cancel(); return; }
+        const unsigned terminal = _terminalMode == TerminalMode::Restoration ? 8u : 4u;
+        if (sent != (3u | (_parentTerminals ? terminal : 0u))) return;
         auto installed = Outcome::Installed;
         // This CAS is the commitment boundary before publication. If it wins,
         // cancellation through the old lease cannot revoke the receipt while
@@ -70,12 +130,38 @@ class SupervisedForkLease {
         _outcome->store(Outcome::Finalized, std::memory_order_release);
     }
 public:
+    int preparedTerminals(uint64_t issuer, uint64_t operation, const std::shared_ptr<const RetainedImageMemory>& image,
+            SupervisorForkProtocol::TerminalNumbers* output) const noexcept {
+        if (_outcome->load(std::memory_order_acquire) != Outcome::Pending ||
+                _issuer != issuer || _operation != operation || _image != image) return -ESTALE;
+        if (!validTerminalPlan() || bool(output) != _parentTerminals.has_value()) return -EPROTO;
+        if (output) *output = *_parentTerminals;
+        return 0;
+    }
     SupervisedForkLease(const SupervisedForkLease&) = delete;
     SupervisedForkLease& operator=(const SupervisedForkLease&) = delete;
     bool active() const noexcept {
         const auto state = _outcome->load(std::memory_order_acquire);
         return state == Outcome::Pending || state == Outcome::ChannelsTaken;
     }
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    bool inheritedMonitor() const noexcept { return _inherited.has_value(); }
+    bool matchesMonitor(const std::shared_ptr<const SupervisedForkFinalization>& birth,
+            const std::shared_ptr<const RetainedImageMemory>& image) const noexcept {
+        return birth && completedBirth() == birth && image && _image == image &&
+            !_image.owner_before(image) && !image.owner_before(_image);
+    }
+    int installedCommandTerminal(uint64_t issuer,uint64_t operation,
+            const std::shared_ptr<const RetainedImageMemory>& image,
+            SupervisorStandardProtocol::Binding& parent,int& slot) const {
+        if (!_parentTerminals || _terminalMode!=TerminalMode::Restoration) return -EOPNOTSUPP;
+        if (!installed() || _issuer!=issuer || _operation!=operation || _image!=image ||
+                !validTerminalPlan()) return -ESTALE;
+        parent=_parent;
+        slot=(*_parentTerminals)[2];
+        return 0;
+    }
+#endif
     bool channelsTaken() const noexcept { return _outcome->load(std::memory_order_acquire) == Outcome::ChannelsTaken; }
     bool installed() const noexcept {
         const auto state = _outcome->load(std::memory_order_acquire);
@@ -100,10 +186,18 @@ public:
 class SupervisedForkFinalization {
     friend class SupervisedForkLease;
     const std::shared_ptr<const std::atomic<SupervisedForkLease::Outcome>> _outcome;
-    explicit SupervisedForkFinalization(std::shared_ptr<const std::atomic<SupervisedForkLease::Outcome>> outcome):
-        _outcome(std::move(outcome)) {}
+    const uint64_t _issuer, _operation;
+    SupervisedForkFinalization(std::shared_ptr<const std::atomic<SupervisedForkLease::Outcome>> outcome,
+            uint64_t issuer, uint64_t operation): _outcome(std::move(outcome)), _issuer(issuer), _operation(operation) {}
 public:
-    // The Finalizing CAS irrevocably commits both actual reply sends before
+    bool completed(uint64_t operation) const noexcept {
+        return operation == _operation &&
+            _outcome->load(std::memory_order_acquire) == SupervisedForkLease::Outcome::Finalized;
+    }
+    bool completedBy(uint64_t issuer, uint64_t operation) const noexcept {
+        return issuer == _issuer && completed(operation);
+    }
+    // The Finalizing CAS irrevocably commits all required reply sends before
     // the packet becomes visible. Its observer may run before the sender's
     // final store; send failure still invalidates this proof at every recheck.
     bool committed() const noexcept {
@@ -112,15 +206,23 @@ public:
     }
 };
 inline std::shared_ptr<const SupervisedForkFinalization> SupervisedForkLease::finalization() const {
-    return std::shared_ptr<const SupervisedForkFinalization>(new SupervisedForkFinalization(_outcome));
+    return std::shared_ptr<const SupervisedForkFinalization>(new SupervisedForkFinalization(_outcome, _issuer, _operation));
 }
+
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+inline std::shared_ptr<const SupervisedForkFinalization> SupervisedForkLease::completedBirth() const noexcept {
+    auto birth = _birth.lock();
+    if (!_inherited || !birth || !birth->completed(_inherited->birthOperation)) return {};
+    return birth;
+}
+#endif
 
 // Owns one actual RPC reply, including deferred and silently abandoned
 // Messages. Callbacks may run under the queue lock: no Process/capture owners,
 // allocation, waits or locks are used after construction.
 class SupervisedForkReplyReceipt {
 public:
-    enum class Role : unsigned { ParentReady = 1, Checkin = 2 };
+    enum class Role : unsigned { ParentReady = 1, Checkin = 2, TerminalReceiver = 4, TerminalRestored = 8 };
 private:
     const std::shared_ptr<SupervisedForkLease> _lease;
     const unsigned _role;
@@ -131,10 +233,42 @@ public:
     static int create(const std::shared_ptr<SupervisedForkLease>& lease, Role role,
             std::shared_ptr<SupervisedForkReplyReceipt>& output) {
         const unsigned bit = static_cast<unsigned>(role);
-        if (output || !lease || (bit != 1 && bit != 2)) return -EINVAL;
+        if (output || !lease || (bit != 1 && bit != 2 && bit != 4)) return -EINVAL;
+        if (role == Role::TerminalReceiver && (!lease->_parentTerminals ||
+                lease->_terminalMode != SupervisedForkLease::TerminalMode::Receiver ||
+                lease->_outcome->load(std::memory_order_acquire) != SupervisedForkLease::Outcome::Pending)) {
+            lease->cancel(); return -ESTALE;
+        }
         if ((!lease->active() && !lease->installed()) || (role == Role::Checkin && !lease->installed())) {
             lease->cancel(); return -ESTALE;
         }
+        return claim(lease, role, output);
+    }
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+private:
+    friend class ReplacementImageMemoryCapture;
+    friend class SupervisedForkReceiptFixture;
+    // Called only after an authenticated supervisor exchange. Claiming a
+    // receipt never counts as sending the corresponding guest RPC reply.
+    static int restored(const std::shared_ptr<SupervisedForkLease>& lease,
+            const SupervisorForkProtocol::RestorationReceipt& proof,
+            std::shared_ptr<SupervisedForkReplyReceipt>& output) {
+        if (!lease || output) return -EINVAL;
+        if (lease->_terminalMode != SupervisedForkLease::TerminalMode::Restoration ||
+                !lease->_parentTerminals ||
+                lease->_outcome->load(std::memory_order_acquire) != SupervisedForkLease::Outcome::Pending ||
+                SupervisorForkProtocol::matchRestoration(proof, lease->_parent, lease->_issuer,
+                    lease->_operation, *lease->_parentTerminals)) {
+            lease->cancel();
+            return -ESTALE;
+        }
+        return claim(lease, Role::TerminalRestored, output);
+    }
+#endif
+private:
+    static int claim(const std::shared_ptr<SupervisedForkLease>& lease, Role role,
+            std::shared_ptr<SupervisedForkReplyReceipt>& output) {
+        const unsigned bit = static_cast<unsigned>(role);
         if (lease->_claimedReplies.fetch_or(bit, std::memory_order_acq_rel) & bit) {
             lease->cancel(); return -EALREADY;
         }
@@ -142,6 +276,7 @@ public:
         catch (const std::bad_alloc&) { lease->cancel(); return -ENOMEM; }
         return 0;
     }
+public:
     void sent() noexcept {
         if (!_resolved.exchange(true, std::memory_order_acq_rel)) _lease->replySent(_role);
     }
@@ -269,6 +404,20 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
 	std::atomic<bool> _holdCompletion{false};
 	uint64_t _processIdentity = 0;
 	RetainedImageMemory::CaptureState _capture;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    bool _commandTerminalAttempted = false;
+    std::weak_ptr<const RetainedImageMemory> _initialCommandImage;
+    struct InstalledOrigin {
+        SupervisorForkProtocol::InheritedParent parent;
+        std::weak_ptr<const SupervisedForkFinalization> finalization;
+    };
+    std::optional<InstalledOrigin> _installedOrigin;
+    // The capture is single-use. Only the process owner publishes completion
+    // after rechecking credentials and retirement under all three owner locks.
+    std::atomic<uint64_t> _confirmedTerminalBirth{0};
+    bool currentInstalledOrigin(const std::shared_ptr<const RetainedImageMemory>& image,
+        const std::shared_ptr<const SupervisedForkFinalization>& birth) const noexcept;
+#endif
 	struct StandardPhase {
 		bool attempted = false;
 		SupervisorStandardObservation::Binding binding;
@@ -303,9 +452,14 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
         bool birthObserved = false, childBound = false;
         std::weak_ptr<SupervisedForkLease> lease;
         std::shared_ptr<const std::atomic<SupervisedForkLease::Outcome>> outcome;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        std::optional<SupervisedForkLease::TerminalMode> terminalDelivered;
+#endif
 
     };
     std::optional<SupervisedFork> _supervisedFork;
+    bool currentForkLease(const SupervisedForkLease& lease,
+        const std::shared_ptr<const RetainedImageMemory>& image) const;
     uint64_t _lastSupervisedFork = 0;
     std::atomic<uint64_t> _forkReadySequence{0};
     std::atomic<uint64_t> _ordinaryForkReadySequence{0};
@@ -314,7 +468,23 @@ class ReplacementImageMemoryCapture: public std::enable_shared_from_this<Replace
         int initial, int replacement, int childPin, const std::shared_ptr<SupervisedForkLease>& proof);
     NativeWorkOutcome prepareSupervisedFork(const NativeWorkContext& context, uint64_t issuer,
         uint64_t operation, const std::shared_ptr<const RetainedImageMemory>& image, int parentPin, bool invokingIdentity,
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        const std::shared_ptr<const SupervisedForkFinalization>& monitorBirth,
+#endif
         FD& initial, FD& replacement, std::shared_ptr<SupervisedForkLease>& lease);
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    NativeWorkOutcome receiveInstalledCommandTerminal(const NativeWorkContext& context,
+        const SupervisorStandardProtocol::Binding& parent,uint64_t issuer,uint64_t operation,
+        uint64_t childIdentity,int slot,const std::shared_ptr<const RetainedImageMemory>& image,
+        int childPin,int commandIdentity,const std::shared_ptr<const SupervisedForkFinalization>& finalization,
+        FD& output);
+    NativeWorkOutcome confirmParentRestoration(const NativeWorkContext& context, uint64_t issuer,
+        uint64_t operation, const std::shared_ptr<const RetainedImageMemory>& image, int parentPin,
+        const std::shared_ptr<SupervisedForkLease>& lease, std::shared_ptr<SupervisedForkReplyReceipt>& receipt);
+    NativeWorkOutcome relayParentReceiver(const NativeWorkContext& context, uint64_t issuer,
+        uint64_t operation, const std::shared_ptr<const RetainedImageMemory>& image, int parentPin,
+        FD sender, FD receiver);
+#endif
     NativeWorkOutcome observeSupervisedFork(const NativeWorkContext& context, uint64_t issuer,
         uint64_t operation, const std::shared_ptr<const RetainedImageMemory>& image, int parentPin, FD& child);
     NativeWorkOutcome acknowledgeSupervisedFork(const NativeWorkContext& context, uint64_t issuer,

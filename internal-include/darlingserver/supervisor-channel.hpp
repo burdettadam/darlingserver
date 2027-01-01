@@ -46,6 +46,12 @@ inline int supervisorStatus(int lifetime) noexcept {
 	return error == -ESRCH ? -EPIPE : error;
 }
 
+inline int socketCookie(int fd, uint64_t& cookie) {
+	socklen_t length = sizeof(cookie);
+	if (getsockopt(fd, SOL_SOCKET, SO_COOKIE, &cookie, &length)) return -errno;
+	return length == sizeof(cookie) ? 0 : -EPROTO;
+}
+
 inline int channelPairStatus(int initial, int replacement,
 	const struct ucred& supervisor, int parent = -1) {
 	if (initial < 0 || replacement < 0 || parent < -1 || initial == replacement) return -EINVAL;
@@ -59,9 +65,7 @@ inline int channelPairStatus(int initial, int replacement,
 	uint64_t sockets[3]{};
 	for (unsigned i = 0; i < count; ++i) {
 		if (int error = pinExpectedChannelPeer(endpoints[i], supervisor, peers[i])) return error;
-		socklen_t length = sizeof(sockets[i]);
-		if (getsockopt(endpoints[i], SOL_SOCKET, SO_COOKIE, &sockets[i], &length)) return -errno;
-		if (length != sizeof(sockets[i])) return -EPROTO;
+		if (int error = socketCookie(endpoints[i], sockets[i])) return error;
 		for (unsigned j = 0; j < i; ++j)
 			if (sockets[i] == sockets[j])
 				return -EINVAL;

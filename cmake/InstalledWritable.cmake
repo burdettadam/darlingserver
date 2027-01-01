@@ -65,15 +65,21 @@ if(DSERVER_QUALIFY_SUDO_POLICY_DENIAL AND (NOT DSERVER_QUALIFY_SUDO_COMMAND OR
         NOT DSERVER_QUALIFY_SUDO_EXIT OR DSERVER_QUALIFY_SUDO_DENIAL))
     message(FATAL_ERROR "Policy denial requires the isolated sudo exit profile and correct password")
 endif()
-# A cached terminal build must never silently select the stdin fixture.
-if(DSERVER_QUALIFY_SUDO_TERMINAL)
-    message(FATAL_ERROR "This supervisor only supports the fixed sudo -S qualification profile")
-endif()
 if(DSERVER_QUALIFY_SUDO_COMMAND AND DSERVER_QUALIFY_SINGLE_TASK)
     message(FATAL_ERROR "Select only one supervised input profile")
 endif()
+# Select the input transport at build time. Never infer it from the request.
+option(DSERVER_QUALIFY_SUDO_TERMINAL "Use the isolated controlling terminal for the fixed sudo command" OFF)
+if(DSERVER_QUALIFY_SUDO_TERMINAL AND NOT DSERVER_QUALIFY_SUDO_COMMAND)
+    message(FATAL_ERROR "Terminal input requires the isolated sudo command profile")
+endif()
 if(DSERVER_QUALIFY_SINGLE_TASK OR DSERVER_QUALIFY_SUDO_COMMAND)
-    set(fixed_sudo_command "/usr/bin/sudo -k -S -- /usr/bin/id")
+    set(sudo_prefix "/usr/bin/sudo -k -S --")
+    if(DSERVER_QUALIFY_SUDO_TERMINAL)
+        set(sudo_prefix "/usr/bin/sudo -k --")
+        add_compile_definitions(DSERVER_QUALIFY_SUDO_TERMINAL=1)
+    endif()
+    set(fixed_sudo_command "${sudo_prefix} /usr/bin/id")
     if(DSERVER_QUALIFY_SUDO_POLICY_DENIAL)
         string(APPEND fixed_sudo_command " -u")
     endif()
@@ -85,7 +91,7 @@ if(DSERVER_QUALIFY_SINGLE_TASK OR DSERVER_QUALIFY_SUDO_COMMAND)
     if(DSERVER_QUALIFY_SUDO_COMMAND)
         # Derive the one ordinary target from the already fixed command, never
         # from guest requests or a separately cached target override.
-        string(REGEX REPLACE "^/usr/bin/sudo -k -S -- ([^ ]+)( -u)?$" "\\1" DSERVER_SUDO_EXEC_TARGET
+        string(REGEX REPLACE "^${sudo_prefix} ([^ ]+)( -u)?$" "\\1" DSERVER_SUDO_EXEC_TARGET
             "${DSERVER_QUALIFICATION_COMMAND}")
         if(NOT DSERVER_SUDO_EXEC_TARGET STREQUAL "/usr/bin/id")
             message(FATAL_ERROR "The isolated sudo profile requires its fixed ordinary id target")
@@ -94,8 +100,6 @@ if(DSERVER_QUALIFY_SINGLE_TASK OR DSERVER_QUALIFY_SUDO_COMMAND)
             target_compile_definitions(${component} PRIVATE
                 "DSERVER_SUDO_EXEC_TARGET=\"${DSERVER_SUDO_EXEC_TARGET}\"")
         endforeach()
-        target_compile_definitions(dserver_external_supervisor PRIVATE
-            "DSERVER_QUALIFICATION_COMMAND=\"${DSERVER_QUALIFICATION_COMMAND}\"")
         add_compile_definitions(DSERVER_QUALIFY_SUDO_COMMAND=1)
         option(DSERVER_QUALIFY_SUDO_EXIT "Run the isolated fixed command through observed exit" OFF)
         if(DSERVER_QUALIFY_SUDO_EXIT)

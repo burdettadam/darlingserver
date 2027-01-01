@@ -22,6 +22,25 @@ static void forkProtocol(const Protocol::Binding& admit) {
 	check(le64toh(prepare.operation) == (uint64_t{1} << 63));
 	check(!Fork::encode(admit, issuer, operation, Phase::Prepare, prepare));
 	check(!std::memcmp(wire, &prepare, sizeof(wire)));
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    Fork::InheritedParent inherited{{1,43,admit.processIdentity+1,0},operation};
+    Fork::InheritedPrepare nested{};
+    check(!Fork::encodeInheritedPrepare(inherited,43,issuer+1,operation+1,nested));
+    check(!Fork::matchInheritedPrepare(nested,inherited,43,issuer+1,operation+1));
+    auto changed=inherited;
+    changed.birthOperation=operation-1;
+    check(Fork::matchInheritedPrepare(nested,changed,43,issuer+1,operation+1)==-ESTALE);
+    changed=inherited;
+    changed.initial.imageSequence=1;
+    check(Fork::encodeInheritedPrepare(changed,43,issuer+1,operation+1,nested)==-EINVAL);
+    check(Fork::encodeInheritedPrepare(inherited,43,issuer+1,operation,nested)==-EINVAL);
+    check(Fork::encodeInheritedPrepare(inherited,42,issuer+1,operation+1,nested)==-EINVAL);
+    check(!Fork::validPhase(static_cast<Phase>(Fork::inheritedPrepareFormat)));
+    auto replaced=nested;
+    replaced.format=prepare.format;
+    check(Fork::matchInheritedPrepare(replaced,inherited,43,issuer+1,operation+1)==-ESTALE);
+    check(!Fork::matchInheritedPrepare(nested,inherited,43,issuer+1,operation+1));
+#endif
 	constexpr Phase phases[] = {Phase::Prepare, Phase::Prepared, Phase::ParentReady,
 		Phase::Birth, Phase::Bound, Phase::BoundAck, Phase::Install, Phase::Installed, Phase::Finalized, Phase::Cancel};
 	for (auto sent : phases) {

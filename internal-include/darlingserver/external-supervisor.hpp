@@ -89,6 +89,7 @@ public:
     static constexpr int commandExitVerified = 0x4458;
     static constexpr int passwordDenialVerified = 0x4459;
     static constexpr int policyDenialVerified = 0x445a;
+    static constexpr int forkRestorationVerified = 0x445d;
 	struct MemoryLaunch {
 		NativeExecGenerationObserver::CaptureIdentity identity;
 		FD verifiedInitialImage;
@@ -323,6 +324,7 @@ private:
 	std::optional<DetachedStandards> _detached;
 #ifdef DSERVER_QUALIFY_PRIVATE_STREAMS
 	std::array<FD, 3> _streamPeers;
+	FD _sessionMaster;
 	std::optional<NativeStandardSnapshot> _launchStreams;
 #endif
 	bool hasRestrictedStreams() const noexcept {
@@ -504,12 +506,28 @@ public:
         NativeExecGenerationObserver::Generation creator;
         NativeExecGenerationObserver::ForkMemoryPair memory;
         FD initial, replacement;
+#if defined(DSERVER_QUALIFY_SUDO_TERMINAL) && defined(DSERVER_OBSERVED_APPARMOR) && defined(__x86_64__) && defined(SECCOMP_IOCTL_NOTIF_ID_VALID)
+        FD commandFollower, terminalReservation;
+        std::array<int,3> terminalSlots{-1,-1,-1};
+        SupervisorStandardProtocol::Binding terminalParent{};
+        int followerFlags=-1;
+#endif
         uint64_t issuer = 0, operation = 0, childIdentity = 0;
     };
     uint64_t _lastForkOperation = 0;
+    template<class Frame, class Encode, class Receive, class Current, class Held, class CheckInstalled>
+    int completeForkCheckin(NativeExecGenerationObserver& observer, InstalledFork& output,
+        uint64_t parentIdentity, const NativeWorkContext& budget, Frame& response, Encode encode,
+        Receive receive, Current current, Held pairHeld, CheckInstalled checkInstalled);
+    int runInstalledCommand(NativeExecGenerationObserver& command, InstalledFork& installed,
+        IssuedStandards& creatorAuthority, ChildReplacementScope& scope, const NativeWorkContext& budget);
     int holdInstalledFork(NativeExecGenerationObserver& observer, const SupervisorStandardProtocol::Binding& admit,
         IssuedStandards& authority,
-        InstalledFork& output, const NativeWorkContext& context);
+        InstalledFork& output, const NativeWorkContext& context
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        , NativeExecGenerationObserver::TerminalSnapshot* prompt=nullptr
+#endif
+        );
 	int holdRepairForCompletion(NativeExecGenerationObserver& observer,
 		const SupervisorStandardProtocol::Binding& admit, IssuedStandards& authority,
 		NativeExecGenerationObserver::Generation& completion, const NativeWorkContext& context = {});

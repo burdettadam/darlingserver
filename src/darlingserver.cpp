@@ -78,6 +78,7 @@
 #endif
 #include <darlingserver/supervisor-record.hpp>
 #include <darlingserver/startup-birth-report.hpp>
+#include <darlingserver/startup-wait.hpp>
 #include <darlingserver/native-inherited-fds.hpp>
 #include <darlingserver/legacy-lower-projection.hpp>
 #include <darlingserver/system-config.hpp>
@@ -1927,6 +1928,9 @@ int main(int argc, char** argv) {
 			fprintf(stderr, "Warning: failed to tie launchd to the server's life: %s\n", strerror(errno));
 		}
 
+#if defined(DSERVER_QUALIFY_SUDO_TERMINAL) && defined(DSERVER_OBSERVED_APPARMOR)
+        if (DarlingServer::StartupWait::prepare()) _exit(EX_OSERR);
+#endif
 		// tell the parent that our namespace is set up
 		if (!sendReadyByte(childWaitFDs[0])) {
 			exit(1);
@@ -1944,6 +1948,9 @@ int main(int argc, char** argv) {
 			fprintf(stderr, "darlingserver did not start; not starting launchd\n");
 			exit(1);
 		}
+#if defined(DSERVER_QUALIFY_SUDO_TERMINAL) && defined(DSERVER_OBSERVED_APPARMOR)
+        if (DarlingServer::StartupWait::release()) _exit(EX_OSERR);
+#endif
 		close(childWaitFDs[0]);
 
 		// Without a PID namespace, daemons that detach from their parents would be adopted by the host's

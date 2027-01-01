@@ -21,6 +21,7 @@
 #include <darlingserver/fork-reservation.hpp>
 #include <darlingserver/native-pidfd.hpp>
 #include <sys/stat.h>
+#include <darlingserver/startup-filesystem.hpp>
 
 using namespace DarlingServer::Filesystem;
 
@@ -91,6 +92,12 @@ struct DarlingServer::Process::SupervisedForkPrepareWork {
 	dtape_task_t* task = nullptr;
 	BlockingWorkProvenance provenance;
 	FD reservationClient, initial, replacement;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    std::optional<std::weak_ptr<const SupervisedForkOrigin>> monitorOrigin;
+#endif
+    std::optional<std::array<FD, 2>> receiver;
+    bool confirmRestoration = false;
+    std::shared_ptr<SupervisedForkReplyReceipt> restoration;
 	uint64_t operation = 0;
 	int error = -EIO;
 	bool staged = false, published = false;
@@ -108,6 +115,30 @@ struct DarlingServer::Process::SupervisedForkPrepareWork {
 		if (!capture || !capture->standardPlanEscrowEnabled() || !image || !lifetime ||
 			!image->matches(provenance.processIdentity, provenance.imageSequence)) return -EOPNOTSUPP;
 		if (dtape_task_allows_external_observers(task)) return -EPERM;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        // An inherited monitor has no exec generation. Recheck its installed
+        // origin under the existing owner locks on both sides of native work.
+        if (monitorOrigin) {
+            auto origin = monitorOrigin->lock();
+            if (!origin || origin != process->_supervisedForkOrigin ||
+                    !origin->finalization || !origin->finalization->completedBy(origin->issuer, origin->operation) ||
+                    origin->childIdentity != provenance.processIdentity ||
+                    origin->operation != process->_ordinaryForkOperation ||
+                    process->_forkCheckinState != ForkCheckinState::Complete ||
+                    process->_execImageSequence || process->_lastExecAttempt ||
+                    origin->childLifetime.lock() != lifetime) return -ESTALE;
+            auto creator = origin->parent.lock();
+            if (!creator || creator == process || process->_parentProcess.lock() != creator) return -ESTALE;
+            // Never wait for a third owner with process and thread locks held.
+            std::shared_lock creatorLock(creator->_rwlock, std::try_to_lock);
+            if (!creatorLock.owns_lock()) return -EAGAIN;
+            if (!creator->_imageMemory || origin->parentImage.lock() != creator->_imageMemory ||
+                    !creator->_replacementImageMemoryCapture ||
+                    origin->parentCapture.lock() != creator->_replacementImageMemoryCapture ||
+                    !creator->_execPidfd || origin->parentLifetime.lock() != creator->_execPidfd)
+                return -ESTALE;
+        }
+#endif
 		if (!compareSnapshot) return 0;
 		if (!snapshot || !snapshot->parentTask || snapshot->parentTask.get() != task ||
 			snapshot->parentProcess != process || !snapshot->filesystem ||
@@ -177,8 +208,11 @@ struct DarlingServer::Process::SupervisedForkPrepareWork {
 };
 
 int DarlingServer::Process::_prepareSupervisedFork(const std::shared_ptr<Thread>& thread,
-	uint64_t& operation, FD& reservationClient) {
+	uint64_t& operation, FD& reservationClient, std::array<int, 3>* terminalSlots) {
 	if (!thread || reservationClient.fd() >= 0) return -EINVAL;
+#ifndef DSERVER_QUALIFY_SUDO_TERMINAL
+	if (terminalSlots) return -EOPNOTSUPP;
+#endif
 	auto work = std::make_shared<SupervisedForkPrepareWork>();
 	work->process = shared_from_this();
 	work->thread = thread;
@@ -191,6 +225,10 @@ int DarlingServer::Process::_prepareSupervisedFork(const std::shared_ptr<Thread>
 		work->image = _imageMemory;
 		work->capture = _replacementImageMemoryCapture;
 		work->lifetime = _execPidfd;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        if (!_execImageSequence && _supervisedForkOrigin && _supervisedForkOrigin->commandFollowerSlot >= 3)
+            work->monitorOrigin = _supervisedForkOrigin;
+#endif
 		work->task = _dtapeTask;
 		options.cancellationDomain = _blockingImageDomain;
 		options.provenance = {eternalID(), thread->eternalID(), _execImageSequence, _lastExecAttempt,
@@ -230,8 +268,22 @@ int DarlingServer::Process::_prepareSupervisedFork(const std::shared_ptr<Thread>
 		const dtape_credentials_t expected{uid, uid, uid, gid, gid, gid};
 		const bool invokingIdentity = StartupComposefsSelection::validInvokingIds(uid, gid) &&
 			work->snapshot->tainted == false && dtape_credentials_equal(&work->snapshot->values.ids, &expected);
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        std::shared_ptr<const SupervisedForkFinalization> monitorBirth;
+        if (work->monitorOrigin) {
+            auto origin = work->monitorOrigin->lock();
+            if (!origin || !origin->finalization || !origin->finalization->completedBy(origin->issuer, origin->operation)) {
+                work->error = -ESTALE;
+                return;
+            }
+            monitorBirth = origin->finalization;
+        }
+#endif
 		auto result = work->capture->prepareSupervisedFork(context, work->provenance.threadIdentity,
 			work->operation, work->image, work->lifetime->fd(), invokingIdentity,
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+            monitorBirth,
+#endif
 			work->initial, work->replacement, work->lease);
 		work->error = Process::_nativeWorkStatus(result, cancellation.retirementRequested() ? -ESRCH : 0);
 	});
@@ -257,6 +309,10 @@ int DarlingServer::Process::_prepareSupervisedFork(const std::shared_ptr<Thread>
 			found->second.parentImage != work->image || found->second.parentLifetime != work->lifetime ||
 			found->second.initial || found->second.replacement)
 			return -ESTALE;
+		// The RPC shape must match the supervisor's independently selected profile.
+		// Reject before publication so staged cleanup still owns both channels.
+		if (int error = work->lease->preparedTerminals(work->provenance.threadIdentity,
+				work->operation, work->image, terminalSlots)) return error;
 		found->second.initial = std::move(initial);
 		found->second.replacement = std::move(replacement);
 		found->second.lease = work->lease;
@@ -267,14 +323,21 @@ int DarlingServer::Process::_prepareSupervisedFork(const std::shared_ptr<Thread>
 	return 0;
 }
 
-int DarlingServer::Process::_supervisedForkParentReady(const std::shared_ptr<Thread>& thread, uint64_t operation,
-		std::shared_ptr<SupervisedForkLease>& replyLease) {
+int DarlingServer::Process::_supervisedForkParentStep(const std::shared_ptr<Thread>& thread, uint64_t operation,
+		std::shared_ptr<SupervisedForkLease>& replyLease, std::optional<std::array<FD, 2>> receiver,
+        struct ucred* sender, std::shared_ptr<SupervisedForkReplyReceipt>* restoration) {
+    if (bool(receiver) != bool(sender) || (restoration && (receiver || *restoration))) return -EINVAL;
+#ifndef DSERVER_QUALIFY_SUDO_TERMINAL
+    if (receiver || restoration) return -EOPNOTSUPP;
+#endif
 	if (replyLease) return -EINVAL;
 	if (!thread || !(operation & (uint64_t{1} << 63))) return -EINVAL;
 	auto work = std::make_shared<SupervisedForkPrepareWork>();
 	work->process = shared_from_this();
 	work->thread = thread;
 	work->operation = operation;
+    work->receiver = std::move(receiver);
+    work->confirmRestoration = restoration != nullptr;
 	BlockingWorkOptions options;
 	{
 		std::shared_lock lock(_rwlock, std::defer_lock);
@@ -291,6 +354,10 @@ int DarlingServer::Process::_supervisedForkParentReady(const std::shared_ptr<Thr
 		work->lifetime = selected.parentLifetime;
 		work->reservation = selected.reservation;
 		work->lease = selected.lease;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        if (!_execImageSequence && _supervisedForkOrigin && _supervisedForkOrigin->commandFollowerSlot >= 3)
+            work->monitorOrigin = _supervisedForkOrigin;
+#endif
 		work->task = _dtapeTask;
 		work->provenance = selected.parentWork;
 		work->staged = true;
@@ -302,6 +369,22 @@ int DarlingServer::Process::_supervisedForkParentReady(const std::shared_ptr<Thr
 		if (cancellation.retirementRequested()) { work->error = -ESRCH; return; }
 		NativeWorkContext context([cancellation] { return cancellation.retirementRequested(); });
 		context = context.withDeadline(NativeWorkContext::Clock::now() + std::chrono::seconds(15));
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        if (work->confirmRestoration) {
+            auto result = work->capture->confirmParentRestoration(context, work->provenance.threadIdentity,
+                work->operation, work->image, work->lifetime->fd(), work->lease, work->restoration);
+            work->error = Process::_nativeWorkStatus(result, cancellation.retirementRequested() ? -ESRCH : 0);
+            return;
+        }
+        if (work->receiver) {
+            auto& endpoints = *work->receiver;
+            auto result = work->capture->relayParentReceiver(context, work->provenance.threadIdentity,
+                work->operation, work->image, work->lifetime->fd(),
+                std::move(endpoints[0]), std::move(endpoints[1]));
+            work->error = Process::_nativeWorkStatus(result, cancellation.retirementRequested() ? -ESRCH : 0);
+            return;
+        }
+#endif
 		FD child;
 		auto observed = work->capture->observeSupervisedFork(context, work->provenance.threadIdentity,
 			work->operation, work->image, work->lifetime->fd(), child);
@@ -341,10 +424,127 @@ int DarlingServer::Process::_supervisedForkParentReady(const std::shared_ptr<Thr
 		std::lock(lock, threadLock);
 		if (completion.retirementRequested()) return -ESRCH;
 		if (int error = work->readyStatusLocked()) return error;
+        if (restoration) {
+            if (!work->restoration) return -ESTALE;
+            *restoration = std::move(work->restoration);
+        }
+        // The supervisor identity comes from the retained channel, never the client.
+        if (sender) {
+            if (work->capture->_supervisor.pid <= 0) return -ESTALE;
+            *sender = work->capture->_supervisor;
+        }
 		replyLease = work->lease;
 		work->published = true;
 	}
 	return 0;
+}
+
+int DarlingServer::Process::_receiveForkCommandTerminal(const std::shared_ptr<Thread>& thread,
+        uint64_t operation,FD& output) {
+#ifndef DSERVER_QUALIFY_SUDO_TERMINAL
+    return -EOPNOTSUPP;
+#else
+    if (!thread || output || !(operation & SupervisorForkProtocol::selectedOperation)) return -EINVAL;
+    Filesystem::ProcessOperation selection;
+    if (int error=_selectReadonlyFilesystem(thread,nullptr,selection,true)) return error;
+    std::shared_ptr<const SupervisedForkOrigin> origin;
+    {
+        std::shared_lock lock(_rwlock);
+        origin=_supervisedForkOrigin;
+    }
+    if (!origin || origin->operation!=operation || origin->commandFollowerSlot<3) return -ESTALE;
+    auto parent=origin->parent.lock();
+    auto parentImage=origin->parentImage.lock();
+    auto parentCapture=origin->parentCapture.lock();
+    auto parentLifetime=origin->parentLifetime.lock();
+    auto childLifetime=origin->childLifetime.lock();
+    if (!parent || parent.get()==this || !parentImage || !parentCapture || !parentLifetime || !childLifetime)
+        return -ESTALE;
+    std::shared_ptr<ReplacementImageMemoryCapture> capture;
+    std::shared_ptr<const RetainedImageMemory> image;
+    StartupFilesystemIdentity::Pin command;
+    auto status=[&]() -> int {
+        if (_supervisedForkOrigin!=origin || !origin->finalization || !origin->finalization->committed() ||
+                origin->childIdentity!=eternalID() || _ordinaryForkOperation!=operation ||
+                _forkCheckinState!=ForkCheckinState::Complete || _execImageSequence || _lastExecAttempt ||
+                !thread->_registeredWithProcess || thread->id()!=id() || thread->process().get()!=this ||
+                _parentProcess.lock()!=parent || _execPidfd!=childLifetime ||
+                _replacementImageMemoryCapture!=capture || _imageMemory!=image ||
+                !image || !image->matches(eternalID(),0) ||
+                parent->_imageMemory!=parentImage || parent->_replacementImageMemoryCapture!=parentCapture ||
+                parent->_execPidfd!=parentLifetime || !_dtapeTask || dtape_task_allows_external_observers(_dtapeTask))
+            return -ESTALE;
+        if (int error=_readonlyFilesystemPublicationStatusLocked(selection)) return error;
+        if (!selection.session || !selection.session->startupIdentity || !selection.credentials.realUid ||
+                selection.credentials.realUid!=getuid() || selection.credentials.effectiveUid!=0)
+            return -EPERM;
+        if (!capture || !capture->holdsCompletion()) return -ESTALE;
+        if (!dtape_task_try_lock_credentials(_dtapeTask)) return -EAGAIN;
+        dtape_credentials_t ids{};
+        dtape_fork_credentials_t current{};
+        bool tainted=false;
+        std::array<uint32_t,DSERVER_GROUPS_MAX> groups{};
+        size_t count=0;
+        const bool projected=copyCredentialProjectionLocked(_dtapeTask,_groups,ids,
+            groups.data(),groups.size(),count);
+        dtape_task_copy_fork_credentials_locked(_dtapeTask,&current,&tainted);
+        dtape_task_unlock_credentials(_dtapeTask);
+        const auto& selected=selection.credentials;
+        if (!projected || !tainted || ids.real_uid!=selected.realUid ||
+                ids.effective_uid!=selected.effectiveUid || ids.real_gid!=selected.realGid ||
+                ids.effective_gid!=selected.effectiveGid || count!=selected.supplementaryGroups.size() ||
+                !std::equal(groups.begin(),groups.begin()+count,selected.supplementaryGroups.begin()))
+            return -ESTALE;
+        const auto& session=*selection.session->startupIdentity;
+        std::lock_guard terminalLock(session.terminalLock);
+        return command && session.command==command ? 0 : -ESTALE;
+    };
+    BlockingWorkOptions options;
+    {
+        std::shared_lock lock(_rwlock,std::defer_lock),parentLock(parent->_rwlock,std::defer_lock);
+        std::shared_lock threadLock(thread->_rwlock,std::defer_lock);
+        std::lock(lock,parentLock,threadLock);
+        capture=_replacementImageMemoryCapture;
+        image=_imageMemory;
+        if (!selection.session || !selection.session->startupIdentity) return -ESTALE;
+        {
+            const auto& session=*selection.session->startupIdentity;
+            std::lock_guard terminalLock(session.terminalLock);
+            command=session.command;
+        }
+        if (int error=status()) return error;
+        options.cancellationDomain=_blockingImageDomain;
+        options.provenance={eternalID(),thread->eternalID(),_execImageSequence,_lastExecAttempt,
+            0,BlockingWorkPhase::ImageOperation,BlockingWorkKind::CaptureMemory};
+    }
+    struct Result { int error=-EIO;FD descriptor; };
+    auto result=std::make_shared<Result>();
+    auto submission=Thread::submitBlocking(std::move(options),[=](const BlockingCancellation& cancellation) {
+        if (cancellation.retirementRequested()) { result->error=-ESRCH;return; }
+        NativeWorkContext context([cancellation] { return cancellation.retirementRequested(); });
+        auto outcome=capture->receiveInstalledCommandTerminal(context,origin->terminalParent,origin->issuer,
+            operation,origin->childIdentity,origin->commandFollowerSlot,image,childLifetime->fd(),
+            command->first.fd(),origin->finalization,result->descriptor);
+        result->error=Process::_nativeWorkStatus(outcome,cancellation.retirementRequested()?-ESRCH:0);
+    });
+    if (!submission.completed()) return submission.admission()==BlockingWorkAdmission::Busy ? -EAGAIN :
+        submission.admission()==BlockingWorkAdmission::Exhausted ? -EOVERFLOW : -ESRCH;
+    auto completion=std::move(submission).completion();
+    if (result->error) return result->error;
+    {
+        std::shared_lock lock(_rwlock,std::defer_lock),parentLock(parent->_rwlock,std::defer_lock);
+        std::shared_lock threadLock(thread->_rwlock,std::defer_lock);
+        std::lock(lock,parentLock,threadLock);
+        if (completion.retirementRequested()) return -ESRCH;
+        if (int error=status()) return error;
+        if (!result->descriptor || !origin->finalization->completedBy(origin->issuer, operation)) return -ESTALE;
+        uint64_t unset = 0;
+        if (!capture->_confirmedTerminalBirth.compare_exchange_strong(unset, operation,
+                std::memory_order_release, std::memory_order_relaxed)) return -EALREADY;
+        output=std::move(result->descriptor);
+    }
+    return 0;
+#endif
 }
 
 int DarlingServer::Process::_cancelSelectedForkChannels(uint64_t issuer, uint64_t operation) {
@@ -574,6 +774,8 @@ int DarlingServer::Process::_prepareForkChannels(const PendingRegistration& pend
 	if (int error = processLifetimeStatus(lifetime->fd())) return error;
 
 	std::shared_ptr<ReplacementImageMemoryCapture> supervisor;
+	const auto record = _selectedForkRecord;
+	const bool supervised = record && record->supervised;
 	auto current = [&]() -> int {
 		std::shared_lock lock(parent->_rwlock);
 		if (int error = parent->_filesystemAdmissionStatusLocked()) return error;
@@ -585,12 +787,23 @@ int DarlingServer::Process::_prepareForkChannels(const PendingRegistration& pend
 		if (parent->_memoryMode != snapshot->memoryMode ||
 			parent->_replacementImageMemoryCapture->_mode != snapshot->memoryMode) return -ESTALE;
 		if (supervisor && supervisor != parent->_replacementImageMemoryCapture) return -ESTALE;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        if (supervised && record->lease && record->lease->inheritedMonitor()) {
+            const auto& origin = parent->_supervisedForkOrigin;
+            if (!origin || !origin->finalization || !origin->finalization->completedBy(origin->issuer, origin->operation) ||
+                    parent->_execImageSequence || parent->_lastExecAttempt ||
+                    parent->_forkCheckinState != ForkCheckinState::Complete ||
+                    origin->childIdentity != parent->eternalID() || origin->operation != parent->_ordinaryForkOperation ||
+                    origin->childLifetime.lock() != parent->_execPidfd || record->parentLifetime != parent->_execPidfd ||
+                    record->parentImage != parent->_imageMemory ||
+                    !record->lease->matchesMonitor(origin->finalization, parent->_imageMemory) ||
+                    dtape_task_allows_external_observers(parent->_dtapeTask)) return -ESTALE;
+        }
+#endif
 		supervisor = parent->_replacementImageMemoryCapture;
 		return 0;
 	};
 	if (int error = current()) return error;
-	const auto record = _selectedForkRecord;
-	const bool supervised = record && record->supervised;
 	if (supervised) {
 		if (record->parentSnapshot != snapshot || record->parentCapture != supervisor ||
 			!record->lease || !record->lease->active() || !record->verifiedChild) return -ESTALE;
@@ -690,6 +903,13 @@ int DarlingServer::Process::_completeSupervisedForkInstallation(const std::share
     auto origin = std::make_shared<SupervisedForkOrigin>();
     origin->finalization = record->lease->finalization();
     origin->childIdentity = eternalID();
+    origin->issuer = record->issuer;
+    origin->operation = record->operation;
+    origin->parent = parent;
+    origin->parentImage = record->parentImage;
+    origin->parentCapture = record->parentCapture;
+    origin->parentLifetime = record->parentLifetime;
+
 	auto statusLocked = [&]() -> int {
 		if (int error = _supervisedForkRecordStatusLocked(record, true)) return error;
 		if (!_filesystemThreadMatchesLocked(thread, thread->eternalID()) || !thread->_registeredWithProcess ||
@@ -751,6 +971,12 @@ int DarlingServer::Process::_completeSupervisedForkInstallation(const std::share
 			_parentProcess.lock() != parent || !_ordinaryForkOperation ||
 			parent->_forkWaitGeneration != _forkParentWaitGeneration || !parent->_ordinaryForks) return -ESTALE;
 		if (int error = parent->_ordinaryForks->complete(operation, nsid())) return error;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        const int plan=record->lease->installedCommandTerminal(record->issuer,record->operation,
+            record->parentImage,origin->terminalParent,origin->commandFollowerSlot);
+        if (plan && plan!=-EOPNOTSUPP) return plan;
+#endif
+        origin->childLifetime = _execPidfd;
 		_supervisedForkOrigin = std::move(origin);
 		replyLease = record->lease;
 		retiredChannels = std::move(_selectedPreparedChannels);

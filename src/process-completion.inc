@@ -126,6 +126,10 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 				// callback domains sealed when the transaction unwinds.
 				if (int error = confirm()) return error;
 				transaction.finishPublication();
+                if (selected && repair && attempt==1 && _terminalOwner==eternalID() && _terminalPin &&
+                    retiredSelected && retiredSelected->credentialPlan &&
+                    retiredSelected->credentialPlan->policy==dtape_exec_credential_policy_trusted_set_id)
+                    _terminalImage=_imageMemory;
 				return 0;
 			};
 			if (repair) {

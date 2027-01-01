@@ -1,3 +1,5 @@
+#include <termios.h>
+#include <sys/ioctl.h>
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <darlingserver/external-supervisor.hpp>
 #ifdef DSERVER_OBSERVED_APPARMOR
@@ -1107,6 +1109,9 @@ int ExternalSupervisor::LaunchAuthority::bindReported(pid_t& launcher, pid_t& ch
 	if (!error && record.memory->birthSession)
 		error = (*observer)->matchStartupFork(pins.launcherPin.fd(), pins.launcher,
 			pins.childPin.fd(), pins.child);
+#if defined(DSERVER_QUALIFY_SUDO_TERMINAL) && defined(DSERVER_OBSERVED_APPARMOR)
+    if (!error && record.memory->birthSession) error=(*observer)->captureInitWait();
+#endif
 	if (!error) error = serviceStatus(budget.checkpoint());
 	if (error) return error;
 	launcher = pins.launcher;
@@ -1351,8 +1356,15 @@ int ExternalSupervisor::releaseObservedChild(const NativeWorkContext& context) {
 	})) return error;
 	uint8_t marker = 0;
 #ifdef DSERVER_QUALIFY_PRIVATE_STREAMS
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
 	if (int error = awaitInput(socket, budget, [&] {
-		return receiveSupervisorPacket3(socket, _launcher, &marker, 1, 3, _streamPeers);
+		FD unused; return receiveSupervisorPacket(socket,_launcher,&marker,1,1,_sessionMaster,unused);
+    })) return error;
+    if (marker!='T' || !_sessionMaster) return -EPROTO;
+    if (int error = live()) return error;
+#endif
+    if (int error = awaitInput(socket, budget, [&] {
+        return receiveSupervisorPacket3(socket, _launcher, &marker, 1, 3, _streamPeers);
 	})) return error;
 	if (marker != 'P') return -EPROTO;
 	if (int error = live()) return error;
@@ -2020,13 +2032,131 @@ int ExternalSupervisor::checkLauncher(ExecNativeObservers::Detail::LauncherThrea
 	return 0;
 }
 
+template<class Frame, class Encode, class Receive, class Current, class Held, class CheckInstalled>
+int ExternalSupervisor::completeForkCheckin(NativeExecGenerationObserver& observer, InstalledFork& output,
+        uint64_t parentIdentity, const NativeWorkContext& budget, Frame& response, Encode encode,
+        Receive receive, Current current, Held pairHeld, CheckInstalled checkInstalled) {
+    using Wire = SupervisorForkProtocol;
+    const int channel = _replacement.fd();
+    if (int error = serviceStatus(observer.resumeForkChildForCheckin(budget, output.creator,
+            _initialLoader.fd(), output.memory))) return error;
+    if (int error = encode(Wire::Phase::BoundAck, response)) return error;
+    if (int error = sendReply(channel, budget, current, [&] {
+        return sendSupervisorPacket(channel, &response, sizeof(response));
+    })) return error;
+
+    SupervisorMemoryProtocol::Pair capture{};
+    FD first, second;
+    if (int error = awaitInput(output.initial.fd(), budget, [&] {
+        return receiveSupervisorPacket(output.initial.fd(), _launcher, &capture, sizeof(capture), 0, first, second);
+    }, _childScope ? -1 : channel)) return error;
+    if (capture.format != 5 || capture.access != 3 || !observer._offspring ||
+            !capture.image.initialFor(observer._offspring->pid) ||
+            capture.image.processIdentity == parentIdentity ||
+            (_childScope && _childScope->identity && capture.image.processIdentity == *_childScope->identity))
+        return -ESTALE;
+    output.childIdentity = capture.image.processIdentity;
+    if (int error = serviceStatus(observer.holdForkChildForCapture(budget, output.creator,
+            _initialLoader.fd(), output.memory))) return error;
+    if (int error = current()) return error;
+    if (int error = serviceStatus(observer.exportForkMemoryPair(budget, output.creator, _initialLoader.fd(),
+            output.memory, [&](int writer, int reader) {
+        const int descriptors[]{writer, reader};
+        return sendReply(output.initial.fd(), budget, pairHeld, [&] {
+            return sendSupervisorPacket(output.initial.fd(), &capture, sizeof(capture), descriptors, 2);
+        });
+    }))) return error;
+    output.initial = {}; // The inherited capture channel is one-shot.
+    // Installation is acknowledged by the registered child's handler, after
+    // its existing reservation has completed. Neither task runs at this point.
+    if (int error = receive(Wire::Phase::Install)) return error;
+    auto installedHeld = [&]() -> int {
+        if (int error = current()) return error;
+        if (int error = observer.validateExportedFork(output.creator, output.memory)) return error;
+#ifdef DSERVER_OBSERVED_APPARMOR
+        if (int error = ObservedAppArmor::checkRole(observer._offspring->pid, ObservedAppArmor::runtimeLabel))
+            return error;
+#endif
+        if (int error = checkInstalled()) return error;
+        return observer.validateExportedFork(output.creator, output.memory);
+    };
+    if (int error = encode(Wire::Phase::Installed, response)) return error;
+    if (int error = sendReply(channel, budget, installedHeld, [&] {
+        return sendSupervisorPacket(channel, &response, sizeof(response));
+    })) return error;
+    // Successful installation alone cannot release either task. Both checked
+    // server owners must have delivered their actual fork replies.
+    if (int error = receive(Wire::Phase::Finalized)) return error;
+    if (int error = installedHeld()) return error;
+    if (int error = serviceStatus(budget.checkpoint())) return error;
+    return 0;
+}
+
 int ExternalSupervisor::holdInstalledFork(NativeExecGenerationObserver& observer,
-        const Protocol::Binding& admit, IssuedStandards& authority, InstalledFork& result, const NativeWorkContext& context) try {
+        const Protocol::Binding& admit, IssuedStandards& authority, InstalledFork& result, const NativeWorkContext& context
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        , NativeExecGenerationObserver::TerminalSnapshot* prompt
+#endif
+        ) try {
     using Wire = SupervisorForkProtocol;
     if (!observer.ownerThread()) return -EPERM;
     if (result.operation || result.initial.fd() >= 0 || result.replacement.fd() >= 0) return -EBUSY;
     InstalledFork output;
     auto refuse = [&](int error) {
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        if(error==-ESRCH && _streamPeers[2]) {
+            error=[&]() -> int {
+                char bytes[256]{};
+                    const ssize_t n=read(_streamPeers[2].fd(),bytes,sizeof(bytes));
+                    if(n<=0) return (-ENOMSG);
+                    std::string_view msg(bytes,n);
+                    if(msg.find("sudo: unable to allocate pty")!=msg.npos) {
+                        if(msg.find("Stale")!=msg.npos) return -110;
+                        if(msg.find("Input/output error")!=msg.npos) return -111;
+                        if(msg.find("Bad file descriptor")!=msg.npos) return -112;
+                        return -ENOSR;
+                    }
+                    if(msg.find("sudo: 1 incorrect password attempt")!=msg.npos) return (-EACCES);
+                    if(msg.find("pam_open_session")!=msg.npos) return (-ENOLINK);
+                    if(msg.find("unable to create sockets")!=msg.npos) {
+                        if(msg.find("Bad file descriptor")!=msg.npos) return -91;
+                        if(msg.find("Operation not supported")!=msg.npos) return -92;
+                        if(msg.find("Permission denied")!=msg.npos) return -93;
+                        if(msg.find("Operation not permitted")!=msg.npos) return -94;
+                        if(msg.find("Invalid argument")!=msg.npos) return -95;
+                        if(msg.find("Too many open files")!=msg.npos) return -96;
+                        if(msg.find("Socket type not supported")!=msg.npos) return -97;
+                        if(msg.find("Protocol not supported")!=msg.npos) return -98;
+                        if(msg.find("Bad address")!=msg.npos) return -99;
+                        if(msg.find("Inappropriate ioctl")!=msg.npos) return -100;
+                        if(msg.find("Resource temporarily unavailable")!=msg.npos) return -101;
+                        if(msg.find("No such file")!=msg.npos) return -102;
+                        if(msg.find("Input/output error")!=msg.npos) return -103;
+                        if(msg.find("Not a directory")!=msg.npos) return -104;
+                        if(msg.find("Message too long")!=msg.npos) return -105;
+                        return -90;
+                    }
+                    if(msg.find("unable to create pipe")!=msg.npos) return -91;
+                    if(msg.find("sudo: dup")!=msg.npos) return -92;
+                    if(msg.find("unable to fork")!=msg.npos) return -93;
+                    if(msg.find("failed session initialization")!=msg.npos) return -94;
+                    if(msg.find("unable to set handler")!=msg.npos) return -95;
+                    if(msg.find("unable to add event")!=msg.npos) return -96;
+                    if(msg.find("unable to allocate memory")!=msg.npos) return -97;
+                    if(msg.find("unable to execute")!=msg.npos) return -98;
+                    if(msg.find("unable to set")!=msg.npos) return -99;
+                    if(msg.find("unable to open")!=msg.npos) return -100;
+                    if(msg.find("unable to get")!=msg.npos) return -101;
+                    if(msg.find("unable to change")!=msg.npos) return -102;
+                    if(msg.find("unable to stat")!=msg.npos) return -103;
+                    if(msg.find("unable to close")!=msg.npos) return -104;
+                    if(msg.find("unable to write")!=msg.npos) return -105;
+                    if(msg.find("sudo: ")==0) return -117;
+                    return (-ETIME);
+            }();
+        }
+
+#endif
         observer.beginRetirement();
         return retire(error);
     };
@@ -2076,13 +2206,50 @@ int ExternalSupervisor::holdInstalledFork(NativeExecGenerationObserver& observer
     if (int error = serviceStatus(observer.hold(budget, resumed, _initialLoader.fd(), output.creator)))
         return refuse(error);
     if (int error = heldCreator()) return refuse(error);
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    NativeExecGenerationObserver::TerminalSnapshot pins;
+    struct stat user{},master{};
+    {
+        if (!_sessionMaster) return refuse(-EBADF);
+        FD peer(ioctl(_sessionMaster.fd(),TIOCGPTPEER,O_RDWR|O_NOCTTY|O_CLOEXEC));
+        if (!peer || fstat(peer.fd(),&user) || fstat(_sessionMaster.fd(),&master)) return refuse(-EBADF);
+        if (!S_ISCHR(user.st_mode) || !S_ISCHR(master.st_mode) || user.st_dev!=master.st_dev ||
+            user.st_uid!=_launcher.uid || (user.st_mode&0777)!=0600) return refuse(-ESTALE);
+        if (!prompt) return refuse(-ESTALE);
+        if (int error=observer.terminalSlots(output.creator,memoryBinding(),
+                NativeStandardInspection::remoteFlags,user,nullptr,&master,&pins)) return refuse(error);
+        if (int error=pins.verifyReopenedUser(*prompt)) return refuse(error);
+        *prompt = {}; // The independent session peer owns restoration checks.
+        if (int error=heldCreator()) return refuse(error);
+        NativeExecGenerationObserver::TerminalSnapshot currentPins;
+        if (int error=observer.terminalSlots(output.creator,memoryBinding(),
+                NativeStandardInspection::remoteFlags,user,nullptr,&master,&currentPins)) return refuse(error);
+        if (int error=pins.compare(currentPins)) return refuse(error);
+        if (int error=heldCreator()) return refuse(error);
+    }
+#if defined(DSERVER_QUALIFY_SUDO_TERMINAL) && defined(DSERVER_OBSERVED_APPARMOR)
+    if (!observer._forkListener) return refuse(-ENODATA);
+#else
+    return refuse(-EOPNOTSUPP);
+#endif
+
+#endif
     std::array<FD, 2> local, remote;
     if (int error = createSupervisorChannels(local, remote)) return refuse(error);
     Wire::Frame response{};
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    Wire::RestorationPrepared prepared{};
+    if (int error = Wire::encodeTerminals(admit, issuer, operation, pins.numbers, prepared)) return refuse(error);
+#else
     if (int error = Wire::encode(admit, issuer, operation, Wire::Phase::Prepared, response)) return refuse(error);
+#endif
     const int channels[]{remote[0].fd(), remote[1].fd()};
     if (int error = sendReply(channel, budget, heldCreator, [&] {
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        return sendSupervisorPacket(channel, &prepared, sizeof(prepared), channels, 2);
+#else
         return sendSupervisorPacket(channel, &response, sizeof(response), channels, 2);
+#endif
     })) return refuse(error);
     output.initial = std::move(local[0]);
     output.replacement = std::move(local[1]);
@@ -2091,20 +2258,12 @@ int ExternalSupervisor::holdInstalledFork(NativeExecGenerationObserver& observer
         return refuse(error);
     if (int error = serviceStatus(observer.acquireForkMemoryPair(budget, output.creator,
             _initialLoader.fd(), output.memory))) return refuse(error);
-    if (int error = serviceStatus(observer.resumeForkCreator(budget, output.creator,
-            _initialLoader.fd(), output.memory))) return refuse(error);
-
-    auto receive = [&](Wire::Phase phase) -> int {
-        FD first, second;
-        if (int error = current()) return error;
-        if (int error = awaitInput(channel, budget, [&] {
-            return receiveSupervisorPacket(channel, _launcher, &request, sizeof(request), 0, first, second);
-        })) return error;
-        return Wire::match(request, admit, issuer, operation, phase);
-    };
-    if (int error = receive(Wire::Phase::ParentReady)) return refuse(error);
-    if (int error = serviceStatus(observer.holdForkCreatorReady(budget, output.creator,
-            _initialLoader.fd(), output.memory))) return refuse(error);
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    struct stat terminal{};
+    if (!_sessionMaster || fstat(_sessionMaster.fd(),&terminal)) return refuse(-EBADF);
+    if (int error=observer.verifyTerminalVacancy(output.creator,memoryBinding(),
+            NativeStandardInspection::remoteFlags,terminal,output.memory)) return refuse(error);
+#endif
     auto pairHeld = [&]() -> int {
         if (int error = current()) return error;
         if (int error = observer.validateForkMemoryPair(output.creator, output.memory)) return error;
@@ -2114,62 +2273,170 @@ int ExternalSupervisor::holdInstalledFork(NativeExecGenerationObserver& observer
 #endif
         return observer.validateForkMemoryPair(output.creator, output.memory);
     };
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    if (int error=pairHeld()) return refuse(error);
+#if defined(DSERVER_OBSERVED_APPARMOR) && defined(__x86_64__) && defined(SECCOMP_IOCTL_NOTIF_ID_VALID)
+        FD reservation;
+        auto verifyReservations=[&](size_t restored) -> int {
+            if (int error=current()) return error;
+            if (int error=ObservedAppArmor::checkRole(observer._offspring->pid,ObservedAppArmor::runtimeLabel))
+                return error;
+            return observer.checkForkReservations(output.creator,output.memory,memoryBinding(),operation,
+                pins,NativeStandardInspection::remoteFlags,reservation,restored);
+        };
+    if (int error=verifyReservations(0)) return refuse(error);
+    if (int error=pairHeld()) return refuse(error);
+#endif
+#endif
+    if (int error = serviceStatus(observer.resumeForkCreator(budget, output.creator,
+            _initialLoader.fd(), output.memory))) return refuse(error);
+
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    {
+#if defined(DSERVER_OBSERVED_APPARMOR) && defined(__x86_64__) && defined(SECCOMP_IOCTL_NOTIF_ID_VALID)
+        // Private, fixed command qualification. Abort any partial restoration.
+        if (int error=current()) return refuse(error);
+        if (int error=serviceStatus(observer.receiveForkWait(budget,output.creator,
+                output.memory,operation))) return refuse(error);
+        if (int error=verifyReservations(0)) return refuse(error);
+#if defined(DSERVER_QUALIFY_SUDO_EXIT) && !defined(DSERVER_QUALIFY_SUDO_DENIAL) && !defined(DSERVER_QUALIFY_SUDO_POLICY_DENIAL) && defined(SECCOMP_IOCTL_NOTIF_ADDFD)
+        if (_launcher.uid==0 || !_sessionMaster || !reservation || !restrictedImage() ||
+            _memoryLaunch->restricted->purpose != RestrictedPreparation::Purpose::Held ||
+            !_memoryLaunch->restricted->qualifyHeld || !authority.taken() ||
+            _streamPeers[0] || !_streamPeers[1] || !_streamPeers[2])
+            return refuse(-EPERM);
+        // Only the three descriptors pinned from this creator before this fork.
+        // No slot or source is supplied by the notifying task.
+        for (size_t i=0;i<pins.numbers.size();++i) {
+            if (int error=verifyReservations(i)) return refuse(error);
+            seccomp_notif_addfd add{};
+            add.id=observer._pendingForkWait.id;
+            add.flags=SECCOMP_ADDFD_FLAG_SETFD;
+            add.srcfd=pins.descriptions.slots[i].fd();
+            add.newfd=pins.numbers[i];
+            add.newfd_flags=O_CLOEXEC;
+            const int installed=ioctl(observer._forkListener.fd(),SECCOMP_IOCTL_NOTIF_ADDFD,&add);
+            if (installed<0) return refuse(-errno);
+            if (installed!=pins.numbers[i]) return refuse(-ESTALE);
+            if (int error=verifyReservations(i+1)) return refuse(error);
+        }
+        if (int error=verifyReservations(pins.numbers.size())) return refuse(error);
+#else
+        return refuse(-EOPNOTSUPP);
+#endif
+        // Complete only the private invalid wait. Never execute its syscall.
+        if (int error=current()) return refuse(error);
+        if (int error=observer.checkPendingForkWait(output.creator,output.memory,operation))
+            return refuse(error);
+        seccomp_notif_resp wake{};
+        wake.id=observer._pendingForkWait.id;
+        if (ioctl(observer._forkListener.fd(),SECCOMP_IOCTL_NOTIF_SEND,&wake)) return refuse(-errno);
+        observer._restoredOperation=operation;
+        auto consumed=wake.id;
+        if (ioctl(observer._forkListener.fd(),SECCOMP_IOCTL_NOTIF_ID_VALID,&consumed)!=-1 || errno!=ENOENT)
+            return refuse(-ESTALE);
+#else
+        return refuse(-EOPNOTSUPP);
+#endif
+    }
+#endif
+    auto receive = [&](Wire::Phase phase) -> int {
+        FD first, second;
+        if (int error = current()) return error;
+        if (int error = awaitInput(channel, budget, [&] {
+            return receiveSupervisorPacket(channel, _launcher, &request, sizeof(request), 0, first, second);
+        })) return error;
+        return Wire::match(request, admit, issuer, operation, phase);
+    };
+#if defined(DSERVER_QUALIFY_SUDO_TERMINAL) && defined(DSERVER_OBSERVED_APPARMOR) && defined(__x86_64__) && defined(SECCOMP_IOCTL_NOTIF_ID_VALID)
+    auto verifyStopped = [&](bool confirming) -> int {
+        if (int error=pairHeld()) return error;
+        if (int error=observer.checkRestoredPair(output.creator,output.memory,memoryBinding(),operation,
+                pins,NativeStandardInspection::remoteFlags,reservation,user,master,terminal,confirming)) return error;
+        return pairHeld();
+    };
+    if (int error=receive(Wire::Phase::ConfirmRestoration)) return refuse(error);
+    if (int error=serviceStatus(observer.holdParentReceiver(budget,output.creator,
+            _initialLoader.fd(),output.memory))) return refuse(error);
+    Wire::RestorationReceipt proof{};
+    if (int error=Wire::encodeTerminals(admit,issuer,operation,pins.numbers,proof)) return refuse(error);
+    if (int error=sendReply(channel,budget,[&]{return verifyStopped(true);},[&]{
+        return sendSupervisorPacket(channel,&proof,sizeof(proof));
+    })) return refuse(error);
+    if (int error=verifyStopped(true)) return refuse(error);
+    if (int error=serviceStatus(observer.resumeConfirmedCreator(budget,output.creator,
+            _initialLoader.fd(),output.memory,operation))) return refuse(error);
+    if (int error=receive(Wire::Phase::ParentReady)) return refuse(error);
+    if (int error=serviceStatus(observer.holdConfirmedCreator(budget,output.creator,
+            _initialLoader.fd(),output.memory,operation))) return refuse(error);
+    auto verifyTerminalSeparation=[&]() -> int { return verifyStopped(false); };
+    if (int error=verifyTerminalSeparation()) return refuse(error);
+#else
+    if (int error = receive(Wire::Phase::ParentReady)) return refuse(error);
+    if (int error = serviceStatus(observer.holdForkCreatorReady(budget, output.creator,
+            _initialLoader.fd(), output.memory))) return refuse(error);
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    // Both tasks must still be stopped. The creator must have its original
+    // open descriptions, and the child must have no private terminal slots.
+    auto verifyTerminalSeparation = [&]() -> int {
+        if (int error=pairHeld()) return error;
+        NativeExecGenerationObserver::TerminalSnapshot observed;
+        if (int error=observer.terminalSlots(output.creator,memoryBinding(),
+                NativeStandardInspection::remoteFlags,user,nullptr,&master,&observed,&output.memory)) return error;
+        if (int error=pins.compare(observed)) return error;
+        if (int error=observer.terminalSlots(output.creator,memoryBinding(),
+                NativeStandardInspection::remoteFlags,terminal,&output.memory)) return error;
+        return pairHeld();
+    };
+    if (int error=verifyTerminalSeparation()) return refuse(error);
+#endif
+#endif
     if (int error = Wire::encode(admit, issuer, operation, Wire::Phase::Birth, response)) return refuse(error);
     const int childPin = observer._offspring->lifetime.fd();
-    if (int error = sendReply(channel, budget, pairHeld, [&] {
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    auto& validateBirth = verifyTerminalSeparation;
+#else
+    auto& validateBirth = pairHeld;
+#endif
+    if (int error = sendReply(channel, budget, validateBirth, [&] {
         return sendSupervisorPacket(channel, &response, sizeof(response), &childPin, 1);
     })) return refuse(error);
     // The same server must store the exact native child pin before check-in.
     if (int error = receive(Wire::Phase::Bound)) return refuse(error);
-    if (int error = pairHeld()) return refuse(error);
-    if (int error = serviceStatus(observer.resumeForkChildForCheckin(budget, output.creator,
-            _initialLoader.fd(), output.memory))) return refuse(error);
-    if (int error = Wire::encode(admit, issuer, operation, Wire::Phase::BoundAck, response)) return refuse(error);
-    if (int error = sendReply(channel, budget, current, [&] {
-        return sendSupervisorPacket(channel, &response, sizeof(response));
-    })) return refuse(error);
-
-    SupervisorMemoryProtocol::Pair capture{};
-    FD first, second;
-    if (int error = awaitInput(output.initial.fd(), budget, [&] {
-        return receiveSupervisorPacket(output.initial.fd(), _launcher, &capture, sizeof(capture), 0, first, second);
-    }, _childScope ? -1 : channel)) return refuse(error);
-    if (capture.format != 5 || capture.access != 3 || !observer._offspring ||
-            !capture.image.initialFor(observer._offspring->pid) ||
-            capture.image.processIdentity == admit.processIdentity) return refuse(-ESTALE);
-    output.childIdentity = capture.image.processIdentity;
-    if (int error = serviceStatus(observer.holdForkChildForCapture(budget, output.creator,
-            _initialLoader.fd(), output.memory))) return refuse(error);
-    if (int error = current()) return refuse(error);
-    if (int error = serviceStatus(observer.exportForkMemoryPair(budget, output.creator, _initialLoader.fd(),
-            output.memory, [&](int writer, int reader) {
-        const int descriptors[]{writer, reader};
-        return sendReply(output.initial.fd(), budget, pairHeld, [&] {
-            return sendSupervisorPacket(output.initial.fd(), &capture, sizeof(capture), descriptors, 2);
-        });
-    }))) return refuse(error);
-    output.initial = {}; // The inherited capture channel is one-shot.
-    // Installation is acknowledged by the registered child's handler, after
-    // its existing reservation has completed. Neither task runs at this point.
-    if (int error = receive(Wire::Phase::Install)) return refuse(error);
-    auto installedHeld = [&]() -> int {
-        if (int error = current()) return error;
-        if (int error = observer.validateExportedFork(output.creator, output.memory)) return error;
-#ifdef DSERVER_OBSERVED_APPARMOR
-        if (int error = ObservedAppArmor::checkRole(observer._offspring->pid, ObservedAppArmor::runtimeLabel))
-            return error;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    if (int error=verifyTerminalSeparation()) return refuse(error);
+#if defined(DSERVER_OBSERVED_APPARMOR) && defined(__x86_64__) && defined(SECCOMP_IOCTL_NOTIF_ID_VALID)
+    // Preserve the exact verified command follower. No user tty or master
+    // may cross this boundary. All child slots are still inert.
+    constexpr auto follower = NativeExecGenerationObserver::TerminalSnapshot::Follower;
+    const auto terminalSlots = pins.numbers;
+    FD commandFollower = std::move(pins.descriptions.slots[follower]);
+    const auto followerFlags = pins.descriptions.flags[follower];
 #endif
-        return observer.validateExportedFork(output.creator, output.memory);
+    pins = {};
+#else
+    if (int error = pairHeld()) return refuse(error);
+#endif
+    auto encode = [&](Wire::Phase phase, Wire::Frame& frame) {
+        return Wire::encode(admit, issuer, operation, phase, frame);
     };
-    if (int error = Wire::encode(admit, issuer, operation, Wire::Phase::Installed, response)) return refuse(error);
-    if (int error = sendReply(channel, budget, installedHeld, [&] {
-        return sendSupervisorPacket(channel, &response, sizeof(response));
-    })) return refuse(error);
-    // Successful installation alone cannot release either task. Both checked
-    // server owners must have delivered their actual fork replies.
-    if (int error = receive(Wire::Phase::Finalized)) return refuse(error);
-    if (int error = installedHeld()) return refuse(error);
-    if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
+    auto checkInstalled = [&]() -> int {
+#if defined(DSERVER_QUALIFY_SUDO_TERMINAL) && defined(DSERVER_OBSERVED_APPARMOR) && defined(__x86_64__) && defined(SECCOMP_IOCTL_NOTIF_ID_VALID)
+        if (int error=observer.verifyInstalledReservations(output.creator,output.memory,memoryBinding(),
+                operation,terminalSlots,commandFollower.fd(),followerFlags,
+                NativeStandardInspection::remoteFlags,reservation)) return error;
+#endif
+        return 0;
+    };
+    if (int error = completeForkCheckin(observer, output, admit.processIdentity, budget, response,
+            encode, receive, current, pairHeld, checkInstalled)) return refuse(error);
+#if defined(DSERVER_QUALIFY_SUDO_TERMINAL) && defined(DSERVER_OBSERVED_APPARMOR) && defined(__x86_64__) && defined(SECCOMP_IOCTL_NOTIF_ID_VALID)
+    output.commandFollower=std::move(commandFollower);
+    output.terminalReservation=std::move(reservation);
+    output.terminalSlots=terminalSlots;
+    output.followerFlags=followerFlags;
+    output.terminalParent=admit;
+#endif
     result = std::move(output);
     return 0;
 } catch (const std::bad_alloc&) {
@@ -2255,30 +2522,251 @@ int ExternalSupervisor::holdCommandReplacement(NativeExecGenerationObserver& cre
 	});
 	if (int error = observerStatus()) return error;
 	if (int error = serviceStatus(child->continueInheritedImage(budget))) return error;
+#if defined(DSERVER_QUALIFY_SUDO_TERMINAL) && defined(DSERVER_OBSERVED_APPARMOR) && defined(__x86_64__) && defined(SECCOMP_IOCTL_NOTIF_ID_VALID)
+    using ForkWire=SupervisorForkProtocol;
+    ForkWire::CommandTerminal expected{},request{};
+    if (int error=ForkWire::encodeCommandTerminal(installed.terminalParent,installed.issuer,
+            installed.operation,child->_child.pid,installed.childIdentity,installed.terminalSlots[2],expected))
+        return error;
+    expected.parent.format=htole32(static_cast<uint32_t>(ForkWire::Phase::RequestCommandTerminal));
+    FD extra,other;
+    if (int error=awaitInput(_replacement.fd(),budget,[&]{
+        return receiveSupervisorPacket(_replacement.fd(),_launcher,&request,sizeof(request),0,extra,other);
+    })) return error;
+    if (memcmp(&request,&expected,sizeof(request))) return -ESTALE;
+    if (int error=serviceStatus(child->holdInheritedTerminalRequest(budget))) return error;
+    auto heldTerminal=[&]() -> int {
+        if (int error=observerStatus()) return error;
+        if (int error=checkLauncher(creatorAuthority._launcherThreads)) return error;
+        if (int error=ObservedAppArmor::checkRole(child->_child.pid,ObservedAppArmor::runtimeLabel)) return error;
+        return child->verifyInheritedTerminalRequest(installed.terminalSlots,installed.commandFollower.fd(),
+            installed.followerFlags,installed.terminalReservation,NativeStandardInspection::remoteFlags);
+    };
+    ForkWire::CommandTerminal response{};
+    if (int error=ForkWire::encodeCommandTerminal(installed.terminalParent,installed.issuer,
+            installed.operation,child->_child.pid,installed.childIdentity,installed.terminalSlots[2],response))
+        return error;
+    const int follower=installed.commandFollower.fd();
+    if (int error=sendReply(_replacement.fd(),budget,heldTerminal,[&]{
+        return sendSupervisorPacket(_replacement.fd(),&response,sizeof(response),&follower,1);
+    })) return error;
+    if (int error=heldTerminal()) return error;
+    installed.terminalReservation={};
+    {
+        NativeSocketReceive::WaitAll pending;
+        if (int error=serviceStatus(child->holdInheritedReceive(budget,installed.memory,installed.operation,pending))) return error;
+        const NativeExecGenerationObserver::LaunchBinding creatorBinding{
+            _parent.fd(),scope.creator.fd(),_launcher,_expected.nativeProcess,_memoryLaunch->identity,_initialLoader.fd()};
+        auto verifyCreator=[&](const Generation& stop) -> int {
+            if (int error=observerStatus()) return error;
+            if (int error=checkLauncher(creatorAuthority._launcherThreads)) return error;
+            if (int error=memorySourceStatus()) return error;
+            NativeStandardSnapshot sample;
+            if (int error=NativeStandardInspection::sampleHeld(creator,stop,creatorBinding,sample)) return error;
+            return creatorAuthority._descriptions.compare(sample);
+        };
+        if (int error=verifyCreator(renewed)) return error;
+        Generation afterSend;
+        if (int error=serviceStatus(creator.serviceInheritedReceive(budget,renewed,_initialLoader.fd(),pending,afterSend))) return error;
+        if (int error=verifyCreator(afterSend)) return error;
+        bool complete=false;
+        if (int error=pending.recheck(child->_child.lifetime.fd(),child->_child.pid,complete)) return error;
+        if (!complete) return -ESTALE;
+        creatorAuthority._completion=afterSend;
+        installed.creator=afterSend;
+    } // Drop the socket pin before the child can run.
+    if (int error=serviceStatus(child->resumeInheritedTerminalRequest(budget))) return error;
+    // The installed monitor forks the command before any new loader exec.
+    ForkWire::InheritedFrame nested{};
+    FD monitorPin, extraPin;
+    if (int error = awaitInput(_replacement.fd(), budget, [&] {
+        return receiveSupervisorPacket(_replacement.fd(), _launcher, &nested, sizeof(nested), 1, monitorPin, extraPin);
+    })) return error;
+    const ForkWire::InheritedParent inherited{{1, child->_child.pid, installed.childIdentity, 0}, installed.operation};
+    const auto nestedIssuer = le64toh(nested.issuer), nestedOperation = le64toh(nested.operation);
+    if (int error = ForkWire::matchInherited(nested, inherited, observedProcess(), nestedIssuer,
+            nestedOperation, ForkWire::Phase::Prepare)) return error;
+    if (_lastForkOperation != installed.operation || nestedOperation <= _lastForkOperation) return -ESTALE;
+    auto monitorCurrent = [&]() -> int {
+        if (int error = serviceStatus(budget.checkpoint())) return error;
+        if (!creator.heldGeneration(installed.creator)) return -ESTALE;
+        if (int error = observerStatus()) return error;
+        if (int error = memorySourceStatus()) return error;
+        if (int error = checkLauncher(creatorAuthority._launcherThreads)) return error;
+        if (int error = ObservedAppArmor::checkRole(child->_child.pid, ObservedAppArmor::runtimeLabel)) return error;
+        return ExecNativeObservers::matchProcessPins(_child.fd(), monitorPin.fd(), observedProcess());
+    };
+    if (int error = monitorCurrent()) return error;
+    Generation monitorStop;
+    if (int error = serviceStatus(child->holdMonitorFork(budget, installed.operation, memoryBinding(), monitorStop)))
+        return error;
+    auto monitorHeld = [&]() -> int {
+        if (int error = monitorCurrent()) return error;
+        return child->verifyMonitorTerminal(monitorStop, memoryBinding(), installed.terminalSlots[2],
+            installed.commandFollower.fd(), installed.followerFlags, NativeStandardInspection::remoteFlags);
+    };
+    if (int error = monitorHeld()) return error;
+    std::array<FD, 2> local, remote;
+    if (int error = createSupervisorChannels(local, remote)) return error;
+    ForkWire::InheritedFrame prepared{};
+    if (int error = ForkWire::encodeInherited(inherited, observedProcess(), nestedIssuer,
+            nestedOperation, ForkWire::Phase::Prepared, prepared)) return error;
+    const int channels[]{remote[0].fd(), remote[1].fd()};
+    _lastForkOperation = nestedOperation;
+    if (int error = sendReply(_replacement.fd(), budget, monitorHeld, [&] {
+        return sendSupervisorPacket(_replacement.fd(), &prepared, sizeof(prepared), channels, 2);
+    })) return error;
+    remote = {};
+    if (int error = monitorHeld()) return error;
+    if (int error = serviceStatus(child->observeMonitorFork(budget, monitorStop,
+            installed.operation, memoryBinding()))) return error;
+    if (int error = monitorCurrent()) return error;
+    if (int error = ObservedAppArmor::checkRole(child->_offspring->pid, ObservedAppArmor::runtimeLabel))
+        return error;
+    InstalledFork command;
+    command.creator = monitorStop;
+    command.operation = nestedOperation;
+    command.issuer = nestedIssuer;
+    command.initial = std::move(local[0]);
+    command.replacement = std::move(local[1]);
+    if (int error = serviceStatus(child->acquireForkMemoryPair(budget, monitorStop,
+            _initialLoader.fd(), command.memory))) return error;
+    auto currentCommand = [&]() -> int {
+        if (int error = monitorCurrent()) return error;
+        if (_lastForkOperation != command.operation || !child->_offspring) return -ESTALE;
+        if (int error = SupervisorTransport::channelShutdownStatus(command.replacement.fd(),
+                command.initial.fd())) return error;
+        return ObservedAppArmor::checkRole(child->_offspring->pid, ObservedAppArmor::runtimeLabel);
+    };
+    auto terminalPair = [&]() -> int {
+        return child->verifyMonitorPair(monitorStop, command.memory, memoryBinding(), installed.terminalSlots[2],
+            installed.commandFollower.fd(), installed.followerFlags, NativeStandardInspection::remoteFlags);
+    };
+    auto heldCommand = [&]() -> int {
+        if (int error = currentCommand()) return error;
+        if (int error = child->validateForkMemoryPair(monitorStop, command.memory)) return error;
+        if (int error = terminalPair()) return error;
+        return child->validateForkMemoryPair(monitorStop, command.memory);
+    };
+    auto receiveCommand = [&](ForkWire::Phase phase) -> int {
+        if (int error = currentCommand()) return error;
+        FD first, second;
+        ForkWire::InheritedFrame packet{};
+        if (int error = awaitInput(_replacement.fd(), budget, [&] {
+            return receiveSupervisorPacket(_replacement.fd(), _launcher, &packet, sizeof(packet), 0, first, second);
+        })) return error;
+        return ForkWire::matchInherited(packet, inherited, observedProcess(), nestedIssuer, nestedOperation, phase);
+    };
+    auto encodeCommand = [&](ForkWire::Phase phase, ForkWire::InheritedFrame& frame) {
+        return ForkWire::encodeInherited(inherited, observedProcess(), nestedIssuer, nestedOperation, phase, frame);
+    };
+    if (int error = heldCommand()) return error;
+    if (int error = serviceStatus(child->resumeForkCreator(budget, monitorStop,
+            _initialLoader.fd(), command.memory))) return error;
+    if (int error = receiveCommand(ForkWire::Phase::ParentReady)) return error;
+    if (int error = serviceStatus(child->holdForkCreatorReady(budget, monitorStop,
+            _initialLoader.fd(), command.memory))) return error;
+    ForkWire::InheritedFrame message{};
+    if (int error = encodeCommand(ForkWire::Phase::Birth, message)) return error;
+    const int commandPin = child->_offspring->lifetime.fd();
+    if (int error = sendReply(_replacement.fd(), budget, heldCommand, [&] {
+        return sendSupervisorPacket(_replacement.fd(), &message, sizeof(message), &commandPin, 1);
+    })) return error;
+    if (int error = receiveCommand(ForkWire::Phase::Bound)) return error;
+    if (int error = heldCommand()) return error;
+    if (int error = completeForkCheckin(*child, command, installed.childIdentity, budget, message,
+            encodeCommand, receiveCommand, currentCommand, heldCommand, terminalPair)) return error;
+    if (command.initial || !command.replacement || !command.childIdentity ||
+            command.childIdentity == installed.childIdentity || _lastForkOperation != nestedOperation)
+        return -ESTALE;
+    if (int error = currentCommand()) return error;
+    if (int error = terminalPair()) return error;
+    Generation monitorRenewed;
+    NativeExecGenerationObserver* executor = nullptr;
+    if (int error = serviceStatus(child->transferMonitorCommand(budget, installed.operation,
+            monitorStop, command.memory, memoryBinding(), monitorRenewed, executor))) return error;
+    if (int error = monitorCurrent()) return error;
+    if (!executor || !child->heldGeneration(monitorRenewed) || !executor->_child.stopped ||
+            !executor->_creator || executor->_creator != child) return -ESTALE;
+    if (int error = ObservedAppArmor::checkRole(executor->_child.pid, ObservedAppArmor::runtimeLabel))
+        return error;
+    FD commandLifetime;
+    if (int error = copyLaunchDescriptor(executor->_child.lifetime, commandLifetime)) return error;
+    {
+        ChildReplacementScope commandScope(*this, command, executor->_child.pid, std::move(commandLifetime),
+            executor->_session, target, creatorAuthority._descriptions);
+        const auto commandBudget = budget.withCancellation([&commandScope, executor, channel = _replacement.fd()] {
+            return processLifetimeStatus(commandScope.creator.fd()) ||
+                SupervisorTransport::channelShutdownStatus(commandScope.control.fd(),
+                    executor->_child.terminal ? -1 : channel);
+        });
+        if (int error = observerStatus()) return error;
+        if (int error = serviceStatus(executor->continueInheritedImage(commandBudget))) return error;
+        if (int error = runInstalledCommand(*executor, command, creatorAuthority, commandScope, commandBudget))
+            return error;
+    }
+    // A completed command does not establish either ancestor's exit.
+    if (!executor->_verifiedExit || !child->heldGeneration(monitorRenewed) ||
+            !creator.heldGeneration(installed.creator)) return -ESTALE;
+    auto verifyMonitor = [&]() -> int {
+        if (int error = monitorCurrent()) return error;
+        if (!child->completedMonitor(monitorRenewed, installed.operation)) return -ESTALE;
+        if (int error = child->verifyMonitorTerminal(monitorRenewed, memoryBinding(),
+                installed.terminalSlots[2], installed.commandFollower.fd(), installed.followerFlags,
+                NativeStandardInspection::remoteFlags)) return error;
+        // The monitor owns the last guest-side follower. Do not hold a
+        // supervisor copy across its exit while the launcher waits for EOF.
+        installed.commandFollower = {};
+        return 0;
+    };
+    // Upstream exec_monitor sends the command status over its backchannel
+    // and then calls _exit(EXIT_FAILURE). The command and launcher must both
+    // exit zero independently; the monitor's status cannot stand in for either.
+    constexpr int monitorExit = EXIT_FAILURE;
+    int monitorStatus = -1;
+    std::nullptr_t idle = nullptr;
+    if (int error = serviceStatus(child->finishHeld(budget, monitorRenewed, child->_inheritedImage.fd(),
+            NativeExecGenerationObserver::ExitMode::Execute, monitorStatus, verifyMonitor, idle,
+            installed.operation, monitorExit))) return error;
+    if (!child->_verifiedExit || !WIFEXITED(monitorStatus) || WEXITSTATUS(monitorStatus) != monitorExit) return -ECHILD;
+    if (!creator.heldGeneration(installed.creator)) return -ESTALE;
+    scope.completed = true;
+    return 0;
+#else
+    return runInstalledCommand(*child, installed, creatorAuthority, scope, budget);
+#endif
+}
+
+int ExternalSupervisor::runInstalledCommand(NativeExecGenerationObserver& command, InstalledFork& installed,
+        IssuedStandards& creatorAuthority, ChildReplacementScope& scope, const NativeWorkContext& budget) {
+    using Generation = NativeExecGenerationObserver::Generation;
+    if (_childScope != &scope || scope.process != command._child.pid || &scope.installed != &installed ||
+            _memoryObserverSession != command._session || !_initialIdentity ||
+            *_initialIdentity != installed.childIdentity) return -ESTALE;
 	Generation resumed, confirmed, completed;
 	SupervisorCaptureBinding next;
-	if (int error = captureLoaderImage(*child, false, LaunchStdio::Unspecified, next, resumed, budget)) return error;
+	if (int error = captureLoaderImage(command, false, LaunchStdio::Unspecified, next, resumed, budget)) return error;
 	const Protocol::Binding admit{3, observedProcess(), installed.childIdentity,
 		next.imageSequence, next.imageSequence, dserver_exec_startup_admit, 0};
 	if (int error = awaitInput(_replacement.fd(), budget, [] { return 0; })) return error;
 	IssuedStandards standards;
-	if (int error = respondStandardsWithObserver(*child, resumed, admit, StandardMode::PreserveExisting,
+	if (int error = respondStandardsWithObserver(command, resumed, admit, StandardMode::PreserveExisting,
 			budget, &standards, &confirmed)) return error;
-	if (int error = verifyHeldRepair(*child, admit, standards)) return error;
-	if (int error = resumeLoader(*child, confirmed, budget)) return error;
-	if (int error = holdRepairForCompletion(*child, admit, standards, completed, budget)) return error;
-	if (int error = verifyHeldRepair(*child, admit, standards)) return error;
+	if (int error = verifyHeldRepair(command, admit, standards)) return error;
+	if (int error = resumeLoader(command, confirmed, budget)) return error;
+	if (int error = holdRepairForCompletion(command, admit, standards, completed, budget)) return error;
+	if (int error = verifyHeldRepair(command, admit, standards)) return error;
 	if (int error = checkLauncher(creatorAuthority._launcherThreads)) return error;
 	if (int error = observerStatus()) return error;
 	if (int error = serviceStatus(budget.checkpoint())) return error;
 #if defined(DSERVER_QUALIFY_SUDO_EXIT) || !defined(DSERVER_QUALIFY_SUDO_COMMAND)
 	int status = -1;
-	if (int error = serviceStatus(child->finishObserved(budget, completed, _initialLoader.fd(),
+	if (int error = serviceStatus(command.finishObserved(budget, completed, _initialLoader.fd(),
 			NativeExecGenerationObserver::ExitMode::Execute, status, [&]() -> int {
 				if (int error = observerStatus()) return error;
 				if (int error = checkLauncher(creatorAuthority._launcherThreads)) return error;
-				return verifyHeldRepair(*child, admit, standards);
-			}, [&] { return serviceOrdinaryFork(*child, admit, standards, budget); }))) return error;
+				return verifyHeldRepair(command, admit, standards);
+			}, [&] { return serviceOrdinaryFork(command, admit, standards, budget); }))) return error;
 	if (!WIFEXITED(status) || WEXITSTATUS(status)) return -ECHILD;
 #endif
 	scope.completed = true;
@@ -2431,28 +2919,57 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 			NativeThreadActivity nativeEvents{observer, budget,
                 {_memoryLaunch->policyRevision.fd(), _memoryLaunch->scopeChanges.fd()}};
             if (int error = observer.enableNativeThreads(held, _initialLoader.fd())) return refuse(error);
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+            auto terminalStatus = [&]() -> int {
+                pid_t sid=-1, fg=-1;
+                if (int e=observerStatus()) return e;
+                if (ioctl(_sessionMaster.fd(), TIOCGSID, &sid) || ioctl(_sessionMaster.fd(), TIOCGPGRP, &fg)) return -ENODEV;
+                if (sid != _expected.nativeProcess || fg != sid) return -ESTALE;
+                return observerStatus();
+            };
+            if (int error=terminalStatus()) return refuse(error);
+            FD promptPeer(ioctl(_sessionMaster.fd(),TIOCGPTPEER,O_RDWR|O_CLOEXEC|O_NOCTTY));
+            if (!promptPeer) return refuse(-errno);
+            struct stat peer{};
+            if (fstat(promptPeer.fd(),&peer) || !S_ISCHR(peer.st_mode) ||
+                peer.st_uid!=_launcher.uid || (peer.st_mode&0777)!=0600) return refuse(-EPERM);
+            struct termios initialTTY{};
+            if(tcgetattr(promptPeer.fd(),&initialTTY) || !(initialTTY.c_lflag&ECHO) ||
+               !(initialTTY.c_lflag&ICANON)) return refuse(-EIO);
+#endif
             if (int error = observer.resume(held, nativeEvents.guarded())) return refuse(error);
-			std::string_view prompt = "[sudo] password for darling-sudo-test-auth: ";
-			// The fixed -S invocation prompts on stderr and reads only stdin.
-			static_assert(std::string_view(DSERVER_QUALIFICATION_COMMAND).find(" -S ") != std::string_view::npos,
-				"The pipe fixture requires sudo -S");
-			const int diagnostics = _streamPeers[2].fd();
-			const int promptInput = _streamPeers[0].fd();
-			while (!prompt.empty()) {
-				if (int error = awaitInput(diagnostics, budget, [&]() -> int {
-					char bytes[64];
-					ssize_t count = read(diagnostics, bytes, sizeof(bytes));
-					if (count < 0) return -errno;
-					if (!count || prompt.substr(0, count) != std::string_view(bytes, count)) return -EBADMSG;
-					prompt.remove_prefix(count);
-					return 0;
-				}, channel, nativeEvents.activity())) return refuse(error);
-			}
-			// Reacquire the exact resumed image. A fork, signal or second
+			std::string_view prompt="[sudo] password for darling-sudo-test-auth: ";
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+            const int diagnostics=_sessionMaster.fd();
+            const int promptInput = diagnostics;
+#else
+            const int diagnostics = _streamPeers[2].fd();
+            const int promptInput = _streamPeers[0].fd();
+#endif
+            while (!prompt.empty()) {
+                if (int error=awaitInput(diagnostics,budget,[&]() -> int {
+                    char bytes[64];
+                    ssize_t n=read(diagnostics,bytes,sizeof(bytes));
+                    if(n<0) return -errno;
+                    if(!n || prompt.substr(0,n)!=std::string_view(bytes,n)) return -EBADMSG;
+                    prompt.remove_prefix(n);
+                    return 0;
+                },channel,nativeEvents.activity())) {
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+                    if (error!=-ETIMEDOUT) return refuse(error);
+                    struct termios current{};
+                    if (tcgetattr(diagnostics,&current)) return refuse(-ENXIO);
+                    return refuse((current.c_lflag&ECHO)?-ENOTTY:-ENOSTR);
+#else
+                    return refuse(error);
+#endif
+                }
+            }
+            // Reacquire the exact resumed image. A fork, signal or second
 			// exec cannot stand in for the interrupt stop.
 			NativeExecGenerationObserver::Generation prompted;
 			if (int error = serviceStatus(observer.hold(budget, held, _initialLoader.fd(), prompted)))
-				return refuse(error);
+                return refuse(error==-ETIMEDOUT ? -ETIME : error);
             held = prompted;
             if (int error = connected()) return refuse(error);
             if (int error = memorySourceStatus()) return refuse(error);
@@ -2467,6 +2984,22 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
             if (int error = observer.validateHeldForLaunch(held, memoryBinding())) return refuse(error);
             if (int error = connected()) return refuse(error);
             if (int error = observerStatus()) return refuse(error);
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+            if (int error=terminalStatus()) return refuse(error);
+            struct termios tty{};
+            if(tcgetattr(diagnostics,&tty) || (tty.c_lflag&(ECHO|ECHONL))) return refuse(-EIO);
+            struct stat session{},host{};
+            if(stat("/run/darling/pts",&session) || stat("/dev/pts",&host) ||
+                peer.st_dev!=session.st_dev || session.st_dev==host.st_dev) return refuse(-ESTALE);
+            NativeExecGenerationObserver::TerminalSnapshot promptTerminal;
+            if (int error=observer.terminalSlots(held,memoryBinding(),NativeStandardInspection::remoteFlags,
+                    peer,nullptr,nullptr,&promptTerminal)) return refuse(error);
+            int pending=-1;
+            if (ioctl(diagnostics,FIONREAD,&pending) || pending ||
+                ioctl(promptPeer.fd(),FIONREAD,&pending) || pending) return refuse(-EBADMSG);
+            if (int error=terminalStatus()) return refuse(error);
+            if (int error=observer.validateHeldForLaunch(held,memoryBinding())) return refuse(error);
+#endif
             if (int error = answerFixturePrompt(promptInput, nativeEvents.guarded())) return refuse(error);
             _streamPeers[0] = {};
             if (int error = connected()) return refuse(error);
@@ -2474,12 +3007,21 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
             authority._completion = held;
             InstalledFork installed;
 #ifdef DSERVER_QUALIFY_SUDO_DENIAL
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+            promptTerminal = {};
+#endif
             // Keep the prompted generation. Execute observes any attempted
             // process creation as a refusal instead of admitting a child.
             constexpr int expectedExit = 1;
 #else
             if (int error = observer.resume(held, nativeEvents.guarded())) return refuse(error);
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+            if (int error = holdInstalledFork(observer, admit, authority, installed, nativeEvents.guarded(), &promptTerminal)) {
+                return refuse(error);
+            }
+#else
             if (int error = holdInstalledFork(observer, admit, authority, installed, nativeEvents.guarded())) return refuse(error);
+#endif
             if (int error = holdCommandReplacement(observer, installed, authority, nativeEvents.guarded()))
                 return refuse(error);
 #ifdef DSERVER_QUALIFY_SUDO_EXIT
@@ -2508,6 +3050,28 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
             if (_parent.fd() < 0) return refuse(-EBADF);
             if (int error = serviceStatus(SupervisorTransport::waitCapture(
                     budget, _parent.fd(), -1, -1, POLLIN))) return refuse(error);
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+// Reject trailing output or unconsumed input on every terminal exit.
+            struct termios restored{};
+            if (tcgetattr(promptPeer.fd(),&restored) || restored.c_iflag!=initialTTY.c_iflag ||
+                restored.c_oflag!=initialTTY.c_oflag || restored.c_cflag!=initialTTY.c_cflag ||
+                restored.c_lflag!=initialTTY.c_lflag || restored.c_line!=initialTTY.c_line ||
+                memcmp(restored.c_cc,initialTTY.c_cc,sizeof(restored.c_cc)) ||
+                cfgetispeed(&restored)!=cfgetispeed(&initialTTY) ||
+                cfgetospeed(&restored)!=cfgetospeed(&initialTTY)) return refuse(-EIO);
+            std::string_view ending="\r\n";
+            while (!ending.empty()) {
+                char bytes[4]{};
+                ssize_t n=read(diagnostics,bytes,sizeof(bytes));
+                if (n<0 && errno==EINTR) continue;
+                if(n<=0 || ending.substr(0,n)!=std::string_view(bytes,n)) return refuse(-EBADMSG);
+                ending.remove_prefix(n);
+            }
+            if (ioctl(diagnostics,FIONREAD,&pending) || pending ||
+                ioctl(promptPeer.fd(),FIONREAD,&pending) || pending) return refuse(-EBADMSG);
+            promptPeer={};
+            _sessionMaster={};
+#endif
 #ifdef DSERVER_QUALIFY_SUDO_DENIAL
             if (int error = checkStreamOutput(_streamPeers[1].fd(), {}, budget)) return refuse(error);
 #ifdef DSERVER_QUALIFY_SUDO_POLICY_DENIAL
@@ -2526,8 +3090,6 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 #else
             if (int error = checkStreamOutput(_streamPeers[1].fd(),
                     "uid=0(root) gid=0(wheel) groups=0(wheel)\n", budget)) return refuse(error);
-            // The prompt was consumed above. Successful -S input on a pipe
-            // produces no terminal echo or further diagnostic bytes.
             if (int error = checkStreamOutput(_streamPeers[2].fd(), {}, budget)) return refuse(error);
             return refuse(commandExitVerified);
 #endif

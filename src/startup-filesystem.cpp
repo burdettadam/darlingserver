@@ -12,7 +12,7 @@ using namespace DarlingServer;
 
 // Opaque process-local provenance. Only a completed selected startup owner
 // creates it; retained copies identify that same owner without a raw address.
-class DarlingServer::StartupFilesystemIdentity {};
+
 
 int StartupComposefsChild::legacyHandoffStatus(const Filesystem::ProtectedGeneration* image) const noexcept {
 	if (!image || _pipeStreams) return -EINVAL;
@@ -58,7 +58,7 @@ StartupFilesystem::StartupFilesystem(Filesystem::StartupDirectories directories,
 	}
 	if (composefsGeneration || (startupChild && startupChild->_legacyEnrollment)) {
 		_initialResources = std::make_shared<const InitialResources>(InitialResources{
-			startupChild->_pipeStreams, startupChild->_nullDevice,
+			startupChild->_terminalPin, startupChild->_pipeStreams, startupChild->_nullDevice,
 			startupChild->_imageMemoryCapture, startupChild->_replacementImageMemoryCapture});
 	}
 	if (composefsGeneration) {
@@ -74,7 +74,7 @@ StartupFilesystem::StartupFilesystem(Filesystem::StartupDirectories directories,
 			"Cannot bind selected filesystem before server startup");
 		_composefsContext = std::make_shared<const Filesystem::PathContext>(std::move(context));
 		if (mount) _writable = mount->data;
-		_identity = std::make_shared<const StartupFilesystemIdentity>();
+		_identity = std::shared_ptr<const StartupFilesystemIdentity>(new StartupFilesystemIdentity(startupChild->_terminalPin));
 		_source = Source::Composefs;
 	} else {
 		_protectedGeneration = std::move(protectedGeneration);
@@ -211,7 +211,7 @@ int StartupFilesystem::releaseChild(StartupComposefsChild& child, bool requireIm
 	if (!error && (resources || _source == Source::Composefs)) {
 		// A changed child inventory after Server construction cannot be
 		// released against the earlier snapshot. Check before the ready byte.
-		if (!resources || resources->pipes != child._pipeStreams ||
+		if (!resources || resources->terminalPin != child._terminalPin || resources->pipes != child._pipeStreams ||
 			resources->nullDevice != child._nullDevice || resources->initial != child._imageMemoryCapture ||
 			resources->replacement != child._replacementImageMemoryCapture) error = -ESTALE;
 	}

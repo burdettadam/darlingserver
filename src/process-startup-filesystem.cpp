@@ -6,6 +6,9 @@
 #include <darlingserver/startup-filesystem.hpp>
 #include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/native-pidfd.hpp>
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+#include <darlingserver/exec-native-observers.hpp>
+#endif
 #include <cerrno>
 #include <limits>
 #include <new>
@@ -81,7 +84,21 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 	// The exact native child was retained from the parent's real startup
 	// clone before its ready byte was sent. No request PID, guessed parent,
 	// borrowed native root or caller-authored PathContext enters this seam.
-	if (int error = startup.initialProcessStatus(creator ? creator->id() : id()); error) return error;
+    auto enrolled = creator;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    // Only an already attached helper can have a supervised monitor between
+    // its process and the enrolled launcher. Never import startup resources.
+    std::shared_ptr<const SupervisedForkOrigin> monitor;
+    if (creator && creator->id() != startup._initialProcess) {
+        if (!selected || !origin || creator.get() == this || !imageSequence) return -ESTALE;
+        std::shared_lock parentLock(creator->_rwlock);
+        monitor = creator->_supervisedForkOrigin;
+        if (!monitor) return -EPERM;
+        enrolled = monitor->parent.lock();
+        if (!enrolled || enrolled == creator || enrolled.get() == this) return -ESTALE;
+    }
+#endif
+    if (int error = startup.initialProcessStatus(enrolled ? enrolled->id() : id())) return error;
 	if (creator) {
 		int actual = -1;
 		if (int error = NativePidfd::query(childPin->fd(), actual, creator->id())) return error;
@@ -229,6 +246,42 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 		if (origin && (_supervisedForkOrigin != origin || _parentProcess.lock() != creator ||
 			_execPidfd != childPin || !_execForkCheckinCompleteLocked() || !origin->finalization->committed() ||
 			!_usesStartupFilesystemLocked(startup))) return -ESTALE;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        if (monitor) {
+            // Avoid waiting for ancestor locks while holding the helper locks.
+            std::shared_lock parentLock(creator->_rwlock, std::defer_lock);
+            std::shared_lock rootLock(enrolled->_rwlock, std::defer_lock);
+            if (std::try_lock(parentLock, rootLock) != -1) return -EAGAIN;
+            // Replacement publishes a fresh fork wait generation and resets
+            // the command's check-in state. Only the unexeced monitor retains
+            // Complete. Both links still require the original finalized receipt.
+            auto linked = [&](const Process& child, const std::shared_ptr<Process>& parent,
+                    const std::shared_ptr<const SupervisedForkOrigin>& receipt) -> int {
+                if (child._supervisedForkOrigin != receipt || child._parentProcess.lock() != parent ||
+                        child._forkWaitGeneration != child._execImageSequence ||
+                        child._forkCheckinState != (child._execImageSequence ?
+                            ForkCheckinState::NotForkChild : ForkCheckinState::Complete) ||
+                        !receipt->finalization || !receipt->finalization->completedBy(receipt->issuer, receipt->operation) ||
+                        receipt->childIdentity != child.eternalID() || receipt->operation != child._ordinaryForkOperation ||
+                        receipt->parent.lock() != parent || !child._execPidfd || !parent->_execPidfd ||
+                        receipt->childLifetime.lock() != child._execPidfd || receipt->parentLifetime.lock() != parent->_execPidfd ||
+                        !parent->_imageMemory || receipt->parentImage.lock() != parent->_imageMemory ||
+                        !parent->_replacementImageMemoryCapture || receipt->parentCapture.lock() != parent->_replacementImageMemoryCapture ||
+                        !parent->_usesStartupFilesystemLocked(startup) || parent->_dead) return -ESTALE;
+                return NativePidfd::checkDirectIdentity(child._execPidfd->fd(), parent->id(), child.id(),
+                    getuid(), getgid());
+            };
+            if (creator->_execImageSequence || creator->_lastExecAttempt || monitor->commandFollowerSlot < 3 ||
+                    origin->operation <= monitor->operation || !creator->_replacementImageMemoryCapture ||
+                    creator->_replacementImageMemoryCapture->_confirmedTerminalBirth.load(std::memory_order_acquire)
+                        != monitor->operation) return -ESTALE;
+            if (int error = linked(*this, creator, origin)) return error;
+            if (int error = linked(*creator, enrolled, monitor)) return error;
+            if (int error = startup.initialProcessStatus(enrolled->id())) return error;
+            if (int error = ExecNativeObservers::matchProcessPins(startup._initialProcessFD.fd(),
+                    enrolled->_execPidfd->fd(), enrolled->id())) return error;
+        }
+#endif
 		if (selected) return 0;
 		if (_forkCheckinState != ForkCheckinState::NotForkChild) return -EOPNOTSUPP;
 		if (_lastFilesystemAttachment == std::numeric_limits<uint64_t>::max()) return -EOVERFLOW;
@@ -239,6 +292,10 @@ int DarlingServer::Process::_attachStartupFilesystem(std::shared_ptr<Thread> thr
 		if (_vchrootDescriptor || !_cachedVchrootPath.empty() || !nativeRoot) return -ESTALE;
 #endif
 		if (startup.takeInitialResources() != resources) return -ESTALE;
+        if (resources && resources->terminalPin) {
+            _terminalPin=resources->terminalPin;
+            _terminalOwner=eternalID();
+        }
 #ifdef DSERVER_OBSERVED_USER_COMMAND
 		_vchrootDescriptor = std::move(nativeRoot);
 		_cachedVchrootPath.swap(nativePath);

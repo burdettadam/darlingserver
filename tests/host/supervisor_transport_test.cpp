@@ -263,6 +263,56 @@ static void captureActivity() {
 	check(recv(channel.fd(), &byte, 1, 0) == 1 && byte == 'y');
 }
 
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+static void restorationExchange() {
+    using Wire = SupervisorForkProtocol;
+    SupervisorStandardProtocol::Binding parent{};
+    parent.nativeProcess = getpid();
+    parent.processIdentity = 11;
+    parent.imageSequence = parent.attempt = 1;
+    parent.phase = dserver_exec_startup_admit;
+    const ucred peer{getpid(), getuid(), getgid()};
+    FD lifetime(syscall(SYS_pidfd_open, getpid(), 0));
+    check(lifetime.fd() >= 3);
+    const Wire::TerminalNumbers slots{4,5,6};
+    constexpr auto op = Wire::selectedOperation;
+    enum Scenario { Valid, Stale, ExtraRight, OldReceipt };
+    for (auto scenario : {Valid, Stale, ExtraRight, OldReceipt}) {
+        int pair[2];
+        check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+        FD client(pair[0]), server(pair[1]);
+        std::thread responder([&] {
+            Wire::Frame request{};
+            check(recv(server.fd(), &request, sizeof(request), MSG_TRUNC) == sizeof(request));
+            check(!Wire::match(request, parent, 7, op, Wire::Phase::ConfirmRestoration));
+            Wire::RestorationReceipt response{};
+            check(!Wire::encodeTerminals(parent, 7, scenario == Stale ? op+1 : op, slots, response));
+            FD inert(open("/dev/null", O_RDONLY | O_CLOEXEC));
+            const int extra = inert.fd();
+            if (scenario == OldReceipt) {
+                Wire::TerminalReceipt old{};
+                check(!Wire::encode(parent, 7, op, Wire::Phase::TerminalDelivered, old.binding));
+                check(!sendSupervisorPacket(server.fd(), &old, sizeof(old)));
+            } else {
+                check(!sendSupervisorPacket(server.fd(), &response, sizeof(response),
+                    scenario == ExtraRight ? &extra : nullptr, scenario == ExtraRight ? 1 : 0));
+            }
+        });
+        bool started = false;
+        Wire::RestorationReceipt receipt{};
+        auto outcome = SupervisorTransport::confirmRestoration({}, client.fd(), peer, parent,
+            7, op, lifetime.fd(), slots, receipt, started);
+        responder.join();
+        check(started && outcome.succeeded() == (scenario == Valid));
+        if (scenario == Valid) check(!Wire::matchRestoration(receipt, parent, 7, op, slots));
+        else {
+            const Wire::RestorationReceipt empty{};
+            check(!std::memcmp(&receipt, &empty, sizeof(receipt)));
+        }
+    }
+}
+#endif
+
 int main() {
 	policyCancellation();
 	captureActivity();
@@ -270,6 +320,9 @@ int main() {
     issuedStandardsPackets();
 	closedSlots();
 	alarm(10);
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    restorationExchange();
+#endif
 	unexpectedDescriptor(false);
 	unexpectedDescriptor(true);
 	int pair[2];

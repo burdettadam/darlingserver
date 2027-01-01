@@ -1889,6 +1889,26 @@ calls.append(('session_pty_open', [('number', 'uint32_t'), ('metadata_only', 'ui
 calls.append(('session_accounting_open', [('writable', 'uint32_t')],
     [('record', '@fd')], BOUNDED_CALL))
 
+calls.append(('session_pty_owner', [('number', 'uint32_t'), ('device', 'uint64_t'), ('inode', 'uint64_t'),
+    ('uid', 'uint32_t'), ('gid', 'uint32_t')], [('guest_uid', 'uint32_t')], BOUNDED_CALL))
+
+# Preserve the ordinary supervised fork ABI. Only the reservation is a right.
+calls.append(('fork_prepare_terminal', [], [
+    ('operation', 'uint64_t'), ('reservation_fd', '@fd'),
+    ('user_slot', 'uint32_t'), ('master_slot', 'uint32_t'), ('follower_slot', 'uint32_t')
+], BOUNDED_CALL))
+
+# Separate bounded request. Never attach descriptors to ParentReady.
+calls.append(('fork_terminal_receiver', [('operation', 'uint64_t'),
+    ('sender_fd', '@fd'), ('receiver_fd', '@fd')],
+    [('receiver_cookie', 'uint64_t'), ('supervisor_uid', 'uint32_t'), ('supervisor_gid', 'uint32_t')], BOUNDED_CALL))
+
+# Append only. The creator cannot supply terminal slots or descriptors.
+calls.append(('fork_confirm_restoration', [('operation', 'uint64_t')], [], BOUNDED_CALL))
+
+calls.append(('fork_command_terminal', [('operation', 'uint64_t')],
+    [('terminal_fd', '@fd')], BOUNDED_CALL))
+
 test_attached_stat = sys.argv[5:] == ['--test-attached-stat']
 if test_attached_stat:
 	calls.append(('test_attached_stat', [], []))
@@ -2389,7 +2409,7 @@ for call in calls:
 			internal_header.write("\t\t\t} \\\n")
 
 		internal_header.write("\t\t\t" + ("if (resultCode == 0) " if bounded else "") + "replyStruct->body." + param_name + " = " + val + "; \\\n")
-	if call_name in ('fork_parent_ready', 'fork_checkin_selected'):
+	if call_name in ('fork_parent_ready', 'fork_checkin_selected', 'fork_terminal_receiver', 'fork_confirm_restoration'):
 		internal_header.write("\t\t\t_attachSupervisedForkReply(reply, resultCode); \\\n")
 	internal_header.write("\t\t\tif (auto thread = _thread.lock()) { \\\n")
 	internal_header.write("\t\t\t\tthread->pushCallReply(shared_from_this(), std::move(reply)); \\\n")

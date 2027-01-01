@@ -82,11 +82,14 @@ class GeneratorControls(unittest.TestCase):
 
     def test_supervised_fork_reply_hooks_are_server_only(self):
         hook = '_attachSupervisedForkReply(reply, resultCode);'
-        self.assertEqual(internal.count(hook), 2)
-        for name in ('ForkParentReady', 'ForkCheckinSelected'):
-            start = internal.index('class Call::' + name + ':')
-            end = internal.index('class Call::', start + 12)
-            self.assertIn(hook, internal[start:end])
+        self.assertEqual(internal.count(hook), 3)
+        for name in ('ForkParentReady', 'ForkCheckinSelected', 'ForkTerminalReceiver'):
+            body = internal.split('class Call::' + name + ':', 1)[1].split('class Call::', 1)[0]
+            self.assertEqual(body.count(hook), 1)
+        self.assertIn('dserver_callnum_fork_terminal_receiver = 231U,', header)
+        self.assertEqual(scope['calls'][230], ('fork_terminal_receiver',
+            [('operation', 'uint64_t'), ('sender_fd', '@fd'), ('receiver_fd', '@fd')],
+            [('receiver_cookie', 'uint64_t'), ('supervisor_uid', 'uint32_t'), ('supervisor_gid', 'uint32_t')], scope['BOUNDED_CALL']))
         self.assertNotIn('_attachSupervisedForkReply', header)
         self.assertNotIn('_attachSupervisedForkReply', library)
 

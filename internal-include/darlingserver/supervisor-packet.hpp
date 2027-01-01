@@ -101,7 +101,7 @@ inline int decodeSupervisorPacketN(msghdr& message, ssize_t count, size_t respon
 
 // Single nonblocking attempt. Polling, cancellation and retry policy belong
 // to the caller. The kernel supplies credentials and close-on-exec rights.
-template<size_t Capacity>
+template<size_t Capacity, bool Peek = false>
 inline int receiveSupervisorPacketN(int socket, const ucred& sender, void* body, size_t size,
 	unsigned rights, std::array<FD, Capacity>& output) {
 	static_assert(Capacity > 0 && Capacity <= 3, "bounded supervisor rights");
@@ -112,7 +112,7 @@ inline int receiveSupervisorPacketN(int socket, const ucred& sender, void* body,
 	packet.msg_iovlen = 1;
 	packet.msg_control = data;
 	packet.msg_controllen = sizeof(data);
-	ssize_t count = recvmsg(socket, &packet, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+	ssize_t count = recvmsg(socket, &packet, MSG_DONTWAIT | MSG_CMSG_CLOEXEC | (Peek ? MSG_PEEK : 0));
 	if (count < 0) return -errno;
 	return decodeSupervisorPacketN(packet, count, size, rights, sender, output);
 }

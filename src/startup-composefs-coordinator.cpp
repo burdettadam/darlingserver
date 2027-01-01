@@ -54,6 +54,11 @@
 #include <utility>
 #include <vector>
 
+#include <sys/ioctl.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
+#include <sys/eventfd.h>
+
 namespace DarlingServer {
 namespace {
 
@@ -1005,16 +1010,53 @@ int StartupComposefsChild::preparePipeStreams(StartupPipePeers& output) {
 		(*grants)[2] = NativePipe::create(peers.error, endpoints[2]);
 	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }
 	catch (const std::system_error& error) { return refuse(error.code().value() > 0 ? -error.code().value() : -EIO); }
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+	if (!getuid() || getuid()!=geteuid() || _sessionMaster) return refuse(-EPERM);
+    FD root(open("/", O_CLOEXEC|O_PATH|O_DIRECTORY));
+    if (!root) return refuse(-errno);
+    int pts = NativePath::beneath(root.fd(),"run/darling/pts", O_PATH|O_DIRECTORY,false);
+    if (pts<0) return refuse(pts);
+    FD dir(pts);
+    struct statfs fs{};
+    struct stat mount{},host{},master{},slave{};
+    if (fstatfs(pts,&fs) || fstat(pts,&mount) || lstat("/dev/pts",&host)) return refuse(-errno);
+    if (fs.f_type!=DEVPTS_SUPER_MAGIC || mount.st_dev==host.st_dev || mount.st_uid || (mount.st_mode&0022)) return refuse(-EPERM);
+    int m = NativePath::beneath(pts,"ptmx",O_RDWR|O_NOCTTY|O_NONBLOCK);
+    if (m<0) return refuse(m);
+    _sessionMaster=FD(m);
+    int lock=0;
+    if (fstat(m,&master) || !S_ISCHR(master.st_mode) || master.st_dev!=mount.st_dev ||
+        ioctl(m,TIOCSPTLCK,&lock)) return refuse(-EPERM);
+    FD replica(ioctl(m,TIOCGPTPEER,O_RDWR|O_NOCTTY|O_CLOEXEC));
+    if (!replica || fstat(replica.fd(),&slave) || slave.st_dev!=mount.st_dev || !S_ISCHR(slave.st_mode) ||
+        slave.st_uid!=getuid() || (slave.st_mode&0777)!=0600) return refuse(-EPERM);
+    unsigned int number=0;
+    if (ioctl(m,TIOCGPTN,&number)) return refuse(-errno);
+    char name[16]{};
+    if (snprintf(name,sizeof(name),"%u",number)<=0) return refuse(-EINVAL);
+    int snapshot=NativePath::beneath(pts,name,O_PATH);
+    if (snapshot<0) return refuse(snapshot);
+    FD pin(snapshot);
+    struct stat pinned{};
+    if (fstat(snapshot,&pinned) || pinned.st_dev!=slave.st_dev || pinned.st_ino!=slave.st_ino ||
+        pinned.st_rdev!=slave.st_rdev || pinned.st_mode!=slave.st_mode || pinned.st_uid!=slave.st_uid ||
+        pinned.st_gid!=slave.st_gid) return refuse(-ESTALE);
+    try { _terminalPin=std::make_shared<const std::pair<FD,unsigned>>(std::move(pin),number); }
+    catch(const std::bad_alloc&) {return refuse(-ENOMEM);}
+    char marker = 'T';
+    const int descriptors[] = {endpoints[0].fd(), endpoints[1].fd(), endpoints[2].fd(), replica.fd()};
+#else
 	char marker = 'P';
+	const int descriptors[] = {endpoints[0].fd(), endpoints[1].fd(), endpoints[2].fd()};
+#endif
 	struct iovec bytes{&marker, sizeof(marker)};
-	alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(3 * sizeof(int))]{};
+	alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(sizeof(descriptors))]{};
 	struct msghdr message{};
 	message.msg_iov = &bytes; message.msg_iovlen = 1;
 	message.msg_control = control; message.msg_controllen = sizeof(control);
 	auto header = CMSG_FIRSTHDR(&message);
 	header->cmsg_level = SOL_SOCKET; header->cmsg_type = SCM_RIGHTS;
-	header->cmsg_len = CMSG_LEN(3 * sizeof(int));
-	const int descriptors[] = {endpoints[0].fd(), endpoints[1].fd(), endpoints[2].fd()};
+	header->cmsg_len = CMSG_LEN(sizeof(descriptors));
 	memcpy(CMSG_DATA(header), descriptors, sizeof(descriptors));
 	for (;;) {
 		if (int error = waitStream(_readiness, POLLOUT, deadline); error) return refuse(error);
@@ -1048,7 +1090,7 @@ static int receiveStartupRights(int readiness, char expected, size_t rights,
 	}
 	char marker = 0;
 	struct iovec bytes{&marker, sizeof(marker)};
-	alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(3 * sizeof(int))]{};
+	alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(4 * sizeof(int))]{};
 	struct msghdr message{};
 	message.msg_iov = &bytes; message.msg_iovlen = 1;
 	message.msg_control = control;
@@ -1097,7 +1139,14 @@ int StartupComposefsChild::receiveInitialImage(int readiness, FD& output) {
 int StartupComposefsChild::receivePipeStreams(int readiness) {
 	std::array<FD, 4> incoming;
 	int64_t deadline;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+	if (int error = receiveStartupRights(readiness, 'T', 4, incoming, &deadline)) return error;
+    if (!incoming[3] || incoming[3].fd()<3 || getsid(0)!=getpid() ||
+        ioctl(incoming[3].fd(),TIOCSCTTY,0) || tcgetpgrp(incoming[3].fd())!=getpgrp()) return -ENOTTY;
+    incoming[3]={};
+#else
 	if (int error = receiveStartupRights(readiness, 'P', 3, incoming, &deadline)) return error;
+#endif
 	auto refuse = [&](int error) { shutdown(readiness, SHUT_RDWR); return error; };
 	auto validate = [](int descriptor, unsigned index, void*) -> int {
 		struct stat observed{};
@@ -1151,7 +1200,14 @@ int StartupComposefsChild::allowReady(bool requireImage) {
 	if (!initialImage || !_pipeStreams || !_releaseControl || !_expectedTracer) { retire(); return -EPERM; }
 	const int peers[] = {_pendingPeers.input.fd(), _pendingPeers.output.fd(), _pendingPeers.error.fd()};
 	int sent;
-	do { sent = sendSupervisorPacket3(_releaseControl.fd(), "P", 1, peers, 3); } while (sent == -EINTR);
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+	const int master = _sessionMaster.fd();
+    if (master<3) { retire(); return -EBADF; }
+    do { sent=sendSupervisorPacket(_releaseControl.fd(),"T",1,&master,1); } while(sent==-EINTR);
+    _sessionMaster={};
+    if (sent) { retire(); return sent; }
+#endif
+    do { sent = sendSupervisorPacket3(_releaseControl.fd(), "P", 1, peers, 3); } while (sent == -EINTR);
 	_pendingPeers = {};
 	if (sent) { retire(); return sent; }
 #endif

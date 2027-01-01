@@ -2,6 +2,7 @@
 #define _DARLINGSERVER_STARTUP_FILESYSTEM_HPP_
 
 #include <optional>
+#include <mutex>
 #include <darlingserver/startup-composefs-generation.hpp>
 #include <darlingserver/exec-routing.hpp>
 #include <darlingserver/startup-protected-generation.hpp>
@@ -14,7 +15,16 @@ namespace DarlingServer {
 class Process;
 class Server;
 class StartupComposefsChild;
-class StartupFilesystemIdentity;
+class StartupFilesystemIdentity {
+    friend class Process;
+    friend class StartupFilesystem;
+    using Pin = std::shared_ptr<const std::pair<FD,unsigned>>;
+    explicit StartupFilesystemIdentity(Pin input) : input(std::move(input)) {}
+    const Pin input;
+    mutable std::mutex terminalLock;
+    mutable Pin command;
+    mutable std::optional<uint32_t> commandUid;
+};
 class InitialImageMemoryCapture;
 class ReplacementImageMemoryCapture;
 class NativeNull;
@@ -47,6 +57,7 @@ private:
 	// One immutable handoff. A first check-in cannot pair a consumed
 	// initial capture with another check-in's streams or replacement channel.
 	struct InitialResources {
+        std::shared_ptr<const std::pair<FD,unsigned>> terminalPin;
 		std::shared_ptr<const std::array<std::shared_ptr<NativePipe>, 3>> pipes;
 		std::shared_ptr<const NativeNull> nullDevice;
 		std::shared_ptr<InitialImageMemoryCapture> initial;

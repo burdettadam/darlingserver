@@ -21,6 +21,9 @@
 #include <darlingserver/launch-requirement.h>
 #include <signal.h>
 #include <darlingserver/call.hpp>
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+#include <darlingserver/supervisor-channel.hpp>
+#endif
 #include <algorithm>
 #include <darlingserver/exec-transition.h>
 #include <darlingserver/exec-routing.hpp>
@@ -854,6 +857,24 @@ void Call::ForkPrepareSupervised::processCall() {
 	_sendReply(code, operation, std::move(reservation));
 }
 
+void Call::ForkPrepareTerminal::processCall() {
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+	int code = -ESRCH;
+	uint64_t operation = 0;
+	FD reservation;
+	std::array<int, 3> slots{};
+	try {
+		if (auto thread = _thread.lock()) {
+			if (auto process = thread->process())
+				code = process->_prepareSupervisedFork(thread, operation, reservation, &slots);
+		}
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	_sendReply(code, operation, std::move(reservation), slots[0], slots[1], slots[2]);
+#else
+	_sendReply(-EOPNOTSUPP, 0, FD{}, 0, 0, 0);
+#endif
+}
+
 void Call::ForkPrepareSelected::processCall() {
 	#ifndef DARLING_TEST_FORK_BIRTH
 	_sendReply(-EOPNOTSUPP, 0, FD{});
@@ -993,6 +1014,66 @@ void Call::ForkCheckin::processCall() {
 	_sendReply(code);
 }
 
+void Call::ForkTerminalReceiver::processCall() {
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    int code = -ESRCH;
+    ucred supervisor{};
+    uint64_t cookie{};
+    try {
+        if (auto thread = _thread.lock()) {
+            if (auto process = thread->process()) {
+                if (_body.sender_fd < 3 || _body.receiver_fd < 3 || _body.sender_fd == _body.receiver_fd) {
+                    _sendReply(-EBADF, 0, 0, 0);
+                    return;
+                }
+                std::array<FD, 2> ends{FD(_body.sender_fd), FD(_body.receiver_fd)};
+                _body.sender_fd = _body.receiver_fd = -1;
+                std::shared_ptr<SupervisedForkLease> lease;
+                code = SupervisorTransport::socketCookie(ends[1].fd(), cookie);
+                if (!code) code = process->_supervisedForkParentStep(thread, _body.operation, lease, std::move(ends), &supervisor);
+                if (!code) code = SupervisedForkReplyReceipt::create(lease,
+                    SupervisedForkReplyReceipt::Role::TerminalReceiver, _supervisedForkReply);
+            }
+        }
+    } catch (const std::bad_alloc&) { code = -ENOMEM; }
+    _sendReply(code, cookie, supervisor.uid, supervisor.gid);
+#else
+    _sendReply(-EOPNOTSUPP, 0, 0, 0);
+#endif
+}
+
+void Call::ForkCommandTerminal::processCall() {
+    FD terminal;
+    int code=-EOPNOTSUPP;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    try {
+        if (auto thread=_thread.lock())
+            if (auto process=thread->process())
+                code=process->_receiveForkCommandTerminal(thread,_body.operation,terminal);
+    } catch (const std::bad_alloc&) { code=-ENOMEM; }
+#endif
+    if (code) terminal={};
+    _sendReply(code,terminal.extract());
+}
+
+void Call::ForkConfirmRestoration::processCall() {
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    int code = -ESRCH;
+    try {
+        if (auto thread = _thread.lock()) {
+            if (auto process = thread->process()) {
+                std::shared_ptr<SupervisedForkLease> lease;
+                code = process->_supervisedForkParentStep(thread, _body.operation, lease,
+                    std::nullopt, nullptr, &_supervisedForkReply);
+            }
+        }
+    } catch (const std::bad_alloc&) { code = -ENOMEM; }
+    _sendReply(code);
+#else
+    _sendReply(-EOPNOTSUPP);
+#endif
+}
+
 void Call::ForkParentReady::processCall() {
 	int code = -EOPNOTSUPP;
 	try {
@@ -1006,7 +1087,7 @@ void Call::ForkParentReady::processCall() {
 				}
 				if (supervised) {
 					std::shared_ptr<SupervisedForkLease> lease;
-					code = process->_supervisedForkParentReady(thread, _body.operation, lease);
+					code = process->_supervisedForkParentStep(thread, _body.operation, lease);
 					if (!code) code = SupervisedForkReplyReceipt::create(lease,
 						SupervisedForkReplyReceipt::Role::ParentReady, _supervisedForkReply);
 					_sendReply(code);
@@ -2011,7 +2092,11 @@ void DarlingServer::Call::ReadonlyFilesystemClassifyNode::processCall() {
 				if (kind || access) code = -EIO;
 			} else if (route == Filesystem::ReadonlyDescriptorDisposition::OwnedPipe) {
 				if (kind || (access != DSERVER_READONLY_FILESYSTEM_ACCESS_READ && access != DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE)) code = -EIO;
-			} else if (route == Filesystem::ReadonlyDescriptorDisposition::SessionAccounting) {
+			 } else if (route == Filesystem::ReadonlyDescriptorDisposition::LocalStreamRead) {
+                if (kind || access != DSERVER_READONLY_FILESYSTEM_ACCESS_READ) code = -EIO;
+            } else if (route == Filesystem::ReadonlyDescriptorDisposition::AssignedTerminal) {
+                if (kind || access != (DSERVER_READONLY_FILESYSTEM_ACCESS_READ | DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE)) code=-EIO;
+            } else if (route == Filesystem::ReadonlyDescriptorDisposition::SessionAccounting) {
 				if (kind != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR ||
 					(access != DSERVER_READONLY_FILESYSTEM_ACCESS_READ &&
 					 access != (DSERVER_READONLY_FILESYSTEM_ACCESS_READ | DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE)))
@@ -2700,6 +2785,21 @@ void DarlingServer::Call::SessionAccountingOpen::processCall() {
 	} catch (const std::bad_alloc&) { code = -ENOMEM; }
 	catch (...) { code = -EIO; }
 	_sendReply(code, std::move(record));
+}
+
+void DarlingServer::Call::SessionPtyOwner::processCall() {
+    int code = -ESRCH;
+    uint32_t owner = UINT32_MAX;
+    FD unused;
+    try {
+        if (auto thread = _thread.lock()) {
+            if (auto process = thread->process())
+                code = process->openSessionPty(thread, _body.number, true, unused,
+                    &owner, _body.device, _body.inode, _body.uid, _body.gid);
+        }
+    } catch (const std::bad_alloc&) { code = -ENOMEM; }
+    catch (...) { code = -EIO; }
+    _sendReply(code, owner);
 }
 
 void DarlingServer::Call::SessionPtyOpen::processCall() {

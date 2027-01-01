@@ -283,9 +283,16 @@ int ReplacementImageMemoryCapture::prepareSupervisedChildChannels(pid_t child, u
     // These pins are written before Bound is sent. The caller holds this
     // immutable receipt, so check-in never waits behind the parent's exchange.
     if (!proof || !proof->_boundRequested.load(std::memory_order_acquire) || !proof->active() ||
-            proof->_issuer != issuer || proof->_operation != operation ||
-            proof->_parent.nativeProcess != _nativeProcess) return -ESTALE;
-    if (!proof->_image || !proof->_image->matches(proof->_parent.processIdentity, proof->_parent.imageSequence))
+            proof->_issuer != issuer || proof->_operation != operation || !proof->_image) return -ESTALE;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    if (proof->_inherited) {
+        const auto& initialImage = proof->_inherited->initial;
+        if (!proof->validTerminalPlan() || !initialImage.initialFor(_nativeProcess) ||
+                !proof->_image->matches(initialImage.processIdentity, 0)) return -ESTALE;
+    } else
+#endif
+    if (proof->_parent.nativeProcess != _nativeProcess ||
+            !proof->_image->matches(proof->_parent.processIdentity, proof->_parent.imageSequence))
         return -ESTALE;
     int native = -1;
     if (int error = NativePidfd::query(proof->_child.fd(), native, _nativeProcess)) return error;
@@ -312,53 +319,138 @@ int ReplacementImageMemoryCapture::prepareSupervisedChildChannels(pid_t child, u
     return proof->active() ? 0 : -EPIPE;
 }
 
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+// Called with the capture mutex held. A completed birth must belong to the
+// same initial image that received the command terminal on this channel.
+bool ReplacementImageMemoryCapture::currentInstalledOrigin(
+        const std::shared_ptr<const RetainedImageMemory>& image,
+        const std::shared_ptr<const SupervisedForkFinalization>& birth) const noexcept {
+    if (!_installedOrigin || !image || !birth || _capture.binding || _capture.error || _capture.channelError ||
+            !_standardPlanEscrowEnabled || !_standardObservationEnabled || !_standardDispositionEnabled ||
+            !_holdCompletion.load(std::memory_order_acquire) || _issuedPhase.accepted) return false;
+    const auto original = _initialCommandImage.lock();
+    const auto finalized = _installedOrigin->finalization.lock();
+    const auto& parent = _installedOrigin->parent;
+    return finalized == birth && !birth.owner_before(finalized) && !finalized.owner_before(birth) &&
+        _confirmedTerminalBirth.load(std::memory_order_acquire) == parent.birthOperation &&
+        birth->completed(parent.birthOperation) && parent.initial.initialFor(_nativeProcess) &&
+        _processIdentity == parent.initial.processIdentity && image->matches(_processIdentity, 0) &&
+        original == image && !original.owner_before(image) && !image.owner_before(original);
+}
+#endif
+
+bool ReplacementImageMemoryCapture::currentForkLease(const SupervisedForkLease& lease,
+        const std::shared_ptr<const RetainedImageMemory>& image) const {
+    if (!_supervisedFork || lease._issuer != _supervisedFork->issuer ||
+            lease._operation != _supervisedFork->operation || lease._image != image ||
+            lease._image.owner_before(image) || image.owner_before(lease._image)) return false;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    if (lease._inherited) {
+        if (!currentInstalledOrigin(image, lease.completedBirth()) || !lease.validTerminalPlan()) return false;
+        const auto& parent = *lease._inherited;
+        return parent.initial.initialFor(_nativeProcess) && parent.initial.processIdentity == _processIdentity &&
+            parent.birthOperation == _installedOrigin->parent.birthOperation && !_supervisedFork->terminalDelivered;
+    }
+#endif
+    return SupervisorStandardProtocol::validBinding(lease._parent) &&
+        SupervisorStandardProtocol::sameBinding(lease._parent, _supervisedFork->parent) &&
+        currentStandardImage(_supervisedFork->parent, image);
+}
+
 NativeWorkOutcome ReplacementImageMemoryCapture::prepareSupervisedFork(const NativeWorkContext& context,
         uint64_t issuer, uint64_t operation, const std::shared_ptr<const RetainedImageMemory>& image,
-        int parentPin, bool invokingIdentity, FD& initial, FD& replacement, std::shared_ptr<SupervisedForkLease>& outputLease) {
+        int parentPin, bool invokingIdentity,
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        const std::shared_ptr<const SupervisedForkFinalization>& monitorBirth,
+#endif
+        FD& initial, FD& replacement, std::shared_ptr<SupervisedForkLease>& outputLease) {
     if (&initial == &replacement || initial.fd() >= 0 || replacement.fd() >= 0 || parentPin < 0 || outputLease) return {-EINVAL};
     const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + captureTimeout);
     std::unique_lock lock(_mutex, std::defer_lock);
     if (auto result = budget.lock(lock); !result.succeeded()) return result;
     if (int error = checkForkParent(image, parentPin)) return {error};
-    if (!_standardPlanEscrowEnabled || !_standardObservationEnabled || !_standardDispositionEnabled ||
-            !_holdCompletion.load() || !_issuedPhase.accepted || _issuedPhase.stop != IssuedPhase::Stop::Spent)
-        return {-EPERM};
-    const auto& parent = _issuedPhase.binding;
-    const auto& command = _standardPhases[0];
-    if (!parent.imageSequence || !SupervisorStandardProtocol::sameBinding(command.binding, parent))
-        return {-ESTALE};
-    if (command.command) {
-        if (_forkReadySequence.load(std::memory_order_acquire) != parent.imageSequence) return {-ESTALE};
-        SupervisorStandardProtocol::CommandRequest selectedCommand{};
-        if (int error = SupervisorStandardProtocol::encodeCommand(parent, *command.command, selectedCommand))
-            return {error};
-    } else {
-        if (_ordinaryForkReadySequence.load(std::memory_order_acquire) != parent.imageSequence) return {-ESTALE};
-        if (!invokingIdentity) return {-EPERM};
-    }
-    if (_supervisedFork) {
-        if (_supervisedFork->outcome && _supervisedFork->outcome->load(std::memory_order_acquire) ==
-                SupervisedForkLease::Outcome::Finalized) _supervisedFork.reset();
-    }
-    if (!currentStandardImage(parent, image) || _supervisedFork || operation <= _lastSupervisedFork)
-        return {-ESTALE};
     using Wire = SupervisorForkProtocol;
+    const auto& command = _standardPhases[0];
+    const auto& parent = _issuedPhase.binding;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    if (monitorBirth) {
+        if (!currentInstalledOrigin(image, monitorBirth) || command.command || _supervisedFork ||
+                operation <= _lastSupervisedFork) return {-ESTALE};
+    } else
+#endif
+    {
+        if (!_standardPlanEscrowEnabled || !_standardObservationEnabled || !_standardDispositionEnabled ||
+                !_holdCompletion.load() || !_issuedPhase.accepted || _issuedPhase.stop != IssuedPhase::Stop::Spent)
+            return {-EPERM};
+        if (!parent.imageSequence || !SupervisorStandardProtocol::sameBinding(command.binding, parent))
+            return {-ESTALE};
+        if (command.command) {
+            if (_forkReadySequence.load(std::memory_order_acquire) != parent.imageSequence) return {-ESTALE};
+            SupervisorStandardProtocol::CommandRequest selectedCommand{};
+            if (int error = SupervisorStandardProtocol::encodeCommand(parent, *command.command, selectedCommand))
+                return {error};
+        } else {
+            if (_ordinaryForkReadySequence.load(std::memory_order_acquire) != parent.imageSequence) return {-ESTALE};
+            if (!invokingIdentity) return {-EPERM};
+        }
+        if (_supervisedFork) {
+            if (_supervisedFork->outcome && _supervisedFork->outcome->load(std::memory_order_acquire) ==
+                    SupervisedForkLease::Outcome::Finalized) _supervisedFork.reset();
+        }
+        if (!currentStandardImage(parent, image) || _supervisedFork || operation <= _lastSupervisedFork)
+            return {-ESTALE};
+    }
     Wire::Frame request{}, response{};
-    if (int error = Wire::encode(parent, issuer, operation, Wire::Phase::Prepare, request)) return {error};
     SupervisorTransport::Reply reply;
     bool started = false;
     FD guard(fcntl(_channel.fd(), F_DUPFD_CLOEXEC, 3));
     if (guard.fd() < 0) return {-errno};
     std::shared_ptr<SupervisedForkLease> lease;
-    try { lease.reset(new SupervisedForkLease(std::move(guard), parent, issuer, operation, image)); }
+    using Mode = SupervisedForkLease::TerminalMode;
+    auto mode = Mode::Receiver;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    if (command.command) mode = Mode::Restoration;
+#endif
+    try {
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        if (monitorBirth)
+            lease.reset(new SupervisedForkLease(std::move(guard), _installedOrigin->parent, monitorBirth,
+                issuer, operation, image));
+        else
+#endif
+            lease.reset(new SupervisedForkLease(std::move(guard), parent, issuer, operation, image, mode));
+    }
     catch (const std::bad_alloc&) { return {-ENOMEM}; }
+    if (int error = lease->encodeFrame(Wire::Phase::Prepare, request)) return {error};
     _lastSupervisedFork = operation;
     lease->_outcome->store(SupervisedForkLease::Outcome::Pending, std::memory_order_release);
-    auto result = SupervisorTransport::exchange(budget, _channel.fd(), _supervisor,
-        &request, sizeof(request), &response, sizeof(response), 2, parentPin, reply, started);
-    if (result.succeeded()) {
-        if (int error = Wire::match(response, parent, issuer, operation, Wire::Phase::Prepared)) result = {error};
+    void* packet = &response;
+    size_t packetSize = sizeof(response);
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    Wire::RestorationPrepared prepared{};
+    if (command.command) {
+        packet = &prepared;
+        packetSize = sizeof(prepared);
     }
+#endif
+    auto result = SupervisorTransport::exchange(budget, _channel.fd(), _supervisor,
+        &request, sizeof(request), packet, packetSize, 2, parentPin, reply, started);
+    if (result.succeeded()) {
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+        if (command.command) {
+            Wire::TerminalNumbers numbers{};
+            if (int error = Wire::decodeTerminals(prepared, parent, issuer, operation, numbers)) result = {error};
+            else lease->_parentTerminals = numbers;
+        } else
+#endif
+        if (int error = lease->matchFrame(response, Wire::Phase::Prepared)) result = {error};
+    }
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    if (result.succeeded() && monitorBirth) {
+        result = {checkForkParent(image, parentPin)};
+        if (result.succeeded() && !currentInstalledOrigin(image, monitorBirth)) result = {-ESTALE};
+    }
+#endif
     if (result.succeeded()) result = budget.checkpoint();
     if (!result.succeeded()) {
         if (started) {
@@ -368,7 +460,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::prepareSupervisedFork(const Nat
         if (!started) lease->_outcome->store(SupervisedForkLease::Outcome::Unarmed, std::memory_order_release);
         return result;
     }
-    SupervisedFork pending{parent, issuer, operation, false, false, lease, lease->_outcome};
+    SupervisedFork pending{lease->_parent, issuer, operation, false, false, lease, lease->_outcome};
     lease->_initial = FD(fcntl(reply.first.fd(), F_DUPFD_CLOEXEC, 3));
     if (lease->_initial.fd() < 0) { _capture.channelError = -errno; lease->cancel(); return {_capture.channelError}; }
     lease->_replacement = FD(fcntl(reply.second.fd(), F_DUPFD_CLOEXEC, 3));
@@ -380,6 +472,126 @@ NativeWorkOutcome ReplacementImageMemoryCapture::prepareSupervisedFork(const Nat
     return {};
 }
 
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+NativeWorkOutcome ReplacementImageMemoryCapture::receiveInstalledCommandTerminal(
+        const NativeWorkContext& context,const SupervisorStandardProtocol::Binding& parent,
+        uint64_t issuer,uint64_t operation,uint64_t childIdentity,int slot,
+        const std::shared_ptr<const RetainedImageMemory>& image,int childPin,int commandIdentity,
+        const std::shared_ptr<const SupervisedForkFinalization>& finalization,FD& output) {
+    if (output || !image || !finalization) return {-EINVAL};
+    const auto budget=context.withDeadline(NativeWorkContext::Clock::now()+captureTimeout);
+    std::unique_lock lock(_mutex,std::defer_lock);
+    if (auto result=budget.lock(lock); !result.succeeded()) return result;
+    auto current=[&]() -> int {
+        if (!finalization->committed() || !childIdentity || !image->matches(childIdentity,0) ||
+                _initialCommandImage.lock()!=image || _capture.binding || _processIdentity!=childIdentity ||
+                !_standardPlanEscrowEnabled || !_holdCompletion.load(std::memory_order_acquire))
+            return -ESTALE;
+        return checkForkParent(image,childPin);
+    };
+    if (_commandTerminalAttempted) return {-EALREADY};
+    if (int error=current()) return {error};
+    _commandTerminalAttempted=true;
+    bool started=false;
+    FD pending;
+    auto result=SupervisorTransport::receiveCommandTerminal(budget,_channel.fd(),_supervisor,
+        parent,issuer,operation,_nativeProcess,childIdentity,slot,childPin,commandIdentity,pending,started);
+    if (result.succeeded()) result=budget.checkpoint();
+    if (result.succeeded()) result={current()};
+    if (!result.succeeded()) {
+        if (started) {
+            _capture.channelError=retiredTransportStatus(result);
+            if (_channel) shutdown(_channel.fd(),SHUT_RDWR);
+        }
+        return result;
+    }
+    // Record success only after both the transport and the post-exchange
+    // identity checks. An attempted receipt is not an installed origin.
+    _installedOrigin=InstalledOrigin{{{1,_nativeProcess,childIdentity,0},operation},finalization};
+    output=std::move(pending);
+    return {};
+}
+
+NativeWorkOutcome ReplacementImageMemoryCapture::confirmParentRestoration(const NativeWorkContext& context,
+        uint64_t issuer, uint64_t operation, const std::shared_ptr<const RetainedImageMemory>& image,
+        int parentPin, const std::shared_ptr<SupervisedForkLease>& lease,
+        std::shared_ptr<SupervisedForkReplyReceipt>& receipt) {
+    using Mode = SupervisedForkLease::TerminalMode;
+    if (!lease || receipt) return {-EINVAL};
+    const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + captureTimeout);
+    std::unique_lock lock(_mutex, std::defer_lock);
+    if (auto result = budget.lock(lock); !result.succeeded()) return result;
+    if (int error = checkForkParent(image, parentPin)) return {error};
+    if (!_supervisedFork || _supervisedFork->lease.lock() != lease ||
+            _supervisedFork->issuer != issuer || _supervisedFork->operation != operation ||
+            _supervisedFork->birthObserved || _supervisedFork->terminalDelivered ||
+            lease->_terminalMode != Mode::Restoration ||
+            !currentStandardImage(_supervisedFork->parent, image)) {
+        lease->cancel();
+        return {-ESTALE};
+    }
+    SupervisorForkProtocol::TerminalNumbers slots{};
+    if (int error = lease->preparedTerminals(issuer, operation, image, &slots)) {
+        lease->cancel();
+        return {error};
+    }
+    bool started = false;
+    SupervisorForkProtocol::RestorationReceipt proof{};
+    auto result = SupervisorTransport::confirmRestoration(budget, _channel.fd(), _supervisor,
+        _supervisedFork->parent, issuer, operation, parentPin, slots, proof, started);
+    if (result.succeeded()) result = budget.checkpoint();
+    if (result.succeeded()) result = {checkForkParent(image, parentPin)};
+    if (result.succeeded()) result = {SupervisedForkReplyReceipt::restored(lease, proof, receipt)};
+    if (!result.succeeded()) {
+        if (started) {
+            _capture.channelError = retiredTransportStatus(result);
+            if (_channel.fd() >= 0) shutdown(_channel.fd(), SHUT_RDWR);
+        }
+        lease->cancel();
+        return result;
+    }
+    _supervisedFork->terminalDelivered = Mode::Restoration;
+    return {};
+}
+
+NativeWorkOutcome ReplacementImageMemoryCapture::relayParentReceiver(const NativeWorkContext& context,
+        uint64_t issuer, uint64_t operation, const std::shared_ptr<const RetainedImageMemory>& image,
+        int parentPin, FD sender, FD receiver) {
+    const auto budget = context.withDeadline(NativeWorkContext::Clock::now() + captureTimeout);
+    std::unique_lock lock(_mutex, std::defer_lock);
+    if (auto result = budget.lock(lock); !result.succeeded()) return result;
+    if (int error = checkForkParent(image, parentPin)) return {error};
+    if (!_supervisedFork || _supervisedFork->issuer != issuer || _supervisedFork->operation != operation ||
+            _supervisedFork->birthObserved || _supervisedFork->terminalDelivered ||
+            !currentStandardImage(_supervisedFork->parent, image)) return {-ESTALE};
+    auto lease = _supervisedFork->lease.lock();
+    if (!lease) return {-EPIPE};
+    if (lease->_terminalMode != SupervisedForkLease::TerminalMode::Receiver) {
+        lease->cancel();
+        return {-EPROTO};
+    }
+    using Wire = SupervisorForkProtocol;
+    Wire::TerminalNumbers slots{};
+    if (int error = lease->preparedTerminals(issuer, operation, image, &slots)) return {error};
+    const auto& parent = _supervisedFork->parent;
+    bool started = false;
+    auto result = SupervisorTransport::exchangeParentReceiver(budget, _channel.fd(), _supervisor,
+        parent, issuer, operation, parentPin, std::move(sender), std::move(receiver), started);
+    if (result.succeeded()) result = budget.checkpoint();
+    if (result.succeeded() && !lease->active()) result = {-EPIPE};
+    if (!result.succeeded()) {
+        if (started) {
+            _capture.channelError = retiredTransportStatus(result);
+            if (_channel.fd() >= 0) shutdown(_channel.fd(), SHUT_RDWR);
+        }
+        lease->cancel();
+        return result;
+    }
+    _supervisedFork->terminalDelivered = SupervisedForkLease::TerminalMode::Receiver;
+    return {};
+}
+#endif
+
 NativeWorkOutcome ReplacementImageMemoryCapture::observeSupervisedFork(const NativeWorkContext& context,
         uint64_t issuer, uint64_t operation, const std::shared_ptr<const RetainedImageMemory>& image,
         int parentPin, FD& child) {
@@ -389,20 +601,28 @@ NativeWorkOutcome ReplacementImageMemoryCapture::observeSupervisedFork(const Nat
     if (auto result = budget.lock(lock); !result.succeeded()) return result;
     if (int error = checkForkParent(image, parentPin)) return {error};
     if (!_supervisedFork || _supervisedFork->issuer != issuer || _supervisedFork->operation != operation ||
-            _supervisedFork->birthObserved || !currentStandardImage(_supervisedFork->parent, image))
+            _supervisedFork->birthObserved)
         return {-ESTALE};
     auto lease = _supervisedFork->lease.lock();
     if (!lease || !lease->active()) return {-EPIPE};
     using Wire = SupervisorForkProtocol;
     Wire::Frame request{}, response{};
-    const auto& parent = _supervisedFork->parent;
-    if (int error = Wire::encode(parent, issuer, operation, Wire::Phase::ParentReady, request)) return {error};
+    if (!currentForkLease(*lease, image)) return {-ESTALE};
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    const auto delivered = _supervisedFork->terminalDelivered;
+    if (!lease->validTerminalPlan() || lease->_parentTerminals.has_value() != delivered.has_value() ||
+            (delivered && *delivered != lease->_terminalMode)) {
+        lease->cancel();
+        return {-EPROTO};
+    }
+#endif
+    if (int error = lease->encodeFrame(Wire::Phase::ParentReady, request)) return {error};
     SupervisorTransport::Reply reply;
     bool started = false;
     auto result = SupervisorTransport::exchange(budget, _channel.fd(), _supervisor,
         &request, sizeof(request), &response, sizeof(response), 1, parentPin, reply, started);
     if (result.succeeded()) {
-        if (int error = Wire::match(response, parent, issuer, operation, Wire::Phase::Birth)) result = {error};
+        if (int error = lease->matchFrame(response, Wire::Phase::Birth)) result = {error};
     }
     if (result.succeeded()) {
         int pid = -1;
@@ -415,6 +635,7 @@ NativeWorkOutcome ReplacementImageMemoryCapture::observeSupervisedFork(const Nat
         childPin = FD(fcntl(reply.first.fd(), F_DUPFD_CLOEXEC, 3));
         if (childPin.fd() < 0) result = {-errno};
     }
+    if (result.succeeded() && !currentForkLease(*lease, image)) result = {-ESTALE};
     if (result.succeeded()) result = budget.checkpoint();
     if (!result.succeeded()) {
         if (started) {
@@ -438,22 +659,23 @@ NativeWorkOutcome ReplacementImageMemoryCapture::acknowledgeSupervisedFork(const
     if (auto result = budget.lock(lock); !result.succeeded()) return result;
     if (int error = checkForkParent(image, parentPin)) return {error};
     if (!_supervisedFork || _supervisedFork->issuer != issuer || _supervisedFork->operation != operation ||
-            !_supervisedFork->birthObserved || _supervisedFork->childBound || !currentStandardImage(_supervisedFork->parent, image))
+            !_supervisedFork->birthObserved || _supervisedFork->childBound)
         return {-ESTALE};
     auto lease = _supervisedFork->lease.lock();
     if (!lease || !lease->active()) return {-EPIPE};
     using Wire = SupervisorForkProtocol;
     Wire::Frame request{}, response{};
-    const auto& parent = _supervisedFork->parent;
-    if (int error = Wire::encode(parent, issuer, operation, Wire::Phase::Bound, request)) return {error};
+    if (!currentForkLease(*lease, image)) return {-ESTALE};
+    if (int error = lease->encodeFrame(Wire::Phase::Bound, request)) return {error};
     SupervisorTransport::Reply reply;
     bool started = false;
     lease->_boundRequested.store(true, std::memory_order_release);
     auto result = SupervisorTransport::exchange(budget, _channel.fd(), _supervisor,
         &request, sizeof(request), &response, sizeof(response), 0, parentPin, reply, started);
     if (result.succeeded()) {
-        if (int error = Wire::match(response, parent, issuer, operation, Wire::Phase::BoundAck)) result = {error};
+        if (int error = lease->matchFrame(response, Wire::Phase::BoundAck)) result = {error};
     }
+    if (result.succeeded() && !currentForkLease(*lease, image)) result = {-ESTALE};
     if (result.succeeded()) result = budget.checkpoint();
     if (!result.succeeded()) {
         if (started) {
@@ -474,22 +696,23 @@ NativeWorkOutcome ReplacementImageMemoryCapture::completeSupervisedFork(const Na
     if (auto result = budget.lock(lock); !result.succeeded()) return result;
     if (int error = checkForkParent(image, parentPin)) return {error};
     if (!_supervisedFork || _supervisedFork->issuer != issuer || _supervisedFork->operation != operation ||
-            !_supervisedFork->birthObserved || !_supervisedFork->childBound || !currentStandardImage(_supervisedFork->parent, image))
+            !_supervisedFork->birthObserved || !_supervisedFork->childBound)
         return {-ESTALE};
     auto lease = _supervisedFork->lease.lock();
     if (!lease || lease->_outcome->load(std::memory_order_acquire) != SupervisedForkLease::Outcome::ChannelsTaken)
         return {-EPIPE};
     using Wire = SupervisorForkProtocol;
     Wire::Frame request{}, response{};
-    const auto& parent = _supervisedFork->parent;
-    if (int error = Wire::encode(parent, issuer, operation, Wire::Phase::Install, request)) return {error};
+    if (!currentForkLease(*lease, image)) return {-ESTALE};
+    if (int error = lease->encodeFrame(Wire::Phase::Install, request)) return {error};
     SupervisorTransport::Reply reply;
     bool started = false;
     auto result = SupervisorTransport::exchange(budget, _channel.fd(), _supervisor,
         &request, sizeof(request), &response, sizeof(response), 0, parentPin, reply, started);
     if (result.succeeded()) {
-        if (int error = Wire::match(response, parent, issuer, operation, Wire::Phase::Installed)) result = {error};
+        if (int error = lease->matchFrame(response, Wire::Phase::Installed)) result = {error};
     }
+    if (result.succeeded() && !currentForkLease(*lease, image)) result = {-ESTALE};
     if (result.succeeded()) result = budget.checkpoint();
     if (!result.succeeded()) {
         if (started) {
@@ -515,6 +738,9 @@ int ReplacementImageMemoryCapture::bindInitial(const std::shared_ptr<const Retai
 	if (!lock.owns_lock()) return -EBUSY;
 	if (_capture.binding || (_processIdentity && _processIdentity != image->_processIdentity)) return -ESTALE;
 	_processIdentity = image->_processIdentity;
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+    _initialCommandImage=image;
+#endif
 	return 0;
 }
 
