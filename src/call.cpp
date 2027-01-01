@@ -2011,6 +2011,11 @@ void DarlingServer::Call::ReadonlyFilesystemClassifyNode::processCall() {
 				if (kind || access) code = -EIO;
 			} else if (route == Filesystem::ReadonlyDescriptorDisposition::OwnedPipe) {
 				if (kind || (access != DSERVER_READONLY_FILESYSTEM_ACCESS_READ && access != DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE)) code = -EIO;
+			} else if (route == Filesystem::ReadonlyDescriptorDisposition::SessionAccounting) {
+				if (kind != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR ||
+					(access != DSERVER_READONLY_FILESYSTEM_ACCESS_READ &&
+					 access != (DSERVER_READONLY_FILESYSTEM_ACCESS_READ | DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE)))
+					code = -EIO;
 			} else if (route != Filesystem::ReadonlyDescriptorDisposition::Managed ||
 				(kind != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR && kind != DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY) ||
 				access != DSERVER_READONLY_FILESYSTEM_ACCESS_READ) code = -EIO;
@@ -2682,6 +2687,20 @@ void DarlingServer::Call::ReadonlyFilesystemSetFlags::processCall() {
 	catch (...) { code = -EIO; }
 	_sendReply(code > 0 ? -EIO : code);
 };
+
+void DarlingServer::Call::SessionAccountingOpen::processCall() {
+	int code = -ESRCH;
+	FD record;
+	try {
+		if (auto thread = _thread.lock()) {
+			if (auto process = thread->process())
+				code = _body.writable > 1 ? -EINVAL :
+					process->openSessionAccounting(thread, _body.writable, record);
+		}
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (...) { code = -EIO; }
+	_sendReply(code, std::move(record));
+}
 
 void DarlingServer::Call::SessionPtyOpen::processCall() {
 	int code = -ESRCH;

@@ -1886,6 +1886,9 @@ calls.append(('fork_prepare_supervised', [],
 calls.append(('session_pty_open', [('number', 'uint32_t'), ('metadata_only', 'uint32_t')],
     [('terminal', '@fd')], BOUNDED_CALL))
 
+calls.append(('session_accounting_open', [('writable', 'uint32_t')],
+    [('record', '@fd')], BOUNDED_CALL))
+
 test_attached_stat = sys.argv[5:] == ['--test-attached-stat']
 if test_attached_stat:
 	calls.append(('test_attached_stat', [], []))

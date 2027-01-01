@@ -140,7 +140,8 @@ int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& threa
 		capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
 		if (_imageMemory && _imageMemory->matches(eternalID(), _execImageSequence)) {
 			if (operation.session->startupIdentity)
-				capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_SESSION_PTY;
+				capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_SESSION_PTY |
+					DSERVER_READONLY_FILESYSTEM_CAP_SESSION_ACCOUNTING;
 			capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_GUEST_READ_DELIVERY |
 				DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS;
 			if (_architecture == Architecture::x86_64)
@@ -238,6 +239,49 @@ int Process::readonlyFilesystemClassify(const std::shared_ptr<Thread>& thread, i
 		if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
 		output = operation.nativePipe ? ReadonlyDescriptorDisposition::Native : ReadonlyDescriptorDisposition::Managed;
 	}
+	return 0;
+}
+
+// Only the disposable supervisor's private, single-user accounting file.
+// No creation, truncation, caller-supplied name or privileged guest access.
+static int sessionAccountingFile(const OperationCredentials& ids, bool writable, FD& output) {
+	const uid_t owner = geteuid();
+	const gid_t group = getegid();
+	if (!owner || !group || owner != getuid() || group != getgid() ||
+			ids.realUid != owner || ids.effectiveUid != owner ||
+			ids.realGid != group || ids.effectiveGid != group) return -EPERM;
+	FD root(open("/", O_DIRECTORY | O_PATH | O_CLOEXEC));
+	if (!root) return -errno;
+	int fd = NativePath::beneath(root.fd(), "run/darling/accounting", O_DIRECTORY | O_PATH, false);
+	if (fd < 0) return fd;
+	FD directory(fd);
+	struct statfs fs{};
+	struct stat mount{}, parent{}, info{};
+	if (fstatfs(fd, &fs) || fstat(fd, &mount) || lstat("/run/darling", &parent)) return -errno;
+	if (fs.f_type != TMPFS_MAGIC || mount.st_dev == parent.st_dev ||
+			!S_ISDIR(parent.st_mode) || parent.st_uid || (parent.st_mode & 0022) ||
+			mount.st_uid || (mount.st_mode & 07777) != 0711) return -EPERM;
+	fd = NativePath::beneath(directory.fd(), "utmpx", (writable ? O_RDWR : O_RDONLY) | O_NONBLOCK);
+	if (fd < 0) return fd;
+	FD pending(fd);
+	if (fstat(fd, &info)) return -errno;
+	if (!S_ISREG(info.st_mode) || info.st_dev != mount.st_dev || info.st_nlink != 1 ||
+			info.st_uid != owner || info.st_gid != group || (info.st_mode & 07777) != 0600) return -EPERM;
+	if (fcntl(fd, F_SETFL, 0)) return -errno;
+	output = std::move(pending);
+	return 0;
+}
+
+int Process::openSessionAccounting(const std::shared_ptr<Thread>& thread, bool writable, FD& output) {
+	ProcessOperation operation;
+	if (int error = _selectReadonlyFilesystem(thread, nullptr, operation, true); error) return error;
+	FD pending;
+	if (int error = sessionAccountingFile(operation.credentials, writable, pending)) return error;
+	std::shared_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+	std::lock(lock, threadLock);
+	if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
+	output = std::move(pending);
 	return 0;
 }
 
@@ -878,6 +922,32 @@ int Process::readonlyFilesystemClassifyNode(const std::shared_ptr<Thread>& threa
 		FD captured;
 		if (int error = captureDescriptor(descriptor, captured)) return error;
 		route = selected; kind = access = 0;
+		return 0;
+	}
+	// The RPC owns this received alias throughout classification. A native
+	// regular file is eligible only if it matches this session's exact inode.
+	struct stat observed{};
+	if (fstat(descriptor, &observed)) return -errno;
+	if (S_ISREG(observed.st_mode)) {
+		const int flags = fcntl(descriptor, F_GETFL);
+		if (flags < 0) return -errno;
+		const bool writable = (flags & O_ACCMODE) == O_RDWR;
+		if ((flags & O_PATH) || (!writable && (flags & O_ACCMODE) != O_RDONLY)) return -EBADF;
+		ProcessOperation operation;
+		if (int error = _selectReadonlyFilesystem(thread, nullptr, operation, true); error) return error;
+		FD reference;
+		if (int error = sessionAccountingFile(operation.credentials, writable, reference)) return error;
+		struct stat expected{};
+		if (fstat(reference.fd(), &expected)) return -errno;
+		if (observed.st_dev != expected.st_dev || observed.st_ino != expected.st_ino) return -EBADF;
+		std::shared_lock lock(_rwlock, std::defer_lock);
+		std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+		std::lock(lock, threadLock);
+		if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
+		route = ReadonlyDescriptorDisposition::SessionAccounting;
+		kind = DSERVER_READONLY_FILESYSTEM_KIND_REGULAR;
+		access = DSERVER_READONLY_FILESYSTEM_ACCESS_READ |
+			(writable ? DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE : 0);
 		return 0;
 	}
 	ProcessOperation operation; FD captured;

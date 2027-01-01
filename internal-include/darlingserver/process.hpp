@@ -937,6 +937,7 @@ namespace DarlingServer {
 		// that slot. No client-supplied import or fork inheritance is admitted.
 		int createNativePipe(const std::shared_ptr<Thread>& thread, FD& reader, FD& writer);
 		int openSessionPty(const std::shared_ptr<Thread>& thread, uint32_t number, bool metadataOnly, FD& output);
+		int openSessionAccounting(const std::shared_ptr<Thread>& thread, bool writable, FD& output);
 		int developmentFilesystemUmask(const std::shared_ptr<Thread>& thread, uint16_t mask, uint16_t& previous);
 		int developmentFilesystemChdir(const std::shared_ptr<Thread>& thread, const std::string& path,
 			bool threadOnly = false, const Filesystem::DevelopmentHandle* directory = nullptr);
