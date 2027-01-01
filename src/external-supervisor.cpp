@@ -2616,13 +2616,19 @@ int ExternalSupervisor::captureLoaderImage(NativeExecGenerationObserver& observe
 }
 
 int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer,
-	SupervisorCaptureBinding& replacement, const NativeWorkContext& context, OrdinaryCompletion completion) {
-	if (completion != OrdinaryCompletion::Confirm && completion != OrdinaryCompletion::SuccessfulExit)
+	SupervisorCaptureBinding& replacement, const NativeWorkContext& context,
+	OrdinaryCompletion completion, std::optional<uint8_t>& commandExit) {
+	commandExit.reset();
+	const bool command = completion == OrdinaryCompletion::CommandExit;
+	if (!command && completion != OrdinaryCompletion::Confirm && completion != OrdinaryCompletion::SuccessfulExit)
 		return -EINVAL;
 	if (!observer.ownerThread()) return -EPERM;
 	if (!_memoryObserverSession || observer._session != _memoryObserverSession) return -ESTALE;
 	if (_initialIdentity || _nativeMemoryEvent || _last.imageSequence) return -EALREADY;
 	if (!_memoryLaunch || !_memoryLaunch->escrowStandardPlans) return -EOPNOTSUPP;
+	if (command && (!_memoryLaunch->deliverInitialImage || _memoryLaunch->restricted ||
+			!_memoryLaunch->commandLine)) return -EPERM;
+	std::optional<uint8_t> observedExit;
 
 	auto refuse = [&](int error) { observer.beginRetirement(); return retire(error); };
 	try {
@@ -2634,7 +2640,7 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 		using Generation = NativeExecGenerationObserver::Generation;
 		Generation first, resumed;
 		SupervisorCaptureBinding initial, next;
-		const auto stdio = completion == OrdinaryCompletion::SuccessfulExit ?
+		const auto stdio = completion != OrdinaryCompletion::Confirm ?
 			LaunchStdio::Detached : LaunchStdio::Unspecified;
 		if (int error = captureLoaderImage(observer, true, stdio, initial, first, budget)) return refuse(error);
 		if (int error = captureLoaderImage(observer, false, LaunchStdio::Unspecified, next, resumed, budget))
@@ -2666,7 +2672,7 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 			if (int error = resumeLoader(observer, confirmed, budget)) return refuse(error);
 			Generation completed;
 			if (int error = holdRepairForCompletion(observer, admit, standards, completed, budget)) return refuse(error);
-			if (completion == OrdinaryCompletion::SuccessfulExit) {
+			if (command || completion == OrdinaryCompletion::SuccessfulExit) {
 				int status = 0;
 				// A fork can be serviced while waiting for this image to exit.
 				// Arm the group wait before resume so it can validate and deliver
@@ -2681,7 +2687,9 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 							if (int error = verifyHeldRepair(observer, admit, standards)) return error;
 							return observerStatus();
 						}, serviceFork))) return refuse(error);
-				if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return refuse(-ECHILD);
+				if (!WIFEXITED(status)) return refuse(-ECHILD);
+				if (command) observedExit = WEXITSTATUS(status);
+				else if (WEXITSTATUS(status) != 0) return refuse(-ECHILD);
 #ifdef DSERVER_QUALIFY_UID_OUTPUT
 				standards.discard();
 				_launchStreams.reset();
@@ -2712,6 +2720,7 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 		if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision, _memoryLaunch->scopeChanges)) return refuse(error);
 #endif
 		replacement = next;
+		commandExit = observedExit;
 		return 0;
 	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }
 }

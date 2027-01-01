@@ -5,7 +5,7 @@ using DarlingServer::SupervisorService::GuestRuntime;
 
 #ifdef DSERVER_OBSERVED_STARTUP
 namespace DarlingServer::SupervisorService {
-int observeStartup(const char* account, ExternalSupervisor::OrdinaryCompletion completion, bool command = false);
+int observeStartup(const char* account, ExternalSupervisor::OrdinaryCompletion completion);
 }
 #endif
 
@@ -15,7 +15,7 @@ int main(int argc, char** argv) {
 		using Completion = DarlingServer::ExternalSupervisor::OrdinaryCompletion;
 		using DarlingServer::SupervisorService::observeStartup;
 #ifdef DSERVER_RUN_SELECTED
-		if (!strcmp(argv[1], "--run-selected")) return observeStartup(argv[2], Completion::SuccessfulExit, true) ? 1 : 0;
+		if (!strcmp(argv[1], "--run-selected")) return observeStartup(argv[2], Completion::CommandExit) ? 1 : 0;
 #endif
 		if (!strcmp(argv[1], "--observe-start")) return observeStartup(argv[2], Completion::Confirm) ? 1 : 0;
 		if (!strcmp(argv[1], "--observe-exit")) {

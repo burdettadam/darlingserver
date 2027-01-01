@@ -389,9 +389,17 @@ same ownership, cgroup and terminal cleanup as the observed-exit test.
 
 The request contains only the opcode and an exact guest path (up to 39
 bytes). The service executes its own installed selection with no client
-arguments, environment or descriptors. Only a verified zero exit has a
-positive reply. A lost reply must never trigger a retry. Startup probes
-still return no command result. The default service remains unchanged.
+arguments, environment or descriptors. A normal exit returns its exact
+status after observer cleanup. A lost reply must never trigger a retry.
+Upgrade the launcher and supervisor together. The new request opcode
+prevents dispatch to a peer expecting the old zero-only protocol.
+
+For the nonzero case, select `/usr/bin/grep` and invoke
+`darling --run-selected /usr/bin/grep` without a pattern. Require client
+status 2 and supervisor status 0. A generic client failure (1) fails this
+check. With the same image, `--observe-exit` and `--authenticate-start`
+must still fail because a startup probe requires a zero exit. The
+default service remains unchanged.
 
 ### Terminal credential check in the disposable Linux VM
 

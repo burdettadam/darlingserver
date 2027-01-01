@@ -118,14 +118,17 @@ public:
 	static constexpr auto workerBudget = std::chrono::seconds(180);
 	// A command request names the already selected ordinary image. Never
 	// interpret client data as a path to open, arguments or a grant.
-	static constexpr char commandExitedZero = 'Z';
+	// A distinct request opcode makes mixed versions fail before execution.
+	// The former 'X' request understood only a one-byte zero-exit reply.
+	using CommandResult = std::array<uint8_t, 2>;
+	static constexpr uint8_t commandExited = 'E';
 	struct SelectedCommand {
 		std::array<char, SupervisorStandardProtocol::requestSize> bytes{};
 		size_t size = 0;
 		bool encode(std::string_view path) {
 			if (path.empty() || path.front() != '/' || path.size() >= bytes.size() ||
 					path.find('\0') != path.npos) return false;
-			bytes[0] = 'X';
+			bytes[0] = 'V';
 			std::memcpy(bytes.data() + 1, path.data(), path.size());
 			size = path.size() + 1;
 			return true;

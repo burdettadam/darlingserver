@@ -526,12 +526,12 @@ public:
 		NativeExecGenerationObserver::Generation& lastResumed, SupervisorStandardProtocol::Binding admit,
 		StandardMode mode, const NativeWorkContext& context = {}, IssuedStandards* authority = nullptr,
 		NativeExecGenerationObserver::Generation* heldConfirmation = nullptr);
-	// Confirm establishes only descriptor handoff. A one-shot installed
-	// program must additionally terminate successfully in that same generation.
-	enum class OrdinaryCompletion { Confirm, SuccessfulExit };
+	// Startup probes require success. Only an explicit ordinary command
+	// can return a verified nonzero exit from the same generation.
+	enum class OrdinaryCompletion { Confirm, SuccessfulExit, CommandExit };
 	int bootstrapOrdinary(NativeExecGenerationObserver& observer,
 		SupervisorCaptureBinding& replacement, const NativeWorkContext& context,
-		OrdinaryCompletion completion = OrdinaryCompletion::Confirm);
+		OrdinaryCompletion completion, std::optional<uint8_t>& commandExit);
 	int initial() const { return _initial.fd(); }
 	int replacement() const { return _replacement.fd(); }
 private:

@@ -116,8 +116,8 @@ class ObservedStartup final : public RuntimeIntake {
 	}
 
 public:
-	int run(const char* account, ExternalSupervisor::OrdinaryCompletion completion, bool command) {
-		if (command && completion != ExternalSupervisor::OrdinaryCompletion::SuccessfulExit) return -EINVAL;
+	int run(const char* account, ExternalSupervisor::OrdinaryCompletion completion) {
+		const bool command = completion == ExternalSupervisor::OrdinaryCompletion::CommandExit;
 		if (!account || !*account || getuid() || geteuid() || getgid() || getegid() ||
 				prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return -EPERM;
 #ifdef DSERVER_OBSERVED_APPARMOR
@@ -155,15 +155,18 @@ public:
 				pid_t server = -1, child = -1;
 				if (int error = attempt.enroll(server, child)) return error;
 				SupervisorCaptureBinding binding;
-				if (int error = attempt.bootstrapOrdinary(binding, completion)) return error;
+				std::optional<uint8_t> commandExit;
+				if (int error = attempt.bootstrapOrdinary(binding, completion, commandExit)) return error;
 				if (server <= 1 || child <= 1 || !binding.replacementFor(child, binding.processIdentity))
 					return -ESTALE;
 				// A startup-only probe still belongs exclusively to the manager.
 				if (!command) return 0;
+				if (!commandExit) return -ENODATA;
 				if (int error = attempt.retireObserved()) return error;
 				if (stopping() || !request.acceptedOrdinary(uid, gid)) return -ECANCELED;
-				if (int error = sendSupervisorPacket(request.channel(),
-						&SupervisorTransport::RequestLifetime::commandExitedZero, 1)) return error;
+				using Request = SupervisorTransport::RequestLifetime;
+				const Request::CommandResult result{Request::commandExited, *commandExit};
+				if (int error = sendSupervisorPacket(request.channel(), result.data(), result.size())) return error;
 				// Remain alive while the launcher validates the original peer.
 				const auto finish = NativeWorkContext(stopping).withDeadline(
 					Clock::now() + SupervisorTransport::timeout);
@@ -178,7 +181,7 @@ public:
 };
 }
 
-int observeStartup(const char* account, ExternalSupervisor::OrdinaryCompletion completion, bool command) {
-	return ObservedStartup{}.run(account, completion, command);
+int observeStartup(const char* account, ExternalSupervisor::OrdinaryCompletion completion) {
+	return ObservedStartup{}.run(account, completion);
 }
 }

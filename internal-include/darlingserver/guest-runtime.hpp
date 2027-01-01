@@ -211,10 +211,10 @@ protected:
 		}
 
 		int bootstrapOrdinary(SupervisorCaptureBinding& replacement,
-				ExternalSupervisor::OrdinaryCompletion completion = ExternalSupervisor::OrdinaryCompletion::Confirm) {
+				ExternalSupervisor::OrdinaryCompletion completion, std::optional<uint8_t>& commandExit) {
 			auto* session = observedSession();
 			if (!session) return -ENOTCONN;
-			if (int error = session->bootstrapOrdinary(*observer, replacement, workContext(), completion))
+			if (int error = session->bootstrapOrdinary(*observer, replacement, workContext(), completion, commandExit))
 				return retireAttempt(error);
 			return 0;
 		}
