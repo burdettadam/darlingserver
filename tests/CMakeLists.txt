@@ -1301,7 +1301,7 @@ set_tests_properties(darlingserver_guest_metadata PROPERTIES TIMEOUT 40 FAIL_REG
 add_custom_target(dserver_lifecycle_bodies DEPENDS ${gen}/process_filesystem_lifecycle.inc)
 add_dependencies(dserver_process_filesystem_test dserver_lifecycle_bodies)
 dserver_host_test(exec_retirement SOURCES ${host}/exec_retirement_test.cpp)
-target_include_directories(dserver_exec_retirement_test PRIVATE ${root}/internal-include)
+target_include_directories(dserver_exec_retirement_test PRIVATE ${root}/internal-include ${root}/duct-tape/include)
 add_dependencies(dserver_exec_retirement_test dserver_lifecycle_bodies)
 target_compile_definitions(dserver_exec_retirement_test PRIVATE PROCESS_FILESYSTEM_LIFECYCLE="${gen}/process_filesystem_lifecycle.inc")
 set_tests_properties(darlingserver_exec_retirement PROPERTIES TIMEOUT 10)

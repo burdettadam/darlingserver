@@ -1,5 +1,6 @@
 // Compile the same completion and cancellation bodies as the filesystem suite.
 // Synthetic owners exercise ordering only. No native or guest ID changes.
+#include <darlingserver/duct-tape/credentials.h>
 #include "../../internal-include/darlingserver/exec-publication.hpp"
 #include "../../internal-include/darlingserver/exec-transaction.hpp"
 #include <optional>
@@ -36,8 +37,11 @@ void dtape_task_wait_for_credentials(Task* t) {
 	t->busy=false; ++t->waits;
 }
 void dtape_task_credentials_on_exec_locked(Task* t) { REQUIRE(t->locked); ++t->ordinary; }
-bool dtape_task_apply_exec_credentials_locked(Task* task, const int* plan, bool* publish) {
-	REQUIRE(*plan == 3 && task->locked && task->owner->held);
+constexpr dtape_exec_credential_plan_t ordinaryPlan{
+	{3, 3, 3, 3, 3, 3}, 3, 3, 0755, dtape_exec_credential_policy_ordinary, false
+};
+bool dtape_task_apply_exec_credentials_locked(Task* task, const dtape_exec_credential_plan_t* plan, bool* publish) {
+	REQUIRE(ExecCredentials::sameCredentials(*plan, ordinaryPlan) && task->locked && task->owner->held);
 	++task->applied;
 	*publish = !task->error;
 	return !task->error;
@@ -76,7 +80,7 @@ struct PreparedExec {
 	uint64_t attempt;
 	std::shared_ptr<Domain> blockingDomain;
 	std::shared_ptr<const ExecStandardPlan> standardPlan{};
-	std::optional<int> credentialPlan{3};
+	std::optional<dtape_exec_credential_plan_t> credentialPlan{ordinaryPlan};
 	std::shared_ptr<const int> executable{}, image{};
 	std::shared_ptr<const Supervisor> supervisor{};
 	std::shared_ptr<const ExecStandardConfirmation> standardConfirmation{};
@@ -85,6 +89,10 @@ constexpr int NOTE_EXEC = 1;
 struct Process {
 	using ExecAttemptID = uint64_t;
 	Lock _rwlock;
+	uint64_t _terminalOwner = 0;
+	std::shared_ptr<const std::pair<FD, unsigned>> _terminalPin;
+	std::weak_ptr<const Memory> _terminalImage;
+	bool _blockingImageWorkCurrentLocked(const BlockingWorkProvenance&) const noexcept;
 	std::shared_ptr<BlockingCancellationDomain> _blockingImageLifetime = std::make_shared<BlockingCancellationDomain>();
 	Task task{&_rwlock};
 	Task* _dtapeTask = &task;
@@ -178,7 +186,7 @@ static void transactionControls() {
 	REQUIRE(tx.admit(true, session, selected, {}) == 0);
 	selected->credentialPlan.reset();
 	REQUIRE(commit() == -ESTALE && !task.locked && !task.ordinary && !retired);
-	selected->credentialPlan = 3;
+	selected->credentialPlan = ordinaryPlan;
 	REQUIRE(commit() == 0 && tx.needsPublication() && retired == 1 && !task.locked);
 	REQUIRE(commit() == -ESTALE && tx.needsPublication() && retired == 1 && task.applied == 1);
 	Task other{&lock};
