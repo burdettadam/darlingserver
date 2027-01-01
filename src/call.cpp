@@ -2683,6 +2683,20 @@ void DarlingServer::Call::ReadonlyFilesystemSetFlags::processCall() {
 	_sendReply(code > 0 ? -EIO : code);
 };
 
+void DarlingServer::Call::SessionPtyOpen::processCall() {
+	int code = -ESRCH;
+	FD terminal;
+	try {
+		if (auto thread = _thread.lock()) {
+			if (auto process = thread->process())
+				code = _body.metadata_only > 1 ? -EINVAL :
+					process->openSessionPty(thread, _body.number, _body.metadata_only, terminal);
+		}
+	} catch (const std::bad_alloc&) { code = -ENOMEM; }
+	catch (...) { code = -EIO; }
+	_sendReply(code, std::move(terminal));
+}
+
 void DarlingServer::Call::NativePipeCreate::processCall() {
 	int code = -ESRCH;
 	FD reader, writer;

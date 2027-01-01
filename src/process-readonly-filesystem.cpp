@@ -1,4 +1,8 @@
 #include <darlingserver/process.hpp>
+#include <darlingserver/native-beneath.hpp>
+#include <linux/magic.h>
+#include <sys/vfs.h>
+#include <charconv>
 #include <darlingserver/retained-image-memory.hpp>
 #include <darlingserver/readable-object.hpp>
 #include <darlingserver/recorded-stat-projection.hpp>
@@ -135,6 +139,8 @@ int Process::readonlyFilesystemCapabilities(const std::shared_ptr<Thread>& threa
 		if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
 		capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
 		if (_imageMemory && _imageMemory->matches(eternalID(), _execImageSequence)) {
+			if (operation.session->startupIdentity)
+				capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_SESSION_PTY;
 			capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_GUEST_READ_DELIVERY |
 				DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS;
 			if (_architecture == Architecture::x86_64)
@@ -232,6 +238,47 @@ int Process::readonlyFilesystemClassify(const std::shared_ptr<Thread>& thread, i
 		if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
 		output = operation.nativePipe ? ReadonlyDescriptorDisposition::Native : ReadonlyDescriptorDisposition::Managed;
 	}
+	return 0;
+}
+
+int Process::openSessionPty(const std::shared_ptr<Thread>& thread, uint32_t number, bool metadataOnly, FD& output) {
+	ProcessOperation operation;
+	if (int error = _selectReadonlyFilesystem(thread, nullptr, operation, true); error) return error;
+	const uid_t owner = geteuid();
+	if (!operation.session->startupIdentity || !owner || owner != getuid() ||
+			operation.credentials.effectiveUid != owner || operation.credentials.realUid != owner) return -EPERM;
+
+	// Only the supervisor's per-session devpts instance is eligible. Never
+	// resolve a guest-supplied pathname or fall back to the host multiplexer.
+	FD root(open("/", O_DIRECTORY | O_PATH | O_CLOEXEC));
+	if (!root) return -errno;
+	int fd = NativePath::beneath(root.fd(), "run/darling/pts", O_DIRECTORY | O_PATH, false);
+	if (fd < 0) return fd;
+	FD directory(fd);
+	struct statfs fs{};
+	struct stat mount{}, inherited{};
+	if (fstatfs(fd, &fs) || fstat(fd, &mount) || lstat("/dev/pts", &inherited)) return -errno;
+	if (fs.f_type != DEVPTS_SUPER_MAGIC || mount.st_dev == inherited.st_dev ||
+			mount.st_uid || (mount.st_mode & 0022)) return -EPERM;
+	char name[12] = "ptmx";
+	const bool master = number == DSERVER_SESSION_PTY_MASTER;
+	if (!master) {
+		auto result = std::to_chars(name, name + sizeof(name) - 1, number);
+		if (result.ec != std::errc{}) return -EINVAL;
+		*result.ptr = 0;
+	}
+	fd = NativePath::beneath(directory.fd(), name, metadataOnly ? O_PATH : O_RDWR | O_NOCTTY);
+	if (fd < 0) return fd;
+	FD pending(fd);
+	struct stat info{};
+	if (fstat(fd, &info)) return -errno;
+	if (!S_ISCHR(info.st_mode) || info.st_dev != mount.st_dev ||
+			(!master && (info.st_uid != owner || (info.st_mode & 0777) != 0600))) return -EPERM;
+	std::shared_lock lock(_rwlock, std::defer_lock);
+	std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
+	std::lock(lock, threadLock);
+	if (int error = _readonlyFilesystemPublicationStatusLocked(operation); error) return error;
+	output = std::move(pending);
 	return 0;
 }
 

@@ -1883,6 +1883,9 @@ calls.append(('legacy_held_owner', [('descriptor', '@fd')],
 calls.append(('fork_prepare_supervised', [],
     [('operation', 'uint64_t'), ('reservation_fd', '@fd')], BOUNDED_CALL))
 
+calls.append(('session_pty_open', [('number', 'uint32_t'), ('metadata_only', 'uint32_t')],
+    [('terminal', '@fd')], BOUNDED_CALL))
+
 test_attached_stat = sys.argv[5:] == ['--test-attached-stat']
 if test_attached_stat:
 	calls.append(('test_attached_stat', [], []))
