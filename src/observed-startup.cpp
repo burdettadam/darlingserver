@@ -33,6 +33,29 @@ int mountSessionTerminals() {
 	return 0;
 }
 
+// The single-user session owns its volatile accounting, never the host's
+// login database. Keep the directory under supervisor control so the
+// invoking account can update records but cannot replace the file.
+int mountSessionAccounting(uid_t uid, gid_t gid) {
+	constexpr const char* path = "/run/darling/accounting";
+	if (!uid || !gid || uid == (uid_t)-1 || gid == (gid_t)-1) return -EINVAL;
+	if (mkdir(path, 0700)) return -errno;
+	if (mount("tmpfs", path, "tmpfs", MS_NODEV | MS_NOSUID | MS_NOEXEC,
+			"size=4M,nr_inodes=2,mode=0711")) return -errno;
+	FD directory(open(path, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+	if (!directory) return -errno;
+	struct statfs fs{};
+	struct stat info{};
+	if (fstatfs(directory.fd(), &fs) || fstat(directory.fd(), &info)) return -errno;
+	if (fs.f_type != TMPFS_MAGIC || info.st_uid || (info.st_mode & 07777) != 0711) return -EPERM;
+	FD file(openat(directory.fd(), "utmpx", O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+	if (!file) return -errno;
+	if (fchown(file.fd(), uid, gid) || fstat(file.fd(), &info)) return -errno;
+	if (!S_ISREG(info.st_mode) || info.st_uid != uid || info.st_gid != gid ||
+			(info.st_mode & 07777) != 0600 || info.st_nlink != 1 || info.st_size) return -EPERM;
+	return 0;
+}
+
 // The manager names the native account independently of the installation.
 // Neither the requesting connection nor the guest supplies a state path.
 class ObservedStartup final : public RuntimeIntake {
@@ -108,6 +131,7 @@ public:
 		if (prctl(PR_SET_CHILD_SUBREAPER, 1) ||
 				unshare(CLONE_NEWNS) || mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr)) return -errno;
 		if (int error = mountSessionTerminals()) return error;
+		if (int error = mountSessionAccounting(uid, gid)) return error;
 		if (int error = openState(state)) return error;
 		gid_t group;
 		if (int error = start(group, SupervisorPolicy::Interaction::UserRequested, ManagedAccount{uid, gid}))
