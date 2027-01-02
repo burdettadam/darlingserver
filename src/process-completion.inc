@@ -78,10 +78,8 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 							_activeSelectedExec->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id) {
 						const SupervisorStandardProtocol::Binding current{3, id(), eternalID(),
 							_execImageSequence, attempt, dserver_exec_startup_admit, 0};
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
-						// All isolated VM modes require the same authorization checks.
-						// Require all preparation checks again under the task lock,
-						// plus the separate one-shot decision for this exact stop.
+						// Recheck the exact replacement under both locks. A held
+						// receipt alone cannot establish observer or slot ownership.
 						if (!repair || transaction.needsVerification()) return -ESTALE;
 						if (int error = _execPreparationStatusLocked(attempt)) return error;
 						const auto& admitted = *_activeSelectedExec->startup->admission;
@@ -92,14 +90,17 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 								plan.before_tainted || plan.executable_uid || plan.executable_gid ||
 								plan.executable_mode != 04755 || !plan.before.real_uid || !plan.before.real_gid)
 							return -EPERM;
-#ifdef DSERVER_QUALIFY_SUPERVISED_TASK
 						if (dtape_task_allows_external_observers(task.get())) return -EPERM;
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+#ifdef DSERVER_QUALIFY_SUPERVISED_TASK
 						return transaction.heldCredentialStatus(current);
 #else
 						return transaction.heldCredentialStatus(current, true);
 #endif
 #else
 						if (int error = transaction.heldCredentialStatus(current)) return error;
+						// The normal activation decision is still mandatory.
+						return admitted.status(eternalID(), attempt, plan, _activeSelectedExec->startup->disposition);
 #endif
 					}
 #endif
