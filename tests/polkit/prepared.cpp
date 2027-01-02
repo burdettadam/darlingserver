@@ -11,6 +11,8 @@ using namespace DarlingServer;
 class PreparationObserver final : public SupervisorService::RuntimeIntake {
 public:
 	int run(bool interactive) {
+		// Establish the same pre-clone state as ObservedStartup.
+		if (prctl(PR_SET_DUMPABLE, 0) || NativeChild::observedBirthStatus()) return 1;
 		gid_t group;
 		if (start(group, interactive ? SupervisorPolicy::Interaction::UserRequested :
 				SupervisorPolicy::Interaction::None) || group != 1000) return 1;
