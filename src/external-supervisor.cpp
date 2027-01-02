@@ -2905,12 +2905,31 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 			}
 			return sendReply(channel, budget, [&]() -> int {
 				if (int status = connected()) return status;
+#ifndef DSERVER_QUALIFY_HELD_CREDENTIALS
+				if (installedRepair) {
+					const auto& decision = _memoryLaunch->restricted;
+					if (!decision || decision->purpose != RestrictedPreparation::Purpose::ExecutionSpent)
+						return -EPERM;
+					const auto& identity = _memoryLaunch->identity;
+					if (int error = decision->status(_expected.manifest, _memoryLaunch->commandLine,
+							identity.uid, identity.gid)) return error;
+				}
+#endif
 				return verifyHeldRepair(observer, admit, authority);
 			}, [&] {
 				if (installedRepair) return sendSupervisorPacket(channel, &credentials, sizeof(credentials));
 				return sendSupervisorPacket(channel, &response, sizeof(response));
 			});
 		};
+#ifndef DSERVER_QUALIFY_HELD_CREDENTIALS
+		// Spend the decision before a reply can reach the committing task.
+		// An interrupted send retires this attempt; it cannot restore the grant.
+		if (installedRepair) {
+			const auto& identity = _memoryLaunch->identity;
+			if (int error = _memoryLaunch->restricted->consumeExecution(_expected.manifest,
+					_memoryLaunch->commandLine, identity.uid, identity.gid)) return refuse(error);
+		}
+#endif
 		if (int error = acknowledge(false)) return refuse(error);
 		// Keep ownership of this stop until the same server confirms token
 		// publication. A timeout, wrong tuple or disconnect retires the target.
@@ -3191,12 +3210,14 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 		}
 #endif
 		if (int error = receive()) return refuse(error);
-        if (installedRepair) {
-            if (!_memoryLaunch->restricted) return refuse(-EPERM);
-            const auto& identity = _memoryLaunch->identity;
-            if (int error = _memoryLaunch->restricted->consumeExecution(_expected.manifest,
-                    _memoryLaunch->commandLine, identity.uid, identity.gid)) return refuse(error);
-        }
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+		if (installedRepair) {
+			if (!_memoryLaunch->restricted) return refuse(-EPERM);
+			const auto& identity = _memoryLaunch->identity;
+			if (int error = _memoryLaunch->restricted->consumeExecution(_expected.manifest,
+					_memoryLaunch->commandLine, identity.uid, identity.gid)) return refuse(error);
+		}
+#endif
 		if (int error = acknowledge(true)) return refuse(error);
 		if (_memoryLaunch->deliverInitialImage) {
 			if (int error = SupervisorIssuedStandards::finalized(admit, preserve,

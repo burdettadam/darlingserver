@@ -48,14 +48,19 @@ public:
 		const decltype(SupervisorEnrollment::manifest) manifest;
 		const char* const invocation;
 		friend class ExternalSupervisor;
-		enum class Purpose { Prepare, Held, Execution };
+		enum class Purpose { Prepare, Held, Execution, ExecutionSpent };
 		Purpose purpose;
 
 		// The immutable command and manifest belong to this one launch.
 		// A consumed or cancelled decision cannot be retried.
 		int consumeExecution(const decltype(manifest)& generation, const char* line, uid_t uid, gid_t gid) noexcept {
 			if (purpose != Purpose::Execution) return -EPERM;
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+			// The isolated fork verifier requires the held qualification state.
 			purpose = Purpose::Held;
+#else
+			purpose = Purpose::ExecutionSpent;
+#endif
 			return status(generation, line, uid, gid);
 		}
 		RestrictedPreparation(const SupervisorTransport::RequestLifetime& request,
