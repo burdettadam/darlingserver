@@ -2849,10 +2849,13 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 		authority._completion = held;
 		const bool installedRepair = !preserve && _memoryLaunch->deliverInitialImage;
 		if (installedRepair != restrictedImage()) return refuse(-ESTALE);
+		// Recheck the observed process and issued streams at the completion stop,
+		// before either exchange sends its first credential reply.
+		if (installedRepair && (observer._birth != NativeExecGenerationObserver::Birth::Matched ||
+				!hasRestrictedStreams() || !_memoryLaunch->escrowStandardPlans || !authority.taken()))
+			return refuse(-EPERM);
 #ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
-		if (installedRepair && (!_memoryLaunch->restricted->qualifyHeld || !hasRestrictedStreams() ||
-				observer._birth != NativeExecGenerationObserver::Birth::Matched ||
-				!_memoryLaunch->escrowStandardPlans || !authority.taken())) return refuse(-EPERM);
+		if (installedRepair && !_memoryLaunch->restricted->qualifyHeld) return refuse(-EPERM);
 #endif
 		auto acknowledge = [&](bool published) -> int {
 			SupervisorIssuedStandards::CredentialReply credentials{};
