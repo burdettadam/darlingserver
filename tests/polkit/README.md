@@ -387,8 +387,14 @@ ordinary login client exec `darling --run-selected /usr/bin/pam-tty`
 after its agent is ready. Require status 0 from both services and the
 same ownership, cgroup and terminal cleanup as the observed-exit test.
 
-The request contains only the opcode and an exact guest path (up to 39
-bytes). The service executes its own installed selection with no client
+The request contains the opcode and the exact installed selection (up
+to 39 bytes). With no fixed arguments this is the guest path. To verify
+argument delivery, set `DARLINGSERVER_INIT_PROCESS=/bin/test` and
+`DSERVER_SELECTED_COMMAND=/bin/test 101 -lt 102` in the observed build.
+First require refusal of the same request ending in 103. Then run
+`darling --run-selected '/bin/test 101 -lt 102'` and require status 0
+from both services. The quoted text is one identifier. The service uses
+the immutable argument list from the build. It accepts no client
 arguments, environment or descriptors. A normal exit returns its exact
 status after observer cleanup. A lost reply must never trigger a retry.
 Upgrade the launcher and supervisor together. The new request opcode

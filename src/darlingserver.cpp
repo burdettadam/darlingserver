@@ -568,8 +568,8 @@ void spawnLaunchd(const char* prefix, DarlingServer::FD initialImage)
 		"--managed-root",
 #endif
 		prefix, initPath,
-#ifdef DSERVER_QUALIFICATION_ARGS
-		DSERVER_QUALIFICATION_ARGS,
+#ifdef DSERVER_FIXED_ARGS
+		DSERVER_FIXED_ARGS,
 #endif
 		NULL);
 

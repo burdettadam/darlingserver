@@ -650,6 +650,7 @@ int ExternalSupervisor::LaunchAuthority::StartIntent::receiveMarker(const Reques
 	deadline = limit < end ? limit : end;
 	if (int error = owner.checkRequest(requester, deadline)) return error;
 	const auto* installed = installation();
+	if (!command && installed && installed->requiresSelectedCommand) return -EPERM;
 	if (command && (!installed || !installed->deliverInitialImage ||
 			!installed->commandLine)) return -EPERM;
 	if (int error = requester.receiveOrdinaryMarker(marker, command ? installed->commandLine : nullptr)) return error;

@@ -21,6 +21,7 @@ struct SupervisorSelection final {
 	// Standard stream policy only. Never a grant to change credentials.
 	std::optional<SupervisorStandardProtocol::Command> privateCommand{};
 	const char* commandLine = nullptr; // Static installation configuration only.
+	bool requiresSelectedCommand = false;
 };
 
 // The installed service obtains its immutable selection only through this

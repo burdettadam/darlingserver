@@ -257,8 +257,11 @@ int DarlingServer::loadSupervisorInstallation(std::unique_ptr<const SupervisorSe
 			candidate->selection.launcherGid)) return -EINVAL;
 #endif
 	if (int error = loadExecutables(candidate->caller, candidate->server, candidate->loader)) return error;
-#ifdef DSERVER_QUALIFICATION_COMMAND
-	candidate->commandLine = DSERVER_QUALIFICATION_COMMAND;
+#ifdef DSERVER_FIXED_COMMAND
+	candidate->commandLine = DSERVER_FIXED_COMMAND;
+#ifdef DSERVER_REQUIRE_SELECTED_COMMAND
+	candidate->requiresSelectedCommand = true;
+#endif
 #elif defined(DSERVER_OBSERVED_COMMAND_PATH)
 	candidate->commandLine = DSERVER_OBSERVED_COMMAND_PATH;
 #endif
