@@ -154,13 +154,18 @@ int main() {
 	auto terminal = held;
 	terminal.stop.format = htole32(Issued::terminalHold);
 	check(!Issued::heldCredentialStatus(terminal, first, image, 501, 20, true));
+#ifdef DSERVER_QUALIFY_EXEC_DECISION
+	auto legacyTerminal = terminal;
+	legacyTerminal.stop.format = htole32(20);
+	check(Issued::heldCredentialStatus(legacyTerminal, first, image, 501, 20, true) == -ESTALE);
+#endif
 	auto single = held;
 	single.stop.format = htole32(Issued::singleHold);
 	check(!Issued::singleCredentialStatus(single, first, image, 501, 20));
 	check(Issued::singleCredentialStatus(single, first, image, 502, 20) == -ESTALE);
 	check(Issued::heldCredentialStatus(single, first, image, 501, 20, true) == -ESTALE);
 	check(Issued::heldCredentialStatus(single, first, image, 501, 20) == -ESTALE);
-	for (auto format : {18u, 19u, Issued::terminalHold, Issued::terminalPublication,
+	for (auto format : {18u, 19u, 28u, 33u, Issued::terminalHold, Issued::terminalPublication,
 			Issued::singleRequest, Issued::singlePublication, Issued::singleReceipt, Issued::singleFinal}) {
 		single.stop.format = htole32(format);
 		check(Issued::singleCredentialStatus(single, first, image, 501, 20) == -ESTALE);

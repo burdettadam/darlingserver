@@ -465,7 +465,8 @@ previous actions, require explicit denial for the same active local caller
 before prefix or bootstrap creation. In another snapshot add the execution
 action with identical subject, selection, command and image constraints.
 Run held-credentials.sh with interactive start approval. Status 76 requires
-consumption at verified publication. This build never acknowledges release.
+consumption before the first held reply and revalidation at verified
+publication. This build never acknowledges release.
 
 For the execution decision use isolated-exec.service as the disposable
 VM unit. Use snapshot disks with no host shares or network adapter. Before

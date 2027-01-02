@@ -2320,7 +2320,7 @@ int ExternalSupervisor::holdInstalledFork(NativeExecGenerationObserver& observer
         if (int error=verifyReservations(0)) return refuse(error);
 #if defined(DSERVER_QUALIFY_SUDO_EXIT) && !defined(DSERVER_QUALIFY_SUDO_DENIAL) && !defined(DSERVER_QUALIFY_SUDO_POLICY_DENIAL) && defined(SECCOMP_IOCTL_NOTIF_ADDFD)
         if (_launcher.uid==0 || !_sessionMaster || !reservation || !restrictedImage() ||
-            _memoryLaunch->restricted->purpose != RestrictedPreparation::Purpose::Held ||
+            _memoryLaunch->restricted->purpose != RestrictedPreparation::Purpose::ExecutionSpent ||
             !_memoryLaunch->restricted->qualifyHeld || !authority.taken() ||
             _streamPeers[0] || !_streamPeers[1] || !_streamPeers[2])
             return refuse(-EPERM);
@@ -2503,7 +2503,7 @@ int ExternalSupervisor::holdCommandReplacement(NativeExecGenerationObserver& cre
 			installed.initial || !installed.replacement)
 		return -ESTALE;
 #ifdef DSERVER_QUALIFY_SUDO_COMMAND
-	if (!restrictedImage() || _memoryLaunch->restricted->purpose != RestrictedPreparation::Purpose::Held ||
+	if (!restrictedImage() || _memoryLaunch->restricted->purpose != RestrictedPreparation::Purpose::ExecutionSpent ||
 			!creatorAuthority.taken() || _streamPeers[0] || !_streamPeers[1] || !_streamPeers[2]) return -ESTALE;
 	const char* target = DSERVER_SUDO_EXEC_TARGET;
 #else
@@ -2875,6 +2875,19 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 #ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
 		if (installedRepair && !_memoryLaunch->restricted->qualifyHeld) return refuse(-EPERM);
 #endif
+		auto decisionStatus = [&]() -> int {
+			if (!installedRepair) return 0;
+			const auto& decision = _memoryLaunch->restricted;
+#if defined(DSERVER_QUALIFY_HELD_CREDENTIALS) && !defined(DSERVER_QUALIFY_EXEC_DECISION)
+			constexpr auto required = RestrictedPreparation::Purpose::Held;
+#else
+			constexpr auto required = RestrictedPreparation::Purpose::ExecutionSpent;
+#endif
+			if (!decision || decision->purpose != required) return -EPERM;
+			const auto& identity = _memoryLaunch->identity;
+			return decision->status(_expected.manifest, _memoryLaunch->commandLine,
+				identity.uid, identity.gid);
+		};
 		auto acknowledge = [&](bool published) -> int {
 			SupervisorIssuedStandards::CredentialReply credentials{};
 			if (installedRepair) {
@@ -2891,23 +2904,14 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 			}
 			return sendReply(channel, budget, [&]() -> int {
 				if (int status = connected()) return status;
-#ifndef DSERVER_QUALIFY_HELD_CREDENTIALS
-				if (installedRepair) {
-					const auto& decision = _memoryLaunch->restricted;
-					if (!decision || decision->purpose != RestrictedPreparation::Purpose::ExecutionSpent)
-						return -EPERM;
-					const auto& identity = _memoryLaunch->identity;
-					if (int error = decision->status(_expected.manifest, _memoryLaunch->commandLine,
-							identity.uid, identity.gid)) return error;
-				}
-#endif
+				if (int error = decisionStatus()) return error;
 				return verifyHeldRepair(observer, admit, authority);
 			}, [&] {
 				if (installedRepair) return sendSupervisorPacket(channel, &credentials, sizeof(credentials));
 				return sendSupervisorPacket(channel, &response, sizeof(response));
 			});
 		};
-#ifndef DSERVER_QUALIFY_HELD_CREDENTIALS
+#if !defined(DSERVER_QUALIFY_HELD_CREDENTIALS) || defined(DSERVER_QUALIFY_EXEC_DECISION)
 		// Spend the decision before a reply can reach the committing task.
 		// An interrupted send retires this attempt; it cannot restore the grant.
 		if (installedRepair) {
@@ -2934,11 +2938,8 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 			if (int error = verifyHeldRepair(observer, admit, authority)) return refuse(error);
 			if (int error = observerStatus()) return refuse(error);
 			if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
-#ifdef DSERVER_QUALIFY_EXEC_DECISION
-			const auto& identity = _memoryLaunch->identity;
-			if (int error = _memoryLaunch->restricted->consumeExecution(_expected.manifest,
-					_memoryLaunch->commandLine, identity.uid, identity.gid)) return refuse(error);
-#endif
+			// Terminal qualification has no second send to revalidate the decision.
+			if (int error = decisionStatus()) return refuse(error);
 #ifdef DSERVER_QUALIFY_SUPERVISED_TASK
 			// The receipt is not permission to resume. Require the locked
 			// owner's final retirement packet and the original endpoints.
@@ -3196,14 +3197,6 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 		}
 #endif
 		if (int error = receive()) return refuse(error);
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
-		if (installedRepair) {
-			if (!_memoryLaunch->restricted) return refuse(-EPERM);
-			const auto& identity = _memoryLaunch->identity;
-			if (int error = _memoryLaunch->restricted->consumeExecution(_expected.manifest,
-					_memoryLaunch->commandLine, identity.uid, identity.gid)) return refuse(error);
-		}
-#endif
 		if (int error = acknowledge(true)) return refuse(error);
 		if (_memoryLaunch->deliverInitialImage) {
 			if (int error = SupervisorIssuedStandards::finalized(admit, preserve,
@@ -3252,7 +3245,7 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 	if (command) {
 		if (!_memoryLaunch->deliverInitialImage || !_memoryLaunch->commandLine) return -EPERM;
 		if (issue) {
-			// Admission checks the live decision. Only publication consumes it.
+			// Admission checks the live decision. The first held reply requires it to be spent.
 			if (_memoryLaunch->restricted->purpose != RestrictedPreparation::Purpose::Execution)
 				return -EPERM;
 			if (int error = memorySourceStatus()) return error;

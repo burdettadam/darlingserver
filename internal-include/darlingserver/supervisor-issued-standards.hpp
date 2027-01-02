@@ -47,13 +47,18 @@ struct SupervisorIssuedStandards {
     }
     // Terminal qualification never has a resume acknowledgement. Neither
     // preparation nor an ordinary publication can stand in for this exchange.
+#ifdef DSERVER_QUALIFY_EXEC_DECISION
+    // Older qualification peers spent the execution decision after publication.
+    static constexpr uint32_t terminalHold = 64, terminalPublication = 65;
+#else
     static constexpr uint32_t terminalHold = 20, terminalPublication = 21;
+#endif
     // Disjoint from installed and terminal exchanges at every phase.
     // A peer built for empty input cannot participate in a password exchange.
 #ifdef DSERVER_QUALIFY_SUDO_COMMAND
-    static constexpr uint32_t singleRequest = 32;
+    static constexpr uint32_t singleRequest = 71;
 #else
-    static constexpr uint32_t singleRequest = 27;
+    static constexpr uint32_t singleRequest = 66;
 #endif
     static constexpr uint32_t singleHold = singleRequest + 1, singlePublication = singleRequest + 2,
         singleReceipt = singleRequest + 3, singleFinal = singleRequest + 4;
