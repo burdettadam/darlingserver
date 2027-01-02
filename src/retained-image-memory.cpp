@@ -987,9 +987,8 @@ NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope&
 	}
 	SupervisorIssuedStandards::Frame request{}, expected{};
 	if (int error = preserve ? SupervisorIssuedStandards::preservedStop(selected, plan->openMask(), published, request, expected) :
-		published ? SupervisorIssuedStandards::publication(selected, request, expected) :
+		published ? SupervisorIssuedStandards::publication(selected, request, expected, installedRepair) :
 		SupervisorIssuedStandards::completion(selected, request, expected)) return {error};
-	if (installedRepair && published) request.format = htole32(SupervisorIssuedStandards::installedPublication);
 #ifdef DSERVER_QUALIFY_SUPERVISED_TASK
 	if (installedRepair) request.format = htole32(published ? SupervisorIssuedStandards::singlePublication :
 		SupervisorIssuedStandards::singleRequest);

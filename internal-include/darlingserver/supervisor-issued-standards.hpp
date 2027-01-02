@@ -113,9 +113,9 @@ struct SupervisorIssuedStandards {
         return 0;
     }
     static int publication(const SupervisorStandardProtocol::Binding& admit,
-            Frame& published, Frame& accepted) noexcept {
+            Frame& published, Frame& accepted, bool installedRepair) noexcept {
         if (int error = completion(admit, published, accepted)) return error;
-        published.format = htole32(10);
+        published.format = htole32(installedRepair ? installedPublication : 10);
         accepted.format = htole32(11);
         return 0;
     }

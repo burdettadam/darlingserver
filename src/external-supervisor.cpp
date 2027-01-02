@@ -2883,7 +2883,7 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 		// Keep ownership of this stop until the same server confirms token
 		// publication. A timeout, wrong tuple or disconnect retires the target.
 		if (int error = preserve ? SupervisorIssuedStandards::preservedStop(admit, authority._preservedMask, true, expected, response) :
-				SupervisorIssuedStandards::publication(admit, expected, response)) return refuse(error);
+				SupervisorIssuedStandards::publication(admit, expected, response, installedRepair)) return refuse(error);
 #ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
 		if (installedRepair) {
 #ifdef DSERVER_QUALIFY_SUPERVISED_TASK
@@ -3158,7 +3158,6 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 #endif
 		}
 #endif
-		if (installedRepair) expected.format = htole32(SupervisorIssuedStandards::installedPublication);
 		if (int error = receive()) return refuse(error);
         if (installedRepair) {
             if (!_memoryLaunch->restricted) return refuse(-EPERM);

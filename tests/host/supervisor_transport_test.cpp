@@ -313,6 +313,58 @@ static void restorationExchange() {
 }
 #endif
 
+// Exercise the installed wire sequence on one channel. No task is activated.
+static void installedPublicationExchange() {
+	using Wire = SupervisorIssuedStandards;
+	const SupervisorStandardProtocol::Binding admit{3, getpid(), 8, 1, 1, dserver_exec_startup_admit, 0};
+	const SupervisorStandardProtocol::Command image{123, {7}, 0, 0, 04755};
+	const ucred peer{getpid(), getuid(), getgid()};
+	int pair[2];
+	check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+	FD client(pair[0]), server(pair[1]), lifetime(syscall(SYS_pidfd_open, getpid(), 0));
+	const int enable = 1;
+	check(lifetime.fd() >= 0 && !setsockopt(server.fd(), SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable)));
+	std::thread supervisor([&] {
+		auto receive = [&](const Wire::Frame& expected) {
+			check(SupervisorTransport::waitCapture(NativeWorkContext{}, server.fd(),
+				lifetime.fd(), -1, POLLIN).succeeded());
+			Wire::Frame frame{};
+			FD first, second;
+			check(!receiveSupervisorPacket(server.fd(), peer, &frame, sizeof(frame), 0, first, second));
+			check(!first && !second && !std::memcmp(&frame, &expected, sizeof(frame)));
+		};
+		Wire::Frame request{}, unused{};
+		for (bool published : {false, true}) {
+			check(!(published ? Wire::publication(admit, request, unused, true) :
+				Wire::completion(admit, request, unused)));
+			check(le32toh(request.format) == (published ? 26u : 8u));
+			receive(request);
+			Wire::CredentialReply reply{};
+			check(!Wire::credentialReply(admit, image, 501, 20, published, reply));
+			check(!sendSupervisorPacket(server.fd(), &reply, sizeof(reply)));
+		}
+		check(!Wire::finalized(admit, false, 7, request));
+		receive(request);
+	});
+	for (bool published : {false, true}) {
+		Wire::Frame request{}, unused{};
+		check(!(published ? Wire::publication(admit, request, unused, true) :
+			Wire::completion(admit, request, unused)));
+		Wire::CredentialReply expected{}, reply{};
+		check(!Wire::credentialReply(admit, image, 501, 20, published, expected));
+		SupervisorTransport::Reply rights;
+		bool started = false;
+		auto outcome = SupervisorTransport::exchange(NativeWorkContext{}, client.fd(), peer,
+			&request, sizeof(request), &reply, sizeof(reply), 0, lifetime.fd(), rights, started);
+		check(started && outcome.succeeded() && !rights.first && !rights.second);
+		check(!std::memcmp(&expected, &reply, sizeof(reply)));
+	}
+	Wire::Frame final{};
+	check(!Wire::finalized(admit, false, 7, final));
+	check(!sendSupervisorPacket(client.fd(), &final, sizeof(final)));
+	supervisor.join();
+}
+
 int main() {
 	policyCancellation();
 	captureActivity();
@@ -320,6 +372,7 @@ int main() {
     issuedStandardsPackets();
 	closedSlots();
 	alarm(10);
+	installedPublicationExchange();
 #ifdef DSERVER_QUALIFY_SUDO_TERMINAL
     restorationExchange();
 #endif
