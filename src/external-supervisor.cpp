@@ -10,10 +10,8 @@
 #include <darlingserver/startup-readiness.hpp>
 #include <darlingserver/supervisor-record.hpp>
 #include <linux/close_range.h>
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
 #include <darlingserver/native-beneath.hpp>
 #include <sys/statvfs.h>
-#endif
 #include <linux/magic.h>
 #include <sys/vfs.h>
 #include <algorithm>
@@ -1630,13 +1628,12 @@ int ExternalSupervisor::resumeLoader(NativeExecGenerationObserver& observer,
 	return observer.resume(held, budget);
 }
 
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
 // Inspect the stopped init's view, not just the manager's unit properties.
 // Follow only the kernel root link relative to the pinned task directory.
 static int checkHeldRoots(int task) {
 	FD root(openat(task, "root", O_PATH | O_DIRECTORY | O_CLOEXEC));
 	if (!root) return -errno;
-#ifdef DSERVER_QUALIFY_EXEC_DECISION
+#if defined(DSERVER_QUALIFY_EXEC_DECISION) || !defined(DSERVER_QUALIFY_HELD_CREDENTIALS)
 	// The observed service has a private network. The stopped process
 	// must share it, and cannot be in the VM manager's network namespace.
 	FD network(open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC));
@@ -1690,7 +1687,6 @@ static int checkHeldRoots(int task) {
 	}
 	return 0;
 }
-#endif
 
 static int matchStartupCommand(pid_t child, int root, std::string_view command, bool replacement,
 		std::string* ordinaryArguments = nullptr, bool confirm = false) {
@@ -1892,14 +1888,12 @@ int ExternalSupervisor::respondMemory(bool initial, NativeExecGenerationObserver
 static int restrictedTable(const NativeExecGenerationObserver& observer,
 		const NativeExecGenerationObserver::Generation& generation,
 		const NativeExecGenerationObserver::LaunchBinding& launch, const NativeStandardSnapshot& issued,
-		[[maybe_unused]] const SupervisorIssuedStandards::Endpoints& endpoints) {
+		const SupervisorIssuedStandards::Endpoints& endpoints) {
 	if (int error = observer.validateHeldForLaunch(generation, launch)) return error;
 	FD task;
 	if (int error = NativeProc::openTask(launch.child,
 			launch.identity.procRoot.fd() >= 0 ? launch.identity.procRoot.fd() : AT_FDCWD, task)) return error;
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
 	if (int error = checkHeldRoots(task.fd())) return error;
-#endif
 	FD table(openat(task.fd(), "fd", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
 	if (!table) return -errno;
 	std::unique_ptr<DIR, int(*)(DIR*)> entries(fdopendir(table.fd()), closedir);
@@ -1968,14 +1962,12 @@ static int restrictedTable(const NativeExecGenerationObserver& observer,
 			constexpr char path[] = "/var/lib/darling-owner/prefix/.darlingserver.sock";
 			if (peer.sun_family != AF_UNIX || size != offsetof(sockaddr_un, sun_path) + sizeof(path) ||
 					std::memcmp(peer.sun_path, path, sizeof(path))) return -ESTALE;
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
 			sockaddr_un local{};
 			size = sizeof(local);
 			if (getsockname(fd.fd(), reinterpret_cast<sockaddr*>(&local), &size)) return -errno;
 			if (size != offsetof(sockaddr_un, sun_path) + sizeof(endpoints.sender) ||
 					local.sun_family != AF_UNIX || local.sun_path[0] ||
 					std::memcmp(local.sun_path, endpoints.sender, sizeof(endpoints.sender))) return -ESTALE;
-#endif
 			rpc = true;
 		} else if (!watch && S_ISFIFO(info.st_mode)) {
 			if ((flags & (O_ACCMODE | O_NONBLOCK | O_ASYNC | O_PATH)) != (O_NONBLOCK | O_ASYNC) ||
@@ -1985,10 +1977,8 @@ static int restrictedTable(const NativeExecGenerationObserver& observer,
 			ssize_t length = readlinkat(dirfd(entries.get()), entry->d_name, link, sizeof(link));
 			if (length < 0) return -errno;
 			if (length != sizeof(path) - 1 || std::memcmp(link, path, length)) return -ESTALE;
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
 			if (info.st_nlink != 1 || info.st_dev != le64toh(endpoints.device) ||
 					info.st_ino != le64toh(endpoints.inode)) return -ESTALE;
-#endif
 			watch = true;
 		} else return -EPERM;
 	}
@@ -2836,20 +2826,17 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 	auto receive = [&]() -> int {
 		void* packet = &request;
 		size_t packetSize = sizeof(request);
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
-		SupervisorIssuedStandards::TerminalRequest terminal{};
+		SupervisorIssuedStandards::CredentialRequest terminal{};
 		if (restrictedImage()) {
 			packet = &terminal;
 			packetSize = sizeof(terminal);
 		}
-#endif
 		if (int error = awaitInput(channel, budget, [&] {
 			FD first, second;
 			return receiveSupervisorPacket(channel, _launcher, packet, packetSize, 0, first, second);
 		})) {
 			return error;
 		}
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
 		if (restrictedImage()) {
 			request = terminal.stop;
 			const auto& endpoints = terminal.endpoints;
@@ -2857,7 +2844,6 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 			if (!authority._completion) authority._endpoints = endpoints;
 			else if (std::memcmp(&authority._endpoints, &endpoints, sizeof(endpoints))) return -ESTALE;
 		}
-#endif
 		return std::memcmp(&request, &expected, sizeof(request)) ? -ESTALE : 0;
 	};
 	if (int error = receive()) return refuse(error);

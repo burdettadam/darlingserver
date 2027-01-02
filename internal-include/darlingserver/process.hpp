@@ -718,7 +718,7 @@ namespace DarlingServer {
 		// pending attempts, task/thread state and committed credentials unchanged.
 		int beginExecReplacement(Architecture architecture, bool fromMainThread,
 			uint64_t processIdentity, ExecAttemptID attempt, int imageFD = -1);
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+#ifdef DSERVER_OBSERVED_RESTRICTED_PREPARATION
 		int dispatchExecCompletion(std::shared_ptr<Thread> thread, uint64_t processIdentity, ExecAttemptID attempt, const Address& sender);
 #else
 		int dispatchExecCompletion(std::shared_ptr<Thread> thread, uint64_t processIdentity, ExecAttemptID attempt);

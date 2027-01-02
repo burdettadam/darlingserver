@@ -181,14 +181,13 @@ public:
 			const bool preserve = _plan->mode() == Plan::Mode::PreserveExisting;
 			if (int error = SupervisorIssuedStandards::finalized(admit, preserve,
 					preserve ? _plan->openMask() : 7, frame)) return error;
-#ifdef DSERVER_QUALIFY_SUPERVISED_TASK
 			if (!preserve) {
+#ifdef DSERVER_QUALIFY_SUPERVISED_TASK
 				frame.format = htole32(SupervisorIssuedStandards::singleFinal);
-				const SupervisorIssuedStandards::TerminalRequest final{frame, scope.endpoints};
-				if (int error = sendSupervisorPacket(scope.channel.fd(), &final, sizeof(final))) return error;
-			} else
 #endif
-			if (int error = sendSupervisorPacket(scope.channel.fd(), &frame, sizeof(frame))) return error;
+				const SupervisorIssuedStandards::CredentialRequest final{frame, scope.endpoints};
+				if (int error = sendSupervisorPacket(scope.channel.fd(), &final, sizeof(final))) return error;
+			} else if (int error = sendSupervisorPacket(scope.channel.fd(), &frame, sizeof(frame))) return error;
 			scope.channel = FD();
 			if (!preserve) capture._forkReadySequence.store(admit.imageSequence, std::memory_order_release);
 			else if (_credentialPlan && _executable && !_credentialPlan->before_tainted &&

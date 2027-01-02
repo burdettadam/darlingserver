@@ -808,7 +808,7 @@ DarlingServer::Server::Server(std::string prefix, Filesystem::StartupDirectories
 	}
 };
 
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+#ifdef DSERVER_OBSERVED_RESTRICTED_PREPARATION
 int DarlingServer::Server::lifetimeIdentity(uint64_t& device, uint64_t& inode) const {
 	struct stat info{};
 	if (fstat(_aliveFD, &info)) return -errno;

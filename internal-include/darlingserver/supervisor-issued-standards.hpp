@@ -14,14 +14,14 @@ struct SupervisorIssuedStandards {
         uint32_t planKind, openMask;
     };
     static_assert(sizeof(Frame) == 40 && offsetof(Frame, planKind) == 32);
-    // Only the terminal qualification exchange carries these observations.
+    // Bind every installed restricted stop to the same RPC and lifetime endpoints.
     struct Endpoints {
         uint64_t device, inode;
         char sender[6]; // Linux autobind, including the initial abstract NUL
         uint16_t reserved;
     };
-    struct TerminalRequest { Frame stop; Endpoints endpoints; };
-    static_assert(sizeof(TerminalRequest) == 64);
+    struct CredentialRequest { Frame stop; Endpoints endpoints; };
+    static_assert(sizeof(CredentialRequest) == 64);
     // An installed private stop binds the selected set-ID image and the
     // expected untainted caller. It does not grant permission to activate.
     struct CredentialReply {

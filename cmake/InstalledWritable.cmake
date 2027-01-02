@@ -17,11 +17,16 @@ option(DSERVER_QUALIFY_RESTRICTED_PREPARATION
 # A fixed observed command can reach the supervisor's preparation stop.
 # The service still requires its separate prepare-restricted policy decision.
 # Neither this capability nor a prepared descriptor plan grants activation.
+# The restricted stop checks the /ownership mount in the held task.
+# Other writable layouts support ordinary commands only. Keep installation
+# paths on the server side rather than passing them to the supervisor.
 if(DSERVER_OBSERVED_USER_COMMAND AND DSERVER_OBSERVED_APPARMOR AND
+   DARLING_WRITABLE_STORE_PARENT STREQUAL "/ownership" AND
+   DARLING_WRITABLE_PRIVATE_PARENT MATCHES "^/ownership/" AND
    TARGET dserver_supervisor_installation AND TARGET darlingserver)
     target_compile_definitions(darlingserver PRIVATE DSERVER_OBSERVED_RESTRICTED_PREPARATION=1)
 elseif(DSERVER_QUALIFY_RESTRICTED_PREPARATION)
-    message(FATAL_ERROR "Restricted preparation requires a fixed observed command and AppArmor supervisor")
+    message(FATAL_ERROR "Restricted preparation requires a fixed observed command, AppArmor supervisor and /ownership writable layout")
 endif()
 set(DSERVER_QUALIFICATION_COMMAND "" CACHE STRING
     "Fixed image and arguments for observed preparation only, separated by single spaces")

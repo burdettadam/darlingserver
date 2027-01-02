@@ -1767,7 +1767,7 @@ void DarlingServer::Call::ExecComplete::processCall() {
 		if (auto thread = _thread.lock()) {
 			// Transfer the Thread into the submission before the stack can retire.
 			if (auto* process = thread->process().get())
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+#ifdef DSERVER_OBSERVED_RESTRICTED_PREPARATION
 				code = process->dispatchExecCompletion(std::move(thread), _body.process_identity, _body.exec_attempt, _replyAddress);
 #else
 				code = process->dispatchExecCompletion(std::move(thread), _body.process_identity, _body.exec_attempt);

@@ -137,7 +137,7 @@ namespace DarlingServer {
 		int attachStartupFilesystem(std::shared_ptr<Thread> thread);
 
 		static Server& sharedInstance();
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+#ifdef DSERVER_OBSERVED_RESTRICTED_PREPARATION
 		int lifetimeIdentity(uint64_t& device, uint64_t& inode) const;
 #endif
 

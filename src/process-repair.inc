@@ -141,7 +141,7 @@ struct DarlingServer::Process::ExecRepairWork {
 
 int DarlingServer::Process::dispatchExecCompletion(std::shared_ptr<Thread> thread,
 	uint64_t processIdentity, ExecAttemptID attempt
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+#ifdef DSERVER_OBSERVED_RESTRICTED_PREPARATION
 	, const Address& sender
 #endif
 	) {
@@ -180,7 +180,7 @@ int DarlingServer::Process::dispatchExecCompletion(std::shared_ptr<Thread> threa
 		options.provenance.phase = BlockingWorkPhase::ExecCompletion;
 		options.provenance.kind = BlockingWorkKind::PublishExec;
 	}
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+#ifdef DSERVER_OBSERVED_RESTRICTED_PREPARATION
 	if (work->selected->credentialPlan && work->selected->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id) {
 		auto& endpoints = work->endpoints;
 		if (sender.rawSize() != offsetof(sockaddr_un, sun_path) + sizeof(endpoints.sender) ||

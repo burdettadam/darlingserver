@@ -75,7 +75,7 @@ struct Reply {
 	FD first, second;
 	std::array<FD, 3> streams{};
 };
-enum class ReplyKind { ExistingProtocol, IndependentMemoryPair, IssuedStandards, StartupStandards, TerminalCredentials,
+enum class ReplyKind { ExistingProtocol, IndependentMemoryPair, IssuedStandards, StartupStandards, HeldCredentials,
 #ifdef DSERVER_QUALIFY_SUDO_TERMINAL
     TerminalReceiver, CommandTerminal,
 #endif
@@ -120,23 +120,19 @@ inline NativeWorkOutcome exchange(const NativeWorkContext& context,
 	constexpr bool receiver = false;
     constexpr bool commandTerminal = false;
 #endif
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
-	const bool terminal = kind == ReplyKind::TerminalCredentials;
-#else
-	constexpr bool terminal = false;
-#endif
+	const bool heldCredentials = kind == ReplyKind::HeldCredentials;
     if (!receiver && (endpoints[0] || endpoints[1])) return {-EINVAL};
 	if (!request || !response || !requestSize || !responseSize ||
-		(terminal && (requestSize != sizeof(SupervisorIssuedStandards::TerminalRequest) ||
+		(heldCredentials && (requestSize != sizeof(SupervisorIssuedStandards::CredentialRequest) ||
 			responseSize != sizeof(SupervisorIssuedStandards::CredentialReply) ||
 			expectedDescriptors || lifetimeDescriptor < 0)) ||
-		(!streams && !terminal && !commandTerminal && requestSize > SupervisorStandardProtocol::requestSize) ||
+		(!streams && !heldCredentials && !commandTerminal && requestSize > SupervisorStandardProtocol::requestSize) ||
 		responseSize > SupervisorStandardProtocol::responseSize || (!streams && expectedDescriptors > 2) ||
 		(streams && (expectedDescriptors != 3 || lifetimeDescriptor < 0 ||
 			(requestSize != SupervisorStandardProtocol::requestSize && requestSize != sizeof(SupervisorStandardProtocol::CommandRequest)) ||
 			responseSize != SupervisorStandardProtocol::responseSize)) ||
 		(expectedDescriptors == 2 && lifetimeDescriptor < 0) ||
-		(!streams && !terminal && !receiver && !commandTerminal && kind != ReplyKind::ExistingProtocol && kind != ReplyKind::IndependentMemoryPair && kind != ReplyKind::IssuedStandards) ||
+		(!streams && !heldCredentials && !receiver && !commandTerminal && kind != ReplyKind::ExistingProtocol && kind != ReplyKind::IndependentMemoryPair && kind != ReplyKind::IssuedStandards) ||
 		(kind == ReplyKind::IndependentMemoryPair && expectedDescriptors != 2) ||
 		(!receiver && kind != ReplyKind::IssuedStandards && (issued || issuedCount)) ||
 		(kind == ReplyKind::IssuedStandards && (expectedDescriptors || issuedCount > 3 ||

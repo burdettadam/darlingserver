@@ -318,6 +318,7 @@ static void installedPublicationExchange() {
 	using Wire = SupervisorIssuedStandards;
 	const SupervisorStandardProtocol::Binding admit{3, getpid(), 8, 1, 1, dserver_exec_startup_admit, 0};
 	const SupervisorStandardProtocol::Command image{123, {7}, 0, 0, 04755};
+	const Wire::Endpoints endpoints{1, 2, {0, 'a', '1', '2', '3', '4'}, 0};
 	const ucred peer{getpid(), getuid(), getgid()};
 	int pair[2];
 	check(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
@@ -328,10 +329,11 @@ static void installedPublicationExchange() {
 		auto receive = [&](const Wire::Frame& expected) {
 			check(SupervisorTransport::waitCapture(NativeWorkContext{}, server.fd(),
 				lifetime.fd(), -1, POLLIN).succeeded());
-			Wire::Frame frame{};
+			Wire::CredentialRequest frame{};
 			FD first, second;
 			check(!receiveSupervisorPacket(server.fd(), peer, &frame, sizeof(frame), 0, first, second));
-			check(!first && !second && !std::memcmp(&frame, &expected, sizeof(frame)));
+			check(!first && !second && !std::memcmp(&frame.stop, &expected, sizeof(expected)) &&
+				!std::memcmp(&frame.endpoints, &endpoints, sizeof(endpoints)));
 		};
 		Wire::Frame request{}, unused{};
 		for (bool published : {false, true}) {
@@ -354,14 +356,17 @@ static void installedPublicationExchange() {
 		check(!Wire::credentialReply(admit, image, 501, 20, published, expected));
 		SupervisorTransport::Reply rights;
 		bool started = false;
+		const Wire::CredentialRequest packet{request, endpoints};
 		auto outcome = SupervisorTransport::exchange(NativeWorkContext{}, client.fd(), peer,
-			&request, sizeof(request), &reply, sizeof(reply), 0, lifetime.fd(), rights, started);
+			&packet, sizeof(packet), &reply, sizeof(reply), 0, lifetime.fd(), rights, started,
+			SupervisorTransport::ReplyKind::HeldCredentials);
 		check(started && outcome.succeeded() && !rights.first && !rights.second);
 		check(!std::memcmp(&expected, &reply, sizeof(reply)));
 	}
 	Wire::Frame final{};
 	check(!Wire::finalized(admit, false, 7, final));
-	check(!sendSupervisorPacket(client.fd(), &final, sizeof(final)));
+	const Wire::CredentialRequest packet{final, endpoints};
+	check(!sendSupervisorPacket(client.fd(), &packet, sizeof(packet)));
 	supervisor.join();
 }
 

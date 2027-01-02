@@ -1011,14 +1011,12 @@ NativeWorkOutcome ReplacementImageMemoryCapture::exchangeRepairStop(RepairScope&
 	auto kind = SupervisorTransport::ReplyKind::ExistingProtocol;
 	const void* packet = &request;
 	size_t packetSize = sizeof(request);
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
-	const SupervisorIssuedStandards::TerminalRequest terminal{request, scope.endpoints};
+	const SupervisorIssuedStandards::CredentialRequest terminal{request, scope.endpoints};
 	if (installedRepair) {
-		kind = SupervisorTransport::ReplyKind::TerminalCredentials;
+		kind = SupervisorTransport::ReplyKind::HeldCredentials;
 		packet = &terminal;
 		packetSize = sizeof(terminal);
 	}
-#endif
 	auto outcome = SupervisorTransport::exchange(budget, _channel.fd(), _supervisor,
 		packet, packetSize, &received, size, 0, lifetime->fd(), reply, started, kind);
 #if defined(DSERVER_QUALIFY_HELD_CREDENTIALS) && !defined(DSERVER_QUALIFY_SUPERVISED_TASK)
