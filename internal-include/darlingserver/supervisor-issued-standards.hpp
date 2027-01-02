@@ -30,6 +30,9 @@ struct SupervisorIssuedStandards {
         uint32_t uid, gid;
     };
     static_assert(sizeof(CredentialReply) == 104);
+    // Reject peers predating consumption of the execution decision before
+    // the first reply. These tags identify ordering only, never activation.
+    static constexpr uint32_t executionHold = 37, executionReceipt = 38;
     static int credentialReply(const SupervisorStandardProtocol::Binding& admit,
             const SupervisorStandardProtocol::Command& image, uint32_t uid, uint32_t gid,
             bool published, CredentialReply& output) noexcept {
@@ -38,7 +41,7 @@ struct SupervisorIssuedStandards {
         if (int error = SupervisorStandardProtocol::encodeCommand(admit, image, command)) return error;
         Frame stop{};
         if (int error = encodeRepair(admit, stop)) return error;
-        stop.format = htole32(published ? 19 : 18);
+        stop.format = htole32(published ? executionReceipt : executionHold);
         output = {stop, command.image, htole32(uid), htole32(gid)};
         return 0;
     }

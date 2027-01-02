@@ -138,7 +138,14 @@ int main() {
 	Issued::CredentialReply held{}, published{};
 	check(!Issued::credentialReply(first, image, 501, 20, false, held));
 	check(!Issued::credentialReply(first, image, 501, 20, true, published));
-	check(le32toh(held.stop.format) == 18 && le32toh(published.stop.format) == 19);
+	check(le32toh(held.stop.format) == 37 && le32toh(published.stop.format) == 38);
+	auto legacyHold = held;
+	auto legacyReceipt = published;
+	legacyHold.stop.format = htole32(18);
+	legacyReceipt.stop.format = htole32(19);
+	check(Issued::heldCredentialStatus(legacyHold, first, image, 501, 20) == -ESTALE);
+	check(Issued::heldCredentialStatus(legacyReceipt, first, image, 501, 20) == -ESTALE);
+	check(std::memcmp(&legacyReceipt, &published, sizeof(published)) != 0);
 	check(le32toh(held.uid) == 501 && le32toh(held.gid) == 20 &&
 		le64toh(held.image.size) == 123 && held.image.digest == image.digest &&
 		le32toh(held.image.mode) == 04755 && le32toh(held.stop.openMask) == 7);
