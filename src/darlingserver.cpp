@@ -1895,7 +1895,7 @@ int main(int argc, char** argv) {
 		// server and the invoking user's resource limits untouched.
         if (!DarlingServer::InstalledWritable::observed || !getuid() ||
                 prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) _exit(EX_OSERR);
-#ifndef DSERVER_QUALIFY_SUDO_COMMAND
+#if !defined(DSERVER_QUALIFY_SUDO_COMMAND) && (defined(DSERVER_QUALIFY_UID_OUTPUT) || defined(DSERVER_QUALIFY_HELD_CREDENTIALS))
         const struct rlimit tasks{0, 0};
         if (setrlimit(RLIMIT_NPROC, &tasks)) _exit(EX_OSERR);
 #endif
