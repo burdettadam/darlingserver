@@ -173,6 +173,16 @@ class StartWatch final {
 
 	static int receive(const Request& request, void* data) {
 		auto& self = *static_cast<StartWatch*>(data);
+		const auto* installed = self.intent.installation();
+		if (!self.command && installed && installed->requiresSelectedCommand) {
+			// This listener cannot dispatch the installed command. Acknowledge only
+			// its exact request from the selected live caller, then retire the watch.
+			if (int error = self.intent.receiveMarker(request, NativeWorkContext::Clock::time_point::max(),
+					Request::interactiveStart, true)) return error;
+			if (self.watch.live(self.selected->launcherUid, self.selected->launcherGid))
+				(void)send(request.channel(), &Request::startDenied, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+			return -EPERM;
+		}
 		const auto marker = self.interactive() ? Request::interactiveStart : Request::startMarker;
 		if (int result = self.intent.receiveMarker(request, NativeWorkContext::Clock::time_point::max(), marker, self.command))
 			return result;
@@ -180,7 +190,6 @@ class StartWatch final {
 				sd_bus_open_system(&self.bus) < 0 ||
 				sd_bus_attach_event(self.bus, sd_event_source_get_event(self.incoming), 0) < 0)
 			return -EIO;
-		const auto* installed = self.intent.installation();
 		if (installed && installed->privateCommand) {
 			self.check = Check::Restriction;
 			if (!self.interactive()) return -EPERM;
