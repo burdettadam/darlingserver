@@ -5,10 +5,13 @@ set -eu
 test "$#" -le 1 || exit 2
 client=1
 result=exit-code
+selection='/usr/bin/sudo -k -- /usr/bin/id'
 case "${1-held}" in
  held) expected=76;;
  sudo-exit) expected=80;;
  sudo-selected) expected=0; client=0; result=success;;
+ sudo-selected-password-denied) expected=0; result=success;;
+ sudo-selected-policy-denied) expected=0; result=success; selection="$selection -u";;
  sudo-password-denied) expected=81;;
  sudo-policy-denied) expected=82;;
  *) exit 2;;
@@ -50,8 +53,8 @@ cg=$(systemctl show -p ControlGroup --value "$unit")
 test "$cg" = /system.slice/darling-exec-supervisor.service
 grep -qx 'populated 1' "/sys/fs/cgroup$cg/cgroup.events"
 # Exercise the same request as the positive client under the denied identity.
-if test "$client" = 0; then
- set -- --run-selected '/usr/bin/sudo -k -- /usr/bin/id'
+if test "$result" = success; then
+ set -- --run-selected "$selection"
 else
  set -- --authenticate-start
 fi

@@ -3084,23 +3084,24 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
             const auto denial = std::string("Sorry, user darling-sudo-test-auth is not allowed "
                 "to execute '/usr/bin/id -u' as root on ") + hostname + ".\n";
             if (int error = checkStreamOutput(_streamPeers[2].fd(), denial, budget)) return refuse(error);
-            return refuse(policyDenialVerified);
+            constexpr int verified = policyDenialVerified;
 #else
             if (int error = checkStreamOutput(_streamPeers[2].fd(),
                     "sudo: 1 incorrect password attempt\n", budget)) return refuse(error);
-            return refuse(passwordDenialVerified);
+            constexpr int verified = passwordDenialVerified;
 #endif
 #else
             if (int error = checkStreamOutput(_streamPeers[1].fd(),
                     "uid=0(root) gid=0(wheel) groups=0(wheel)\n", budget)) return refuse(error);
             if (int error = checkStreamOutput(_streamPeers[2].fd(), {}, budget)) return refuse(error);
+            constexpr int verified = commandExitVerified;
+#endif
             // Retain the selected session through binding validation and retirement.
             if (reapedExit) {
                 *reapedExit = WEXITSTATUS(status);
                 return 0;
             }
-            return refuse(commandExitVerified);
-#endif
+            return refuse(verified);
 #else
             return refuse(commandReplacementHeld);
 #endif
