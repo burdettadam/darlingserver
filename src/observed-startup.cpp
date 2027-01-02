@@ -137,8 +137,11 @@ public:
 		gid_t group;
 		if (int error = start(group, SupervisorPolicy::Interaction::UserRequested, ManagedAccount{uid, gid}, command))
 			return error;
-		if (auto result = prepare(Clock::now() + SupervisorPolicy::authenticationWindow + SupervisorTransport::timeout))
+		if (auto result = prepare(Clock::now() + SupervisorPolicy::authenticationWindow + SupervisorTransport::timeout)) {
+			// An idle service stop ends the listener without sending a command result.
+			if (command && result->outcome == Outcome::Stopped) return result->status;
 			return result->status ? result->status : -ECANCELED;
+		}
 
 		const pid_t service = getpid();
 		SupervisorTransport::RequestLifetime request;
