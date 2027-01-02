@@ -91,6 +91,8 @@ int Process::_inheritedExecSourceStatusLocked(const PreparedExec& selected) cons
         return -EPERM;
 #ifdef DSERVER_SUDO_EXEC_TARGET
     if (selected.canonicalExecutablePath != DSERVER_SUDO_EXEC_TARGET) return -EPERM;
+#elif defined(DSERVER_ORDINARY_FORK_TARGET)
+    if (selected.canonicalExecutablePath != DSERVER_ORDINARY_FORK_TARGET) return -EPERM;
 #elif defined(DSERVER_OBSERVED_USER_COMMAND) && defined(DARLINGSERVER_INIT_PROCESS)
     if (selected.canonicalExecutablePath != DARLINGSERVER_INIT_PROCESS) return -EPERM;
 #endif
@@ -821,6 +823,8 @@ int Process::readonlyFilesystemPrepareExec(std::shared_ptr<Thread> thread, std::
                 work->canonicalPath += selected.name;
 #ifdef DSERVER_SUDO_EXEC_TARGET
                 if (work->canonicalPath != DSERVER_SUDO_EXEC_TARGET) { work->error = -EPERM; return; }
+#elif defined(DSERVER_ORDINARY_FORK_TARGET)
+                if (work->canonicalPath != DSERVER_ORDINARY_FORK_TARGET) { work->error = -EPERM; return; }
 #endif
             }
 			const auto outcome = work->supervisor && !work->inheritedFork ?

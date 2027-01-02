@@ -120,7 +120,7 @@ if(DSERVER_BUILD_SUPERVISOR_SERVICE)
 		dserver_external_supervisor ${DSERVER_SYSTEMD_LIBRARY})
 
 	# Qualification profiles have no installable service, unit or policy.
-	if(DSERVER_QUALIFY_HELD_CREDENTIALS OR DSERVER_QUALIFY_UID_OUTPUT)
+	if(DSERVER_QUALIFY_HELD_CREDENTIALS OR DSERVER_QUALIFY_UID_OUTPUT OR DSERVER_QUALIFY_ORDINARY_FORK)
 		return()
 	endif()
 	# The unit and the listener both use fixed native /usr paths. Stage with

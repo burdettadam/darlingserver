@@ -1325,6 +1325,29 @@ static int checkStreamOutput(int fd, std::string_view expected, const NativeWork
 		expected.remove_prefix(count);
 	}
 }
+#ifdef DSERVER_ORDINARY_FORK_TARGET
+static int checkTimingOutput(int fd, const NativeWorkContext& budget) {
+	char line[53];
+	if (fcntl(fd, F_SETFL, O_NONBLOCK)) return -errno;
+	for (size_t offset = 0; offset < sizeof(line);) {
+		if (int error = serviceStatus(budget.checkpoint())) return error;
+		ssize_t n = read(fd, line + offset, sizeof(line) - offset);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) return n ? -errno : -ENODATA;
+		offset += n;
+	}
+	std::string_view text(line, sizeof(line));
+	for (std::string_view label : {" real ", " user ", " sys\n"}) {
+		auto value = text.substr(0, 12);
+		const auto first = value.find_first_not_of(' ');
+		if (first > 8 || value[9] != '.' || text.substr(12, label.size()) != label) return -EBADMSG;
+		for (size_t i = first; i < value.size(); ++i)
+			if (i != 9 && (value[i] < '0' || value[i] > '9')) return -EBADMSG;
+		text.remove_prefix(12 + label.size());
+	}
+	return checkStreamOutput(fd, {}, budget);
+}
+#endif
 #endif
 
 int ExternalSupervisor::releaseObservedChild(const NativeWorkContext& context) {
@@ -1679,9 +1702,13 @@ static int matchStartupCommand(pid_t child, int root, std::string_view command, 
 	char bytes[2 * PATH_MAX + 1024 + 64];
 	std::string_view args;
 	if (int error = NativeProc::readRecord("cmdline", bytes, sizeof(bytes), args, task.fd())) return error;
-	if (ordinaryArguments)
+	if (ordinaryArguments) {
+#ifdef DSERVER_ORDINARY_FORK_TARGET
+		if (int error = SupervisorRecord::matchCommand(args, DSERVER_ORDINARY_FORK_COMMAND, true)) return error;
+#endif
 		return SupervisorRecord::bindOrdinaryReentry(args, SupervisorRecord::selectedExecutable(command),
 			*ordinaryArguments, confirm);
+	}
 	return SupervisorRecord::matchCommand(args, command, replacement);
 }
 
@@ -1718,7 +1745,7 @@ int ExternalSupervisor::waitLoaderExec(NativeExecGenerationObserver& observer,
 #endif
 			if (int error = checkPrivateStreams(_streamPeers, sample)) return refuse(error);
 			_launchStreams.emplace(std::move(sample));
-#ifdef DSERVER_QUALIFY_UID_OUTPUT
+#if defined(DSERVER_QUALIFY_UID_OUTPUT) || defined(DSERVER_ORDINARY_FORK_TARGET)
 			_streamPeers[0] = {};
 #endif
 		} else {
@@ -2490,12 +2517,16 @@ int ExternalSupervisor::holdCommandReplacement(NativeExecGenerationObserver& cre
 			!creatorAuthority.taken() || _streamPeers[0] || !_streamPeers[1] || !_streamPeers[2]) return -ESTALE;
 	const char* target = DSERVER_SUDO_EXEC_TARGET;
 #else
-	// An ordinary child may re-enter only the same manager-selected image.
+	// Ordinary re-entry uses the selected image unless a disposable build pins a child.
 	// It has neither a restricted command nor a fresh credential grant.
 	if (_memoryLaunch->restricted || _memoryLaunch->identity.singleTask ||
 			creatorAuthority._state != IssuedStandards::State::Preserved ||
 			!_memoryLaunch->commandLine || !*_memoryLaunch->commandLine) return -EPERM;
+#ifdef DSERVER_ORDINARY_FORK_TARGET
+	const char* target = DSERVER_ORDINARY_FORK_TARGET;
+#else
 	const char* target = _memoryLaunch->commandLine;
+#endif
 #endif
 	if (int error = memorySourceStatus()) return error;
 	if (int error = observerStatus()) return error;
@@ -3286,7 +3317,7 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 				if (!WIFEXITED(status)) return refuse(-ECHILD);
 				if (command) observedExit = WEXITSTATUS(status);
 				else if (WEXITSTATUS(status) != 0) return refuse(-ECHILD);
-#ifdef DSERVER_QUALIFY_UID_OUTPUT
+#if defined(DSERVER_QUALIFY_UID_OUTPUT) || defined(DSERVER_ORDINARY_FORK_TARGET)
 				standards.discard();
 				_launchStreams.reset();
 #ifdef DSERVER_QUALIFY_ACCOUNT_NAME
@@ -3298,7 +3329,12 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 				const auto expected = std::to_string(_launcher.uid) + "\n";
 #endif
 				if (int error = checkStreamOutput(_streamPeers[1].fd(), expected, budget)) return refuse(error);
+#ifdef DSERVER_ORDINARY_FORK_TARGET
+				// The parent writes three fixed-width timing fields to stderr.
+				if (int error = checkTimingOutput(_streamPeers[2].fd(), budget)) return refuse(error);
+#else
 				if (int error = checkStreamOutput(_streamPeers[2].fd(), {}, budget)) return refuse(error);
+#endif
 				_streamPeers = {};
 #endif
 			} else if (!sessionReaped) {
@@ -3415,7 +3451,7 @@ int ExternalSupervisor::respondStandardsOwned(const Protocol::Binding admit, Sta
 			if (int error = inspect(sample)) return error;
 			if (_childScope)
 				if (int error = _childScope->expectedStreams().compare(sample.descriptions)) return error;
-#ifdef DSERVER_QUALIFY_UID_OUTPUT
+#if defined(DSERVER_QUALIFY_UID_OUTPUT) || defined(DSERVER_ORDINARY_FORK_TARGET)
 			if (!_launchStreams || issueStreams || !owned) return -EPERM;
 			if (int error = _launchStreams->compare(sample.descriptions)) return error;
 #endif

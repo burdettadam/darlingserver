@@ -1,8 +1,8 @@
-name: Focused guest exec admission metadata controls
+name: Ordinary fork and exec host checks
 
 on:
   push:
-    branches: [work/sudo-exec-admission-metadata-20261213]
+    branches: [work/ordinary-fork-qualification-20270101]
 
 permissions:
   contents: read
@@ -12,7 +12,7 @@ jobs:
     if: >-
       github.repository == 'burdettadam/darlingserver' &&
       github.event.repository.private == false &&
-      github.ref == 'refs/heads/work/sudo-exec-admission-metadata-20261213'
+      github.ref == 'refs/heads/work/ordinary-fork-qualification-20270101'
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
@@ -31,7 +31,23 @@ jobs:
             tests/host/exec_admission_metadata_smoke.cpp \
             -o "$RUNNER_TEMP/exec-admission/metadata-smoke"
           timeout -s KILL 15 "$RUNNER_TEMP/exec-admission/metadata-smoke"
+      - name: Check supervisor command and fork protocol
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          g++ -std=c++17 -O1 -Wall -Wextra -Iinclude -Iinternal-include -Iduct-tape/include -pthread tests/host/supervisor_standard_protocol_test.cpp -o "$RUNNER_TEMP/exec-admission/protocol"
+          timeout -s KILL 15 "$RUNNER_TEMP/exec-admission/protocol"
+      - name: Exercise supervisor socket exchange
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          g++ -std=c++17 -O1 -Wall -Wextra -Iinclude -Iinternal-include -Iduct-tape/include -pthread tests/host/supervisor_transport_test.cpp src/utility.cpp -o "$RUNNER_TEMP/exec-admission/supervisor-transport"
+          timeout -s KILL 15 "$RUNNER_TEMP/exec-admission/supervisor-transport"
+      - name: Check exec transport and request construction
+        timeout-minutes: 1
+        run: timeout -s KILL 50 bash tests/run-exec-protocol-transport.sh
+
       - name: Record qualification limit
         if: always()
         run: |
-          printf '%s\n' 'Header and pure metadata controls only. No guest VM, set-ID transition or sudo qualification.' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' 'Host component tests only. Live guest execution and sudo qualification remain open.' >> "$GITHUB_STEP_SUMMARY"
