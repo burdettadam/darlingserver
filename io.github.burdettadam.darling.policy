@@ -19,4 +19,13 @@
       <allow_active>no</allow_active>
     </defaults>
   </action>
+  <action id="io.github.burdettadam.darling.execute-restricted">
+    <description>Execute the selected restricted Darling guest command</description>
+    <message>Restricted guest command execution requires an explicit host policy</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>no</allow_active>
+    </defaults>
+  </action>
 </policyconfig>

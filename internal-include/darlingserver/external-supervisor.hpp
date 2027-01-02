@@ -530,7 +530,8 @@ public:
         );
 	int holdRepairForCompletion(NativeExecGenerationObserver& observer,
 		const SupervisorStandardProtocol::Binding& admit, IssuedStandards& authority,
-		NativeExecGenerationObserver::Generation& completion, const NativeWorkContext& context = {});
+		NativeExecGenerationObserver::Generation& completion, const NativeWorkContext& context = {},
+		std::optional<uint8_t>* reapedExit = nullptr);
 	int respondStandards(SupervisorStandardProtocol::Binding admit, StandardMode mode,
 		const NativeWorkContext& context = {}, IssuedStandards* authority = nullptr);
 	// The sole observer worker drives separate holds around Admit and Confirm.

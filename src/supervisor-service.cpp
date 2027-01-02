@@ -14,7 +14,7 @@ int main(int argc, char** argv) {
 	if (argc == 3) {
 		using Completion = DarlingServer::ExternalSupervisor::OrdinaryCompletion;
 		using DarlingServer::SupervisorService::observeStartup;
-#ifdef DSERVER_RUN_SELECTED
+#if defined(DSERVER_RUN_SELECTED) || (defined(DSERVER_QUALIFY_SUDO_EXIT) && !defined(DSERVER_QUALIFY_SUDO_DENIAL))
 		if (!strcmp(argv[1], "--run-selected")) return observeStartup(argv[2], Completion::CommandExit) ? 1 : 0;
 #endif
 		if (!strcmp(argv[1], "--observe-start")) return observeStartup(argv[2], Completion::Confirm) ? 1 : 0;

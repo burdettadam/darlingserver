@@ -126,6 +126,16 @@ class StartWatch final {
 					return false;
 				}
 #endif
+#ifndef DSERVER_QUALIFY_HELD_CREDENTIALS
+				if (command && check == Check::Restriction) {
+					check = Check::Execution;
+					if (SupervisorPolicy::submit(bus, intent.request(), *selected,
+							"io.github.burdettadam.darling.execute-restricted", SupervisorPolicy::receive,
+							&reply, &pending, SupervisorPolicy::Interaction::None, intent.installation()) < 0)
+						finish();
+					return false;
+				}
+#endif
 				check = check == Check::Execution ? Check::ExecutionStart :
 					check == Check::Held ? Check::QualifiedStart : Check::RestrictedStart;
 				if (submitStart() >= 0) return false;

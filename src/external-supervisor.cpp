@@ -650,7 +650,7 @@ int ExternalSupervisor::LaunchAuthority::StartIntent::receiveMarker(const Reques
 	deadline = limit < end ? limit : end;
 	if (int error = owner.checkRequest(requester, deadline)) return error;
 	const auto* installed = installation();
-	if (command && (!installed || !installed->deliverInitialImage || installed->privateCommand ||
+	if (command && (!installed || !installed->deliverInitialImage ||
 			!installed->commandLine)) return -EPERM;
 	if (int error = requester.receiveOrdinaryMarker(marker, command ? installed->commandLine : nullptr)) return error;
 	retained = requester;
@@ -2775,7 +2775,9 @@ int ExternalSupervisor::runInstalledCommand(NativeExecGenerationObserver& comman
 
 int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& observer,
 	const Protocol::Binding& admit, IssuedStandards& authority,
-	NativeExecGenerationObserver::Generation& completion, const NativeWorkContext& context) {
+	NativeExecGenerationObserver::Generation& completion, const NativeWorkContext& context,
+	std::optional<uint8_t>* reapedExit) {
+	if (reapedExit && reapedExit->has_value()) return -EINVAL;
 	if (!observer.ownerThread()) return -EPERM;
 	if (authority._completion || !_memoryLaunch || !_memoryLaunch->escrowStandardPlans || _replacement.fd() < 0 ||
 		!_memoryObserverSession || _memoryObserverSession != observer._session || !authority._confirmed ||
@@ -3091,6 +3093,11 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
             if (int error = checkStreamOutput(_streamPeers[1].fd(),
                     "uid=0(root) gid=0(wheel) groups=0(wheel)\n", budget)) return refuse(error);
             if (int error = checkStreamOutput(_streamPeers[2].fd(), {}, budget)) return refuse(error);
+            // Retain the selected session through binding validation and retirement.
+            if (reapedExit) {
+                *reapedExit = WEXITSTATUS(status);
+                return 0;
+            }
             return refuse(commandExitVerified);
 #endif
 #else
@@ -3148,6 +3155,12 @@ int ExternalSupervisor::holdRepairForCompletion(NativeExecGenerationObserver& ob
 #endif
 		if (installedRepair) expected.format = htole32(SupervisorIssuedStandards::installedPublication);
 		if (int error = receive()) return refuse(error);
+        if (installedRepair) {
+            if (!_memoryLaunch->restricted) return refuse(-EPERM);
+            const auto& identity = _memoryLaunch->identity;
+            if (int error = _memoryLaunch->restricted->consumeExecution(_expected.manifest,
+                    _memoryLaunch->commandLine, identity.uid, identity.gid)) return refuse(error);
+        }
 		if (int error = acknowledge(true)) return refuse(error);
 		if (_memoryLaunch->deliverInitialImage) {
 			if (int error = SupervisorIssuedStandards::finalized(admit, preserve,
@@ -3192,9 +3205,18 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 	if (!_memoryObserverSession || observer._session != _memoryObserverSession) return -ESTALE;
 	if (_initialIdentity || _nativeMemoryEvent || _last.imageSequence) return -EALREADY;
 	if (!_memoryLaunch || !_memoryLaunch->escrowStandardPlans) return -EOPNOTSUPP;
-	if (command && (!_memoryLaunch->deliverInitialImage || _memoryLaunch->restricted ||
-			!_memoryLaunch->commandLine)) return -EPERM;
+	const bool issue = bool(_memoryLaunch->restricted);
+	if (command) {
+		if (!_memoryLaunch->deliverInitialImage || !_memoryLaunch->commandLine) return -EPERM;
+		if (issue) {
+			// Admission checks the live decision. Only publication consumes it.
+			if (_memoryLaunch->restricted->purpose != RestrictedPreparation::Purpose::Execution)
+				return -EPERM;
+			if (int error = memorySourceStatus()) return error;
+		}
+	}
 	std::optional<uint8_t> observedExit;
+	bool sessionReaped = false;
 
 	auto refuse = [&](int error) { observer.beginRetirement(); return retire(error); };
 	try {
@@ -3219,8 +3241,8 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 		// never repeat the exchange, even on a transient transport error.
 		if (int error = awaitInput(_replacement.fd(), budget, [] { return 0; })) return refuse(error);
 		const bool hold = _memoryLaunch->deliverInitialImage;
-		const bool issue = bool(_memoryLaunch->restricted);
-		if (issue && (!hold || !hasRestrictedStreams() || completion != OrdinaryCompletion::SuccessfulExit))
+		if (issue && (!hold || !hasRestrictedStreams() ||
+				(!command && completion != OrdinaryCompletion::SuccessfulExit)))
 			return refuse(-EOPNOTSUPP);
 #ifndef DSERVER_OBSERVED_APPARMOR
 		if (issue) return refuse(-EOPNOTSUPP);
@@ -3237,8 +3259,11 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 			if (int error = verifyHeldRepair(observer, admit, standards)) return refuse(error);
 			if (int error = resumeLoader(observer, confirmed, budget)) return refuse(error);
 			Generation completed;
-			if (int error = holdRepairForCompletion(observer, admit, standards, completed, budget)) return refuse(error);
-			if (command || completion == OrdinaryCompletion::SuccessfulExit) {
+			if (int error = holdRepairForCompletion(observer, admit, standards, completed, budget,
+					command ? &observedExit : nullptr)) return refuse(error);
+			// Never resume or wait twice when the supervised exit already ran.
+			sessionReaped = observedExit.has_value();
+			if (!sessionReaped && (command || completion == OrdinaryCompletion::SuccessfulExit)) {
 				int status = 0;
 				// A fork can be serviced while waiting for this image to exit.
 				// Arm the group wait before resume so it can validate and deliver
@@ -3271,7 +3296,7 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 				if (int error = checkStreamOutput(_streamPeers[2].fd(), {}, budget)) return refuse(error);
 				_streamPeers = {};
 #endif
-			} else {
+			} else if (!sessionReaped) {
 				if (int error = verifyHeldRepair(observer, admit, standards)) return refuse(error);
 				if (int error = resumeLoader(observer, completed, budget)) return refuse(error);
 			}
@@ -3281,7 +3306,13 @@ int ExternalSupervisor::bootstrapOrdinary(NativeExecGenerationObserver& observer
 			if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return refuse(-ECHILD);
 		}
 		if (int error = serviceStatus(budget.checkpoint())) return refuse(error);
-		if (int error = writerStatus()) return refuse(error);
+		if (sessionReaped) {
+			// The terminal exchange checked the live writer before server exit.
+			// Require its pinned lifetime to end before returning the result.
+			if (writerFd() < 0) return refuse(-EBADF);
+			if (int error = serviceStatus(SupervisorTransport::waitCapture(
+					budget, writerFd(), -1, -1, POLLIN))) return refuse(error);
+		} else if (int error = writerStatus()) return refuse(error);
 #ifdef DSERVER_OBSERVED_APPARMOR
 		if (int error = ObservedAppArmor::policyStatus(_memoryLaunch->policyRevision, _memoryLaunch->scopeChanges)) return refuse(error);
 #endif

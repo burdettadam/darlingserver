@@ -3,9 +3,12 @@
 # Run only inside the disposable observed-startup VM after enforcing its profiles.
 set -eu
 test "$#" -le 1 || exit 2
+client=1
+result=exit-code
 case "${1-held}" in
  held) expected=76;;
  sudo-exit) expected=80;;
+ sudo-selected) expected=0; client=0; result=success;;
  sudo-password-denied) expected=81;;
  sudo-policy-denied) expected=82;;
  *) exit 2;;
@@ -46,8 +49,14 @@ test -d "$view/root/usr/libexec/darling"
 cg=$(systemctl show -p ControlGroup --value "$unit")
 test "$cg" = /system.slice/darling-exec-supervisor.service
 grep -qx 'populated 1' "/sys/fs/cgroup$cg/cgroup.events"
+# Exercise the same request as the positive client under the denied identity.
+if test "$client" = 0; then
+ set -- --run-selected '/usr/bin/sudo -k -- /usr/bin/id'
+else
+ set -- --authenticate-start
+fi
 rc=0
-denied=$(DARLING_NONROOT=1 DPREFIX=/trial/home/intake /usr/bin/setpriv --no-new-privs --reuid=1000 --regid=1000 --groups=1000 /usr/bin/darling --authenticate-start 2>&1) || rc=$?
+denied=$(DARLING_NONROOT=1 DPREFIX=/trial/home/intake /usr/bin/setpriv --no-new-privs --reuid=1000 --regid=1000 --groups=1000 /usr/bin/darling "$@" 2>&1) || rc=$?
 test "$rc" = 1
 test "$denied" = 'The supervisor denied the Darling startup request'
 test ! -e /trial/home/intake
@@ -80,7 +89,7 @@ probe=$!
 /fixture1290/agent "$pid"
 wait "$probe"
 test "$(systemctl show -p MainPID --value "$unit")" = 0
-test "$(systemctl show -p ExecMainStatus --value ordinary-start.service)" = 1
+test "$(systemctl show -p ExecMainStatus --value ordinary-start.service)" = "$client"
 test "$(systemctl show -p Result --value ordinary-start.service)" = success
 test "$(systemctl show -p ExecMainStatus --value "$unit")" = "$expected"
 for n in 1 2 3 4 5;do
@@ -88,10 +97,14 @@ for n in 1 2 3 4 5;do
  sleep 1
 done
 if test -e "/sys/fs/cgroup$cg"; then grep -qx 'populated 0' "/sys/fs/cgroup$cg/cgroup.events";fi
-test "$(systemctl show -p Result --value "$unit")" = exit-code
+test "$(systemctl show -p Result --value "$unit")" = "$result"
 test -s /ownership/bootstrap-store/records
 grep -qx 2 "$scope"
-systemctl is-failed --quiet "$unit"
+if test "$result" = success; then
+ systemctl is-active --quiet "$unit"
+else
+ systemctl is-failed --quiet "$unit"
+fi
 systemctl stop ordinary-start.service
 systemctl stop "$unit"
 test ! -e /run/darling
