@@ -13,6 +13,9 @@
 #include <darlingserver/utility.hpp>
 #include <darlingserver/exec-native-observers.hpp>
 #include <darlingserver/native-null.hpp>
+#ifdef DSERVER_QUALIFY_SUDO_TERMINAL
+#include <darlingserver/session-terminal-pair.hpp>
+#endif
 #include <darlingserver/native-child.hpp>
 #include <darlingserver/native-process-identity.hpp>
 #include <darlingserver/native-standard-descriptors.h>
@@ -1011,40 +1014,15 @@ int StartupComposefsChild::preparePipeStreams(StartupPipePeers& output) {
 	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }
 	catch (const std::system_error& error) { return refuse(error.code().value() > 0 ? -error.code().value() : -EIO); }
 #ifdef DSERVER_QUALIFY_SUDO_TERMINAL
-	if (!getuid() || getuid()!=geteuid() || _sessionMaster) return refuse(-EPERM);
-    FD root(open("/", O_CLOEXEC|O_PATH|O_DIRECTORY));
-    if (!root) return refuse(-errno);
-    int pts = NativePath::beneath(root.fd(),"run/darling/pts", O_PATH|O_DIRECTORY,false);
-    if (pts<0) return refuse(pts);
-    FD dir(pts);
-    struct statfs fs{};
-    struct stat mount{},host{},master{},slave{};
-    if (fstatfs(pts,&fs) || fstat(pts,&mount) || lstat("/dev/pts",&host)) return refuse(-errno);
-    if (fs.f_type!=DEVPTS_SUPER_MAGIC || mount.st_dev==host.st_dev || mount.st_uid || (mount.st_mode&0022)) return refuse(-EPERM);
-    int m = NativePath::beneath(pts,"ptmx",O_RDWR|O_NOCTTY|O_NONBLOCK);
-    if (m<0) return refuse(m);
-    _sessionMaster=FD(m);
-    int lock=0;
-    if (fstat(m,&master) || !S_ISCHR(master.st_mode) || master.st_dev!=mount.st_dev ||
-        ioctl(m,TIOCSPTLCK,&lock)) return refuse(-EPERM);
-    FD replica(ioctl(m,TIOCGPTPEER,O_RDWR|O_NOCTTY|O_CLOEXEC));
-    if (!replica || fstat(replica.fd(),&slave) || slave.st_dev!=mount.st_dev || !S_ISCHR(slave.st_mode) ||
-        slave.st_uid!=getuid() || (slave.st_mode&0777)!=0600) return refuse(-EPERM);
-    unsigned int number=0;
-    if (ioctl(m,TIOCGPTN,&number)) return refuse(-errno);
-    char name[16]{};
-    if (snprintf(name,sizeof(name),"%u",number)<=0) return refuse(-EINVAL);
-    int snapshot=NativePath::beneath(pts,name,O_PATH);
-    if (snapshot<0) return refuse(snapshot);
-    FD pin(snapshot);
-    struct stat pinned{};
-    if (fstat(snapshot,&pinned) || pinned.st_dev!=slave.st_dev || pinned.st_ino!=slave.st_ino ||
-        pinned.st_rdev!=slave.st_rdev || pinned.st_mode!=slave.st_mode || pinned.st_uid!=slave.st_uid ||
-        pinned.st_gid!=slave.st_gid) return refuse(-ESTALE);
-    try { _terminalPin=std::make_shared<const std::pair<FD,unsigned>>(std::move(pin),number); }
-    catch(const std::bad_alloc&) {return refuse(-ENOMEM);}
+	if (_sessionMaster) return refuse(-EPERM);
+	SessionTerminalPair terminal;
+	if (int error = openSessionTerminalPair(terminal)) return refuse(error);
+	_sessionMaster = std::move(terminal.master);
+	try {
+		_terminalPin = std::make_shared<const std::pair<FD,unsigned>>(std::move(terminal.pin), terminal.number);
+	} catch (const std::bad_alloc&) { return refuse(-ENOMEM); }
     char marker = 'T';
-    const int descriptors[] = {endpoints[0].fd(), endpoints[1].fd(), endpoints[2].fd(), replica.fd()};
+    const int descriptors[] = {endpoints[0].fd(), endpoints[1].fd(), endpoints[2].fd(), terminal.replica.fd()};
 #else
 	char marker = 'P';
 	const int descriptors[] = {endpoints[0].fd(), endpoints[1].fd(), endpoints[2].fd()};
