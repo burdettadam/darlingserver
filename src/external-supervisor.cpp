@@ -1680,7 +1680,8 @@ static int matchStartupCommand(pid_t child, int root, std::string_view command, 
 	std::string_view args;
 	if (int error = NativeProc::readRecord("cmdline", bytes, sizeof(bytes), args, task.fd())) return error;
 	if (ordinaryArguments)
-		return SupervisorRecord::bindOrdinaryReentry(args, command, *ordinaryArguments, confirm);
+		return SupervisorRecord::bindOrdinaryReentry(args, SupervisorRecord::selectedExecutable(command),
+			*ordinaryArguments, confirm);
 	return SupervisorRecord::matchCommand(args, command, replacement);
 }
 

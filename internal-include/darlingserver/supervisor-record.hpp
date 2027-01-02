@@ -59,6 +59,11 @@ inline int openRecord(std::initializer_list<const char*> parents, const char* le
 	return 0;
 }
 
+// Fixed command words are space-separated by the installation contract.
+inline std::string_view selectedExecutable(std::string_view command) {
+	return command.substr(0, command.find(' '));
+}
+
 inline int consumeLoader(std::string_view& args, std::string_view target) {
 	constexpr std::string_view loader = "/usr/libexec/darling/usr/libexec/darling/mldr!";
 	if (args.substr(0, loader.size()) != loader) return -ESTALE;
@@ -90,7 +95,7 @@ inline int bindOrdinaryReentry(std::string_view args, std::string_view target, s
 inline int matchCommand(std::string_view args, std::string_view command, bool replacement) {
 	if (command.empty() || command.front() != '/') return -EINVAL;
 	if (replacement) {
-		const auto target = command.substr(0, command.find(' '));
+		const auto target = selectedExecutable(command);
 		if (int error = consumeLoader(args, target)) return error;
 	} else {
 		constexpr std::string_view initial[] = {
