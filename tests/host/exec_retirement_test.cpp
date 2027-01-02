@@ -395,6 +395,27 @@ static void lostPublicationReply(bool finalSend) {
 	REQUIRE(p.task.applied == 1 && p.task.publications == 1);
 }
 
+static void changedPublicationOwner() {
+	Process p;
+	p.selected = true;
+	auto domain = std::make_shared<Domain>();
+	auto prepared = std::make_shared<PreparedExec>(PreparedExec{3, domain});
+	prepared->supervisor = std::make_shared<Supervisor>();
+	prepared->standardPlan = std::make_shared<ExecStandardPlan>(ExecStandardPlan{&p._rwlock});
+	prepared->standardConfirmation = std::make_shared<ExecStandardConfirmation>();
+	p._activeSelectedExec = prepared;
+	Process::ExecRepairWork worker{p};
+	duringPublication = [&] {
+		prepared->standardConfirmation = std::make_shared<ExecStandardConfirmation>();
+	};
+	REQUIRE(p.completeExecReplacement(7, 3, &worker) == -ESTALE);
+	duringPublication = {};
+	REQUIRE(p.task.applied == 1 && p.task.publications == 1 && !p.notifications);
+	REQUIRE(!p._execReplacementReady && p._activeExecAttempt == 3);
+	REQUIRE(domain->tryEnroll() == BlockingWorkAdmission::Sealed);
+	REQUIRE(p._blockingImageLifetime->tryEnroll() == BlockingWorkAdmission::Sealed);
+}
+
 static void terminalRetirement() {
 	struct Owner { ExecActivation::Gate gate{true}; };
 	auto owner = std::make_shared<Owner>();
@@ -418,6 +439,7 @@ static void terminalRetirement() {
 int main() {
 	lostPublicationReply(false);
 	lostPublicationReply(true);
+	changedPublicationOwner();
 	terminalRetirement();
 	concurrentEnrollment();
 	publicationExclusion();

@@ -55,13 +55,16 @@ class ExecTransaction final {
 	static bool sameOwner(const std::shared_ptr<T>& a, const std::shared_ptr<T>& b) noexcept {
 		return a == b && !a.owner_before(b) && !b.owner_before(a);
 	}
-	bool hasVerifiedOwners() const noexcept {
+	bool matchesSelection() const noexcept {
 		return _selection && ExecCredentials::samePlan(_credentialPlan, _selection->credentialPlan) &&
 			sameOwner(_executable, _selection->executable) &&
 			sameOwner(_image, _selection->image) &&
 			sameOwner(_plan, _selection->standardPlan) &&
 			sameOwner(_confirmation, _selection->standardConfirmation) &&
-			sameOwner(_supervisor, _selection->supervisor) &&
+			sameOwner(_supervisor, _selection->supervisor);
+	}
+	bool hasVerifiedOwners() const noexcept {
+		return matchesSelection() &&
 			(!_supervisor || _activation.holds(_supervisor->gate, _imageLifetime, _selection->blockingDomain));
 	}
 public:
@@ -215,6 +218,24 @@ public:
 			SupervisorStandardProtocol::Command::fromExecutable(*_selection->executable),
 			before.real_uid, before.real_gid, terminal);
 #endif
+	}
+
+	// Called under the Process lock after unlocked publication and again
+	// before retiring a resumable attempt. Never use this for admission.
+	int publicationStatus(const std::shared_ptr<Session>& session, const std::shared_ptr<Selection>& selection,
+		const std::shared_ptr<const BlockingCancellationDomain>& imageLifetime) const noexcept {
+		if (_route != Route::Selected || !_credentials.finished() || !_supervisor ||
+			!sameOwner(_session, session) || !sameOwner(_selection, selection) || !matchesSelection())
+			return -ESTALE;
+#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+		// Terminal qualification permanently seals both domains at commit.
+		// Its borrowed receipt expires before final confirmation.
+		if (_held && _held->credentials &&
+				le32toh(_held->credentials->stop.format) == SupervisorIssuedStandards::terminalHold)
+			return 0;
+#endif
+		return _activation.holdsPublication(_supervisor->gate, imageLifetime, selection->blockingDomain)
+			? 0 : -ESTALE;
 	}
 
 	bool needsVerification() const noexcept { return (_session || _plan || _supervisor) && !_verified; }

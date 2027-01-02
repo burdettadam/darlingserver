@@ -47,6 +47,13 @@ public:
 		const std::shared_ptr<const BlockingCancellationDomain>& attempt) const noexcept {
 		return owns(gate) && _image.holds(image) && _attempt.holds(attempt);
 	}
+	// A spent gate cannot authorize preparation, even while its owner
+	// retains both pauses through publication.
+	bool holdsPublication(const Gate& gate, const std::shared_ptr<const BlockingCancellationDomain>& image,
+		const std::shared_ptr<const BlockingCancellationDomain>& attempt) const noexcept {
+		return _gate.get() == &gate && gate._state.load() == State::Committed &&
+			_image.holds(image) && _attempt.holds(attempt);
+	}
 	void committed() noexcept {
 		if (!_gate || !owns(*_gate)) std::terminate();
 		_gate->_state.store(State::Committed);

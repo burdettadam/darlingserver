@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+#ifdef DSERVER_OBSERVED_RESTRICTED_PREPARATION
 #include <darlingserver/duct-tape/fork-credentials.h>
 #endif
 #ifdef DSERVER_QUALIFY_ACCOUNT_ACCESS
@@ -26,6 +26,7 @@ struct DarlingServer::Process::ExecRepairWork {
 			!process->_filesystemThreadMatchesLocked(thread, selected->threadIdentity) ||
 			selected->thread.owner_before(thread) || thread.owner_before(selected->thread)) return -ESRCH;
 		if (!Slots::sameOwner(process->_activeSelectedExec, selected) ||
+			!selected->session || !Slots::sameOwner(selected->session, process->_developmentFilesystem) ||
 			!Slots::sameOwner(process->_replacementImageMemoryCapture, capture) ||
 			!Slots::sameOwner(process->_imageMemory, image) ||
 			!Slots::sameOwner(process->_pidfd, lifetime) ||
@@ -78,7 +79,7 @@ struct DarlingServer::Process::ExecRepairWork {
 				std::lock(lock, threadLock);
 				if (int code = statusLocked()) return code;
 				if (int code = apply()) return code;
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+#ifdef DSERVER_OBSERVED_RESTRICTED_PREPARATION
 				if (selected->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id &&
 						!transaction.needsPublication()) return -EPROTO;
 #endif
@@ -88,9 +89,14 @@ struct DarlingServer::Process::ExecRepairWork {
 			std::shared_lock threadLock(thread->_rwlock, std::defer_lock);
 			std::lock(lock, threadLock);
 			if (process->_dead || process->_dtapeTask != task) return -ESRCH;
-			if (process->_execReplacementReady) return -ESTALE;
-			if (int code = statusLocked()) return code;
-#ifdef DSERVER_QUALIFY_HELD_CREDENTIALS
+			auto publishedStatus = [&]() -> int {
+				if (process->_execReplacementReady) return -ESTALE;
+				if (int code = statusLocked()) return code;
+				return transaction.publicationStatus(process->_developmentFilesystem,
+					process->_activeSelectedExec, process->_blockingImageLifetime);
+			};
+			if (int code = publishedStatus()) return code;
+#ifdef DSERVER_OBSERVED_RESTRICTED_PREPARATION
 			if (selected->credentialPlan->policy == dtape_exec_credential_policy_trusted_set_id) {
 				if (dtape_task_allows_external_observers(task)) return -EPERM;
 				const auto& before = selected->credentialPlan->before;
@@ -108,16 +114,13 @@ struct DarlingServer::Process::ExecRepairWork {
 						actual.audit_token[3] != expected.real_uid || actual.audit_token[4] != expected.real_gid ||
 						actual.audit_token[5] != static_cast<uint32_t>(process->nsid())) return -ESTALE;
 #ifdef DSERVER_QUALIFY_ACCOUNT_ACCESS
-				if (!selected->session || selected->session != process->_developmentFilesystem) return -ESTALE;
 				const auto paths = process->_filesystemContextLocked(thread);
 				threadLock.unlock();
 				lock.unlock();
 				if (int code = checkAccount(context, paths, actual.ids)) return code;
 				std::lock(lock, threadLock);
 				if (process->_dead || process->_dtapeTask != task) return -ESRCH;
-				if (process->_execReplacementReady || selected->session != process->_developmentFilesystem)
-					return -ESTALE;
-				if (int code = statusLocked()) return code;
+				if (int code = publishedStatus()) return code;
 #endif
 			}
 #endif

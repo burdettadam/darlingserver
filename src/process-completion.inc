@@ -117,6 +117,10 @@ int DarlingServer::Process::completeExecReplacement(uint64_t processIdentity, Ex
 			auto finish = [&](auto confirm) -> int {
 				if (_dead || _dtapeTask != task.get()) return -ESRCH;
 				if (_activeExecAttempt != attempt || _execReplacementReady) return -ESTALE;
+				if (repair) {
+					if (int error = transaction.publicationStatus(_developmentFilesystem,
+							_activeSelectedExec, _blockingImageLifetime)) return error;
+				}
 				_activeExecAttempt = 0;
 				retiredImage = std::move(_activeExecImage);
 				_execPublication.reset();
