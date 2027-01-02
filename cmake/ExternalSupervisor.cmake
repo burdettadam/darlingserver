@@ -123,21 +123,28 @@ if(DSERVER_BUILD_SUPERVISOR_SERVICE)
 	if(DSERVER_QUALIFY_HELD_CREDENTIALS OR DSERVER_QUALIFY_UID_OUTPUT OR DSERVER_QUALIFY_ORDINARY_FORK)
 		return()
 	endif()
+	# Debian collects the native build through core_native only. Keep the
+	# explicitly enabled listener and its support files in the same package.
+	set(_supervisor_component darling-exec-supervisor)
+	if(DEBIAN_PACKAGING)
+		set(_supervisor_component core_native)
+	endif()
 	# The unit and the listener both use fixed native /usr paths. Stage with
 	# DESTDIR so the installed paths still match. Installation never starts it.
 	install(CODE [[
 		if(NOT CMAKE_INSTALL_PREFIX STREQUAL "/usr")
 			message(FATAL_ERROR "The execution supervisor requires an install prefix of /usr")
 		endif()
-	]] COMPONENT darling-exec-supervisor)
+	]] COMPONENT ${_supervisor_component})
 	install(TARGETS darling-exec-supervisor RUNTIME DESTINATION libexec
-		COMPONENT darling-exec-supervisor)
+		COMPONENT ${_supervisor_component})
 	install(FILES ${CMAKE_CURRENT_LIST_DIR}/../darling-exec-supervisor.service
-		DESTINATION lib/systemd/system COMPONENT darling-exec-supervisor)
+		DESTINATION lib/systemd/system COMPONENT ${_supervisor_component})
 	install(FILES ${CMAKE_CURRENT_LIST_DIR}/../darling-exec-supervisor.sysusers
 		DESTINATION lib/sysusers.d RENAME darling-exec-supervisor.conf
-		COMPONENT darling-exec-supervisor)
+		COMPONENT ${_supervisor_component})
 	# Register the fixed action without installing any grant rule or agent.
 	install(FILES ${CMAKE_CURRENT_LIST_DIR}/../io.github.burdettadam.darling.policy
-		DESTINATION share/polkit-1/actions COMPONENT darling-exec-supervisor)
+		DESTINATION share/polkit-1/actions COMPONENT ${_supervisor_component})
+	unset(_supervisor_component)
 endif()
